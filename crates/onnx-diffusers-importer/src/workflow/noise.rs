@@ -197,6 +197,12 @@ pub(super) fn spatial(
             feeds.push(("ids_2", "input_ids_2"));
         }
     }
+    if matches!(profile.batch, ImageBatch::ClassLabels) {
+        feeds.extend([
+            ("batch_present", "batch_present"),
+            ("labels", "class_labels"),
+        ]);
+    }
     selection(wf, latent_contract(&latent, profile.batch)?, feeds)
 }
 

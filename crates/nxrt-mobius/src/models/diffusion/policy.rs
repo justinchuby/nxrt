@@ -401,6 +401,43 @@ fn cfg_rows(op: &mut OpBuilder<'_>, scale: &Value, prompts: Input<'_>) -> Result
     Ok((enabled, indices))
 }
 
+/// Use one shared class or one per image. The final embedding row is
+/// reserved for unconditional guidance and cannot be requested as a class.
+pub fn label_groups(limits: Limits, classes: usize) -> Result<Graph> {
+    let null = i64::try_from(classes).map_err(|_| invalid("class count overflow"))?;
+    if null == 0 {
+        return Err(invalid("expected at least one class"));
+    }
+    let mut g = GraphBuilder::new(limits);
+    let n = g.symbol("label_count")?;
+    let labels = g.input("labels", DataType::Int64, vec![n])?;
+    let batch = g.input("batch", DataType::Int64, vec![])?;
+    let scale = g.input("scale", F, vec![])?;
+    let mut op = g.ops();
+    let shape = op.shape(&labels)?;
+    let count = column(&mut op, &shape, 0)?;
+    let shared = op.onnx("Equal", &[(&count).into(), Input::I64(1)], &[])?;
+    let exact = op.onnx("Equal", &[(&count).into(), (&batch).into()], &[])?;
+    let valid = op.onnx("Or", &[(&shared).into(), (&exact).into()], &[])?;
+    let guard = valid_index(&mut op, &valid)?;
+    let batch = op.add(&batch, &guard)?;
+    let labels = bounded_extent(&mut op, &labels, 0, classes - 1)?;
+    let (enabled, indices) = cfg_rows(&mut op, &scale, (&batch).into())?;
+    // The positive suffix starts at batch. Both legal label counts divide
+    // batch, so indexing cyclically also handles a shared class.
+    let rows = op.onnx("Mod", &[(&indices).into(), (&count).into()], &[])?;
+    let positive = op.onnx("Gather", &[(&labels).into(), (&rows).into()], &[])?;
+    let negative = op.onnx("Less", &[(&indices).into(), (&batch).into()], &[])?;
+    let active = op.onnx(
+        "Where",
+        &[(&negative).into(), Input::I64(null), (&positive).into()],
+        &[],
+    )?;
+    g.output("enabled", &enabled)?;
+    g.output("active", &active)?;
+    g.finish()
+}
+
 /// Select one positive row or both negative-first rows before running
 /// independent encoders. Each input may use a different sequence length.
 pub fn caption_groups(limits: Limits, inputs: &[(&str, usize)]) -> Result<Graph> {
@@ -1004,6 +1041,25 @@ mod tests {
                     assert_eq!(out[1].to_vec_i64(), [1, 1, i64::from(!masked), 1, 1, 1]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn labels_broadcast_and_prepend_the_reserved_embedding_only_for_guidance() {
+        let mut graph = session(label_groups(LIMITS, 10).unwrap());
+        let batch = Tensor::from_i64(&[], &[2]).unwrap();
+        for (labels, scale, expected) in [
+            (&[9, 0][..], 4., &[10, 10, 9, 0][..]),
+            (&[7], 1., &[7, 7]),
+            (&[0, 9], 0., &[0, 9]),
+            (&[3], 2., &[10, 10, 3, 3]),
+        ] {
+            let labels = Tensor::from_i64(&[labels.len()], labels).unwrap();
+            let scale = Tensor::from_f32(&[], &[scale]).unwrap();
+            let outputs = graph
+                .run(&[("labels", &labels), ("batch", &batch), ("scale", &scale)])
+                .unwrap();
+            assert_eq!(outputs[1].to_vec_i64(), expected);
         }
     }
 

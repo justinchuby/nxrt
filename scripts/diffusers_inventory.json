@@ -119,7 +119,7 @@
       "pipelines": [
         "DiTPipeline"
       ],
-      "workflow": "patch::native_patch_transformers_match_diffusers"
+      "workflow": "image_flow::dit_labels_control_batch_and_guidance"
     },
     "DreamLiteUNetModel": {
       "pipelines": [

@@ -659,6 +659,25 @@ The normalized RGB `image` output is [images, 3, height, width] for PixArt
 or [frames, 3, height, width] with a video role for Latte. All frames
 count against `max_output_pixels`.
 
+### Class-conditioned images with DiT
+
+Import a `DiTPipeline` with `DiTTransformer2DModel`, `DDIMScheduler` and
+`AutoencoderKL`. Supply numeric class IDs and omit the prompt.
+
+```sh
+nxrt import ./dit --package-dir dit-package --steps 25
+nxrt generate ./dit-package --class-label 4,5 --seed 42 --output images
+nxrt generate ./dit-package --class-label 4 --batch 2 --steps 10 --guidance-scale 1 --seed 42 --output variants
+```
+
+The workflow accepts an int64 vector `class_labels`. With a seed, multiple
+IDs set the default batch size. Supply one ID to share it across images or
+one ID per image in order. Explicit noise sets the batch from its first axis.
+IDs start at zero and must be below `num_embeds_ada_norm`. The next row is
+reserved for unconditional guidance. The default guidance scale is 4 unless
+set at import. Values at or below 1 skip the unconditional prediction.
+Request dimensions must map to whole latent patches within the pixel budget.
+
 ### DiT and PixArt predictions
 
 Call `PatchImageModel::DiT.import(...)` or

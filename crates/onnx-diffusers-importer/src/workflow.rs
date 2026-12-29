@@ -250,7 +250,7 @@ pub fn import_with_audio_limit(
         "an audio sample limit requires DanceDiffusionPipeline"
     );
     if image_flow::Profile::parse(class).is_some() {
-        return image_flow::assemble(root, image_flow::Captions::Prompt, admission, options);
+        return image_flow::assemble(root, image_flow::Captions::Pipeline, admission, options);
     }
     if class == "StableAudioPipeline" {
         return audio::import_text_audio(root, options, admission);

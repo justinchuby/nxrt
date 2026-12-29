@@ -436,6 +436,81 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
     Ok(())
 }
 
+fn patch_pipeline(root: &Path, name: &str, class: &str) -> Result<(TempDir, Inventory)> {
+    let decoder = super::super::vae::decoder_fixture(Pipeline::StableDiffusionPipeline, 2);
+    let mut inventory = inspect_diffusers(decoder.path(), Limits::default())?;
+    let vae = inventory.components.get_mut(&Role::Autoencoder).unwrap();
+    vae.config["scaling_factor"] = json!(0.75);
+    vae.config["shift_factor"] = json!(0.);
+    write(root, "vae/config.json", vae.config.clone());
+    let weights = "vae/diffusion_pytorch_model.safetensors";
+    fs::copy(decoder.path().join(weights), root.join(weights))?;
+    write(
+        root,
+        "model_index.json",
+        json!({"_class_name":name,"transformer":["diffusers",class],"scheduler":["diffusers","DDIMScheduler"],"vae":["diffusers","AutoencoderKL"]}),
+    );
+    write(
+        root,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":"DDIMScheduler","num_train_timesteps":20,"beta_start":0.01,"beta_end":0.02,"beta_schedule":"linear","clip_sample":false,"set_alpha_to_one":true}),
+    );
+    Ok((decoder, inventory))
+}
+
+#[test]
+fn dit_labels_control_batch_and_guidance() -> Result<()> {
+    let dir = patch::snapshot(PatchImageModel::DiT);
+    let root = dir.path();
+    patch_pipeline(root, "DiTPipeline", "DiTTransformer2DModel")?;
+    let mut o = media_options(NoiseInput::Supplied, 1, 2);
+    o.latent_height = None;
+    o.latent_width = None;
+    o.max_output_pixels = 192;
+    let dst = tempdir()?;
+    let mut engine = package(dst.path(), import_diffusers(root, Arc::new(Admission), o)?)?;
+    let request = |labels: &[i64]| -> Result<_> {
+        Ok(
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input(
+                    "class_labels",
+                    Tensor::from_slice_i64(labels, &[labels.len() as i64])?,
+                )
+                .with_input(
+                    "seed",
+                    Tensor::from_raw_bytes(
+                        42u64.to_le_bytes().to_vec(),
+                        &[],
+                        nxrt_model_io::DataType::Uint64,
+                    )?,
+                ),
+        )
+    };
+    let first = engine.run_pipeline_outputs(request(&[0, 9])?)?;
+    let rgb = first.aggregate("image").unwrap();
+    assert_eq!(rgb.shape(), [2, 3, 8, 8]);
+    assert_eq!(engine.component_invocations()["guidance"], 2);
+    assert_eq!(engine.component_invocations()["label_groups"], 1);
+    let positive = engine.run_pipeline_outputs(
+        request(&[0])?
+            .with_input("batch", Tensor::from_slice_i64(&[2], &[])?)
+            .with_input("width", Tensor::from_slice_i64(&[12], &[])?)
+            .with_input("guidance_scale", Tensor::from_slice_f32(&[1.], &[])?),
+    )?;
+    assert_eq!(positive.aggregate("image").unwrap().shape(), [2, 3, 8, 12]);
+    assert_eq!(engine.component_invocations()["prepare_positive"], 2);
+    let replay = engine.run_pipeline_outputs(request(&[0, 9])?)?;
+    assert_eq!(
+        rgb.to_vec_f32()?,
+        replay.aggregate("image").unwrap().to_vec_f32()?
+    );
+    for labels in [&[-1][..], &[10], &[], &[0, 1]] {
+        let req = request(labels)?.with_input("batch", Tensor::from_slice_i64(&[1], &[])?);
+        assert!(engine.run_pipeline_outputs(req).is_err(), "{labels:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
     for (name, class, kind, frames) in [
@@ -460,24 +535,7 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
     ] {
         let dir = patch::snapshot_width(kind, 32);
         let root = dir.path();
-        let decoder = super::super::vae::decoder_fixture(Pipeline::StableDiffusionPipeline, 2);
-        let mut inventory = inspect_diffusers(decoder.path(), Limits::default())?;
-        let vae = inventory.components.get_mut(&Role::Autoencoder).unwrap();
-        vae.config["scaling_factor"] = json!(0.75);
-        vae.config["shift_factor"] = json!(0.);
-        write(root, "vae/config.json", vae.config.clone());
-        let weights = "vae/diffusion_pytorch_model.safetensors";
-        fs::copy(decoder.path().join(weights), root.join(weights))?;
-        write(
-            root,
-            "model_index.json",
-            json!({"_class_name":name,"transformer":["diffusers",class],"scheduler":["diffusers","DDIMScheduler"],"vae":["diffusers","AutoencoderKL"]}),
-        );
-        write(
-            root,
-            "scheduler/scheduler_config.json",
-            json!({"_class_name":"DDIMScheduler","num_train_timesteps":20,"beta_start":0.01,"beta_end":0.02,"beta_schedule":"linear","clip_sample":false,"set_alpha_to_one":true}),
-        );
+        let (_decoder, inventory) = patch_pipeline(root, name, class)?;
         let build = |budget| {
             let mut o = media_options(NoiseInput::Supplied, 1, 2);
             o.max_output_pixels = budget;
