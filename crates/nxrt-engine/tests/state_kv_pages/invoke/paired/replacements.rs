@@ -385,6 +385,19 @@ fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<(
         let cost = plan.host_footprint()?;
         // Nine physical rows for eight live rows and one reusable gather row.
         assert_eq!((cost.retained_bytes, cost.scratch_bytes), (216, 24));
+        // The same logical rows on disk still need a three-row block.
+        // Do not reuse the cheaper live-loan quote, even on the same input.
+        let h = old.history()?;
+        let disk = destination.kv_row_import_footprint(h)?;
+        assert_eq!((disk.retained_bytes, disk.scratch_bytes), (216, 72 + 24));
+        let mut bytes = &[7u8][..];
+        let err = destination
+            .read_kv_rows_with_limit(h, &tiny, &mut bytes, Some(cost))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("replan"), "{err}");
+        assert_eq!(bytes, &[7]);
+        assert_eq!(target.live_page_counts()?, (0, 0));
         let moved = plan.stage(&tiny)?;
         destination.validate(&moved)?;
         verify(&moved)?;

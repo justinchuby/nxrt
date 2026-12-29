@@ -1105,6 +1105,46 @@ fn committed_mixed_package(
 }
 
 #[test]
+fn restore_budget_covers_bundle_fields_and_kv_scratch_before_reading() -> anyhow::Result<()> {
+    let digest = [14; 32];
+    let dir = committed_mixed_package(digest, Default::default())?;
+    let file = fs::read(dir.path().join("committed"))?;
+    let pages = pool(8)?;
+    let mut opts = options(Arc::default())?;
+    opts.owners.insert(
+        "history".into(),
+        KvOwner::with_store(opts.capacity, Arc::new(pages.clone())).into(),
+    );
+    let p = ManagedWorkflow::open_package(&dir.path().join("moved.nxrtpackage"), None, opts)?;
+    // Two 2-float fields, one 2-row page, and one live row of staging.
+    let mut limits = nxrt_engine::WorkflowStateFileLimits {
+        max_restore_slot_host_bytes: Some(16 + 32 + 16 - 1),
+        ..Default::default()
+    };
+    let mut reader = file.as_slice();
+    let err = p
+        .read_checkpoint(digest, &mut reader, limits)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{err:#}").contains("48 retained and 16 scratch"),
+        "{err:#}"
+    );
+    assert_eq!(
+        reader.len() as u64,
+        u64::from_le_bytes(file[48..56].try_into()?) + 32
+    );
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    limits.max_restore_slot_host_bytes = Some(64);
+    let state = p.read_checkpoint(digest, &mut file.as_slice(), limits)?;
+    assert_eq!(state.turn(), 1);
+    assert_eq!(pages.live_page_counts()?, (1, 0));
+    drop(state);
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn kv_stream_failure_preserves_the_mixed_cut_and_never_retries_io() -> anyhow::Result<()> {
     struct FailOnce {
         remaining: usize,

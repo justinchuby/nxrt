@@ -4,7 +4,7 @@ use anyhow::ensure;
 use nxrt_ir::{DataType as Dtype, state::KvHistory};
 use nxrt_session::{
     HostTensorAllocator,
-    state::{SharedStateInput, StateSlots},
+    state::{HostTransferFootprint, SharedStateInput, StateSlots},
 };
 use std::collections::BTreeMap;
 
@@ -338,18 +338,55 @@ impl SlotFile<'_> {
         Ok(())
     }
 
+    // Only a serialized restore needs block/pair staging. A peer envelope
+    // prices the actual pin after checksum and authority verification.
+    fn restore_bounds(&self, layout: &Layout) -> anyhow::Result<Vec<HostTransferFootprint>> {
+        let (Some(_), Layout::Committed { slots, .. }) =
+            (self.limits.max_restore_slot_host_bytes, layout)
+        else {
+            return Ok(Vec::new());
+        };
+        let mut total = HostTransferFootprint::default();
+        let mut bounds = Vec::new();
+        bounds
+            .try_reserve_exact(slots.iter().filter(|slot| slot.schema.is_none()).count())
+            .context("reserve KV restore bounds, release Host memory or reduce slot count")?;
+        for ((name, (_, input)), slot) in self.slots.iter().zip(slots) {
+            if slot.schema.is_none() {
+                let bound = input
+                    .kv_row_import_footprint(slot.history()?)
+                    .with_context(|| format!("price checkpoint slot {name:?} before restoring"))?;
+                total.include_serial(bound)?;
+                bounds.push(bound);
+            } else {
+                for field in &slot.fields {
+                    total.retained_bytes = add(total.retained_bytes, field.bytes()?)?;
+                }
+            }
+        }
+        self.limits.check_slot_restore(total)?;
+        Ok(bounds)
+    }
+
     fn read(
         &self,
         layout: Layout,
+        bounds: Vec<HostTransferFootprint>,
         source: &mut dyn Read,
     ) -> anyhow::Result<Option<(StateSlots, u64)>> {
         let Layout::Committed { turn, slots } = layout else {
             return Ok(None);
         };
         let mut values = Vec::with_capacity(self.slots.len());
+        let mut bounds = bounds.into_iter();
         for ((name, (_, input)), slot) in self.slots.iter().zip(slots) {
             let state = if slot.schema.is_none() {
-                input.read_kv_rows(slot.history()?, self.allocator, source)
+                let bound = self
+                    .limits
+                    .max_restore_slot_host_bytes
+                    .map(|_| bounds.next().context("missing KV restore admission"))
+                    .transpose()?;
+                input.read_kv_rows_with_limit(slot.history()?, self.allocator, source, bound)
             } else {
                 input.read_bundle_fields(&slot.shapes(), self.allocator, source)
             }
@@ -540,10 +577,12 @@ impl WorkflowRuntime {
                 }
                 Ok(())
             },
-            |_, _, _| Ok(()),
+            |_, (), _, _| Ok(()),
         )?;
         let slots = match &pin.frame {
-            Some(frame) if !same_domain => Some(backend.rebind_pinned_slots(frame, pin.bytes)?),
+            Some(frame) if !same_domain => {
+                Some(backend.rebind_pinned_slots(frame, pin.bytes, limits)?)
+            }
             _ => pin.frame.clone(),
         };
         self.install_managed_cut(&mut backend, target, slots, decoded.maps)?;
@@ -567,9 +606,10 @@ impl WorkflowRuntime {
                         "unexpected generation accounting, restore an explicit workflow cut"
                     );
                 }
-                file.validate(&manifest.components, manifest)
+                file.validate(&manifest.components, manifest)?;
+                file.restore_bounds(&manifest.components)
             },
-            |layout, source, _| file.read(layout, source),
+            |layout, bounds, source, _| file.read(layout, bounds, source),
         )
     }
 

@@ -490,8 +490,14 @@ restoring a valid one. Verify exclusive publication, release the Disk
 grant and match the second turn of an uninterrupted session.
 
 The pinned package test parks 80 logical slot bytes without encoding the
-pages. Reject a foreign memory authority and a same-shaped program with
-a changed input. Resume after reloading the original archive. Fail its
+pages. Reject a 95 B restore cap without publishing a binding, then use a
+96 B point for the three occupied pages. Sibling restores share the original
+frame with zero new slot payload. The same file needs 128 B on paged import,
+80 B on dense import and 512 B in a 32-row bank. Check refusal at the end
+of the manifest without reading payloads. A mixed file needs 16 B of fields,
+32 B of pages and 16 B of scratch. Reject a foreign memory authority
+and a same-shaped program with a changed input. Resume after reloading
+the original archive. Fail its
 only worker, recover with the same pin on a third load and compare the
 next turn to uninterrupted execution. Exercise peer fork, move, damaged
 envelope and worker failure with both pin policies.

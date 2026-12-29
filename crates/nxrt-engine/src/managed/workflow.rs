@@ -91,6 +91,25 @@ struct SlotTransfer<'a> {
 }
 
 impl SlotTransfer<'_> {
+    fn host_footprint(&self) -> Result<HostTransferFootprint> {
+        let mut tensors = self.host_copy_bytes;
+        let mut total = HostTransferFootprint::default();
+        for (id, migration) in &self.migrations {
+            tensors = tensors
+                .checked_sub(u64::try_from(migration.payload_bytes())?)
+                .context("slot payload exceeds the planned transfer, replan the workflow")?;
+            let cost = migration
+                .host_footprint()
+                .with_context(|| format!("cannot price destination slot {id:?}"))?;
+            total.include_serial(cost)?;
+        }
+        total.retained_bytes = total
+            .retained_bytes
+            .checked_add(tensors)
+            .context("destination state exceeds u64, reduce slot capacities or tensor carries")?;
+        Ok(total)
+    }
+
     fn kv_staging_bytes(&self) -> usize {
         self.migrations
             .values()
@@ -133,26 +152,7 @@ impl<'a> WorkflowHandoff<'a> {
     /// Shared slots retain their existing grants. Every changing store must
     /// supply a bound. Explicit installation does not require a forecast.
     pub fn host_footprint(&self) -> Result<HostTransferFootprint> {
-        let mut tensors = self.host_copy_bytes();
-        let mut total = HostTransferFootprint::default();
-        for (id, migration) in &self.slot_plan.migrations {
-            tensors = tensors
-                .checked_sub(u64::try_from(migration.payload_bytes())?)
-                .context("slot payload exceeds the planned transfer, replan the workflow")?;
-            let cost = migration
-                .host_footprint()
-                .with_context(|| format!("cannot price destination slot {id:?}"))?;
-            total.retained_bytes = total
-                .retained_bytes
-                .checked_add(cost.retained_bytes)
-                .context("destination slot storage exceeds u64, reduce slot capacities")?;
-            total.scratch_bytes = total.scratch_bytes.max(cost.scratch_bytes);
-        }
-        total.retained_bytes = total
-            .retained_bytes
-            .checked_add(tensors)
-            .context("destination state exceeds u64, reduce slot capacities or tensor carries")?;
-        Ok(total)
+        self.slot_plan.host_footprint()
     }
 
     /// Peak provisional Host KV tensor payload. Slots stage serially, so
@@ -1121,6 +1121,7 @@ impl ManagedBackend {
         &self,
         frame: &Arc<StateSlots>,
         pinned_bytes: u64,
+        limits: crate::WorkflowStateFileLimits,
     ) -> Result<Arc<StateSlots>> {
         let plan = self
             .program
@@ -1130,6 +1131,9 @@ impl ManagedBackend {
                 && plan.host_copy_bytes == pinned_bytes,
             "pinned frame requires a complete import into new owners, use a matching workflow"
         );
+        if limits.max_restore_slot_host_bytes.is_some() {
+            limits.check_slot_restore(plan.host_footprint()?)?;
+        }
         plan.stage(&self.program, frame)
     }
 

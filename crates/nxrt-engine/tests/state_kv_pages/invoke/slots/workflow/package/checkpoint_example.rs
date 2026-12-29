@@ -87,7 +87,10 @@ fn resume_on_another_store() -> Result<()> {
     pack(&root, &package)?;
 
     let path = temp.path().join("turn.state");
-    let limits = WorkflowStateFileLimits::default();
+    let limits = WorkflowStateFileLimits {
+        max_restore_slot_host_bytes: Some(64 * 1024 * 1024),
+        ..Default::default()
+    };
     save_turn(&package, &path, limits, request())?;
     let resumed = resume_turn(&package, &path, limits, request())?;
 
@@ -150,7 +153,13 @@ fn stream_one_value() -> Result<()> {
         writer.flush()?;
     }
     file.rewind()?;
-    let restored = input.read_kv_rows(shape, &allocator, &mut file)?;
+    let cost = input.kv_row_import_footprint(shape)?;
+    let peak = u128::from(cost.retained_bytes) + u128::from(cost.scratch_bytes);
+    anyhow::ensure!(
+        peak <= 64 * 1024 * 1024,
+        "KV restore needs {peak} Host bytes"
+    );
+    let restored = input.read_kv_rows_with_limit(shape, &allocator, &mut file, Some(cost))?;
     let result = destination.invoke(&feeds, &[("a", &restored)])?;
 
     assert_eq!(result.tensor("z")?.to_vec_f32(), [3., 0.]);
