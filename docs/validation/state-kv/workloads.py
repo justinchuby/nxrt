@@ -281,6 +281,7 @@ CASES = {
         "invoke::slots::workflow::package::mixed::resume_waits_for_a_successful_turn_before_transferring_authority",
         "invoke::slots::workflow::package::mixed::placement::placement_weighs_the_live_cut_and_commits_only_a_verified_switch",
         "invoke::slots::workflow::package::mixed::placement::placement_rechecks_staging_before_import",
+        "invoke::slots::workflow::package::mixed::placement::placement_prices_padding_and_shared_storage",
         "invoke::slots::workflow::package::mixed::resume_paged_package_into_one_contiguous_bank_preserves_the_committed_cut",
         "invoke::slots::workflow::package::mixed::live_resume_shares_a_cut_and_retries_owner_migration",
         "invoke::slots::workflow::package::checkpoint_example::resume_on_another_store",
@@ -450,6 +451,7 @@ CASES = {
         "native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_position",
     ],
     "nxrt-engine-test": [
+        "managed::storage::tests::paged_import_footprint_matches_the_host_grant",
         "native_decode::paged_state::versions::invoke::tests::row_loan_rechecks_the_whole_cut_before_copying",
         "engine::session_transfer::payload::incomplete_host_checkpoint_refunds_capacity_before_retry",
         "engine::session_transfer::payload::disk_restore_holds_one_cursor_and_rewinds_after_failure",

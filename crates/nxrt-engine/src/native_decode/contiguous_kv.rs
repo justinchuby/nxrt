@@ -21,8 +21,8 @@ use nxrt_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
 use nxrt_session::{
     SessionError, Tensor,
     state::{
-        ExactKvPrefixes, KvDirect, KvExport, KvImport, KvRowAccess, KvRowStore, ProjectedKv,
-        RowAppend, RowRead, StoredKv,
+        ExactKvPrefixes, HostTransferFootprint, KvDirect, KvExport, KvImport, KvRowAccess,
+        KvRowStore, ProjectedKv, RowAppend, RowRead, StoredKv,
     },
 };
 
@@ -233,6 +233,13 @@ impl KvRowStore for ContiguousKvStore {
     fn supports_import_prefixes(&self) -> bool {
         true
     }
+    fn import_footprint(&self, h: KvHistory) -> Result<HostTransferFootprint> {
+        Ok(HostTransferFootprint {
+            retained_bytes: self.bank_bytes(h)? as u64,
+            scratch_bytes: 0,
+        })
+    }
+
     fn check_exact_import(&self, h: KvHistory) -> Result<KvImport> {
         self.bank_bytes(h)?;
         Ok(KvImport::Direct)

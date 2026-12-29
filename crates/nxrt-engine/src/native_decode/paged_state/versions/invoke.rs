@@ -7,8 +7,8 @@ use nxrt_kv::{KvKind, LayerKv, PagedKvCache, SequenceId};
 use nxrt_session::{
     SessionError, Tensor,
     state::{
-        ExactKvPrefixes, KvBlocks, KvExport, KvImport, KvRowAccess, KvRowStore, ProjectedKv,
-        RowAppend, RowRead, RowReplacement, StoredKv,
+        ExactKvPrefixes, HostTransferFootprint, KvBlocks, KvExport, KvImport, KvRowAccess,
+        KvRowStore, ProjectedKv, RowAppend, RowRead, RowReplacement, StoredKv,
     },
 };
 use std::cell::Cell;
@@ -41,6 +41,13 @@ fn check(cache: &PagedKvCache, h: KvHistory) -> anyhow::Result<()> {
 impl KvRowStore for PagedKvStore {
     fn supports_replacements(&self) -> bool {
         true
+    }
+
+    fn import_footprint(&self, h: KvHistory) -> Result<HostTransferFootprint> {
+        let loan = self.read().map_err(failure)?;
+        check(&loan, h).map_err(failure)?;
+        let rows = loan.page_table.page_size();
+        Ok(Self::page_footprint(h, rows, h.length.div_ceil(rows))?)
     }
 
     fn check_exact_import(&self, history: KvHistory) -> Result<KvImport> {
@@ -118,6 +125,34 @@ impl KvRowStore for PagedKvStore {
 }
 
 impl PagedKvStore {
+    // Both store factories admit exactly one full-precision layer. Charge
+    // occupied pages, including a partial tail, even in a pre-funded pool.
+    pub(crate) fn page_footprint(
+        h: KvHistory,
+        rows: usize,
+        pages: usize,
+    ) -> nxrt_ep_api::Result<HostTransferFootprint> {
+        let overflow = || {
+            nxrt_ep_api::EpError::KernelFailed(format!(
+                "paged KV import exceeds u64 for {h:?} with {pages} pages of {rows} rows, reduce the history or page size"
+            ))
+        };
+        let row = (h.key_width as u64)
+            .checked_add(h.value_width as u64)
+            .and_then(|n| n.checked_mul(h.heads as u64))
+            .and_then(|n| n.checked_mul(size_of::<f32>() as u64))
+            .ok_or_else(overflow)?;
+        let retained_bytes = row
+            .checked_mul(rows as u64)
+            .and_then(|n| n.checked_mul(pages as u64))
+            .ok_or_else(overflow)?;
+        Ok(HostTransferFootprint {
+            retained_bytes,
+            // RowScratch borrows single-head rows and reuses one gather row otherwise.
+            scratch_bytes: if h.heads > 1 && h.length > 0 { row } else { 0 },
+        })
+    }
+
     /// Restore a complete single-layer prefix from contiguous Host FP32
     /// `[1, heads, length, width]` keys and values without replaying the model.
     /// The store copies the rows, so callers may release both source tensors

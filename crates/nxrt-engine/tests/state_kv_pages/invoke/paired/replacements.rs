@@ -164,6 +164,14 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
     let target = bank(None, dest, false)?.shared_state_input("bank")?;
     let loan = target.plan_migration(&old)?.unwrap();
     assert_eq!(loan.kv_staging_bytes(), 0);
+    // Unknown import costs must never be forecast as zero. The caller
+    // may still negotiate and install explicit transfers below.
+    assert!(
+        loan.host_footprint()
+            .unwrap_err()
+            .to_string()
+            .contains("import_footprint")
+    );
     store.rows.store(false, Ordering::Relaxed);
     let err = loan
         .stage(&nxrt_session::HostTensorAllocator::standalone())
@@ -374,6 +382,9 @@ fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<(
         let plan = destination.plan_migration(&old)?.unwrap();
         assert_eq!(plan.payload_bytes(), 192);
         assert_eq!(plan.kv_staging_bytes(), 0);
+        let cost = plan.host_footprint()?;
+        // Nine physical rows for eight live rows and one reusable gather row.
+        assert_eq!((cost.retained_bytes, cost.scratch_bytes), (216, 24));
         let moved = plan.stage(&tiny)?;
         destination.validate(&moved)?;
         verify(&moved)?;
@@ -385,6 +396,7 @@ fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<(
         let peer = input(&target)?;
         let same = peer.plan_migration(&moved)?.unwrap();
         assert_eq!(same.kv_staging_bytes(), 72);
+        assert_eq!(same.host_footprint()?.scratch_bytes, 72 + 24);
         assert!(same.stage(&short).is_err());
         assert_eq!(short_books.used(Tier::Host), 0);
         assert_eq!(target.live_page_counts()?, (3, 0));
@@ -410,6 +422,7 @@ fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<(
     assert_eq!(counts.calls().1, 0);
     let plan = destination.plan_migration(&old)?.unwrap();
     assert_eq!(plan.kv_staging_bytes(), 192);
+    assert_eq!(plan.host_footprint()?.scratch_bytes, 192 + 24);
     let moved = plan.stage(&nxrt_session::HostTensorAllocator::standalone())?;
     assert_eq!(counts.calls().1, 1);
     verify(&moved)?;

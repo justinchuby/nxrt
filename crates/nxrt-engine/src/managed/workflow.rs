@@ -13,7 +13,10 @@ use nxrt_metadata::{
     ComponentImplementation, PipelineSpec, StateManagement, WorkflowInputSource,
     WorkflowPublicationMode, WorkflowStep,
 };
-use nxrt_session::{InferenceSession, state::SlotFrame};
+use nxrt_session::{
+    InferenceSession,
+    state::{HostTransferFootprint, SlotFrame},
+};
 pub use package::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     ManagedWorkerFactory, PreparedWorkflowPackage,
@@ -124,6 +127,32 @@ impl<'a> WorkflowHandoff<'a> {
     /// Excludes staging, descriptors, allocator overhead and store packing.
     pub fn host_copy_bytes(&self) -> u64 {
         self.slot_plan.host_copy_bytes
+    }
+
+    /// Forecast the complete receiving cut and peak transfer scratch.
+    /// Shared slots retain their existing grants. Every changing store must
+    /// supply a bound. Explicit installation does not require a forecast.
+    pub fn host_footprint(&self) -> Result<HostTransferFootprint> {
+        let mut tensors = self.host_copy_bytes();
+        let mut total = HostTransferFootprint::default();
+        for (id, migration) in &self.slot_plan.migrations {
+            tensors = tensors
+                .checked_sub(u64::try_from(migration.payload_bytes())?)
+                .context("slot payload exceeds the planned transfer, replan the workflow")?;
+            let cost = migration
+                .host_footprint()
+                .with_context(|| format!("cannot price destination slot {id:?}"))?;
+            total.retained_bytes = total
+                .retained_bytes
+                .checked_add(cost.retained_bytes)
+                .context("destination slot storage exceeds u64, reduce slot capacities")?;
+            total.scratch_bytes = total.scratch_bytes.max(cost.scratch_bytes);
+        }
+        total.retained_bytes = total
+            .retained_bytes
+            .checked_add(tensors)
+            .context("destination state exceeds u64, reduce slot capacities or tensor carries")?;
+        Ok(total)
     }
 
     /// Peak provisional Host KV tensor payload. Slots stage serially, so
