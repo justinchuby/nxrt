@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Verify broadcast targets from exact dataflow or static extents. Keep state writers and their index tensors explicit. Preserve private attention scales, rotary signs and normalization constants unless their values and use boundaries prove the standard replacement.
 - Own read-only expression recognition shared with the Mobius authoring audit. Keep rewrite decisions, scope and scheduling separate from matching. Run compound fusions before sharing expressions that would change reader counts.
 - Canonicalize closed FP32 linear projections with a channel Add into standard Gemm C. Respect the caller's opset limits and allow providers to defer MatMul bias to larger fusions. Keep low-precision intermediate rounding observable.
 - Run caller-selected folding passes, preserve pinned versions and bound shape-driven repeats by node count. Callers supply shape inference so the optimizer stays independent of ONNX tooling.

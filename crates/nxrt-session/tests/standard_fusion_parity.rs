@@ -333,15 +333,23 @@ fn parity_layernorm_with_and_without_bias_and_fp16_stash() {
     let x_t = Tensor::from_f32(&[2, 3, 4], &x_vals).unwrap();
     let s_t = Tensor::from_f32(&[4], &[0.5, 1.2, 0.8, 1.5]).unwrap();
     let b_t = Tensor::from_f32(&[4], &[-0.2, 0.1, 0.3, -0.4]).unwrap();
-    assert_fusion_parity(
-        "LayerNormalization(f32)",
-        g,
-        &[("x", &x_t), ("scale", &s_t), ("bias", &b_t)],
-        "LayerNormalization",
-        2,
-        1e-5,
+    let mut division = g.clone();
+    let id = division.value(n2).producer().unwrap();
+    division.replace_node(
+        id,
+        Node::new(id, "Div", vec![Some(d2), Some(sd2)], vec![n2]),
     );
-
+    division.remove_node(division.value(inv).producer().unwrap());
+    for graph in [division, g] {
+        assert_fusion_parity(
+            "LayerNormalization(f32)",
+            graph,
+            &[("x", &x_t), ("scale", &s_t), ("bias", &b_t)],
+            "LayerNormalization",
+            2,
+            1e-5,
+        );
+    }
     // FP16 upcast-normalize-downcast LayerNorm (`stash_type=1`)
     {
         let mut g16 = Graph::new();
@@ -656,7 +664,7 @@ fn parity_4d_attention_unmasked_and_masked() {
 #[test]
 fn parity_rotary_neox_full_partial_and_position_ids() {
     // (a) Full NeoX RoPE with Gather(cache, position_ids)
-    {
+    for multiply in [false, true] {
         let mut g = Graph::new();
         g.set_opset_import("", 18);
         let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2, 3, 8]));
@@ -719,14 +727,18 @@ fn parity_rotary_neox_full_partial_and_position_ids() {
         let mut split = Node::new(NodeId(0), "Split", vec![Some(x)], vec![x1, x2]);
         split.attributes.insert("axis".into(), Attribute::Int(-1));
         g.insert_node(split);
-        let minus_one = f32_init(&mut g, "minus_one", &[], &[-1.]);
-        let neg_x2 = op(
-            &mut g,
-            "Mul",
-            &[minus_one, x2],
-            DataType::Float32,
-            &[1, 2, 3, 4],
-        );
+        let neg_x2 = if multiply {
+            let minus_one = f32_init(&mut g, "minus_one", &[], &[-1.]);
+            op(
+                &mut g,
+                "Mul",
+                &[minus_one, x2],
+                DataType::Float32,
+                &[1, 2, 3, 4],
+            )
+        } else {
+            op(&mut g, "Neg", &[x2], DataType::Float32, &[1, 2, 3, 4])
+        };
         let rot = op_attrs(
             &mut g,
             "Concat",
@@ -2264,5 +2276,44 @@ fn parity_private_activation_chains_with_identity_views() {
         g.add_output(y);
         let feed = Tensor::from_f32(&[7], &[-6., -3., -1.5, 0., 1., 3., 6.]).unwrap();
         assert_fusion_parity(target, g, &[("x", &feed)], target, 1, 1e-6);
+    }
+}
+
+#[test]
+fn repeated_cache_coordinates_and_broadcast_masks_remain_compact() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let dt = DataType::Float32;
+    let scores = g.create_named_value("scores", dt, static_shape([2, 4]));
+    let slot = g.create_named_value("slot", DataType::Int64, static_shape([1]));
+    g.set_inputs(vec![scores, slot]);
+    let columns = i64_init(&mut g, "columns", &[0, 1, 2, 3]);
+    let zero = f32_init(&mut g, "pad", &[], &[0.]);
+    let shape = op(&mut g, "Shape", &[scores], DataType::Int64, &[2]);
+    for reversed in [false, true] {
+        let mask = op(&mut g, "Less", &[columns, slot], DataType::Bool, &[4]);
+        let expanded = op(&mut g, "Expand", &[mask, shape], DataType::Bool, &[2, 4]);
+        let operands = if reversed {
+            [expanded, zero, scores]
+        } else {
+            [expanded, scores, zero]
+        };
+        let out = op(&mut g, "Where", &operands, dt, &[2, 4]);
+        g.add_output(out);
+    }
+    let plan = InferenceSession::from_graph(g.clone()).unwrap();
+    assert_eq!(count_std_op(plan.graph(), "Expand"), 0);
+    assert_eq!(count_std_op(plan.graph(), "Less"), 1);
+    let values = Tensor::from_f32(&[2, 4], &[1., -2., 3., -4., 5., -6., 7., 8.]).unwrap();
+    for n in [0, 2, 4] {
+        let limit = Tensor::from_i64(&[1], &[n]).unwrap();
+        assert_fusion_parity(
+            "shared position mask",
+            g.clone(),
+            &[("scores", &values), ("slot", &limit)],
+            "Where",
+            2,
+            0.,
+        );
     }
 }
