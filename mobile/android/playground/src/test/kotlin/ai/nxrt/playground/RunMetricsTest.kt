@@ -5,6 +5,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RunMetricsTest {
+    @Test fun speechFactorIncludesAllStages() {
+        val timing = SpeechTiming(32640, 20_000_000, 190_000_000, 800_000_000, 10_000_000)
+        assertEquals(2.04, timing.audioSeconds, 1e-12)
+        assertEquals(1_020_000_000L, timing.elapsedNs)
+        assertEquals(0.5, timing.realTimeFactor, 1e-12)
+    }
+
     @Test fun warmSeriesExcludesFirstAndUsesNearestRank() {
         val short = WarmLatency(listOf(Long.MAX_VALUE, 4, 2, 3, 1))
         assertEquals(4, short.count)

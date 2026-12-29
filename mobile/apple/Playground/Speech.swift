@@ -14,6 +14,30 @@ private enum SpeechError: LocalizedError {
   }
 }
 
+struct SpeechTiming {
+  let frames: Int64
+  let input, features, recognition, decoding: Duration
+
+  var audioSeconds: Double { Double(frames) / 16_000 }
+  var elapsed: Duration { input + features + recognition + decoding }
+  var realTimeFactor: Double { elapsed / .seconds(audioSeconds) }
+
+  var summary: String {
+    func ms(_ duration: Duration) -> String { String(format: "%.1f", duration / .milliseconds(1)) }
+    let ratio = String(format: "%.3f", realTimeFactor)
+    return """
+    Audio \(Int((audioSeconds * 1000).rounded())) ms · total \(ms(elapsed)) ms · RTF \(ratio)
+    Input and verification \(ms(input)) ms · features \(ms(features)) ms
+    Recognition \(ms(recognition)) ms · decoding \(ms(decoding)) ms
+    """
+  }
+}
+
+private struct Transcript {
+  let text: String
+  let timing: SpeechTiming
+}
+
 private enum Speech {
   static func resource(_ name: String) throws -> URL {
     guard let url = Bundle.main.url(forResource: name, withExtension: nil) else { throw SpeechError.model }
@@ -50,12 +74,19 @@ private enum Speech {
     }
   }
 
-  static func transcribe(_ file: URL, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> String {
+  static func transcribe(_ file: URL, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> Transcript {
+    let start = ContinuousClock.now
     let samples = try waveform(file)
     let path = try pin.open(in: root)
+    let ready = ContinuousClock.now
+    try Task.checkCancellation()
     let features = try await run(resource("nemo_features.onnx.textproto"),
                                  admission: admission, inputs: ["pcm": samples], outputs: ["audio_signal", "length"])
+    let prepared = ContinuousClock.now
+    try Task.checkCancellation()
     let result = try await run(path, admission: admission, inputs: features, outputs: ["logprobs"])
+    let recognized = ContinuousClock.now
+    try Task.checkCancellation()
     let tokens = try String(contentsOf: resource("nemo_tokens.txt"), encoding: .utf8)
       .split(separator: "\n").map { $0.prefix { $0 != " " } }
     guard tokens.count == 1025, tokens.last == "<blk>",
@@ -72,7 +103,11 @@ private enum Speech {
       if best != previous && best != blank { text += tokens[best] }
       previous = best
     }
-    return text.replacingOccurrences(of: "▁", with: " ").trimmingCharacters(in: .whitespaces)
+    let decoded = text.replacingOccurrences(of: "▁", with: " ").trimmingCharacters(in: .whitespaces)
+    let end = ContinuousClock.now
+    return Transcript(text: decoded, timing: SpeechTiming(
+      frames: samples.shape[1], input: ready - start, features: prepared - ready,
+      recognition: recognized - prepared, decoding: end - recognized))
   }
 }
 
@@ -84,7 +119,7 @@ struct SpeechLab: View {
   let admission: HostAdmission
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var picker = false
-  @State private var text: String?
+  @State private var transcript: Transcript?
   @Environment(\.scenePhase) private var phase
 
   var body: some View {
@@ -93,25 +128,28 @@ struct SpeechLab: View {
       Button("Transcribe sample") { predict(nil) }
       Button("Choose WAV") { picker = true }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.wav]) { file in predict(file) }
-      if let text {
-        Text(text.isEmpty ? "No speech detected" : text).textSelection(.enabled)
+      if let transcript {
+        Text(transcript.text.isEmpty ? "No speech detected" : transcript.text).textSelection(.enabled)
           .accessibilityIdentifier("transcript")
+        Text(transcript.timing.summary).monospacedDigit().accessibilityIdentifier("speechTiming")
+        Text("Includes model loading. RTF below 1 means processing took less time than the audio duration.")
+          .font(.footnote)
       }
       DisclosureGroup("Credits") {
         Text((try? String(contentsOf: Speech.resource("Speech-Credits.txt"), encoding: .utf8)) ?? "")
           .font(.footnote).textSelection(.enabled)
       }
     }
-    .onChange(of: phase) { if $0 == .background { text = nil } }
+    .onChange(of: phase) { if $0 == .background { transcript = nil } }
   }
 
   private func predict(_ selection: Result<URL, Error>?) {
-    text = nil
+    transcript = nil
     start {
       let url = try selection?.get() ?? Speech.resource("brother.wav")
       let result = try await Speech.transcribe(url, pin: pin, root: root, admission: admission)
       try Task.checkCancellation()
-      text = result
+      transcript = result
     }
   }
 }

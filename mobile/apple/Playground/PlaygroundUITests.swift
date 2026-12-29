@@ -228,6 +228,11 @@ extension PlaygroundUITests {
     if !transcript.waitForExistence(timeout: 5) { app.swipeUp() }
     XCTAssertTrue(transcript.waitForExistence(timeout: 45), app.debugDescription)
     let text = transcript.label
+    let timing = app.staticTexts["speechTiming"]
+    if !timing.exists { app.swipeUp() }
+    XCTAssertTrue(timing.waitForExistence(timeout: 5))
+    XCTAssertTrue(timing.label.contains("Audio 2040 ms"))
+    XCTAssertTrue(timing.label.contains("RTF"))
     if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
     app.buttons["Delete from Models"].tap()
     XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 8))

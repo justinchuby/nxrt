@@ -16,6 +16,13 @@ final class RunMetricsTests: XCTestCase {
     XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("p95Nanoseconds"))
   }
 
+  func testSpeechFactorIncludesAllStages() {
+    let timing = SpeechTiming(frames: 32_640, input: .milliseconds(20), features: .milliseconds(190),
+                              recognition: .milliseconds(800), decoding: .milliseconds(10))
+    XCTAssertEqual(timing.audioSeconds, 2.04, accuracy: 1e-12)
+    XCTAssertEqual(timing.elapsed, .milliseconds(1020))
+    XCTAssertEqual(timing.realTimeFactor, 0.5, accuracy: 1e-12)
+  }
 
   func testMissingCountersAndEarlierPeak() throws {
     let missing = ProcessMemory(residentBytes: nil, lifetimePeakResidentBytes: nil)
