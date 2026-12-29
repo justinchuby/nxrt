@@ -7818,6 +7818,14 @@ too many visible pages can require a wider table. Keep the complete
 verifier available and use its own inputs. See the
 [sparse and full example](../validation/state-kv/README.md#share-pages-between-sparse-and-full-reads).
 
+The same rule applies across lanes in one read-only batch. Table width
+limits each lane. The physical pool limits the **union** of distinct
+pages. Place shared pages once before checking the pool. If the union
+overflows, compact eligible lanes using their own masks and retry
+placement once if the page count fell. This happens before the first
+write. Upload failures and provider errors propagate immediately.
+See [mix sparse and full reads](../validation/state-kv/README.md#mix-sparse-and-full-reads-in-one-batch).
+
 Keep the source store and history alive separately. Feed each session the
 appropriate pin or ticket. The projection confers no publication rights.
 A dispatch holds the projection through its last synchronous reader.

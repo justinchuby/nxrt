@@ -796,7 +796,7 @@ impl ReplicaRowSession {
                 ..*input
             })
             .collect::<Vec<_>>();
-        pools.upload(&store, layout, &inputs, Some(max_upload_bytes))
+        layout.require_fit(pools.upload(&store, layout, &inputs, Some(max_upload_bytes))?)
     }
 
     /// Read each compiled query group over every borrowed, nonempty history.
@@ -862,7 +862,7 @@ impl ReplicaRowSession {
         };
         let writes = self
             .reader
-            .dispatch(&store, &rows, &self.projection, &mut reads)?;
+            .dispatch(&store, &rows, &mut self.projection, &mut reads)?;
         Ok((reads.outputs, writes))
     }
 
@@ -970,7 +970,7 @@ impl ReplicaRowSession {
         drop(loan);
         let writes =
             self.reader
-                .dispatch(&store, &rows, &self.projection, pending.as_mut_slice())?;
+                .dispatch(&store, &rows, &mut self.projection, pending.as_mut_slice())?;
         Ok((pending, writes))
     }
 
@@ -1055,8 +1055,40 @@ impl Projection {
     // Windows advance monotonically. Collect their page intervals before
     // creating any fork, then merge overlapping or adjacent runs in place.
     fn push(&mut self, reader: &RowReader, row: &BoundKvRows<'_>, index: usize) -> Result<()> {
-        let page = reader.page_size;
-        let capacity = page * reader.layout.blocks_per_sequence;
+        self.project(row, index, reader.page_size, reader.layout, false)
+    }
+
+    // The first placement counted distinct physical pages, including
+    // sharing across lanes. Only try again if at least one page vanished.
+    fn fit_pool(
+        &mut self,
+        rows: &[BoundKvRows<'_>],
+        page: usize,
+        layout: ReplicaLayout,
+    ) -> Result<bool> {
+        let blocks = |spans: &[PageSpan]| {
+            spans
+                .iter()
+                .map(|s| (s.end - s.start).div_ceil(page))
+                .sum::<usize>()
+        };
+        let before = blocks(&self.spans);
+        self.clear();
+        for (index, row) in rows.iter().enumerate() {
+            self.project(row, index, page, layout, true)?;
+        }
+        Ok(blocks(&self.spans) < before)
+    }
+
+    fn project(
+        &mut self,
+        row: &BoundKvRows<'_>,
+        index: usize,
+        page: usize,
+        layout: ReplicaLayout,
+        compact: bool,
+    ) -> Result<()> {
+        let capacity = page * layout.blocks_per_sequence;
         let base = self.spans.len();
         let mut first = row.read_len();
         let mut end = 0;
@@ -1106,11 +1138,21 @@ impl Projection {
         let tail = runs[last];
         let required = tail.offset + (tail.end - tail.start);
         self.spans.truncate(base + last + 1);
-        ensure!(
-            required <= capacity || self.fit_padding(row, base, end, page, capacity),
-            "paged query {index} needs {required} keys from rows {}..{end} in {capacity} replica slots, increase blocks_per_sequence",
-            first.min(end)
-        );
+        if (compact || required > capacity)
+            && let Some(keep) = Self::padding(row)
+        {
+            ensure!(
+                self.fit_padding(&keep[..end], base, page, capacity),
+                "paged query {index} needs more than {} visible pages, increase blocks_per_sequence",
+                layout.blocks_per_sequence
+            );
+        } else {
+            ensure!(
+                required <= capacity,
+                "paged query {index} needs {required} keys from rows {}..{end} in {capacity} replica slots, increase blocks_per_sequence",
+                first.min(end)
+            );
+        }
         self.lanes.push(base..self.spans.len());
         Ok(())
     }
@@ -1118,35 +1160,28 @@ impl Projection {
     // Only inspect mask bytes when the ordinary projection cannot fit.
     // Dropping a column changes distances and query alignment. Every
     // reader must be position independent and exclude the entire page.
-    fn fit_padding(
-        &mut self,
-        row: &BoundKvRows<'_>,
-        base: usize,
-        end: usize,
-        page: usize,
-        capacity: usize,
-    ) -> bool {
+    fn padding<'a>(row: &BoundKvRows<'a>) -> Option<&'a [u8]> {
         let region = row.region();
         if region.appends() || !identical(region.reader_score_sources()) {
-            return false;
+            return None;
         }
-        let mut masks = row.queries().iter().map(|q| match q.score {
-            KvScore::Mask(KvRowMask::Boolean([1, 1, 1, width], keep))
-                if width == row.read_len() && q.options.visibility == Default::default() =>
-            {
-                Some(keep)
+        let mut shared = None;
+        for q in row.queries() {
+            let KvScore::Mask(KvRowMask::Boolean([1, 1, 1, width], keep)) = q.score else {
+                return None;
+            };
+            if width != row.read_len() || q.options.visibility != Default::default() {
+                return None;
             }
-            _ => None,
-        });
-        let Some(Some(keep)) = masks.next() else {
-            return false;
-        };
-        if !masks.all(|mask| mask.is_some()) {
-            return false;
+            shared = Some(keep);
         }
+        shared
+    }
+
+    fn fit_padding(&mut self, keep: &[u8], base: usize, page: usize, capacity: usize) -> bool {
         self.spans.truncate(base);
         let mut offset = 0;
-        for (i, visible) in keep[..end].chunks(page).enumerate() {
+        for (i, visible) in keep.chunks(page).enumerate() {
             if !visible.contains(&1) {
                 continue;
             }
@@ -1183,21 +1218,10 @@ impl RowReader {
         &mut self,
         store: &PagedKvStore,
         rows: &[BoundKvRows<'_>],
-        projection: &Projection,
+        projection: &mut Projection,
         batch: &mut (impl QueryBatch + ?Sized),
     ) -> Result<ReplicaWrites> {
         let session = &mut self.session;
-        // Each query projects its own range of the frozen history. Placement
-        // deduplicates shared pages across queries and independent lineages.
-        // The read graph never consumes write slots or sequence cursors.
-        let inputs = batch
-            .inputs()
-            .zip(projection.keys())
-            .map(|(input, keys)| ReplicaInput {
-                spans: keys.0,
-                ..input
-            })
-            .collect::<Vec<_>>();
         enum Reader<'a> {
             Tensors(&'a mut PagedReplica, Option<&'a mut Tensor>),
             Bindings(&'a mut BoundPools),
@@ -1227,15 +1251,33 @@ impl RowReader {
             }
             Storage::Bindings(pools) => Reader::Bindings(pools),
         };
-        let writes = match &mut program {
-            Reader::Tensors(replica, table) => {
-                replica.upload(&inputs, super::Indices::Table, table.as_deref_mut())?
-            }
-            Reader::Bindings(pools) => {
-                pools.upload(store, self.layout.projection(), &inputs, None)?
+        let layout = self.layout.projection();
+        let mut upload = |projection: &Projection| {
+            let inputs = batch
+                .inputs()
+                .zip(projection.keys())
+                .map(|(input, keys)| ReplicaInput {
+                    spans: keys.0,
+                    ..input
+                })
+                .collect::<Vec<_>>();
+            match &mut program {
+                Reader::Tensors(replica, table) => {
+                    replica.upload(&inputs, super::Indices::Table, table.as_deref_mut())
+                }
+                Reader::Bindings(pools) => pools.upload(store, layout, &inputs, None),
             }
         };
-        drop(inputs);
+        // None is a pre-write capacity refusal. Never retry a transfer,
+        // a provider call or an append under a different visibility rule.
+        let mut writes = upload(projection)?;
+        if writes.is_none()
+            && self.read_counts.is_some()
+            && projection.fit_pool(rows, self.page_size, layout)?
+        {
+            writes = upload(projection)?;
+        }
+        let writes = layout.require_fit(writes)?;
         let readers = rows[0].queries().len();
         for base in 0..self.schedule.runs(readers) {
             batch.ensure_active()?;

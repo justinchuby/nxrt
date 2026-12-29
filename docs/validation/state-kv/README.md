@@ -2981,6 +2981,47 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_output=all --nocache_test_results
 ```
 
+#### Mix sparse and full reads in one batch
+
+When both requests use the same compiled read-only region, give each
+lane its own history, Q and mask. Use a full validity row for the
+unrestricted lane in this example. Keep the real verification mask
+when the verifier has holes. Use separate readers for different graphs.
+
+Here two independent 49-row histories use 16-row pages. Each lane
+needs room for four table entries. The first mask selects keys 1 and 48
+so the batch fits six physical pages. Both the Host and bound CPU
+paths match a reference with eight pages.
+
+```rust
+let layout = ReplicaLayout { batch: 2, queries: 2, blocks: 6, blocks_per_sequence: 4 };
+let mut reader = store.compile_bound_rows(layout, masked_region, builder, 8192, false)?;
+let mut keep = [0; 49];
+keep[1] = 1;
+keep[48] = 1;
+let selected = [("keep", KvRowMask::padding(&keep))];
+let complete = [("keep", KvRowMask::padding(&[1; 49]))];
+let draft = (first.get(), KvRowInputs { rows: &first_q, masks: &selected });
+let verify = (second.get(), KvRowInputs { rows: &second_q, masks: &complete });
+let (outputs, writes) = reader.read(&[draft, verify])?;
+assert_eq!(writes.pages, 6);
+let (swapped, writes) = reader.read(&[verify, draft])?;
+assert_eq!(swapped.contexts[0], outputs.contexts[1]);
+assert_eq!((writes.kv_bytes, writes.cleared_bytes), (0, 0));
+```
+
+Changing the draft to touch a third page requires seven distinct pages.
+Split the batch or increase `blocks` if placement fails. The previous
+replica remains usable after this refusal. When both lanes read one pin,
+the shared pages count once and each mask still controls its own result.
+The model's input mask and compiled table width remain unchanged.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=mixed_reads_fit_ --test_output=all --nocache_test_results
+```
+
 #### Sparse ranges across layers
 
 In the 33-row CPU fixture, the second layer holds two FP32 key and three
