@@ -62,7 +62,7 @@ for platform in iphoneos iphonesimulator; do
     swift=(xcrun --sdk "$platform" swiftc -swift-version 6 -O -target "$target" -sdk "$sdk"
            -Xlinker -dead_strip -Xlinker -S -Xlinker -x
            -I "$native/Headers" -I "$dir" -package-name nxrt)
-    for module in NXRT NXRTGenAI NXRTText NXRTHub; do
+    for module in NXRT NXRTGenAI NXRTText NXRTModelSource NXRTHub; do
         "${swift[@]}" -module-name "$module" -emit-module -emit-library -static \
             -o "$dir/lib$module.a" mobile/apple/Sources/"$module"/*.swift
     done
@@ -72,9 +72,9 @@ for platform in iphoneos iphonesimulator; do
         binary="$dir/$variant"
         flags=(-lNXRT)
         case "$variant" in
-            hub) flags+=(-DCHECK_HUB -lNXRTHub) ;;
+            hub) flags+=(-DCHECK_HUB -lNXRTHub -lNXRTModelSource) ;;
             text) flags+=(-DCHECK_TEXT -lNXRTText) ;;
-            genai) flags+=(-DCHECK_HUB -DCHECK_TEXT -DCHECK_GENAI -lNXRTGenAI -lNXRTText -lNXRTHub) ;;
+            genai) flags+=(-DCHECK_HUB -DCHECK_TEXT -DCHECK_GENAI -lNXRTGenAI -lNXRTText -lNXRTHub -lNXRTModelSource) ;;
         esac
         "${swift[@]}" mobile/apple/consumer/Sources/Check/main.swift \
             -L "$dir" "${flags[@]}" "$native/libnxrt_mobile_capi.a" -framework Accelerate -lc++ -o "$binary"
@@ -107,11 +107,12 @@ if [[ "${2:-}" == --playground ]]; then
     xcodebuild -project mobile/apple/Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
         -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$work/playground" \
         -parallel-testing-enabled NO -only-testing:DriftTests/RunMetricsTests \
+        -only-testing:DriftTests/DownloadTests \
         -only-testing:DriftTests/TensorEditorTests \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testMediaInputs \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testPackagedGraph test | tee "$work/tests.log"
     # An existing library makes the UI test skip to protect the caller's data.
-    for name in testUnavailablePlanIsDistinctFromZero testMixedFeeds testImageInput testMediaInputs testPackagedGraph; do
+    for name in testUnavailablePlanIsDistinctFromZero testResumeOffline testPackageDirectoryHints testMixedFeeds testImageInput testMediaInputs testPackagedGraph; do
         grep -Eq "Test Case .* $name\\]' passed" "$work/tests.log" || {
             echo "$name did not pass. Use an iPhone simulator with an empty Playground library." >&2
             exit 1

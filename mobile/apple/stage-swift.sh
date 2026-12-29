@@ -26,6 +26,8 @@ if [[ $suffix == -genai ]]; then
 fi
 cp ../catalog/{mnist.json,mobilenet_input.onnx.textproto} "$work/sdk/catalog/"
 cp -R Package.swift Sources Tests "$work/sdk/apple/"
+mkdir "$work/sdk/apple/HuggingFace"
+cp -R HuggingFace/{Package.swift,Package.resolved,Sources,Tests} "$work/sdk/apple/HuggingFace/"
 cp -R Artifacts/CNXRT.xcframework "$work/sdk/apple/Artifacts/"
 (
     cd "$work"

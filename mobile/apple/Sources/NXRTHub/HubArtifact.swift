@@ -69,12 +69,23 @@ public struct HubSnapshot: Sendable {
   private let listing: Data
   private let maxFiles: Int
 
-  public static func search(_ query: String) async throws -> [HubModel] {
+  /// Validate user input before sending it to a catalog adapter.
+  public static func searchURL(_ query: String) throws -> URL {
     guard !query.utf8.contains(0) else { throw HubError("Remove NUL bytes from the search query.") }
     let address = try result { nxrt_hub_search_url(query, $0) }
     guard let url = URL(string: address) else { throw HubError("Invalid Hub search URL.") }
+    return url
+  }
+
+  public static func search(_ query: String) async throws -> [HubModel] {
+    let url = try searchURL(query)
     var data = Data()
     try await read(url, maxBytes: 256 * 1024) { data.append($0) }
+    return try searchResults(data)
+  }
+
+  /// Admit at most twelve Hub hits through the same checks as native search.
+  public static func searchResults(_ data: Data) throws -> [HubModel] {
     let text = try data.withUnsafeBytes { raw in
       try result { nxrt_hub_search_results(raw.bindMemory(to: UInt8.self).baseAddress, raw.count, $0) }
     }

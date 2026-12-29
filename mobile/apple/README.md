@@ -105,6 +105,44 @@ let text = try tokenizer.decode(ids, skipSpecialTokens: false)
 IDs are Int64. Decode the accumulated sequence when a single token can end
 inside a UTF-8 character. The tokenizer handle is released on deinitialization.
 
+## Choose a model source
+
+Link `NXRTModelSource` for a Foundation-only file interface. Pass a
+`LocalFileSource(pickedURL)`, a pinned `HubArtifact` from `NXRTHub`, or your
+own `ModelSource` to the same importer. A source stages one file. The caller
+creates a private, empty directory per import, validates the result, publishes
+the complete model atomically and removes staging on failure or cancellation.
+Treat `filename` as a label. Keep multi-file manifests, consent and library
+eviction in the store.
+
+For Playground's public search and cache reuse, add the local Swift package
+`sdk/apple/HuggingFace` alongside `sdk/apple` and link `NXRTHuggingFace`.
+Only the optional package resolves [swift-huggingface](https://github.com/huggingface/swift-huggingface).
+Use Swift 6.2 or newer with the included pins.
+
+```swift
+import Foundation
+import NXRTModelSource
+import NXRTHub
+import NXRTHuggingFace
+
+func stageOffline(savedDescriptor: Data, in staging: URL) async throws -> URL {
+  let policy = StagingPolicy(maxBytes: 1_000_000)
+  let pin = try HubArtifact(descriptor: savedDescriptor, maxBytes: policy.maxBytes)
+  let source: any ModelSource = HuggingFaceSource(pin, access: .cacheOnly)
+  return try await source.stage(in: staging, policy: policy)
+}
+```
+
+`HuggingFaceCatalog.search("mnist")` uses anonymous SDK search. Resolve the
+selected revision with `HubSnapshot.browse` to retain LFS SHA-256 metadata.
+`HuggingFaceSource` reads the official Hub cache at that exact commit and
+verifies the installed copy. An invalid hit fails. A miss fails offline with
+`.cacheOnly` or uses NXRT's bounded download with the default
+`.cacheThenNetwork`. Supply a private `partials` directory for resume.
+Downloads populate the NXRT store only. Reopen an installed file with
+`pin.open(in:)` without consulting either the network or the Hub cache.
+
 ## Optional public Hub files
 
 Link the NXRTHub product for explicit downloads. The base NXRT Swift module

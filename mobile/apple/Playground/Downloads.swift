@@ -1,6 +1,8 @@
 import CryptoKit
 import Foundation
 import NXRTHub
+import NXRTModelSource
+import NXRTHuggingFace
 
 /// One durable staging directory per immutable Hub URL. Only the final rename
 /// exposes it to the offline library. All windows share the writer guard.
@@ -111,7 +113,9 @@ actor Downloads {
         root.removeCachedResourceValue(forKey: .volumeAvailableCapacityKey)
         let free = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
         let base = completed
-        try await file.download(to: root, availableBytes: free.flatMap { UInt64(exactly: $0) }) { received, _ in
+        let source: any ModelSource = HuggingFaceSource(file)
+        let policy = StagingPolicy(maxBytes: file.bytes, availableBytes: free.flatMap { UInt64(exactly: $0) })
+        _ = try await source.stage(in: root, policy: policy) { received, _ in
           progress?.completedUnitCount = base + Int64(received)
         }
       }
@@ -119,6 +123,10 @@ actor Downloads {
       progress?.completedUnitCount = completed
     }
     try Task.checkCancellation()
+    // An official cache hit can satisfy a previously interrupted transfer.
+    // Never publish leftover partials with the verified installation.
+    let partials = root.appendingPathComponent(".transfers")
+    if fm.fileExists(atPath: partials.path) { try fm.removeItem(at: partials) }
     try files[0].descriptor.write(to: root.appendingPathComponent("hub.json"), options: .atomic)
     try fm.moveItem(at: root, to: destination)
     try? fm.removeItem(at: destination.appendingPathComponent(record))
