@@ -452,26 +452,20 @@ domain alone is insufficient. Persistent roots retain their allocation owner
 so verification siblings can fund their headers independently.
 A complete Host claim alone says nothing about which projections ran on the Neural Engine.
 
-Once ordered placement chooses the terminal whole fallback, an eligible
-provider can compile a closed Host root before trying ordinary execution.
-The configured fallback remains the session's allocation provider. Only a
-clean decline permits ordinary execution; a compile failure surfaces without
-reopening placement.
-If ordinary preparation also declines, a compile-only fallback may supply a
-complete cover of its own regions. It does not reopen mixed placement or
-change the allocation owner.
-When both the requested providers and the configured fallback are compile-only,
-an eligible governed Device can retry with its exact Host context before
-whole fallback without running legacy per-node discovery. This applies to
-unprepared custom-domain source as well as standard source. For known-rank
-symbolic tensors, a compile-only Host fallback still tries the whole graph
-first. Only a clean preparation decline permits a governed Device retry
-with proved fixed cuts. If no Device cover is available before compilation,
-the terminal fallback may still provide its own complete closed Host cover.
-A failure building an accepted cover is terminal. If neither cover is
-admitted, the original decline is returned. Other unsupported geometry
-keeps the whole-fallback path.
-`governed_rocm_recovers_private_symbols_after_whole_host_fallback_declines`
+An eligible terminal Host fallback can supply a closed root or a complete
+cover of its own regions. The configured provider remains the allocation
+owner. A selected compile failure is terminal. If neither option is
+available, ordinary preparation can still own the full graph, without
+reopening mixed placement.
+
+When the requested providers and the configured fallback are compile-only,
+an eligible governed Device can first offer a cut with its exact Host
+context. This includes unprepared custom-domain source and known-rank
+symbolic tensors whose dynamic dimensions stay private to a region. The
+session checks the requested Device before the terminal Host, just as for
+static tensors. The Device cannot claim an unproved boundary. Other
+unsupported geometry keeps the whole-fallback path.
+`governed_rocm_uses_fixed_cuts_before_terminal_host_preparation`
 exercises this path with the configured fallback in the final Host slot.
 Ordered Device/Host recovery keeps both original provider slots and requires
 mixed placement. A private Host compiler joins the same weight group before
@@ -546,24 +540,20 @@ With mixed placement disabled, the ordered retry can still select multiple
 closed offers from one compile-only Host provider. The same cumulative
 expansion proof is reused across provider trials on that source, but offers
 from different providers never combine.
-A sole compile-only Host provider with no configured fallback can also
-retry its original flat source after a clean whole-provider decline,
-including unprepared custom-domain graphs and graphs with audited live calls.
-This works with or without mixed placement when no earlier Host cover search
-ran. An exclusive provider may
-use a complete cover of its own regions, but never enters mixed discovery.
-A successful ordinary program still wins; a failed accepted compile does not retry.
-For eligible unprepared graphs without live calls, a sole compile-only Host
-accelerator without a configured or provider-selected fallback checks the
-source expansion limit without constructing an implicit CPU for placement.
-That CPU cannot form a split on its own.
-With mixed placement enabled, a caller-configured CPU can complete an
-eligible graph's closed Host cover after a compile-only primary declines
-whole preparation. On flat source without live calls a non-CPU Host
-compiler can also use a caller-configured CPU. If only the CPU requires
-closed offers, whole preparation still runs first. When both support
-standalone execution, the pair uses the same region search and cost
-checks as a provider-selected pair before standalone discovery.
+A sole compile-only Host provider with no configured fallback can offer
+a complete cover directly on the original source, including custom domains
+and audited live calls. This works with or without mixed placement. An
+exclusive provider may supply only its own regions. On eligible flat
+sources without live calls, the session checks the source expansion limit
+without constructing an implicit CPU for placement.
+
+With mixed placement enabled and an explicit CPU fallback, an eligible
+compile-only primary can offer a prefix and the CPU can complete it. On
+flat sources without live calls the same applies to a Host accelerator with
+standalone kernels and a compile-only CPU. If either provider requires
+closed regions, selection uses the ordered Host search before ordinary
+preparation. If both allow standalone execution, selection uses the same
+region search and cost checks as a provider-selected pair.
 Neither path overrides a provider-selected fallback or authorizes
 the CPU to take the whole graph.
 
@@ -586,8 +576,8 @@ the Host allocation owner must use that prepared resource scope. An
 incompatible selected provider fails before any region compiles.
 On flat graphs with live model-local calls, closed discovery audits the
 cumulative portable expansion and keeps the original call in placement.
-Any existing legacy legalization checks still run before this retry.
-For private control-flow bodies the retry requires one exact whole offer.
+An explicit Host pair reuses the expansion audit during discovery.
+Private control-flow bodies require one exact whole offer.
 This includes standard operators and calls to visible model-local functions.
 The planner checks the total expansion cost across branches against the
 session limits before querying offers. Ordered candidates share that check.

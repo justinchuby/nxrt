@@ -657,7 +657,7 @@ fn governed_rocm_retries_ordered_cover_with_private_symbols()
 
 #[test]
 #[ignore = "requires ROCm, mixed placement, and the AMD GPU plugin cdylib built in the same Cargo profile"]
-fn governed_rocm_recovers_private_symbols_after_whole_host_fallback_declines()
+fn governed_rocm_uses_fixed_cuts_before_terminal_host_preparation()
 -> Result<(), Box<dyn std::error::Error>> {
     check_governed_rocm_ordered_private_symbols(true)
 }

@@ -511,45 +511,6 @@ fn allows_host_region_selection(mode: BuildPlacement, selected: &BuildEnvironmen
     !mode.require_cuda && !mode.preserve_single_opset && selected.node_state_scope.is_none()
 }
 
-/// Only a clean provider decline can start a new search. Once preparation
-/// succeeds, all later failures belong to the selected plan.
-pub(super) fn probe_ordinary_host_candidate(
-    graph: &Arc<Graph>,
-    weights: &Arc<WeightStore>,
-    provider: &Arc<dyn ExecutionProvider>,
-    mode: BuildPlacement,
-    selected: &BuildEnvironment,
-    fallback: Option<&Arc<dyn ExecutionProvider>>,
-) -> Result<ControlFlow<SessionPlan, SessionError>> {
-    // Let ordinary preparation mutate a private copy without changing the
-    // original coordinates needed for closed Host offers.
-    let ordinary = build_selected_for_session_with_failure_phase(
-        graph.as_ref().clone(),
-        Arc::clone(weights),
-        Arc::clone(provider),
-        mode,
-        BuildEnvironment {
-            load_limits: selected.load_limits,
-            node_state_scope: selected.node_state_scope.clone(),
-            fallback_ep: fallback.cloned(),
-            execution_resources: selected.execution_resources.clone(),
-            model_path: selected.model_path.clone(),
-            shared_weights: selected.shared_weights.clone(),
-        },
-    );
-    let decline = match ordinary {
-        Ok(executor) => return Ok(ControlFlow::Break(SessionPlan::direct(executor))),
-        Err(SelectedBuildFailure::ProviderPreparation(error)) => SessionError::from(error),
-        Err(failure) => return Err(failure.into_error().into()),
-    };
-    match &decline {
-        SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
-            ..
-        }) => Ok(ControlFlow::Continue(decline)),
-        _ => Err(decline),
-    }
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "Host cover construction retains the caller's preparation and original fallback"
@@ -713,7 +674,7 @@ pub(super) fn prepare_for_placement(
     Ok(prepare_execution(graph)?)
 }
 
-fn can_recover_sole_host(
+fn can_plan_single_host(
     graph: &Graph,
     ep: &dyn ExecutionProvider,
     mode: BuildPlacement,
@@ -732,106 +693,65 @@ fn can_recover_sole_host(
         }
 }
 
-fn build_sole_host_with_recovery(
-    graph: &Arc<Graph>,
-    weights: &Arc<WeightStore>,
-    slot: ProviderPlacement,
-    mode: BuildPlacement,
-    selected: &BuildEnvironment,
-) -> Result<SessionPlan> {
-    let decline = match probe_ordinary_host_candidate(
-        graph,
-        weights,
-        &slot.provider,
-        mode,
-        selected,
-        None,
-    )? {
-        ControlFlow::Break(plan) => return Ok(plan),
-        ControlFlow::Continue(decline) => decline,
-    };
-    recover_sole_host_cover(graph, weights, slot, mode, selected, decline)
-}
-
 fn build_explicit_host_pair(
-    graph: &Arc<Graph>,
-    weights: &Arc<WeightStore>,
+    graph: Arc<Graph>,
+    weights: Arc<WeightStore>,
     provider: Arc<dyn ExecutionProvider>,
     fallback: Arc<dyn ExecutionProvider>,
     mode: BuildPlacement,
     mut selected: BuildEnvironment,
     has_live_functions: bool,
 ) -> Result<SessionPlan> {
-    if !has_live_functions
-        && provider.device_type() != DeviceType::Cpu
-        && crate::hetero::validate_execution_subset(graph).is_ok()
-    {
-        // Legacy mixed discovery checked the source before the whole build.
-        nxrt_loader::function_inline::IrFunctionExpansionBudget::new(&selected.load_limits)
-            .graph(graph, 0)?;
-    }
-    let decline = match probe_ordinary_host_candidate(
-        graph,
-        weights,
-        &provider,
-        mode,
-        &selected,
-        Some(&fallback),
-    )? {
-        ControlFlow::Break(plan) => return Ok(plan),
-        ControlFlow::Continue(decline) => decline,
+    // Reuse the source audit during discovery. No graph needs to be
+    // legalized for standalone kernels to enforce accelerator input limits.
+    let check_limits = provider.device_type() != DeviceType::Cpu
+        && crate::hetero::validate_execution_subset(&graph).is_ok();
+    let audit = if check_limits && has_live_functions {
+        crate::hetero::validate_portable_host_calls(&graph, &selected.load_limits)?;
+        std::cell::OnceCell::from(true)
+    } else {
+        if check_limits {
+            nxrt_loader::function_inline::IrFunctionExpansionBudget::new(&selected.load_limits)
+                .graph(&graph, 0)?;
+        }
+        std::cell::OnceCell::new()
     };
     selected.execution_resources = crate::executor::bind_execution_resources(
         provider.as_ref(),
-        weights,
+        &weights,
         selected.execution_resources.as_ref(),
     )?;
     let slots = [
         ProviderPlacement {
             ep: EpId(0),
-            provider,
+            provider: provider.clone(),
         },
         ProviderPlacement {
             ep: EpId(1),
             provider: fallback.clone(),
         },
     ];
-    try_build_ordered_host_cover(
-        graph,
-        weights,
+    if let ControlFlow::Break(plan) = try_build_ordered_host_cover(
+        &graph,
+        &weights,
         &slots,
         &fallback,
         mode.preparation,
         mode.log_growing_symbols,
         &selected,
         false,
-        &std::cell::OnceCell::new(),
-    )?
-    .break_value()
-    .ok_or(decline)
-}
-
-pub(super) fn recover_sole_host_cover(
-    graph: &Arc<Graph>,
-    weights: &Arc<WeightStore>,
-    slot: ProviderPlacement,
-    mode: BuildPlacement,
-    selected: &BuildEnvironment,
-    decline: SessionError,
-) -> Result<SessionPlan> {
-    if !can_recover_sole_host(graph, slot.provider.as_ref(), mode, selected) {
-        return Err(decline);
+        &audit,
+    )? {
+        return Ok(plan);
     }
-    tracing::trace!(%decline, "trying a complete Host cover after the sole compiler declined");
-    try_build_homogeneous_host_cover(
-        graph,
+    build_selected_for_session(
+        Arc::unwrap_or_clone(graph),
         weights,
-        slot,
+        provider,
         mode,
         selected,
-        HomogeneousHostSearch::PreferWhole(&std::cell::OnceCell::new()),
-    )?
-    .ok_or(decline)
+    )
+    .map(SessionPlan::direct)
 }
 
 pub(super) fn build_terminal_candidate(
@@ -840,19 +760,19 @@ pub(super) fn build_terminal_candidate(
     slot: ProviderPlacement,
     environment: SessionBuildEnvironment,
 ) -> Result<SessionPlan> {
-    if can_recover_sole_host(
+    if can_plan_single_host(
         &graph,
         slot.provider.as_ref(),
         environment.placement_mode,
         &environment.selected,
-    ) {
-        return build_sole_host_with_recovery(
-            &graph,
-            &weights,
-            slot,
-            environment.placement_mode,
-            &environment.selected,
-        );
+    ) && let Some(plan) = try_build_ordered_homogeneous_host_cover(
+        &graph,
+        &weights,
+        [slot.clone()],
+        environment.placement_mode,
+        &environment.selected,
+    )? {
+        return Ok(plan);
     }
     build_whole_candidate(graph, weights, slot.provider, environment, None)
 }
@@ -865,15 +785,14 @@ pub(super) fn build_with_placement(
 ) -> Result<SessionPlan> {
     prepare_for_placement(&mut graph, environment.selected.fallback_ep.as_ref())?;
     let exclusive = ep.requires_exclusive_graph_claim();
-    let exclusive_host_recovery = exclusive
-        && can_recover_sole_host(
-            &graph,
-            ep.as_ref(),
-            environment.placement_mode,
-            &environment.selected,
-        );
+    let single_host = can_plan_single_host(
+        &graph,
+        ep.as_ref(),
+        environment.placement_mode,
+        &environment.selected,
+    );
     if matches!(environment.placement_mode.selection, Selection::Assigned(_))
-        || (exclusive && !exclusive_host_recovery)
+        || (exclusive && !single_host)
     {
         return build_whole_candidate(Arc::new(graph), weights, ep, environment, None);
     }
@@ -901,22 +820,13 @@ pub(super) fn build_with_placement(
         automatic_host_fallback(&graph, &ep, &environment)
     };
     let (host_fallback, no_declared_fallback) = match host_fallback {
-        Some(AutomaticHostFallback::WholeFirst {
+        Some(AutomaticHostFallback::Ordered {
             cpu,
             has_live_functions,
         }) => {
-            if has_live_functions {
-                // Keep legacy legalization and its diagnostics ahead of this
-                // retry where they already applied. Closed discovery still
-                // uses the unmodified source and audits portable expansion.
-                if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment, None, false)?
-                {
-                    return Ok(exec);
-                }
-            }
             return build_explicit_host_pair(
-                &graph,
-                &weights,
+                graph,
+                weights,
                 ep,
                 cpu,
                 environment.placement_mode,
@@ -928,7 +838,7 @@ pub(super) fn build_with_placement(
         Some(AutomaticHostFallback::NoDeclaredFallback) => (None, true),
         None => (None, false),
     };
-    let may_retry_host_cover = !homogeneous_host_discovery_attempted && host_fallback.is_none();
+    let may_plan_host_cover = !homogeneous_host_discovery_attempted && host_fallback.is_none();
     if !exclusive
         && let Some(exec) = try_build(
             &graph,
@@ -948,20 +858,20 @@ pub(super) fn build_with_placement(
         placement_mode,
         selected,
     } = environment;
-    if may_retry_host_cover
-        && (exclusive_host_recovery
-            || can_recover_sole_host(&graph, ep.as_ref(), placement_mode, &selected))
-    {
-        return build_sole_host_with_recovery(
+    if single_host
+        && may_plan_host_cover
+        && let Some(plan) = try_build_ordered_homogeneous_host_cover(
             &graph,
             &weights,
-            ProviderPlacement {
+            [ProviderPlacement {
                 ep: EpId(0),
-                provider: ep,
-            },
+                provider: ep.clone(),
+            }],
             placement_mode,
             &selected,
-        );
+        )?
+    {
+        return Ok(plan);
     }
     build_selected_for_session(
         Arc::unwrap_or_clone(graph),
@@ -1345,7 +1255,7 @@ struct HostPair {
 enum AutomaticHostFallback {
     NoDeclaredFallback,
     Regions(HostPair),
-    WholeFirst {
+    Ordered {
         cpu: Arc<dyn ExecutionProvider>,
         has_live_functions: bool,
     },
@@ -1406,14 +1316,14 @@ fn automatic_host_fallback(
         return None;
     }
     // A closed primary or completion cannot form an ordinary split.
-    // Preserve its whole-provider preparation priority. A standalone CPU
+    // Select whole claims and their completion in order. A standalone CPU
     // primary can still move the graph directly into its executor.
     let closed_primary = ep.independent_regions().is_none();
     if !closed_primary && (has_live_functions || ep.device_type() == DeviceType::Cpu) {
         return None;
     }
     if closed_primary || crate::placement::compile_only_host_compiler(cpu.as_ref()) {
-        return Some(AutomaticHostFallback::WholeFirst {
+        return Some(AutomaticHostFallback::Ordered {
             cpu: cpu.clone(),
             has_live_functions,
         });

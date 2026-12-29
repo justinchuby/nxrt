@@ -949,39 +949,11 @@ fn build_ordered_with_policy(
                                 && known_rank_tensors()
                                 && crate::placement::compile_only_host_compiler(cpu.as_ref()) =>
                         {
-                            // A working whole fallback still wins for symbolic
-                            // sources. Only its preparation can authorize retry.
-                            if let Some(exec) = probe_host_root(&graph, &weights, &cpu, &selected)?
-                            {
-                                return Ok(exec);
-                            }
-                            let decline = match mixed::probe_ordinary_host_candidate(
-                                &graph,
-                                &weights,
-                                &cpu,
-                                whole(Selection::Automatic),
-                                &selected,
-                                None,
-                            )? {
-                                ControlFlow::Break(plan) => return Ok(plan),
-                                ControlFlow::Continue(decline) => decline,
-                            };
+                            // A symbolic interior precludes an extracted split. Try
+                            // the requested Device cuts before the terminal Host.
                             if let Some(exec) = try_device_cover(false)? {
                                 return Ok(exec);
                             }
-                            let mut selected = selected;
-                            selected.fallback_ep = None;
-                            return mixed::recover_sole_host_cover(
-                                &graph,
-                                &weights,
-                                ProviderPlacement {
-                                    ep: terminal_slot,
-                                    provider: cpu,
-                                },
-                                whole(Selection::Automatic),
-                                &selected,
-                                decline,
-                            );
                         }
                         Ok(Some(placement_summary)) => {
                             tracing::trace!(%placement_summary, "keeping the configured whole fallback without an eligible ordered Device retry");
