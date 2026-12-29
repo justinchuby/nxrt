@@ -606,7 +606,8 @@ Run from the repository root.
   Set `ANDROID_SERIAL` to the emulator, with Wi-Fi and cellular data initially on
   and airplane mode off. Run `mobile/android/check-recovery.sh`. The first
   instrumentation process intentionally dies. The next checks the pinned
-  descriptor and the first reported byte offset against the partial on disk.
+  descriptor and the first source byte offset against the partial on disk.
+  Progress is captured before the UI can coalesce updates.
   Look for `fullRestart=false` to confirm range reuse. A full HTTP 200 restarts
   safely. The script temporarily disables both connections, checks for no
   default network before and after a cold transcription, deletes the test
@@ -614,13 +615,18 @@ Run from the repository root.
 - **iOS** Boot the simulator, set `IOS_SIMULATOR_ID` to its UUID and run
   `mobile/apple/check-recovery.py`. The host observes the partial file,
   terminates Playground via CoreSimulator, and checks that no installation
-  was published. The UI test resumes the transfer, relaunches, transcribes
-  the bundled audio and deletes the model. The simulator keeps its network
-  connection. This checks cold reopening and does not prove offline operation
-  or that the server honored Range.
+  was published. The script compares the saved pin with the catalog and
+  checks the accepted offset against the retained length. HTTP 206 means
+  range reuse. HTTP 200 means the server required a full restart. The UI
+  test resumes the transfer, relaunches, transcribes the bundled audio and
+  deletes the model. On this final launch the recovery build fails on any
+  NXRTHub network request or swift-huggingface catalog search. The simulator
+  retains network connectivity, so this checks those specific transports only.
 
-Both expect the transcript `where is my brother now`. If a run fails, use
-Models to inspect the unfinished download or installed test model before retrying.
+Both checks require the transcript `where is my brother now` and verify
+that deletion leaves no staged or installed model in the test library.
+If a run fails, use Models to inspect the unfinished download or installed
+test model before retrying.
 
 ## Read prepared model ports
 

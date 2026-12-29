@@ -1,6 +1,8 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.ModelSource
+import ai.nxrt.StagingPolicy
 import android.os.Bundle
 import android.os.Process
 import androidx.test.platform.app.InstrumentationRegistry
@@ -35,13 +37,24 @@ class RecoveryTest {
         check(offset in 1048576L until pin.bytes)
         var first = true
         var restarted = false
-        val result = downloads.install(saved, emptyList()) { done, total ->
-            check(total == pin.bytes)
-            if (first) check(done == offset)
-            first = false
-            if (done < offset) restarted = true
+        // The UI relay starts at zero and coalesces updates. Observe the
+        // real transfer before the relay so a 200 restart cannot be lost.
+        val monitored = Downloads(root) { artifact ->
+            object : ModelSource by artifact {
+                override fun stage(directory: File, policy: StagingPolicy, progress: (Long, Long?) -> Unit,
+                                   checkCancelled: () -> Unit): File =
+                    artifact.stage(directory, policy, { done, total ->
+                        check(total == pin.bytes)
+                        if (first) check(done == offset)
+                        first = false
+                        if (done < offset) restarted = true
+                        progress(done, total)
+                    }, checkCancelled)
+            }
         }
+        val result = monitored.install(saved, emptyList()) { _, _ -> }
         check(!first && downloads.list().isEmpty())
+        check(!File(result, ".transfers").exists() && !File(result, "download.json").exists())
         check(pin.open(result).length() == pin.bytes)
         File(result, "recovery-test").writeText(run)
         InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {

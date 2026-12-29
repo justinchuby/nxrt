@@ -50,3 +50,8 @@ offline
 result=$(phase offline PlaygroundTest#recoveredSpeech)
 verify "$result"
 offline
+files=$(adb shell run-as "$app" ls -a no_backup)
+if grep -Eq '^(ModelLab|HubDownload-)' <<<"$files"; then
+    echo "Recovery left installed or staged models after deletion." >&2
+    exit 1
+fi

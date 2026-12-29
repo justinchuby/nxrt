@@ -237,6 +237,7 @@ extension PlaygroundUITests {
     XCTAssertTrue(sample.waitForExistence(timeout: 10), app.debugDescription)
     #if TEST_HUB_RECOVERY
     app.terminate()
+    app.launchEnvironment["NXRT_RECOVERY_OFFLINE"] = "1"
     app.launch()
     app.tabBars.buttons["Models"].tap()
     XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 10), app.debugDescription)
