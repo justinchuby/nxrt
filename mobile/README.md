@@ -112,19 +112,28 @@ resolve external data or load a package automatically.
 
 ### Pause and resume
 
-In **Models**, choose **Pause** during transfer. Start the same download again
-to reuse its partial file, including after relaunch if the OS kept the cache.
-After relaunch, a manually selected Hub file needs the same pinned revision.
-The apps never restart downloads in the background. Progress counts received
-bytes. Wait for the offline entry before using the model.
+In **Models**, choose **Pause** during a Hub download. After relaunch,
+**Unfinished downloads** shows the original pinned URL, file count and total
+bytes. **Resume download** uses the saved revision even if the repository's
+default branch moved. **Discard download** frees the staged files without
+touching installed models. An unreadable plan can only be discarded. No
+download restarts automatically.
+
+The Playground keeps the selection, partial bytes and completed files in an
+app-private directory excluded from backup. Retry verifies each completed
+file (including the TinyStories model before fetching a missing tokenizer).
+Only the final directory rename makes the model available in the offline
+library. For external ONNX weights, reopen the installed graph and repeat
+**Check Hub weights** and **Install weights** to reuse verified files.
+Progress counts received bytes. Wait for the offline entry before using the model.
 
 The SDK defaults to a private `.transfers` directory under the installation
 root. Pass a stable private cache when the install directory is temporary.
 Use the same descriptor and cache on retry. The cache key includes the
 SHA-256, length and extension. One writer can hold a file at a time. A second
 writer fails with a retryable lock diagnostic. Pause takes effect between
-network reads, before the final synchronous verification. An interrupted
-multi-file install can redownload previously completed companions.
+network reads, before the final synchronous verification. For multi-file installs, retain the staging directory and call `open`
+before fetching a previously completed companion.
 
 A 206 response must match the exact remaining interval. A full 200 response
 restarts the file at zero. A complete cached file goes straight to verification.

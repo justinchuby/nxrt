@@ -1,5 +1,10 @@
 package ai.nxrt.playground
 
+import ai.nxrt.HubArtifact
+import java.io.File
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
@@ -195,6 +200,43 @@ class PlaygroundTest {
             ui.onNodeWithTag("generation-output").assertTextEquals("reply")
         }
         removeExample(add)
+    }
+
+    @Test fun resumePackageAfterRecreation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = context.noBackupFilesDir
+        val downloads = Downloads(directory)
+        assumeTrue(downloads.list().isEmpty() && directory.listFiles()?.none { it.name.startsWith("ModelLab") } == true)
+        val payload = context.assets.open("external.nxrtpackage").use { it.readBytes() }
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }
+        val pin = HubArtifact(
+            """{"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"external.nxrtpackage",
+               "sha256":"$digest","bytes":${payload.size}}""",
+            limit,
+        )
+        runBlocking {
+            launch {
+                cancel()
+                downloads.install(pin, emptyList()) { _, _ -> }
+            }.join()
+        }
+        val cache = File(downloads.list().single().root, ".transfers")
+        check(cache.mkdir())
+        val part = File(cache, pin.file(cache).name + ".${pin.bytes}.part")
+        part.writeBytes(payload)
+        ui.activityRule.scenario.recreate()
+        ui.onNodeWithText("Models").performClick()
+        waitForText("Resume download")
+        ui.onNodeWithText("Resume download").performScrollTo().performClick()
+        waitForText("Inspect model")
+        ui.onNodeWithText("Unfinished downloads").assertDoesNotExist()
+        ui.onNodeWithText("Inspect model").performScrollTo().performClick()
+        waitForText("Package default graph · weights checked at load")
+        ui.onNodeWithText("Run locally").performScrollTo().performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Y · [1] · 4 bytes\n2.0", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        removeExample("Add bundled .nxrtpackage")
     }
 
     @Test fun packagedGraph() {
