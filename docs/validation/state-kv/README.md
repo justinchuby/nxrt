@@ -1937,7 +1937,8 @@ completed invocation from the caller's decision to publish it.
 |Memory wait|A peer commits first. The original version cannot acquire a new writer.|
 |Cancel at layer 20 of 32|Pin and fork during the partial append. Cancel from another thread and admit a new writer. The first forward finishes its remaining 12 layers privately. Its second token never starts. Compare all retried K/V layers with the uninterrupted branch. Late cancellation observes the published version.|
 |Pinned destination|Hold a reader through fixed-bank reuse. Diverge using private storage and leave the pinned version intact.|
-|Lost response|Recover the committed result from an in-memory receipt after another commit and teardown. This provides no process-crash durability.|
+|Lost response|Recover the committed result from an in-memory receipt after another commit and teardown. Reject delayed acknowledgements across identical aborts.|
+|Lost process|[Reopen](../../../crates/nxrt-engine/tests/state_kv_pages/layers/receipts/restart.rs) after outstanding issuance or between intent, effect, result and acknowledgement. The caller reconciles against a mock service. No storage durability claim.|
 |Delayed tool result|Reject the old version even after slot reuse.|
 |Cancel after sampling|Accept two of four candidates. Retry and compare with uninterrupted generation.|
 |Fixed output preservation|Refuse 63 B for 32 B of output plus a 32 B input bridge before readback. Refuse insufficient backing for the second output. Inject failure after writing one output, cancel after completion, discard a pending submission and fail a standby. Check old handles and bytes, then retry both fixed and Host writer publication.|

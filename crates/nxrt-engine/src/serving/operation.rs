@@ -41,13 +41,9 @@ pub enum OperationError {
     )]
     Full,
     #[error(
-        "operation {0} is still pending. Wait for publication or cancel the original writer before retiring its response"
+        "operation {0} has a different attempt. Recover the current receipt before retiring the result"
     )]
-    Pending(u64),
-    #[error(
-        "operation {0} has a different outcome. Recover its current receipt before retiring the result"
-    )]
-    WrongOutcome(u64),
+    WrongAttempt(u64),
     #[error(
         "the attempt already resolved. Stage the result before publication and recover the original receipt"
     )]
@@ -56,11 +52,17 @@ pub enum OperationError {
     State(#[from] StateConflict),
 }
 
+/// Evidence returned only after observing a terminal outcome. The receipt
+/// retains no result, model data or cancellation rights.
+#[derive(Clone, Debug)]
+pub struct OperationReceipt(WriteReceipt);
+
 /// A publication receipt says nothing about delivery to an external sink.
 pub enum OperationOutcome<R> {
     Pending,
-    Aborted,
+    Aborted(OperationReceipt),
     Committed {
+        receipt: OperationReceipt,
         version: StateVersion,
         /// Missing if the caller committed without staging a result.
         /// Recover separately or surface uncertainty. Never resample.
@@ -107,11 +109,24 @@ pub struct OperationWindow<R> {
 }
 
 impl<R> OperationWindow<R> {
+    /// Open a fresh scope. After process loss use `resume_after` with the
+    /// recorded issuance bound, or reject requests from the old scope.
     pub fn new(limit: NonZeroUsize) -> Self {
         Self {
             limit,
             latest: None,
             records: BTreeMap::new(),
+        }
+    }
+
+    /// Start a replacement window after losing the in-process receipts.
+    /// Supply the highest operation number durably issued in this scope,
+    /// including outstanding intents. Earlier numbers remain uncertain
+    /// even if the restored state has the expected contents.
+    pub fn resume_after(limit: NonZeroUsize, issued_through: u64) -> Self {
+        Self {
+            latest: Some(issued_through),
+            ..Self::new(limit)
         }
     }
 
@@ -154,8 +169,11 @@ impl<R> OperationWindow<R> {
         let record = self.matching(key)?;
         Ok(match record.receipt.outcome() {
             None => OperationOutcome::Pending,
-            Some(WriteOutcome::Aborted) => OperationOutcome::Aborted,
+            Some(WriteOutcome::Aborted) => {
+                OperationOutcome::Aborted(OperationReceipt(record.receipt.clone()))
+            }
             Some(WriteOutcome::Published(version)) => OperationOutcome::Committed {
+                receipt: OperationReceipt(record.receipt.clone()),
                 version: version.clone(),
                 // Synchronize with a stage that began just before publication.
                 result: record
@@ -167,19 +185,16 @@ impl<R> OperationWindow<R> {
         })
     }
 
-    /// Release after acknowledgement or explicit abandonment. Retiring never
-    /// reopens an operation number, including after all records are gone.
+    /// Release after acknowledgement or explicit abandonment. Only a
+    /// terminal observation of this exact attempt can retire its result.
+    /// Retired numbers remain closed even when the window becomes empty.
     pub fn retire(
         &mut self,
         key: &OperationKey,
-        observed: &WriteOutcome,
+        observed: &OperationReceipt,
     ) -> Result<(), OperationError> {
-        match self.matching(key)?.receipt.outcome() {
-            None => return Err(OperationError::Pending(key.number)),
-            Some(actual) if actual != observed => {
-                return Err(OperationError::WrongOutcome(key.number));
-            }
-            Some(_) => {}
+        if !self.matching(key)?.receipt.same_attempt(&observed.0) {
+            return Err(OperationError::WrongAttempt(key.number));
         }
         self.records.remove(&key.number);
         Ok(())
