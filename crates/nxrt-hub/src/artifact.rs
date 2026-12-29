@@ -86,6 +86,24 @@ impl InstallReport {
     }
 }
 
+impl RepositoryInfo {
+    // Bound the full listing before filtering. Only selected files count
+    // towards the transfer byte budget in admit_files.
+    fn artifact_listing(
+        listing: &[u8],
+        repository: &str,
+        pin: Option<&str>,
+        max_files: usize,
+    ) -> Result<(Self, crate::discovery::Notice)> {
+        let (info, notice) = Self::parse_listing(listing, repository, pin)?;
+        ensure!(
+            info.siblings.len() <= max_files,
+            "Hub listing exceeds {max_files} files; choose a smaller repository"
+        );
+        Ok((info, notice))
+    }
+}
+
 impl Artifact {
     /// Recompute with a fresh host grant immediately before transfer.
     pub fn inspect_install(&self, available_bytes: Option<u64>) -> Result<InstallReport> {
@@ -156,13 +174,12 @@ impl Artifact {
             valid_file(name),
             "invalid Hub file {name:?}; select a repository-relative path"
         );
-        let (mut info, notice) =
-            RepositoryInfo::parse_listing(listing, repository, commit_pin(revision))?;
-        ensure!(
-            info.siblings.len() <= limits.files,
-            "Hub listing exceeds {} files; choose a smaller repository",
-            limits.files
-        );
+        let (mut info, notice) = RepositoryInfo::artifact_listing(
+            listing,
+            repository,
+            commit_pin(revision),
+            limits.files,
+        )?;
         info.siblings.retain(|f| f.rfilename == name);
         ensure!(
             info.siblings.len() == 1,
