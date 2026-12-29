@@ -38,15 +38,25 @@ impl Executor {
             .try_for_each(|binding| self.validate_binding_domain(binding))?;
         self.resolve_awaiting_validation()?;
         let scope = BindingScope::persistent(self, bindings, PortGeometry::Capacity)?;
-        let request = scope
-            .executor
-            .workspace_reservation(inputs, &scope.bindings)?;
         scope
             .executor
-            .reserve_prepared_workspaces(request.bounds.persistent(), request.bounds.step())?;
-        scope
-            .executor
-            .finish_workspace_reservation(&scope.bindings, request.update)
+            .prepare_single_workspace(inputs, &scope.bindings, None)
+    }
+
+    // A sole Native region owns both workspace lifetimes, including when
+    // opaque Device calls surround it. No cross-region peak or staged list
+    // is needed. The caller has settled validation and supplied the ports.
+    fn prepare_single_workspace(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        external: &ExternalBindings<'_>,
+        label: Option<ExecutorInstanceId>,
+    ) -> Result<WorkspacePreparationReport> {
+        let request = self.workspace_reservation(inputs, external)?;
+        self.reserve_prepared_workspaces(request.bounds.persistent(), request.bounds.step())?;
+        Ok(self
+            .finish_workspace_reservation(external, request.update)?
+            .report(label))
     }
 
     fn workspace_reservation(
@@ -90,18 +100,17 @@ impl Executor {
         &mut self,
         external: &ExternalBindings<'_>,
         update: Option<WorkspaceUpdate>,
-    ) -> Result<WorkspacePreparationReport> {
+    ) -> Result<&CollectedWorkspaceRequirements> {
         self.persistent_workspace_upgrades.reset();
         self.step_workspace_upgrades.reset();
         if let Some(update) = update {
             self.publish_workspace_candidate(external, update.context, update.candidate)?;
         }
-        Ok(self
+        Ok(&self
             .workspace_collection_memo
             .as_ref()
             .expect("successful collection was published")
-            .collected
-            .report())
+            .collected)
     }
 
     fn shareable_workspace(&self) -> bool {
@@ -185,12 +194,18 @@ impl RegionWorkspaces {
                 "workspace region count changed. Rebuild placement".into(),
             ));
         }
+        let external = ExternalBindings::default();
+        if regions.len() == 1 {
+            self.check(regions, 0)?;
+            let region = &mut regions[0];
+            region.resolve_awaiting_validation()?;
+            return region.prepare_single_workspace(&[], &external, Some(region.instance_id()));
+        }
         self.peaks.clear();
         self.peaks.resize(regions.len(), WorkspaceBounds::NONE);
         // Stage only actual changes until every owner admits its peak.
         // A failed preparation drops all pending metadata on return.
         let mut updates = Vec::new();
-        let external = ExternalBindings::default();
         for i in 0..regions.len() {
             let owner = self.check(regions, i)?;
             let region = &mut regions[i];
@@ -218,17 +233,9 @@ impl RegionWorkspaces {
             let update = updates
                 .next_if(|(index, _)| *index == i)
                 .map(|(_, update)| update);
-            if let WorkspacePreparationReport::Deferred { pending: sites, .. } =
-                region.finish_workspace_reservation(&external, update)?
-            {
-                deferred = true;
-                let id = region.instance_id().get();
-                pending.extend(
-                    sites
-                        .into_iter()
-                        .map(|site| format!("executor {id}: {site}")),
-                );
-            }
+            let id = region.instance_id();
+            let collected = region.finish_workspace_reservation(&external, update)?;
+            deferred |= collected.append_pending(Some(id), &mut pending);
         }
         Ok(if deferred {
             WorkspacePreparationReport::Deferred { known, pending }
