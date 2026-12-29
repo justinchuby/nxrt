@@ -108,6 +108,16 @@ static PACKED_SWIGLU_PAIR_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     )
 });
 
+static PACKED_BIAS_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(x, w, bias) => {
+            proj = pkg.nxrt._private::PackedMatMul(x, w) | pkg.nxrt._private::TransposedHalfMatMul(x, w)
+            out = Add(proj, bias) | Add(bias, proj)
+            return out
+        }",
+    )
+});
+
 static Q8_SCALAR_GATE_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
         "(x, w, gate_scalar) => {
@@ -5862,6 +5872,14 @@ fn compile_graph(
             let out_g_shape = tensor(graph, sg.out1)?.shape();
             let out_k_shape = tensor(graph, kv.out_a)?.shape();
             let out_v_shape = tensor(graph, kv.out_b)?.shape();
+            let ([a, b], biases) = bind_packed_bias(
+                graph,
+                &matcher,
+                &mut builder,
+                &mut skipped_views,
+                &mut values,
+                [kv.out_a, kv.out_b],
+            )?;
             let (vq, vg, vk, vv) = crate::packed_matmul::emit_graph_q8_qkv_gate(
                 &mut builder,
                 graph.node(q_proj_id),
@@ -5880,11 +5898,12 @@ fn compile_graph(
                 out_v_shape,
                 sg.out1_flat,
                 sg.apply_sigmoid,
+                biases.each_ref().map(Option::as_ref),
             )?;
             values.insert(sg.out0, vq);
             values.insert(sg.out1, vg);
-            values.insert(kv.out_a, vk);
-            values.insert(kv.out_b, vv);
+            values.insert(a, vk);
+            values.insert(b, vv);
             continue;
         }
         if let Some((pair, [wide, gate])) = q8_swiglu_routers.remove(&id) {
@@ -6378,6 +6397,14 @@ MAIN_FUNCTION($0) {{
             let weights_b = bind_value(graph, &mut builder, &mut values, kv.weights_b)?;
             let out_a_shape = tensor(graph, kv.out_a)?.shape();
             let out_b_shape = tensor(graph, kv.out_b)?.shape();
+            let ([a, b], biases) = bind_packed_bias(
+                graph,
+                &matcher,
+                &mut builder,
+                &mut skipped_views,
+                &mut values,
+                [kv.out_a, kv.out_b],
+            )?;
             let (va, vb) = crate::packed_matmul::emit_graph_q8_kv_pair(
                 &mut builder,
                 graph.node(kv.proj_a),
@@ -6388,9 +6415,10 @@ MAIN_FUNCTION($0) {{
                 &input_shape,
                 out_a_shape,
                 out_b_shape,
+                biases.each_ref().map(Option::as_ref),
             )?;
-            values.insert(kv.out_a, va);
-            values.insert(kv.out_b, vb);
+            values.insert(a, va);
+            values.insert(b, vb);
             continue;
         }
         if let Some(qh) = q8_half_pairs.remove(&id) {
@@ -6400,6 +6428,14 @@ MAIN_FUNCTION($0) {{
             let half_weights = bind_value(graph, &mut builder, &mut values, qh.half_weights)?;
             let out_q8_shape = tensor(graph, qh.out_q8)?.shape();
             let out_half_shape = tensor(graph, qh.out_half)?.shape();
+            let ([a, b], biases) = bind_packed_bias(
+                graph,
+                &matcher,
+                &mut builder,
+                &mut skipped_views,
+                &mut values,
+                [qh.out_q8, qh.out_half],
+            )?;
             let (vq, vh) = crate::packed_matmul::emit_graph_q8_half_pair(
                 &mut builder,
                 graph.node(qh.q8_proj),
@@ -6410,9 +6446,10 @@ MAIN_FUNCTION($0) {{
                 &input_shape,
                 out_q8_shape,
                 out_half_shape,
+                biases.each_ref().map(Option::as_ref),
             )?;
-            values.insert(qh.out_q8, vq);
-            values.insert(qh.out_half, vh);
+            values.insert(a, vq);
+            values.insert(b, vh);
             continue;
         }
         if let Some((sa_id, sb_id)) = scatter_pairs.remove(&id) {
@@ -8247,6 +8284,55 @@ MAIN_FUNCTION($0) {{
         );
     }
     Ok((executable, index_status, bindings, row_bindings))
+}
+
+/// Metal links a trailing Add to a single-output shader already. A paired
+/// dispatch has two independent destinations, so bind each private channel
+/// add at the corresponding store. Never pull a later bias producer forward.
+fn bind_packed_bias(
+    graph: &Graph,
+    matcher: &MatchSession<'_>,
+    builder: &mut Builder,
+    skipped: &mut std::collections::HashSet<NodeId>,
+    values: &mut HashMap<ValueId, Value>,
+    mut outputs: [ValueId; 2],
+) -> Result<([ValueId; 2], [Option<Value>; 2])> {
+    let mut biases = [None, None];
+    for (output, slot) in outputs.iter_mut().zip(&mut biases) {
+        let [add] = *graph.consumers(*output).as_slice() else {
+            continue;
+        };
+        if skipped.contains(&add)
+            || graph.node(add).op_type != "Add"
+            || !graph.node(add).attributes.is_empty()
+        {
+            continue;
+        }
+        let Some(matched) = matcher
+            .match_at_where(&PACKED_BIAS_PATTERN, add, closed_options(), |m| {
+                Ok(no_artifacts_or_overload(graph, m) && capture_value(m, "proj")? == *output)
+            })
+            .map_err(|e| unsupported(graph.node(add), e))?
+        else {
+            continue;
+        };
+        let bias = capture_value(&matched, "bias").map_err(|e| unsupported(graph.node(add), e))?;
+        let result = capture_value(&matched, "out").map_err(|e| unsupported(graph.node(add), e))?;
+        let shape = logical_shape(graph, *output)?;
+        let Some(&width) = shape.last() else { continue };
+        if graph.value(bias).dtype() != DataType::Float32
+            || graph.value(result).dtype() != DataType::Float32
+            || logical_shape(graph, result)? != shape
+            || logical_shape(graph, bias)?.as_slice() != [width]
+            || (!values.contains_key(&bias) && !graph.is_constant_initializer(bias))
+        {
+            continue;
+        }
+        *slot = Some(bind_value(graph, builder, values, bias)?);
+        skipped.insert(add);
+        *output = result;
+    }
+    Ok((outputs, biases))
 }
 
 fn bind_value(

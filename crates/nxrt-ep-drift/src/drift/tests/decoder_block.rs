@@ -5256,6 +5256,21 @@ fn q8_fuses_split_gate_with_kv_pair() -> anyhow::Result<()> {
     check_q8_split_gate_and_kv_pair(None)
 }
 
+fn channel_add(g: &mut nxrt_ir::Graph, base: nxrt_ir::ValueId, reverse: bool) -> nxrt_ir::ValueId {
+    use nxrt_ir::{DataType, Node, NodeId, static_shape};
+    let shape = g.value(base).shape().to_vec();
+    let width = shape.last().unwrap().as_static().unwrap();
+    let c = g.create_value(DataType::Float32, static_shape([width]));
+    g.add_input(c);
+    let result = g.create_value(DataType::Float32, shape);
+    let mut inputs = vec![Some(base), Some(c)];
+    if reverse {
+        inputs.reverse();
+    }
+    g.insert_node(Node::new(NodeId(0), "Add", inputs, vec![result]));
+    result
+}
+
 fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, WeightRef, static_shape};
 
@@ -5377,7 +5392,9 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
     let v_out = g.create_value(DataType::Float32, static_shape([1, 1, kv_cols]));
     add_packed_mm(&mut g, 6, x, wk, k_out, kv_cols, depth);
     add_packed_mm(&mut g, 7, x, wv, v_out, kv_cols, depth);
-    for out in [q_out, gate_sig, k_out, v_out] {
+    let k_sum = channel_add(&mut g, k_out, false);
+    let v_sum = channel_add(&mut g, v_out, true);
+    for out in [q_out, gate_sig, k_sum, v_sum] {
         g.add_output(out);
     }
 
@@ -5393,6 +5410,10 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
     wk_buf.host_bytes()?.copy_from_slice(&p_k);
     let mut wv_buf = device.allocate(p_v.len(), true)?;
     wv_buf.host_bytes()?.copy_from_slice(&p_v);
+    let ck: Vec<_> = (0..kv_cols).map(|i| i as f32 * 0.25).collect();
+    let cv = vec![-0.5; kv_cols];
+    let bk = shared(&device, &ck)?;
+    let bv = shared(&device, &cv)?;
     let q_bytes = groups * half_width * 4;
     let kv_bytes = kv_cols * 4;
     let mut out_q = device.allocate(q_bytes, true)?;
@@ -5406,6 +5427,8 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
             wq_buf.span(0..p_q.len())?,
             wk_buf.span(0..p_k.len())?,
             wv_buf.span(0..p_v.len())?,
+            bk.span(0..kv_bytes)?,
+            bv.span(0..kv_bytes)?,
         ],
         outputs: &[
             out_q.span(0..q_bytes)?,
@@ -5425,8 +5448,16 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
             exp_g.push(1.0 / (1.0 + (-v).exp()));
         }
     }
-    let exp_k = q8_reference(&p_k, &input);
-    let exp_v = q8_reference(&p_v, &input);
+    let exp_k: Vec<_> = q8_reference(&p_k, &input)
+        .into_iter()
+        .zip(ck)
+        .map(|(v, b)| v + b)
+        .collect();
+    let exp_v: Vec<_> = q8_reference(&p_v, &input)
+        .into_iter()
+        .zip(cv)
+        .map(|(v, b)| v + b)
+        .collect();
     assert!(
         max_abs_difference(out_q.host_bytes()?, &exp_q) < 1e-4,
         "Q8SplitGate Q output mismatch"
@@ -5443,6 +5474,50 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
         max_abs_difference(out_v.host_bytes()?, &exp_v) < 1e-4,
         "Q8KvPair V output mismatch"
     );
+    // Check the standalone pair too. Exposing one raw product must
+    // preserve it without disabling the other bank's bias.
+    let mut pair = ir();
+    pair.set_opset_import(String::new(), 29);
+    pair.set_opset_import(RUNTIME_DOMAIN, 1);
+    let ax = pair.create_value(DataType::Float32, static_shape([1, depth]));
+    pair.add_input(ax);
+    let mut bases = vec![];
+    for (index, len) in [p_k.len(), p_v.len()].into_iter().enumerate() {
+        let w = pair.create_value(DataType::Uint8, static_shape([len]));
+        pair.add_input(w);
+        let base = pair.create_value(DataType::Float32, static_shape([1, kv_cols]));
+        add_packed_mm(&mut pair, index as u32, ax, w, base, kv_cols, depth);
+        let y = channel_add(&mut pair, base, index == 1);
+        pair.add_output(y);
+        bases.push(base);
+    }
+    let mut raw = device.allocate(kv_bytes, true)?;
+    for exposed in [false, true] {
+        if exposed {
+            pair.add_output(bases[0]);
+        }
+        let exec = crate::drift::graph::compile(&device, &pair)?;
+        let mut outputs = vec![out_k.span(0..kv_bytes)?, out_v.span(0..kv_bytes)?];
+        if exposed {
+            outputs.push(raw.span(0..kv_bytes)?);
+        }
+        device.execute(&[Dispatch {
+            executable: &exec,
+            inputs: &[
+                act.span(0..depth * 4)?,
+                wk_buf.span(0..p_k.len())?,
+                bk.span(0..kv_bytes)?,
+                wv_buf.span(0..p_v.len())?,
+                bv.span(0..kv_bytes)?,
+            ],
+            outputs: &outputs,
+        }])?;
+        assert!(max_abs_difference(out_k.host_bytes()?, &exp_k) < 1e-4);
+        assert!(max_abs_difference(out_v.host_bytes()?, &exp_v) < 1e-4);
+        if exposed {
+            assert!(max_abs_difference(raw.host_bytes()?, &q8_reference(&p_k, &input)) < 1e-4);
+        }
+    }
     Ok(())
 }
 
@@ -5982,7 +6057,8 @@ fn check_q8_half_pair(device: Option<Device>) -> anyhow::Result<()> {
         vec![oh],
     ));
     g2.add_output(oq);
-    g2.add_output(oh);
+    let biased = channel_add(&mut g2, oh, true);
+    g2.add_output(biased);
 
     let Some(device) = device else {
         return super::assert_single_shader(&g2);
@@ -5993,6 +6069,7 @@ fn check_q8_half_pair(device: Option<Device>) -> anyhow::Result<()> {
     bwq.host_bytes()?.copy_from_slice(&p_q8);
     let mut bwh = device.allocate(p_bf16.len(), true)?;
     bwh.host_bytes()?.copy_from_slice(&p_bf16);
+    let bias = shared(&device, &vec![0.5; half_cols])?;
     let mut out_q = device.allocate(q8_cols * 4, true)?;
     let mut out_h = device.allocate(half_cols * 4, true)?;
     device.execute(&[Dispatch {
@@ -6001,6 +6078,7 @@ fn check_q8_half_pair(device: Option<Device>) -> anyhow::Result<()> {
             bx.span(0..depth * 4)?,
             bwq.span(0..p_q8.len())?,
             bwh.span(0..p_bf16.len())?,
+            bias.span(0..half_cols * 4)?,
         ],
         outputs: &[out_q.span(0..q8_cols * 4)?, out_h.span(0..half_cols * 4)?],
     }])?;
@@ -6010,7 +6088,8 @@ fn check_q8_half_pair(device: Option<Device>) -> anyhow::Result<()> {
         .map(|col| {
             (0..depth)
                 .map(|k| half::bf16::from_f32(half_f32[col * depth + k]).to_f32() * act_v[k])
-                .sum()
+                .sum::<f32>()
+                + 0.5
         })
         .collect();
     assert!(
