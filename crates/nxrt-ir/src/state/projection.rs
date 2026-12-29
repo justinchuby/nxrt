@@ -12,20 +12,24 @@ pub(super) use score::{
     index_predicate, is_zero, per_key, restricted,
 };
 
+// None means only the geometry is known. A proven prefix also names
+// every additional public [B,T,...] input that must agree on T.
+type Prefix = Option<Vec<String>>;
+
 #[derive(Debug, Clone)]
 pub(super) enum Projection {
     Row {
         input: String,
-        row_local: bool,
+        prefix: Prefix,
     },
     Linear {
         input: String,
         shape: [Dim; 3],
-        row_local: bool,
+        prefix: Prefix,
     },
     Indices {
         input: String,
-        row_local: bool,
+        prefix: Prefix,
         dtype: DataType,
         shape: [Dim; 2],
     },
@@ -46,24 +50,15 @@ impl Projection {
 
     /// Geometry alone does not prove prefix independence. Every data edge
     /// must either be row-local from the feed or an immutable parameter.
-    pub(super) fn prefix_feed(&self) -> Option<(&str, usize)> {
-        match self {
-            Self::Row {
-                input,
-                row_local: true,
-            } => Some((input, 2)),
-            Self::Linear {
-                input,
-                row_local: true,
-                ..
+    pub(super) fn prefix_feeds(&self) -> Option<(KvRowFeed<'_>, &[String])> {
+        let (name, axis, prefix) = match self {
+            Self::Row { input, prefix } => (input, 2, prefix),
+            Self::Linear { input, prefix, .. } | Self::Indices { input, prefix, .. } => {
+                (input, 1, prefix)
             }
-            | Self::Indices {
-                input,
-                row_local: true,
-                ..
-            } => Some((input, 1)),
-            _ => None,
-        }
+            Self::Padding { .. } => return None,
+        };
+        Some((KvRowFeed { name, axis }, prefix.as_deref()?))
     }
 
     /// The original public binding determines the projected batch and time.
@@ -192,7 +187,8 @@ pub(super) fn prove(
     shape: [Dim; 4],
     origins: &mut Origins,
 ) -> Option<Projection> {
-    let row = rotary::input(g, id, shape, rotary::Layout::HeadMajor)?;
+    let mut prefix = Some(Vec::new());
+    let row = rotary::input(g, id, shape, rotary::Layout::HeadMajor, &mut prefix)?;
     if row != id && g.value(row).is_graph_input() {
         let x = g.value(row);
         if x.producer().is_some() || g.is_initializer(row) {
@@ -200,7 +196,7 @@ pub(super) fn prove(
         }
         return Some(Projection::Row {
             input: x.name.clone()?,
-            row_local: false,
+            prefix,
         });
     }
     if let Some(add) = node(g, row, "Add") {
@@ -228,10 +224,10 @@ pub(super) fn prove(
         }
         return Some(Projection::Row {
             input: x.name.clone()?,
-            row_local: row == id,
+            prefix,
         });
     }
-    linear(g, row, id, shape, origins)
+    linear(g, row, id, shape, origins, prefix)
 }
 
 fn broadcasts_to_row(bias: &[usize], shape: [Dim; 4]) -> bool {
@@ -316,6 +312,7 @@ fn linear(
     id: ValueId,
     shape: [Dim; 4],
     origins: &mut Origins,
+    mut prefix: Prefix,
 ) -> Option<Projection> {
     let split = swap_time_and_heads(g, row)?;
     // A feature slice may already have the final [B,T,H,D] shape.
@@ -328,7 +325,7 @@ fn linear(
         let width = h.as_static()?.checked_mul(d.as_static()?)?;
         let packed = hidden::grouped_features(g, slice, [b, t], width)?;
         let root = origins.resolve(g, packed)?;
-        return origin_binding(g, origins, id, root, row == id);
+        return origin_binding(g, origins, id, root, prefix);
     }
     let (z, dims) = reshape(g, split, 4)?;
     let [0, 0, h, d] = dims[..] else {
@@ -361,9 +358,7 @@ fn linear(
     } else {
         z
     };
-    // Phase and position producers may depend on the rejected suffix.
-    let packed = z;
-    let z = rotary::input(g, packed, shape, rotary::Layout::Packed)?;
+    let z = rotary::input(g, z, shape, rotary::Layout::Packed, &mut prefix)?;
     let linear = if let Some(add) = node(g, z, "Add") {
         let [Some(y), Some(bias)] = add.inputs() else {
             return None;
@@ -392,7 +387,7 @@ fn linear(
         }
         origins.resolve(g, linear)?
     };
-    origin_binding(g, origins, id, root, row == id && z == packed)
+    origin_binding(g, origins, id, root, prefix)
 }
 
 fn origin_binding(
@@ -400,24 +395,24 @@ fn origin_binding(
     origins: &mut Origins,
     id: ValueId,
     origin: hidden::Origin,
-    unrotated: bool,
+    prefix: Prefix,
 ) -> Option<Projection> {
     let root = origin.feed;
-    let row_local = origin.row_local && unrotated;
+    let prefix = prefix.filter(|_| origin.row_local);
     let x = g.value(root);
     origins.projected.insert(id, root);
     let input = x.name.clone()?;
     match x.tensor_shape()?[..] {
         [batch, time] => Some(Projection::Indices {
             input,
-            row_local,
+            prefix,
             dtype: x.tensor_dtype()?,
             shape: [batch, time],
         }),
         [batch, time, width] => Some(Projection::Linear {
             input,
             shape: [batch, time, width],
-            row_local,
+            prefix,
         }),
         _ => None,
     }

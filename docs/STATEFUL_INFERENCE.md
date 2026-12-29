@@ -679,6 +679,14 @@ the entire cut. An explicit causal mask alone does not prove this path.
 See the [projection examples](../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
 for both opaque ports and ONNX tensor pairs.
 
+**Rotary positions.** Supply one position per proposed row, including
+rows you may later reject. For example, accepting two rows from positions
+`[1, 0, 1, 1]` keeps the keys rotated at `[1, 0]`. The count uses append
+order. It does not count distinct IDs or truncate the lookup table.
+You can also supply matching cosine and sine rows. A mismatch in any
+required input rejects the proposal before the write. See
+[which phase computations permit a cut](architecture/STATE_OPERATORS.md#rotary-projections).
+
 Start with a [bound writer](#bind-named-slots) and a compatible correction
 session. Pass the proposal inputs to
 `writer.stage_append_chunk(head.reserve(&base)?, &proposal)?`, where
@@ -726,6 +734,7 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=invoke::projected::embedded_prefixes_ \
   --test_arg=invoke::stack::embedded::tensor_feedback_and_opaque_inputs_ \
+  --test_arg=invoke::rotary:: \
   --test_arg=invoke::slots::chunk:: --test_output=all --nocache_test_results
 ```
 

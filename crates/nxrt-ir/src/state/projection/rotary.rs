@@ -15,6 +15,7 @@ pub(super) fn input(
     id: ValueId,
     [batch, heads, time, width]: [Dim; 4],
     layout: Layout,
+    prefix: &mut Prefix,
 ) -> Option<ValueId> {
     let Some(op) = node(g, id, "RotaryEmbedding") else {
         return Some(id);
@@ -76,7 +77,101 @@ pub(super) fn input(
         }
         _ => return None,
     }
+    // A failed dependency proof only rules out cutting this append.
+    // Whole invocations can still run the original phase computation.
+    if let Some(feeds) = prefix
+        && phase_inputs(g, [*cos, *sin], tail, [batch, time], half, feeds).is_none()
+    {
+        *prefix = None;
+    }
     Some(*x)
+}
+
+fn phase_inputs(
+    g: &Graph,
+    phases: [ValueId; 2],
+    tail: &[Option<ValueId>],
+    axes: [Dim; 2],
+    half: Dim,
+    feeds: &mut Vec<String>,
+) -> Option<()> {
+    let mut require = |id| {
+        let v = g.value(id);
+        if !v.is_graph_input() || v.producer().is_some() || g.is_initializer(id) {
+            return None;
+        }
+        let name = v.name.as_ref()?;
+        if !feeds.contains(name) {
+            feeds.push(name.clone());
+        }
+        Some(())
+    };
+    if let [Some(positions)] = tail {
+        // Arbitrary position IDs may index any row of either table.
+        // Even a row-wise producer could read a rejected table entry.
+        for table in phases {
+            parameter_dims(g, table)?;
+        }
+        return require(*positions);
+    }
+    for phase in phases {
+        if g.value(phase).is_graph_input() {
+            require(phase)?;
+        } else {
+            require(phase_positions(g, phase, axes, half.as_static()?)?)?;
+        }
+    }
+    Some(())
+}
+
+/// A scalar scale on either side of the phase expression is independent
+/// of all rows. Requiring a scalar excludes a time-dependent broadcast.
+fn unscaled(g: &Graph, id: ValueId, op: &str) -> Option<ValueId> {
+    let Some(n) = node(g, id, op) else {
+        return Some(id);
+    };
+    let [Some(data), Some(scale)] = n.inputs() else {
+        return None;
+    };
+    (n.attributes.is_empty() && parameter_dims(g, *scale)?.is_empty()).then_some(*data)
+}
+
+/// Trace a pointwise phase back through the feature-only expansion
+/// [B,T] -> [B,T,1] * [F]. Internal shape annotations alone cannot prove it.
+fn phase_positions(g: &Graph, phase: ValueId, axes: [Dim; 2], width: usize) -> Option<ValueId> {
+    let trig = unscaled(g, phase, "Mul")?;
+    let op = node(g, trig, "Cos").or_else(|| node(g, trig, "Sin"))?;
+    let [Some(angle)] = op.inputs() else {
+        return None;
+    };
+    let mul = node(g, *angle, "Mul")?;
+    let [Some(column), Some(frequencies)] = mul.inputs() else {
+        return None;
+    };
+    if !op.attributes.is_empty()
+        || !mul.attributes.is_empty()
+        || parameter_dims(g, *frequencies)? != [width]
+    {
+        return None;
+    }
+    let scaled = unsqueezed(g, *column, DataType::Float32, 3, &[2])?;
+    let positions = unscaled(g, scaled, "Div")?;
+    if !fp32(g, positions, &axes) {
+        return None;
+    }
+    if g.value(positions).is_graph_input() {
+        return Some(positions);
+    }
+    let cast = node(g, positions, "Cast")?;
+    let [Some(input)] = cast.inputs() else {
+        return None;
+    };
+    let ids = g.value(*input);
+    (cast.attributes.len() == 1
+        && cast.attr("to")?.as_int()? == i64::from(DataType::Float32.to_onnx())
+        && matches!(ids.tensor_dtype()?, DataType::Int32 | DataType::Int64)
+        && ids.tensor_shape()?.as_slice() == axes)
+        .then_some(*input)
 }
 
 fn fp32(g: &Graph, id: ValueId, shape: &[Dim]) -> bool {

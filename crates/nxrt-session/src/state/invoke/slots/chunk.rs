@@ -93,7 +93,7 @@ impl BoundInvocation {
                         "slot {slot:?} needs one direct append with proven row-local inputs for interior cuts, use whole invocations or validated replay"
                     )));
                 };
-                for operand in operands {
+                for operand in operands.feeds() {
                     require_width(operand.name, operand.axis)?;
                 }
                 if width.is_some_and(|n| n.get() > 1) && !owner.supports_chunk_prefixes() {

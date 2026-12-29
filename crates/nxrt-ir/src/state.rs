@@ -34,7 +34,7 @@ pub use conv::{ConvChainPlan, ConvChainRegion, ConvRegion, ConvSource};
 use effects::KvEffects;
 pub use effects::StateValueId;
 pub use fixed_prefix::lower_fixed_attention_prefix;
-pub use plan::{Binding, BoundKvTransitions, KvPlan, KvRowCounts, KvRowFeed};
+pub use plan::{Binding, BoundKvTransitions, KvPlan, KvPrefixInputs, KvRowCounts, KvRowFeed};
 pub use recognize::{KvBinding, recognize_kv};
 
 pub use rows::{
