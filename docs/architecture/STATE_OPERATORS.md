@@ -2240,9 +2240,17 @@ let cut = program.checkpoint(&state)?;
 let bytes = program.save_checkpoint(&cut, deployment_digest, path, limits)?;
 // A new process opens the same program, possibly with a different KV store.
 let mut input = std::fs::File::open(path)?;
+let estimate = reopened.estimate_checkpoint_restore(deployment_digest, &mut input, limits)?;
+anyhow::ensure!(estimate.fits_limit(), "choose a smaller destination store");
+std::io::Seek::rewind(&mut input)?;
 let mut state = reopened.read_checkpoint(deployment_digest, &mut input, limits)?;
 let outputs = reopened.run_tensors(&mut state, next_inputs)?;
 ```
+
+The [optional storage estimate](../genai/WORKFLOW_CHECKPOINTS.md#estimate-storage-before-restoring)
+leaves the reader at the start of the payload. Only `read_checkpoint`
+reads the values and verifies the checksum. Reopen a non-seekable source
+or skip the estimate and enforce the restore limit directly.
 
 Supply the same trusted 32-byte deployment digest on both ends. For
 programmatic graphs the host owns the identity of its sessions, including

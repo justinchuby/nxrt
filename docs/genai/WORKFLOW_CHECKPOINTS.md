@@ -15,10 +15,12 @@ examples for [KV](#stream-a-single-kv-value-from-a-bare-graph) or
 
 ```text
 Engine A (paged)                      Engine B (contiguous)
-  create_session                        create_session
-  generate_in_session                        │
-  write_workflow_session_state               │
-       └────── turn.state ───────────►  restore_workflow_session_state
+  create_session
+  generate_in_session
+  write_workflow_session_state
+       └────── turn.state ───────────►  estimate_workflow_slot_restore
+                                        rewind file, create_session
+                                        restore_workflow_session_state
                                         generate_in_session
 ```
 
@@ -44,6 +46,7 @@ dense KV. Look for these lines and **two passing tests**.
 
 ```text
 first [4, 5], saved 2 logical tokens
+destination slot peak 512 bytes
 restored 2 logical tokens, next [0, 0, 0]
 uninterrupted next [0, 0, 0]
 ```
@@ -96,7 +99,7 @@ use nxrt_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, NativeStateFilePolicy,
     WorkflowStateFileLimits, managed::ManagedKvStorage,
 };
-use std::{fs::File, path::Path};
+use std::{fs::File, io::Seek, path::Path};
 
 fn open(package: &Path, storage: ManagedKvStorage) -> Result<Engine> {
     let config = EngineConfig {
@@ -159,9 +162,9 @@ The checksum detects accidental corruption.
 
 ## 4. Restore before sending the next input
 
-Create a destination session, load the complete file and then supply the
-next request. The file restores the history. Replaying the previous turn
-would append it again.
+Check the [destination slot cost](#estimate-storage-before-restoring)
+before creating the session. Rewind the file, restore it and supply the
+next request. Replaying the previous turn would append it again.
 
 ```rust
 fn resume_turn(
@@ -171,8 +174,15 @@ fn resume_turn(
     turn: GenerateRequest,
 ) -> Result<Vec<u32>> {
     let mut engine = open(package, ManagedKvStorage::Contiguous)?;
-    let id = engine.create_session()?;
     let mut file = File::open(path)?;
+    let cost = engine.estimate_workflow_slot_restore(&mut file, limits)?;
+    println!("destination slot peak {} bytes", cost.host.peak_bytes());
+    anyhow::ensure!(
+        cost.fits_limit(),
+        "choose a smaller store or increase the slot restore budget"
+    );
+    file.rewind()?;
+    let id = engine.create_session()?;
     let restored = engine.restore_workflow_session_state(id, &mut file, limits)?;
     let second = engine.generate_in_session(id, turn)?;
     println!(
@@ -219,6 +229,56 @@ handles. A failed restore leaves that session unchanged.
 on its first turn. Its three prompt rows plus two feedback rows occupy
 five KV rows. Use `logical_tokens` for session accounting. Size KV capacity
 from the graph's history requirements.
+
+## Estimate storage before restoring
+
+A checkpoint with 80 bytes of KV can need 512 bytes on a worker that
+reserves a full bank. To choose a worker, ask each candidate how it
+would store the same checkpoint. You can do this before creating a
+destination session, even if the original worker has exited.
+
+| What you hold | Method | What to do before restoring |
+| --- | --- | --- |
+| Managed generation file | `engine.estimate_workflow_slot_restore(&mut file, limits)?` | Rewind or reopen the file |
+| Explicit tensor workflow file | `program.estimate_checkpoint_restore(digest, &mut file, limits)?` | Rewind and reuse the same trusted deployment digest |
+| `SessionTransfer` on Host, Disk or pinned slots | `point.estimate_slot_restore(&peer)?` | The point handles its own reader |
+
+The file methods read the header and bounded manifest. They check the
+deployment identity and slot contracts without reading tensor data,
+allocating KV pages or checking the payload checksum. A truncated payload
+can still yield an estimate. Always check the result of the actual
+restore. The estimate reserves no space and grants no sharing rights.
+
+For a point held in memory, inspect the groups before choosing the worker.
+
+```rust
+let cost = point.estimate_slot_restore(&peer)?;
+for (name, group) in &cost.groups {
+    println!(
+        "{name} shares {} B, imports {} B, needs {} B of new backing",
+        group.shared_bytes, group.import_bytes, group.host.retained_bytes
+    );
+}
+anyhow::ensure!(cost.fits_limit(), "try another destination");
+```
+
+- `shared_bytes` and `import_bytes` count logical payload per slot. Use
+  `shared_slots` and `imported_slots` to distinguish an empty history
+  that needs a new owner from a group with no work. Before the first
+  committed frame the group map is empty.
+- `cost.host.peak_bytes()` sums new backing and the largest scratch
+  allocation across serial imports. Two groups each retaining 48 B and
+  using 32 B of scratch need 128 B together.
+- `fits_limit()` compares that peak with `max_restore_slot_host_bytes`.
+  With no cap it returns true. A store that cannot quote an import returns
+  an error during estimation. Normal restore without a cap can still use
+  the store's allocation policy.
+
+For a captured point the limit travels with the point. For a file, pass
+the same limits to restore. The optional estimate is useful for placement.
+Skip it if you already know the destination and only want the enforced
+[restore cap](#limit-host-memory-for-restoring-slots). These APIs apply
+to managed opaque slots. Native decoder files use a separate format.
 
 ## Limit Host memory for restoring slots
 
@@ -277,6 +337,7 @@ bazelisk test //:nxrt-engine-test-state_kv_pages //:nxrt-serving-test \
 | Goal | Entry point |
 | --- | --- |
 | Save a managed generation session across restarts | `Engine::write_workflow_session_state` and `restore_workflow_session_state` as above |
+| Compare the same checkpoint on several workers | [Estimate restore storage](#estimate-storage-before-restoring) |
 | Keep selected KV slots across an in-process reload | [Migratable slots](#reuse-kv-across-a-worker-reload) |
 | Move directly between two live engines | [Version-checked handoff](#move-a-session-between-live-engines) |
 | Check how much state forks still share | [Live storage](#measure-live-storage-across-branches) |
@@ -363,6 +424,8 @@ pub fn reload_between_turns(
     drop(source);
 
     let mut peer = load(None)?.build_worker()?; // right uses the configured page size
+    let estimate = point.estimate_slot_restore(&peer)?;
+    anyhow::ensure!(estimate.fits_limit(), "try a worker with more shared slots");
     let to = peer.create_session()?;
     let before = peer.session_version(to)?;
     point.restore_at_version(&mut peer, &before)?;

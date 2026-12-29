@@ -4,7 +4,7 @@ use nxrt_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, NativeStateFilePolicy,
     WorkflowStateFileLimits, managed::ManagedKvStorage,
 };
-use std::{fs::File, path::Path};
+use std::{fs::File, io::Seek, path::Path};
 
 fn open(package: &Path, storage: ManagedKvStorage) -> Result<Engine> {
     let config = EngineConfig {
@@ -60,8 +60,15 @@ fn resume_turn(
     turn: GenerateRequest,
 ) -> Result<Vec<u32>> {
     let mut engine = open(package, ManagedKvStorage::Contiguous)?;
-    let id = engine.create_session()?;
     let mut file = File::open(path)?;
+    let cost = engine.estimate_workflow_slot_restore(&mut file, limits)?;
+    println!("destination slot peak {} bytes", cost.host.peak_bytes());
+    anyhow::ensure!(
+        cost.fits_limit(),
+        "choose a smaller store or increase the slot restore budget"
+    );
+    file.rewind()?;
+    let id = engine.create_session()?;
     let restored = engine.restore_workflow_session_state(id, &mut file, limits)?;
     let second = engine.generate_in_session(id, turn)?;
     println!(

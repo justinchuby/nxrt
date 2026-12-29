@@ -746,6 +746,10 @@ all logical slot bytes. The original allocations stay charged while
 pinned. Release obsolete points promptly. Use Host or Disk to release
 the original pages while parked. Neither pin survives process exit.
 
+With an Engine transfer, [estimate each candidate](genai/WORKFLOW_CHECKPOINTS.md#estimate-storage-before-restoring)
+using `point.estimate_slot_restore(&peer)?` before creating a destination.
+This checks the owner and funding rules for pins. It reserves no capacity.
+
 Set `limits.workflow.max_restore_slot_host_bytes` at capture to cap new
 slot storage plus peak transfer scratch. Siblings and reloads reusing
 every owner need zero additional slot bytes. A mixed restore counts only

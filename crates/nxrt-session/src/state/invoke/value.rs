@@ -67,6 +67,12 @@ pub struct HostTransferFootprint {
 }
 
 impl HostTransferFootprint {
+    /// Conservative peak while destination storage and scratch coexist.
+    /// Widen before adding so even oversized offers compare exactly.
+    pub fn peak_bytes(self) -> u128 {
+        u128::from(self.retained_bytes) + u128::from(self.scratch_bytes)
+    }
+
     /// Combine serial imports whose destinations remain live together.
     pub fn include_serial(&mut self, next: Self) -> Result<()> {
         self.retained_bytes = self

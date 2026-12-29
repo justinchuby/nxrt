@@ -49,7 +49,7 @@ impl WorkflowStateFileLimits {
         cost: nxrt_session::state::HostTransferFootprint,
     ) -> anyhow::Result<()> {
         if let Some(limit) = self.max_restore_slot_host_bytes {
-            let peak = u128::from(cost.retained_bytes) + u128::from(cost.scratch_bytes);
+            let peak = cost.peak_bytes();
             anyhow::ensure!(
                 peak <= u128::from(limit),
                 "slot restore requires {peak} Host bytes ({} retained and {} scratch), max_restore_slot_host_bytes is {limit}, choose a smaller store or increase restore headroom",
@@ -279,6 +279,17 @@ impl<R: Read> Read for PayloadReader<'_, R> {
 struct FileContract {
     identity: [u8; 32],
     limits: WorkflowStateFileLimits,
+}
+
+// The bounded manifest can be inspected before any payload reads. Only
+// decode_file verifies the payload digest and may supply a restorable cut.
+struct FileInventory<C> {
+    manifest: Manifest<C>,
+    metadata: Arc<crate::ProcessorExternalAdmission>,
+    header: [u8; HEADER as usize],
+    json: crate::ProcessorArray<u8>,
+    payload_len: u64,
+    total: u64,
 }
 
 struct DecodedFile<C = native_component::NativeComponentSnapshot> {
@@ -753,19 +764,12 @@ impl WorkflowRuntime {
         )
     }
 
-    fn decode_file<C: Inventory + serde::de::DeserializeOwned, A, P>(
+    fn read_inventory<C: Inventory + serde::de::DeserializeOwned>(
         &self,
         reader: &mut impl Read,
         contract: FileContract,
         scope: &ProcessorAllocationScope,
-        validate: impl FnOnce(&Manifest<C>) -> anyhow::Result<A>,
-        read: impl FnOnce(
-            C,
-            A,
-            &mut dyn Read,
-            &Arc<crate::ProcessorExternalAdmission>,
-        ) -> anyhow::Result<P>,
-    ) -> anyhow::Result<DecodedFile<P>> {
+    ) -> anyhow::Result<FileInventory<C>> {
         let FileContract { identity, limits } = contract;
         let mut header = [0u8; HEADER as usize];
         reader.read_exact(&mut header[..8]).context(
@@ -812,6 +816,37 @@ impl WorkflowRuntime {
             "workflow payload length differs from complete manifest inventory; restore an intact file"
         );
         self.validate_file_manifest(&manifest)?;
+        Ok(FileInventory {
+            manifest,
+            metadata,
+            header,
+            json,
+            payload_len,
+            total,
+        })
+    }
+
+    fn decode_file<C: Inventory + serde::de::DeserializeOwned, A, P>(
+        &self,
+        reader: &mut impl Read,
+        contract: FileContract,
+        scope: &ProcessorAllocationScope,
+        validate: impl FnOnce(&Manifest<C>) -> anyhow::Result<A>,
+        read: impl FnOnce(
+            C,
+            A,
+            &mut dyn Read,
+            &Arc<crate::ProcessorExternalAdmission>,
+        ) -> anyhow::Result<P>,
+    ) -> anyhow::Result<DecodedFile<P>> {
+        let FileInventory {
+            manifest,
+            metadata,
+            header,
+            json,
+            payload_len,
+            total,
+        } = self.read_inventory(reader, contract, scope)?;
         let admission = validate(&manifest)?;
         let cell_slots = manifest
             .cells
@@ -843,6 +878,8 @@ impl WorkflowRuntime {
             CommittedWorkflowSessionState::metadata_bytes(cell_slots, 0, output_slots, copied_names)?,
             ProcessorAllocationRole::History,
         ).context("admit expanded workflow import descriptors before payload reads; reduce stream/name inventory or release Host headroom")?;
+        // Keep the manifest scratch charged through expanded descriptor
+        // admission. Only a full restore needs to hash and read the payload.
         let mut hash = Sha256::new();
         hash.update(header);
         hash.update(json.as_slice());

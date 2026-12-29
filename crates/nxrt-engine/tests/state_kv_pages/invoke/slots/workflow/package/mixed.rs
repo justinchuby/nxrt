@@ -1121,6 +1121,26 @@ fn restore_budget_covers_bundle_fields_and_kv_scratch_before_reading() -> anyhow
         max_restore_slot_host_bytes: Some(16 + 32 + 16 - 1),
         ..Default::default()
     };
+    let payload = u64::from_le_bytes(file[48..56].try_into()?);
+    let mut inventory = file.as_slice();
+    let estimate = p.estimate_checkpoint_restore(digest, &mut inventory, limits)?;
+    assert_eq!(inventory.len() as u64, payload + 32);
+    assert!(!estimate.fits_limit());
+    assert_eq!(estimate.host.retained_bytes, 48);
+    assert_eq!(estimate.host.scratch_bytes, 16);
+    assert_eq!(
+        estimate
+            .groups
+            .values()
+            .map(|g| g.import_bytes)
+            .sum::<u64>(),
+        32
+    );
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    assert!(
+        p.estimate_checkpoint_restore([13; 32], &mut file.as_slice(), limits)
+            .is_err()
+    );
     let mut reader = file.as_slice();
     let err = p
         .read_checkpoint(digest, &mut reader, limits)
