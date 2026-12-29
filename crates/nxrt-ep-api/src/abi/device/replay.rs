@@ -143,13 +143,7 @@ pub(super) struct ScratchLoans {
 }
 
 impl ScratchLoans {
-    pub(super) fn take(
-        &mut self,
-        slot: usize,
-        dtype: i32,
-        bytes: usize,
-        live: &mut HashSet<*mut c_void>,
-    ) -> Result<*mut c_void> {
+    pub(super) fn take(&mut self, slot: usize, dtype: i32, bytes: usize) -> Result<*mut c_void> {
         let Some((storage, logical)) = self.slots.get(slot).filter(|_| slot == self.next) else {
             return Err(kernel_error(format!(
                 "retained scratch slot {slot} is out of order; the next compiled slot is {} of {}",
@@ -157,11 +151,7 @@ impl ScratchLoans {
                 self.slots.len()
             )));
         };
-        if dtype != logical.dtype.to_onnx()
-            || bytes != logical.len
-            || bytes > storage.len
-            || !live.insert(storage.token)
-        {
+        if dtype != logical.dtype.to_onnx() || bytes != logical.len || bytes > storage.len {
             return Err(kernel_error(format!(
                 "retained scratch slot {slot} requests dtype {dtype} and {bytes} bytes; expected {:?} with {} logical bytes in a distinct {}-byte allocation",
                 logical.dtype, logical.len, storage.len
@@ -460,7 +450,7 @@ impl ReplayLayout {
                     }
                     continue;
                 }
-                let prior = committed.map(|prior| &prior.partition.outputs[output]);
+                let prior = committed.map(|prior| &prior.outputs()[output]);
                 if self.replace.is_some() {
                     let capacity = &self.capacity.inputs[index];
                     let exact = |view: &TensorSpec| {
@@ -512,7 +502,7 @@ impl ReplayLayout {
         }
         self.fixed
             .as_ref()
-            .map(|_| self.fixed_span(next, committed.map_or(0, |prior| prior.live_prefix)))
+            .map(|_| self.fixed_span(next, ReplayPosition::prefix(committed)?))
             .transpose()
     }
 }
@@ -537,19 +527,38 @@ struct ReplayOwner {
     last: Option<ReplayPosition>,
 }
 
-#[derive(Clone)]
 struct ReplayPosition {
     bank: usize,
-    partition: Partition,
-    live_prefix: usize,
+    geometry: ReplayGeometry,
 }
 
-enum ReplayCursor<'a> {
-    Committed,
-    Provisional {
-        current: Option<&'a ReplayPosition>,
-        pinned: Option<usize>,
-    },
+// Keep only the evidence needed to admit the next forward. A fixed writer
+// has already sealed the exact append span against its owned positions.
+enum ReplayGeometry {
+    Outputs(Vec<TensorSpec>),
+    Fixed(AppendSpan),
+}
+
+impl ReplayPosition {
+    fn outputs(&self) -> &[TensorSpec] {
+        let ReplayGeometry::Outputs(outputs) = &self.geometry else {
+            unreachable!("only a non-fixed replay reads prior output shapes")
+        };
+        outputs
+    }
+
+    fn span(&self) -> Result<AppendSpan> {
+        match self.geometry {
+            ReplayGeometry::Fixed(span) => Ok(span),
+            ReplayGeometry::Outputs(_) => Err(kernel_error(
+                "expected a fixed replay prefix. Use a completed fixed writer for this operation",
+            )),
+        }
+    }
+
+    fn prefix(last: Option<&Self>) -> Result<usize> {
+        last.map_or(Ok(0), |position| Ok(position.span()?.end))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1608,8 +1617,11 @@ fn prepare_layout(
         .map_err(|_| {
             kernel_error("retained Device slot identities are exhausted; restart the process")
         })?;
-    let mut live = HashSet::new();
-    let mut allocate = |spec: &TensorSpec| allocator.allocate(spec, Some(&mut live)).map(Rc::new);
+    // Every token, including borrowed positions, belongs to this runtime's
+    // allocation registry. The plan pins those owners and never imports
+    // external addresses. State pairs are one-to-one and scratch slots
+    // can be claimed only once, in order. No per-step token set is needed.
+    let allocate = |spec: &TensorSpec| allocator.allocate(spec, None).map(Rc::new);
     let inputs = inputs
         .into_iter()
         .enumerate()
@@ -1620,16 +1632,16 @@ fn prepare_layout(
             {
                 return Ok(Some(buffer.clone()));
             }
-            spec.map(&mut allocate).transpose()
+            spec.map(allocate).transpose()
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut bank = |slot| -> Result<ReplayBank> {
+    let bank = |slot| -> Result<ReplayBank> {
         let outputs = outputs
             .iter()
             .copied()
-            .map(&mut allocate)
+            .map(allocate)
             .collect::<Result<_>>()?;
-        let scratch = capacity.iter().map(&mut allocate).collect::<Result<_>>()?;
+        let scratch = capacity.iter().map(allocate).collect::<Result<_>>()?;
         Ok(ReplayBank {
             state: None,
             recorded_source: None,
@@ -1709,16 +1721,11 @@ fn prepare_layout(
     })
 }
 
-fn bind(
-    buffer: &Rc<DeviceBuffer>,
-    spec: &TensorSpec,
-    writable: bool,
-    live: &mut HashSet<*mut c_void>,
-) -> Result<HostOrtValue> {
-    if spec.len > buffer.len || !live.insert(buffer.token) {
+fn bind(buffer: &Rc<DeviceBuffer>, spec: &TensorSpec, writable: bool) -> Result<HostOrtValue> {
+    if spec.len > buffer.len {
         return Err(kernel_error(format!(
-            "retained {:?} {:?} binding exceeds capacity or aliases live storage; recreate disjoint Device banks",
-            spec.dtype, spec.shape
+            "retained {:?} {:?} binding requires {} bytes but has {}; recreate the plan with sufficient capacity",
+            spec.dtype, spec.shape, spec.len, buffer.len
         )));
     }
     spec.value(HostOrtValueStorage::Replay {
@@ -1754,7 +1761,11 @@ impl PreparedDeviceReplay {
         }
         for plan in plans {
             if let Some(last) = plan.owner.as_mut().and_then(|owner| owner.last.as_mut()) {
-                last.live_prefix = rows;
+                // Truncation publishes a prefix but grants no new position seal.
+                last.geometry = ReplayGeometry::Fixed(AppendSpan {
+                    start: rows,
+                    end: rows,
+                });
             }
         }
         Ok(())
@@ -1767,7 +1778,7 @@ impl PreparedDeviceReplay {
             ));
         }
         let owner = self.owner.as_ref().ok_or_else(quarantined_replay)?;
-        let live = owner.last.as_ref().map_or(0, |p| p.live_prefix);
+        let live = ReplayPosition::prefix(owner.last.as_ref())?;
         if rows > live {
             return Err(kernel_error(format!(
                 "cannot grow the committed Device prefix from {live} to {rows} by truncation. Append the missing rows first"
@@ -1789,13 +1800,7 @@ impl PreparedDeviceReplay {
                 "this retained Device plan requires an explicit turn; begin a turn before running or committing state",
             ));
         }
-        let (outputs, successor) = self.run_forward(
-            inputs,
-            extents,
-            ReplayCursor::Committed,
-            None,
-            StagedReadback,
-        )?;
+        let (outputs, successor) = self.run_forward(inputs, extents, None, None, StagedReadback)?;
         self.owner.as_mut().expect("fenced replay owner").last = Some(successor);
         Ok(outputs)
     }
@@ -1816,14 +1821,14 @@ impl PreparedDeviceReplay {
     /// ```
     #[doc(hidden)]
     pub fn begin_turn(&mut self) -> Result<PreparedDeviceReplayTurn<'_>> {
-        let progress = self.start_turn()?;
+        self.check_turn()?;
         Ok(PreparedDeviceReplayTurn {
             plan: self,
-            progress,
+            progress: TurnProgress::Empty,
         })
     }
 
-    fn start_turn(&self) -> Result<TurnProgress> {
+    fn check_turn(&self) -> Result<()> {
         if !self.mode.is_turn()
             && !matches!(self.mode, ReplayMode::FixedStep(FixedReplayStorage::Append))
         {
@@ -1831,25 +1836,15 @@ impl PreparedDeviceReplay {
                 "two-bank Device replay cannot preserve a turn baseline; prepare the opt-in three-bank turn plan",
             ));
         }
-        let current = self
-            .owner
-            .as_ref()
-            .ok_or_else(quarantined_replay)?
-            .last
-            .clone();
-        Ok(TurnProgress {
-            pinned: current.as_ref().map(|last| last.bank),
-            current,
-            progressed: false,
-            failed: false,
-        })
+        self.owner.as_ref().ok_or_else(quarantined_replay)?;
+        Ok(())
     }
 
     fn run_forward<T: ReadbackTarget>(
         &mut self,
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
-        cursor: ReplayCursor<'_>,
+        candidate: Option<&ReplayPosition>,
         source_turn: Option<&PreparedDeviceReplayTurn<'_>>,
         target: T,
     ) -> Result<(Vec<Option<T::Output>>, ReplayPosition)> {
@@ -1860,19 +1855,21 @@ impl PreparedDeviceReplay {
             let DeviceGeometry::Explicit(template) = contract else {
                 unreachable!("replacement admission requires an explicit Device contract");
             };
-            template.resolve_boundary(extents, true, replace.empty_output)?
+            std::borrow::Cow::Owned(template.resolve_boundary(
+                extents,
+                true,
+                replace.empty_output,
+            )?)
         } else {
             let static_binding =
                 matches!(contract, DeviceGeometry::Static(_)) && extents.is_empty();
-            contract
-                .invocation_partition((!static_binding).then_some(extents))?
-                .into_owned()
+            contract.invocation_partition((!static_binding).then_some(extents))?
         };
         let owner = self.owner.as_mut().ok_or_else(quarantined_replay)?;
-        let (last, pinned) = match cursor {
-            ReplayCursor::Committed => (owner.last.as_ref(), None),
-            ReplayCursor::Provisional { current, pinned } => (current, pinned),
-        };
+        // An exclusive turn leaves the committed bank in the owner until
+        // publication. Only later forwards have a provisional predecessor.
+        let pinned = owner.last.as_ref().map(|last| last.bank);
+        let last = candidate.or(owner.last.as_ref());
         let append = self.layout.validate(&partition, last, inputs)?;
         match (
             self.layout
@@ -1917,7 +1914,6 @@ impl PreparedDeviceReplay {
                 predecessor.unwrap_or_else(|| (slot + 1) % owner.banks.len()),
             )
         };
-        let mut live = HashSet::new();
         let mut bound = Vec::with_capacity(partition.inputs.len());
         // Large zero seeds are one-shot. Keep them local so even rejection
         // before submission retires them without growing the warm workspace.
@@ -1975,24 +1971,14 @@ impl PreparedDeviceReplay {
                     true,
                 )
             };
-            // The paired output below owns the only storage loan. The
-            // input descriptor exposes identity, never a second write loan.
-            let value = if in_place && self.layout.carry[index].is_some() {
-                spec.value(HostOrtValueStorage::Replay {
-                    buffer: buffer.clone(),
-                    len: spec.len,
-                    writable: false,
-                })?
-            } else {
-                bind(buffer, spec, writable, &mut live)?
-            };
-            bound.push(Some(value));
+            // In-place carries share the output token but never its write loan.
+            bound.push(Some(bind(buffer, spec, writable)?));
         }
         let outputs = owner.banks[slot]
             .outputs
             .iter()
             .zip(&partition.outputs)
-            .map(|(buffer, spec)| bind(buffer, spec, true, &mut live))
+            .map(|(buffer, spec)| bind(buffer, spec, true))
             .collect::<Result<_>>()?;
         let scratch = owner.banks[slot]
             .scratch
@@ -2027,7 +2013,13 @@ impl PreparedDeviceReplay {
             slots: scratch,
             next: 0,
         });
-        let mut context = state.context(bound, outputs, live, backing, Some(owner.stream.clone()));
+        let mut context = state.context(
+            bound,
+            outputs,
+            HashSet::new(),
+            backing,
+            Some(owner.stream.clone()),
+        );
         context.device_replay = Some(ReplaySubmission {
             stream: 0,
             plan: shared.info.addr(),
@@ -2126,8 +2118,10 @@ impl PreparedDeviceReplay {
             result,
             ReplayPosition {
                 bank: slot,
-                partition,
-                live_prefix: append.map_or(0, |span| span.end),
+                geometry: match append {
+                    Some(span) => ReplayGeometry::Fixed(span),
+                    None => ReplayGeometry::Outputs(partition.into_owned().outputs),
+                },
             },
         ))
     }
@@ -2148,11 +2142,10 @@ pub struct PreparedDeviceReplayTurn<'a> {
     progress: TurnProgress,
 }
 
-struct TurnProgress {
-    pinned: Option<usize>,
-    current: Option<ReplayPosition>,
-    progressed: bool,
-    failed: bool,
+enum TurnProgress {
+    Empty,
+    Advanced(ReplayPosition),
+    Failed,
 }
 
 impl TurnProgress {
@@ -2164,39 +2157,40 @@ impl TurnProgress {
         source_turn: Option<&PreparedDeviceReplayTurn<'_>>,
         target: T,
     ) -> Result<Vec<Option<T::Output>>> {
-        if self.failed {
-            return Err(if plan.owner.is_none() {
-                quarantined_replay()
-            } else {
-                kernel_error(
+        // Reject publication even if a refill fails or unwinds after an
+        // earlier forward succeeded. The owner still holds the baseline.
+        let previous = std::mem::replace(self, Self::Failed);
+        let candidate = match &previous {
+            Self::Empty => None,
+            Self::Advanced(position) => Some(position),
+            Self::Failed => {
+                plan.owner.as_ref().ok_or_else(quarantined_replay)?;
+                return Err(kernel_error(
                     "retained Device turn has a failed forward; roll back before beginning another turn",
-                )
-            });
-        }
-        let cursor = ReplayCursor::Provisional {
-            current: self.current.as_ref(),
-            pinned: self.pinned,
+                ));
+            }
         };
-        // A failed or unwound refill invalidates the previous seal even
-        // when the turn already completed an earlier forward.
-        self.failed = true;
         let (outputs, successor) =
-            plan.run_forward(inputs, extents, cursor, source_turn, target)?;
-        self.current = Some(successor);
-        self.progressed = true;
-        self.failed = false;
+            plan.run_forward(inputs, extents, candidate, source_turn, target)?;
+        *self = Self::Advanced(successor);
         Ok(outputs)
     }
 
     fn successor(&self, plan: &PreparedDeviceReplay) -> Result<&ReplayPosition> {
         plan.owner.as_ref().ok_or_else(quarantined_replay)?;
-        self.current.as_ref().filter(|_| self.progressed && !self.failed).ok_or_else(|| {
-            kernel_error("cannot commit a failed or empty retained Device turn; begin a fresh turn and complete at least one forward")
-        })
+        match self {
+            Self::Advanced(position) => Ok(position),
+            Self::Empty | Self::Failed => Err(kernel_error(
+                "cannot commit a failed or empty retained Device turn; begin a fresh turn and complete at least one forward",
+            )),
+        }
     }
 
     fn publish(&mut self, plan: &mut PreparedDeviceReplay) {
-        plan.owner.as_mut().expect("validated replay owner").last = self.current.take();
+        let Self::Advanced(position) = std::mem::replace(self, Self::Empty) else {
+            unreachable!("validated replay successor")
+        };
+        plan.owner.as_mut().expect("validated replay owner").last = Some(position);
     }
 
     fn commit(&mut self, plan: &mut PreparedDeviceReplay) -> Result<()> {
@@ -2209,7 +2203,7 @@ impl TurnProgress {
 impl PreparedDeviceReplayTurn<'_> {
     // The source turn borrows its only uploader exclusively through this
     // submission. Its most recent successful forward sealed exactly the
-    // contiguous range ending at live_prefix and fenced before returning.
+    // contiguous append range and fenced before returning.
     fn check_positions(&self, buffer: &Rc<DeviceBuffer>, span: AppendSpan) -> Result<()> {
         let last = self.progress.successor(self.plan)?;
         let invalid = || {
@@ -2223,8 +2217,7 @@ impl PreparedDeviceReplayTurn<'_> {
         if !owner.inputs[slot]
             .as_ref()
             .is_some_and(|source| Rc::ptr_eq(source, buffer))
-            || last.live_prefix != span.end
-            || last.partition.inputs[slot].shape[1] != span.end - span.start
+            || last.span()? != span
         {
             return Err(invalid());
         }
@@ -2241,7 +2234,7 @@ impl PreparedDeviceReplayTurn<'_> {
         }
         let mut prefix = None;
         for turn in &turns {
-            let next = turn.progress.successor(turn.plan)?.live_prefix;
+            let next = turn.progress.successor(turn.plan)?.span()?.end;
             if !matches!(
                 turn.plan.mode,
                 ReplayMode::FixedStep(FixedReplayStorage::Append)
@@ -2314,23 +2307,18 @@ pub struct DeviceReplayTurnOwner(Rc<Cell<TurnSlot>>);
 
 impl DeviceReplayTurnOwner {
     pub fn new(plan: PreparedDeviceReplay) -> Result<Self> {
-        plan.start_turn()?;
+        plan.check_turn()?;
         Ok(Self(Rc::new(Cell::new(TurnSlot::Ready(Box::new(plan))))))
     }
 
     pub fn begin(&self) -> Result<OwnedPreparedDeviceReplayTurn> {
         match self.0.replace(TurnSlot::Borrowed) {
-            TurnSlot::Ready(plan) => match plan.start_turn() {
-                Ok(progress) => Ok(OwnedPreparedDeviceReplayTurn {
-                    owner: Rc::clone(&self.0),
-                    plan: Some(plan),
-                    progress,
-                }),
-                Err(error) => {
-                    self.0.set(TurnSlot::Ready(plan));
-                    Err(error)
-                }
-            },
+            // Only new and a healthy guard's Drop can install Ready.
+            TurnSlot::Ready(plan) => Ok(OwnedPreparedDeviceReplayTurn {
+                owner: Rc::clone(&self.0),
+                plan: Some(plan),
+                progress: TurnProgress::Empty,
+            }),
             TurnSlot::Borrowed => Err(kernel_error(
                 "a retained Device turn already owns this plan; finish that turn before beginning another",
             )),
@@ -2517,8 +2505,12 @@ mod tests {
                 .layout;
             let committed = ReplayPosition {
                 bank: 1,
-                partition: template.resolve_boundary(&max, true, empty).unwrap(),
-                live_prefix: 0,
+                geometry: ReplayGeometry::Outputs(
+                    template
+                        .resolve_boundary(&max, true, empty)
+                        .unwrap()
+                        .outputs,
+                ),
             };
             assert_eq!(layout.validate(&next, None, &inputs).unwrap(), None);
             assert_eq!(
@@ -2636,15 +2628,17 @@ mod tests {
         );
         let mut old = ReplayPosition {
             bank: 0,
-            partition: fixed_partition(4),
-            live_prefix: 4,
+            geometry: ReplayGeometry::Fixed(AppendSpan { start: 0, end: 4 }),
         };
         assert_eq!(
             layout.validate(&next, Some(&old), &inputs).unwrap(),
             Some(AppendSpan { start: 4, end: 6 })
         );
         for past in [5, usize::MAX] {
-            old.live_prefix = past;
+            old.geometry = ReplayGeometry::Fixed(AppendSpan {
+                start: 0,
+                end: past,
+            });
             assert!(layout.validate(&next, Some(&old), &inputs).is_err());
         }
         for slot in [2, 3, 4, 5] {

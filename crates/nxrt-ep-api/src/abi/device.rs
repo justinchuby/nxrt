@@ -2901,6 +2901,56 @@ mod tests {
     use super::*;
 
     #[cfg(any(unix, windows))]
+    fn check_shared_append_positions(
+        writer: &mut PreparedDeviceReplay,
+        reader: &mut PreparedDeviceReplay,
+        query: SymbolId,
+        provisional: impl Fn(&mut PreparedDeviceReplayTurn<'_>, i64) -> Result<Vec<Option<Vec<u8>>>>,
+    ) {
+        // Two single-row uploads end at row 2, but the latest seal
+        // authorizes only [1, 2). Reject a reader expecting [0, 2)
+        // before any transfer, then retry both writers from zero.
+        for rows in [2, 1] {
+            let mut source = writer.begin_turn().unwrap();
+            for pos in 0..rows {
+                provisional(&mut source, pos as i64).unwrap();
+            }
+            let mut sink = reader.begin_turn().unwrap();
+            let keys = [7u16.to_ne_bytes(); 2].concat();
+            let values = [70u16.to_ne_bytes(); 2].concat();
+            let (result, io) = PluginDeviceIo::measure(|| {
+                sink.run_in(
+                    &[
+                        None,
+                        None,
+                        Some(&keys[..2 * rows]),
+                        Some(&values[..2 * rows]),
+                        Some(&[0; 8][..4 * rows]),
+                        None,
+                    ],
+                    &HashMap::from([(query, rows)]),
+                    &staging_provider(),
+                    Some(&source),
+                )
+            });
+            if rows == 2 {
+                let error = result.err().unwrap().to_string();
+                assert!(error.contains("rows 0..2"), "{error}");
+                assert_eq!(io, PluginDeviceIo::default());
+                assert!(sink.commit().is_err());
+                source.rollback().unwrap();
+            } else {
+                assert_eq!(io.upload.calls, 3);
+                assert_eq!(
+                    result.unwrap()[2].as_deref(),
+                    Some(&78u32.to_ne_bytes()[..])
+                );
+                PreparedDeviceReplayTurn::commit_fixed_appends(vec![source, sink]).unwrap();
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
     fn check_dense_readback(kernel: super::super::PluginCompiledKernel) {
         use std::sync::atomic::Ordering::Relaxed;
 
@@ -5966,6 +6016,9 @@ mod tests {
         assert_eq!(run(&mut seed, 2, 1).unwrap(), [1, 2]);
         seed.commit().unwrap();
 
+        // A committed predecessor is available for the first forward, but
+        // cannot itself authorize a second publication.
+        assert!(turns.begin().unwrap().commit().is_err());
         let mut candidate = turns.begin().unwrap();
         assert_eq!(run(&mut candidate, 31, 2).unwrap(), [1, 2, 31]);
         assert_eq!(run(&mut candidate, 32, 3).unwrap(), [1, 2, 31, 32]);
@@ -6552,7 +6605,7 @@ mod tests {
             // No earlier writer may commit or truncate when a later writer
             // has an empty turn, a different end position or a shorter prefix.
             FIXED_POISON.set(true);
-            let mut group = [(); 2].map(|_| {
+            let prepare_writer = || {
                 replay::prepare_fixed_authorized(
                     &compiled,
                     &[2],
@@ -6562,9 +6615,16 @@ mod tests {
                     FixedReplayStorage::Append,
                     None,
                 )
-                .unwrap()
-            });
+            };
+            let mut group = [(); 2].map(|_| prepare_writer().unwrap());
             FIXED_POISON.set(false);
+            // A new plan cannot take ownership of a live bank. The original
+            // group must still be able to append after the rejected allocation.
+            let freed = DEVICE_FREES.load(Relaxed);
+            DUPLICATE_NEXT.set(true);
+            let error = prepare_writer().err().unwrap().to_string();
+            assert!(error.contains("same live token twice"), "{error}");
+            assert_eq!(DEVICE_FREES.load(Relaxed), freed);
             for second_rows in [0, 2, 1] {
                 let mut turns = group
                     .iter_mut()
@@ -6580,6 +6640,23 @@ mod tests {
             step(&mut group[0], &[1, 2], &[2, 3], &[20, 30], 0.).unwrap();
             assert!(PreparedDeviceReplay::truncate_fixed_prefixes(&mut group, 2).is_err());
             group[0].truncate_fixed_prefix(3).unwrap();
+            group[0].truncate_fixed_prefix(0).unwrap();
+            let mut reader = replay::prepare_fixed_authorized(
+                &compiled,
+                &[2],
+                &ceilings,
+                &pairs,
+                route,
+                FixedReplayStorage::Append,
+                Some(SharedReplayPositions {
+                    source: &group[0],
+                    source_input: 5,
+                    destination_input: 5,
+                }),
+            )
+            .unwrap();
+            check_shared_append_positions(&mut group[0], &mut reader, query, provisional);
+            drop(reader);
             // A failed fence must pin even a partially written bank. Reset
             // cannot turn an unconfirmed stream into a fresh session.
             let mut isolated = shared(Arc::new(runtime(&mut factory, &mut ep, boundary())), 1);
