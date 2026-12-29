@@ -259,6 +259,8 @@ struct Models: View {
   @State private var choice = DeviceChoice.automatic
   @Environment(\.scenePhase) private var phase
   @State private var report: Measurement?
+  @State private var useLink = true
+  @State private var link = "https://huggingface.co/onnxmodelzoo/mnist-12/blob/main/mnist-12.onnx"
   @State private var repo = "onnxmodelzoo/mnist-12"
   @State private var revision = "main"
   @State private var filename = "mnist-12.onnx"
@@ -365,14 +367,26 @@ struct Models: View {
         Button("Change file") { self.plan = nil }
       } else {
         Group {
-          TextField("Repository", text: $repo)
-          TextField("Revision", text: $revision)
-          TextField("File path", text: $filename)
+          Picker("Source", selection: $useLink) {
+            Text("File link").tag(true)
+            Text("Repository").tag(false)
+          }.pickerStyle(.segmented)
+          if useLink {
+            TextField("Hugging Face file URL", text: $link)
+              .keyboardType(.URL).privacySensitive()
+          } else {
+            TextField("Repository", text: $repo)
+            TextField("Revision", text: $revision)
+            TextField("File path", text: $filename)
+          }
         }.textInputAutocapitalization(.never).autocorrectionDisabled()
         Button("Check Hub file") {
           start {
-            guard filename.lowercased().hasSuffix(".onnx") else { throw LabError("Select a binary .onnx file.") }
-            let pin = try await HubArtifact.resolve(repository: repo, revision: revision, filename: filename, maxBytes: Library.limit)
+            let file = try useLink ? HubFileLink.parse(link)
+              : HubFileLink(repository: repo, revision: revision, filename: filename)
+            guard file.filename.lowercased().hasSuffix(".onnx") else { throw LabError("Select a binary .onnx file.") }
+            let pin = try await HubArtifact.resolve(repository: file.repository, revision: file.revision,
+                                                    filename: file.filename, maxBytes: Library.limit)
             storage = try await Library.inspect(pin).explanation
             plan = pin
           }

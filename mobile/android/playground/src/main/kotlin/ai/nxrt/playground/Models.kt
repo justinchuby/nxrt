@@ -3,6 +3,7 @@ package ai.nxrt.playground
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.HubArtifact
+import ai.nxrt.HubFileLink
 import ai.nxrt.ModelDeclaration
 import ai.nxrt.ModelPort
 import ai.nxrt.ModelSignature
@@ -287,6 +288,8 @@ internal fun Models(lifecycle: Lifecycle) {
     }
     val library = remember { Library(context) }
     val scope = rememberCoroutineScope()
+    var useLink by remember { mutableStateOf(true) }
+    var link by remember { mutableStateOf("https://huggingface.co/onnxmodelzoo/mnist-12/blob/main/mnist-12.onnx") }
     var repo by remember { mutableStateOf("onnxmodelzoo/mnist-12") }
     var revision by remember { mutableStateOf("main") }
     var filename by remember { mutableStateOf("mnist-12.onnx") }
@@ -506,15 +509,25 @@ internal fun Models(lifecycle: Lifecycle) {
             val selected = plan
             Text("Hugging Face", style = MaterialTheme.typography.titleMedium)
             if (selected == null) {
-                OutlinedTextField(repo, { repo = it }, label = { Text("Repository") }, enabled = idle, singleLine = true)
-                OutlinedTextField(revision, { revision = it }, label = { Text("Revision") }, enabled = idle, singleLine = true)
-                OutlinedTextField(filename, { filename = it }, label = { Text("File path") }, enabled = idle, singleLine = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(useLink, { useLink = true }, { Text("File link") }, enabled = idle)
+                    FilterChip(!useLink, { useLink = false }, { Text("Repository") }, enabled = idle)
+                }
+                if (useLink) {
+                    OutlinedTextField(link, { link = it }, label = { Text("Hugging Face file URL") },
+                        enabled = idle, singleLine = true)
+                } else {
+                    OutlinedTextField(repo, { repo = it }, label = { Text("Repository") }, enabled = idle, singleLine = true)
+                    OutlinedTextField(revision, { revision = it }, label = { Text("Revision") }, enabled = idle, singleLine = true)
+                    OutlinedTextField(filename, { filename = it }, label = { Text("File path") }, enabled = idle, singleLine = true)
+                }
                 Button({
                     start {
-                        require(filename.endsWith(".onnx", true)) { "Select a binary .onnx file." }
+                        val file = if (useLink) HubFileLink.parse(link) else HubFileLink(repo, revision, filename)
+                        require(file.filename.endsWith(".onnx", true)) { "Select a binary .onnx file." }
                         val checked = withContext(Dispatchers.IO) {
                             val task = currentCoroutineContext()
-                            val pin = HubArtifact.resolve(repo, filename, limit, revision) { task.ensureActive() }
+                            val pin = HubArtifact.resolve(file.repository, file.filename, limit, file.revision) { task.ensureActive() }
                             pin to library.inspect(pin).explanation
                         }
                         storage = checked.second

@@ -12,6 +12,16 @@ data class InstallReport(
     val availableBytes: Long?, val shortfallBytes: Long?, val explanation: String
 )
 
+/** Offline file selection. Resolve a moving revision before asking to install. */
+data class HubFileLink(val repository: String, val revision: String, val filename: String) {
+    companion object {
+        fun parse(link: String): HubFileLink {
+            val file = JSONObject(HubNative.parseLink(link.encoded()).decodeToString())
+            return HubFileLink(file.getString("repository"), file.getString("revision"), file.getString("filename"))
+        }
+    }
+}
+
 /** One explicit, pinned file. Run network and disk operations on a worker thread.
  * A verified file may still require other assets or unsupported operators.
  */
@@ -147,6 +157,7 @@ private object HubNative {
     external fun write(handle: Long, data: ByteArray, count: Int)
     external fun finish(handle: Long, root: ByteArray): ByteArray
     external fun release(handle: Long)
+    external fun parseLink(link: ByteArray): ByteArray
     external fun metadata(repo: ByteArray, revision: ByteArray): ByteArray
     external fun resolve(repo: ByteArray, revision: ByteArray, filename: ByteArray,
                          listing: ByteArray, limit: Long, count: Int): ByteArray

@@ -36,6 +36,26 @@ fn output(
     Ok(())
 }
 
+/// Parse a public file page or download link into repository, revision and filename JSON.
+/// No network access. Resolve the selection before installation.
+///
+/// # Safety
+/// Input must be a live UTF-8 C string. Output must be a separate writable pointer slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_parse_link(
+    link: *const c_char,
+    out: *mut *mut c_char,
+) -> *mut OrtStatus {
+    // SAFETY: caller guarantees disjoint input and output for the duration of this call.
+    guard(|| unsafe {
+        output(out.as_mut(), || {
+            nxrt_hub::FileLink::parse(string(link, "link")?)
+                .and_then(|file| file.to_json())
+                .map_err(invalid)
+        })
+    })
+}
+
 /// Construct a metadata URL without credentials.
 ///
 /// # Safety
