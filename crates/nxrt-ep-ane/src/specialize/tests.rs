@@ -6248,6 +6248,46 @@ fn fixed_gather(indices: &[i64]) -> Graph {
     g
 }
 #[test]
+fn borrowed_index_table_folds_without_changing_the_partition_abi() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let table = g.create_value(DataType::Int64, static_shape([257]));
+    g.set_initializer(
+        table,
+        WeightRef::Unresolved {
+            dtype: DataType::Int64,
+            dims: vec![257],
+        },
+    );
+    g.add_input(table);
+    let x = g.create_value(DataType::Float32, static_shape([3, 1, 7]));
+    g.add_input(x);
+    let offsets = weight(&mut g, DataType::Int64, &[3], &[-1i64, 0, 1]);
+    let idx = g.create_value(DataType::Int64, static_shape([3]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(table), Some(offsets)],
+        vec![idx],
+    ));
+    let y = op(&mut g, "Gather", &[x, idx], &[3, 1, 7], &[]);
+    g.add_output(y);
+    let mut data = [0i64; 257];
+    data[256] = 2;
+    let check = |bytes: &[u8]| borrowed_plan(&g, &HashMap::from([(table, bytes)]));
+    let plan = check(bytemuck::cast_slice(&data)).unwrap();
+    assert_eq!(plan.inputs.len(), 1);
+    assert_eq!(plan.inputs.values().next().unwrap().0, 1);
+    assert!(matches!(
+        g.initializer(table),
+        Some(WeightRef::Unresolved { .. })
+    ));
+    assert!(check(bytemuck::cast_slice(&data[..256])).is_err());
+    data[256] = 3;
+    assert!(check(bytemuck::cast_slice(&data)).is_err());
+}
+
+#[test]
 fn fixed_gather_bounds_runs_and_checks_indices() {
     plan(&fixed_gather(&[1, 2, -3, 1])).unwrap();
     assert!(plan(&fixed_gather(&[-4])).is_err());

@@ -2217,39 +2217,73 @@ fn build_symmetric_alibi_bias(
     op.mul(&slope_val, &dist_4d)
 }
 
-/// Exact T5 relative position bucket bias `[1, heads, q_len, k_len]`.
-fn build_t5_relative_bias(
+// Gather accepts negative indices. Keep positive offsets at the front
+// and negative offsets at the back so a signed distance needs no shift.
+fn bucket_table(count: usize, distance: usize, bidirectional: bool) -> Vec<i64> {
+    let half = if bidirectional { count / 2 } else { count };
+    let exact = half / 2;
+    let scale = (half - exact) as f32 / (distance as f32 / exact as f32).ln();
+    let bucket = |n: usize| {
+        if n < exact {
+            n as i64
+        } else {
+            (exact + ((n as f32 / exact as f32).ln() * scale).floor() as usize).min(half - 1) as i64
+        }
+    };
+    let end = if bidirectional { distance } else { 0 };
+    (0..=end)
+        .map(|n| if n == 0 { 0 } else { half as i64 + bucket(n) })
+        .chain((1..=distance).rev().map(bucket))
+        .collect()
+}
+
+fn relative_buckets(
     op: &mut OpBuilder<'_>,
-    q_pos_1d: &Value,
-    k_pos_1d: &Value,
-    table_param: &Parameter,
+    rel: &Value,
     num_buckets: usize,
     max_distance: usize,
     bidirectional: bool,
 ) -> Result<Value> {
-    if num_buckets < 4 || max_distance < 2 {
-        return Err(bad(format!(
-            "T5 relative attention requires num_buckets >= 4 and max_distance >= 2, got ({num_buckets}, {max_distance})"
-        )));
+    // Materialize at most 8 KiB. Larger distance domains retain the
+    // arithmetic path, as do builds with a tight inline constant budget.
+    let count = if bidirectional {
+        num_buckets / 2
+    } else {
+        num_buckets
+    };
+    if max_distance <= 511
+        && max_distance > count / 2
+        && op
+            .check_inline_budget((2 * max_distance + 1) * 8 + 16)
+            .is_ok()
+    {
+        let table = bucket_table(num_buckets, max_distance, bidirectional);
+        let bound = max_distance as i64;
+        let lo = op.onnx("Max", &[rel.into(), Input::I64(-bound)], &[])?;
+        let offset = op.onnx(
+            "Min",
+            &[
+                (&lo).into(),
+                Input::I64(if bidirectional { bound } else { 0 }),
+            ],
+            &[],
+        )?;
+        return op.onnx("Gather", &[Input::Ints(&table), (&offset).into()], &[]);
     }
-    let qp = op.onnx("Unsqueeze", &[q_pos_1d.into(), Input::Ints(&[1])], &[])?;
-    let kp = op.onnx("Unsqueeze", &[k_pos_1d.into(), Input::Ints(&[0])], &[])?;
-    // relative_position = k_pos - q_pos
-    let rel = op.onnx("Sub", &[(&kp).into(), (&qp).into()], &[])?;
 
     let (half, base_bucket, nonneg_rel) = if bidirectional {
         let half = (num_buckets / 2) as i64;
-        let is_pos = op.onnx("Greater", &[(&rel).into(), Input::I64(0)], &[])?;
+        let is_pos = op.onnx("Greater", &[rel.into(), Input::I64(0)], &[])?;
         let base = op.onnx(
             "Where",
             &[(&is_pos).into(), Input::I64(half), Input::I64(0)],
             &[],
         )?;
-        let abs_rel = op.onnx("Abs", &[(&rel).into()], &[])?;
+        let abs_rel = op.onnx("Abs", &[rel.into()], &[])?;
         (half, base, abs_rel)
     } else {
         let half = num_buckets as i64;
-        let neg_rel = op.onnx("Neg", &[(&rel).into()], &[])?;
+        let neg_rel = op.onnx("Neg", &[rel.into()], &[])?;
         let clamped = op.onnx("Max", &[(&neg_rel).into(), Input::I64(0)], &[])?;
         (
             half,
@@ -2299,8 +2333,30 @@ fn build_t5_relative_bias(
         ],
         &[],
     )?;
-    let bucket_idx = op.add(&base_bucket, &val_bucket)?;
+    op.add(&base_bucket, &val_bucket)
+}
 
+/// Exact T5 relative position bucket bias `[1, heads, q_len, k_len]`.
+fn build_t5_relative_bias(
+    op: &mut OpBuilder<'_>,
+    q_pos_1d: &Value,
+    k_pos_1d: &Value,
+    table_param: &Parameter,
+    num_buckets: usize,
+    max_distance: usize,
+    bidirectional: bool,
+) -> Result<Value> {
+    if num_buckets < 4 || max_distance < 2 {
+        return Err(bad(format!(
+            "T5 relative attention requires num_buckets >= 4 and max_distance >= 2, got ({num_buckets}, {max_distance})"
+        )));
+    }
+    let qp = op.onnx("Unsqueeze", &[q_pos_1d.into(), Input::Ints(&[1])], &[])?;
+    let kp = op.onnx("Unsqueeze", &[k_pos_1d.into(), Input::Ints(&[0])], &[])?;
+    // relative_position = k_pos - q_pos
+    let rel = op.onnx("Sub", &[(&kp).into(), (&qp).into()], &[])?;
+
+    let bucket_idx = relative_buckets(op, &rel, num_buckets, max_distance, bidirectional)?;
     // Gather from attn_rel_b [num_buckets, n_head] -> [q_len, k_len, n_head] -> [1, n_head, q_len, k_len]
     let table = read_parameter(op, table_param, DataType::Float32)?;
     let gathered = op.onnx(
@@ -2314,4 +2370,33 @@ fn build_t5_relative_bias(
         &[("perm", Attribute::Ints(vec![2, 0, 1]))],
     )?;
     op.onnx("Unsqueeze", &[(&transposed).into(), Input::Ints(&[0])], &[])
+}
+
+#[test]
+fn relative_bucket_tables_cover_both_directions_and_saturate() {
+    for bidirectional in [false, true] {
+        for (buckets, distance) in [(8, 128), (32, 128), (16, 64), (64, 256)] {
+            let table = bucket_table(buckets, distance, bidirectional);
+            let count = if bidirectional { buckets / 2 } else { buckets };
+            let exact = count / 2;
+            for delta in -512i64..=512 {
+                let relative = if bidirectional { delta } else { delta.min(0) };
+                let n = relative.unsigned_abs() as usize;
+                let expected = if n < exact {
+                    n
+                } else {
+                    let fraction =
+                        (n as f64 / exact as f64).ln() / (distance as f64 / exact as f64).ln();
+                    (exact + (fraction * (count - exact) as f64) as usize).min(count - 1)
+                } + if relative > 0 { count } else { 0 };
+                let i = relative
+                    .clamp(-(distance as i64), distance as i64)
+                    .rem_euclid(table.len() as i64) as usize;
+                assert_eq!(
+                    table[i], expected as i64,
+                    "{buckets}/{distance} offset {delta}"
+                );
+            }
+        }
+    }
 }
