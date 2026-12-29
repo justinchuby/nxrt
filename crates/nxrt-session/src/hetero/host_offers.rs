@@ -301,15 +301,13 @@ impl HostRegionOffers {
                 provider: candidate.provider.clone(),
             })
             .collect();
-        let whole_graph_nodes = if source.subgraphs().is_empty() {
-            validate_source_for_host_regions(&source, &providers, limits)?;
-            None
-        } else {
-            validate_source_for_whole_host_region(&source, &providers, limits)?;
-            // The installed compiler can have a larger budget than its
-            // caller. Audit the complete tree before querying any issuer.
+        let scope = validate_source_for_host_regions(&source, &providers, limits)?;
+        let whole_graph_nodes = if scope == HostRegionScope::Whole {
+            // The installed compiler can have a larger budget than its caller.
             validate_portable_host_calls(&source, limits)?;
             Some(source.nodes().keys().collect::<Vec<_>>())
+        } else {
+            None
         };
         let admission_nodes = whole_graph_nodes.as_deref().unwrap_or_default();
         let planner;

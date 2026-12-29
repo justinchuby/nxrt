@@ -1,6 +1,160 @@
 use super::*;
 
 #[test]
+fn explicit_host_plans_keep_control_flow_under_one_exact_claim() {
+    let graph = fixed_private_if_graph();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let whole = SourceRegionClaim::from_membership(&view, &nodes, |_| true);
+    let head = SourceRegionClaim::from_membership(&view, &nodes[..1], |n| n == nodes[0]);
+    let tail = SourceRegionClaim::from_membership(&view, &nodes[1..], |n| n != nodes[0]);
+    let mut extra = whole.clone();
+    extra.output_values.extend(&head.output_values);
+    let mut missing = whole.clone();
+    missing.input_values.pop();
+
+    let queries = ModelPathLog::default();
+    let mut first = AcceleratorEp::new(vec![]);
+    first.host_model_paths = Some(queries.clone());
+    first.host_offers = Some(vec![
+        head.clone(),
+        tail.clone(),
+        extra.clone(),
+        missing.clone(),
+    ]);
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(first),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: linked_compile_only_cpu(&weights, limits),
+        },
+    ];
+    let select = |claims: Vec<SourceRegionClaim>| {
+        plan_with_selected_host_regions(
+            &graph,
+            &providers,
+            claims.into_iter().map(|claim| (EpId(1), claim)).collect(),
+            &weights,
+            None,
+            &limits,
+        )
+    };
+    for claims in [
+        vec![head.clone()],
+        vec![head, tail],
+        vec![extra],
+        vec![missing],
+    ] {
+        assert!(matches!(
+            select(claims),
+            Err(SessionError::HeterogeneousExecutionUnsupported { .. })
+        ));
+    }
+    let selected = select(vec![whole]).unwrap();
+    assert!(queries.lock().unwrap().is_empty());
+    let discovered =
+        plan_with_host_region_discovery(&graph, &providers, &weights, &limits).unwrap();
+    assert_eq!(queries.lock().unwrap().len(), 1);
+    assert!(matches!(
+        plan_with_host_region_discovery(&graph, &providers[..1], &weights, &limits),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("exact whole Host offer")
+    ));
+    for plan in [selected, discovered] {
+        assert_host_owner(&plan, EpId(1));
+        assert_eq!(plan.partitions.len(), 1);
+        let mut session = RegionPlanBuilder {
+            weights: &weights,
+            providers: &providers,
+            memory_owner: &providers[1].provider,
+            execution_resources: None,
+            log_growing_symbols: false,
+            preparation: crate::PreparationOptions::Provider,
+            limits: &limits,
+            shared_weights: None,
+        }
+        .build(plan, &graph)
+        .unwrap();
+        assert_eq!(
+            session
+                .native_regions()
+                .next()
+                .unwrap()
+                .graph()
+                .subgraphs()
+                .len(),
+            2
+        );
+        for flag in [1, 0, 1] {
+            let condition = Tensor::from_raw(DataType::Bool, vec![], &[flag]).unwrap();
+            let x = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+            let inputs = [("condition", &condition), ("x", &x)];
+            assert_byte_identical(&session.run(&inputs).unwrap(), &reference(&graph, &inputs));
+        }
+    }
+}
+
+#[test]
+fn automatic_private_body_cover_never_delegates_the_whole_graph_to_completion() {
+    let graph = fixed_private_if_graph();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let whole = SourceRegionClaim::from_membership(&view, &nodes, |_| true);
+    let partial = SourceRegionClaim::from_membership(&view, &nodes[..1], |n| n == nodes[0]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    for complete in [true, false] {
+        let queries = ModelPathLog::default();
+        let mut completion = grouped_host_compiler(&graph, &[]);
+        completion.host_model_paths = Some(queries.clone());
+        completion.host_offers = Some(vec![whole.clone()]);
+        let mut primary = grouped_host_compiler(&graph, &[]);
+        primary.automatic_host_fallback = Some(Arc::new(completion));
+        primary.host_offers = Some(vec![if complete {
+            whole.clone()
+        } else {
+            partial.clone()
+        }]);
+        primary.inner = primary
+            .inner
+            .with_host_region_compiler(caller_bound_compiler(&weights, limits));
+        let primary = Arc::new(primary);
+        let result = crate::session_build::build_with_mode(
+            graph.clone(),
+            weights.clone(),
+            primary.clone(),
+            false,
+            true,
+            None,
+            None,
+            &limits,
+        );
+        assert!(queries.lock().unwrap().is_empty());
+        assert_eq!(
+            primary.compiled_host_claims.lock().unwrap().len(),
+            usize::from(complete)
+        );
+        if complete {
+            let mut session = result.unwrap();
+            assert_host_owner(&session.routing().unwrap().program.plan, EpId(0));
+            let condition = Tensor::from_raw(DataType::Bool, vec![], &[0]).unwrap();
+            let x = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+            let inputs = [("condition", &condition), ("x", &x)];
+            assert_byte_identical(&session.run(&inputs).unwrap(), &reference(&graph, &inputs));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
 fn ordered_host_cover_keeps_private_control_flow_ahead_of_terminal_fallback() {
     let graph = fixed_private_if_graph();
     let cache = source_view_cache(&graph).unwrap();

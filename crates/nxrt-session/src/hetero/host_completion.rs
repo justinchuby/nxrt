@@ -31,29 +31,32 @@ pub(super) fn selected_host_partitions(
     Ok(regions)
 }
 
+/// Private child graphs and lexical captures must stay with one compiler.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostRegionScope {
+    Splittable,
+    Whole,
+}
+
 pub(super) fn validate_source_for_host_regions(
     graph: &Graph,
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
-) -> Result<()> {
+) -> Result<HostRegionScope> {
     validate_region_source(graph, providers, limits)?;
-    validate_host_split_boundary(graph)
+    if graph.subgraphs().is_empty() {
+        validate_host_split_boundary(graph)?;
+        return Ok(HostRegionScope::Splittable);
+    }
+    validate_tensor_program_boundary(graph, TensorProgram::WholeHost)?;
+    validate_immutable_initializer_inputs(graph)?;
+    validate_host_region_ports(graph, source_ports_requiring_fixed_geometry(graph))?;
+    Ok(HostRegionScope::Whole)
 }
 
 pub(crate) fn validate_host_split_boundary(graph: &Graph) -> Result<()> {
     validate_mixed_tensor_graph(graph)?;
     validate_static_values(graph, source_ports_requiring_fixed_geometry(graph))
-}
-
-pub(super) fn validate_source_for_whole_host_region(
-    graph: &Graph,
-    providers: &[ProviderPlacement],
-    limits: &OnnxLoadLimits,
-) -> Result<()> {
-    validate_region_source(graph, providers, limits)?;
-    validate_tensor_program_boundary(graph, TensorProgram::WholeHost)?;
-    validate_immutable_initializer_inputs(graph)?;
-    validate_host_region_ports(graph, source_ports_requiring_fixed_geometry(graph))
 }
 
 pub(super) fn validate_region_source(

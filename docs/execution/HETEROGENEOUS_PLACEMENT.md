@@ -1394,8 +1394,15 @@ without expanding model-local functions. When the plan retains compiled
 Host offers, pass the same `Arc<WeightStore>` or a clone of that handle to
 execution. Replacing the store or the retained graph requires new offers.
 The executor rejects either change before compiling a region.
-The first compatible offer wins;
-missing boundary ports, overlaps, and cycles leave the affected nodes eligible
+If the source contains private control-flow bodies, both APIs require one
+exact whole Host offer. Discovery skips partial or inexact offers and keeps
+provider priority. An explicit selection cannot combine partial offers or
+expose extra outputs. The selected compiler owns every child and lexical
+capture. Automatic discovery can select the primary compiler's whole
+program. A completion provider cannot take the graph by itself. The
+caller's expansion budget still applies before discovery.
+
+For splittable graphs the first compatible offer wins. Missing boundary ports, overlaps, and cycles leave the affected nodes eligible
 for later offers or leaf providers. If the last Host provider's greedy
 selection leaves gaps, a bounded search tries its alternative whole offers
 for the remaining nodes without changing earlier assignments. A complete

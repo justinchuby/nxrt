@@ -19,7 +19,8 @@ pub fn plan(
 /// Within each provider, prefer the first eligible offer in discovery order.
 /// This API uses the supplied source snapshot without expanding model functions.
 /// Keep the same weight store for execution. Compiled offers may depend on
-/// external initializers inspected during discovery.
+/// external initializers inspected during discovery. With private child graphs,
+/// only an exact whole Host claim can own the program.
 pub fn plan_with_host_region_discovery(
     graph: &Graph,
     providers: &[ProviderPlacement],
@@ -156,35 +157,6 @@ impl<'g> OrderedHostSource<'g> {
     ) -> Result<Option<HeterogeneousPlan>> {
         let (graph, weights, limits, model_path) =
             (self.graph, self.weights, self.limits, self.model_path);
-        if !graph.subgraphs().is_empty()
-            && compile_fallback.is_none()
-            && let [provider] = providers
-        {
-            validate_source_for_whole_host_region(graph, std::slice::from_ref(provider), limits)?;
-            require_host_region_compiler(provider)?;
-            let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-            let offers =
-                SourceRegionClaim::query(provider.provider.as_ref(), graph, &resolver, model_path)?;
-            let cache = source_view_cache(graph)?;
-            let view = nxrt_ir::GraphView::new(graph, &cache);
-            let ports = OrtGraphView::new(&view);
-            if let Some(offer) = offers
-                .into_iter()
-                .find(|offer| ports.classify_boundary(offer) == SourceBoundary::ExactWhole)
-            {
-                let region = compiled_host_partition(provider, offer, None);
-                return bind_discovered_host_cover(
-                    graph,
-                    vec![region],
-                    providers,
-                    weights,
-                    model_path,
-                    Some(preparation),
-                )
-                .map(Some);
-            }
-            return Ok(None);
-        }
         let Some(regions) = discover_host_cover_with_fallback(
             graph,
             providers,
@@ -367,7 +339,7 @@ fn discover_host_region_cover<'a>(
     mode: HostOfferMode<'_>,
     prepare: Option<HostCandidatePreparation<'a, '_>>,
 ) -> Result<Option<Vec<Partition>>> {
-    validate_source_for_host_regions(graph, providers, limits)?;
+    let scope = validate_source_for_host_regions(graph, providers, limits)?;
     let cache = source_view_cache(graph)?;
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights);
     let discovery = HostOfferDiscovery {
@@ -375,6 +347,41 @@ fn discover_host_region_cover<'a>(
         model_path,
         mode,
     };
+    if scope == HostRegionScope::Whole {
+        // Completion may only extend an existing split. Automatic placement
+        // can still ask the primary for a whole program. Ordered probes have
+        // already visited every registration and audited their shared source.
+        let candidates = match mode {
+            HostOfferMode::PreferWhole(_) if prepare.is_some() => return Ok(None),
+            HostOfferMode::Automatic => &providers[..1],
+            _ => providers,
+        };
+        if !matches!(mode, HostOfferMode::PreferWhole(_)) {
+            validate_portable_host_calls(graph, limits)?;
+        }
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let ports = OrtGraphView::new(&view);
+        for slot in candidates {
+            if slot.provider.host_region_compiler().is_none()
+                || !slot.provider.device_id().is_host_accessible()
+            {
+                continue;
+            }
+            if let Some(offer) = discovery
+                .query(graph, slot, &[])?
+                .into_iter()
+                .find(|claim| ports.classify_boundary(claim) == SourceBoundary::ExactWhole)
+            {
+                return Ok(Some(vec![compiled_host_partition(slot, offer, None)]));
+            }
+        }
+        // Only ordered probing can move directly to the next candidate.
+        // Automatic placement must preserve its existing CPU retry policy.
+        return match mode {
+            HostOfferMode::PreferWhole(_) => Ok(None),
+            _ => Err(private_body_refusal()),
+        };
+    }
     let selected = select_priority_regions(
         graph,
         &cache,
@@ -387,6 +394,12 @@ fn discover_host_region_cover<'a>(
         PriorityRegionSelection::NoRetainedRegion => None,
         selected => Some(selected.into_cover(graph, &cache)),
     })
+}
+
+fn private_body_refusal() -> SessionError {
+    SessionError::HeterogeneousExecutionUnsupported {
+        placement_summary: "private control-flow bodies require one exact whole Host offer. Select a compiler that covers every node and exposes exactly the source inputs and outputs".into(),
+    }
 }
 
 pub(super) fn validate_host_offer_path(model_path: Option<&Path>) -> Result<()> {
@@ -402,7 +415,8 @@ pub(super) fn validate_host_offer_path(model_path: Option<&Path>) -> Result<()> 
 /// `selected` are restricted to those offers. Other providers may offer
 /// further compiled regions around them in priority order, or use the legacy
 /// leaf adapter if they have no Host compiler. All compiled offers use this
-/// original source, model path and initializer store.
+/// original source, model path and initializer store. With private child graphs,
+/// a nonempty selection must contain one exact whole Host claim.
 pub fn plan_with_selected_host_regions(
     graph: &Graph,
     providers: &[ProviderPlacement],
@@ -415,14 +429,29 @@ pub fn plan_with_selected_host_regions(
         return plan(graph, providers, limits);
     }
     validate_host_offer_path(model_path)?;
-    validate_source_for_host_regions(graph, providers, limits)?;
-    let seeded: HashSet<_> = selected.iter().map(|(ep, _)| *ep).collect();
+    let scope = validate_source_for_host_regions(graph, providers, limits)?;
+    if scope == HostRegionScope::Whole {
+        validate_portable_host_calls(graph, limits)?;
+        let [(_, claim)] = selected.as_slice() else {
+            return Err(private_body_refusal());
+        };
+        let cache = source_view_cache(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        if OrtGraphView::new(&view).classify_boundary(claim) != SourceBoundary::ExactWhole {
+            return Err(private_body_refusal());
+        }
+    }
     let regions = selected_host_partitions(providers, selected)?;
-    let fallback_providers: Vec<_> = providers
-        .iter()
-        .filter(|slot| !seeded.contains(&slot.ep))
-        .cloned()
-        .collect();
+    let fallback_providers = if scope == HostRegionScope::Whole {
+        Vec::new()
+    } else {
+        let seeded: HashSet<_> = regions.iter().map(|region| region.ep).collect();
+        providers
+            .iter()
+            .filter(|slot| !seeded.contains(&slot.ep))
+            .cloned()
+            .collect()
+    };
     let source = Arc::new(graph.clone());
     let regions = if fallback_providers.is_empty() {
         regions
