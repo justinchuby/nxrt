@@ -75,7 +75,7 @@ pub(super) fn lower(
             .and_then(|spec| spec.group_matrix())
             .ok_or_else(|| unsupported(node, "invalid grouped normalization geometry"))?;
         let rows = builder.reshape(x, matrix)?;
-        let (centered, std) =
+        let (centered, std, mean) =
             centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
         // Match RegionProgram::normalize_rows, including rounding
         // the inverse before multiplication on deep residual paths.
@@ -83,11 +83,13 @@ pub(super) fn lower(
         let one = expand_wire(builder, &one, std.shape())?;
         let inverse = builder.binary(Binary::Div, &one, &std)?;
         if subgroup && rank == 4 && aligned(x.shape(), matrix) {
+            // Recompute the subtraction in the affine shader so the centered
+            // tensor has one consumer and can fuse into the variance square.
             let fused = swish(graph, *output);
             let value = emit(
                 builder,
                 x.shape(),
-                &centered,
+                [&rows, &mean],
                 &inverse,
                 scale,
                 bias,
@@ -109,7 +111,7 @@ pub(super) fn lower(
 fn emit(
     builder: &mut Builder,
     shape: [i32; 4],
-    centered: &Value,
+    [rows, mean]: [&Value; 2],
     inverse: &Value,
     scale: &Value,
     bias: &Value,
@@ -117,7 +119,7 @@ fn emit(
 ) -> Result<Value> {
     let [batch, channels, height, width] = shape;
     let slices = width / 4;
-    let groups = centered.shape()[2] / batch;
+    let groups = rows.shape()[2] / batch;
     // Keep each FP32 rounding point through the channel affine. Even
     // a single contraction here can change later low-precision inputs.
     let activation = swish.map(float_swish).unwrap_or_default();
@@ -139,7 +141,8 @@ MAIN_FUNCTION($0) {{
   {{
     #pragma clang fp reassociate(off)
     #pragma clang fp contract(off)
-    float4 z = args.src.Read(row,0,idx,0) * v;
+    float4 centered = args.src.Read(row, 0, idx, 0) - args.avg.Read(row, 0, 0, 0).x;
+    float4 z = centered * v;
     result = z * gain + bias;
   }}
   {activation}
@@ -155,7 +158,8 @@ MAIN_FUNCTION($0) {{
         builder.shader(
             &shader,
             &[
-                (c"src", centered),
+                (c"src", rows),
+                (c"avg", mean),
                 (c"inverse", inverse),
                 (c"gain", scale),
                 (c"bias", bias),
@@ -211,7 +215,7 @@ fn metal_spatial_group_matches_unfused_rounding() -> anyhow::Result<()> {
     // The same logical rows in rank three take the unfused path.
     let gain = [1.3003, -0.701, 2.5011, 0.103];
     let bias = [-0.20013, 0.5007, 1.5001, 0.803];
-    for (h, w) in [(16, 32), (43, 12), (32, 64)] {
+    for (h, w) in [(16, 32), (43, 12), (32, 64), (80, 128)] {
         let data: Vec<_> = (0..8 * h * w)
             .map(|i| {
                 let offset = [8192., -8192., 1.25, -0.75][i / (2 * h * w)];
