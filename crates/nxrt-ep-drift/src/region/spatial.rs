@@ -774,6 +774,10 @@ fn tensor_convolution_pads_partial_spatial_tiles_but_requires_complete_channels(
             (1, 32, 64, 5, 24, true, true),
             (1, 32, 64, 5, 13, true, true),
             (3, 32, 64, 7, 11, true, true),
+            (3, 32, 64, 5, 8, true, true),
+            (8, 32, 64, 5, 8, true, true),
+            (5, 32, 64, 3, 13, true, true),
+            (3, 32, 64, 9, 8, true, true),
             (1, 32, 64, 5, 13, false, false),
             (2, 32, 32, 4, 32, false, false),
         ] {
@@ -803,7 +807,10 @@ fn tensor_convolution_pads_partial_spatial_tiles_but_requires_complete_channels(
                     assert!(program.direct);
                     let tiles = batch * ((h * ((w + 7) / 8) + 3) / 4);
                     let pixels = if tiles % 2 == 0 { 64 } else { 32 };
-                    let groups = tiles * 32 / pixels;
+                    // Each row contributes a whole number of eight-pixel
+                    // fragments. Only the last group rounds up across batches.
+                    let padded_width = (w + 7) / 8 * 8;
+                    let groups = (batch * h * padded_width + pixels - 1) / pixels;
                     let channels = if oc % 64 == 0 && groups >= 8 { 64 } else { 32 };
                     assert!(
                         program
@@ -1487,9 +1494,15 @@ MAIN_FUNCTION($0) {{
     // Read 16 adjacent OIHW channels as one contiguous reduction of
     // 144 elements. Only the activation tile needs local staging.
     if direct_filter {
-        // Halving the channel grid underfills the GPU on small feature maps.
+        // Packed inputs can fill the end of a spatial tile from the next
+        // batch. Only the final workgroup needs padding. The packed port
+        // bounds batch * height * width within the signed index range.
+        let pixel_groups = if packed_input {
+            1 + (batch * oh * fragments - 1) / (4 * tiles_per_group)
+        } else {
+            y_groups / tiles_per_group
+        };
         // Keep at least eight independent pixel groups per wide channel tile.
-        let pixel_groups = y_groups / tiles_per_group;
         // FP32 staging holds 144 rows per pixel. Reuse that space
         // for 128 output rows only when the grid stays large.
         let blocks = if float_bank && oc % 128 == 0 && pixel_groups >= 128 {
@@ -1538,12 +1551,10 @@ MAIN_FUNCTION($0) {{
                     r#"int batch_id[{tiles_per_group}], row[{tiles_per_group}], slice[{tiles_per_group}];
   #pragma unroll
   for (int tile = 0; tile < {tiles_per_group}; ++tile) {{
-    int group_y = ucl::GetGroupId<1>() * {spatial_parts} + tile % {spatial_parts}
-                + (tile / {spatial_parts}) * ({y_groups} / {batch_parts});
-    int local_y = group_y % {y_per_batch};
-    batch_id[tile] = group_y / {y_per_batch};
-    int frag_id = local_y * 4 + sub;
-    row[tile] = frag_id / {fragments};
+    int frag_id = (ucl::GetGroupId<1>() * {tiles_per_group} + tile) * 4 + sub;
+    int line = frag_id / {fragments};
+    batch_id[tile] = line / {oh};
+    row[tile] = batch_id[tile] < {batch} ? line % {oh} : {oh} + 1;
     slice[tile] = (frag_id % {fragments}) * 2;
   }}
 "#

@@ -21490,6 +21490,11 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
             ((1, 4, 1, 32, 3), 32, 32, false),
             ((1, 5, 1, 64, 3), 64, 32, true),
             ((4, 3, 1, 32, 3), 32, 32, true),
+            // Cross batch boundaries within one tile, including a final
+            // inactive fragment and partial vectors at the right edge.
+            ((3, 5, 1, 8, 3), 32, 64, true),
+            ((5, 3, 1, 13, 3), 32, 32, false),
+            ((3, 9, 1, 8, 3), 32, 64, false),
             // Three input blocks and two output blocks with independent left/right halos.
             ((1, 9, 1, 32, 3), 96, 64, false),
             // Odd tile count retains the single-tile path.
