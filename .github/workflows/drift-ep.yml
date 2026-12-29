@@ -5,6 +5,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - ".github/workflows/drift-ep.yml"
+      - "mobile/android/android_elf.py"
       - ".github/scripts/check_drift_metal_archive.py"
       - ".github/scripts/drift_cargo_artifacts.py"
       - ".github/scripts/test_drift_cargo_artifacts.py"
@@ -426,9 +427,7 @@ jobs:
           cp "$toolchain/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" drift-artifacts/
           python3 .github/scripts/drift_cargo_artifacts.py copy-test \
             drift-android-artifacts.jsonl strict_session drift-artifacts/strict_session
-          for artifact in drift-artifacts/*; do
-            readelf -h "$artifact" | grep -E 'Machine: +AArch64$'
-          done
+          python3 mobile/android/android_elf.py drift-artifacts/*
           test -x drift-artifacts/strict_session
       - uses: actions/upload-artifact@v7
         with:

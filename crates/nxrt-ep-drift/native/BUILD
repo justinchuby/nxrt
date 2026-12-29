@@ -7,7 +7,7 @@ exceptions = select({
 
 # An ELF backend must be self-contained apart from its declared libraries.
 require_defined_symbols = select({
-    "@platforms//os:android": ["-Wl,-z,defs"],
+    "@platforms//os:android": ["-Wl,-z,defs", "-Wl,-z,max-page-size=16384"],
     "@platforms//os:linux": ["-Wl,-z,defs"],
     "//conditions:default": [],
 })

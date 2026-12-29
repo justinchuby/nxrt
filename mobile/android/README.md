@@ -136,3 +136,22 @@ Both include the same core classes and JNI library name. Upgrade the whole
 coordinate together and refresh Gradle dependencies if restaging a dev version.
 No Rust or native build is required in the app. If Android reports
 `INSTALL_FAILED_NO_MATCHING_ABIS`, use an arm64-v8a device or emulator.
+
+## Test the standalone Drift provider
+
+Use the extracted `drift-android-arm64` artifact from a trusted build of
+`.github/workflows/drift-ep.yml`. Select an ARM64 development target from
+`adb devices`. Run from the repository root with Android platform tools on PATH.
+
+```bash
+ANDROID_SERIAL=emulator-5554 mobile/android/check-drift.sh ./drift-android-arm64
+```
+
+The script checks 16 KB ELF alignment, reports the target page size, runs
+strict BiasAdd and linear and circular TensorScatter through OpenGL ES, then
+removes its temporary device directory. Pass `opencl` as the second argument
+on devices with an OpenCL driver. A missing driver fails the check.
+
+These tests exercise a separate native plugin. The Core and Hub AARs still
+use their built-in providers. Software GLES on an emulator tests correctness
+only. Check hardware support and performance separately on physical devices.
