@@ -561,8 +561,10 @@ authorizes sharing allocation domains.
 An incompatible transfer returns an error without trying another route.
 
 To check how much storage forks still share within one engine,
-[measure a committed slot](genai/WORKFLOW_CHECKPOINTS.md#measure-live-storage-across-branches)
-with `engine.workflow_slot_storage(&[&parent_name, &child_name], "left")?`.
+[measure committed slots](genai/WORKFLOW_CHECKPOINTS.md#measure-live-storage-across-branches)
+with `engine.workflow_slot_storage(&[&parent_name, &child_name], SlotScope::All)?`.
+Import `SlotScope` from `nxrt_engine::managed`. Select a single slot with
+`SlotScope::Slot("left")` or a declared group with `SlotScope::Group("history")`.
 Use `unique_bytes` for their combined backing and `saved_bytes()` for
 the extra space separate copies at the same capacity would need.
 

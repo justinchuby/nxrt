@@ -274,6 +274,7 @@ CASES = {
         "invoke::slots::workflow::package::bundle::scoped_switch_checks_owners_and_preserves_retained_peer_reuse",
         "invoke::slots::workflow::package::bundle::fixed_package_switches_components_by_logical_slot_without_host_staging",
         "invoke::slots::workflow::package::bundle::fixed_package_maps_reversed_successors_and_retries_a_failed_readback",
+        "invoke::slots::workflow::package::live_storage_deduplicates_aliases_across_opaque_groups",
         "invoke::slots::workflow::package::migration_charges_foreign_slots_and_carries_before_reading_pages",
         "invoke::slots::workflow::package::checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage",
         "invoke::impossible_projection_never_exports_the_history",

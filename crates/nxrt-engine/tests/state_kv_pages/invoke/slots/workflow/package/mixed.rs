@@ -1374,8 +1374,19 @@ fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
     let old = first.checkpoint(&state)?;
     assert!(second.plan_migration(&mut state, 100).is_err());
     let fork = first.fork(&state)?;
-    let shared =
-        nxrt_engine::managed::ManagedWorkflowState::slot_storage(&[&state, &fork], "carry")?;
+    use nxrt_engine::managed::{
+        ManagedWorkflowState,
+        SlotScope::{All, Group, Slot},
+    };
+    let shared = ManagedWorkflowState::slot_storage(&[&state, &fork], Slot("carry"))?;
+    let coupled = ManagedWorkflowState::slot_storage(&[&state, &fork], Group("coupled"))?;
+    assert_eq!(
+        coupled,
+        ManagedWorkflowState::slot_storage(&[&state, &fork], All)?
+    );
+    assert_eq!((coupled.logical_bytes, coupled.referenced_bytes), (64, 96));
+    assert_eq!((coupled.unique_bytes, coupled.saved_bytes()), (48, 48));
+    assert_eq!((coupled.unique_units, coupled.shared_units), (3, 3));
     assert_eq!((shared.logical_bytes, shared.unique_bytes), (32, 16));
     assert_eq!(shared.shared_units, 2);
     drop(fork);

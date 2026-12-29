@@ -1451,13 +1451,15 @@ fn managed_session_selection_replaces_private_slots_and_keeps_siblings_isolated(
 #[test]
 fn live_slot_storage_counts_only_selected_branches_and_backing() -> anyhow::Result<()> {
     use nxrt_engine::managed::ManagedKvStorage::{Contiguous, Dense, Paged};
+    use nxrt_engine::managed::SlotScope::{All, Group, Slot};
+    let left = Slot("left");
     let temp = tempfile::tempdir()?;
     let package = handoff_package(temp.path())?;
     for (storage, bytes, units) in [(Dense, 80, 2), (Paged, 96, 3), (Contiguous, 512, 1)] {
         let mut engine = handoff_engine(&package, storage, 32, None)?;
         let parent = engine.create_session()?;
         let p = parent.to_string();
-        assert!(engine.workflow_slot_storage(&[&p], "left").is_err());
+        assert!(engine.workflow_slot_storage(&[&p], left).is_err());
         engine.generate_in_session(parent, input("x").request)?;
         let fork = |engine: &mut Engine| -> anyhow::Result<_> {
             let plan = engine.prepare_session_fork(parent, engine.session_position(parent)?)?;
@@ -1468,21 +1470,35 @@ fn live_slot_storage_counts_only_selected_branches_and_backing() -> anyhow::Resu
         let c = child.to_string();
         let s = sibling.to_string();
         let old = engine.session_version(parent)?;
-        let pins = engine.workflow_slot_storage(&[&p, &c, &s], "left")?;
+        let pins = engine.workflow_slot_storage(&[&p, &c, &s], left)?;
+        assert_eq!(
+            engine.workflow_slot_storage(&[&p, &c, &s], Group("history"))?,
+            pins
+        );
+        assert_eq!(engine.workflow_slot_storage(&[&p, &c, &s], All)?, pins);
+        let err = engine
+            .workflow_slot_storage(&[&p], Group("left"))
+            .unwrap_err();
+        assert!(err.to_string().contains("workflow.slot_groups"), "{err:#}");
+        assert!(engine.workflow_slot_storage(&[], All).is_err());
         assert_eq!(pins.logical_bytes, 3 * 80);
         assert_eq!((pins.unique_units, pins.shared_units), (units, units));
         assert_eq!((pins.unique_bytes, pins.shared_bytes), (bytes, bytes));
         assert_eq!(pins.saved_bytes(), 2 * bytes);
-        assert_eq!(engine.workflow_slot_storage(&[&p], "left")?.shared_bytes, 0);
-        let err = engine.workflow_slot_storage(&[&p, &p], "left").unwrap_err();
+        assert_eq!(engine.workflow_slot_storage(&[&p], left)?.shared_bytes, 0);
+        let err = engine.workflow_slot_storage(&[&p, &p], left).unwrap_err();
         assert!(err.to_string().contains("duplicate session"), "{err:#}");
-        assert!(engine.workflow_slot_storage(&[&p], "missing").is_err());
+        assert!(
+            engine
+                .workflow_slot_storage(&[&p], Slot("missing"))
+                .is_err()
+        );
         engine.require_session_version(parent, &old)?;
 
         // Same contents and local page numbers, independent backing.
         let other = engine.create_session()?;
         engine.generate_in_session(other, input("x").request)?;
-        let independent = engine.workflow_slot_storage(&[&p, &other.to_string()], "left")?;
+        let independent = engine.workflow_slot_storage(&[&p, &other.to_string()], left)?;
         assert_eq!(
             (independent.unique_bytes, independent.shared_bytes),
             (2 * bytes, 0)
@@ -1490,7 +1506,7 @@ fn live_slot_storage_counts_only_selected_branches_and_backing() -> anyhow::Resu
         engine.close_session(other)?;
 
         engine.generate_in_session(child, input("x").request)?;
-        let first = engine.workflow_slot_storage(&[&p, &c], "left")?;
+        let first = engine.workflow_slot_storage(&[&p, &c], left)?;
         // The first contiguous writer extends the same bank beyond the
         // protected prefix. A second writer must detach to preserve it.
         assert_eq!(
@@ -1502,18 +1518,15 @@ fn live_slot_storage_counts_only_selected_branches_and_backing() -> anyhow::Resu
             }
         );
         engine.generate_in_session(sibling, input("x").request)?;
-        let both = engine.workflow_slot_storage(&[&c, &s], "left")?;
+        let both = engine.workflow_slot_storage(&[&c, &s], left)?;
         assert_eq!(both.shared_bytes, if storage == Paged { 64 } else { 0 });
         assert_eq!(both.shared_units, if storage == Paged { 2 } else { 0 });
         assert_eq!(both.referenced_bytes, both.unique_bytes + both.shared_bytes);
         engine.close_session(parent)?;
-        assert_eq!(engine.workflow_slot_storage(&[&c, &s], "left")?, both);
+        assert_eq!(engine.workflow_slot_storage(&[&c, &s], left)?, both);
         engine.close_session(child)?;
-        assert!(engine.workflow_slot_storage(&[&c, &s], "left").is_err());
-        assert_eq!(
-            engine.workflow_slot_storage(&[&s], "left")?.saved_bytes(),
-            0
-        );
+        assert!(engine.workflow_slot_storage(&[&c, &s], left).is_err());
+        assert_eq!(engine.workflow_slot_storage(&[&s], left)?.saved_bytes(), 0);
     }
     Ok(())
 }

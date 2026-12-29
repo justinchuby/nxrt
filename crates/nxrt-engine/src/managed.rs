@@ -25,7 +25,8 @@ pub(crate) use workflow::{ManagedBackend, ManagedFork};
 pub use workflow::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     ManagedWorkerFactory, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,
-    ProvisionalTensor, WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff, WorkflowPlacement,
+    ProvisionalTensor, SlotScope, WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff,
+    WorkflowPlacement,
 };
 
 /// Logical payloads for one source group of opaque slots. Each slot counts

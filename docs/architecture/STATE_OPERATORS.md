@@ -2417,11 +2417,18 @@ that must keep its cursors, use `advance_resumed` below.
 
 #### Inspect sharing across live pins
 
-[Measure one slot across selected branches](../genai/WORKFLOW_CHECKPOINTS.md#measure-live-storage-across-branches)
+[Measure opaque state across selected branches](../genai/WORKFLOW_CHECKPOINTS.md#measure-live-storage-across-branches)
 with `StateStorageUsage`. This optional observation gives no authority
 to fork, mutate, release or migrate a value. Only the selected pins
 participate. A unit shared by three pins contributes once to the union
 and twice to the savings.
+
+`SlotScope` selects a single slot, one declared group or all opaque
+slots in each committed frame. Resolve group membership in the workflow
+layer and pass the selected references together to the session layer.
+A single identity map spans the query. This preserves sharing between
+slots even in different groups. Only the selected stores participate.
+The raw graph path still takes explicit values without a workflow.
 
 A `StoredKv` implementation can opt in with `record_storage`. Report
 each reachable unit once per pin with `units.record(&pool, page_id, bytes)?`
