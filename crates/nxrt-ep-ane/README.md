@@ -369,6 +369,9 @@ consumers intact. Private rank-five views with a leading unit batch can
 also use rank-four surfaces through elementwise arithmetic and MatMul.
 Transpose must preserve that batch axis. Split and Concat can address
 the remaining axes using positive or negative logical indices.
+Dense video feeds with extra batch axes can enter through Reshape and
+exit through a terminal Reshape. The physical surface combines leading
+batch axes and stacks frames along height while the ABI retains all axes.
 
 The compiler can pack rows using additive ScatterND when destinations
 come from an exclusive Boolean prefix sum plus fixed batch offsets.
