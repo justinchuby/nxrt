@@ -533,8 +533,11 @@ a pin across a compatible reload. After loading the package under the same
 key and server budgets, use [`resume_checkpoint`](../NATIVE_SESSION_STATE.md#unload-and-reload-between-turns)
 on the new handle. An incompatible workflow leaves the point parked.
 
-Send `X-Session-Id` to reuse a committed history. For plain session chat,
-send the additional content in the last message. The response reports
+Send `X-Session-Id` to reuse a committed history. For plain workflow chat
+with prompt continuation, send the additional content in the last message.
+For a Native decoder, send the full message list on every turn, including
+system instructions and earlier replies. See the [session input guide](../RUST_SERVING.md#open-and-resume-a-named-session).
+The response reports
 `session_token_count`, the logical position used for branching. This
 can differ from the number of rows in the underlying KV store.
 If every participating group allows branching, POST

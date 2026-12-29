@@ -2,7 +2,7 @@
 use crate::{
     ParallelWorkerCount, Runtime, RuntimeConfig,
     completion_control::{Registration, new_id},
-    conversation::{SubmittedChat, submit_chat},
+    conversation::{ChatTarget, SubmittedChat, submit_chat},
     driver::{DriverEvent, DriverEventReceiver, DriverGeneration, GenerationDelivery},
     prompt::{ChannelDelta, ChannelGate},
     registry::ModelRequestLease,
@@ -174,6 +174,7 @@ impl Chat<'_> {
         self.request.model = id.into();
         self
     }
+    /// Require a registered conversation. Missing or evicted names fail before generation.
     pub fn session(mut self, id: impl Into<String>) -> Self {
         self.session = Some(id.into());
         self
@@ -192,6 +193,13 @@ impl Chat<'_> {
         mut self,
         delivery: GenerationDelivery,
     ) -> Result<(String, ModelRequestLease, SubmittedChat)> {
+        let target = match (self.session.as_deref(), self.prefix_scope) {
+            (Some(id), None) => ChatTarget::Existing(id),
+            (None, scope) => ChatTarget::Standalone(scope),
+            (Some(_), Some(_)) => anyhow::bail!(
+                "a named session owns its prefix scope. Remove prefix_scope or submit a standalone chat"
+            ),
+        };
         let handle = self
             .runtime
             .registry
@@ -204,16 +212,7 @@ impl Chat<'_> {
             default.apply_typed_chat(&mut self.request)?;
         }
         let id = new_id("chatcmpl-")?;
-        let turn = submit_chat(
-            self.runtime,
-            &handle,
-            &self.request,
-            self.session.as_deref(),
-            self.prefix_scope,
-            &id,
-            delivery,
-        )
-        .await?;
+        let turn = submit_chat(self.runtime, &handle, &self.request, target, &id, delivery).await?;
         Ok((id, lease, turn))
     }
     pub async fn generate(self) -> Result<ChatResponse> {

@@ -1334,11 +1334,12 @@ separate contracts; see [Native session state](../NATIVE_SESSION_STATE.md).
 
 The server maps client `X-Session-Id` strings to conversations through
 `SessionRegistry`, an `Arc<Mutex<SessionRegistryInner>>` with its own LRU
-(`crates/nxrt-serving/src/session.rs`,
-`routes/completions.rs:1310-1340`). That map is already thread-safe and already
-handles the create race explicitly with `SessionClaim::{Existing, Claimed}`, a
-loser closing the session it opened rather than leaking it
-(`session.rs:22-29`, `routes/completions.rs:1325-1338`).
+in `crates/nxrt-serving/src/session.rs`. An existing binding keeps its lease
+from history accounting through execution. A turn admitted against an
+absent name may only publish a fresh binding. If another request wins,
+`insert` rejects the duplicate before choosing an eviction victim. The
+loser closes its private session and returns a conflict. Even an idle
+winner may already have committed history missing from the loser's budget.
 
 PR #2012 already did half of this section's work. `SessionEntry` no longer stores
 a bare engine session id; it stores a placement, with the reason written into the
@@ -1354,7 +1355,7 @@ in the id is invisible to it, and clients continue to see an opaque
 ⚠️ **Two things did change, and neither is client-visible identity.**
 
 First, eviction closes a conversation, and a close takes the lease (§5), so
-`insert` and `claim` hand the evicted binding back *holding its guard*
+`insert` hands the evicted binding back *holding its guard*
 (`SessionRetirement`). The caller
 closes under that guard. The lease protects the old placement even if the
 client id is rebound to a new placement. Once a close starts, it must reach
@@ -2224,7 +2225,7 @@ keyed by `ModelSessionPlacement`) and the `#[must_use]` RAII `SessionLeaseGuard`
 The `SessionRegistry` owns the one map, because §4.2 requires it be readable
 before a command exists and §5.1 requires the same map answer for every loaded
 model. Acquisition happens on the calling task in the route handler
-(`routes/completions.rs`, `lease_bound_session`) **before** the session-carry
+(`nxrt-serving/src/conversation.rs`, `SessionAdmission::begin`) **before** the session-carry
 round trip, before the admission permit, and before the `DriverCommand` is built;
 a conflict is mapped through the pre-existing `package_capability_failure`, which
 matches on the `PackageCapabilityError` variant, so the 409 is the same 409 the

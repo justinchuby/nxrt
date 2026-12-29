@@ -194,6 +194,10 @@ CASES = {
         "sessions_are_lru_evicted_at_configured_cap",
     ],
     "nxrt-server-test": [
+        "tests::concurrent_turns_on_one_session_do_not_lose_a_conversation",
+        "tests::a_prompt_continuation_turn_is_charged_for_what_is_prepended",
+        "tests::a_native_decode_core_session_is_charged_for_what_it_attends",
+        "tests::a_decode_core_conversation_past_the_window_is_refused_not_answered_empty",
         "tests::max_loaded_models_evicts_least_recently_used",
         "cli::tests::session_limit_belongs_to_the_server_registry",
         "tests::a_lease_from_one_model_cannot_close_another_models_session",
@@ -203,10 +207,13 @@ CASES = {
         "tests::managed_package::parked_package_rejects_replacement_then_resumes_after_reload",
     ],
     "nxrt-serving-test-runtime": [
+        "session_admission_scoped_chat_requires_a_live_name_after_eviction",
+        "session_admission_native_chat_reconciles_full_history_after_an_edit",
         "scoped_serving_runtime_keeps_anonymous_and_trusted_prefixes_apart",
         "scoped_serving_chat_uses_host_scope_for_buffered_and_streamed_turns",
     ],
     "nxrt-serving-test": [
+        "conversation::tests::session_admission_rejects_a_late_binding_even_after_the_winner_finishes",
         "driver::tests::admission_tests::scoped_serving_preserves_partition_through_batch_and_backfill",
         "driver::tests::admission_tests::native_promotion_refuses_distinct_workers_with_colliding_ids",
         "driver::tests::native_fork_publication_tests::driver_selects_exact_live_versions_and_holds_both_leases_until_publication",

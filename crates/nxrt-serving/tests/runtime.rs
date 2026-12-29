@@ -112,7 +112,7 @@ async fn scoped_serving_chat_uses_host_scope_for_buffered_and_streamed_turns() -
             0
         );
     }
-    let session = nxrt_serving::conversation::create_session(&runtime).await?;
+    let session = nxrt_serving::conversation::create_session(&runtime, "", None).await?;
     for bad in [
         chat().session(&session).prefix_scope(a),
         chat().prefix_scope(a).session(&session),
@@ -216,9 +216,123 @@ async fn chat_channels_match_buffered_and_release_dropped_stream() -> anyhow::Re
         }
     })
     .await?;
-    let session = nxrt_serving::conversation::create_session(&runtime).await?;
+    let session = nxrt_serving::conversation::create_session(&runtime, "", None).await?;
     chat().session(&session).generate().await?;
     nxrt_serving::conversation::delete_session(&runtime, &session).await?;
     runtime.shutdown().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn session_admission_scoped_chat_requires_a_live_name_after_eviction() -> anyhow::Result<()> {
+    use nxrt_serving::conversation::{ConversationError, create_session, delete_session};
+    let runtime = Runtime::builder()
+        .model(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"))
+        .config(RuntimeConfig {
+            max_sessions: 1,
+            engine_config: EngineConfig {
+                native_device: Some(NativeDecodeDevice::Cpu),
+                kv_cache_ram_bytes: Some(1 << 20),
+                kv_cache_disk_bytes: Some(0),
+                kv_cache_block_tokens: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .parallel(1)
+        .build()
+        .await?;
+    let a = nxrt_serving::PrefixCacheScope::new([1; 32]);
+    let b = nxrt_serving::PrefixCacheScope::new([2; 32]);
+    let chat = || {
+        runtime
+            .chat(vec![ChatMessage::user("tok1 tok2 tok3 tok4 tok5")])
+            .max_tokens(2)
+    };
+    let first = create_session(&runtime, "", Some(a)).await?;
+    chat().session(&first).generate().await?;
+    assert!(
+        chat()
+            .prefix_scope(a)
+            .generate()
+            .await?
+            .generation
+            .result
+            .prefix_cache_hit_len
+            > 0
+    );
+    assert_eq!(
+        chat()
+            .prefix_scope(b)
+            .generate()
+            .await?
+            .generation
+            .result
+            .prefix_cache_hit_len,
+        0
+    );
+    let second = create_session(&runtime, "", Some(b)).await?;
+    let winner = runtime.sessions.inspect_placement(&second)?.unwrap();
+    assert!(runtime.sessions.inspect_placement(&first)?.is_none());
+    for error in [
+        chat().session(&first).generate().await.err().unwrap(),
+        chat().session(&first).stream().await.err().unwrap(),
+    ] {
+        assert!(
+            matches!(error.downcast_ref(), Some(ConversationError::NotFound(reason)) if reason.contains(&first) && reason.contains("full history")),
+            "{error:#}"
+        );
+    }
+    assert_eq!(runtime.sessions.inspect_placement(&second)?, Some(winner));
+    assert!(runtime.sessions.inspect_placement(&first)?.is_none());
+    let mut stream = chat().session(&second).stream().await?;
+    while let Some(delta) = stream.next().await {
+        delta?;
+    }
+    assert!(stream.result().unwrap().prefix_cache_hit_len > 0);
+    delete_session(&runtime, &second).await?;
+    assert!(chat().session(&second).generate().await.is_err());
+    assert!(runtime.sessions.inspect_placement(&second)?.is_none());
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_admission_native_chat_reconciles_full_history_after_an_edit() -> anyhow::Result<()>
+{
+    use nxrt_serving::conversation::{create_session, delete_session};
+    let runtime = runtime().await?;
+    let session = create_session(&runtime, "", None).await?;
+    let messages = |system: &str| {
+        vec![
+            ChatMessage {
+                role: "system".into(),
+                ..ChatMessage::user(system)
+            },
+            ChatMessage::user("tok5"),
+        ]
+    };
+    let mut previous = 0;
+    for system in ["tok1", "tok2 tok3"] {
+        let reference = runtime
+            .chat(messages(system))
+            .max_tokens(2)
+            .generate()
+            .await?;
+        let named = runtime
+            .chat(messages(system))
+            .session(&session)
+            .max_tokens(2)
+            .generate()
+            .await?;
+        assert!(reference.prompt_tokens > previous);
+        assert_eq!(named.prompt_tokens, reference.prompt_tokens);
+        assert_eq!(
+            named.generation.result.token_ids,
+            reference.generation.result.token_ids
+        );
+        previous = reference.prompt_tokens;
+    }
+    delete_session(&runtime, &session).await?;
+    runtime.shutdown().await
 }

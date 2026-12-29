@@ -141,9 +141,7 @@ pub enum SessionRegistryError {
     AtCapacity { bound: usize },
     /// Publication without eviction preserves all existing conversations, even idle ones.
     NoVacancy { bound: usize },
-    /// The client id is already bound. Callers that mint their own id mint a
-    /// fresh one; callers that take an id from a client use
-    /// the atomic claim path, which resolves the collision instead.
+    /// Another request owns this name. Never retarget an admitted turn.
     AlreadyBound,
 }
 
@@ -230,21 +228,6 @@ pub struct SessionCloseMismatch {
     pub(crate) model: crate::lease::ModelKey,
     #[source]
     pub(crate) cause: anyhow::Error,
-}
-
-/// The outcome of binding a client id to an engine session.
-#[derive(Debug)]
-pub(crate) enum SessionClaim {
-    /// Another request bound this client id first; use its session and release
-    /// the one this caller opened.
-    Existing(ModelSessionPlacement),
-    /// This caller's session is now the client id's session.
-    ///
-    /// `evicted` is the binding dropped to make room, handed back *holding its
-    /// exclusive lease* so the caller can close it on the model that owns it
-    /// without racing a turn: nothing else can start one while the guard lives,
-    /// and the guard is released when the close returns.
-    Claimed { evicted: Option<SessionRetirement> },
 }
 
 /// One client id's binding: which conversation it names, and when it was last
@@ -432,28 +415,6 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Bind a client id to a conversation, atomically.
-    ///
-    /// Two requests carrying the same session id race to open it. Reading and
-    /// then inserting lets both miss, both open an engine session, and the
-    /// second insert orphan the first — so the two turns run in different
-    /// conversations and one of them is silently lost. The decision is made
-    /// under one lock instead, and the caller that loses closes the session it
-    /// had already opened.
-    pub(crate) fn claim(
-        &self,
-        client_id: String,
-        binding: ModelSessionPlacement,
-    ) -> Result<SessionClaim, SessionRegistryError> {
-        let mut inner = self.lock()?;
-        if let Some(existing) = inner.touch(&client_id) {
-            return Ok(SessionClaim::Existing(existing));
-        }
-        let evicted = self.make_room(&mut inner)?;
-        inner.bind(client_id, binding);
-        Ok(SessionClaim::Claimed { evicted })
-    }
-
     /// The conversation a client id names, model included.
     pub fn get(
         &self,
@@ -601,14 +562,8 @@ impl SessionRegistryInner {
 
     /// Bind a client id that is known not to be bound yet.
     ///
-    /// **The gauge moves here, at the mutation, and only here.** Reporting from
-    /// the callers instead is how the count and the map drift apart: `insert`
-    /// and `claim` cannot see whether `make_room` evicted somebody, so an
-    /// unconditional increment in either of them counts a replacement as a new
-    /// conversation and the gauge climbs forever under LRU churn. Reporting
-    /// from the `HashMap` call itself makes the gauge a function of what the map
-    /// actually did — a rebind that displaces an entry is a replacement, not an
-    /// addition, and is reported as neither.
+    /// Update the gauge at the mutation so replacements under LRU
+    /// pressure cannot inflate the count.
     fn bind(&mut self, client_id: String, binding: ModelSessionPlacement) {
         self.access_clock = self.access_clock.saturating_add(1);
         let last_access = self.access_clock;
@@ -647,10 +602,6 @@ impl Drop for SessionRegistryInner {
 /// Drop the least recently accessed binding that has no turn in flight, and
 /// return it holding its exclusive lease so the caller can close it on the
 /// model that owns it.
-///
-/// One implementation for both `insert` and `claim`: the two make the same
-/// eviction decision, and a second copy of it is a second answer waiting to
-/// drift.
 ///
 /// **The victim is chosen by taking its lease, not by asking whether it is
 /// free.** Asking first and closing after would leave the window this whole
@@ -879,35 +830,21 @@ mod tests {
         assert_eq!(registry.len(), 2, "the bound holds");
     }
 
-    /// A second request for a client id that is already bound loses: it is told
-    /// which session to use, and closes the one it opened.
     #[test]
-    fn claim_returns_the_existing_binding_and_refreshes_it() {
+    fn duplicate_insert_preserves_the_winner_and_its_eviction_priority() {
         let registry = SessionRegistry::new(2);
         registry.insert("sess-a".to_string(), binding(1)).unwrap();
         registry.insert("sess-b".to_string(), binding(2)).unwrap();
-
-        let claim = registry.claim("sess-a".to_string(), binding(9)).unwrap();
-        assert!(matches!(claim, SessionClaim::Existing(ref existing) if existing == &binding(1)));
-
-        // The losing claim also counts as an access, so "b" is now the LRU.
+        assert!(matches!(
+            registry.insert("sess-a".to_string(), binding(9)),
+            Err(SessionRegistryError::AlreadyBound)
+        ));
+        assert_eq!(
+            registry.inspect_placement("sess-a").unwrap(),
+            Some(binding(1))
+        );
         let evicted = registry.insert("sess-c".to_string(), binding(3)).unwrap();
-        assert_eq!(evicted_binding(&evicted), Some(binding(2)));
-    }
-
-    #[test]
-    fn claim_binds_a_new_client_id_and_evicts_under_pressure() {
-        let registry = SessionRegistry::new(1);
-        registry.insert("sess-a".to_string(), binding(1)).unwrap();
-
-        let claim = registry.claim("sess-b".to_string(), binding(2)).unwrap();
-        let SessionClaim::Claimed { evicted } = claim else {
-            panic!("an unbound client id is claimed, not matched to an existing session");
-        };
         assert_eq!(evicted_binding(&evicted), Some(binding(1)));
-        assert_eq!(registry.get("sess-b").unwrap(), Some(binding(2)));
-        assert_eq!(registry.get("sess-a").unwrap(), None);
-        assert_eq!(registry.len(), 1);
     }
 
     /// An id that is already bound is refused rather than silently orphaning
@@ -987,25 +924,6 @@ mod tests {
             .insert("sess-later".to_string(), binding(3))
             .unwrap();
         assert_eq!(evicted_binding(&evicted), Some(binding(1)));
-        assert_eq!(registry.len(), 1);
-    }
-
-    /// `claim` refuses on the same terms `insert` does.
-    #[test]
-    fn a_full_registry_of_busy_sessions_refuses_a_claim() {
-        let registry = SessionRegistry::new(1);
-        registry
-            .insert("sess-busy".to_string(), binding(1))
-            .unwrap();
-        let turn = registry.acquire(binding(1), "sess-busy").expect("a turn");
-
-        assert!(matches!(
-            registry.claim("sess-new".to_string(), binding(2)),
-            Err(SessionRegistryError::AtCapacity { bound: 1 })
-        ));
-        assert_eq!(registry.len(), 1);
-        drop(turn);
-        assert!(registry.claim("sess-new".to_string(), binding(2)).is_ok());
         assert_eq!(registry.len(), 1);
     }
 
@@ -1193,16 +1111,16 @@ mod tests {
                     let replacement = replacement.clone();
                     scope.spawn(move || {
                         barrier.wait();
-                        match registry.claim("sess-x".to_string(), replacement.clone()) {
+                        match registry.insert("sess-x".to_string(), replacement.clone()) {
                             // The id was already bound, so this caller's own
                             // freshly opened conversation is the one it closes.
-                            Ok(SessionClaim::Existing(_)) => {
+                            Err(SessionRegistryError::AlreadyBound) => {
                                 closed.lock().expect("closed list").push(replacement)
                             }
-                            Ok(SessionClaim::Claimed { evicted }) => {
+                            Ok(evicted) => {
                                 assert!(evicted.is_none(), "the registry was not full");
                             }
-                            Err(error) => panic!("unexpected claim refusal: {error}"),
+                            Err(error) => panic!("unexpected insertion refusal: {error}"),
                         }
                     });
                 }
@@ -1341,26 +1259,6 @@ mod tests {
             }
         }
 
-        /// The same, through `claim`, which makes the same eviction decision.
-        #[test]
-        fn claiming_over_a_full_registry_leaves_the_count_where_it_was() {
-            const ROUNDS: u64 = 64;
-            let counter = counter();
-            let registry = SessionRegistry::with_local_gauge(1, &counter);
-
-            for round in 0..ROUNDS {
-                let claim = registry
-                    .claim(format!("sess-{round}"), binding(round))
-                    .expect("an idle victim is always available");
-                match claim {
-                    SessionClaim::Claimed { evicted } => drop(evicted),
-                    SessionClaim::Existing(_) => panic!("round {round}: id is fresh"),
-                }
-                assert_eq!(registry.len(), 1, "round {round}: one conversation");
-                assert_eq!(live(&counter), 1, "round {round}: one counted");
-            }
-        }
-
         /// Below the bound there is nothing to replace, so an insertion is
         /// growth and is counted as growth.
         #[test]
@@ -1401,13 +1299,6 @@ mod tests {
             );
             assert_eq!(registry.len(), 1, "the refusal bound nothing");
             assert_eq!(live(&counter), 1, "the refusal counted nothing");
-
-            let refused = registry.claim("sess-new".to_string(), binding(2));
-            assert!(
-                matches!(refused, Err(SessionRegistryError::AtCapacity { bound: 1 })),
-                "claim refuses on the same terms, {refused:?}",
-            );
-            assert_eq!(live(&counter), 1, "the refused claim counted nothing");
 
             // And the refusal is transient: releasing the turn makes the next
             // insertion a replacement rather than growth.

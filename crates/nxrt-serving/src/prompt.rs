@@ -225,6 +225,11 @@ pub async fn prepare_chat_input(
         handle.tool_protocol_metadata_path.as_deref(),
     )
     .map_err(|error| InputError::invalid_request(error.to_string()))?;
+    if has_session && request.continue_final_message.is_enabled() {
+        return Err(InputError::invalid_request(
+            "continue_final_message cannot append a replayed assistant prefix to a persistent inference session. Omit the session header and send the full conversation",
+        ));
+    }
     let image_urls = request.image_urls();
     let input_audio = request.input_audio();
     if let Some(model) = handle
@@ -355,7 +360,9 @@ pub async fn prepare_chat_input(
             prepare_generate_request(
                 request,
                 &handle.tokenizer,
-                has_session,
+                // A decoder reconciles its cache against the entire rendered
+                // prompt. Only a workflow can supply the earlier conversation.
+                has_session && !handle.engine.has_native_decode_session,
                 &context,
                 output_budget,
                 config.output_buffer_bytes,
@@ -1325,19 +1332,15 @@ pub struct PromptContext<'a> {
 pub fn prepare_generate_request(
     request: &ChatCompletionRequest,
     tokenizer: &Tokenizer,
-    session: bool,
+    session_carries_history: bool,
     context: &PromptContext<'_>,
     output_budget: usize,
     response_buffer_bytes: usize,
 ) -> anyhow::Result<PreparedGenerateRequest> {
-    anyhow::ensure!(
-        !session || !request.continue_final_message.is_enabled(),
-        "continue_final_message cannot append a replayed assistant prefix to a persistent inference session; omit the session header and send the full conversation"
-    );
     let channel_xml = context
         .tool_protocol
         .is_some_and(|protocol| protocol.parsed() == nxrt_metadata::ToolProtocol::ChannelXmlV1);
-    let prompt = if session && !request.has_tool_context() && !channel_xml {
+    let prompt = if session_carries_history && !request.has_tool_context() && !channel_xml {
         build_session_prompt(&request.messages, context.image_placeholder)?
     } else {
         render_prompt(request, context)?

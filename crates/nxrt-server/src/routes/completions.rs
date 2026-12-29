@@ -640,8 +640,7 @@ async fn run_chat_completion(
         &state.runtime,
         &handle,
         &request,
-        client_session_id.as_deref(),
-        None,
+        nxrt_serving::conversation::ChatTarget::open_or_resume(client_session_id.as_deref()),
         &id,
         crate::driver::GenerationDelivery::Buffered,
     )
@@ -761,8 +760,7 @@ async fn stream_chat_completion(
         &state.runtime,
         &handle,
         &request,
-        client_session_id.as_deref(),
-        None,
+        nxrt_serving::conversation::ChatTarget::open_or_resume(client_session_id.as_deref()),
         &id,
         crate::driver::GenerationDelivery::Streaming,
     )
