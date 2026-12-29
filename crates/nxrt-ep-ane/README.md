@@ -495,7 +495,10 @@ table, including through an exact FP16 or BF16 widening. Singleton leading
 bias axes are accepted when they broadcast over the output.
 
 Gemm can read an immutable reshaped matrix directly from the checkpoint,
-including an exact FP16 or BF16 widening before the view.
+including an exact FP16 or BF16 widening before the view. During admission
+unscaled linear projections check FP16, BF16 and FP32 checkpoint ranges in
+place. Only compilation packs the matrix into MIL order. Inputs that round
+to infinity in FP16, including magnitudes at or above 65520, are rejected.
 
 Expand, Tile and scalar INT64 Gather require immutable
 metadata. Expand can prepend broadcast dimensions. One-sided Clip accepts
