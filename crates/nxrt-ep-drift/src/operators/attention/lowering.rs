@@ -1078,6 +1078,22 @@ pub(super) fn dense_row_attention(
     builder.concat(&parts, 1)
 }
 
+fn dense_score_grid(heads: u32, queries: u32, keys: u32) -> [u32; 3] {
+    [queries.div_ceil(2), heads, keys.div_ceil(4)]
+}
+
+#[test]
+fn dense_scores_cover_partial_pairs_and_key_vectors() {
+    for q in 1024..=1027 {
+        for k in 1024..=1027 {
+            let [pairs, h, blocks] = dense_score_grid(3, q, k);
+            assert_eq!(h, 3);
+            assert!((q..q + 2).contains(&(2 * pairs)));
+            assert!((k..k + 4).contains(&(4 * blocks)));
+        }
+    }
+}
+
 /// Share each key across two queries, then consume probabilities directly
 /// without storing a second [heads, queries, keys] tensor. The dot products,
 /// exponentials and value accumulation stay in their original FP32 order.
@@ -1101,24 +1117,26 @@ MAIN_FUNCTION($0) {{
   int x = ucl::GetGlobalId<0>() * 2;
   int head = ucl::GetGlobalId<1>();
   int block = ucl::GetGlobalId<2>();
-  if (x >= {queries} || head >= {heads} || block >= {keys}/4) return;
+  if (x >= {queries} || head >= {heads} || block*4 >= {keys}) return;
   int h = head / {group};
   float4 a = float4(0.0f), b = float4(0.0f);
   for (int d = 0; d < {slices}; ++d) {{
     float4 q = args.query.Read(x, head, d, 0) * {root};
-    float4 r = args.query.Read(x+1, head, d, 0) * {root};
+    float4 r = args.query.Read(min(x+1, {queries}-1), head, d, 0) * {root};
     for (int j = 0; j < 4; ++j) {{
+      if (block*4+j >= {keys}) break;
       float4 k = args.key.Read(block*4+j, h, d, 0) * {root};
       a[j] += dot(q, k);
       b[j] += dot(r, k);
     }}
   }}
   args.output.Write(a, x, head, block, 0);
-  args.output.Write(b, x+1, head, block, 0);
+  if (x+1 < {queries}) args.output.Write(b, x+1, head, block, 0);
 }}
 "#
     );
-    // SAFETY: admission requires complete query pairs, key vectors and
+    // SAFETY: the last pair clamps its second read and skips its tail write.
+    // Key reads stop at the logical length. Admission requires complete
     // channel slices. Head grouping is exact and all grid tails are checked.
     let logits = unsafe {
         builder.shader(
@@ -1128,7 +1146,7 @@ MAIN_FUNCTION($0) {{
                 c"output",
                 Tensor::new([1, heads, queries, keys], Scalar::F32)?,
             )],
-            Some([queries as u32 / 2, heads as u32, keys as u32 / 4]),
+            Some(dense_score_grid(heads as u32, queries as u32, keys as u32)),
             Some([32, 1, 4]),
         )?
     };
@@ -1137,7 +1155,7 @@ MAIN_FUNCTION($0) {{
   float4 sum[{outputs}] = {{}};
 {SOFTMAX_PROBABILITIES}
     for (int j = 0; j < 4; ++j) {{
-      if (result[j] != 0.0f) {{
+      if (slice * 4 + j < {keys} && result[j] != 0.0f) {{
         #pragma unroll
         for (int d = 0; d < {outputs}; ++d) {{
           sum[d] += result[j] * args.values.Read(slice * 4 + j, y / {group}, d, 0);
@@ -1150,7 +1168,7 @@ MAIN_FUNCTION($0) {{
 "#
     );
     // SAFETY: each work item owns a complete output row. Keys and values
-    // share a token count divisible by four, so all four reads are valid.
+    // share the logical length checked even for a nonfinite softmax row.
     let out = unsafe {
         builder.shader(
             &source,
@@ -1976,6 +1994,22 @@ fn dense_prefill_vectors_keep_key_and_value_widths_independent() {
     assert!(dense_prefill_layout(2, 2, i32::MAX, 512, 512).is_none());
 }
 
+// At one float4 per SIMD lane the contiguous K/V layout pays for its
+// conversion even at shorter lengths. Other widths keep their prior cutoff.
+fn pair_dense_queries(queries: i32, keys: i32, depth: i32, vd: i32) -> bool {
+    (queries >= 1024 && queries % 2 == 0 && keys >= 1024)
+        || (queries >= 320 && keys >= 320 && depth == 128 && vd == 128)
+}
+
+#[test]
+fn dense_pairs_keep_short_cross_attention_on_the_single_row_path() {
+    assert!(pair_dense_queries(375, 375, 128, 128));
+    assert!(pair_dense_queries(751, 751, 128, 128));
+    assert!(!pair_dense_queries(751, 128, 128, 128));
+    assert!(!pair_dense_queries(751, 751, 128, 64));
+    assert!(pair_dense_queries(1024, 1024, 512, 512));
+}
+
 /// FlashAttention-2 prefill kernel for multi-query Metal
 /// attention (`queries >= 4`, `depth <= 512`, `vd <= 512`).
 ///
@@ -2062,9 +2096,7 @@ pub(crate) fn score_softmax_value_prefill(
         && !causal
         && flat_key.is_none()
         && flat_value.is_none()
-        && queries >= 1024
-        && queries % 2 == 0
-        && keys >= 1024
+        && pair_dense_queries(queries, keys, depth, vd)
     {
         2
     } else {
@@ -2202,7 +2234,7 @@ MAIN_FUNCTION($0) {{
     #pragma unroll
     for (int i = 0; i < {q_per_lane}; ++i) {{
       int s = tid + i * 32;
-      q_reg[r][i] = (s < {d_slices}) ? (args.query.Read(q + r, head, s, 0) * {half_scale_lit}) : float4(0.0f);
+      q_reg[r][i] = (s < {d_slices}) ? (args.query.Read(min(q + r, {queries} - 1), head, s, 0) * {half_scale_lit}) : float4(0.0f);
     }}
     #pragma unroll
     for (int i = 0; i < {v_per_lane}; ++i) {{
@@ -2254,7 +2286,7 @@ MAIN_FUNCTION($0) {{
     #pragma unroll
     for (int i = 0; i < {v_per_lane}; ++i) {{
       int s = tid + i * 32;
-      if (s < {v_slices}) {{
+      if (s < {v_slices} && q + r < {queries}) {{
         args.output.Write(o_reg[r][i], q + r, head, s, 0);
       }}
     }}

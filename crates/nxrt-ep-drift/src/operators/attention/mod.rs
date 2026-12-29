@@ -393,9 +393,7 @@ impl AttentionSpec {
             && f32::from_bits(softcap as u32) == 0.
             && scalar == 0
             && queries >= 1024
-            && queries % 2 == 0
             && (1024..=4096).contains(&keys)
-            && keys % 4 == 0
             && depth % 4 == 0
             && depth <= 128
             && vd % 4 == 0

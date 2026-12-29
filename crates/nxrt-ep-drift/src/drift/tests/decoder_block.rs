@@ -14916,3 +14916,64 @@ fn metal_dense_prefill_keeps_adjacent_rows_independent() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_dense_attention_keeps_last_query_and_key() -> anyhow::Result<()> {
+    use nxrt_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    // Only the final key has a nonzero value. Only the final query assigns
+    // extra weight to that key. Alternate signs across independent batches.
+    for (batch, queries, keys, dim) in [
+        (2, 1025, 1025, 64),
+        (2, 1024, 1027, 64),
+        (1, 375, 375, 128),
+        (1, 751, 751, 128),
+    ] {
+        let mut graph = ir();
+        graph.set_opset_import(String::new(), 29);
+        let [q, k, v, y] = [queries, keys, keys, queries]
+            .map(|n| graph.create_value(DataType::Float32, static_shape([batch, 1, n, dim])));
+        for id in [q, k, v] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![y],
+        ));
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let last = |n: usize, scale: f32, alternate: bool| {
+            let mut data = vec![0.; batch * n * dim];
+            for (b, rows) in data.chunks_exact_mut(n * dim).enumerate() {
+                rows[(n - 1) * dim..].fill(if alternate && b % 2 != 0 {
+                    -scale
+                } else {
+                    scale
+                });
+            }
+            data
+        };
+        let query = shared(&device, &last(queries, 1. / (dim as f32).sqrt(), false))?;
+        let key = shared(&device, &last(keys, 1., false))?;
+        let value = shared(&device, &last(keys, keys as f32, true))?;
+        let qb = batch * queries * dim * 4;
+        let kb = batch * keys * dim * 4;
+        let mut out = device.allocate(qb, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[query.span(0..qb)?, key.span(0..kb)?, value.span(0..kb)?],
+            outputs: &[out.span(0..qb)?],
+        }])?;
+        let e = std::f32::consts::E;
+        let mut expected = last(queries, keys as f32 * e / (keys as f32 - 1. + e), true);
+        for (b, rows) in expected.chunks_exact_mut(queries * dim).enumerate() {
+            rows[..(queries - 1) * dim].fill(if b % 2 == 0 { 1. } else { -1. });
+        }
+        assert!(max_abs_difference(out.host_bytes()?, &expected) < 1e-4);
+    }
+    Ok(())
+}
