@@ -17,6 +17,25 @@ history explicitly. The [native guide](native/README.md#explicit-state)
 covers shared owners, immutable versions and retries. The Playground
 tensor editor still handles ordinary tensor graphs only.
 
+## Platform coverage
+
+Use the [Swift](apple/README.md) or [Kotlin](android/README.md) guide to
+build a local SDK. The build targets are arm64 iOS 16+ and Android API 26+
+on arm64-v8a. A target floor alone gives no evidence of performance or
+compatibility on the oldest supported OS. The checks below use locally
+staged artifacts. Public distribution and physical device qualification
+remain open.
+
+| Capability | iOS | Android | Evidence boundary |
+| --- | --- | --- | --- |
+| [Packaging](https://github.com/justinchuby/nxrt/issues/6382) | SwiftPM and XCFramework | Maven AAR and minified consumer | CPU and optional modules, [inventory checks](#offline-sdk-inventory) |
+| [Inference](https://github.com/justinchuby/nxrt/issues/6383) | Swift sessions and async generation | Kotlin sessions and Flow | Explicit state, dense tensors and selected package workflows |
+| [Public Hub](https://github.com/justinchuby/nxrt/issues/6384) | URLSession | HTTPS on a worker | [Pinned files](#search-and-browse), resumable transfers and external ONNX weights. No private login or general repository import |
+| [Inspection](https://github.com/justinchuby/nxrt/issues/6385) | Swift inspection APIs | Kotlin inspection APIs | [Activation estimate](#estimate-activation-storage-for-a-concrete-input) for concrete inputs. Full peak memory and device suitability remain workload dependent |
+| [Playground](https://github.com/justinchuby/nxrt/issues/6386) | SwiftUI | Jetpack Compose | [Local demos](#try-playground) and simulator UI checks |
+| [Acceleration](https://github.com/justinchuby/nxrt/issues/6387) | Optional Drift Metal | Optional Drift GLES | Strict placement exercises provider selection. Simulator results cannot establish GPU speed or QNN execution |
+| [Resource management](https://github.com/justinchuby/nxrt/issues/6388) | Scene and memory notifications | Activity and trim callbacks | [Lab comparisons](#load-limits-and-timing-comparisons) and simulated pressure. Sustained thermal and power measurements require hardware |
+
 ## Try Playground
 
 1. **Digits** uses a [pinned MNIST model](https://huggingface.co/onnxmodelzoo/mnist-12/tree/1cd752f4a3d818fa215aa621c78b8a10a4a1a3a5)
@@ -219,6 +238,20 @@ default. The SDK lists all sized files. Playground shows the first 20 ONNX
 matches and a local filter. Only the selected file counts toward the
 installation byte limit. Selection reuses the same listing without network
 access. Release the snapshot when finished to drop that metadata.
+
+Before preview or installation, both Playgrounds show the repository's
+declared license IDs and flag restricted or unknown access. This also
+applies to pasted file links. The model card opens in the browser on
+request at the pinned revision. The README may be missing. Review the
+terms there. Missing or malformed declarations display as unavailable.
+Playground skips preview and installation for known restricted selections.
+
+Swift and Kotlin expose this context as `snapshot.notice` and
+`artifact.notice` on fresh selections. A restored descriptor has no notice.
+Publisher metadata stays out of verification and resume keys. For the
+pre-release C ABI, replace `nxrt_hub_resolve` with `nxrt_hub_review` and
+pass only the returned JSON's `descriptor` string to artifact functions.
+Rebuild native libraries and bindings together.
 
 The Swift example checks for an exact public result
 

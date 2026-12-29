@@ -46,6 +46,16 @@ final class PlaygroundUITests: XCTestCase {
 
 extension PlaygroundUITests {
   @MainActor
+  private func reviewHubFile(_ app: XCUIApplication) throws -> XCUIElement {
+    let license = app.staticTexts["hubLicense"]
+    if !license.waitForExistence(timeout: 3) { app.swipeUp() }
+    XCTAssertTrue(license.waitForExistence(timeout: 30), app.debugDescription)
+    let install = app.buttons["Install model"]
+    if !install.exists || !install.isHittable { app.swipeUp() }
+    return try XCTUnwrap(install.waitForExistence(timeout: 5) ? install : nil, app.debugDescription)
+  }
+
+  @MainActor
   func testPublicModel() throws {
     let app = XCUIApplication()
     app.launch()
@@ -56,9 +66,7 @@ extension PlaygroundUITests {
       return XCTFail(app.debugDescription)
     }
     resolve.tap()
-    let install = app.buttons["Install model"]
-    XCTAssertTrue(install.waitForExistence(timeout: 30), app.debugDescription)
-    install.tap()
+    try reviewHubFile(app).tap()
     let inspect = app.buttons["Inspect model"]
     XCTAssertTrue(inspect.waitForExistence(timeout: 40), app.debugDescription)
     app.buttons["Add model"].tap()
@@ -98,10 +106,16 @@ extension PlaygroundUITests {
     XCTAssertFalse(timings.label.contains("Largest post-run RSS · unavailable"))
     XCTAssertTrue(timings.label.contains("Warm 4 (ms)"))
     let extended = app.buttons["Measure 51 runs"]
-    if !extended.isHittable { app.swipeDown() }
+    // A partially visible row behind the navigation bar can report as hittable.
+    if !extended.exists || !extended.isHittable || extended.frame.midY < app.frame.height * 0.2 {
+      app.swipeDown(velocity: .slow)
+    }
     extended.tap()
-    if !timings.waitForExistence(timeout: 3) { app.swipeUp() }
-    XCTAssertTrue(timings.waitForExistence(timeout: 15))
+    for _ in 0..<3 {
+      if timings.waitForExistence(timeout: 2), timings.label.contains("Warm 50 (ms)") { break }
+      app.swipeUp(velocity: .slow)
+    }
+    guard timings.waitForExistence(timeout: 10) else { return XCTFail(app.debugDescription) }
     XCTAssertTrue(timings.label.contains("Warm 50 (ms)"))
     XCTAssertTrue(timings.label.contains("p95"))
     library.tap()
@@ -117,9 +131,11 @@ extension PlaygroundUITests {
     run.tap()
     XCTAssertTrue(output.waitForExistence(timeout: 15))
     XCTAssertTrue(output.label.contains("Plus214_Output_0 · [1, 10] · 40 bytes"))
-    if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
-    app.buttons["Delete from Models"].tap()
-    XCTAssertTrue(resolve.waitForExistence(timeout: 5))
+    app.swipeDown()
+    let delete = app.buttons["Delete from Models"]
+    XCTAssertTrue(delete.waitForExistence(timeout: 5) && delete.isEnabled, app.debugDescription)
+    delete.tap()
+    XCTAssertTrue(resolve.waitForExistence(timeout: 5), app.debugDescription)
   }
 }
 
@@ -310,11 +326,12 @@ extension PlaygroundUITests {
     search.tap()
     for title in ["Search Hugging Face", "onnxmodelzoo/mnist-12", "mnist-12.onnx"] {
       let button = app.buttons[title]
+      if title == "mnist-12.onnx", !button.waitForExistence(timeout: 2) { app.swipeUp() }
       guard button.waitForExistence(timeout: 20) else { return XCTFail(app.debugDescription) }
       if !button.isHittable { app.swipeUp() }
       button.tap()
     }
-    XCTAssertTrue(app.buttons["Install model"].waitForExistence(timeout: 10), app.debugDescription)
+    _ = try reviewHubFile(app)
     XCTAssertFalse(app.buttons["Inspect model"].exists)
   }
 }
@@ -337,9 +354,10 @@ extension PlaygroundUITests {
       return XCTFail(app.debugDescription)
     }
     tap("Check Hub file")
-    tap("Install model")
+    try reviewHubFile(app).tap()
     tap("Inspect model")
     XCTAssertTrue(app.staticTexts["External weights required · 9 tensors"].waitForExistence(timeout: 10), app.debugDescription)
+    if !app.buttons["Check Hub weights"].exists { app.swipeUp() }
     tap("Check Hub weights")
     XCTAssertTrue(app.staticTexts["model.onnx.data · \(696960.formatted()) bytes"].waitForExistence(timeout: 30), app.debugDescription)
     tap("Install weights")
@@ -352,9 +370,11 @@ extension PlaygroundUITests {
     app.swipeUp()
     tap("Run locally")
     let output = app.staticTexts["modelResult"]
+    if !output.waitForExistence(timeout: 2) { app.swipeUp() }
     XCTAssertTrue(output.waitForExistence(timeout: 15), app.debugDescription)
     XCTAssertTrue(output.label.contains("logits · [1, 10] · 40 bytes"))
     app.swipeDown()
+    if !app.buttons["Delete from Models"].exists { app.swipeDown() }
     app.buttons["Delete from Models"].tap()
   }
 }

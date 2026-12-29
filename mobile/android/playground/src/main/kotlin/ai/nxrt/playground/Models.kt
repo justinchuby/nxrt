@@ -10,6 +10,7 @@ import ai.nxrt.HubArtifact
 import ai.nxrt.HubGroup
 import ai.nxrt.HubFileLink
 import ai.nxrt.HubModel
+import ai.nxrt.HubNotice
 import ai.nxrt.HubSnapshot
 import ai.nxrt.ModelDeclaration
 import ai.nxrt.ModelPort
@@ -536,9 +537,13 @@ internal fun Models(lifecycle: Lifecycle) {
 
     val transfer by library.transfer.collectAsState()
     val idle = job == null
+    val scroll = rememberScrollState()
+    LaunchedEffect(plan?.descriptor) {
+        if (plan != null) scroll.scrollTo(0)
+    }
     @Composable
     fun ModelContent() = Column(
-        Modifier.verticalScroll(rememberScrollState()).padding(vertical = 20.dp),
+        Modifier.verticalScroll(scroll).padding(vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("Models", style = MaterialTheme.typography.headlineMedium)
@@ -780,8 +785,9 @@ internal fun Models(lifecycle: Lifecycle) {
             } else {
                 Text(selected.url.toString())
                 Text(storage)
+                selected.notice?.let { PublisherNotice(it) }
                 Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
-                if (selected.url.path.endsWith(".nxrtpackage", ignoreCase = true)) {
+                if (selected.notice?.restricted != true && selected.url.path.endsWith(".nxrtpackage", ignoreCase = true)) {
                     var preview by remember(selected.descriptor) { mutableStateOf<PackagePreview?>(null) }
                     OutlinedButton({
                         start {
@@ -800,7 +806,9 @@ internal fun Models(lifecycle: Lifecycle) {
                             style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                if (selected.bytes <= modelLimit) {
+                if (selected.notice?.restricted == true) {
+                    Text("Only public files can be installed.")
+                } else if (selected.bytes <= modelLimit) {
                     Button({ start { refresh(library.install(selected, null, budget = modelLimit)) } }, enabled = idle) { Text("Install model") }
                 } else {
                     Text(if (selected.bytes <= Downloads.ceiling) "Raise the model limit to install this file."
@@ -889,6 +897,7 @@ private fun HubSearch(idle: Boolean, modelLimit: Long, start: (suspend () -> Uni
     }
     Text(snapshot.repository, style = MaterialTheme.typography.titleMedium)
     Text("Revision ${snapshot.revision}", style = MaterialTheme.typography.bodySmall)
+    PublisherNotice(snapshot.notice)
     TextButton({ browser = null }, enabled = idle) { Text("Back to results") }
     OutlinedTextField(filter, { filter = it }, label = { Text("Filter ONNX files and packages") }, enabled = idle, singleLine = true)
     val files = remember(snapshot, filter) {
@@ -913,6 +922,26 @@ private fun HubSearch(idle: Boolean, modelLimit: Long, start: (suspend () -> Uni
             }
         }
     }
+}
+
+@Composable
+private fun PublisherNotice(notice: HubNotice) {
+    val links = androidx.compose.ui.platform.LocalUriHandler.current
+    var failed by remember(notice) { mutableStateOf(false) }
+    Text("Declared license · " + notice.licenses.joinToString().ifEmpty { "Unavailable" })
+    when (notice.restricted) {
+        true -> Text("Access restricted")
+        null -> Text("Access unknown")
+        false -> Unit
+    }
+    TextButton({
+        try {
+            links.openUri(notice.cardUrl.toString())
+        } catch (_: IllegalArgumentException) {
+            failed = true
+        }
+    }) { Text("View model card") }
+    if (failed) Text("No browser available. ${notice.cardUrl}")
 }
 
 @Composable

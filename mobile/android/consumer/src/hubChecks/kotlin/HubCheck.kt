@@ -17,6 +17,7 @@ fun checkHub(context: Context) {
     check(runCatching { ai.nxrt.HubFileLink.parse("https://example.org/file") }.isFailure)
     val pin = context.assets.open("mnist.json").bufferedReader().use { it.readText() }
     val model = HubArtifact(pin, 1_000_000)
+    check(model.notice == null)
     check(model.inspectInstall().shortfallBytes == null)
     check(model.inspectInstall(0).shortfallBytes == 2 * model.bytes)
     check(model.inspectInstall(2 * model.bytes).shortfallBytes == 0L)

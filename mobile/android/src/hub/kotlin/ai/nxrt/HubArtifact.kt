@@ -27,9 +27,16 @@ data class HubFileLink(val repository: String, val revision: String, val filenam
 data class HubModel(val repository: String, val revision: String, val restricted: Boolean)
 data class HubFile(val name: String, val bytes: Long, val sha256: String?)
 
+/** Publisher declarations from the current listing, separate from download identity. */
+class HubNotice internal constructor(json: JSONObject) {
+    val cardUrl = URL(json.getString("cardUrl"))
+    val licenses = json.getJSONArray("licenses").let { ids -> List(ids.length()) { ids.getString(it) } }
+    val restricted = if (json.isNull("restricted")) null else json.getBoolean("restricted")
+}
+
 /** One bounded repository snapshot. Call on a worker thread. */
 class HubSnapshot private constructor(
-    val repository: String, val revision: String, val files: List<HubFile>,
+    val repository: String, val revision: String, val files: List<HubFile>, val notice: HubNotice,
     private val listing: ByteArray, private val maxFiles: Int
 ) {
     companion object {
@@ -57,7 +64,8 @@ class HubSnapshot private constructor(
                 HubFile(file.getString("name"), file.getLong("bytes"),
                     if (file.isNull("sha256")) null else file.getString("sha256"))
             }
-            return HubSnapshot(repository, view.getString("revision"), files, listing, maxFiles)
+            return HubSnapshot(repository, view.getString("revision"), files,
+                HubNotice(view.getJSONObject("notice")), listing, maxFiles)
         }
     }
 
@@ -65,7 +73,7 @@ class HubSnapshot private constructor(
     fun select(filename: String, maxBytes: Long): HubArtifact {
         require(maxBytes > 0)
         val data = hubNative.resolve(repository.encoded(), revision.encoded(), filename.encoded(), listing, maxBytes, maxFiles)
-        return HubArtifact(data.decodeToString(), maxBytes)
+        return HubArtifact.reviewed(data, maxBytes)
     }
 }
 
@@ -128,7 +136,9 @@ class HubGroup private constructor(
 /** One explicit, pinned file. Run network and disk operations on a worker thread.
  * A verified file may still require other assets or unsupported operators.
  */
-class HubArtifact(val descriptor: String, private val maxBytes: Long) {
+class HubArtifact private constructor(val descriptor: String, private val maxBytes: Long, val notice: HubNotice?) {
+    constructor(descriptor: String, maxBytes: Long) : this(descriptor, maxBytes, null)
+
     private val json = descriptor.encoded()
     init {
         require(maxBytes > 0 && json.size <= 32768) { "Provide a positive byte limit and at most 32 KiB of JSON" }
@@ -138,6 +148,11 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
     private val basename = hubNative.basename(json, maxBytes).decodeToString()
 
     companion object {
+        internal fun reviewed(data: ByteArray, maxBytes: Long): HubArtifact {
+            val review = JSONObject(data.decodeToString())
+            return HubArtifact(review.getString("descriptor"), maxBytes, HubNotice(review.getJSONObject("notice")))
+        }
+
         /** Resolve metadata only. Obtain user consent before downloading the selected file. */
         fun resolve(repository: String, filename: String, maxBytes: Long, revision: String = "main",
                     maxFiles: Int = 10000, checkCancelled: () -> Unit = {}): HubArtifact {
@@ -146,7 +161,7 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
             val rev = revision.encoded()
             val name = filename.encoded()
             val data = hubNative.resolve(repo, rev, name, metadata(repo, rev, checkCancelled), maxBytes, maxFiles)
-            return HubArtifact(data.decodeToString(), maxBytes)
+            return HubArtifact.reviewed(data, maxBytes)
         }
     }
 

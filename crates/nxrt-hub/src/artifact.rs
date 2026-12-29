@@ -124,12 +124,40 @@ impl Artifact {
         listing: &[u8],
         limits: HubLimits,
     ) -> Result<Self> {
+        Ok(Self::resolve_listing(repository, revision, name, listing, limits)?.0)
+    }
+
+    /// JSON for native clients. Persist only the descriptor string. Recheck
+    /// publisher claims on every new selection, including pinned revisions.
+    pub fn review(
+        repository: &str,
+        revision: &str,
+        name: &str,
+        listing: &[u8],
+        limits: HubLimits,
+    ) -> Result<Vec<u8>> {
+        let (artifact, notice) =
+            Self::resolve_listing(repository, revision, name, listing, limits)?;
+        let descriptor = serde_json::to_string(&artifact)?;
+        Ok(serde_json::to_vec(
+            &serde_json::json!({"descriptor": descriptor, "notice": notice}),
+        )?)
+    }
+
+    fn resolve_listing(
+        repository: &str,
+        revision: &str,
+        name: &str,
+        listing: &[u8],
+        limits: HubLimits,
+    ) -> Result<(Self, crate::discovery::Notice)> {
         metadata_url(repository, revision)?;
         ensure!(
             valid_file(name),
             "invalid Hub file {name:?}; select a repository-relative path"
         );
-        let mut info = RepositoryInfo::parse(listing, repository, commit_pin(revision))?;
+        let (mut info, notice) =
+            RepositoryInfo::parse_listing(listing, repository, commit_pin(revision))?;
         ensure!(
             info.siblings.len() <= limits.files,
             "Hub listing exceeds {} files; choose a smaller repository",
@@ -149,7 +177,7 @@ impl Artifact {
             .next()
             .context("missing selected Hub artifact")?;
         let digest = file.sha256.with_context(|| format!("Hub file {name:?} has no SHA-256; supply a trusted pinned descriptor before installing"))?;
-        Self::checked(
+        let artifact = Self::checked(
             Descriptor {
                 repository: repository.into(),
                 revision: selected.commit,
@@ -158,7 +186,8 @@ impl Artifact {
                 sha256: digest,
             },
             limits.bytes,
-        )
+        )?;
+        Ok((artifact, notice))
     }
 
     /// Restore a previously admitted identity or one pinned by the application.

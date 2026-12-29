@@ -420,6 +420,8 @@ struct Models: View {
           }.padding().background(.regularMaterial)
         }
       }
+      // A long search list can leave the confirmation above the viewport.
+      .id(plan != nil)
       .id(selected?.id)
       .navigationTitle("Models")
       .toolbar {
@@ -469,10 +471,19 @@ struct Models: View {
     }
   }
 
+  @ViewBuilder private func publisherNotice(_ notice: HubNotice) -> some View {
+    let ids = notice.licenses.joined(separator: ", ")
+    Text("Declared license · \(ids.isEmpty ? "Unavailable" : ids)").accessibilityIdentifier("hubLicense")
+    if notice.restricted == true { Text("Access restricted") }
+    if notice.restricted == nil { Text("Access unknown") }
+    Link("View model card", destination: notice.cardUrl)
+  }
+
   @ViewBuilder private var discovery: some View {
     if let snapshot = browser {
       Text(snapshot.repository).font(.headline)
       Text("Revision \(snapshot.revision)").font(.caption).textSelection(.enabled)
+      publisherNotice(snapshot.notice)
       Button("Back to results") { browser = nil }
       TextField("Filter ONNX files and packages", text: $filter)
       let files = snapshot.files.filter {
@@ -535,8 +546,9 @@ struct Models: View {
       if let plan {
         Text(plan.url.absoluteString).font(.caption).textSelection(.enabled)
         Text(storage)
+        if let notice = plan.notice { publisherNotice(notice) }
         Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
-        if plan.url.pathExtension.lowercased() == "nxrtpackage" {
+        if plan.notice?.restricted != true && plan.url.pathExtension.lowercased() == "nxrtpackage" {
           Button("Preview package · up to \(min(plan.bytes, 262144)) bytes") {
             start {
               preview = nil
@@ -554,7 +566,9 @@ struct Models: View {
           }
           if let preview, preview.descriptor == plan.descriptor { Text(preview.text).font(.caption) }
         }
-        if plan.bytes <= modelLimit {
+        if plan.notice?.restricted == true {
+          Text("Only public files can be installed.")
+        } else if plan.bytes <= modelLimit {
           Button("Install model") { start { try await download(plan) } }
         } else {
           Text(plan.bytes <= Downloads.ceiling ? "Raise the model limit to install this file." : "Preview only. Installation supports up to 4 GiB.")
