@@ -39,6 +39,85 @@ async fn reject(
 }
 
 #[tokio::test]
+async fn named_tensor_turn_receipts_follow_the_native_owner() -> anyhow::Result<()> {
+    use nxrt_engine::multimodal;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
+    let spec = multimodal::load(&root, &Default::default())?
+        .unwrap()
+        .multimodal
+        .audio
+        .unwrap();
+    let (driver, ()) = EngineDriver::start(
+        move || {
+            let engine = Engine::from_dir(
+                &root,
+                nxrt_engine::EngineConfig {
+                    native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+            )?;
+            Ok((engine, ()))
+        },
+        1,
+        8,
+        Arc::new(Default::default()),
+    )?;
+    let registry = SessionRegistry::new(1);
+    let owner = driver
+        .register_session(&registry, "audio".into(), None, None)
+        .await?
+        .binding;
+    let acquire = || registry.acquire(owner.clone(), "audio").unwrap();
+    let submit = |base, delivery| -> anyhow::Result<_> {
+        let input = multimodal::MultimodalInput::from_samples(
+            &spec,
+            &[0.; 256],
+            8000,
+            nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
+        )?;
+        Ok(driver.generate_at_version(
+            acquire(),
+            base,
+            request(vec![4]),
+            ToolCallPolicy::Disabled,
+            Some(GenerationMedia::Tensors(input)),
+            delivery,
+        ))
+    };
+    let start = driver.session_version(&acquire()).await?;
+    assert!(matches!(start, SessionVersion::Native(_)));
+    let (turn, receipt) = submit(start.clone(), GenerationDelivery::Buffered)?.await?;
+    finish(turn).await?;
+    let first = receipt.committed_version().unwrap();
+    assert_ne!(first, start);
+    assert_eq!(driver.session_version(&acquire()).await?, first);
+
+    let (stale, refused) = submit(start, GenerationDelivery::Streaming)?.await?;
+    assert_eq!(
+        stale.admission.await?.unwrap_err().kind,
+        DriverFailureKind::SessionConflict
+    );
+    let mut events = stale.events;
+    assert!(
+        matches!(events.recv().await, Some(DriverEvent::Error(e)) if e.kind == DriverFailureKind::SessionConflict)
+    );
+    assert!(events.recv().await.is_none());
+    assert!(refused.committed_version().is_none());
+    assert_eq!(driver.session_version(&acquire()).await?, first);
+
+    let (next, receipt) = submit(first.clone(), GenerationDelivery::Streaming)?.await?;
+    finish(next).await?;
+    let last = receipt.committed_version().unwrap();
+    assert_ne!(last, first);
+    assert_eq!(driver.session_version(&acquire()).await?, last);
+    assert_eq!(driver.session_token_count(owner.placement()).await?, 6);
+    assert_eq!(registry.leases().held(), 0);
+    driver.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
 async fn workflow_versions_reject_colliding_owners_and_delayed_turns() -> anyhow::Result<()> {
     let driver = portable_driver(2)?;
     let registry = SessionRegistry::new(2);

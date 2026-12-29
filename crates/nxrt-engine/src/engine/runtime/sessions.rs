@@ -55,7 +55,9 @@ impl Engine {
 
     /// Check the named owner before binding inputs, admission or delivery.
     /// A workflow keeps its declared input semantics. Native Append requires
-    /// exact token IDs. A failed stream may have committed a prefix.
+    /// exact token IDs. Native tensor inputs must bind directly to the
+    /// decoder and condition the entire history. A failed stream may have
+    /// committed a prefix.
     pub fn serve_at_version(
         &mut self,
         expected: &SessionVersion,
@@ -68,7 +70,10 @@ impl Engine {
         self.require_session_version(session, expected)?;
         if matches!(expected, SessionVersion::Native(_)) {
             Self::validate_native_prompt(&turn.request)?;
-            anyhow::ensure!(turn.media.is_none(), InvalidNativeSessionPrompt);
+            anyhow::ensure!(
+                matches!(turn.media, None | Some(crate::GenerationMedia::Tensors(_))),
+                InvalidNativeSessionPrompt
+            );
         }
         self.serve(turn, callbacks)
     }
@@ -111,7 +116,9 @@ impl Engine {
         Ok(result)
     }
 
-    fn validate_native_prompt(request: &GenerateRequest) -> anyhow::Result<()> {
+    pub(in crate::engine) fn validate_native_prompt(
+        request: &GenerateRequest,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(
                 (&request.prompt, request.options.session_prompt_mode),
