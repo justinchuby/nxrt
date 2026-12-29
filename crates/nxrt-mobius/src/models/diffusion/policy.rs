@@ -743,16 +743,26 @@ fn expand_guidance(g: &mut GraphBuilder, ids: &Value) -> Result<()> {
 }
 
 /// Pick evenly spaced latent rows, including both ends of the clip.
-/// Build the mapping before denoising so invalid counts fail before the UNet.
-pub fn frame_selection(limits: Limits) -> Result<Graph> {
+/// Build the mapping before denoising so invalid counts fail before any denoiser call.
+pub fn frame_selection(limits: Limits, capacity: usize) -> Result<Graph> {
+    // The rounded numerator is at most (capacity - 1)^2 + capacity / 2.
+    if capacity == 0 || capacity > i32::MAX as usize {
+        return Err(invalid("invalid video frame capacity"));
+    }
     let mut g = GraphBuilder::new(limits);
     let frames = g.input("frames", DataType::Int64, vec![])?;
     let count = g.input("count", DataType::Int64, vec![])?;
+    let present = g.input("present", DataType::Bool, vec![])?;
     let mut op = g.ops();
-    let frames = bounded_extent(&mut op, &frames, 2, 4096)?;
-    let count = bounded_extent(&mut op, &count, 2, 4096)?;
+    let frames = bounded_extent(&mut op, &frames, 1, capacity)?;
+    let count = bounded_extent(&mut op, &count, 1, capacity)?;
     let fits = op.onnx("LessOrEqual", &[(&count).into(), (&frames).into()], &[])?;
-    let guard = valid_index(&mut op, &fits)?;
+    // A single-frame clip can pass through when selection was omitted.
+    let one = op.onnx("Equal", &[(&count).into(), Input::I64(1)], &[])?;
+    let bad = op.onnx("And", &[(&one).into(), (&present).into()], &[])?;
+    let valid = op.onnx("Not", &[(&bad).into()], &[])?;
+    let valid = op.onnx("And", &[(&fits).into(), (&valid).into()], &[])?;
+    let guard = valid_index(&mut op, &valid)?;
     let count = op.add(&count, &guard)?;
     let positions = op.onnx(
         "Range",
@@ -761,12 +771,37 @@ pub fn frame_selection(limits: Limits) -> Result<Graph> {
     )?;
     let span = op.onnx("Sub", &[(&frames).into(), Input::I64(1)], &[])?;
     let intervals = op.onnx("Sub", &[(&count).into(), Input::I64(1)], &[])?;
+    let intervals = op.onnx("Max", &[(&intervals).into(), Input::I64(1)], &[])?;
     let half = op.onnx("Div", &[(&intervals).into(), Input::I64(2)], &[])?;
     let scaled = op.mul(&positions, &span)?;
     let rounded = op.add(&scaled, &half)?;
     let indices = op.div(&rounded, &intervals)?;
+    let subset = op.onnx("Less", &[(&count).into(), (&frames).into()], &[])?;
+    g.output("subset", &subset)?;
     g.output("selected", &indices)?;
     g.output("length", &count)?;
+    g.finish()
+}
+
+/// Keep only requested NCTHW time slices before framewise decode.
+pub fn latent_frames(limits: Limits, channels: usize) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let dims = vec![
+        1usize.into(),
+        channels.into(),
+        g.symbol("frames")?,
+        g.symbol("height")?,
+        g.symbol("width")?,
+    ];
+    let latent = g.input("latent", F, dims)?;
+    let length = g.symbol("length")?;
+    let selected = g.input("selected", DataType::Int64, vec![length])?;
+    let frames = g.ops().onnx(
+        "Gather",
+        &[(&latent).into(), (&selected).into()],
+        &[("axis", Attribute::Int(2))],
+    )?;
+    g.output("frames", &frames)?;
     g.finish()
 }
 
