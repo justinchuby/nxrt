@@ -74,7 +74,7 @@ impl CheckpointPayload {
     pub(super) fn check_funding(&self, engine: &nxrt_engine::Engine) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.admission.is_funded_by(engine),
-            "parked checkpoint belongs to another memory authority, reload under the original Host, Disk and process budgets"
+            "checkpoint belongs to another memory authority, reload under the original Host, Disk and process budgets"
         );
         Ok(())
     }

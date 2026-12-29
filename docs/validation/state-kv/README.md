@@ -395,6 +395,14 @@ uninterrupted control. For a scoped decoder, move between colliding local
 IDs, reject the old stamp and resume with the pending token plus one input.
 The destination keeps the original prefix partition.
 
+[Single-worker recovery](../../../crates/nxrt-serving/src/driver/tests/admission_tests/reload.rs)
+fails the only decoder worker twice. Unload the old model each time and
+recover on a new instance with colliding local IDs. Reject a live or
+normally stopped source, stale cut, wrong key and foreign budget. The
+workflow case truncates a Disk checkpoint and then loses the reply while
+restoring a valid one. Verify exclusive publication, release the Disk
+grant and match the second turn of an uninterrupted session.
+
 For both execution paths, block the source thread after checkpointing.
 A live move using that point must publish while a second export would
 still be blocked. Drop the caller, allow the source to retire and fail the

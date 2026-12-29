@@ -80,8 +80,8 @@ enum LiveMigration {
 /// An opt-in, in-process backup of exactly one registered session revision.
 /// Clones share one payload and follow moves made through this point.
 /// The last handle releases its capacity. No worker or session lease is retained.
-/// Live transfers require the originating instance. A parked cut can resume
-/// after a compatible reload under the same model key and funding domain.
+/// Only parked cuts and current cuts from failed, exited workers can
+/// cross compatible reloads under the same model key and funding domain.
 /// While parked, dropping the last handle discards the detached cut.
 #[derive(Clone)]
 pub struct SessionRecoveryPoint(Arc<SavedSession>);
@@ -96,11 +96,25 @@ struct SavedSession {
     owner: Mutex<RecoveryOwner>,
 }
 
+struct LiveRevision {
+    stamp: nxrt_engine::SessionRevision,
+    exit: crate::worker::OwnerExit,
+}
+
+impl LiveRevision {
+    fn on_owner(stamp: nxrt_engine::SessionRevision) -> anyhow::Result<Self> {
+        Ok(Self {
+            stamp,
+            exit: crate::worker::OwnerExit::current()?,
+        })
+    }
+}
+
 struct RecoveryOwner {
     binding: ModelSessionPlacement,
     // None means this point alone owns the detached cut. Its last binding
     // remains the model-instance identity and exclusive transfer lease key.
-    revision: Option<nxrt_engine::SessionRevision>,
+    revision: Option<LiveRevision>,
     // Portability alone never grants an independent writer.
     branch: Result<(), nxrt_engine::SessionForkError>,
 }
@@ -117,7 +131,32 @@ impl RecoveryOwner {
     fn is_current(&self) -> bool {
         self.revision
             .as_ref()
-            .is_some_and(|revision| revision.is_current())
+            .is_some_and(|revision| revision.stamp.is_current())
+    }
+
+    fn require_failed_exit(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.revision
+                .as_ref()
+                .is_some_and(|revision| revision.exit.failed()),
+            "session owner has not failed and exited; migrate live sessions or wait for failure cleanup"
+        );
+        Ok(())
+    }
+
+    fn lease_current(&self, point: &SavedSession) -> anyhow::Result<SessionLeaseGuard> {
+        anyhow::ensure!(
+            self.revision.is_some(),
+            "session is parked, call resume_checkpoint before using the live session"
+        );
+        let source = point
+            .registry
+            .acquire(self.binding.clone(), &point.client_id)?;
+        anyhow::ensure!(
+            self.is_current(),
+            "session checkpoint is stale. Use a point for the last committed revision or rebuild the session"
+        );
+        Ok(source)
     }
 }
 
@@ -161,7 +200,7 @@ impl SavedSession {
         &self,
         source: &SessionLeaseGuard,
         binding: ModelSessionPlacement,
-        revision: nxrt_engine::SessionRevision,
+        revision: LiveRevision,
         branch: Result<(), nxrt_engine::SessionForkError>,
         resume: Option<crate::session::PendingBinding>,
     ) -> anyhow::Result<()> {
@@ -1287,18 +1326,7 @@ impl EngineDriver {
         let point = &point.0;
         let owner = point.owner()?;
         self.validate_session_binding(&owner.binding)?;
-        anyhow::ensure!(
-            owner.revision.is_some(),
-            "session is parked, call resume_checkpoint before using the live session"
-        );
-        let source = point
-            .registry
-            .acquire(owner.binding.clone(), &point.client_id)?;
-        anyhow::ensure!(
-            owner.is_current(),
-            "session checkpoint is stale. Use a point for the last committed revision or rebuild the session"
-        );
-        Ok(source)
+        owner.lease_current(point)
     }
 
     /// Detach the current cut and close its live session. Keep a point handle
@@ -1410,7 +1438,8 @@ impl EngineDriver {
         Ok(placement)
     }
 
-    /// Resume on a surviving owner after failed thread exit. No replay or
+    /// Resume on a surviving worker or compatible reloaded model after
+    /// the original owner failed and exited. No replay or
     /// rollback to an older cut is permitted. A refused import can be retried
     /// with the same point. Success moves that point to the new owner, so
     /// it can recover again until a commit, replacement or close. Inspect
@@ -1421,15 +1450,17 @@ impl EngineDriver {
         target: WorkerId,
     ) -> Result<SessionPlacement, SessionMigrationError> {
         let prepare = || -> anyhow::Result<_> {
-            let source = self.lease_checkpoint(point)?;
-            let from = source.placement().worker;
+            let source = {
+                let owner = point.0.owner()?;
+                self.validate_model_key(&owner.binding)?;
+                let source = owner.lease_current(&point.0)?;
+                owner.require_failed_exit()?;
+                source
+            };
+            let from = source.placement();
             anyhow::ensure!(
-                from != target,
+                from.instance() != self.model_instance() || from.worker != target,
                 "recover the session on a different, healthy worker"
-            );
-            anyhow::ensure!(
-                self.workers.worker(from)?.failed_and_exited(),
-                "session owner has not failed and exited; migrate live sessions or wait for failure cleanup"
             );
             let reservation = self.workers.reserve_session_on(target)?;
             Ok((source, reservation))

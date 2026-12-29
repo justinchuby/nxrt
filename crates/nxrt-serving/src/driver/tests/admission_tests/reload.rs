@@ -1,0 +1,246 @@
+//! A checkpoint can outlive all owner threads and the model that issued it.
+use super::*;
+
+#[tokio::test]
+async fn failed_single_worker_recovers_across_reloads_without_rebinding_stale_points()
+-> anyhow::Result<()> {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+    let runtime = rotation_runtime(2, path.clone())?;
+    let models = &runtime.registry;
+    let sessions = &runtime.sessions;
+    let worker = WorkerId::PRIMARY;
+    let first = models.load("a").await?;
+    let driver = &first.engine;
+    let original = driver
+        .register_session(sessions, "moving".into(), Some(worker), None)
+        .await?
+        .binding;
+    let save = || driver.checkpoint_session(sessions.clone(), "moving".into(), Default::default());
+    let mut prompt = vec![1];
+    prompt.extend(session_turn(driver, sessions, "moving", prompt.clone()).await?);
+    let stale = save().await?;
+    prompt.push(1);
+    prompt.extend(session_turn(driver, sessions, "moving", prompt.clone()).await?);
+    let point = save().await?;
+    let other = save().await?;
+    let old_worker = Arc::downgrade(driver.workers.primary());
+    fail_owner(driver, worker).await?;
+    drop(first);
+    models.unload("a")?;
+    assert!(old_worker.upgrade().is_none());
+
+    let wrong = models.load("b").await?;
+    let error = wrong
+        .engine
+        .recover_session(&point, worker)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("belongs to model"), "{error:#}");
+    let foreign = rotation_runtime(1, path)?;
+    let other_server = foreign.registry.load("a").await?;
+    let error = other_server
+        .engine
+        .recover_session(&point, worker)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("memory authority"), "{error:#}");
+    assert_eq!(
+        other_server.engine.worker_statuses()[0]
+            .worker
+            .live_sessions,
+        0
+    );
+
+    let second = models.load("a").await?;
+    let next = &second.engine;
+    let error = next.recover_session(&stale, worker).await.unwrap_err();
+    assert!(
+        error.to_string().contains("checkpoint is stale"),
+        "{error:#}"
+    );
+    assert_eq!(
+        sessions.inspect_placement("moving")?,
+        Some(original.clone())
+    );
+    assert_eq!(sessions.leases().held(), 0);
+    let moved = next.recover_session(&point, worker).await?;
+    assert_eq!(
+        moved.engine_session_id,
+        original.placement().engine_session_id
+    );
+    assert_ne!(moved.instance(), original.placement().instance());
+    assert!(sessions.acquire(original, "moving").is_err());
+    assert_eq!(
+        sessions.inspect_placement("moving")?,
+        Some(next.binding(moved))
+    );
+    assert!(next.recover_session(&other, worker).await.is_err());
+    assert!(next.recover_session(&point, worker).await.is_err());
+    assert_eq!(next.session_token_count(moved).await?, prompt.len());
+
+    fail_owner(next, worker).await?;
+    drop(second);
+    models.unload("a")?;
+    let third = models.load("a").await?;
+    let driver = &third.engine;
+    assert!(driver.recover_session(&other, worker).await.is_err());
+    let restored = driver.recover_session(&point, worker).await?;
+    assert_ne!(restored.instance(), moved.instance());
+    assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
+    let fresh = driver
+        .register_session(sessions, "fresh".into(), Some(worker), None)
+        .await?;
+    assert!(fresh.evicted.is_none());
+    prompt.push(1);
+    assert_eq!(
+        session_turn(driver, sessions, "moving", prompt.clone()).await?,
+        session_turn(driver, sessions, "fresh", prompt).await?
+    );
+    for id in ["moving", "fresh"] {
+        driver.close_session(sessions.take_for_close(id)?).await?;
+    }
+    assert_eq!(sessions.leases().held(), 0);
+    assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn orderly_shutdown_never_authorizes_failover() -> anyhow::Result<()> {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+    let runtime = rotation_runtime(1, path)?;
+    let sessions = &runtime.sessions;
+    let worker = WorkerId::PRIMARY;
+    let first = runtime.registry.load("a").await?;
+    let binding = first
+        .engine
+        .register_session(sessions, "old".into(), Some(worker), None)
+        .await?
+        .binding;
+    session_turn(&first.engine, sessions, "old", vec![1]).await?;
+    let point = first
+        .engine
+        .checkpoint_session(sessions.clone(), "old".into(), Default::default())
+        .await?;
+    let handle = first.engine.workers.primary().clone();
+    runtime.registry.unload("a")?;
+    let second = runtime.registry.load("a").await?;
+    let must_refuse = async || -> anyhow::Result<()> {
+        let err = second
+            .engine
+            .recover_session(&point, worker)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("has not failed and exited"),
+            "{err:#}"
+        );
+        assert_eq!(sessions.inspect_placement("old")?, Some(binding.clone()));
+        assert_eq!(second.engine.worker_statuses()[0].worker.live_sessions, 0);
+        Ok(())
+    };
+    must_refuse().await?;
+    drop(first);
+    handle.shutdown();
+    assert!(handle.is_joined());
+    must_refuse().await?;
+    assert_eq!(sessions.leases().held(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_reload_keeps_the_failed_binding_leased_after_disconnect() -> anyhow::Result<()> {
+    use nxrt_engine::test_support::workflow_package::{fixture, save};
+    let package = tempfile::tempdir()?;
+    let mut metadata = fixture(package.path())?;
+    metadata["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
+        serde_json::json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    save(package.path(), &metadata)?;
+    let mut config = crate::RuntimeConfig::default();
+    config.engine_config.native_state_files = nxrt_engine::NativeStateFilePolicy::Required;
+    config.engine_config.limits.disk_spill_limit = Some(ResourceLimit::Bytes(1024 * 1024));
+    let runtime =
+        crate::Runtime::load_with_config(package.path(), Some("workflow".into()), config)?;
+    let sessions = &runtime.sessions;
+    let worker = WorkerId::PRIMARY;
+    let first = runtime.registry.load("workflow").await?;
+    let original = first
+        .engine
+        .register_session(sessions, "request".into(), Some(worker), None)
+        .await?
+        .binding;
+    let tokens = session_turn(&first.engine, sessions, "request", vec![1, 2, 3]).await?;
+    let save = || {
+        first.engine.checkpoint_session(
+            sessions.clone(),
+            "request".into(),
+            SessionTransferLimits {
+                storage: SessionTransferStorage::Disk,
+                ..Default::default()
+            },
+        )
+    };
+    let point = save().await?;
+    let mut damaged = save().await?;
+    Arc::get_mut(&mut damaged.0).unwrap().payload.truncate(1)?;
+    fail_owner(&first.engine, worker).await?;
+    drop(first);
+    runtime.registry.unload("workflow")?;
+    let second = runtime.registry.load("workflow").await?;
+    let driver = &second.engine;
+    assert!(matches!(
+        driver.recover_session(&damaged, worker).await,
+        Err(SessionMigrationError::Refused(_))
+    ));
+    drop(damaged);
+    assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+    assert_eq!(
+        sessions.inspect_placement("request")?,
+        Some(original.clone())
+    );
+    assert_eq!(
+        driver.resource_snapshot().await?.disk_spill.unwrap().used,
+        point.retained_bytes()
+    );
+
+    let gate = block_worker(driver).await;
+    tokio::select! {
+        biased;
+        result = driver.recover_session(&point, worker) => panic!("blocked restore replied: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(sessions.leases().is_held(&original));
+    assert!(sessions.take_for_close("request").is_err());
+    assert!(driver.recover_session(&point, worker).await.is_err());
+    gate.send(()).unwrap();
+    wait_for_prior_commands(driver).await;
+    assert_eq!(sessions.leases().held(), 0);
+    let placement = sessions.inspect_placement("request")?.unwrap().placement();
+    assert_eq!(placement.instance(), driver.model_instance());
+    assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
+    drop(point);
+    assert_eq!(
+        driver.resource_snapshot().await?.disk_spill.unwrap().used,
+        0
+    );
+    // A fresh first turn and a resumed second turn intentionally differ.
+    let control = driver
+        .register_session(sessions, "control".into(), Some(worker), None)
+        .await?;
+    assert!(control.evicted.is_none());
+    assert_eq!(
+        session_turn(driver, sessions, "control", vec![1, 2, 3]).await?,
+        tokens
+    );
+    let expected = session_turn(driver, sessions, "control", vec![1, 2, 3]).await?;
+    assert_ne!(expected, tokens);
+    assert_eq!(
+        session_turn(driver, sessions, "request", vec![1, 2, 3]).await?,
+        expected
+    );
+    for id in ["control", "request"] {
+        driver.close_session(sessions.take_for_close(id)?).await?;
+    }
+    Ok(())
+}
