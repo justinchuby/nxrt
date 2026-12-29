@@ -194,7 +194,12 @@ interaction designs and acceptance tests.
    For a live utterance, tap **Start microphone**, allow access and wait for
    **Listening…**. Tap **Finish utterance** or let capture reach 10 seconds.
    Leaving the screen or pausing the activity cancels capture. Audio stays
-   in memory. Only the final transcript can seed a story.
+   in memory. Only a nonempty final transcript can seed a story or a ticket.
+   To triage a voice message, install MobileBERT and NeMo. Open NeMo,
+   transcribe an English WAV and choose **Use transcript as ticket**.
+   Review the text and edit the claim before choosing **Analyze ticket**.
+   This runs locally. No ticket is submitted. Switching models or putting
+   the app in the background resets the ticket to the sample.
 
    NeMo exposes no streaming state here. The app reuses the two sessions and
    reprocesses the utterance so far each second, replacing the draft. Under
@@ -812,6 +817,10 @@ The live story input test (`testStoryInputs` on iOS, `storyInputs` on
 Android) installs all three models, checks both editable prompts against
 the source results, verifies that both continuations add text and removes
 the installations. Allow about 57 MB of downloads plus staging space.
+The live spoken ticket test (`testSpokenTicket` on iOS, `spokenTicket`
+on Android) checks the exact transcript in the editable field, waits for
+explicit analysis and verifies a result before removing both models.
+The bundled WAV tests the handoff. It has no expected routing category.
 Check the system pickers separately
 with a portrait photo, a WAV and an unsupported recording. Use English device
 settings. The external weights test downloads a pinned

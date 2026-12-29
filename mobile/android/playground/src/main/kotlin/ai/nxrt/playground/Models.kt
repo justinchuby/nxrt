@@ -460,6 +460,7 @@ internal fun Models(lifecycle: Lifecycle) {
     var entries by remember { mutableStateOf<List<Entry>?>(null) }
     var media by remember { mutableStateOf<MediaFeed?>(null) }
     var selectedEntry by remember { mutableStateOf<Entry?>(null) }
+    var ticket by remember { mutableStateOf(billingTicket) }
     var storyPrompt by remember { mutableStateOf("Once upon a time") }
     var job by remember { mutableStateOf<Job?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -474,6 +475,7 @@ internal fun Models(lifecycle: Lifecycle) {
             if (event == Lifecycle.Event.ON_START && entries != null) scope.launch { updateBudget() }
             if (event == Lifecycle.Event.ON_STOP) {
                 job?.cancel()
+                ticket = billingTicket
                 storyPrompt = ""
                 if (media != null) {
                     media = null
@@ -489,6 +491,7 @@ internal fun Models(lifecycle: Lifecycle) {
 
     fun select(entry: Entry?) {
         selectedEntry = entry
+        ticket = billingTicket
         storyPrompt = "Once upon a time"
         weights = null
         dimensions.clear()
@@ -763,7 +766,7 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
             }
             if (slot.source == decision.model.url.toString()) {
-                key(slot.root) { DecisionLab(decision, slot.root, lifecycle, idle) { useModel(slot, it) } }
+                key(slot.root) { DecisionLab(decision, slot.root, lifecycle, idle, ticket, { ticket = it }) { useModel(slot, it) } }
             }
             if (slot.source == stories.model.url.toString()) {
                 key(slot.root) {
@@ -798,7 +801,13 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
             }
             if (slot.source == speech.url.toString()) {
-                key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, openStory, { useModel(slot, it) }) }
+                val openTicket: ((String) -> Unit)? = items.find { it.source == decision.model.url.toString() }?.let { destination ->
+                    { text ->
+                        select(destination)
+                        ticket = text
+                    }
+                }
+                key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, openStory, openTicket) { useModel(slot, it) } }
             }
             if (slot.source == kolam.url.toString()) {
                 key(slot.root) { KolamLab(kolam, slot.root, idle) { useModel(slot, it) } }

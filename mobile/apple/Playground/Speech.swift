@@ -130,6 +130,7 @@ struct SpeechLab: View {
   let pin: HubArtifact
   let root: URL
   let admission: HostAdmission
+  let openTicket: ((String) -> Void)?
   let openStory: ((String) -> Void)?
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @Binding var control: SpeechControl?
@@ -157,7 +158,12 @@ struct SpeechLab: View {
       if let transcript {
         Text(transcript.text.isEmpty ? "No speech detected" : transcript.text).textSelection(.enabled)
           .accessibilityIdentifier("transcript")
-        if !transcript.text.isEmpty {
+        if !transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          if let openTicket {
+            Button("Use transcript as ticket") { openTicket(transcript.text) }
+          } else {
+            Text("Install MobileBERT to review this transcript as a ticket.").font(.footnote)
+          }
           if let openStory {
             Button("Use transcript in story") { openStory(transcript.text) }
           } else {

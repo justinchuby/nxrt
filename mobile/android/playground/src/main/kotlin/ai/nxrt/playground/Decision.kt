@@ -15,7 +15,7 @@ import java.util.Locale
 import kotlin.math.exp
 import kotlinx.coroutines.*
 
-private const val billing = "I was charged twice. Please refund my money today."
+internal const val billingTicket = "I was charged twice. Please refund my money today."
 private const val technical = "My computer crashes when I open the app."
 private const val refund = "The customer wants a refund."
 
@@ -77,15 +77,15 @@ internal class Decision(context: Context) {
 
 @Composable
 internal fun DecisionLab(decision: Decision, root: File, lifecycle: Lifecycle, idle: Boolean,
+                         ticket: String, editTicket: (String) -> Unit,
                          start: (suspend () -> Unit) -> Unit) {
     val host = LocalAdmission.current
-    var ticket by remember { mutableStateOf(billing) }
+    val currentTicket by rememberUpdatedState(ticket)
     var claim by remember { mutableStateOf(refund) }
     var results by remember { mutableStateOf(emptyList<String>()) }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
-                ticket = billing
                 claim = refund
                 results = emptyList()
             }
@@ -94,8 +94,8 @@ internal fun DecisionLab(decision: Decision, root: File, lifecycle: Lifecycle, i
         onDispose { lifecycle.removeObserver(observer) }
     }
     Text("Decision · MobileBERT · CPU", style = MaterialTheme.typography.titleMedium)
-    OutlinedTextField(ticket, { ticket = it; results = emptyList() }, enabled = idle, label = { Text("English ticket") })
-    TextButton({ ticket = if (ticket == billing) technical else billing; results = emptyList() }, enabled = idle) {
+    OutlinedTextField(ticket, { editTicket(it); results = emptyList() }, enabled = idle, label = { Text("English ticket") })
+    TextButton({ editTicket(if (ticket == billingTicket) technical else billingTicket); results = emptyList() }, enabled = idle) {
         Text("Switch example")
     }
     OutlinedTextField(claim, { claim = it; results = emptyList() }, enabled = idle, label = { Text("Claim to check") })
@@ -105,7 +105,7 @@ internal fun DecisionLab(decision: Decision, root: File, lifecycle: Lifecycle, i
         start {
             results = emptyList()
             val answer = decision.analyze(root, host, input, statement)
-            if (ticket == input && claim == statement && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) results = answer
+            if (currentTicket == input && claim == statement && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) results = answer
         }
     }, enabled = idle) { Text("Analyze ticket") }
     results.forEach { Text(it) }
