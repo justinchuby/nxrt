@@ -47,7 +47,7 @@ use crate::executor::executor_owns_node;
 use crate::hetero::{
     DeviceBuild, DeviceCoverVisit, DeviceHostTrialOrder, HeterogeneousPlan, HostCompilerFork,
     HostCoverSearchPolicy, HostOfferConstraints, HostRegionOffers, MixedHostWorkCache,
-    ProviderPlacement, Transfer, plan_assigned,
+    ProviderPlacement, RegionSourceKind, Transfer, plan_assigned,
 };
 use crate::plugin_provider::{MAX_OPTIONAL_DEVICE_REGION_PROBES, resident_device_plugin};
 use crate::session_plan::SessionPlan;
@@ -1705,20 +1705,21 @@ impl PlacementPlanner {
         // Keep discovery in canonical source coordinates. The ordinary
         // session ingress and the selected provider still validate semantics.
         source.normalize_domains();
-        let plain_source = crate::hetero::is_plain_region_source(&source);
-        let unprepared_source =
-            plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
+        let kind = RegionSourceKind::classify(&source);
+        let plain_source = kind == RegionSourceKind::Standard;
+        let unprepared_source = kind.can_skip_closed_leaf_discovery();
         // Structural selectors can match nodes introduced by expansion.
-        let function_source_with_exact_pins = !unprepared_source && hard.pins_use_source_node_ids();
+        let function_source_with_exact_pins =
+            kind == RegionSourceKind::LiveCalls && hard.pins_use_source_node_ids();
         let can_audit_host_function_source = function_source_with_exact_pins
             && source.subgraphs().is_empty()
-            && crate::hetero::is_unprepared_region_source(&source)
             && providers.iter().all(|slot| {
                 slot.provider.device_id().is_host_accessible()
                     && resident_device_plugin(slot.provider.as_ref()).is_none()
             });
-        let fixed_budget_geometry =
-            std::cell::LazyCell::new(|| crate::hetero::has_fixed_source_budget_geometry(&source));
+        let fixed_budget_geometry = std::cell::LazyCell::new(|| {
+            plain_source && crate::hetero::has_fixed_source_ports(&source)
+        });
         // Only a competing cover can use a separate Host allocation owner.
         // An excluded CPU can still be the allocator for a mixed Host
         // plan. A governed Device cover always publishes via its own Host.
@@ -1835,8 +1836,7 @@ impl PlacementPlanner {
                     graph: &source,
                     pinned: &pinned,
                     pinned_owners: &pinned_owners,
-                    plain: plain_source,
-                    unprepared: unprepared_source,
+                    kind,
                 },
                 can_compete,
                 caller_byte_ceilings,
@@ -2609,7 +2609,8 @@ impl PlacementPlanner {
         let caller_byte_ceilings = self.has_caller_byte_ceilings();
         let budgetable_fixed_source = std::cell::LazyCell::new(|| {
             !self.has_executor_placement_fallback(graph)
-                && crate::hetero::has_fixed_source_budget_geometry(graph)
+                && RegionSourceKind::classify(graph) == RegionSourceKind::Standard
+                && crate::hetero::has_fixed_source_ports(graph)
         });
         let mut source_pin_analysis = None;
         let fixed_slot = if region_planning.is_some()
@@ -2737,7 +2738,7 @@ impl PlacementPlanner {
                     ))
                 }
                 Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
-                    if crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
+                    if RegionSourceKind::classify(graph).can_skip_closed_leaf_discovery()
                         && slot.provider.independent_regions().is_none()
                         && !self.has_executor_placement_fallback(graph) =>
                 {
@@ -2785,8 +2786,7 @@ impl PlacementPlanner {
                     // below can veto the whole cover without moving any work.
                     compile_only_host_compiler(provider)
                         && host_resources_match(provider, context.resources)
-                        && !self.has_executor_placement_fallback(graph)
-                        && crate::hetero::has_fixed_source_budget_geometry(graph)
+                        && *budgetable_fixed_source
                 });
                 if let Some(slot) = eligible {
                     let mut source = graph.clone();
@@ -2820,10 +2820,10 @@ impl PlacementPlanner {
                         }
                         exclusive_host_analyses = Some(analyses);
                     }
-                    let region_only_admission =
-                        crate::hetero::can_skip_closed_provider_leaf_discovery(&source)
-                            && slot.provider.independent_regions().is_none()
-                            && !self.has_executor_placement_fallback(&source);
+                    let region_only_admission = RegionSourceKind::classify(&source)
+                        .can_skip_closed_leaf_discovery()
+                        && slot.provider.independent_regions().is_none()
+                        && !self.has_executor_placement_fallback(&source);
                     let whole_only = !source.subgraphs().is_empty();
                     let cover_failure = |detail: &str| {
                         SessionError::HeterogeneousExecutionUnsupported {

@@ -101,15 +101,37 @@ fn standard_region_domain(node: &Node) -> bool {
     node.is_default_domain() || node.domain() == "ai.onnx.ml"
 }
 
-fn is_unprepared_standard_scope(graph: &Graph) -> bool {
-    graph
-        .nodes()
-        .values()
-        .all(|node| standard_region_domain(node) && !node.has_runtime_artifact())
+/// Classify the current placement snapshot. A prepared node takes precedence
+/// over live calls so its provider retains responsibility for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegionSourceKind {
+    Standard,
+    Custom,
+    LiveCalls,
+    Prepared,
 }
 
-pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
-    is_unprepared_standard_scope(graph) && !nxrt_executor::contains_model_function_calls(graph)
+impl RegionSourceKind {
+    pub(crate) fn classify(graph: &Graph) -> Self {
+        let mut kind = Self::Standard;
+        for node in graph.nodes().values() {
+            if uses_runtime_leaf_compatibility(node) {
+                return Self::Prepared;
+            }
+            if !standard_region_domain(node) {
+                kind = Self::Custom;
+            }
+        }
+        if nxrt_executor::contains_model_function_calls(graph) {
+            Self::LiveCalls
+        } else {
+            kind
+        }
+    }
+
+    pub(crate) fn can_skip_closed_leaf_discovery(self) -> bool {
+        matches!(self, Self::Standard | Self::Custom)
+    }
 }
 
 /// A closed Host program keeps every child in its original lexical scope.
@@ -135,9 +157,8 @@ pub(crate) fn is_portable_host_region_tree(graph: &Graph) -> bool {
     visit(graph, graph)
 }
 
-pub(crate) fn has_fixed_source_budget_geometry(graph: &Graph) -> bool {
+pub(crate) fn has_fixed_source_ports(graph: &Graph) -> bool {
     graph.subgraphs().is_empty()
-        && is_plain_region_source(graph)
         && graph.nodes().values().all(|node| {
             node.input_values().chain(node.output_values()).all(|id| {
                 graph.try_value(id).is_some()
@@ -145,10 +166,6 @@ pub(crate) fn has_fixed_source_budget_geometry(graph: &Graph) -> bool {
                         || validate_host_region_ports(graph, [id]).is_ok())
             })
         })
-}
-
-pub(crate) fn can_skip_closed_provider_leaf_discovery(graph: &Graph) -> bool {
-    is_unprepared_region_source(graph) && !nxrt_executor::contains_model_function_calls(graph)
 }
 
 pub(crate) fn is_unprepared_region_source(graph: &Graph) -> bool {

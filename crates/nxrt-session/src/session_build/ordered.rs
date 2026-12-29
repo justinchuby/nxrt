@@ -3,7 +3,7 @@
 //! can advance the search, but an accepted compile failure is final.
 use super::*;
 use crate::Provider;
-use crate::hetero::{HeterogeneousPlan, PlacementDecision};
+use crate::hetero::{HeterogeneousPlan, PlacementDecision, RegionSourceKind};
 use nxrt_executor::selected::CoverageDecline;
 use std::borrow::Cow;
 
@@ -172,8 +172,11 @@ fn probe_whole<'a>(
 fn ordered_closed_region_candidates<'a>(
     graph: &Graph,
     slots: &'a [ProviderPlacement],
-    allow_live_functions: bool,
-) -> Option<(&'a [ProviderPlacement], &'a ProviderPlacement, bool)> {
+) -> Option<(
+    &'a [ProviderPlacement],
+    &'a ProviderPlacement,
+    RegionSourceKind,
+)> {
     let (completion, requested) = slots.split_last()?;
     // A non-Host binding could trigger a separate Host retry.
     if requested.is_empty()
@@ -187,15 +190,7 @@ fn ordered_closed_region_candidates<'a>(
     {
         return None;
     }
-    let plain_source = crate::hetero::is_plain_region_source(graph);
-    // Private artifacts still use compatibility. Only an audited retry
-    // without a terminal fallback can split a live function source.
-    (plain_source
-        || crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
-        || (allow_live_functions
-            && crate::hetero::is_unprepared_region_source(graph)
-            && crate::hetero::is_flat_host_region_source(graph)))
-    .then_some((requested, completion, plain_source))
+    Some((requested, completion, RegionSourceKind::classify(graph)))
 }
 
 fn has_resident_device(requested: &[ProviderPlacement]) -> bool {
@@ -339,9 +334,8 @@ impl<'g> OrderedRegions<'_, 'g> {
     ) -> Result<ControlFlow<Option<SessionPlan>>> {
         let graph = self.source.graph;
         let no_terminal = self.selected.fallback_ep.is_none();
-        let portable = self.source.portable.get() == Some(&true);
         if !no_terminal
-            && portable
+            && self.source.portable.get() == Some(&true)
             && let [requested @ .., _] = self.slots
             && requested
                 .iter()
@@ -358,12 +352,19 @@ impl<'g> OrderedRegions<'_, 'g> {
             }
             discovery.prepared = Some((source, changed));
         }
-        let Some((requested, completion, plain)) =
-            ordered_closed_region_candidates(graph, self.slots, no_terminal)
+        let Some((requested, completion, kind)) =
+            ordered_closed_region_candidates(graph, self.slots)
         else {
             return Ok(ControlFlow::Continue(()));
         };
-        if no_terminal && plain {
+        // Only an audited retry without a terminal fallback can split live calls.
+        if kind == RegionSourceKind::Prepared
+            || (kind == RegionSourceKind::LiveCalls
+                && (!no_terminal || !crate::hetero::is_flat_host_region_source(graph)))
+        {
+            return Ok(ControlFlow::Continue(()));
+        }
+        if no_terminal && kind == RegionSourceKind::Standard {
             if !graph.model_functions.is_empty() {
                 self.audit_functions()?;
             }
@@ -385,11 +386,7 @@ impl<'g> OrderedRegions<'_, 'g> {
             }
             return Ok(ControlFlow::Continue(()));
         }
-        let resident = has_resident_device(requested);
-        if resident || crate::hetero::can_skip_closed_provider_leaf_discovery(graph) || portable {
-            return self.try_without_terminal(discovery, requested, completion, resident, portable);
-        }
-        Ok(ControlFlow::Continue(()))
+        self.try_without_terminal(discovery, requested, completion, kind)
     }
 
     fn try_before_terminal(&self, requested: &[ProviderPlacement]) -> Result<Option<SessionPlan>> {
@@ -422,9 +419,14 @@ impl<'g> OrderedRegions<'_, 'g> {
         discovery: &mut Discovery<'g>,
         requested: &[ProviderPlacement],
         completion: &ProviderPlacement,
-        resident: bool,
-        portable: bool,
+        kind: RegionSourceKind,
     ) -> Result<ControlFlow<Option<SessionPlan>>> {
+        let live = kind == RegionSourceKind::LiveCalls;
+        let resident = has_resident_device(requested);
+        let portable = self.source.portable.get() == Some(&true);
+        if live && !resident && !portable {
+            return Ok(ControlFlow::Continue(()));
+        }
         let graph = self.source.graph;
         let shape_refusal = match crate::hetero::standalone_shape_refusal(graph) {
             Ok(reason) if reason.is_none() || self.known_ranks() => reason,
@@ -437,7 +439,6 @@ impl<'g> OrderedRegions<'_, 'g> {
         if shape_refusal.is_none() && !portable {
             self.audit_functions()?;
         }
-        let live = nxrt_executor::contains_model_function_calls(graph);
         if resident && let Some(exec) = self.device_cover(live)? {
             return Ok(ControlFlow::Break(Some(exec)));
         }
