@@ -81,15 +81,15 @@ fn reuse_scores(width: i32) -> bool {
 }
 
 // Require four full tiles before paying for up to three spare SIMD
-// groups. Eight query tiles also supply enough work to share V across
-// four SIMD groups for short key sequences. can_tile requires a full
-// key window and both paths mask the final window's overlap.
+// groups. For narrow heads prefer independent tiles on short sequences.
+// Wide heads fall back to row reductions, so share V after four tiles.
+// Keep smaller reductions in their original order for short key axes.
 fn cooperative_pv(geometry: [i32; 16], bytes: u32) -> bool {
     let [_, _, _, queries, keys, _, width, ..] = geometry;
     (40..=MAX_TILED_WIDTH).contains(&width)
         && width % 8 == 0
         && (queries % 32 == 0 || queries >= 128)
-        && (keys >= 512 || queries >= 256)
+        && (keys >= 512 || queries >= if width > 128 { 128 } else { 256 })
         && bytes >= (32 * width as u32 + 32) * 4 + if reuse_scores(width) { 0 } else { 4096 }
 }
 
@@ -827,6 +827,18 @@ mod tests {
         assert_eq!(tile_threads(160, true), Some(128));
         assert!(cooperative_pv(shape, 20608));
         assert!(!cooperative_pv(shape, 20607));
+        for (queries, expected) in [
+            (31, false),
+            (32, false),
+            (33, false),
+            (96, false),
+            (127, false),
+            (128, true),
+            (129, true),
+        ] {
+            shape[3] = queries;
+            assert_eq!(cooperative_pv(shape, 20608), expected);
+        }
         for (d, v, tiled) in [
             (160, 128, false),
             (161, 161, false),
@@ -1006,6 +1018,8 @@ mod tests {
                 ([1, 2, 1, 17, 77, 160, 160], false),
                 ([1, 2, 1, 257, 77, 160, 160], false),
                 ([1, 1, 1, 32, 513, 192, 192], false),
+                ([1, 2, 2, 160, 77, 160, 160], false),
+                ([2, 2, 1, 129, 33, 136, 136], false),
                 ([1, 1, 1, 64, 544, 64, 64], false),
                 // One to three spare groups. Exercise overlapping key windows
                 // and head boundaries in both packed layouts.
