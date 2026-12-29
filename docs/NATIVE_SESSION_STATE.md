@@ -1,7 +1,9 @@
 # Native session state files
 
 New to sessions? [Run two turns, reset and close](STATEFUL_INFERENCE.md#choose-a-session-name)
-on CPU before adding persistence.
+on CPU before adding persistence. For retries after a restart, start with
+[the runnable reply and checkpoint example](#save-a-reply-and-its-exact-session-together).
+For migration between two live engines, use [a session transfer](#moving-a-committed-session-between-engines).
 
 The Native engine can save and restore its committed host-owned decoder state,
 including across engine instances and server restarts. Enable
@@ -815,6 +817,94 @@ interpreted Native CPU workflows use the separate workflow file API below. Enabl
 load; it is never silently ignored. An inactive logical token history is not an
 executable cache and cannot be exported through this API.
 
+## Save a reply and its exact session together
+
+A worker finishes turn 42 and loses the connection before the client sees
+the reply. Running turn 42 again can append the prompt twice or consume a
+different random draw. Save the **reply and the state immediately after that
+reply** as one committed record. On restart, load that record once. Return
+the saved reply for a matching retry. Run the model only for turn 43.
+
+### Try it on CPU
+
+From the repository root, run the [complete Rust example](../crates/nxrt-engine/examples/checkpoint_reply.rs).
+It uses checked-in fixtures and a temporary directory.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_arg=checkpoint_reply --test_arg=--nocapture --test_output=all
+```
+
+Or run `cargo run -p nxrt-engine --example checkpoint_reply`. The Native
+decoder recovers token `[0]` and generates `[1]` next. The interpreted
+workflow emits `[0]` on both turns, so the example also compares the full
+conversation against uninterrupted execution. The extra call on the source
+is a test control. Omit it in an application.
+
+### Wire it into a host
+
+1. **Before dispatch**, persist a stable conversation identifier, operation
+   number, base revision and the canonical request or its digest. Include
+   variable sampling options, model revision, adapters and conditioning.
+   Serialize writers for this conversation. The example assumes one trusted
+   directory per conversation and model with fixed sampling options.
+2. **After success**, keep exclusive access while you take
+   `let completed = engine.session_version(id)?;`. If a scheduler may have
+   advanced the session, use the original completion's committed version.
+   Looking up the latest version later can pair the wrong state with a reply.
+3. **Publish once** with `engine.write_session_checkpoint_at_version(&completed, writer_factory, options)?`.
+   The factory gets the exact state byte count
+   after admission checks. Budget the application header separately. In
+   [`publish`](../crates/nxrt-engine/examples/checkpoint_reply.rs) the factory
+   writes a bounded JSON header and returns the same temporary file for the
+   engine to append its checkpoint. Finish and sync the file, rename it in
+   the same directory and sync the directory where supported. A transactional
+   store can commit the two values together instead. Acknowledge only after
+   durable publication.
+4. **After worker loss**, fence the previous writer. Check the trusted
+   record's identity and length, open the matching package and create a
+   private destination. Use its **new local version** for restore. Pass only
+   the checkpoint bytes through EOF, keeping any buffered reader intact.
+
+```rust,ignore
+let id = worker.create_session()?; // fresh worker, unscoped session
+let empty = worker.session_version(id)?;
+let summary = worker.restore_session_checkpoint_at_version(
+    &empty, &mut reader, options,
+)?;
+let current = worker.session_version(id)?; // use for the next turn
+```
+
+5. **On retry**, compare the operation, base and request. A match returns
+   the recorded reply without restoring again. Reject a reused operation
+   with different inputs. If the outcome is unknown, reconcile the journal
+   and any external actions before dispatch. Never rewind a live session
+   just to answer an older retry.
+
+### Policy and failure handling
+
+Use `nxrt_engine::SessionFileOptions::default()` for unscoped sessions.
+Set `native.max_bytes` and `workflow.max_bytes` to the storage budget.
+Only the active codec's limits apply. Load a Native decoder with
+`EngineConfig.native_state_files = NativeStateFilePolicy::Required`.
+For a scoped decoder, bind the trusted scope to the record, set
+`options.prefix_scope = Some(scope)` on both calls and create the destination
+with `create_native_session_for_restore(Some(scope))`. The checkpoint bytes
+cannot authenticate the tenant. Workflows require `prefix_scope = None`.
+
+| Failure | Host action |
+| --- | --- |
+| `SessionVersionConflict` or wrong scope | The writer factory or checkpoint reader was untouched. Reconcile ownership and request identity before retrying. |
+| Writer or sync failed before rename | Discard staged bytes. The in-memory turn may already have committed. Preserve the previous durable record. |
+| Publication outcome uncertain | Inspect the durable record under the writer lease before acknowledging or replaying. |
+| Damaged or incompatible checkpoint | Keep the current destination. Recover a validated record or rebuild from trusted history. |
+
+`SessionVersion` and the returned `SessionRevision` are local observations.
+Keep application IDs in the journal. The example stores one outstanding
+reply and assumes trusted storage. Retain a bounded history for multiple
+outstanding acknowledgements. A model checkpoint alone cannot deduplicate
+tool calls or prove delivery to a client.
+
 ## File and transport ownership
 
 The engine accepts `Read` and `Write`, not paths. The caller controls path
@@ -1243,11 +1333,9 @@ and publishes no session. The original limits travel with the point.
 See [a worked two-slot example](genai/WORKFLOW_CHECKPOINTS.md#reuse-kv-across-a-worker-reload)
 and [sizing examples](genai/WORKFLOW_CHECKPOINTS.md#limit-host-memory-for-restoring-slots).
 
-The lower-level `Engine::write_native_session_checkpoint` and
-`Engine::write_workflow_session_checkpoint` APIs take a writer factory.
-Use its size argument to admit the backing. Finalize the returned writer
-before publishing the bytes and revision together. The ordinary
-`write_*_session_state` methods still borrow a writer.
+For a durable application-owned file, [save the reply and exact session
+together](#save-a-reply-and-its-exact-session-together). A driver recovery
+point is private to the running process.
 
 For a managed workflow that can move to a new factory, allow up to
 64 MiB for the new slots and transfer scratch in this example.

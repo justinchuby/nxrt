@@ -143,6 +143,14 @@ mod invoke;
 #[path = "state_kv_pages/native.rs"]
 mod native;
 
+#[path = "../examples/checkpoint_reply.rs"]
+mod checkpoint_reply;
+
+#[test]
+fn checkpoint_reply_quickstart() -> anyhow::Result<()> {
+    checkpoint_reply::main()
+}
+
 #[path = "../examples/streaming_sum.rs"]
 mod streaming_sum;
 
