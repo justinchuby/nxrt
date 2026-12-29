@@ -75,8 +75,11 @@ over reporting a missing graph and blocks the retry. A clean routed reset return
 because there is no session recording to retire. Call `reset_device_graph`
 on the execution lane to retire every installed recording in that context.
 It resets the session graph for direct plans. For routed plans it checks the
-same completion boundary and releases only that lane's executables. Fixed
-addresses, pending recording requests and sibling lanes survive the reset.
+same completion boundary and verifies that all selected sequences belong
+to the lane's exact recording stream. One runtime reservation covers every
+release, including sequences separated by Host regions. A foreign stream
+or refused reservation leaves all recordings installed. Fixed addresses,
+pending recording requests and sibling lanes survive the reset.
 To retire one region recording, call `retire_fixed_sequence_capture` on its lane.
 Enabling or disabling fixed sequences, retiring a region and requesting
 recapture check the same completion boundary before changing lane state.

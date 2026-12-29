@@ -154,6 +154,24 @@ fn routed_verify_retiring_one_recording_keeps_the_other_lane_replaying() {
     let warm = stats();
     assert_eq!(warm[0] - before[0], 4);
     assert_eq!(ledger.used(Tier::Device), 16);
+    // Simulate a foreign entry in the batch. A shared runtime is not a
+    // shared recording stream. Neither handle may be released.
+    let sibling = &mut verify.device.fixed_sequences.as_mut().unwrap().starts;
+    let owned = &mut primary.device.fixed_sequences.as_mut().unwrap().starts;
+    owned.insert(1, sibling.remove(&0).unwrap());
+    let error = primary.reset_device_graph().unwrap_err();
+    assert!(error.to_string().contains("recording stream"), "{error}");
+    assert_eq!(primary.captured_device_sequence_count(), 2);
+    let owned = &mut primary.device.fixed_sequences.as_mut().unwrap().starts;
+    sibling.insert(0, owned.remove(&1).unwrap());
+    std::mem::swap(&mut primary.device.stream, &mut verify.device.stream);
+    let refused = primary.retire_fixed_sequence_capture(0);
+    std::mem::swap(&mut primary.device.stream, &mut verify.device.stream);
+    let error = refused.unwrap_err();
+    assert!(error.to_string().contains("recording stream"), "{error}");
+    assert_eq!(primary.captured_device_sequence_count(), 1);
+    assert_eq!(verify.captured_device_sequence_count(), 1);
+    assert_eq!(stats(), warm);
     step(&mut verify, 3.);
     step(&mut primary, 6.);
     assert!(verify.reset_device_graph().unwrap());

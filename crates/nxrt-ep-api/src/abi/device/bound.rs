@@ -1012,6 +1012,46 @@ impl PluginDeviceStream {
         boundary.ensure_not_quarantined()
     }
 
+    /// Retire a lane's recordings together. Check exact stream identity
+    /// before reserving the runtime or releasing any executable. A refusal
+    /// preserves every handle, the fixed bindings and their completed data.
+    pub fn retire_captures(&self, sequences: &mut [&mut FixedDeviceSequence]) -> Result<usize> {
+        if sequences
+            .iter()
+            .any(|s| !Rc::ptr_eq(&self.stream, &s.stream.stream))
+        {
+            return Err(kernel_error(
+                "fixed Device sequence belongs to another recording stream. Reset it on its original execution lane",
+            ));
+        }
+        self.retire_fixed(sequences.iter_mut().filter_map(|s| s.fixed.as_mut()))
+    }
+
+    // A single sequence and both feedback directions already own their
+    // stream. Hold one reservation across every release callback.
+    fn retire_fixed<'a>(&self, calls: impl Iterator<Item = &'a mut FixedCalls>) -> Result<usize> {
+        let mut recorded = calls.filter(|c| c.executable.is_some()).peekable();
+        if recorded.peek().is_none() {
+            self.ensure_not_quarantined()?;
+            return Ok(0);
+        }
+        let boundary = self
+            .stream
+            .runtime
+            .device
+            .as_ref()
+            .expect("fixed Device runtime");
+        let _reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+        let mut count = 0;
+        for fixed in recorded {
+            fixed.completed = false;
+            fixed.executable = None;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// True only for streams backed by the same live plugin runtime.
     /// Matching device names, ordinals and library paths do not confer access.
     pub fn shares_runtime_with(&self, other: &Self) -> bool {
@@ -1504,30 +1544,9 @@ impl FixedDeviceSequence {
     /// ordinary execution and must succeed before recapturing. Returns false
     /// without changing the sequence if there was no executable.
     pub fn retire_capture(&mut self) -> Result<bool> {
-        Self::retire_on_stream(std::slice::from_mut(self)).map(|count| count != 0)
-    }
-
-    // Only called for one sequence or the two private directions prepared
-    // on the same stream. Reserve once before touching either executable.
-    fn retire_on_stream(sequences: &mut [Self]) -> Result<usize> {
-        let count = sequences.iter().filter(|s| s.is_captured()).count();
-        let stream = &sequences[0].stream;
-        if count == 0 {
-            stream.ensure_not_quarantined()?;
-            return Ok(0);
-        }
-        let runtime = Arc::clone(&stream.stream.runtime);
-        let boundary = runtime.device.as_ref().expect("fixed Device runtime");
-        let _reservation =
-            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
-        for sequence in sequences {
-            if let Some(fixed) = &mut sequence.fixed
-                && fixed.executable.take().is_some()
-            {
-                fixed.completed = false;
-            }
-        }
-        Ok(count)
+        self.stream
+            .retire_fixed(self.fixed.iter_mut())
+            .map(|count| count != 0)
     }
 
     /// Synchronously refill a resident input without changing its address or

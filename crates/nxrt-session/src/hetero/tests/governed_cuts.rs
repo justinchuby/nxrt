@@ -147,6 +147,21 @@ fn governed_opaque_cuts_preserve_transfers_on_unified_memory() {
             assert_eq!(io.flush.calls, if step == 0 { 6 } else { 2 });
         }
         assert_eq!(lane.captured_device_sequence_count(), 2);
+        let charged = ledger.used(Tier::Device);
+        let (_, io) = PluginDeviceIo::measure(|| {
+            assert!(lane.reset_device_graph().unwrap());
+            assert!(!lane.reset_device_graph().unwrap());
+        });
+        assert_eq!(
+            (io.flush.calls, io.upload.calls, io.readback.calls),
+            (0, 0, 0)
+        );
+        assert_eq!(lane.captured_device_sequence_count(), 0);
+        assert_eq!(ledger.used(Tier::Device), charged);
+        let input = Tensor::from_f32(&[1], &[6.]).unwrap();
+        let outputs = lane.run(&[("x", &input)]).unwrap();
+        assert_eq!(outputs[2].to_vec_f32(), [8.]);
+        assert_eq!(lane.captured_device_sequence_count(), 0);
         drop(lane);
         drop(session);
         assert_eq!(ledger.used(Tier::Device), 0);

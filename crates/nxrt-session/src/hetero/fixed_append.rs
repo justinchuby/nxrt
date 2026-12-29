@@ -48,7 +48,7 @@ impl<'a> SessionExecutionLane<'a> {
         self.plan.prepare_stateless_context()?;
         // The previous submission has settled. Retire recordings and release
         // the consumed lane's bindings before charging private append ports.
-        self.device.retire_captures()?;
+        self.device.retire_captures(None)?;
         drop(self.device);
         let Some((execution, native)) = self.plan.routed_mut() else {
             return Err(rejected("this session has no Device region plan"));
