@@ -39,7 +39,7 @@ impl Segments {
             return affine(op, x, shift, scale, self.eps);
         }
         let mut apply = |i, lo, hi| {
-            let x = slice(op, x, lo, hi)?;
+            let x = segment(op, x, lo, hi)?;
             let shift = slice(op, shift, i, i + 1)?;
             let scale = slice(op, scale, i, i + 1)?;
             affine(op, &x, &shift, &scale, self.eps)
@@ -243,7 +243,7 @@ impl HistoryAttention {
             };
             let mut gates = [gate, ff_shift, ff_scale, ff_gate];
             if last {
-                x = slice(op, &x, layout.prefix, i64::MAX)?;
+                x = segment(op, &x, layout.prefix, i64::MAX)?;
                 if layout.separate {
                     for gate in &mut gates {
                         *gate = slice(op, gate, 1, 2)?;
@@ -281,4 +281,12 @@ impl HistoryAttention {
         g.output("noise_pred", &y)?;
         g.finish()
     }
+}
+
+// The terminal residual reuses the current interval from the pre-norm split.
+fn segment(op: &mut OpBuilder<'_>, x: &Value, lo: i64, hi: i64) -> Result<Value> {
+    let mut key = b"history.segment".to_vec();
+    key.extend_from_slice(&lo.to_le_bytes());
+    key.extend_from_slice(&hi.to_le_bytes());
+    op.memo_value(x, key, |op| slice(op, x, lo, hi))
 }

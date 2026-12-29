@@ -407,11 +407,18 @@ impl VideoTransformer {
         };
         let grouped = [0, -1, span as i64, d as i64];
         let flat = [0, -1, d as i64];
+        // Affine modulation and its gated residual read the same grouped view.
+        let group_view = |op: &mut OpBuilder<'_>, x: &Value| {
+            let mut key = b"video.grouped".to_vec();
+            key.extend_from_slice(&grouped[2].to_le_bytes());
+            key.extend_from_slice(&grouped[3].to_le_bytes());
+            op.memo_value(x, key, |op| op.reshape_to(x, &grouped))
+        };
         let modulate = |op: &mut OpBuilder<'_>, x: &Value, shift: &Value, scale: &Value| {
             if span == 1 {
                 return affine(op, x, shift, scale, self.epsilon);
             }
-            let x = op.reshape_to(x, &grouped)?;
+            let x = group_view(op, x)?;
             let shift = unsqueeze(op, shift, &[2])?;
             let scale = unsqueeze(op, scale, &[2])?;
             let y = affine(op, &x, &shift, &scale, self.epsilon)?;
@@ -421,7 +428,7 @@ impl VideoTransformer {
             if span == 1 {
                 return residual(op, x, gate, y);
             }
-            let x = op.reshape_to(x, &grouped)?;
+            let x = group_view(op, x)?;
             let y = op.reshape_to(&y, &grouped)?;
             let gate = unsqueeze(op, gate, &[2])?;
             let y = residual(op, &x, &gate, y)?;

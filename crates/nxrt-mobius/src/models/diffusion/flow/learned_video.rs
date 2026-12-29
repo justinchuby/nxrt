@@ -18,7 +18,7 @@ impl Pool {
         if !d.is_multiple_of(8) {
             return Err(invalid("expected eight caption pool heads"));
         }
-        let weights = unsqueeze(op, mask, &[2])?;
+        let weights = mask_column(op, mask)?;
         let sum = op.onnx("ReduceSum", &[(&weights).into(), Input::Ints(&[1])], &[])?;
         let sum = op.onnx("Max", &[(&sum).into(), Input::F32(1.)], &[])?;
         let weights = op.onnx("Div", &[(&weights).into(), (&sum).into()], &[])?;
@@ -240,7 +240,7 @@ impl LearnedVideo {
             let ids = batch_row_indices(op, &ids, b as i64, t as i64)?;
             let ids = op.reshape_to(&ids, &[-1, 1])?;
             let base = zeros(op, Input::Ints(&[(b * t) as i64, d as i64]), F)?;
-            let visible = unsqueeze(op, &mask, &[2])?;
+            let visible = mask_column(op, &mask)?;
             for (video, caption) in &self.blocks {
                 let (parts, params) = project(op, video, &x)?;
                 let (input, cp) = caption.start(op, &text, &cond)?;
@@ -279,4 +279,10 @@ impl LearnedVideo {
         g.output("noise_pred", &y)?;
         g.finish()
     }
+}
+
+fn mask_column(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+    op.memo_value(mask, b"video.mask_column".to_vec(), |op| {
+        unsqueeze(op, mask, &[2])
+    })
 }

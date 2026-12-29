@@ -64,7 +64,9 @@ pub(super) fn shifted_scale(
     shift: &Value,
     scale: &Value,
 ) -> Result<Value> {
-    let factor = op.onnx("Add", &[scale.into(), Input::F32(1.)], &[])?;
+    let factor = op.memo_value(scale, b"patch.scale_plus_one".to_vec(), |op| {
+        op.onnx("Add", &[scale.into(), Input::F32(1.)], &[])
+    })?;
     let y = op.mul(x, &factor)?;
     op.add(&y, shift)
 }
@@ -249,7 +251,10 @@ impl PatchGrid {
         end: Input<'_>,
     ) -> Result<Value> {
         let pos = read_parameter(op, bank, bank.binding().storage_dtype)?;
-        let pos = op.reshape_to(&pos, &[1, side, side, d])?;
+        let mut key = b"patch.position_grid".to_vec();
+        key.extend_from_slice(&side.to_le_bytes());
+        key.extend_from_slice(&d.to_le_bytes());
+        let pos = op.memo_value(&pos, key, |op| op.reshape_to(&pos, &[1, side, side, d]))?;
         let pos = op.onnx(
             "Slice",
             &[(&pos).into(), start, end, Input::Ints(&[1, 2])],
@@ -1048,6 +1053,12 @@ fn caption_bias(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
     unsqueeze(op, &bias, &[1, 2])
 }
 
+fn flat_time(op: &mut OpBuilder<'_>, time: &Value) -> Result<Value> {
+    op.memo_value(time, b"patch.flat_time".to_vec(), |op| {
+        op.reshape_to(time, &[-1])
+    })
+}
+
 /// Shared six-way block modulation and final affine parameters. Per-patch
 /// timesteps flatten for the sinusoid projection, then recover the batch axis.
 fn patch_time(
@@ -1070,7 +1081,7 @@ fn patch_time(
     };
     let encode = |op: &mut OpBuilder<'_>, input: Value| -> Result<Value> {
         let input = if per_patch {
-            op.reshape_to(&input, &[-1])?
+            flat_time(op, &input)?
         } else {
             input
         };

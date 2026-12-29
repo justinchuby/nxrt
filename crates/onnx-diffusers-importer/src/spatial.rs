@@ -254,19 +254,31 @@ impl<'a, C: SourceProfile> Bindings<'a, C> {
         admission: Arc<dyn ExternalMappingAdmission>,
         projections: [String; 3],
     ) -> Result<ComponentGraph> {
+        let omitted = projections
+            .into_iter()
+            .flat_map(|stem| [format!("{stem}.weight"), format!("{stem}.bias")]);
+        self.finish_omitting(graph, inspected, admission, omitted)
+    }
+
+    /// Every omitted tensor must have passed the normal source validation.
+    /// Check the exact remaining names before admitting the weight files.
+    pub fn finish_omitting(
+        &self,
+        graph: Graph,
+        inspected: InspectedSafeTensors,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        omitted: impl IntoIterator<Item = String>,
+    ) -> Result<ComponentGraph> {
         let mut expected = self
             .tensors
             .keys()
             .map(String::as_str)
             .collect::<std::collections::BTreeSet<_>>();
-        for stem in projections {
-            for suffix in ["weight", "bias"] {
-                let key = format!("{stem}.{suffix}");
-                ensure!(
-                    expected.remove(key.as_str()),
-                    "missing validated terminal text parameter {key}"
-                );
-            }
+        for key in omitted {
+            ensure!(
+                expected.remove(key.as_str()),
+                "missing validated diffusion parameter {key}"
+            );
         }
         for (&id, w) in graph.initializers() {
             if matches!(w, WeightRef::Unresolved { .. }) {
@@ -277,7 +289,7 @@ impl<'a, C: SourceProfile> Bindings<'a, C> {
                     .context("unnamed diffusion parameter")?;
                 ensure!(
                     expected.remove(key),
-                    "unexpected prediction parameter {key}, check the terminal text projection layout"
+                    "unexpected prediction parameter {key}, check the component layout"
                 );
             }
         }

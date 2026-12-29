@@ -151,6 +151,18 @@ fn check<const N: usize>(frames: usize, times: &[f32], expected: &[[f32; N]; 2])
         )
     };
     let model = build()?;
+    for key in ["gate_proj.weight", "gate_proj.bias", "dt_bias", "A_log"] {
+        let name = format!("blocks.0.attn.{key}");
+        assert_eq!(
+            model
+                .graph
+                .initializers()
+                .keys()
+                .any(|&v| model.graph.value(v).name.as_deref() == Some(name.as_str())),
+            frames > 1,
+            "{name}"
+        );
+    }
     assert_eq!(
         model
             .graph

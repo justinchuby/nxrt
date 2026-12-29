@@ -12,3 +12,12 @@ Follow the repository [`RULES.md`](../../RULES.md), especially Rule 7.
 
 ## Dependency boundary
 - Depends downward on `nxrt-loader`, `nxrt-mobius`, `nxrt-ir`, and `nxrt-metadata`. Session and EP dependencies are for tests only.
+
+## Authored graph checks
+
+Route new Native fixtures through the shared Mobius test helper
+[`quality::checked`](../nxrt-mobius/tests/support/quality.rs) at the common
+graph construction or session boundary. Include retry builds and inspect
+before provider optimization. Preserve independent scalar and state checks.
+Use `quality::comparison` only when a fixture deliberately repeats a module
+on identical operands to compare its separately exported results.

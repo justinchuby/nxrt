@@ -99,7 +99,9 @@ impl Module for TimeFeatures {
                 .collect();
             let frequencies =
                 op.constant(&TensorData::from_raw(DataType::Float32, vec![half], bytes))?;
-            let t = unsqueeze(op, &timestep, &[1])?;
+            let t = op.memo_value(&timestep, b"time.column".to_vec(), |op| {
+                unsqueeze(op, &timestep, &[1])
+            })?;
             let phase = op.mul(&t, &frequencies)?;
             let sin = op.unary("Sin", &phase)?;
             let cos = op.unary("Cos", &phase)?;
@@ -138,7 +140,7 @@ impl Module for TimeEmbedding {
             ));
         }
         let features = self.features.forward(op, timestep)?;
-        let features = op.cast(&features, self.dtype)?;
+        let features = op.position_cast(&features, self.dtype)?;
         let hidden = self.input.forward(op, features)?;
         let activated = Activation::Silu.forward(op, hidden)?;
         self.output.forward(op, activated)

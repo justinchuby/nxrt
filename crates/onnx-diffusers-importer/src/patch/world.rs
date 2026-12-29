@@ -245,6 +245,14 @@ impl SanaWorld {
             output: b.linear("final_layer.linear", d, output, true)?,
         }
         .build(budget)?;
-        b.finish(graph, inspected, admission)
+        // A single frame never reads an earlier state. The layer bindings
+        // above still validate the decay branch, even when no scan uses it.
+        let omitted = (0..c.num_layers)
+            .filter(|&i| self.extent[0] == 1 && !c.softmax(i))
+            .flat_map(|i| {
+                ["gate_proj.weight", "gate_proj.bias", "dt_bias", "A_log"]
+                    .map(|key| format!("blocks.{i}.attn.{key}"))
+            });
+        b.finish_omitting(graph, inspected, admission, omitted)
     }
 }

@@ -447,11 +447,7 @@ fn render_clip(guidance: Option<f32>, xl: bool) -> Result<()> {
     assert_eq!(output.role, nxrt_metadata::WorkflowOutputRole::Video);
     let mut engine = if split {
         let bundle = path.join("bundle");
-        WorkflowPackage::from_assembly(&model)?.write(
-            &bundle,
-            ModelFormat::Binary,
-            WeightExport::ByName,
-        )?;
+        checked_package(&model)?.write(&bundle, ModelFormat::Binary, WeightExport::ByName)?;
         isolation::bind_weights(
             path,
             &bundle,

@@ -454,7 +454,7 @@ fn check_step_default(
 ) -> Result<()> {
     let export = |steps| -> Result<_> {
         let model = build(steps)?;
-        let package = WorkflowPackage::from_assembly(&model)?;
+        let package = checked_package(&model)?;
         let dir = tempdir()?;
         package.write(
             &dir.path().join("pkg"),
@@ -598,6 +598,27 @@ fn check_video_edit(
     Ok(())
 }
 
+// Check every component before serialization, including test-only export paths.
+#[track_caller]
+fn checked_package(
+    model: &nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
+) -> Result<WorkflowPackage<'_>> {
+    let mut issues = Vec::new();
+    for (name, part) in model.components() {
+        let first = issues.len();
+        super::quality::inspect(part.component().graph(), &mut issues, false);
+        for issue in &mut issues[first..] {
+            *issue = format!("{name} -> {issue}");
+        }
+    }
+    assert!(
+        issues.is_empty(),
+        "Mobius workflow quality violations\n{}",
+        issues.join("\n")
+    );
+    WorkflowPackage::from_assembly(model)
+}
+
 fn package(
     path: &Path,
     model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
@@ -610,7 +631,7 @@ fn package_with_trace(
     model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
     estimate: Option<&str>,
 ) -> Result<Engine> {
-    let mut package = WorkflowPackage::from_assembly(&model)?;
+    let mut package = checked_package(&model)?;
     if let Some(estimate) = estimate {
         use nxrt_metadata::{WorkflowEmitMode, WorkflowStep};
         let workflow = &mut package.metadata.pipeline.as_mut().unwrap().workflow;
@@ -934,7 +955,7 @@ fn noise_choice_replays_seed_and_explicit_latents() -> Result<()> {
     write_clip_tokenizers(root.path())?;
     let build = |mode, dir: &str| -> Result<_> {
         let model = import_diffusers(root.path(), Arc::new(Admission), media_options(mode, 1, 2))?;
-        let mut bundle = WorkflowPackage::from_assembly(&model)?;
+        let mut bundle = checked_package(&model)?;
         expose_noise(&mut bundle);
         let path = root.path().join(dir);
         bundle.write(&path, ModelFormat::Binary, WeightExport::External)?;
@@ -1180,7 +1201,7 @@ fn omitted_negative_zeros_both_conditioning_outputs_only_when_declared() -> Resu
     let mut options = media_options(NoiseInput::Supplied, 1, 2);
     options.guidance_scale = Some(2.);
     let model = import_diffusers(path, Arc::new(Admission), options)?;
-    let mut bundle = WorkflowPackage::from_assembly(&model)?;
+    let mut bundle = checked_package(&model)?;
     let mut invalid = bundle.metadata.clone();
     for binding in invalid.preprocessing.as_mut().unwrap().text.values_mut() {
         binding.rows[0] = nxrt_metadata::schema::TextRow::Empty;
@@ -1385,7 +1406,7 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
     let mut pairs = Vec::new();
     for format in [ModelFormat::TextProto, ModelFormat::ProtoJson] {
         let bundle = path.join(format.extension());
-        WorkflowPackage::from_assembly(&model)?.write(&bundle, format, WeightExport::External)?;
+        checked_package(&model)?.write(&bundle, format, WeightExport::External)?;
         pairs.push(alternate(&mut open_engine(&bundle)?)?);
         let variant = bundle.join("portable");
         assert_eq!(
@@ -1405,11 +1426,7 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
         );
     }
     let keys = path.join("keys");
-    WorkflowPackage::from_assembly(&model)?.write(
-        &keys,
-        ModelFormat::Binary,
-        WeightExport::ByName,
-    )?;
+    checked_package(&model)?.write(&keys, ModelFormat::Binary, WeightExport::ByName)?;
     let variant = keys.join("portable");
     assert_eq!(
         fs::read_dir(&variant)?.count(),

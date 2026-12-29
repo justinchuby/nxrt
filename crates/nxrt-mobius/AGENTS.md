@@ -44,3 +44,10 @@ Inspect the authored graph before binding weights or running EP passes. Pass new
 - Audit the final authored graph in native importer fixtures with `quality::assert_clean(&graph)` or `quality::checked(graph)`. The helper is shared by GGUF, Transformers and Diffusers tests. Their offline Linux CI tests exercise the calls in those fixtures. New builders need an execution fixture that reaches the helper.
 - Check equivalent chains using exact ordered operands and attribute bits. Keep independent random draws, state operations, runtime artifacts and custom operators outside the pure-expression list. A graph input with a default initializer may change at runtime.
 - A symbolic extent can be zero. Preserve reshape divisibility and zero-axis checks unless equivalence holds across the full input contract. Resolve known axes directly with `shape_span` even if the rest of a shape is dynamic.
+
+Use the importer test entry points for model coverage. Diffusers workflow tests
+use `checked_package` for every component, Transformers Native tests use the
+BERT and Llama helpers, and GGUF fixtures call the shared checker before Native
+execution. For a new operator idiom, add a failing example and a nearby case
+that must stay legal in `tests/native_layers/main.rs`. Dynamic shape identities
+require the same source value or a proof covering all runtime extents.

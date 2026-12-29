@@ -320,11 +320,15 @@ impl ResampledFlow {
         let times = self.time.forward(op, times)?;
         let noisy = slice_axis(op, &times, 0, b as i64, 0)?;
         let clean = slice_axis(op, &times, b as i64, b as i64 + 1, 0)?;
-        let clean = op.onnx(
-            "Expand",
-            &[(&clean).into(), Input::Ints(&[b as i64, d.min(256) as i64])],
-            &[],
-        )?;
+        let clean = if b == 1 {
+            clean
+        } else {
+            op.onnx(
+                "Expand",
+                &[(&clean).into(), Input::Ints(&[b as i64, d.min(256) as i64])],
+                &[],
+            )?
+        };
         let clean = unsqueeze(op, &clean, &[1])?;
         let noisy = unsqueeze(op, &noisy, &[1])?;
         let cond = join(op, &clean, &noisy)?;

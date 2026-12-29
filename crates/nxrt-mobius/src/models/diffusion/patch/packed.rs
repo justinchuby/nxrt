@@ -336,7 +336,7 @@ impl Exchange {
         let gate = if scale == 1. {
             t.clone()
         } else {
-            let time = op.reshape_to(time, &[-1])?;
+            let time = super::flat_time(op, time)?;
             let scaled = op.onnx("Mul", &[(&time).into(), Input::F32(scale)], &[])?;
             features.forward(op, scaled)?
         };
