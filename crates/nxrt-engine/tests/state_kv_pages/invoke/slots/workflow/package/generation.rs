@@ -743,9 +743,10 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
     // Neither engine advances, but the receiver can change its import offer.
     let store = Arc::new(ChangingStore {
         pool: pool(32)?,
-        blocks: true.into(),
+        block_rows: AtomicUsize::new(1),
         grown: false.into(),
         forecasts: AtomicUsize::default(),
+        imports: AtomicUsize::default(),
     });
     let owner = KvOwner::with_store(32.try_into()?, store.clone());
     let mut volatile = handoff_engine(&package, ManagedKvStorage::Paged, 32, Some(owner))?;
@@ -766,12 +767,38 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
     let err = grow.install(&mut source, &mut volatile).unwrap_err();
     assert!(err.to_string().contains("destination storage"), "{err:#}");
     store.grown.store(false, Ordering::Relaxed);
-    store.blocks.store(false, Ordering::Relaxed);
+    store.block_rows.store(0, Ordering::Relaxed);
     let err = pair.install(&mut source, &mut volatile).unwrap_err();
     assert!(err.to_string().contains("KV staging"), "{err:#}");
     assert_eq!(store.pool.live_page_counts()?, (0, 0));
     volatile.require_session_version(slot, &stamp)?;
 
+    // A whole pair and a five-row block need exactly the same staging.
+    let room = SwitchBudget {
+        host_headroom: 192,
+        ..budget
+    };
+    let whole = source.quote_managed_session_handoff(&a, &volatile, &stamp, room, estimate)?;
+    assert_eq!(whole.slot_group_estimates().next().unwrap().1.kv_pairs, 1);
+    store.block_rows.store(5, Ordering::Relaxed);
+    let chunk = source.quote_managed_session_handoff(&a, &volatile, &stamp, room, estimate)?;
+    assert_eq!(chunk.slot_group_estimates().next().unwrap().1.kv_blocks, 1);
+    assert_eq!(whole.quote(), chunk.quote());
+    assert!(whole.quote().eligible);
+    let err = whole.install(&mut source, &mut volatile).unwrap_err();
+    assert!(
+        err.to_string().contains("route changed for slot \"left\""),
+        "{err:#}"
+    );
+    // Even the same route count and byte totals can hide a new block size.
+    store.block_rows.store(6, Ordering::Relaxed);
+    let err = chunk.install(&mut source, &mut volatile).unwrap_err();
+    assert!(err.to_string().contains("replan"), "{err:#}");
+    assert_eq!(store.pool.live_page_counts()?, (0, 0));
+    source.require_session_version(from, &a)?;
+    volatile.require_session_version(slot, &stamp)?;
+
+    assert_eq!(store.imports.load(Ordering::Relaxed), 0);
     let fork = source.prepare_session_fork_at_version(from, &a)?;
     let control = source.fork_session(fork)?;
     let report = padded.install(&mut source, &mut pages)?;

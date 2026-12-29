@@ -21,9 +21,10 @@ use std::sync::atomic::AtomicBool;
 
 struct ChangingStore {
     pool: PagedKvStore,
-    blocks: AtomicBool,
+    block_rows: AtomicUsize,
     grown: AtomicBool,
     forecasts: AtomicUsize,
+    imports: AtomicUsize,
 }
 
 impl KvRowStore for ChangingStore {
@@ -40,17 +41,18 @@ impl KvRowStore for ChangingStore {
     }
     fn check_exact_import(&self, h: KvHistory) -> Result<KvImport, SessionError> {
         self.pool.check_exact_import(h)?;
-        Ok(if self.blocks.load(Ordering::Relaxed) {
-            KvImport::Blocks(std::num::NonZeroUsize::MIN)
-        } else {
-            KvImport::Pair
-        })
+        Ok(
+            std::num::NonZeroUsize::new(self.block_rows.load(Ordering::Relaxed))
+                .map_or(KvImport::Pair, KvImport::Blocks),
+        )
     }
     fn import_blocks(&self, source: KvBlocks<'_>) -> Result<Box<dyn StoredKv>, SessionError> {
+        self.imports.fetch_add(1, Ordering::Relaxed);
         self.pool.import_blocks(source)
     }
-    fn import(&self, _: KvHistory, _: &[Tensor; 2]) -> Result<Box<dyn StoredKv>, SessionError> {
-        panic!("must reject the larger staging requirement before copying")
+    fn import(&self, h: KvHistory, pair: &[Tensor; 2]) -> Result<Box<dyn StoredKv>, SessionError> {
+        self.imports.fetch_add(1, Ordering::Relaxed);
+        self.pool.import(h, pair)
     }
 }
 

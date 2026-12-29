@@ -673,6 +673,10 @@ versus 528 B for a fixed bank including the execution allowance. Reject
 stale source and destination stamps independently, a tie at the margin,
 a larger bank and extra scratch after quoting. Preserve both versions
 on refusal and compare the next reply with an uninterrupted fork.
+Change the negotiated route from an 80 B pair to an 80 B block and then
+change only the block row limit. Both stale offers must fail with zero
+imports. For tensor placement, switch to a cheaper block transfer. Check
+the old turn survives and a fresh comparison commits exactly one import.
 
 The [placement tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed/placement.rs)
 use synthetic times and a real mixed state transfer. Stay paged at break-even,

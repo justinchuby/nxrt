@@ -2657,6 +2657,14 @@ the largest net saving, keeping the first offer on ties. For example, a
 40 ns gain per turn and a 40 ns copy break even in one turn. At four
 turns even a 56 ns copy leaves 104 ns. These are illustrative inputs.
 
+Both placement APIs keep the ordered list of migrating slot names and
+their negotiated routes alongside the winning price. This includes
+block row counts and empty migrations. A different route can fit the
+same scratch budget or exchange places with another route in the same
+group. Compare the actual slots before staging any imports. A change
+requires a fresh decision. The store also checks its route when staging
+each migration. The offer holds no history pins or allocation grants.
+
 For named generation sessions use [one offer per peer](../genai/WORKFLOW_CHECKPOINTS.md#compare-destinations-for-a-live-generation-session).
 `Engine::quote_managed_session_handoff` uses the same slot plan and
 pricing rule. An initial or reset session has no committed frame and

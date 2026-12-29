@@ -32,7 +32,7 @@ pub struct ManagedSessionOffer {
 impl ManagedSessionOffer {
     /// Inspect a copy. Editing it cannot authorize a move.
     pub fn quote(&self) -> SwitchQuote {
-        self.estimate.quote
+        self.estimate.transfer.quote
     }
 
     /// The same forecasts used to compute [Self::quote], grouped by the
@@ -64,7 +64,7 @@ impl ManagedSessionOffer {
             &self.source,
             destination,
             &self.target,
-            HandoffLimit::Quoted(quote),
+            HandoffLimit::Quoted(self.estimate.transfer),
         )
     }
 }

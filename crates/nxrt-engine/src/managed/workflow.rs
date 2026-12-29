@@ -193,8 +193,20 @@ impl SlotTransfer<'_> {
         )
     }
 
+    fn bind_quote(&self, quote: SwitchQuote) -> QuotedTransfer {
+        QuotedTransfer {
+            quote,
+            routes: self
+                .migrations
+                .iter()
+                .map(|(&id, plan)| (id.into(), plan.kv_transfer()))
+                .collect(),
+        }
+    }
+
     // plan_slots has already bounded logical copies by quote.copy_bytes.
-    fn check_quote(&self, quote: SwitchQuote) -> Result<()> {
+    fn check_quote(&self, offer: QuotedTransfer) -> Result<()> {
+        let quote = offer.quote;
         let cost = self.host_footprint()?;
         ensure!(
             cost.retained_bytes <= quote.retained_bytes,
@@ -206,6 +218,25 @@ impl SlotTransfer<'_> {
             "KV staging exceeds the quoted {} bytes, replan the workflow move",
             quote.staging_bytes
         );
+        // A pair can cost exactly as much as a single block. Even group
+        // counts cannot detect two slots exchanging routes. Match by name
+        // before staging any slot, including a zero-byte migration.
+        ensure!(
+            offer.routes.len() == self.migrations.len(),
+            "workflow migration set changed, replan the workflow move"
+        );
+        // Both sides follow the slot map's stable key order.
+        for ((id, expected), (&name, plan)) in offer.routes.into_iter().zip(&self.migrations) {
+            ensure!(
+                id.as_ref() == name,
+                "expected migration for slot {id:?}, found {name:?}, replan the workflow move"
+            );
+            let actual = plan.kv_transfer();
+            ensure!(
+                actual == expected,
+                "transfer route changed for slot {id:?} from {expected:?} to {actual:?}, replan the workflow move"
+            );
+        }
         Ok(())
     }
 
@@ -1256,7 +1287,10 @@ impl ManagedBackend {
     ) -> Result<SessionEstimate> {
         let Some(slots) = source.committed_slots(session) else {
             return Ok(SessionEstimate {
-                quote: budget.quote(estimate, 0, 0, 0),
+                transfer: QuotedTransfer {
+                    quote: budget.quote(estimate, 0, 0, 0),
+                    routes: Vec::new(),
+                },
                 groups: Vec::new(),
             });
         };
@@ -1280,7 +1314,7 @@ impl ManagedBackend {
             plan.migrations.len()
         );
         Ok(SessionEstimate {
-            quote: plan.quote(budget, estimate, cost),
+            transfer: plan.bind_quote(plan.quote(budget, estimate, cost)),
             groups,
         })
     }
@@ -1305,15 +1339,15 @@ impl ManagedBackend {
                 },
             ));
         };
-        let max_host_bytes = match limit {
-            HandoffLimit::Logical(bytes) => bytes,
-            HandoffLimit::Quoted(quote) => quote.copy_bytes,
+        let max_host_bytes = match &limit {
+            HandoffLimit::Logical(bytes) => *bytes,
+            HandoffLimit::Quoted(offer) => offer.quote.copy_bytes,
         };
         let plan =
             self.program
                 .plan_slots(runtime, session, slots, Transfer::Resume(max_host_bytes))?;
-        if let HandoffLimit::Quoted(quote) = limit {
-            plan.check_quote(quote)?;
+        if let HandoffLimit::Quoted(offer) = limit {
+            plan.check_quote(offer)?;
         }
         let migrated_slots = plan.migrations.len();
         let report = ManagedSessionHandoff {
