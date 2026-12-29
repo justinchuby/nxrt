@@ -28,6 +28,8 @@ android {
 
 val copyFixture by tasks.registering(Sync::class) {
     from("../../native/relu.onnx.textproto")
+    from("../../native/accumulator.onnx.textproto")
+    from("../../native/history.onnx.textproto")
     from("../../catalog/mnist.json")
     into(layout.buildDirectory.dir("fixture"))
 }

@@ -15,6 +15,40 @@ class PlaygroundTest {
         ui.waitUntil(timeout) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
     }
 
+    @Test fun stateLab() {
+        fun press(label: String, expected: String) {
+            ui.onNodeWithText(label).performScrollTo().performClick()
+            waitForText(expected)
+        }
+        ui.onNodeWithText("State Lab").performClick()
+        waitForText("Step 0 · 3")
+        press("Add 2", "Step 1 · 5")
+        press("Save branch", "Saved · Step 1 · 5")
+        press("Add 2", "Step 2 · 7")
+        press("Restore branch", "Step 1 · 5")
+        press("Subtract 1", "Step 2 · 4")
+        press("Reset state", "Step 0 · 3")
+        ui.onNodeWithText("Restore branch").assertIsNotEnabled()
+        press("KV attention", "Step 0 · Empty")
+        press("Append [2, 4]", "Step 1 · 2, 4")
+        press("Append [0, 0]", "Step 2 · 1, 2")
+        ui.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+        ui.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        waitForText("Step 0 · Empty")
+        press("Append [2, 4]", "Step 1 · 2, 4")
+        repeat(7) { index ->
+            ui.onNodeWithText("Append [0, 0]").performScrollTo().performClick()
+            ui.waitUntil(10000) {
+                ui.onAllNodesWithText("Step ${index + 2} ·", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+        }
+        waitForText("History full. Restore a shorter prefix or reset.")
+        press("Reset state", "Step 0 · Empty")
+        ui.onNodeWithText("Tensor Lab").performClick()
+        ui.onNodeWithText("State Lab").performClick()
+        waitForText("Step 0 · 3")
+    }
+
     @Test fun bundledGraph() {
         ui.onNodeWithText("Tensor Lab").performClick()
         waitForText("Output Y\n0.0    0.0    2.0    3.0")

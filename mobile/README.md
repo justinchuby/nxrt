@@ -47,9 +47,23 @@ tensor editor still handles ordinary tensor graphs only.
    removes only the selected copy. The original local file is untouched.
    Each installation has a private directory. This library has no overall
    quota or background eviction. Review free space before adding large files.
-5. **Tensor Lab** runs a [bundled ReLU graph](native/relu.onnx.textproto)
+5. **State Lab** runs two bundled graphs offline. In **Accumulator**, tap
+   **Add 2** to reach 5. **Save branch**, add 2 again to reach 7, then
+   **Restore branch** and **Subtract 1**. The graph now returns 4. In
+   **KV attention**, append [2, 4] and then [0, 0]. The second query has
+   equal scores for both rows, so the output is [1, 2]. Restore a shorter
+   prefix or reset when the eight-row history fills.
+6. **Tensor Lab** runs a [bundled ReLU graph](native/relu.onnx.textproto)
    without a download. Verify X = [-1, 0, 2, 3] produces Y = [0, 0, 2, 3].
    Change a slider and run again.
+
+State Lab keeps one current version and one optional saved version. Restore
+changes the input to the next call and leaves the saved version available.
+Reset, a model change, leaving the tab or backgrounding the app releases both
+versions. These examples use the public SDK and known graph contracts for
+[TensorBundle](native/accumulator.onnx.textproto) and
+[KVCache](native/history.onnx.textproto). They do not infer a state mapping
+for an arbitrary import or persist state to disk.
 
 The curated Digits example loads one tiny, self-contained ONNX file. The descriptor
 is trusted application data. It supplies the revision, hash and typed example's
@@ -80,7 +94,7 @@ unsigned device build alone does not verify device execution.
 Use clean simulators or dedicated test devices. The live tests download the
 pinned public model, draw a vertical stroke, assert the predicted digit before
 and after relaunch (iOS) or activity recreation (Android), then remove the
-download. Use English device settings for these UI assertions. Verify all three
+download. Use English device settings for these UI assertions. Verify all four
 tests ran without skips. A separate cold start in airplane mode checks that
 the installed model really works without a connection.
 
@@ -94,8 +108,9 @@ xcodebuild -project mobile/apple/Playground/Playground.xcodeproj \
   -parallel-testing-enabled NO test
 ```
 
-For an offline check, add
-`-only-testing:PlaygroundUITests/PlaygroundUITests/testBundledGraph`.
+For offline checks, add both
+`-only-testing:PlaygroundUITests/PlaygroundUITests/testBundledGraph` and
+`-only-testing:PlaygroundUITests/PlaygroundUITests/testStateLab`.
 The live test skips an existing installation to preserve the user's copy.
 
 With an ARM64 Android device attached, run the following from the same SDK
@@ -109,7 +124,7 @@ mobile/android/build-aar.sh :connectedCoreDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.liveHub=true
 ```
 
-Omit the liveHub property to skip the network test. The app and UI runner must
+Omit the liveHub property to skip the two network tests. The app and UI runner must
 be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
 

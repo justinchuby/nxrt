@@ -251,18 +251,23 @@ struct Models: View {
           if job != nil { Button("Cancel") { job?.cancel() } }
         }
         Group {
-          if let entries {
-            if !entries.isEmpty {
-              Section {
-                Button("Library (\(entries.count))") { showingLibrary = true }
-                if selected != nil { Button("Add model") { select(nil) } }
-              }
+          if entries != nil {
+            if selected != nil {
+              Section { Button("Add model") { select(nil) } }
             }
             if let selected { library(selected) } else { sources }
           }
         }.disabled(job != nil)
       }
+      .id(selected?.id)
       .navigationTitle("Models")
+      .toolbar {
+        if let entries, !entries.isEmpty {
+          ToolbarItem(placement: .navigationBarTrailing) {
+            Button("Library (\(entries.count))") { showingLibrary = true }.disabled(job != nil)
+          }
+        }
+      }
       .sheet(isPresented: $showingLibrary) {
         NavigationStack {
           List(entries ?? []) { entry in

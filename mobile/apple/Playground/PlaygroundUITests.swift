@@ -92,7 +92,6 @@ extension PlaygroundUITests {
     if !timings.waitForExistence(timeout: 3) { app.swipeUp() }
     XCTAssertTrue(timings.waitForExistence(timeout: 10), app.debugDescription)
     XCTAssertTrue(timings.label.contains("cpu · 5 runs"))
-    if !library.isHittable { app.swipeDown() }
     library.tap()
     XCTAssertTrue(app.navigationBars["Saved models"].waitForExistence(timeout: 5), app.debugDescription)
     app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "relu.onnx.textproto ·")).firstMatch.tap()
@@ -109,5 +108,46 @@ extension PlaygroundUITests {
     if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
     app.buttons["Delete from Models"].tap()
     XCTAssertTrue(resolve.waitForExistence(timeout: 5))
+  }
+}
+
+extension PlaygroundUITests {
+  @MainActor
+  func testStateLab() {
+    let app = XCUIApplication()
+    app.launch()
+    func expect(_ text: String) {
+      XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 8), app.debugDescription)
+    }
+    app.tabBars.buttons["State Lab"].tap()
+    expect("Step 0 · 3")
+    app.buttons["Add 2"].tap()
+    expect("Step 1 · 5")
+    app.buttons["Save branch"].tap()
+    expect("Saved · Step 1 · 5")
+    app.buttons["Add 2"].tap()
+    expect("Step 2 · 7")
+    app.buttons["Restore branch"].tap()
+    expect("Step 1 · 5")
+    app.buttons["Subtract 1"].tap()
+    expect("Step 2 · 4")
+    app.buttons["Reset state"].tap()
+    expect("Step 0 · 3")
+    XCTAssertFalse(app.buttons["Restore branch"].isEnabled)
+    app.buttons["KV attention"].tap()
+    expect("Step 0 · Empty")
+    app.buttons["Append [2, 4]"].tap()
+    expect("Step 1 · 2, 4")
+    app.buttons["Append [0, 0]"].tap()
+    expect("Step 2 · 1, 2")
+    XCUIDevice.shared.press(.home)
+    XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8))
+    app.activate()
+    expect("Step 0 · Empty")
+    app.buttons["Append [2, 4]"].tap()
+    expect("Step 1 · 2, 4")
+    app.tabBars.buttons["Tensor Lab"].tap()
+    app.tabBars.buttons["State Lab"].tap()
+    expect("Step 0 · Empty")
   }
 }
