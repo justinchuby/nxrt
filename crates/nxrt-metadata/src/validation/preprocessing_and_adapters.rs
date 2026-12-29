@@ -638,6 +638,24 @@ pub(super) fn validate_adapter_selection_input(
     }
 }
 
+// Check declared values before resolving binding defaults. Missing policy
+// fields impose no constraint, while an explicit zero is always invalid.
+fn validate_adapter_scale(
+    path: impl std::fmt::Display,
+    rank: Option<usize>,
+    alpha: Option<f64>,
+    errors: &mut Vec<String>,
+) {
+    if rank == Some(0) {
+        errors.push(format!("{path}.rank must be greater than zero"));
+    }
+    if alpha.is_some_and(|a| !a.is_finite() || a == 0.0) {
+        errors.push(format!(
+            "{path}.alpha must be finite and nonzero (either sign is valid)"
+        ));
+    }
+}
+
 pub(super) fn validate_adapter_service(
     service: &crate::schema::AdapterServiceContract,
     workflow: Option<&WorkflowSpec>,
@@ -813,38 +831,25 @@ pub(super) fn validate_adapter_service(
                 target.activation_dtype
             ));
         }
-        if target.rank == Some(0) {
-            errors.push(format!(
-                "{path}.rank must be greater than zero when present"
-            ));
-        }
-        if target
-            .alpha
-            .is_some_and(|alpha| !alpha.is_finite() || alpha == 0.0)
-        {
-            errors.push(format!(
-                "{path}.alpha must be finite and nonzero when present"
-            ));
-        }
-        if let Some(slice) = &target.output_slice
-            && slice
-                .alpha
-                .is_some_and(|alpha| !alpha.is_finite() || alpha == 0.0)
-        {
-            errors.push(format!("{path}.output_slice.alpha must be finite and nonzero when present; author signed nonzero alpha or omit the policy"));
-        }
-        if let Some(slice) = &target.output_slice
-            && (slice.role.trim().is_empty()
+        validate_adapter_scale(&path, target.rank, target.alpha, errors);
+        if let Some(slice) = &target.output_slice {
+            validate_adapter_scale(
+                format_args!("{path}.output_slice"),
+                slice.rank,
+                slice.alpha,
+                errors,
+            );
+            if slice.role.trim().is_empty()
                 || slice.width == 0
-                || slice.rank == Some(0)
                 || slice
                     .offset
                     .checked_add(slice.width)
-                    .is_none_or(|end| end > target.output_features))
-        {
-            errors.push(format!(
-                "{path}.output_slice role must be non-empty and its range must be within output_features"
-            ));
+                    .is_none_or(|end| end > target.output_features)
+            {
+                errors.push(format!(
+                    "{path}.output_slice role must be non-empty and its range must be within output_features"
+                ));
+            }
         }
         if let Some(native) = &target.graph_inputs
             && (native.a.trim().is_empty()
@@ -910,12 +915,7 @@ pub(super) fn validate_adapter_service(
                 artifact.identity, artifact.version
             ));
         }
-        if artifact.rank == 0 {
-            errors.push(format!("{path}.rank must be greater than zero"));
-        }
-        if !artifact.alpha.is_finite() || artifact.alpha == 0.0 {
-            errors.push(format!("{path}.alpha must be finite and nonzero"));
-        }
+        validate_adapter_scale(&path, Some(artifact.rank), Some(artifact.alpha), errors);
         if !matches!(
             artifact.dtype.as_str(),
             "float16" | "fp16" | "float32" | "fp32" | "bfloat16" | "bf16"
@@ -1050,19 +1050,7 @@ pub(super) fn validate_adapter_service(
                     binding.target
                 ));
             }
-            if binding.rank == Some(0) {
-                errors.push(format!(
-                    "{target_path}.rank must be greater than zero when present"
-                ));
-            }
-            if binding
-                .alpha
-                .is_some_and(|alpha| !alpha.is_finite() || alpha == 0.0)
-            {
-                errors.push(format!(
-                    "{target_path}.alpha must be finite and nonzero when present"
-                ));
-            }
+            validate_adapter_scale(&target_path, binding.rank, binding.alpha, errors);
             let effective_rank = binding.rank.unwrap_or(artifact.rank);
             let effective_alpha = binding.alpha.unwrap_or(artifact.alpha);
             if target.rank.is_some_and(|rank| rank != effective_rank) {

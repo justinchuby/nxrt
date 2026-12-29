@@ -259,3 +259,29 @@ fn signed_alpha_zero_and_nonfinite_typed_values_are_rejected_in_every_policy() {
         }
     }
 }
+
+#[test]
+fn zero_rank_reports_the_declaring_field_without_a_spurious_slice_error() {
+    let mut doc = signed_policy_document();
+    validate_metadata(&parse_metadata_json(&doc).unwrap()).unwrap();
+    let artifact = &mut doc["adapters"]["artifacts"]["peft"];
+    artifact["rank"] = json!(0);
+    artifact["bindings"][0]["rank"] = json!(0);
+    let target = &mut doc["adapters"]["targets"]["manifest"]["targets"][0];
+    target["rank"] = json!(0);
+    target["output_slice"]["rank"] = json!(0);
+
+    let errors = validate_metadata(&parse_metadata_json(&doc).unwrap()).unwrap_err();
+    for path in [
+        "adapters.artifacts.peft",
+        "adapters.artifacts.peft.bindings[0]",
+        "adapters.targets.manifest.targets[0]",
+        "adapters.targets.manifest.targets[0].output_slice",
+    ] {
+        assert!(
+            errors.contains(&format!("{path}.rank must be greater than zero")),
+            "{errors:?}"
+        );
+    }
+    assert_eq!(errors.len(), 4, "{errors:?}");
+}
