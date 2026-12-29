@@ -116,13 +116,11 @@ fn recognize(
         projection: None,
     };
     if let Some(add) = private(input, 2)
-        && crate::elementwise::narrow_add_ports(add, g, g.effective_opset(add)?).is_some()
-        && let [Some(x), Some(b)] = add.inputs()
-        && logical_shape(g, *x).ok()? == packed
-        && logical_shape(g, *b).ok()? == [width * 2]
+        && let Some([x, b]) = crate::elementwise::narrow_add_data_first(add, g)
+        && half_projection::channel_bias(b, packed.len(), width * 2)
     {
-        gate.input = *x;
-        gate.bias = Some(*b);
+        gate.input = x.id();
+        gate.bias = Some(b.id());
         nodes.push(add.id());
     }
     // Only consume a private unscaled product. An intervening Add rounds

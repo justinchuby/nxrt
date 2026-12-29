@@ -3,6 +3,16 @@
 use super::*;
 use nxrt_ir::gemm::GemmGeometry;
 
+/// One contiguous vector broadcast over all leading axes.
+pub(super) fn channel_bias(value: &nxrt_ir::Value, rank: usize, width: usize) -> bool {
+    value.tensor_shape().is_some_and(|dims| {
+        dims.len() <= rank
+            && dims.split_last().is_some_and(|(last, outer)| {
+                last.as_static() == Some(width) && outer.iter().all(|d| d.as_static() == Some(1))
+            })
+    })
+}
+
 pub(super) fn is_product(graph: &Graph, node: &Node) -> bool {
     node.is_default_domain()
         && matches!(node.op_type.as_str(), "Gemm" | "MatMul")
@@ -94,7 +104,7 @@ pub(super) fn residuals(
             };
             if !geo.k.is_multiple_of(8)
                 || !geo.n.is_multiple_of(8)
-                || logical_shape(g, bias).ok().as_deref() != Some(&[geo.n])
+                || !channel_bias(g.value(bias), shape.len(), geo.n)
                 || [
                     skip,
                     capture_value(&matched, "product")?,
@@ -195,16 +205,8 @@ impl Projection {
             return None;
         }
         let bias = node.inputs().get(2).copied().flatten();
-        if let Some(c) = bias {
-            let dims = g.value(c).tensor_shape()?;
-            if dims.len() > a.len()
-                || dims.last()?.as_static() != Some(n)
-                || dims[..dims.len() - 1]
-                    .iter()
-                    .any(|d| d.as_static() != Some(1))
-            {
-                return None;
-            }
+        if bias.is_some_and(|c| !channel_bias(g.value(c), a.len(), n)) {
+            return None;
         }
         Some(Self {
             dtype,
@@ -517,7 +519,14 @@ mod tests {
     fn residual_graph(dtype: DataType, rows: usize, reverse: bool) -> Graph {
         let mut g = graph(dtype, rows, 128, 136, true, false);
         let product = g.outputs()[0];
-        let bias = g.create_value(dtype, static_shape([136]));
+        let bias = g.create_value(
+            dtype,
+            if reverse {
+                static_shape([1, 1, 136])
+            } else {
+                static_shape([136])
+            },
+        );
         let [skip, shifted, output] =
             std::array::from_fn(|_| g.create_value(dtype, static_shape([1, rows, 136])));
         g.add_input(bias);

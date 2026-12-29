@@ -17801,6 +17801,13 @@ fn concrete_group_swish_uses_one_shader_without_partition_rewrites() -> anyhow::
         g.insert_node(Node::new(NodeId(2), "Swish", vec![Some(mid)], vec![y]));
         g.add_output(y);
         crate::drift::tests::assert_single_shader(&g)?;
+        if residual == Some(1) {
+            let add = g.value(sum).producer().unwrap();
+            let rhs = g.node(add).inputs()[1];
+            g.replace_input(add, 0, rhs);
+            g.replace_input(add, 1, Some(x));
+            crate::drift::tests::assert_single_shader(&g)?;
+        }
     }
     Ok(())
 }

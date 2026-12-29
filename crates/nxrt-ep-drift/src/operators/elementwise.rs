@@ -58,6 +58,21 @@ pub(super) fn narrow_add_ports<'g>(
     (code == super::ADD_CODE).then_some(ports)
 }
 
+/// Bind a full-size input first without rewriting the source Add. The
+/// caller still proves the other operand's particular broadcast layout.
+pub(super) fn narrow_add_data_first<'g>(
+    node: &Node,
+    graph: &'g Graph,
+) -> Option<[&'g nxrt_ir::Value; 2]> {
+    let [a, b, out] = narrow_add_ports(node, graph, graph.effective_opset(node)?)?;
+    let shape = out.tensor_shape()?;
+    if a.tensor_shape()? == shape {
+        Some([a, b])
+    } else {
+        (b.tensor_shape()? == shape).then_some([b, a])
+    }
+}
+
 pub(super) fn narrow_binary_ports<'g>(
     node: &Node,
     graph: &'g Graph,

@@ -43,21 +43,18 @@ impl Residual {
         }
     }
 
-    fn private<'a>(g: &'a Graph, norm: &Node) -> Option<(&'a Node, Self)> {
+    fn private(g: &Graph, norm: &Node) -> Option<(nxrt_ir::NodeId, [nxrt_ir::ValueId; 2], Self)> {
         let x = norm.inputs()[0]?;
         if g.value(x).is_graph_output() || g.uses(x).len() != 1 {
             return None;
         }
         let add = g.node(g.value(x).producer()?);
-        let [left, right, out] =
-            crate::elementwise::narrow_add_ports(add, g, g.effective_opset(add)?)?;
-        if left.tensor_shape()? != out.tensor_shape()? {
-            return None;
-        }
+        let [left, right] = crate::elementwise::narrow_add_data_first(add, g)?;
+        let rhs = right.tensor_shape()?;
         let mode = [Self::Dense, Self::Channel]
             .into_iter()
-            .find(|mode| mode.matches(left.shape(), right.shape(), nxrt_ir::Dim::Static(1)))?;
-        Some((add, mode))
+            .find(|mode| mode.matches(left.shape(), rhs, nxrt_ir::Dim::Static(1)))?;
+        Some((add.id(), [left.id(), right.id()], mode))
     }
 }
 
@@ -173,10 +170,10 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
                         per_channel: true,
                         ..
                     }
-                ) && let Some((add, mode)) = Residual::private(g, norm)
+                ) && let Some((add, operands, mode)) = Residual::private(g, norm)
                 {
-                    ids.insert(0, add.id());
-                    inputs.splice(0..1, add.inputs().iter().copied());
+                    ids.insert(0, add);
+                    inputs.splice(0..1, operands.map(Some));
                     Some(mode)
                 } else {
                     None
@@ -2246,12 +2243,14 @@ fn residual_requires_private_add_and_proven_channel_geometry() {
         graph_rewrite::{OptimizationPass, PassContext},
         static_shape,
     };
-    for (rhs, visible, fused) in [
-        ([2, 4, 1, 1], false, true),
-        ([2, 4, 9, 17], false, true),
-        ([2, 4, 1, 1], true, false),
-        ([1, 4, 1, 1], false, false),
-        ([2, 4, 9, 1], false, false),
+    for (rhs, visible, fused, reverse) in [
+        ([2, 4, 1, 1], false, true, false),
+        ([2, 4, 1, 1], false, true, true),
+        ([2, 4, 9, 17], false, true, false),
+        ([2, 4, 1, 1], true, false, false),
+        ([2, 4, 1, 1], true, false, true),
+        ([1, 4, 1, 1], false, false, false),
+        ([2, 4, 9, 1], false, false, false),
     ] {
         let mut g = Graph::new();
         g.set_opset_import("", 29);
@@ -2264,7 +2263,11 @@ fn residual_requires_private_add_and_proven_channel_geometry() {
         g.insert_node(Node::new(
             NodeId(0),
             "Add",
-            vec![Some(x), Some(r)],
+            if reverse {
+                vec![Some(r), Some(x)]
+            } else {
+                vec![Some(x), Some(r)]
+            },
             vec![sum],
         ));
         let mut norm = Node::new(
@@ -2290,5 +2293,8 @@ fn residual_requires_private_add_and_proven_channel_geometry() {
         assert_eq!(spec.swish.unwrap().add.is_some(), fused);
         assert_eq!(g.num_nodes(), if fused { 1 } else { 2 });
         assert_eq!(n.inputs()[0], Some(if fused { x } else { sum }));
+        if fused {
+            assert_eq!(n.inputs()[1], Some(r));
+        }
     }
 }
