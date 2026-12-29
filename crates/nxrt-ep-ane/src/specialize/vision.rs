@@ -232,20 +232,29 @@ pub(super) fn resize(
 // A half-precision mean can round to one endpoint of a low-variance
 // row. Translate by the point in [min, max] nearest zero. This preserves
 // mixed-sign inputs and cannot overflow, even when max - min exceeds FP16.
-// Only pay for the extra reductions on short trailing axes.
+// Extend the two reductions beyond short rows only to recover lossy epsilon.
 pub(crate) fn stabilize_norm(
     b: &Builder,
     x: &Tensor,
     axes: &[i64],
     epsilon: f32,
-    stabilize: bool,
+    policy: RowNorm,
 ) -> Result<(Tensor, f32)> {
     let start = x
         .shape()
         .len()
         .checked_sub(axes.len())
         .ok_or("expected trailing normalization axes")?;
-    if !stabilize || nxrt_ir::checked_numel(&x.shape()[start..]).is_none_or(|width| width > 32) {
+    if policy == RowNorm::Native {
+        return Ok((*x, epsilon));
+    }
+    let lossy = lower::lossy_epsilon(epsilon);
+    let limit = if policy == RowNorm::Extended && lossy {
+        8192
+    } else {
+        32
+    };
+    if nxrt_ir::checked_numel(&x.shape()[start..]).is_none_or(|width| width > limit) {
         return Ok((*x, epsilon));
     }
     let low = b.reduction_minimum(x, axes)?;
@@ -259,14 +268,11 @@ pub(crate) fn stabilize_norm(
     }
     // Scaling x by s and epsilon by s² preserves the normalized value.
     // Reuse the span to reserve room for internal centering. For wider
-    // rows use 1/2 instead. With s=16, span > 2047 and width <= 32 imply
-    // variance > 65000, so even 1024*epsilon changes the denominator
-    // by less than 1 ppm (lossy epsilon < 2^-15).
-    let scale = if lower::lossy_epsilon(epsilon) {
-        16.
-    } else {
-        1.
-    };
+    // spans use 1/2 instead. Variance is at least span² / (2 * width)
+    // from the two endpoints alone. Above 2047 at width <= 8192 it
+    // exceeds 255, so even 1024 * epsilon changes the denominator by
+    // less than 62 ppm (lossy epsilon < 2^-15).
+    let scale = if lossy { 16. } else { 1. };
     let limit = b.constant(&[half::f16::MAX.to_f32() / (2. * scale)], [1])?;
     let wide = b.greater_than(&b.subtraction(&high, &low)?, &limit)?;
     let factor = b.select(
@@ -285,7 +291,7 @@ pub(super) fn instance_norm(
     b: &Builder,
     n: &Node,
     x: &Tensor,
-    stabilize: bool,
+    policy: RowNorm,
 ) -> Result<Tensor> {
     if n.inputs().len() != 3 || n.attributes.keys().any(|k| k != "epsilon") {
         return Err("InstanceNormalization expects data, scale, bias and optional epsilon".into());
@@ -298,7 +304,7 @@ pub(super) fn instance_norm(
         return Err("expected spatial axes".into());
     }
     let axes: &[i64] = if spatial.len() == 1 { &[-1] } else { &[-2, -1] };
-    let (stable, eps) = stabilize_norm(b, x, axes, eps, stabilize)?;
+    let (stable, eps) = stabilize_norm(b, x, axes, eps, policy)?;
     let normalized = b.layer_norm(&stable, axes, None, None, eps)?;
     let mut affine = vec![1; x.shape().len()];
     affine[1] = *channels;

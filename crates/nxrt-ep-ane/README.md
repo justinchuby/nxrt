@@ -275,7 +275,7 @@ epsilon that rounds to zero, since a constant row would lose its variance
 floor. GroupNormalization still accepts an explicitly supplied zero.
 
 With `ep.ane.allow_fp16_compute=1`, set `ep.ane.stabilize_short_norm=1`
-to protect short LayerNormalization and InstanceNormalization reductions
+to protect LayerNormalization and InstanceNormalization reductions
 against rounded means. For example, adjacent FP16 inputs 2048 and 2050
 have a mean of 2049 that FP16 cannot represent. The plugin moves the
 closest endpoint of a one-sided interval to zero before normalization.
@@ -283,8 +283,11 @@ When FP16 rounding changes epsilon by more than 1/1024 of its value,
 the plugin scales centered inputs by 16 and epsilon by 256. It reuses
 the same extrema to halve inputs instead for spans above 2047, where
 the variance dominates epsilon. For other epsilon values up to one,
-the halving threshold remains 32752. This option applies to normalized
-extents of 32 elements or fewer, including dynamically bound extents.
+the halving threshold remains 32752. The value `1` limits
+this work to reductions of at most 32 elements. Use
+`ep.ane.stabilize_short_norm=extended` to include reductions of up to
+8192 elements when epsilon needs rescaling (including 1e-6 and 1e-5).
+The limit uses the actual extent after dynamic binding.
 It adds two reductions and can change rounding on ordinary rows. Leave
 it off (the default) unless a comparison with your reference warrants
 the additional work. It does not affect RMSNormalization or override

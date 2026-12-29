@@ -992,7 +992,7 @@ impl Compiler<'_> {
                 let grouped = b.reshape(&x, [batch, groups, rows, w])?;
                 reshape(
                     b,
-                    &vision::instance_norm(g, b, norm, &grouped, self.policy.stabilize_short)?,
+                    &vision::instance_norm(g, b, norm, &grouped, self.policy.row_norm)?,
                     &shape,
                 )
             }

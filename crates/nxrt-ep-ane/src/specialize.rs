@@ -43,11 +43,19 @@ pub(super) use range::GroupNorm;
 use regions::Region;
 pub(super) use vision::stabilize_norm;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum RowNorm {
+    #[default]
+    Native,
+    Short,
+    Extended,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Normalization {
     pub(super) group: GroupNorm,
     pub(super) stabilize_rms: bool,
-    pub(super) stabilize_short: bool,
+    pub(super) row_norm: RowNorm,
     pub(super) stabilize_attention: bool,
 }
 
@@ -711,7 +719,7 @@ impl Compiler<'_> {
             "Cast" if casts_to(n, g.value(out).dtype()) => Ok(x),
             "Identity" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(x),
             "InstanceNormalization" if x.shape() == dims(g, id)? => {
-                vision::instance_norm(g, b, n, &x, self.policy.stabilize_short)
+                vision::instance_norm(g, b, n, &x, self.policy.row_norm)
             }
             "BatchNormalization" => vision::batch_norm(g, b, n, &x),
             "Sin" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(b.sin(&x)?),
