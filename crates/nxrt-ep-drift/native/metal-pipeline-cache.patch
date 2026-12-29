@@ -645,7 +645,7 @@
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,9 +301,771 @@
+@@ -268,9 +301,796 @@
      }
    }
  #endif
@@ -1055,6 +1055,17 @@
 +constexpr bool DeferArchive(off_t bytes) { return bytes > 8 * 1024 * 1024; }
 +static_assert(!DeferArchive(8 << 20) && DeferArchive((8 << 20) + 1));
 +
++// A single late lookup can force a large archive open on every launch.
++// Mirror at most the first such hit per writer. Reserve the last quarter
++// of slots for new pipelines and never rotate a snapshot for a copy.
++constexpr bool PromoteDeferredHit(size_t hits, size_t misses, size_t snapshots) {
++  return hits != 0 && misses == 0 && snapshots < kArchiveSlots * 3 / 4;
++}
++static_assert(PromoteDeferredHit(1, 0, 23));
++static_assert(!PromoteDeferredHit(0, 0, 1));
++static_assert(!PromoteDeferredHit(1, 1, 1));
++static_assert(!PromoteDeferredHit(1, 0, 24));
++
 +struct BinaryArchiveEntry {
 +  void Flush(bool closing);
 +  NSArray* lookup = nil;
@@ -1122,6 +1133,17 @@
 +  size_t hits = 0;
 +  size_t misses = 0;
 +  size_t pending = 0;
++  size_t promoted = 0;
++
++  bool AddPipeline(MTLComputePipelineDescriptor* desc)
++      API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) {
++    if (!archive || frozen || added_count >= kMaxArchivePipelines) return false;
++    id<MTLBinaryArchive> writer = static_cast<id<MTLBinaryArchive>>(archive);
++    if (![writer addComputePipelineFunctionsWithDescriptor:desc error:nullptr]) return false;
++    ++added_count;
++    ++pending;
++    return true;
++  }
 +
 +  // Under both locks, prefer our own checkpoint, then a free slot. At
 +  // capacity only rotate a snapshot we opened, never a peer's new file.
@@ -1139,6 +1161,7 @@
 +        return true;
 +      }
 +    }
++    if (added_count == promoted) return false;
 +    Rotation rotation;
 +    for (size_t i = 1; i < kArchiveSlots; ++i) {
 +      if (opened[i].inode &&
@@ -1256,6 +1279,7 @@
 +        std::lock_guard<std::mutex> lock(entry->mutex);
 +        if (entry->archive) {
 +          has_archive = true;
++          bool retry = false;
 +          do {
 +            pipeline_desc.binaryArchives = entry->lookup;
 +            NSError* miss_err = nil;
@@ -1264,10 +1288,16 @@
 +                                                          reflection:nullptr
 +                                                               error:&miss_err];
 +            if (*program) {
++              if (retry && PromoteDeferredHit(entry->hits, entry->misses,
++                                               entry->lookup.count - 1)) {
++                pipeline_desc.binaryArchives = nil;
++                if (entry->AddPipeline(pipeline_desc)) ++entry->promoted;
++              }
 +              ++entry->hits;
 +              return absl::OkStatus();
 +            }
-+          } while (entry->LoadDeferred(device));
++            retry = entry->LoadDeferred(device);
++          } while (retry);
 +          pipeline_desc.binaryArchives = nil;
 +        }
 +      }
@@ -1286,15 +1316,7 @@
 +        {
 +          std::lock_guard<std::mutex> lock(entry->mutex);
 +          ++entry->misses;
-+          if (entry->archive && !entry->frozen &&
-+              entry->added_count < kMaxArchivePipelines) {
-+            id<MTLBinaryArchive> archive = static_cast<id<MTLBinaryArchive>>(entry->archive);
-+            NSError* add_err = nil;
-+            if ([archive addComputePipelineFunctionsWithDescriptor:pipeline_desc error:&add_err]) {
-+              ++entry->added_count;
-+              ++entry->pending;
-+            }
-+          }
++          entry->AddPipeline(pipeline_desc);
 +        }
 +        return absl::OkStatus();
 +      }
@@ -1349,7 +1371,10 @@
 +      ScopedFileLock file_lock(entry->dir_fd);
 +      if (file_lock.Locked()) {
 +        if (!SelectSlot()) {
-+          frozen = true;
++          // Losing the last free slot to a peer must not disable later
++          // writes of genuinely new pipelines.
++          if (added_count == promoted) pending = 0;
++          else frozen = true;
 +        } else {
 +          std::string tmp_path = entry->dir + "/.archive.XXXXXX";
 +          const int fd = mkstemp(tmp_path.data());
@@ -1417,7 +1442,7 @@
  absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                    const std::string& function_name,
                                    const std::map<std::string, std::string>& macros,
-@@ -278,15 +1073,9 @@
+@@ -278,15 +1098,9 @@
    id<MTLFunction> function;
    ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
  
@@ -1436,7 +1461,7 @@
  }
  
  absl::Status CreateComputeProgramWithArgumentBuffer(
-@@ -302,18 +1091,7 @@
+@@ -302,18 +1116,7 @@
      }
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
@@ -1456,7 +1481,7 @@
    } else {
      return absl::InternalError("Metal argument buffers available since ios 11, tvos 11 or macos "
                                 "10.13.");
-@@ -335,18 +1113,7 @@
+@@ -335,18 +1138,7 @@
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
      pipeline_desc.supportIndirectCommandBuffers = TRUE;
