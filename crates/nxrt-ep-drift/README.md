@@ -152,12 +152,13 @@ can stream blocks of 32 keys across eight queries. Both matrix products
 accumulate in FP32. The blockwise softmax changes reduction order, so
 outputs can differ slightly from the row kernel. This path requires
 at least eight queries and 32 keys, with equal query and value head
-widths divisible by eight up to 128. Partial tiles overlap their
+widths divisible by eight up to 192. Widths above 128 require the
+cooperative path described below. Partial tiles overlap their
 predecessors and suppress duplicate keys and output writes.
 
 For widths of at least 40, four SIMD groups can share the value matrix
 across 32 queries when the device has enough workgroup memory. For head
-widths of 96–128 the FP32 output tile reuses the 32×32 probability buffer
+widths of 96–192 the FP32 output tile reuses the 32×32 probability buffer
 after the last value product, saving 4 KiB per workgroup. The cooperative
 path requires at least 512 keys or 256 queries. Below 128 queries, the query
 count must also be a multiple of 32 for the cooperative path. Masking,
