@@ -240,8 +240,8 @@ The model has advanced twice and the sampler four times. The workflow
 defines the switches and draw counts. See the [executable test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
 for every rejection position, a bonus on full acceptance and the next turn.
 
-- Each retained boundary costs a workflow fork and its outputs. Set the
-  limit to cover the longest retained path, including any decision turn.
+- Each ordinary advance costs a workflow fork and its outputs. Set the
+  limit to cover the longest path, including any decision turn.
   All groups must allow branching. Ordinary calls retain no extra history.
 - Inspection borrows a provisional host tensor. Keep external effects until
   publication succeeds. The attempt holds exclusive access to this state.
@@ -251,6 +251,69 @@ for every rejection position, a bonus on full acceptance and the next turn.
   transition or cancellation before commit leaves the parent intact.
 - A turn may itself contain a loop or a batch. To select an interior point,
   expose separate turns or replay the chosen inputs from a retained boundary.
+
+### Retain a worker only where you might rewind
+
+Suppose a streaming pipeline processes four chunks. The client needs all
+four outputs, but you can accept the work only in pairs. Use `advance`
+to start each pair and `advance_replacing_tip` to finish it on the same
+private worker. The parent remains unchanged until publication.
+
+```text
+attempt turn        0       1       2       3       4
+state to rewind     parent          yes             yes
+outputs to deliver          A       B       C       D
+                                    │               │
+                                  A,B           A,B,C,D
+```
+
+```rust
+use nxrt_engine::{GenerationControl, PipelineTensors};
+use nxrt_engine::managed::{ManagedWorkflow, ManagedWorkflowState, WorkflowAttempt};
+
+pub fn stage_pairs<'a>(
+    program: &mut ManagedWorkflow,
+    state: &'a mut ManagedWorkflowState,
+    chunks: [PipelineTensors; 4],
+    control: GenerationControl,
+) -> anyhow::Result<WorkflowAttempt<'a>> {
+    let [a, b, c, d] = chunks;
+    let attempt = program.attempt(state, 4.try_into()?, control)?
+        .advance(program, a)?
+        .advance_replacing_tip(program, b)?
+        .advance(program, c)?
+        .advance_replacing_tip(program, d)?;
+    assert_eq!(attempt.latest_retained_at_or_before(3)?, 2);
+    Ok(attempt)
+}
+```
+
+- `turns()` returns 4 and `retained_turns()` lists 2 and 4. The limit
+  counts every turn on the current path. Rewind shortens that path.
+- `inspect(3.try_into()?, "score")` can still read a provisional aggregate
+  if the workflow emits `score`. `publish(4.try_into()?)` returns all four
+  outputs in order, including the ones at turns 1 and 3. Budget for them.
+- If only three inputs matched, explicitly choose `publish(2.try_into()?)`
+  to commit A and B. To try a different suffix, use `rewind(2)?` and
+  advance again. A direct request to publish or rewind to 3 fails and
+  drops the whole attempt. Zero always refers to the parent. Use
+  `rewind(0)?` to restart or drop the attempt to abort.
+- After a [program transfer](../architecture/STATE_OPERATORS.md#commit-a-program-switch-with-the-first-consumer-turn),
+  continue with the destination program. The private worker remembers
+  that it crossed owners even when you replace its first recovery point.
+- For [direct slot calls](../STATEFUL_INFERENCE.md#keep-selected-calls-private-until-a-decision),
+  publication returns just one selected result. Replacing the tip there
+  releases its previous output too.
+
+Run the [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
+on CPU with no model download.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=invoke::slots::workflow::attempt:: \
+  --test_output=all --nocache_test_results
+```
 
 ## 2. Autoregressive Decoder LLM (Compact `port_templates` + Hybrid / Quantized State)
 

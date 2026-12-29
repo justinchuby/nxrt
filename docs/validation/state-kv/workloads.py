@@ -304,6 +304,8 @@ CASES = {
         "invoke::slots::workflow::package::mixed::cold_restart_rebinds_mixed_slots_after_package_relocation",
         "invoke::slots::workflow::package::mixed::restore_budget_covers_bundle_fields_and_kv_scratch_before_reading",
         "invoke::slots::workflow::attempt::resumed_attempt_publishes_only_the_selected_owner_and_rng_cut",
+        "invoke::slots::workflow::attempt::sparse_workflow_keeps_all_outputs_and_only_selected_workers",
+        "invoke::slots::workflow::attempt::sparse_workflow_rejects_missing_cuts_and_replays_from_exact_worker",
         "invoke::slots::workflow::attempt::checkpoint_restores_tensor_carries_rng_and_both_kv_slots",
         "native::old_version_read_and_read_only_export_preserve_source",
         "native::prepared_kv_and_runtime_lowering_share_history_from_one_archive",

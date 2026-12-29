@@ -619,6 +619,14 @@ cut without publishing and return page counts to baseline. The
 rolls three calls under a zero snapshot budget and rejects a fourth.
 [Run both cases](../../STATEFUL_INFERENCE.md#keep-selected-calls-private-until-a-decision).
 
+The [workflow tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
+stage four turns on dense and paged KV with H/C, an accumulator, pending
+draw and RNG. [Keep only workers 2 and 4](../../genai/AUTHORING_GUIDE.md#retain-a-worker-only-where-you-might-rewind).
+Compare available Host capacity with four retained workers at identical
+output count. Both paged runs use four live pages. Verify every accepted
+output and the next turn, reject a missing cut, replay a replacement
+suffix and preserve the destination after a private move.
+
 The loader test creates eight stores under one package mapping scope
 before requesting a digest. Eight concurrent requests must scan the same
 typed extent once. After seven stores close, the last store reuses that

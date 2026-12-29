@@ -2448,6 +2448,13 @@ let outputs = pending.publish(one)?;
 |`advance_migrated`|Explicit Host budget across carries and exact slot migrations|1|
 |`advance_resumed`|Same checkpoint-enabled package program, budget includes retained outputs|Source turn + 1|
 
+A [workflow attempt](../genai/AUTHORING_GUIDE.md#retain-a-worker-only-where-you-might-rewind)
+keeps output delivery separate from recovery. With `advance_replacing_tip`,
+the destination runs the next turn on its existing private worker. Its
+previous outputs stay ordered in the stream. Its prior state ceases to be
+selectable. Attempt positions count whole turns from the original parent,
+even across a switch that resets the destination's own turn counter.
+
 The first two modes require the caller to verify that matching slots
 and tensor cells mean the same thing across programs. The consumer starts
 fresh output cursors. Sharing on transfer still requires headroom for the
