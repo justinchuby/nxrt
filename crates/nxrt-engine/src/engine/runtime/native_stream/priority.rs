@@ -200,7 +200,7 @@ impl Engine {
             || self.native_state_at_version(response.version).is_err()
         {
             response.authority.cancel();
-            return Err(NativeSessionConflict { session: id }.into());
+            return Err(SessionVersionConflict { session: id }.into());
         }
         let identity = self.ensure_native_session_dispatchable(id)?;
         let target = NativeSessionTarget::Conversation(id);
@@ -344,7 +344,7 @@ mod tests {
         let err = engine
             .resume_priority_response(id, paused.take().unwrap(), &mut paused)
             .unwrap_err();
-        assert!(err.is::<NativeSessionConflict>(), "{err:#}");
+        assert!(err.is::<SessionVersionConflict>(), "{err:#}");
         assert!(paused.is_none());
         assert_eq!(engine.native_session_version(id)?, current);
         assert_eq!(

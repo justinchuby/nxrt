@@ -12,6 +12,13 @@ use super::worker_loop::*;
 use super::*;
 use crate::metrics::GenerationMetrics;
 
+fn decoder_stamp(version: nxrt_engine::SessionVersion) -> nxrt_engine::NativeSessionVersion {
+    let nxrt_engine::SessionVersion::Native(stamp) = version else {
+        panic!("expected a decoder version for promotion")
+    };
+    stamp
+}
+
 #[cfg(test)]
 mod image_metrics_tests {
     use std::path::PathBuf;
@@ -168,17 +175,18 @@ mod admission_tests {
                 .acquire(driver.binding(placement), "version-test")
                 .unwrap()
         };
-        let base = driver.native_session_version(&acquire(a)).await?;
+        let base = driver.session_version(&acquire(a)).await?;
         let mut append = warmup_request();
         append.options.session_prompt_mode = SessionPromptMode::Append;
         append.options.greedy = true;
         append.options.stop_on_eos = false;
         let (first, receipt) = driver
-            .generate_native_at_version(
+            .generate_at_version(
                 acquire(a),
-                base,
+                base.clone(),
                 append.clone(),
                 ToolCallPolicy::Disabled,
+                None,
                 Buffered,
             )
             .await?;
@@ -186,7 +194,7 @@ mod admission_tests {
         assert_eq!(driver.session_token_count(a).await?, 2);
         let after = receipt.committed_version().unwrap();
         assert_ne!(after, base);
-        assert_eq!(driver.native_session_version(&acquire(a)).await?, after);
+        assert_eq!(driver.session_version(&acquire(a)).await?, after);
 
         let mut ambiguous = append.clone();
         ambiguous.prompt = GeneratePrompt::Text("unknown token boundary".into());
@@ -194,22 +202,33 @@ mod admission_tests {
         full.options.session_prompt_mode = SessionPromptMode::Full;
         for (target, stamp, request, expected) in [
             // Same local id, generation and revision. Only the owner differs.
-            (b, base, append.clone(), DriverFailureKind::SessionConflict),
+            (
+                b,
+                base.clone(),
+                append.clone(),
+                DriverFailureKind::SessionConflict,
+            ),
             (
                 peer,
-                after,
+                after.clone(),
                 append.clone(),
                 DriverFailureKind::SessionConflict,
             ),
             (a, base, full, DriverFailureKind::SessionConflict),
-            (a, after, ambiguous, DriverFailureKind::InvalidRequest),
+            (
+                a,
+                after.clone(),
+                ambiguous,
+                DriverFailureKind::InvalidRequest,
+            ),
         ] {
             let (turn, rejected) = driver
-                .generate_native_at_version(
+                .generate_at_version(
                     acquire(target),
                     stamp,
                     request,
                     ToolCallPolicy::Disabled,
+                    None,
                     Streaming,
                 )
                 .await?;
@@ -221,17 +240,18 @@ mod admission_tests {
             assert!(events.recv().await.is_none());
             assert_eq!(rejected.committed_version(), None);
             assert_eq!(leases.held(), 0);
-            assert_eq!(driver.native_session_version(&acquire(a)).await?, after);
+            assert_eq!(driver.session_version(&acquire(a)).await?, after);
         }
         assert_eq!(driver.session_token_count(b).await?, 0);
         assert_eq!(driver.session_token_count(peer).await?, 0);
 
         let (next, second) = driver
-            .generate_native_at_version(
+            .generate_at_version(
                 acquire(a),
-                after,
+                after.clone(),
                 append.clone(),
                 ToolCallPolicy::Disabled,
+                None,
                 Streaming,
             )
             .await?;
@@ -239,8 +259,8 @@ mod admission_tests {
         assert_eq!(driver.session_token_count(a).await?, 4);
         let current = second.committed_version().unwrap();
         assert_ne!(after, current);
-        assert_eq!(receipt.committed_version(), Some(after));
-        assert_eq!(driver.native_session_version(&acquire(a)).await?, current);
+        assert_eq!(receipt.committed_version(), Some(after.clone()));
+        assert_eq!(driver.session_version(&acquire(a)).await?, current);
 
         // Ordinary submissions always reconcile a complete prompt, even
         // when a caller left Append set. Use a fresh peer as the oracle.
@@ -275,14 +295,15 @@ mod admission_tests {
         .await?;
         assert_eq!(replaced.token_ids.as_slice(), initial.token_ids.as_slice());
         assert_eq!(driver.session_token_count(a).await?, 2);
-        let equal_length = driver.native_session_version(&acquire(a)).await?;
+        let equal_length = driver.session_version(&acquire(a)).await?;
         assert_ne!(equal_length, after);
         let (stale, refused) = driver
-            .generate_native_at_version(
+            .generate_at_version(
                 acquire(a),
                 after,
                 warmup_request(),
                 ToolCallPolicy::Disabled,
+                None,
                 Buffered,
             )
             .await?;
@@ -291,19 +312,17 @@ mod admission_tests {
             DriverFailureKind::SessionConflict
         );
         assert_eq!(refused.committed_version(), None);
-        assert_eq!(
-            driver.native_session_version(&acquire(a)).await?,
-            equal_length
-        );
+        assert_eq!(driver.session_version(&acquire(a)).await?, equal_length);
         let mut edit = warmup_request();
         edit.prompt = GeneratePrompt::TokenIds(vec![1, 0]);
         edit.options.session_prompt_mode = SessionPromptMode::Full;
         let (replacement, accepted) = driver
-            .generate_native_at_version(
+            .generate_at_version(
                 acquire(a),
                 equal_length,
                 edit,
                 ToolCallPolicy::Disabled,
+                None,
                 Buffered,
             )
             .await?;
@@ -311,7 +330,7 @@ mod admission_tests {
         assert_eq!(driver.session_token_count(a).await?, 3);
         assert_eq!(
             accepted.committed_version(),
-            Some(driver.native_session_version(&acquire(a)).await?)
+            Some(driver.session_version(&acquire(a)).await?)
         );
         driver.shutdown();
         Ok(())
@@ -330,16 +349,22 @@ mod admission_tests {
                 .acquire(driver.binding(placement), "promotion")
                 .unwrap()
         };
-        let parent = driver.native_session_version(&acquire(a)).await?;
-        let child = driver.native_session_version(&acquire(b)).await?;
+        let parent = decoder_stamp(driver.session_version(&acquire(a)).await?);
+        let child = decoder_stamp(driver.session_version(&acquire(b)).await?);
         let refusal = driver
             .promote_native_session_at_version(acquire(a), parent, acquire(b), child)
             .await
             .unwrap_err();
         assert!(refusal.to_string().contains("same worker"), "{refusal:#}");
         assert_eq!(leases.held(), 0);
-        assert_eq!(driver.native_session_version(&acquire(a)).await?, parent);
-        assert_eq!(driver.native_session_version(&acquire(b)).await?, child);
+        assert_eq!(
+            decoder_stamp(driver.session_version(&acquire(a)).await?),
+            parent
+        );
+        assert_eq!(
+            decoder_stamp(driver.session_version(&acquire(b)).await?),
+            child
+        );
         driver.shutdown();
         Ok(())
     }
@@ -351,15 +376,16 @@ mod admission_tests {
         let a = driver.open_session(Some(WorkerId::PRIMARY), None).await?;
         let leases = crate::lease::SessionLeases::with_shards(1);
         let acquire = || leases.acquire(driver.binding(a), "queued-turn").unwrap();
-        let base = driver.native_session_version(&acquire()).await?;
+        let base = driver.session_version(&acquire()).await?;
         for delivery in [GenerationDelivery::Buffered, GenerationDelivery::Streaming] {
             let release = block_worker(&driver).await;
             let (turn, receipt) = driver
-                .generate_native_at_version(
+                .generate_at_version(
                     acquire(),
-                    base,
+                    base.clone(),
                     warmup_request(),
                     ToolCallPolicy::Disabled,
+                    None,
                     delivery,
                 )
                 .await?;
@@ -369,7 +395,7 @@ mod admission_tests {
             wait_for_prior_commands(&driver).await;
             assert_eq!(leases.held(), 0);
             assert_eq!(receipt.committed_version(), None);
-            assert_eq!(driver.native_session_version(&acquire()).await?, base);
+            assert_eq!(driver.session_version(&acquire()).await?, base);
             assert_eq!(driver.session_token_count(a).await?, 0);
         }
         driver.shutdown();
@@ -1038,6 +1064,7 @@ mod admission_tests {
     }
 
     mod reload;
+    mod version;
 
     #[tokio::test]
     async fn model_lru_protects_pending_and_idle_sessions_until_parked() -> anyhow::Result<()> {
@@ -2267,7 +2294,7 @@ mod admission_tests {
             .checkpoint_session(registry.clone(), "source".into(), Default::default())
             .await?;
         let lease = registry.acquire(driver.binding(source), "source")?;
-        let before = driver.native_session_version(&lease).await?;
+        let before = driver.session_version(&lease).await?;
         for attempt in [
             driver.open_session(Some(source.worker), None).await,
             driver
@@ -2298,7 +2325,7 @@ mod admission_tests {
             )
             .await?;
         finish(anonymous).await?;
-        assert_eq!(driver.native_session_version(&lease).await?, before);
+        assert_eq!(driver.session_version(&lease).await?, before);
         assert!(point.0.owner()?.is_current());
         assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
         drop(lease);
@@ -2307,7 +2334,7 @@ mod admission_tests {
             matches!(refusal, SessionMigrationError::Refused(ref err) if err.is::<nxrt_engine::NativeSessionLimit>())
         );
         let lease = registry.acquire(driver.binding(source), "source")?;
-        assert_eq!(driver.native_session_version(&lease).await?, before);
+        assert_eq!(driver.session_version(&lease).await?, before);
         assert!(point.0.owner()?.is_current());
         drop(lease);
         fail_owner(&driver, source.worker).await?;
@@ -2362,15 +2389,16 @@ mod admission_tests {
         append.options.greedy = true;
         append.options.stop_on_eos = false;
         let submit = |version| {
-            driver.generate_native_at_version(
+            driver.generate_at_version(
                 lease(),
                 version,
                 append.clone(),
                 ToolCallPolicy::Disabled,
+                None,
                 GenerationDelivery::Buffered,
             )
         };
-        let empty = driver.native_session_version(&lease()).await?;
+        let empty = driver.session_version(&lease()).await?;
         let (turn, receipt) = submit(empty).await?;
         finish(turn).await?;
         let old = receipt.committed_version().unwrap();
@@ -2389,7 +2417,7 @@ mod admission_tests {
         assert!(
             matches!(saved.0.archive, SessionArchive::Native { scope: Some(s), .. } if s == scope)
         );
-        let current = driver.native_session_version(&lease()).await?;
+        let current = driver.session_version(&lease()).await?;
         assert_ne!(current, old);
         let (stale, rejected) = submit(old).await?;
         assert_eq!(
@@ -2405,7 +2433,7 @@ mod admission_tests {
         assert_eq!(driver.session_token_count(moved).await?, 4);
         assert_eq!(
             receipt.committed_version(),
-            Some(driver.native_session_version(&lease()).await?)
+            Some(driver.session_version(&lease()).await?)
         );
         assert!(!saved.0.owner()?.is_current());
         driver.shutdown();
@@ -4519,7 +4547,7 @@ mod native_fork_publication_tests {
     #[tokio::test]
     async fn driver_selects_exact_live_versions_and_holds_both_leases_until_publication()
     -> anyhow::Result<()> {
-        use nxrt_engine::{NativeSessionConflict, NativeSessionVersion, SessionPosition};
+        use nxrt_engine::{NativeSessionVersion, SessionPosition, SessionVersionConflict};
 
         async fn advance(
             driver: &EngineDriver,
@@ -4532,11 +4560,12 @@ mod native_fork_publication_tests {
             request.options.temperature = 0.;
             request.options.stop_on_eos = false;
             let (turn, receipt) = driver
-                .generate_native_at_version(
+                .generate_at_version(
                     lease,
-                    base,
+                    nxrt_engine::SessionVersion::Native(base),
                     request,
                     ToolCallPolicy::Disabled,
+                    None,
                     GenerationDelivery::Buffered,
                 )
                 .await?;
@@ -4545,7 +4574,7 @@ mod native_fork_publication_tests {
             while let Some(event) = events.recv().await {
                 match event {
                     DriverEvent::Finished(result) => {
-                        return Ok((receipt.committed_version().unwrap(), result));
+                        return Ok((decoder_stamp(receipt.committed_version().unwrap()), result));
                     }
                     DriverEvent::Error(error) => return Err(error.into()),
                     _ => {}
@@ -4565,15 +4594,15 @@ mod native_fork_publication_tests {
             Ok(sessions.acquire(sessions.get(id)?.context("missing session")?, id)?)
         };
         let parent = crate::conversation::create_session(&state).await?;
-        let initial = driver.native_session_version(&lease(&parent)?).await?;
+        let initial = decoder_stamp(driver.session_version(&lease(&parent)?).await?);
         let (base, _) = advance(driver, lease(&parent)?, initial).await?;
         let child =
             crate::conversation::fork_session(&state, &parent, SessionPosition::new(2)).await?;
-        let first = driver.native_session_version(&lease(&child)?).await?;
+        let first = decoder_stamp(driver.session_version(&lease(&child)?).await?);
         let (middle, _) = advance(driver, lease(&child)?, first).await?;
         let leaf =
             crate::conversation::fork_session(&state, &child, SessionPosition::new(4)).await?;
-        let tip = driver.native_session_version(&lease(&leaf)?).await?;
+        let tip = decoder_stamp(driver.session_version(&lease(&leaf)?).await?);
         let (tip, _) = advance(driver, lease(&leaf)?, tip).await?;
         assert!(
             driver
@@ -4598,10 +4627,13 @@ mod native_fork_publication_tests {
 
         for (p, c) in [(selected, base), (base, first)] {
             let err = choose(p, c)?.await.unwrap_err();
-            assert!(err.is::<NativeSessionConflict>(), "{err:#}");
-            assert_eq!(driver.native_session_version(&lease(&parent)?).await?, base);
+            assert!(err.is::<SessionVersionConflict>(), "{err:#}");
             assert_eq!(
-                driver.native_session_version(&lease(&child)?).await?,
+                decoder_stamp(driver.session_version(&lease(&parent)?).await?),
+                base
+            );
+            assert_eq!(
+                decoder_stamp(driver.session_version(&lease(&child)?).await?),
                 selected
             );
         }
@@ -4625,10 +4657,10 @@ mod native_fork_publication_tests {
             admission_tests::wait_for_prior_commands(driver).await;
             drop(reply);
             assert_eq!(sessions.leases().held(), 0);
-            let now = driver.native_session_version(&lease(&parent)?).await?;
+            let now = decoder_stamp(driver.session_version(&lease(&parent)?).await?);
             assert_eq!(now == base, cancel_queued);
             assert_eq!(
-                driver.native_session_version(&lease(&child)?).await?,
+                decoder_stamp(driver.session_version(&lease(&child)?).await?),
                 selected
             );
         }
@@ -4636,9 +4668,9 @@ mod native_fork_publication_tests {
             choose(base, selected)?
                 .await
                 .unwrap_err()
-                .is::<NativeSessionConflict>()
+                .is::<SessionVersionConflict>()
         );
-        let promoted = driver.native_session_version(&lease(&parent)?).await?;
+        let promoted = decoder_stamp(driver.session_version(&lease(&parent)?).await?);
         assert_eq!(
             driver
                 .session_token_count(lease(&parent)?.placement())

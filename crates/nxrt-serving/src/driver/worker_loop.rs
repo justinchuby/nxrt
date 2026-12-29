@@ -1185,11 +1185,11 @@ pub(super) fn handle_driver_command(
             })();
             complete_driver_reply(engine, completion, response, result, ());
         }
-        DriverCommand::NativeSessionVersion {
+        DriverCommand::SessionVersion {
             session_id,
             response,
         } => {
-            let _ = response.send(engine.native_session_version(session_id));
+            let _ = response.send(engine.session_version(session_id));
         }
         DriverCommand::SessionTokenCount {
             session_id,
@@ -1670,11 +1670,11 @@ pub(super) fn run_generation(
     let result = match session.as_ref().and_then(|bound| bound.receipt.as_ref()) {
         Some(receipt) => {
             let expected = receipt.expected();
-            let result = engine.serve_native_at_version(expected, turn, callbacks);
+            let result = engine.serve_at_version(expected, turn, callbacks);
             // A failed observation cannot undo a committed result. Never
             // substitute the base stamp or observe again after lease release.
             if result.is_ok()
-                && let Ok(version) = engine.native_session_version(expected.session_id())
+                && let Ok(version) = engine.session_version(expected.session_id())
             {
                 receipt.record(version);
             }

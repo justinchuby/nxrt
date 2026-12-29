@@ -376,6 +376,16 @@ every log probability and KV tensor with an independent scalar forward,
 and reject promotion after the conditioning change. Check the restore
 decision directly so a later reset cannot hide a redundant KV load.
 
+[Versioned workflow turns](../../../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
+reject stale inputs before admission and delivery, including after a move
+between equal local session numbers. Check the captured receipt against the
+leased owner after buffered and streaming calls. A relocated `.nxrtpackage`
+runs without state files and produces distinct outputs for the same prompt
+on consecutive turns. Its first receipt must stay unchanged. The
+[tensor input test](../../../crates/nxrt-engine/src/multimodal/mod.rs)
+binds a prepared query to the same opaque workflow and checks both the
+committed version and the generated-token position after each turn.
+
 The [versioned serving tests](../../../crates/nxrt-serving/src/driver/tests.rs)
 use two Native CPU workers with colliding local session IDs. Compare a
 buffered turn followed by a streamed delta against fresh full input. Reject

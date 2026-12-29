@@ -14,7 +14,9 @@ fn stale(engine: &mut Engine, version: NativeSessionVersion) {
         .generate_native_at_version(version, request(vec![0], SessionPromptMode::Append), None)
         .unwrap_err();
     assert_eq!(
-        err.downcast_ref::<NativeSessionConflict>().unwrap().session,
+        err.downcast_ref::<SessionVersionConflict>()
+            .unwrap()
+            .session,
         version.session_id()
     );
     assert_eq!(engine.native_access_counter, before);
@@ -1154,7 +1156,7 @@ fn middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version() 
     let err = engine
         .generate_native_at_version(base, full(&prompt), None)
         .unwrap_err();
-    assert!(err.is::<NativeSessionConflict>(), "{err:#}");
+    assert!(err.is::<SessionVersionConflict>(), "{err:#}");
     assert_eq!(engine.native_access_counter, before);
     assert_eq!(engine.native_session_version(id)?, version);
     let response = engine.generate_native_at_version(

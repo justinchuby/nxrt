@@ -194,6 +194,9 @@ CASES = {
         "driver::tests::admission_tests::decoder_close_survives_disconnect_before_queue_admission",
         "driver::tests::admission_tests::workflow_close_survives_disconnect_before_queue_admission",
         "driver::tests::admission_tests::backpressured_close_reports_owner_failure_and_releases_lease",
+        "driver::tests::admission_tests::version::package_turn_receipts_track_opaque_slots_without_persistence",
+        "driver::tests::admission_tests::version::workflow_handoff_rekeys_the_same_local_id_before_accepting_more_input",
+        "driver::tests::admission_tests::version::workflow_versions_reject_colliding_owners_and_delayed_turns",
         "driver::tests::admission_tests::versioned_native_turns_validate_the_leased_owner_before_admission",
         "driver::tests::native_fork_publication_tests::driver_fork_retains_source_lease_until_registry_publication_or_cleanup",
         "driver::checkpoint::incomplete_host_checkpoint_refunds_capacity_before_retry",
@@ -378,6 +381,7 @@ CASES = {
         "policy::tests::admission_deadlines_order_ties_and_expire_without_capacity",
     ],
     "nxrt-engine-test": [
+        "multimodal::media_binding_tests::versioned_tensor_turns_advance_the_named_workflow_position",
         "batched::tests::prefill_trace_long_log_progresses_during_short_backfill",
         "batched::tests::prefill_trace_four_resumes_share_each_round",
         "engine::runtime::tests::native_delta::native_prefill_yields_to_short_rows_at_configured_boundaries",
@@ -462,7 +466,7 @@ CASES = {
         "engine::runtime::tests::native_delta::recurrent_live_prefix_stream_uses_the_longer_cut_in_both_directions",
         "engine::runtime::tests::native_delta::recurrent_live_prefix_competes_with_longer_peer_checkpoints",
         "engine::runtime::tests::native_delta::recurrent_radix_replays_only_the_gap_after_the_longest_saved_cut",
-        "native_decode::cuda::tests::verify_capture_helper_tests::only_unsubmitted_replay_can_retry",
+        "native_decode::bound_graph::tests::only_unsubmitted_replay_can_retry",
         "native_decode::paged_state::versions::replica::dispatch::shared_projection_declines_overlap_without_holding_the_page_store",
     ],
     "nxrt-memory-governor-test-process_memory_manager": [

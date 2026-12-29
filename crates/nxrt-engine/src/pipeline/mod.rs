@@ -767,7 +767,7 @@ impl SessionTurnVersion {
             "named workflow session '{session_id}' cannot advance committed version {value}; close this owner and create a fresh session before another turn or reset"
         ))
     }
-    fn matches(&self, other: &Self) -> bool {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
         self.value == other.value && Arc::ptr_eq(&self.incarnation, &other.incarnation)
     }
 }

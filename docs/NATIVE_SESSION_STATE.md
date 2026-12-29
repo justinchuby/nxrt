@@ -49,7 +49,7 @@ let next = engine.native_session_version(session)?;
 
 The stamp selects the named Native decoder session. The exclusive engine
 borrow covers comparison through publication. A closed, evicted, foreign
-or superseded base returns a downcastable `NativeSessionConflict` before
+or superseded base returns a downcastable `SessionVersionConflict` before
 admission. Reconcile against the current history before retrying. Simply
 substituting a fresh stamp could attach a late result to the wrong turn.
 Reset, a real rewind and restoring even identical contents invalidate the
@@ -102,6 +102,12 @@ The next forward allocates a replacement only if it needs the evicted slot.
 
 ### Versioned turns on a serving worker
 
+A named Native decoder and a stateful workflow share
+`EngineDriver::session_version` and `EngineDriver::generate_at_version`.
+Direct engine owners use `Engine::session_version` and `Engine::serve_at_version`.
+A stamp is local to the committed revision and its owner. It carries no
+model buffers and does not require checkpoint support.
+
 An in-process client can release a worker during a tool wait. Save the stamp
 associated with the output that triggered the tool. Acquire a new lease for
 that same session when the result arrives. The lease routes the request,
@@ -110,13 +116,13 @@ session numbers can collide.
 
 ```rust,ignore
 // Observe once while the starting history is known.
-let base = driver.native_session_version(&lease).await?;
+let base = driver.session_version(&lease).await?;
 drop(lease);
 // After the wait, reacquire the lease and supply only the new token IDs.
 let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(new_tokens));
 request.options.session_prompt_mode = SessionPromptMode::Append;
-let (turn, receipt) = driver.generate_native_at_version(
-    new_lease, base, request, ToolCallPolicy::Disabled, GenerationDelivery::Streaming,
+let (turn, receipt) = driver.generate_at_version(
+    new_lease, base, request, ToolCallPolicy::Disabled, None, GenerationDelivery::Streaming,
 ).await?;
 turn.admission.await??;
 let mut events = turn.events;
@@ -132,13 +138,21 @@ while let Some(event) = events.recv().await {
 }
 ```
 
+The example appends exact token IDs to a Native decoder. For a workflow,
+supply the declared inputs for one turn, including prepared tensors when
+needed. The workflow decides which state continues. `SessionPromptMode`
+controls only a bare decoder. Use `SessionVersion::Native` when an operation
+specifically requires a Native stamp, such as decoder branch promotion.
+
 The owner validates the base before model admission or token delivery. A
 stale base yields `DriverFailureKind::SessionConflict`. The receipt records
 the new version before the lease is released. Keep it with that result,
 even if another writer starts immediately. On missing completion, missing
 version or conflict, reconcile the history before resubmitting. A failed
 stream may already have published a prefix. A successful buffered or
-streaming turn can use the same receipt protocol.
+streaming turn can use the same receipt protocol. After a move or restore,
+reconcile any pending application input and observe the destination again.
+A stamp from the source cannot follow the transfer.
 
 Use Full for edited prompts. The ordinary HTTP routes still supply full
 rendered prompts. No version stamp crosses the wire. Media and workflow
@@ -842,7 +856,7 @@ choices, promote leaf to child, checkpoint that child, then promote to the
 root. Success advances the parent version, invalidating sibling claims
 even if the token history is unchanged. The caller owns the losing sessions
 and pins and can close or drop them independently. A stale base returns
-`NativeSessionConflict` before a decoder write.
+`SessionVersionConflict` before a decoder write.
 
 Promotion requires a complete Host checkpoint from the original provider.
 A dormant parent shares the funded immutable boundary while the active

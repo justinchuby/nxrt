@@ -26,7 +26,7 @@ impl Engine {
     }
 
     /// Run a buffered turn only against the observed conversation. The version
-    /// selects the owner. A [NativeSessionConflict] precedes tokenization,
+    /// selects the owner. A [SessionVersionConflict] precedes tokenization,
     /// admission and model work, including for complete prompt replacements.
     ///
     /// Use [SessionPromptMode::Append] only for token IDs known to extend
@@ -52,24 +52,28 @@ impl Engine {
         )
     }
 
-    /// Serve a named decoder turn against the exact observed history. The
-    /// leased session and stamp must agree. Validation precedes admission,
-    /// callbacks and any streamed commit. Reconcile from the current owner
-    /// after a failed stream, which can already have committed a prefix.
-    pub fn serve_native_at_version(
+    /// Check the named owner before binding inputs, admission or delivery.
+    /// A workflow keeps its declared input semantics. Native Append requires
+    /// exact token IDs. A failed stream may have committed a prefix.
+    pub fn serve_at_version(
         &mut self,
-        expected: NativeSessionVersion,
+        expected: &SessionVersion,
         turn: crate::ServingRequest,
         callbacks: crate::ServingCallbacks<'_>,
     ) -> anyhow::Result<GenerateResult> {
         if turn.session_id != Some(expected.session_id()) {
-            return Err(NativeSessionConflict {
+            return Err(SessionVersionConflict {
                 session: expected.session_id(),
             }
             .into());
         }
-        self.validate_native_turn(expected, &turn.request)?;
-        anyhow::ensure!(turn.media.is_none(), InvalidNativeSessionPrompt);
+        match expected {
+            SessionVersion::Native(stamp) => {
+                self.validate_native_turn(*stamp, &turn.request)?;
+                anyhow::ensure!(turn.media.is_none(), InvalidNativeSessionPrompt);
+            }
+            SessionVersion::Workflow(stamp) => self.check_workflow_version(stamp)?,
+        }
         self.serve(turn, callbacks)
     }
 
