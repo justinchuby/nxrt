@@ -221,6 +221,7 @@ jobs:
           export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_metal.dylib"
           export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libnxrt_ep_drift.dylib"
           metal_tests=(
+            drift::tests::decoder_block::metal_host_plane_packing_preserves_rows_and_channel_tails
             drift::graph::group::metal_spatial_group_matches_unfused_rounding
             drift::graph::half_attention::tests::metal_direct_half_attention
             drift::graph::half_attention::tests::metal_wide_prefill_matches_two_value_stripes

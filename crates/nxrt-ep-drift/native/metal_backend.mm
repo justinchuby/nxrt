@@ -576,7 +576,7 @@ constexpr size_t kMinStagedBytes = 64 * 1024;
 // Small outputs can use a host copy instead of a separate external port.
 constexpr size_t kSmallPortBytes = 4 * 1024;
 
-// Pack a single spatial plane straight into coherent Metal storage. A
+// Pack BHWC spatial planes straight into coherent Metal storage. A
 // slice-major buffer is a transpose of rows of four-word channel groups.
 // Check the active strides before folding H and W into one row index.
 bool PackHostPlane(const ml_drift::TensorDescriptor &descriptor,
@@ -588,19 +588,23 @@ bool PackHostPlane(const ml_drift::TensorDescriptor &descriptor,
       descriptor.GetStorageType() != TensorStorageType::kBuffer ||
       descriptor.GetDataType() != port.dtype ||
       (port.dtype != DataType::kFloat32 && port.dtype != DataType::kInt32) ||
-      descriptor.GetBHWCShape() != port.shape || shape.b != 1 || shape.d != 1 ||
+      descriptor.GetBHWCShape() != port.shape || shape.b <= 0 || shape.d != 1 ||
       shape.h <= 0 || shape.w <= 0 || shape.c <= 0 ||
       bytes >= kMinStagedBytes)
     return false;
+  const size_t batch = shape.b;
   const size_t rows = size_t(shape.h) * shape.w;
   const size_t channels = shape.c;
   const size_t slices = (channels + 3) / 4;
-  if (rows > bytes / sizeof(uint32_t) ||
-      rows * channels * sizeof(uint32_t) != bytes ||
-      rows * slices * 16 != capacity ||
-      (shape.w > 1 && descriptor.GetLinearIndex(shape, 0, 1, 0, 0, 0, 0) != 4) ||
-      (shape.h > 1 && descriptor.GetLinearIndex(shape, 0, 0, 1, 0, 0, 0) != 4 * shape.w) ||
-      (slices > 1 && descriptor.GetLinearIndex(shape, 0, 0, 0, 0, 1, 0) != int(4 * rows)))
+  // Only accept [slice, H, W, batch, 4]. Bound the products before
+  // converting the active strides to the descriptor's signed indices.
+  if (rows > bytes / sizeof(uint32_t) / batch / channels ||
+      rows * batch * channels * sizeof(uint32_t) != bytes ||
+      rows * batch * slices * 16 != capacity ||
+      (batch > 1 && descriptor.GetLinearIndex(shape, 1, 0, 0, 0, 0, 0) != 4) ||
+      (shape.w > 1 && descriptor.GetLinearIndex(shape, 0, 1, 0, 0, 0, 0) != int(4 * batch)) ||
+      (shape.h > 1 && descriptor.GetLinearIndex(shape, 0, 0, 1, 0, 0, 0) != int(4 * batch * shape.w)) ||
+      (slices > 1 && descriptor.GetLinearIndex(shape, 0, 0, 0, 0, 1, 0) != int(4 * batch * rows)))
     return false;
   const auto *src = static_cast<const uint8_t *>(input);
   // The descriptor fallback snapshots the source if it aliases this port.
@@ -608,18 +612,22 @@ bool PackHostPlane(const ml_drift::TensorDescriptor &descriptor,
       uintptr_t(src) - uintptr_t(dst) < capacity)
     return false;
   const size_t stride = channels * sizeof(uint32_t);
-  for (size_t s = 0; s < channels / 4; ++s) {
-    for (size_t r = 0; r < rows; ++r) {
-      std::memcpy(dst, src + r * stride + s * 16, 16);
-      dst += 16;
+  for (size_t b = 0; b < batch; ++b) {
+    const auto *plane = src + b * rows * stride;
+    auto *slice = dst + b * 16;
+    for (size_t s = 0; s < channels / 4; ++s) {
+      for (size_t r = 0; r < rows; ++r) {
+        std::memcpy(slice + r * batch * 16, plane + r * stride + s * 16, 16);
+      }
+      if (s + 1 < slices) slice += rows * batch * 16;
     }
-  }
-  const size_t tail = stride % 16;
-  if (tail) {
-    for (size_t r = 0; r < rows; ++r) {
-      std::memset(dst, 0, 16);
-      std::memcpy(dst, src + (r + 1) * stride - tail, tail);
-      dst += 16;
+    const size_t tail = stride % 16;
+    if (tail) {
+      for (size_t r = 0; r < rows; ++r) {
+        auto *out = slice + r * batch * 16;
+        std::memset(out, 0, 16);
+        std::memcpy(out, plane + (r + 1) * stride - tail, tail);
+      }
     }
   }
   return true;
