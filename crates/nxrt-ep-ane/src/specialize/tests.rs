@@ -3440,6 +3440,7 @@ fn borrowed_filters_keep_their_callback_lifetime_and_original_slots() {
             graph: &g,
             ports: g.inputs(),
             weights: Some(&weights),
+            materialize: true,
         };
         // A caller-overridable graph input remains a runtime input until
         // the adapter certifies it as a constant on the private graph.
@@ -5490,6 +5491,53 @@ fn gemm_packs_widened_immutable_weights_only() {
         plan(&g).unwrap();
         g.add_input(raw);
         assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+fn projection_admission_checks_borrowed_halves_without_packing_the_matrix() {
+    for transposed in [false, true] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([1, 16]));
+        g.add_input(x);
+        let shape = if transposed { [8, 16] } else { [16, 8] };
+        let raw = g.create_value(DataType::Float16, static_shape(shape));
+        g.set_initializer(
+            raw,
+            WeightRef::Unresolved {
+                dtype: DataType::Float16,
+                dims: shape.to_vec(),
+            },
+        );
+        let w = op(&mut g, "Cast", &[raw], &shape, &[("to", Attribute::Int(1))]);
+        let y = op(
+            &mut g,
+            "Gemm",
+            &[x, w],
+            &[1, 8],
+            &[("transB", Attribute::Int(transposed.into()))],
+        );
+        let z = op(&mut g, "Relu", &[y], &[1, 8], &[]);
+        g.set_outputs(vec![z]);
+        let build = |data: &[u8], materialize| {
+            Normalization::default().partition_plan(&g, &HashMap::from([(raw, data)]), materialize)
+        };
+        let mut bytes = vec![0u8; 257];
+        let constant_bytes = |materialize| {
+            let plan = build(&bytes[1..], materialize).unwrap();
+            plan.graph
+                .program(&plan.outputs, &[Float32])
+                .unwrap()
+                .constant_bytes()
+        };
+        assert_eq!(constant_bytes(false), 0);
+        assert_eq!(constant_bytes(true), 256);
+        bytes[255..].copy_from_slice(&f16::INFINITY.to_le_bytes());
+        for materialize in [false, true] {
+            assert!(build(&bytes[1..], materialize).is_err());
+            assert!(build(&bytes[2..], materialize).is_err());
+        }
     }
 }
 

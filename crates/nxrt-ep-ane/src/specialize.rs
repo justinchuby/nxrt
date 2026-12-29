@@ -97,6 +97,8 @@ struct Source<'a> {
     // Original ABI order, including certified initializer slots removed from graph.inputs().
     ports: &'a [ValueId],
     weights: Option<&'a PartitionWeights<'a>>,
+    // Admission validates immutable payloads but does not compile the plan.
+    materialize: bool,
 }
 impl std::ops::Deref for Source<'_> {
     type Target = Graph;
@@ -110,6 +112,7 @@ impl<'a> From<&'a Graph> for Source<'a> {
             graph,
             ports: graph.inputs(),
             weights: None,
+            materialize: true,
         }
     }
 }
@@ -1418,6 +1421,14 @@ impl Normalization {
         g: &Graph,
         weights: &PartitionWeights<'_>,
     ) -> nxrt_ep_api::Result<lower::Plan> {
+        self.partition_plan(g, weights, true)
+    }
+    pub(super) fn partition_plan(
+        self,
+        g: &Graph,
+        weights: &PartitionWeights<'_>,
+        materialize: bool,
+    ) -> nxrt_ep_api::Result<lower::Plan> {
         let index_table = |n: &Node| {
             if !n.is_default_domain() || n.op_type != "Gather" {
                 return None;
@@ -1458,7 +1469,14 @@ impl Normalization {
                             && n.input_values().any(|v| g.is_constant_initializer(v))))
             });
         if weights.is_empty() && !static_program {
-            return build_source(&Source::from(g), self).map_err(error);
+            return build_source(
+                &Source {
+                    materialize,
+                    ..Source::from(g)
+                },
+                self,
+            )
+            .map_err(error);
         }
         let mut private = g.clone();
         let mut slots = Vec::new();
@@ -1489,6 +1507,7 @@ impl Normalization {
                     graph: &private,
                     ports: g.inputs(),
                     weights: Some(weights),
+                    materialize,
                 };
                 if let Ok(t) = constant(&source, id, dtype)
                     && t.data.len() <= remaining
@@ -1506,6 +1525,7 @@ impl Normalization {
                 graph: &private,
                 ports: g.inputs(),
                 weights: Some(weights),
+                materialize,
             },
             self,
         )

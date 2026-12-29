@@ -552,6 +552,18 @@ pub(super) fn gemm(
         }
         return super::reshape(b, &y, &target);
     }
+    // Geometry and bias have already been checked. A linear projection
+    // consumes every matrix element once in either orientation, so admission
+    // can check the original contiguous range without staging a MIL copy.
+    if !g.materialize && scale == 1. {
+        let data = Weights::read(g, weight)?;
+        if data.dtype == DataType::Float16 {
+            if out.checked_mul(k) != Some(data.len()) || !finite_fp16(data.data) {
+                return Err("expected a complete finite FP16 projection matrix".into());
+            }
+            return Ok(lower::source(b, &target, None)?);
+        }
+    }
     let w = pack_projection(g, b, weight, &[out, k], !trans_b, scale)?;
     Ok(b.linear(x, &w, bias.as_ref())?)
 }
