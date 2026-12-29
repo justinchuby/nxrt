@@ -6512,11 +6512,9 @@ fn capacity_append_final_coverage_checks_the_lowered_graph() {
     }
     for admission in [
         RegionAdmission::Direct,
-        RegionAdmission::ProbeFactories {
-            require_cuda: false,
-        },
+        RegionAdmission::ProbeFactories(FactoryProbe::Candidate),
     ] {
-        let probe = matches!(admission, RegionAdmission::ProbeFactories { .. });
+        let probe = matches!(admission, RegionAdmission::ProbeFactories(_));
         let error = Executor::build_selected(
             graph.clone(),
             Arc::new(WeightStore::new()),

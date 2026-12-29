@@ -52,7 +52,7 @@ use nxrt_tensor::PendingHostTensor;
 use nxrt_tensor::tensor;
 pub use nxrt_tensor::{HostTensorAllocator, Tensor, TensorError, sequence};
 pub use passes::{WeightStoreInitializerResolver, run_ep_scoped_passes};
-pub use runtime_error::{RuntimeError, RuntimeResult};
+pub use runtime_error::{KernelCreationFailure, RuntimeError, RuntimeResult};
 pub use selected::NativeGraphCompiler;
 #[cfg(test)]
 use selected::{HostArenaTicket, test_build as session_build};

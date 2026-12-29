@@ -124,12 +124,17 @@ fn build_selected(
         log_growing_symbols,
         default_host_provider: Some(auto_detect_cpu_ep),
     };
-    let admission = RegionAdmission::candidate(ep.as_ref(), require_cuda);
+    let admission = RegionAdmission::candidate(
+        ep.as_ref(),
+        if require_cuda {
+            FactoryProbe::Required
+        } else {
+            FactoryProbe::Candidate
+        },
+    );
     let retry = (matches!(
         admission,
-        RegionAdmission::ProbeFactories {
-            require_cuda: false
-        }
+        RegionAdmission::ProbeFactories(FactoryProbe::Candidate)
     ) && !ep.requires_exclusive_graph_claim()
         && (environment.fallback_ep.is_some() || ep.allows_implicit_cpu_retry()))
     .then(|| (graph.clone(), weights.clone(), environment.clone()));

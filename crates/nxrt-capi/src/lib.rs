@@ -141,7 +141,7 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         | E::UnsupportedModel { .. } => OrtErrorCode::NotImplemented,
         E::NodeExecutionStateInventory { .. }
         | E::Ep(_)
-        | E::CudaKernelCreationFailed { .. }
+        | E::KernelCreationFailed(_)
         | E::ExecutionProviderUnavailable(_)
         | E::OrderedProviderDeclined { .. }
         | E::ExecutionProviderArtifactsPending { .. }
@@ -990,6 +990,32 @@ mod tests {
         assert!(!msg.is_null());
         // Releasing null is a no-op (idempotent guard against double-free).
         unsafe { nxrt_release_status(ptr::null_mut()) };
+    }
+
+    #[test]
+    fn admitted_kernel_failure_preserves_provider_and_cause() {
+        let (code, message) = ffi_session_error(SessionError::KernelCreationFailed(Box::new(
+            nxrt_session::KernelCreationFailure {
+                provider: "fixture".into(),
+                node: "graph/node#5".into(),
+                op_type: "Relu".into(),
+                opset: 17u64.into(),
+                source: nxrt_ep_api::EpError::NoEpForOp {
+                    domain: "ai.onnx".into(),
+                    op_type: "Relu".into(),
+                    opset: 17,
+                },
+            },
+        )));
+        assert_eq!(code, OrtErrorCode::EpFail);
+        for detail in [
+            "fixture",
+            "graph/node#5",
+            "opset 17",
+            "no EP handler for ai.onnx::Relu",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
     }
 
     #[test]

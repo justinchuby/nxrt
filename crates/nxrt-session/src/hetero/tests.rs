@@ -19292,7 +19292,7 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
             Attempt::PreparationDecline,
             Attempt::OrdinarySuccess,
             Attempt::KernelError("not initialized"),
-            Attempt::KernelError("no handler"),
+            Attempt::KernelError("no EP handler"),
             Attempt::OfferCompileError,
             Attempt::RollbackError,
         ] {
@@ -19325,7 +19325,8 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
             );
             provider.unavailable_kernel =
                 matches!(attempt, Attempt::KernelError("not initialized"));
-            provider.missing_leaf_handler = matches!(attempt, Attempt::KernelError("no handler"));
+            provider.missing_leaf_handler =
+                matches!(attempt, Attempt::KernelError("no EP handler"));
             provider.legacy_optimizer_decline = matches!(
                 attempt,
                 Attempt::PreparationDecline
@@ -23482,8 +23483,9 @@ fn ordered_terminal_fallback_does_not_mask_a_selected_region_with_a_missing_hand
     .err()
     .expect("an accepted mixed assignment must not retry with the terminal CPU");
     assert!(
-        matches!(&error, SessionError::UnsupportedOp { op_type, reason, .. }
-        if op_type == "Neg" && reason.contains("no handler")),
+        matches!(&error, SessionError::KernelCreationFailed(failure)
+        if failure.op_type == "Neg" && failure.provider == "accel_ep"
+            && matches!(failure.source, nxrt_ep_api::EpError::NoEpForOp { .. })),
         "{error}"
     );
 }
@@ -24526,7 +24528,10 @@ fn host_plugin_cuda_label_does_not_request_native_candidate_factories() {
     assert_eq!(provider.device_type(), DeviceType::Cuda);
     assert_eq!(provider.device_id(), DeviceId::cpu());
     assert!(matches!(
-        crate::executor::RegionAdmission::candidate(provider.as_ref(), false),
+        crate::executor::RegionAdmission::candidate(
+            provider.as_ref(),
+            crate::executor::FactoryProbe::Candidate
+        ),
         crate::executor::RegionAdmission::Direct
     ));
     // The fixture's host-add entry accepts two Float32 vectors of length two.
@@ -25176,7 +25181,10 @@ fn mixed_region_uses_one_live_generation_and_rolls_back_only_the_rejected_build(
     assert_eq!(*audit.drained.lock().unwrap(), [rejected, original]);
 }
 
-fn assigned_whole_cuda(graph: Graph, provider: AcceleratorEp) -> Result<crate::InferenceSession> {
+fn assigned_whole_provider(
+    graph: Graph,
+    provider: AcceleratorEp,
+) -> Result<crate::InferenceSession> {
     crate::InferenceSession::builder()
         .model_graph(graph, weights())
         .execution_providers(
@@ -25337,6 +25345,46 @@ fn candidate_kernel_probe_is_independent_of_device_and_cannot_override_exclusivi
 }
 
 #[test]
+fn ordered_factory_probe_only_retries_a_missing_handler() {
+    for missing in [true, false] {
+        let mut first = AcceleratorEp::new(vec!["Relu"]);
+        first.probe_kernels = true;
+        first.missing_leaf_handler = missing;
+        first.unavailable_kernel = !missing;
+        let mut next = AcceleratorEp::new(vec!["Relu"]);
+        let audit = Arc::new(RegionAudit::default());
+        next.audit = Some(audit.clone());
+        let result = crate::session_build::build_ordered_with_mode(
+            build_chain(&["Relu"]),
+            weights(),
+            crate::ExecutionProviderOrder::new(Arc::new(first)).then(Arc::new(next)),
+            false,
+            false,
+            None,
+            None,
+            &OnnxLoadLimits::default(),
+        );
+        if missing {
+            let plan = result.unwrap();
+            let compiled = audit.compiled.lock().unwrap();
+            assert_eq!(compiled.len(), 1);
+            assert_eq!(compiled[0].0, plan.instance_id());
+        } else {
+            let error = result
+                .err()
+                .expect("an unavailable factory must stop ordered search");
+            assert!(
+                matches!(&error, SessionError::KernelCreationFailed(failure)
+                if matches!(failure.source, nxrt_ep_api::EpError::NotInitialized)
+                    && failure.op_type == "Relu" && failure.provider == "accel_ep"),
+                "{error}"
+            );
+            assert!(audit.compiled.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
 fn candidate_kernel_probe_alone_never_synthesizes_a_cpu() {
     for implicit in [false, true] {
         let mut provider = AcceleratorEp::new(vec!["Relu"]);
@@ -25436,7 +25484,7 @@ fn assigned_whole_region_uses_one_scoped_kernel_factory() {
     provider.device = DeviceId::cuda(0);
     provider.enable_candidate_recovery();
     provider.audit = Some(audit.clone());
-    let session = assigned_whole_cuda(build_chain(&["Relu"]), provider).unwrap();
+    let session = assigned_whole_provider(build_chain(&["Relu"]), provider).unwrap();
     assert_eq!(session.device_id(), DeviceId::cuda(0));
     assert!(session.execution_provider_fallback_report().is_none());
     let compiled = audit.compiled.lock().unwrap().clone();
@@ -25448,14 +25496,22 @@ fn assigned_whole_region_uses_one_scoped_kernel_factory() {
 
 #[test]
 fn assigned_whole_region_cannot_reopen_placement_after_a_factory_miss() {
-    let mut provider = AcceleratorEp::new(vec!["Relu"]);
-    provider.device = DeviceId::cuda(0);
-    provider.enable_candidate_recovery();
-    provider.missing_leaf_handler = true;
-    let error = assigned_whole_cuda(build_chain(&["Relu"]), provider)
-        .err()
-        .expect("an exclusive placement must not run the selected region on CPU");
-    assert!(error.to_string().contains("Relu"), "{error}");
+    for device in [DeviceId::new(DeviceType::Mlx, 0), DeviceId::cuda(0)] {
+        let mut provider = AcceleratorEp::new(vec!["Relu"]);
+        provider.device = device;
+        provider.enable_candidate_recovery();
+        provider.missing_leaf_handler = true;
+        let error = assigned_whole_provider(build_chain(&["Relu"]), provider)
+            .err()
+            .expect("an exclusive placement must not run the selected region on CPU");
+        assert!(
+            matches!(&error, SessionError::KernelCreationFailed(failure)
+            if failure.provider == "accel_ep" && failure.op_type == "Relu"
+                && failure.node.contains("graph/node#")
+                && matches!(failure.source, nxrt_ep_api::EpError::NoEpForOp { opset: 17, .. })),
+            "{device:?}: {error}"
+        );
+    }
 }
 
 #[test]
@@ -25469,7 +25525,7 @@ fn assigned_whole_region_checks_unproduced_device_outputs_without_a_factory_prob
     provider.device = DeviceId::cuda(0);
     provider.enable_candidate_recovery();
     provider.audit = Some(audit.clone());
-    let error = assigned_whole_cuda(graph, provider)
+    let error = assigned_whole_provider(graph, provider)
         .err()
         .expect("a managed string output cannot be assigned to a Device")
         .to_string();

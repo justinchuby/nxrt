@@ -13,8 +13,8 @@ use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 #[cfg(test)]
 use crate::executor::NodeStateScope;
 use crate::executor::{
-    BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, RegionAdmission, RegionBoundary,
-    SelectedBuildFailure, SelectedBuildOptions, host_strings, prepare_execution,
+    BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, FactoryProbe, RegionAdmission,
+    RegionBoundary, SelectedBuildFailure, SelectedBuildOptions, host_strings, prepare_execution,
     validate_cpu_fallback,
 };
 use crate::hetero::{DeviceBuild, ProviderPlacement, RegionPlanBuilder};
@@ -1242,18 +1242,21 @@ fn build_selected_for_session_with_failure_phase(
 ) -> std::result::Result<Executor, SelectedBuildFailure> {
     let admission = match placement.selection {
         Selection::Assigned(_) => RegionAdmission::Direct,
-        Selection::Automatic | Selection::Ordered(_) => {
-            RegionAdmission::candidate(ep.as_ref(), placement.require_cuda)
-        }
+        Selection::Automatic | Selection::Ordered(_) => RegionAdmission::candidate(
+            ep.as_ref(),
+            if placement.require_cuda {
+                FactoryProbe::Required
+            } else {
+                FactoryProbe::Candidate
+            },
+        ),
     };
     // An ordered search owns its source. An exclusive claim, even one
     // requesting speculative factories, cannot implicitly switch to CPU.
     let retry = (matches!(placement.selection, Selection::Automatic)
         && matches!(
             admission,
-            RegionAdmission::ProbeFactories {
-                require_cuda: false
-            }
+            RegionAdmission::ProbeFactories(FactoryProbe::Candidate)
         )
         && !ep.requires_exclusive_graph_claim()
         && (environment.fallback_ep.is_some() || ep.allows_implicit_cpu_retry()))

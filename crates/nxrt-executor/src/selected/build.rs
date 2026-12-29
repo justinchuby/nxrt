@@ -4,7 +4,7 @@ use crate::PendingInitializerBuffers;
 
 #[path = "provider_graph.rs"]
 mod provider_graph;
-pub use provider_graph::{RegionAdmission, bind_execution_resources};
+pub use provider_graph::{FactoryProbe, RegionAdmission, bind_execution_resources};
 
 struct NameIndexes {
     input_ports: super::input_presence::InputPorts,
@@ -159,7 +159,7 @@ pub(super) enum Coverage {
     Prepared,
     Factories {
         artifact_config: ArtifactScope,
-        require_cuda: bool,
+        probe: FactoryProbe,
         issues: Vec<ExecutionProviderDecline>,
     },
 }
@@ -193,10 +193,10 @@ struct RootProbes {
 }
 
 impl Coverage {
-    pub(super) fn factories(artifact_config: ArtifactScope, require_cuda: bool) -> Self {
+    pub(super) fn factories(artifact_config: ArtifactScope, probe: FactoryProbe) -> Self {
         Self::Factories {
             artifact_config,
-            require_cuda,
+            probe,
             issues: Vec::new(),
         }
     }
@@ -374,7 +374,7 @@ impl Coverage {
             }
             let Self::Factories {
                 artifact_config,
-                require_cuda,
+                probe,
                 issues,
             } = self
             else {
@@ -401,21 +401,19 @@ impl Coverage {
                     }
                 }
                 Err(error) => {
-                    if *require_cuda {
-                        return Err(RuntimeError::CudaKernelCreationFailed {
-                            node: format_node_identity(scope, node_id, node),
-                            op_type: node.op_type.clone(),
-                            opset: opset.into(),
-                            source: error,
-                        });
-                    }
-                    if ordered_probe && !matches!(error, nxrt_ep_api::EpError::NoEpForOp { .. }) {
-                        return Err(RuntimeError::unsupported_op(
-                            node,
-                            node_id,
-                            opset,
+                    // Ordered search may only move past a missing handler.
+                    // A required provider cannot decline a factory at all.
+                    if *probe == FactoryProbe::Required
+                        || (ordered_probe
+                            && !matches!(error, nxrt_ep_api::EpError::NoEpForOp { .. }))
+                    {
+                        return Err(RuntimeError::kernel_creation_failed(
                             ep.name(),
-                            format!("capability was accepted but kernel creation failed: {error}"),
+                            scope,
+                            node_id,
+                            node,
+                            opset,
+                            error,
                         ));
                     }
                     issues.push(decline(format!("kernel creation failed: {error}")));
