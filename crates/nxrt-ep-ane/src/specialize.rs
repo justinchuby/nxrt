@@ -302,19 +302,43 @@ fn reshape(b: &Builder, x: &Tensor, dims: &[usize]) -> Result<Tensor> {
         }
     })
 }
-fn embed(b: &Builder, dims: &[usize], data: impl Iterator<Item = f32>) -> Result<Tensor> {
+// Collect directly into the immutable allocation retained by the MIL graph.
+// Cap consumption even when a view supplies an iterator without an exact size.
+fn packed_bytes(dims: &[usize], data: impl Iterator<Item = f32>) -> Result<std::sync::Arc<[u8]>> {
     let elements = nxrt_ir::checked_numel(dims).ok_or("ANE weight size overflow")?;
-    let mut packed = Vec::new();
-    packed.try_reserve_exact(elements)?;
-    packed.extend(data.map(f16::from_f32));
-    let data = packed;
-    if data.iter().any(|x| !x.is_finite()) {
+    let len = elements
+        .checked_mul(2)
+        .filter(|&n| n <= isize::MAX as usize / 2)
+        .ok_or("ANE weight byte size overflow")?;
+    let (min, max) = data.size_hint();
+    if min > elements || max.is_some_and(|n| n < elements) {
+        return Err(format!("weight {dims:?} requires {elements} elements").into());
+    }
+    let mut allocation = std::sync::Arc::<[u8]>::new_uninit_slice(len);
+    let dst = std::sync::Arc::get_mut(&mut allocation).expect("fresh weight allocation");
+    let mut it = data;
+    let mut written = 0;
+    for (lane, value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(&mut it) {
+        let [lo, hi] = f16::from_f32(value).to_le_bytes();
+        lane[0].write(lo);
+        lane[1].write(hi);
+        written += 1;
+    }
+    if written != elements || it.next().is_some() {
+        return Err(format!("weight {dims:?} requires {elements} elements").into());
+    }
+    // SAFETY: every two-byte lane was initialized and len is exactly 2 * elements.
+    let bytes = unsafe { allocation.assume_init() };
+    if !projection::finite_fp16(&bytes) {
         return Err(format!("weight {dims:?} outside finite FP16 range").into());
     }
-    Ok(lower::source(
+    Ok(bytes)
+}
+fn embed(b: &Builder, dims: &[usize], data: impl Iterator<Item = f32>) -> Result<Tensor> {
+    Ok(lower::shared_source(
         b,
         if dims.is_empty() { &[1] } else { dims },
-        Some(bytemuck::cast_slice(&data)),
+        Some(packed_bytes(dims, data)?),
     )?)
 }
 fn scalar(b: &Builder, x: f32) -> Result<Tensor> {
