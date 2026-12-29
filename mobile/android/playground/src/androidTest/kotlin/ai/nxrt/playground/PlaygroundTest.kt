@@ -130,6 +130,17 @@ class PlaygroundTest {
         removeExample("Download TinyStories")
     }
 
+    @Test fun recoveredSpeech() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("recovery") == "offline")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = context.noBackupFilesDir.listFiles()!!.single { it.name.startsWith("ModelLab-") }
+        val descriptor = context.assets.open("nemo.json").bufferedReader().use { it.readText() }
+        check(File(root, "hub.json").readText() == descriptor)
+        check(File(root, "recovery-test").readText() == InstrumentationRegistry.getArguments().getString("recoveryId"))
+        ui.onNodeWithText("Models").performClick()
+        transcribeAndRemove()
+    }
+
     @Test fun speech() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()
@@ -139,6 +150,10 @@ class PlaygroundTest {
         }
         assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
         ui.onNodeWithText("Download NeMo").performScrollTo().performClick()
+        transcribeAndRemove()
+    }
+
+    private fun transcribeAndRemove() {
         waitForText("Transcribe sample", 90000)
         ui.onNodeWithText("Transcribe sample").performScrollTo().performClick()
         waitForText("where is my brother now", 45000)

@@ -192,8 +192,25 @@ extension PlaygroundUITests {
     }
     if !download.isHittable { app.swipeUp() }
     download.tap()
+    #if TEST_HUB_RECOVERY
+    // check-recovery.py terminates the app after observing a real partial.
+    guard app.wait(for: .notRunning, timeout: 60) else { return XCTFail("Missed interruption") }
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let resume = app.buttons["Resume download"]
+    XCTAssertTrue(resume.waitForExistence(timeout: 10), app.debugDescription)
+    XCTAssertFalse(app.buttons["Inspect model"].exists)
+    resume.tap()
+    #endif
     let sample = app.buttons["Transcribe sample"]
     XCTAssertTrue(sample.waitForExistence(timeout: 90), app.debugDescription)
+    #if TEST_HUB_RECOVERY
+    app.terminate()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    XCTAssertTrue(sample.waitForExistence(timeout: 10), app.debugDescription)
+    XCTAssertFalse(resume.exists)
+    #endif
     if !sample.isHittable { app.swipeUp() }
     sample.tap()
     let transcript = app.staticTexts["transcript"]
