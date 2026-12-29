@@ -57,25 +57,6 @@ impl<'a> RegionBinding<'a> {
     }
 }
 
-/// View both sets in backing lookup order. Local loans already carry
-/// the executor's port names. Projected ports keep their source names
-/// on the original binding, including on failure and unwind.
-fn ports<'a>(
-    bindings: &'a [DeviceIoBinding],
-    regional: &'a [RegionBinding<'_>],
-) -> impl Iterator<Item = (&'a DeviceIoBinding, &'a str, Option<&'a str>)> {
-    bindings
-        .iter()
-        .map(|b| (b, b.input_name(), b.output_name()))
-        .chain(regional.iter().map(|p| {
-            (
-                &*p.binding,
-                p.input.as_deref().unwrap_or_default(),
-                p.output.as_deref(),
-            )
-        }))
-}
-
 /// Dense interior edges borrowed for one region. Public bindings keep their
 /// own validation registrations. These buffers complete with the executor.
 pub enum RegionBuffer<'a> {
@@ -2429,9 +2410,6 @@ impl Executor {
         geometry: PortGeometry,
         direct_tails: Option<&KvTails>,
     ) -> Result<()> {
-        for (binding, _, _) in ports(bindings, regional) {
-            binding.require_usable()?;
-        }
         let local = bindings.iter_mut().enumerate().map(|(index, binding)| {
             (
                 binding,
@@ -2446,7 +2424,10 @@ impl Executor {
                 p.compact_history,
             )
         });
+        let mut has_logical = false;
+        let mut has_physical = false;
         for (binding_index, (binding, names, tail)) in local.chain(mapped).enumerate() {
+            binding.require_usable()?;
             let ptr = binding.device_ptr_mut();
             let (input_name, output_name) =
                 names.unwrap_or_else(|| (binding.input_name(), binding.output_name()));
@@ -2501,6 +2482,9 @@ impl Executor {
                         &mut value.shape,
                     )?;
                 } else {
+                    let logical = binding.exposes_logical_input_shape();
+                    has_logical |= logical;
+                    has_physical |= !logical;
                     value.shape.clear();
                     value.shape.extend_from_slice(binding.kernel_input_shape());
                 }
@@ -2519,56 +2503,59 @@ impl Executor {
                 value.accepts_subshape = binding.logical_shape() != physical_shape;
             }
         }
-        // If this run mixes logical-exposing and capacity-exposing device input
-        // bindings that share a non-batch symbolic dimension (e.g., an input-only
-        // binding and an output-aliasing binding sharing `past_tokens`), align the
-        // capacity-exposing peers to their logical shape so `bind_symbols` does
-        // not fail with `SymbolConflict`.
-        if geometry == PortGeometry::Current
-            && ports(bindings, regional)
-                .any(|(b, _, _)| b.binds_input() && b.exposes_logical_input_shape())
-            && ports(bindings, regional)
-                .any(|(b, _, _)| b.binds_input() && !b.exposes_logical_input_shape())
-        {
-            let logical_symbols = &mut self.scratch_logical_symbols;
-            logical_symbols.clear();
-            for (binding, input, _) in ports(bindings, regional) {
-                if !binding.binds_input() || !binding.exposes_logical_input_shape() {
-                    continue;
-                }
-                if let Some(&vid) = self.input_ports.index.get(input)
-                    && let Some(Some(shape)) = self.value_shapes.get(&vid)
-                {
-                    for dim in shape.iter().skip(1) {
-                        if let Dim::Symbolic(sym) = dim {
-                            logical_symbols.insert(*sym);
-                        }
-                    }
-                }
-            }
-            if !logical_symbols.is_empty() {
-                for (binding, input, _) in ports(bindings, regional) {
-                    if !binding.binds_input() || binding.exposes_logical_input_shape() {
-                        continue;
-                    }
-                    if let Some(&vid) = self.input_ports.index.get(input)
-                        && !self
-                            .input_binding_shape_policies
-                            .get(&vid)
-                            .is_some_and(|p| p.requires_physical_capacity)
-                        && let Some(Some(shape)) = self.value_shapes.get(&vid)
-                        && shape.iter().skip(1).any(|dim| {
-                            matches!(dim, Dim::Symbolic(sym) if logical_symbols.contains(sym))
-                        })
-                        && let Some(value) = external.inputs.get_mut(&vid)
-                    {
-                        value.shape.clear();
-                        value.shape.extend_from_slice(binding.logical_shape());
+        if has_logical && has_physical {
+            self.align_shared_input_extents(external, bindings, regional);
+        }
+        Ok(())
+    }
+
+    /// A capacity input sharing a non-batch symbol with a logical input must
+    /// bind the same extent unless its consumer requires physical capacity.
+    fn align_shared_input_extents(
+        &mut self,
+        external: &mut ExternalBindings<'_>,
+        bindings: &[DeviceIoBinding],
+        regional: &[RegionBinding<'_>],
+    ) {
+        // The reusable table may still have geometry from a previous call.
+        // Only this call's device inputs have a live binding index.
+        let source = |value: &ExternalValue| match value.backing_source? {
+            RunBackingSource::DeviceBinding(index) => device_binding_at(bindings, regional, index),
+            _ => None,
+        };
+        let symbols = &mut self.scratch_logical_symbols;
+        symbols.clear();
+        for (id, value) in &external.inputs {
+            if source(value).is_some_and(DeviceIoBinding::exposes_logical_input_shape)
+                && let Some(Some(shape)) = self.value_shapes.get(id)
+            {
+                for dim in shape.iter().skip(1) {
+                    if let Dim::Symbolic(sym) = dim {
+                        symbols.insert(*sym);
                     }
                 }
             }
         }
-        Ok(())
+        if symbols.is_empty() {
+            return;
+        }
+        for (id, value) in &mut external.inputs {
+            if let Some(binding) = source(value)
+                && !binding.exposes_logical_input_shape()
+                && !self
+                    .input_binding_shape_policies
+                    .get(id)
+                    .is_some_and(|p| p.requires_physical_capacity)
+                && let Some(Some(shape)) = self.value_shapes.get(id)
+                && shape
+                    .iter()
+                    .skip(1)
+                    .any(|dim| matches!(dim, Dim::Symbolic(sym) if symbols.contains(sym)))
+            {
+                value.shape.clear();
+                value.shape.extend_from_slice(binding.logical_shape());
+            }
+        }
     }
 }
 
