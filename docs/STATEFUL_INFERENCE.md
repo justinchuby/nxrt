@@ -14,6 +14,7 @@ It takes one command and creates its own model.
 | Standard ONNX Attention with separate K and V inputs | [Read a paged history](#read-a-paged-history-from-onnx-attention) and check which execution path ran |
 | ONNX Attention with past and present ports | [Append and reuse the result](#append-through-onnx-attention-and-reuse-the-result) even with intermediate `Identity` nodes |
 | A fixed KV bank updated by position | [Check the required rows before import](#initialize-or-restore-a-fixed-kv-bank) and share it with an append session |
+| A move to another session with limited memory | [Set a Host memory limit](#move-state-with-a-host-memory-limit) and retry from the original version |
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 | A package with private state inside one Python call | [Load a directory or archive](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
@@ -609,6 +610,62 @@ overflow where only one of the two tensors declares the update length.
 bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=bank_admission_ --test_output=all
+```
+
+## Move state with a Host memory limit
+
+If two sessions can use the same owner, pass the existing value directly.
+If you need different storage, first check that both models assign the
+same meaning to the state. The receiver can then negotiate a lossless
+transfer. For one graph input, use the destination session and a pinned
+source value. In this example `headroom` is a `u64` count of additional
+Host bytes you can afford while keeping the source live.
+
+```rust
+let allocator = nxrt_session::HostTensorAllocator::standalone();
+let input = destination.shared_state_input("bank")?;
+let next = match input.plan_migration(&bank)? {
+    None => bank.clone(), // already shared
+    Some(mut plan) => {
+        let cost = plan.bind_host_footprint()?;
+        anyhow::ensure!(cost.peak_bytes() <= u128::from(headroom), "insufficient headroom");
+        plan.stage(&allocator)?
+    }
+};
+input.validate(&next)?;
+```
+
+For a managed workflow, use one plan for the entire committed turn.
+Limit the **logical bytes copied** and the **peak additional Host payload**
+separately. Use `plan_resume` for a compatible package resume or
+`plan_migration` for an explicit handoff to a component with required slots.
+
+```rust
+consumer.plan_migration(&mut state, max_copy_bytes)?
+    .with_host_peak_limit(headroom)?
+    .install()?;
+```
+
+The [two-slot example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+starts with both limits set to 72 bytes, enough to copy two 32-byte
+histories and an 8-byte tensor. If the second import
+now needs 32 bytes of scratch, the call fails before importing that slot.
+The first private copy is released. The source stays at the original turn.
+If 104 bytes are available, build a fresh plan and retry with
+`with_host_peak_limit(104)`. Keep the copy limit at 72.
+
+`host_footprint()` only reports a forecast. The bounded calls recheck
+retained storage and temporary scratch before each import. They do not
+reserve memory. Allow separately for allocator overhead and the next
+forward pass. If a store cannot forecast its cost, use a different store
+or omit the peak limit and manage physical memory yourself.
+
+Run the rollback and retry example on Native CPU. Expect one pass.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=migration_rechecks_scratch_between_serial_imports --test_output=all
 ```
 
 ## Share one history across query head counts

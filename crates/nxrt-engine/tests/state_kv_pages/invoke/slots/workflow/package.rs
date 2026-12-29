@@ -23,8 +23,24 @@ struct ChangingStore {
     pool: PagedKvStore,
     block_rows: AtomicUsize,
     grown: AtomicBool,
+    grow_after_forecast: AtomicBool,
+    extra_scratch_after_import: u64,
     forecasts: AtomicUsize,
     imports: AtomicUsize,
+}
+
+impl ChangingStore {
+    fn new(pool: PagedKvStore) -> Self {
+        Self {
+            pool,
+            block_rows: 1.into(),
+            grown: false.into(),
+            grow_after_forecast: false.into(),
+            extra_scratch_after_import: 0,
+            forecasts: 0.into(),
+            imports: 0.into(),
+        }
+    }
 }
 
 impl KvRowStore for ChangingStore {
@@ -36,6 +52,12 @@ impl KvRowStore for ChangingStore {
         let mut cost = self.pool.import_footprint(h)?;
         if self.grown.load(Ordering::Relaxed) {
             cost.retained_bytes += 32;
+        }
+        if self.grow_after_forecast.swap(false, Ordering::Relaxed) {
+            self.grown.store(true, Ordering::Relaxed);
+        }
+        if self.imports.load(Ordering::Relaxed) > 0 {
+            cost.scratch_bytes += self.extra_scratch_after_import;
         }
         Ok(cost)
     }
@@ -506,6 +528,70 @@ fn migration_charges_foreign_slots_and_carries_before_reading_pages() -> anyhow:
         assert_eq!(
             state.export_kv(slot)?[1].to_vec_f32(),
             [5., 7., 6.5, 9., 9., 12., 11.5, 15.]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_rechecks_scratch_between_serial_imports() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("stages");
+    with_consumer(&root)?;
+    let mut producer = ManagedWorkflow::open_package(&root, None, options(Arc::default())?)?;
+    let mut state = producer.start(&[])?;
+    producer.run_tensors(&mut state, inputs(1.)?)?;
+    let mut control = producer.fork(&state)?;
+    let store = Arc::new(ChangingStore {
+        block_rows: 0.into(),
+        extra_scratch_after_import: 32,
+        ..ChangingStore::new(pool(8)?)
+    });
+    let mut opts = options(Arc::default())?;
+    for name in ["left", "right"] {
+        opts.owners.insert(
+            name.into(),
+            KvOwner::with_store(16.try_into()?, store.clone()).into(),
+        );
+    }
+    let mut consumer = ManagedWorkflow::open_package(&root, Some("next"), opts)?;
+    // Two 32-byte histories and an 8-byte tensor. Dense sources lend the pair.
+    let plan = consumer.plan_migration(&mut state, 72)?;
+    assert_eq!(plan.host_footprint()?.peak_bytes(), 72);
+    let err = plan
+        .with_host_peak_limit(71)
+        .err()
+        .expect("too little headroom");
+    assert!(err.to_string().contains("72 peak Host bytes"), "{err:#}");
+    assert_eq!(store.imports.load(Ordering::Relaxed), 0);
+
+    let err = consumer
+        .plan_migration(&mut state, 72)?
+        .with_host_peak_limit(72)?
+        .install()
+        .unwrap_err();
+    let reason = format!("{err:#}");
+    assert!(
+        reason.contains("slot \"right\"") && reason.contains("replan"),
+        "{reason}"
+    );
+    assert_eq!(store.imports.load(Ordering::Relaxed), 1);
+    assert_eq!(store.pool.live_page_counts()?, (0, 0));
+    assert_eq!(state.turn(), 1);
+    let expected = producer.run_tensors(&mut control, inputs(2.)?)?;
+    consumer
+        .plan_migration(&mut state, 72)?
+        .with_host_peak_limit(104)?
+        .install()?;
+    let actual = consumer.run_tensors(&mut state, inputs(2.)?)?;
+    assert_eq!(
+        actual["average"].to_vec_f32()?,
+        expected["average"].to_vec_f32()?
+    );
+    for id in ["left", "right"] {
+        assert_eq!(
+            state.export_kv(id)?[1].to_vec_f32(),
+            control.export_kv(id)?[1].to_vec_f32()
         );
     }
     Ok(())

@@ -106,6 +106,7 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
         rows: AtomicBool,
         blocks: AtomicBool,
         exact: AtomicBool,
+        withdraw_on_export: Arc<StoreCounts>,
     }
 
     impl KvRowStore for Switch {
@@ -128,7 +129,7 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
             true
         }
         fn check_exact_import(&self, h: KvHistory) -> Result<KvImport, SessionError> {
-            if !self.exact.load(Ordering::Relaxed) {
+            if !self.exact.load(Ordering::Relaxed) || self.withdraw_on_export.exported_bytes() > 0 {
                 return Err(SessionError::UnsupportedExecutionState {
                     reason: "exact import withdrawn, retry with a lossless store".into(),
                 });
@@ -159,6 +160,7 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
         rows: AtomicBool::new(true),
         blocks: AtomicBool::new(true),
         exact: AtomicBool::new(true),
+        withdraw_on_export: StoreCounts::chunks(),
     });
     let dest = KvOwner::with_store(8.try_into()?, store.clone());
     let target = bank(None, dest, false)?.shared_state_input("bank")?;
@@ -223,6 +225,25 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
     store.exact.store(true, Ordering::Relaxed);
     let restored = target.read_kv_rows(h, &allocator, &mut wire.as_slice())?;
     target.validate(&restored)?;
+    drop(restored);
+
+    // A live export can change the receiver's guarantee just like file I/O.
+    let observed =
+        KvOwner::with_store(8.try_into()?, store.withdraw_on_export.observe(pages(4)?.0));
+    let pin = bank(None, observed, false)?.initial("bank", data(8, 0)?)?;
+    let transfer = target.plan_migration(&pin)?.unwrap();
+    assert_eq!(
+        transfer.kv_transfer(),
+        Some(KvTransfer::Import(KvImport::Pair))
+    );
+    let err = transfer
+        .stage(&allocator)
+        .err()
+        .expect("withdrawn after export");
+    assert!(err.to_string().contains("exact import withdrawn"), "{err}");
+    assert_eq!(store.withdraw_on_export.exported_bytes(), 192);
+    assert_eq!(store.pool.live_page_counts()?, (0, 0));
+    assert_eq!(pin.export()?[0].to_vec_f32()[3], 3.);
     Ok(())
 }
 

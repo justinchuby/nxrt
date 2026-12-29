@@ -2779,7 +2779,7 @@ requires the caller to verify model semantics. No branch permission can be
 gained by changing storage.
 
 ```rust,ignore
-let plan = consumer.plan_migration(&mut state, max_host_bytes)?;
+let plan = consumer.plan_migration(&mut state, max_copy_bytes)?;
 for entry in plan.slot_group_transfers() {
     let (group, usage) = entry?;
     println!("{group} shares {} B and copies {} B", usage.shared_bytes, usage.host_copy_bytes);
@@ -2787,10 +2787,14 @@ for entry in plan.slot_group_transfers() {
 for (slot, bytes) in plan.migrated_slots() {
     println!("{slot} changes owners ({bytes} payload bytes)");
 }
-plan.install()?;
+plan.with_host_peak_limit(headroom_bytes)?.install()?;
 ```
 
-For a physical forecast, use the same plan before installation.
+Use `max_copy_bytes` to limit the logical transfer. The optional
+`with_host_peak_limit` step checks additional destination storage plus
+scratch. This works for `plan_resume` and `plan_checkpoint_fork` too.
+See the [two-slot retry example](../STATEFUL_INFERENCE.md#move-state-with-a-host-memory-limit).
+For a physical forecast, inspect the plan before installation.
 
 ```rust,ignore
 for entry in plan.slot_group_estimates() {
@@ -2968,6 +2972,19 @@ copy rate and `execution_host_bytes`. Budget for unpriced writes, future
 growth, allocator overhead and execution workspace there. Leave storage
 and scratch for the transfer itself to `WorkflowHandoff::host_footprint`.
 The same query on `StateMigration` prices a single bare graph value.
+
+An estimate alone leaves installation policy to the caller. To enforce
+the estimate on one value, call `StateMigration::bind_host_footprint`,
+compare its peak with available headroom and stage the same plan.
+Quoted placement, quoted session moves, bounded handoffs and bounded
+pin restores apply this check automatically. During preflight they
+retain each slot's contribution to the aggregate. Before each KV
+transfer the current retained and scratch costs must each fit that
+slot's contribution, even if another slot became cheaper. The full-pair
+path checks again after calling the source exporter. If costs grow or
+exact import becomes unavailable, discard the private candidate and
+replan from the source. A forecast grants no allocation lease. Stores
+remain responsible for enforcing their offers during import.
 
 - `copy_bytes` drives conversion time. It counts only logical payloads.
 - `retained_bytes` covers migrated slots, tensor carries and retained outputs
