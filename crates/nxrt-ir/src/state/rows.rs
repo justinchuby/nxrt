@@ -112,20 +112,37 @@ pub struct KvRowRegion {
     dynamic: bool,
 }
 
-/// Readers of one version may share forwarders and length expressions.
-fn reader_helpers(g: &Graph, contexts: &[ValueId]) -> Vec<NodeId> {
+/// The logical successor keeps the public IDs. For coverage we need the
+/// actual writer, plus any shared Identity and length nodes exactly once.
+fn row_helpers(
+    g: &Graph,
+    contexts: &[ValueId],
+    successor: Option<KvSource>,
+) -> (Vec<NodeId>, Option<KvSource>) {
     let mut seen = HashSet::new();
     let mut nodes = Vec::new();
+    let mut visit = |id| {
+        if seen.insert(id) {
+            nodes.push(id);
+        }
+    };
     for &output in contexts {
         if let Some(id) = g.value(output).producer() {
-            recognize::reader_helpers(g, g.node(id), |helper| {
-                if seen.insert(helper) {
-                    nodes.push(helper);
-                }
-            });
+            recognize::reader_helpers(g, g.node(id), &mut visit);
         }
     }
-    nodes
+    let writer = successor.map(|source| match source {
+        KvSource::Tensors(pair) => {
+            let written = recognize::history_pair(g, pair, &mut visit);
+            // Fused Attention already accounted for its past inputs above.
+            if let Some((_, past, _, _)) = recognize::paired_write(g, written) {
+                recognize::history_pair(g, past, &mut visit);
+            }
+            KvSource::Tensors(written)
+        }
+        native => native,
+    });
+    (nodes, writer)
 }
 
 impl KvRowRegion {
@@ -184,7 +201,7 @@ impl KvRowRegion {
         };
         if constants.len() != g.initializers().len() {
             // Count only constants consumed by the proven length expression.
-            for id in reader_helpers(g, outputs) {
+            for id in row_helpers(g, outputs, None).0 {
                 constants.extend(
                     g.node(id)
                         .inputs()
@@ -408,13 +425,13 @@ impl KvRowRegion {
             });
         }
         // No other computation, captures, extra inputs or observable results.
-        let append_nodes = match successor {
+        let (helpers, writer) = row_helpers(g, &outputs[..readers], successor);
+        let append_nodes = match writer {
             None => 0,
             Some(KvSource::Native(_)) => 1,
             Some(KvSource::Tensors([k, v])) if g.value(k).producer() == g.value(v).producer() => 0,
             Some(KvSource::Tensors(_)) => 2,
         };
-        let helpers = reader_helpers(g, &outputs[..readers]);
         let reductions = queries
             .iter()
             .filter(|reader| reader.log_normalizer)

@@ -475,3 +475,155 @@ fn causal_fused_chunk_uses_step_alignment_and_keeps_its_parent() -> anyhow::Resu
 mod extents;
 #[path = "paired/replacements.rs"]
 mod replacements;
+
+fn expose(g: &mut Graph, b: &mut TensorKvBinding<'_>, lane: usize, name: &str) {
+    let field = &mut b.present.as_mut().unwrap().1[lane];
+    let shape = g.value(*field).tensor_shape().unwrap().clone();
+    let alias = g.create_named_value(name, DataType::Float32, shape);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(*field)],
+        vec![alias],
+    ));
+    let mut ports = g.outputs().to_vec();
+    *ports.iter_mut().find(|p| **p == *field).unwrap() = alias;
+    g.set_outputs(ports);
+    *field = alias;
+}
+
+#[test]
+fn public_history_preserves_internal_reads_across_exports() -> anyhow::Result<()> {
+    use nxrt_ir::state::{KvBinding, KvRowRegion, recognize_kv};
+    for concat in [false, true] {
+        let counts = StoreCounts::chunks();
+        let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?));
+        let (mut g, mut b) = fused(owner, false);
+        let y = g.outputs()[1];
+        let attention = g.value(y).producer().unwrap();
+        let raw = b.present.unwrap().1;
+        if concat {
+            let q = g.inputs()[1];
+            g.set_node_outputs(attention, vec![Some(y)]);
+            g.set_node_inputs(attention, vec![Some(q), Some(raw[0]), Some(raw[1])]);
+            for (lane, &written) in raw.iter().enumerate() {
+                let mut n = Node::new(
+                    NodeId(0),
+                    "Concat",
+                    vec![Some(b.past[lane]), Some(g.inputs()[3 + lane])],
+                    vec![written],
+                );
+                n.attributes
+                    .insert("axis".into(), nxrt_ir::Attribute::Int(2));
+                g.insert_node(n);
+            }
+        }
+        let proof = |b: &TensorKvBinding<'_>| KvBinding {
+            past: b.past,
+            present: Some(b.present.unwrap().1),
+            capacity: 8.try_into().unwrap(),
+        };
+        let direct = recognize_kv(&g, &[proof(&b)]).unwrap();
+        expose(&mut g, &mut b, 1, "value_alias");
+        expose(&mut g, &mut b, 1, "present_value");
+        expose(&mut g, &mut b, 0, "present_key");
+        let pair = b.present.unwrap().1;
+        if concat {
+            // Read the private rows but compute full lengths from the public
+            // value. The past key takes a separate Identity into Concat.
+            let concat_key = g.value(raw[0]).producer().unwrap();
+            extents::forward(&mut g, concat_key, 0, "old_key");
+            let len = g.create_named_value("length", DataType::Int64, static_shape([1]));
+            let mut shape = Node::new(NodeId(0), "Shape", vec![Some(pair[1])], vec![len]);
+            shape
+                .attributes
+                .insert("start".into(), nxrt_ir::Attribute::Int(2));
+            shape
+                .attributes
+                .insert("end".into(), nxrt_ir::Attribute::Int(3));
+            g.insert_node(shape);
+            let q = g.inputs()[1];
+            g.set_node_inputs(
+                attention,
+                vec![
+                    Some(q),
+                    Some(raw[0]),
+                    Some(raw[1]),
+                    None,
+                    None,
+                    None,
+                    Some(len),
+                ],
+            );
+        }
+        g.set_outputs(vec![y, pair[0], pair[1]]);
+        let region = KvRowRegion::probe(&g, proof(&b)).expect("one logical append and reader");
+        assert_eq!(region.plan().operations(), direct.operations());
+        assert_eq!(region.nodes().len(), g.num_nodes());
+        region
+            .plan()
+            .validate_feedback(&[("x", "present_key"), ("z", "present_value")])
+            .unwrap();
+        assert!(
+            region
+                .plan()
+                .validate_feedback(&[("x", "present_value"), ("z", "present_key")])
+                .is_err()
+        );
+        // Bind the serialized graph in reversed K,V order with y in between.
+        g.set_outputs(vec![pair[1], y, pair[0]]);
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g))?;
+        let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+        b.past = [graph.inputs()[2], graph.inputs()[0]];
+        b.present = Some(("updated", [graph.outputs()[2], graph.outputs()[0]]));
+        let mut session = open(graph, b)?;
+        assert!(session.row_provider().is_some());
+        let q = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?;
+        let v = Tensor::from_f32(&q.shape, &[2., 4.])?;
+        let prior = session.initial("bank", [q.clone(), v])?;
+        let out = session.invoke(&[("q", &q), ("k", &q), ("v", &q)], &[("bank", &prior)])?;
+        assert_eq!(out.tensor("y")?.to_vec_f32(), [1., 2.]);
+        assert_eq!(prior.history()?.length, 1);
+        let next = out.state("updated")?;
+        assert_eq!(next.history()?.length, 2);
+        assert_eq!(counts.calls(), (1, 0, 1));
+        assert!(!session.has_tensor_projection());
+        assert_eq!(next.export()?[1].to_vec_f32(), [2., 4., 0., 0.]);
+    }
+    Ok(())
+}
+
+#[test]
+fn public_history_keeps_extra_outputs_and_rejects_false_updates() -> anyhow::Result<()> {
+    let (mut g, mut b) = fused(KvOwner::with_store(8.try_into()?, Arc::new(pool(8)?)), true);
+    expose(&mut g, &mut b, 0, "export_k");
+    expose(&mut g, &mut b, 1, "export_v");
+    let pair = b.present.unwrap().1;
+    let mut swapped = b.clone();
+    swapped.present.as_mut().unwrap().1.swap(0, 1);
+    assert!(open(g.clone(), swapped).is_err());
+    let mut malformed = g.clone();
+    malformed
+        .value_mut(pair[0])
+        .set_shape(static_shape([1, 1, 99, 2]));
+    assert!(open(malformed, b.clone()).is_err());
+    let mut old = g.clone();
+    // Same symbols on both sides make this a well-typed pass-through.
+    for (id, past) in pair.into_iter().zip(b.past) {
+        let shape = old.value(past).tensor_shape().unwrap().clone();
+        old.value_mut(id).set_shape(shape);
+        old.replace_input(old.value(id).producer().unwrap(), 0, Some(past));
+    }
+    assert!(open(old, b.clone()).is_err());
+    let mut session = open(g, b)?;
+    assert!(session.row_provider().is_none());
+    let empty = session.empty("bank")?;
+    let k = Tensor::from_f32(&[1, 1, 1, 2], &[2., 4.])?;
+    let v = Tensor::from_f32(&k.shape, &[3., 5.])?;
+    let out = session.invoke(&[("q", &k), ("k", &k), ("v", &v)], &[("bank", &empty)])?;
+    assert_eq!(out.tensor("tap")?.to_vec_f32(), [2., 4.]);
+    let [key, value] = out.state("updated")?.export()?;
+    assert_eq!(key.to_vec_f32(), [2., 4.]);
+    assert_eq!(value.to_vec_f32(), [3., 5.]);
+    Ok(())
+}

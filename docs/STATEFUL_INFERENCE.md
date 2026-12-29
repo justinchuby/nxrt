@@ -462,9 +462,48 @@ would give `[0, 0]`. You can also reuse `prior` to try another second row.
 
 | What you see | What to check |
 | --- | --- |
-| Session creation fails | Check the public port order. Every forwarded history field needs a standard `Identity` with matching FP32 shape and symbols. Keep the actual present outputs directly bound. |
+| Session creation fails | Check the public port order. Each forwarded field needs a standard `Identity` with matching FP32 shape and symbols. Both present fields must come from a proven update of this bank. |
 | `row_provider().is_some()` and `has_tensor_projection()` stays false | This example ran on pages. Keep passing the returned state directly. |
 | The graph also returns a copy of V | The `identity_tap_remains_an_observable_tensor` test retrieves that output with `out.tensor("values")?`. The session preserves it through tensor execution. Remove that output at export if you only need the context. |
+
+#### Bind a model that renames its present outputs
+
+Some exporters keep the new K and V inside the graph for Attention and
+add `Identity` nodes to give the outputs different names. Use the same
+`TensorKvBinding` as above. Resolve **the public outputs** in K, V order.
+There is no extra cache to initialize.
+
+```text
+x, k → Concat → K′ ─┬→ Identity ────────────→ present_key   (output 2)
+                    └───┐
+q ──────────────────────┼→ Attention ───────→ y             (output 1)
+                    ┌───┘
+z, v → Concat → V′ ─┴→ Identity → Identity ─→ present_value (output 0)
+```
+
+Here `present` is `Some(("updated", [graph.outputs()[2], graph.outputs()[0]]))`.
+For a fully valid single lane, `Shape(present_value, start=2, end=3)`
+can supply the seventh Attention input even when the reader takes V′
+directly. The two names refer to the same rows. Feeding both old inputs
+straight through `Identity` does not create an update. Use `present: None`
+for a read-only history.
+
+Run the [public output examples](../crates/nxrt-engine/tests/state_kv_pages/invoke/paired.rs)
+from the repository root.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=public_history_ --test_output=all
+```
+
+Expect three passes. The append example reads one existing row and
+appends one zero row. Both fused Attention and paired Concat return
+`[1, 2]` with zero history exports before the explicit export check.
+The second example keeps an extra key output accessible as a tensor.
+The [indexed example](../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
+overwrites row 3 of an eight-row bank. With two rows per page, it copies
+one page and shares the other three with the old version.
 
 ## Share one history across query head counts
 

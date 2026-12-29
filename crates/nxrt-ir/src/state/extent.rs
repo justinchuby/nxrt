@@ -8,7 +8,14 @@ use crate::{WeightRef, try_resolve_axis};
 /// field proves those axes for this version, never its sibling's width.
 pub(super) fn history_field(g: &Graph, source: ValueId, state: KvSource) -> bool {
     match state {
-        KvSource::Tensors(pair) => pair.contains(&source),
+        KvSource::Tensors(pair) => {
+            pair.contains(&source)
+                || recognize::history_pair(g, pair, |_| {}).contains(&recognize::history_origin(
+                    g,
+                    source,
+                    |_| {},
+                ))
+        }
         // Native admission independently validates both KVRead results.
         KvSource::Native(id) => g.value(source).producer().is_some_and(|producer| {
             let read = g.node(producer);

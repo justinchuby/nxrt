@@ -20,8 +20,10 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
         return None;
     }
     require_scope(g).ok()?;
+    let order = g.topological_order().ok()?;
     let mut versions = Versions::default();
     let mut ports = HashSet::new();
+    let mut successors = Vec::new();
     for &KvBinding {
         past,
         present,
@@ -39,7 +41,17 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
         {
             return None;
         }
-        if present.is_none() {
+        if let Some(public) = present {
+            let written = history_pair(g, public, |_| {});
+            // A forwarded import is not a write, even when another branch
+            // appends to that same history.
+            if written.iter().any(|&id| g.value(id).is_graph_input())
+                || (written != public && versions.exports.insert(written, public).is_some())
+            {
+                return None;
+            }
+            successors.push((past, written));
+        } else {
             versions.read_only.insert(past, false);
         }
         versions.roots.insert(past, past);
@@ -48,12 +60,9 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             capacity: capacity.get(),
         });
     }
-    // Two layers can have identical shapes. Validate the producer of each
-    // declared output against its own parent, independent of declaration order.
-    let order = g.topological_order().ok()?;
     // A masked read of the old bank may precede its first write. Establish
     // fixed bank lineage from the declared outputs before visiting readers.
-    for present in bindings.iter().filter_map(|b| b.present) {
+    for &(_, present) in &successors {
         if paired_write(g, present).is_some_and(|(_, _, _, write)| write.control().is_some()) {
             versions.resolve(g, present)?;
         }
@@ -83,7 +92,15 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             // Past-based ONNX aligns queries with the first step key.
             // Native attention aligns their *ends*. These agree for U=T.
             let aligned = alignment(g, query, k, KvAlignment::AfterPast)?;
-            let reader = attention(n, next, query, mask, output?, score, aligned)?;
+            let reader = attention(
+                n,
+                versions.public(next),
+                query,
+                mask,
+                output?,
+                score,
+                aligned,
+            )?;
             versions.update(past, [k, v], next, KvWrite::Append)?;
             versions.ops.push(reader);
             continue;
@@ -103,11 +120,19 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
                 None => alignment(g, query, k, KvAlignment::Start)?,
                 Some(id) if g.value(id).is_graph_input() => KvAlignment::External(id),
                 Some(_) => {
-                    let _ = full_lengths(g, n, state)?;
+                    full_lengths(g, n, state, |_| {})?;
                     KvAlignment::End
                 }
             };
-            attention(n, state, query, mask, output?, score, aligned)
+            attention(
+                n,
+                versions.public(state),
+                query,
+                mask,
+                output?,
+                score,
+                aligned,
+            )
         };
         let reader = if versions.indexed.contains(&state) {
             let Some(reader) = read() else { continue };
@@ -126,10 +151,8 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
     }
     // The public successor is an observable result in its own right. It
     // need not feed Attention in this invocation (e.g. a cache producer).
-    for binding in bindings {
-        if let Some(next) = binding.present
-            && (!versions.resolve(g, next)? || versions.roots[&next] != binding.past)
-        {
+    for (past, next) in successors {
+        if !versions.resolve(g, next)? || versions.roots[&next] != past {
             return None;
         }
     }
@@ -168,6 +191,9 @@ impl KvOp<KvSource> {
 #[derive(Default)]
 struct Versions {
     roots: HashMap<Pair, Pair>,
+    // Traverse the original writer IDs. Emit the caller's public pair for
+    // every definition and use of that version, including internal reads.
+    exports: HashMap<Pair, Pair>,
     // Membership forbids updates. The bit records a direct proven reader.
     read_only: HashMap<Pair, bool>,
     projected: HashSet<ValueId>,
@@ -176,6 +202,10 @@ struct Versions {
 }
 
 impl Versions {
+    fn public(&self, pair: Pair) -> Pair {
+        self.exports.get(&pair).copied().unwrap_or(pair)
+    }
+
     fn update(&mut self, past: Pair, step: Pair, next: Pair, write: KvWrite) -> Option<()> {
         if self.read_only.contains_key(&past) {
             return None;
@@ -189,9 +219,9 @@ impl Versions {
             self.indexed.extend([past, next]);
         }
         self.ops.push(KvOp::Update {
-            past: KvSource::Tensors(past),
+            past: KvSource::Tensors(self.public(past)),
             step,
-            next: KvSource::Tensors(next),
+            next: KvSource::Tensors(self.public(next)),
             write,
         });
         Some(())
@@ -207,6 +237,7 @@ impl Versions {
             let Some((_, past, step, write)) = paired_write(g, pair) else {
                 return Some(false);
             };
+            let past = history_pair(g, past, |_| {});
             chain.push((past, step, pair, write));
             pair = past;
         }
@@ -365,32 +396,39 @@ fn attention(
     })
 }
 
-// Follow only the history operands of a standard reader. An Identity
+// Follow only proven history edges, never the new rows. An Identity
 // cannot add a shape constraint that would be lost on the row path.
 // Recognition and partitioning both run after the DAG check.
-fn history_pair(g: &Graph, pair: Pair, mut visit: impl FnMut(NodeId)) -> Pair {
-    pair.map(|mut field| {
-        while let Some(id) = g.value(field).producer() {
-            let node = g.node(id);
-            let [Some(input)] = node.inputs() else { break };
-            let alias = g.value(field);
-            if node.op_type != "Identity"
-                || !standard_output(node, field)
-                || !node.attributes.is_empty()
-                || alias.is_graph_input()
-                || g.is_initializer(field)
-                || alias.tensor_dtype() != Some(DataType::Float32)
-                || g.value(*input).tensor_dtype() != alias.tensor_dtype()
-                || alias.tensor_shape().is_none()
-                || alias.tensor_shape() != g.value(*input).tensor_shape()
-            {
-                break;
-            }
-            visit(id);
-            field = *input;
+pub(super) fn history_pair(g: &Graph, pair: Pair, mut visit: impl FnMut(NodeId)) -> Pair {
+    pair.map(|field| history_origin(g, field, &mut visit))
+}
+
+pub(super) fn history_origin(
+    g: &Graph,
+    mut field: ValueId,
+    mut visit: impl FnMut(NodeId),
+) -> ValueId {
+    while let Some(id) = g.value(field).producer() {
+        let node = g.node(id);
+        let [Some(input)] = node.inputs() else { break };
+        let alias = g.value(field);
+        if node.op_type != "Identity"
+            || !standard_output(node, field)
+            || !node.attributes.is_empty()
+            || alias.is_graph_input()
+            || g.is_initializer(field)
+            || g.is_initializer(*input)
+            || alias.tensor_dtype() != Some(DataType::Float32)
+            || g.value(*input).tensor_dtype() != alias.tensor_dtype()
+            || alias.tensor_shape().is_none()
+            || alias.tensor_shape() != g.value(*input).tensor_shape()
+        {
+            break;
         }
-        field
-    })
+        visit(id);
+        field = *input;
+    }
+    field
 }
 
 /// Account for helpers of an already proven tensor reader. With fused
@@ -405,10 +443,8 @@ pub(super) fn reader_helpers(g: &Graph, n: &Node, mut visit: impl FnMut(NodeId))
         }
         Some([_, Some(k), Some(v), _, None, None, lengths]) => {
             let state = history_pair(g, [k, v], &mut visit);
-            if lengths.is_some()
-                && let Some(nodes) = full_lengths(g, n, state)
-            {
-                nodes.for_each(visit);
+            if lengths.is_some_and(|id| !g.value(id).is_graph_input()) {
+                let _ = full_lengths(g, n, state, visit);
             }
         }
         _ => {}
@@ -417,11 +453,11 @@ pub(super) fn reader_helpers(g: &Graph, n: &Node, mut visit: impl FnMut(NodeId))
 
 /// Only the full-length vector for this version proves end alignment.
 /// Binding enforces B across Q/K/V and L across K/V. Query length can differ.
-fn full_lengths(g: &Graph, n: &Node, state: Pair) -> Option<impl Iterator<Item = NodeId>> {
+fn full_lengths(g: &Graph, n: &Node, state: Pair, mut visit: impl FnMut(NodeId)) -> Option<()> {
     let [
         Some(query),
         Some(key),
-        Some(value),
+        Some(_),
         _,
         None,
         None,
@@ -434,7 +470,7 @@ fn full_lengths(g: &Graph, n: &Node, state: Pair) -> Option<impl Iterator<Item =
     if g.value(*lengths).tensor_shape()?.as_slice() != [batch] {
         return None;
     }
-    let field = |id| state.contains(&id) || [*key, *value].contains(&id);
+    let mut field = |id| state.contains(&history_origin(g, id, &mut visit));
     let (length, expansion) =
         if let Some(expand) = derived_producer(g, *lengths, "Expand", DataType::Int64) {
             let [Some(l), Some(b)] = g.node(expand).inputs() else {
@@ -457,11 +493,10 @@ fn full_lengths(g: &Graph, n: &Node, state: Pair) -> Option<impl Iterator<Item =
     if (length.start, length.end) != (2, 3) || !field(length.source) {
         return None;
     }
-    Some(
-        length.nodes().chain(
-            expansion
-                .into_iter()
-                .flat_map(|(target, expand)| target.nodes().chain([expand])),
-        ),
-    )
+    length.nodes().for_each(&mut visit);
+    if let Some((target, expand)) = expansion {
+        target.nodes().for_each(&mut visit);
+        visit(expand);
+    }
+    Some(())
 }
