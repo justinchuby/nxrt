@@ -138,7 +138,8 @@ From this directory, maintainers with the build prerequisites above and Python
 3.11+ can run `./stage-maven.sh` followed by `./check-maven.sh`. The first
 command publishes to `build/maven` only. Keep `build/symbols` separately for
 native crash analysis. The second copies the [consumer](consumer) to a clean
-directory and builds five R8-minified APKs with a debug signing key. It checks
+directory and builds five SDK variants plus an empty baseline. All six APKs
+use R8 minification and the same debug signing key. It checks
 the AAR and APK library inventory, ELF segments and ZIP alignment.
 For each variant it generates temporary JNI declarations from the compiled
 Kotlin classes with JDK 17, type-checks the C++ bridge with the build NDK,
@@ -148,6 +149,28 @@ and on top-level binding classes. JVM reference types that map to the same
 JNI type still need runtime tests. Set
 `ANDROID_SERIAL` to an arm64 test emulator to also install and run each APK.
 Repeat with both 4 KB and 16 KB images. Without a serial it skips installation.
+
+### Android release size
+
+Local arm64-v8a measurements for 0.1.0-dev.9 with AGP 8.10.1. The APK delta
+subtracts a 19,584-byte empty instrumentation APK with the same manifest.
+It includes the test code, tiny model fixtures, dependencies and aligned
+native library. The compressed AAR size describes the build dependency.
+Play Store downloads and installed storage can differ from both columns.
+
+| Maven suffix | AAR (bytes) | APK delta (bytes) | CI ceiling on delta |
+| --- | ---: | ---: | ---: |
+| core | 11,919,650 | 29,498,117 | 38 MiB |
+| hub | 12,093,401 | 29,849,392 | 38 MiB |
+| text | 12,586,849 | 31,074,357 | 38 MiB |
+| hub-text | 12,754,197 | 31,413,456 | 38 MiB |
+| genai | 27,836,168 | 68,837,547 | 84 MiB |
+
+The ceilings leave room for toolchain variance while catching an accidental
+generation dependency in a smaller variant. Run `./check-maven.sh` to refresh
+the measurements for your build.
+
+### Configure the app
 
 Give app developers the complete Maven directory. In the app's
 `settings.gradle.kts`, add this inside `dependencyResolutionManagement.repositories`

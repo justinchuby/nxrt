@@ -19,11 +19,18 @@ android {
     }
     flavorDimensions += "sdk"
     productFlavors {
+        create("empty") { dimension = "sdk" }
         create("genai") { dimension = "sdk" }
         create("core") { dimension = "sdk" }
         create("hub") { dimension = "sdk" }
         create("text") { dimension = "sdk" }
         create("hubText") { dimension = "sdk" }
+    }
+    listOf("core", "hub", "text", "hubText", "genai").forEach { variant ->
+        sourceSets[variant].apply {
+            java.srcDir("src/sdkChecks/kotlin")
+            assets.srcDir("src/sdkChecks/assets")
+        }
     }
     sourceSets["hub"].java.srcDir("src/hubChecks/kotlin")
     sourceSets["text"].java.srcDir("src/textChecks/kotlin")

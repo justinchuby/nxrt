@@ -4,6 +4,7 @@ import hashlib
 import io
 import sys
 import zipfile
+from pathlib import Path
 
 from android_elf import check_elf
 from android_jni import check_jni
@@ -31,9 +32,23 @@ def library(path, folder):
         return data
 
 
-variant, aar, apk = sys.argv[1:]
+variant, aar, apk, baseline = sys.argv[1:]
 data = library(aar, "jni")
 if data != library(apk, "lib"):
     sys.exit(f"{apk}: packaged JNI library differs from {aar}")
 check_elf(apk, data)
 print(f"{variant} JNI: {len(data)} bytes, SHA256 {hashlib.sha256(data).hexdigest()}")
+
+with zipfile.ZipFile(baseline) as empty:
+    if any(name.endswith(".so") or name.startswith("assets/") for name in empty.namelist()):
+        sys.exit(f"{baseline}: remove native libraries and model fixtures from the empty flavor")
+size = Path(apk).stat().st_size
+base = Path(baseline).stat().st_size
+delta = size - base
+print(f"{variant} AAR={Path(aar).stat().st_size} APK={size} empty={base} delta={delta} bytes")
+limit = 84 if variant == "genai" else 38
+if delta > limit * 1024 * 1024:
+    sys.exit(
+        f"{variant}: APK delta exceeds {limit} MiB. Check JNI size, dependencies "
+        "and bundled assets before revising the budget."
+    )
