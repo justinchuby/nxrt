@@ -315,6 +315,18 @@ fn write_mapped_checkpoint_with_positions(
     extra: &[(&str, &[usize], &[f32])],
     positions: Option<(&str, &[i64])>,
 ) {
+    write_checkpoint_storage(root, weights, config, source_name, extra, positions, false);
+}
+
+fn write_checkpoint_storage(
+    root: &Path,
+    weights: &Weights,
+    config: &Value,
+    source_name: impl Fn(&str) -> Option<String>,
+    extra: &[(&str, &[usize], &[f32])],
+    positions: Option<(&str, &[i64])>,
+    bf16: bool,
+) {
     fs::write(
         root.join("config.json"),
         serde_json::to_vec(config).unwrap(),
@@ -324,10 +336,20 @@ fn write_mapped_checkpoint_with_positions(
     let mut body = Vec::new();
     let mut append = |key: String, shape: &[usize], values: &[f32]| {
         let start = body.len();
-        body.extend(values.iter().flat_map(|x| x.to_le_bytes()));
+        let dtype = if bf16 {
+            body.extend(
+                values
+                    .iter()
+                    .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes()),
+            );
+            "BF16"
+        } else {
+            body.extend(values.iter().flat_map(|x| x.to_le_bytes()));
+            "F32"
+        };
         header.insert(
             key,
-            json!({"dtype":"F32","shape":shape,"data_offsets":[start,body.len()]}),
+            json!({"dtype":dtype,"shape":shape,"data_offsets":[start,body.len()]}),
         );
     };
     for (key, tensor) in weights {

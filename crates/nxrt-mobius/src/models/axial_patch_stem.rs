@@ -12,6 +12,44 @@ pub struct AxialPatchStem {
     pub dtype: DataType,
 }
 
+// All three stages use the original XY tensor. Only the two-dimensional
+// sentinel [-1,-1] is padding. Clamp table indices separately from RoPE.
+fn axes(op: &mut OpBuilder<'_>, xy: &Value) -> Result<(Value, Value)> {
+    op.memo_pair(xy, b"xy/axes".to_vec(), |op| {
+        let mut axis = |i| {
+            op.onnx(
+                "Gather",
+                &[xy.into(), Input::I64(i)],
+                &[("axis", Attribute::Int(-1))],
+            )
+        };
+        Ok((axis(0)?, axis(1)?))
+    })
+}
+
+pub(super) fn patch_padding(op: &mut OpBuilder<'_>, xy: &Value) -> Result<Value> {
+    op.memo_value(xy, b"xy/padding".to_vec(), |op| {
+        let (x, y) = axes(op, xy)?;
+        let x = op.onnx("Equal", &[(&x).into(), Input::I64(-1)], &[])?;
+        let y = op.onnx("Equal", &[(&y).into(), Input::I64(-1)], &[])?;
+        op.onnx("And", &[(&x).into(), (&y).into()], &[])
+    })
+}
+
+pub(super) fn patch_indices(op: &mut OpBuilder<'_>, xy: &Value) -> Result<(Value, Value)> {
+    op.memo_pair(xy, b"xy/indices".to_vec(), |op| {
+        let (x, y) = axes(op, xy)?;
+        let mut clamp = |a: &Value| op.onnx("Max", &[a.into(), Input::I64(0)], &[]);
+        Ok((clamp(&x)?, clamp(&y)?))
+    })
+}
+
+pub(super) fn padding_rows(op: &mut OpBuilder<'_>, padding: &Value) -> Result<Value> {
+    op.memo_value(padding, b"xy/padding_rows".to_vec(), |op| {
+        op.onnx("Unsqueeze", &[padding.into(), Input::Ints(&[-1])], &[])
+    })
+}
+
 impl AxialPatchStem {
     pub fn forward(&self, op: &mut OpBuilder<'_>, pixels: Value, xy: &Value) -> Result<Value> {
         let width = self.projection.output_width();
@@ -38,17 +76,14 @@ impl AxialPatchStem {
         };
         let table = read_parameter(op, &self.positions, self.dtype)?;
         let mut embeddings = Vec::with_capacity(2);
-        let mut pads = Vec::with_capacity(2);
-        for axis in 0..2 {
-            let ids = gather(op, xy, -1, axis)?;
-            pads.push(op.onnx("Equal", &[(&ids).into(), Input::I64(-1)], &[])?);
-            let ids = op.onnx("Max", &[(&ids).into(), Input::I64(0)], &[])?;
+        let (x, y) = patch_indices(op, xy)?;
+        for (axis, ids) in [(0, x), (1, y)] {
             let axis_table = gather(op, &table, 0, axis)?;
             embeddings.push(op.onnx("Gather", &[(&axis_table).into(), (&ids).into()], &[])?);
         }
         let positional = op.add(&embeddings[0], &embeddings[1])?;
-        let padding = op.onnx("And", &[(&pads[0]).into(), (&pads[1]).into()], &[])?;
-        let padding = op.onnx("Unsqueeze", &[(&padding).into(), Input::Ints(&[-1])], &[])?;
+        let padding = patch_padding(op, xy)?;
+        let padding = padding_rows(op, &padding)?;
         let zero = op.float_scalar(0., self.dtype)?;
         let positional = op.onnx(
             "Where",

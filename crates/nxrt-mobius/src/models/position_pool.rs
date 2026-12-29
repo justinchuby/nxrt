@@ -71,12 +71,8 @@ impl PositionPool {
                 &[("axis", Attribute::Int(axis))],
             )
         };
-        let x = gather(op, xy, -1, 0)?;
-        let y = gather(op, xy, -1, 1)?;
-        let x_negative = op.onnx("Equal", &[(&x).into(), Input::I64(-1)], &[])?;
-        let y_negative = op.onnx("Equal", &[(&y).into(), Input::I64(-1)], &[])?;
-        let padding = op.onnx("And", &[(&x_negative).into(), (&y_negative).into()], &[])?;
-        let padding_rows = op.onnx("Unsqueeze", &[(&padding).into(), Input::Ints(&[-1])], &[])?;
+        let padding = super::axial_patch_stem::patch_padding(op, xy)?;
+        let padding_rows = super::axial_patch_stem::padding_rows(op, &padding)?;
         let states = op.cast(states, DataType::Float32)?;
         let states = op.onnx(
             "Where",
@@ -96,8 +92,7 @@ impl PositionPool {
                 )
             })?;
         let kernel = kernel.get() as i64;
-        let x = op.onnx("Max", &[(&x).into(), Input::I64(0)], &[])?;
-        let y = op.onnx("Max", &[(&y).into(), Input::I64(0)], &[])?;
+        let (x, y) = super::axial_patch_stem::patch_indices(op, xy)?;
         let extent = op.onnx("ReduceMax", &[(&x).into(), Input::Ints(&[1])], &[])?;
         let extent = op.onnx("Add", &[(&extent).into(), Input::I64(1)], &[])?;
         let columns = op.onnx("Div", &[(&extent).into(), Input::I64(kernel)], &[])?;
