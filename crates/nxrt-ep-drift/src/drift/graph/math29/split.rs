@@ -3,14 +3,6 @@
 use super::*;
 use std::collections::HashSet;
 
-const TILE: usize = 64;
-const AREA: usize = TILE * TILE;
-const ELEMENTS: usize = 2 * AREA;
-
-pub(in super::super) fn projection_fits(bytes: u32) -> bool {
-    ELEMENTS * size_of::<u16>() <= bytes as usize
-}
-
 pub(in super::super) struct Gate {
     input: ValueId,
     bias: Option<ValueId>,
@@ -27,12 +19,13 @@ struct Product {
     x: ValueId,
     weights: ValueId,
     k: usize,
+    tile: usize,
 }
 
 pub(in super::super) fn find(
     g: &Graph,
     skip: &mut HashSet<NodeId>,
-    can_project: bool,
+    scratch: usize,
 ) -> HashMap<NodeId, Gate> {
     let mut result = HashMap::new();
     let mut captured = None;
@@ -46,7 +39,7 @@ pub(in super::super) fn find(
                 .flatten()
                 .collect::<HashSet<_>>()
         });
-        if let Some((gate, private)) = recognize(g, node, captures, skip, can_project) {
+        if let Some((gate, private)) = recognize(g, node, captures, skip, scratch) {
             skip.extend(private);
             result.insert(node.id(), gate);
         }
@@ -59,7 +52,7 @@ fn recognize(
     node: &Node,
     captured: &HashSet<ValueId>,
     skip: &HashSet<NodeId>,
-    can_project: bool,
+    scratch: usize,
 ) -> Option<(Gate, Vec<NodeId>)> {
     let Operation::Standard(math) = parse(g, node, g.effective_opset(node)?)? else {
         return None;
@@ -125,17 +118,19 @@ fn recognize(
     }
     // Only consume a private unscaled product. An intervening Add rounds
     // separately, unlike Gemm with a built-in bias.
-    if can_project
-        && width.is_multiple_of(TILE)
-        && (count / width).is_multiple_of(TILE)
+    // Two 16-bit destinations use the same scratch as the standalone
+    // FP32 accumulator tile. Preserve its reduction order on small inputs.
+    if scratch > 0
         && let Some(gemm) = private(gate.input, if gate.bias.is_some() { 1 } else { 2 })
-        && let Some(geo) = half_projection::Projection::transposed_product(g, gemm)
-        && geo.k.is_multiple_of(8)
+        && let Some((geo, tile)) = half_projection::Projection::transposed_product(g, gemm, scratch)
+        && width.is_multiple_of(tile)
+        && geo.rows.is_multiple_of(tile)
     {
         gate.projection = Some(Product {
             x: gemm.inputs()[0]?,
             weights: gemm.inputs()[1]?,
             k: geo.k,
+            tile,
         });
         nodes.push(gemm.id());
     }
@@ -187,7 +182,15 @@ impl Gate {
             String::new()
         };
         let body = expression(math, "lane", "u");
-        if let Some(Product { x, weights, k }) = projection {
+        if let Some(Product {
+            x,
+            weights,
+            k,
+            tile,
+        }) = projection
+        {
+            let area = tile * tile;
+            let elements = 2 * area;
             let x = bind_value(g, builder, values, x)?;
             let weights = bind_value(g, builder, values, weights)?;
             let rows = count / width;
@@ -206,34 +209,34 @@ MAIN_FUNCTION($0) {{
   device {elem}* x = reinterpret_cast<device {elem}*>(args.x.GetHandle());
   device {elem}* w = reinterpret_cast<device {elem}*>(args.weights.GetHandle());
   device {elem}* y = reinterpret_cast<device {elem}*>(args.output.GetHandle());
-  int row0 = ucl::GetGroupId<1>() * {TILE};
-  int col0 = ucl::GetGroupId<2>() * {TILE};
+  int row0 = ucl::GetGroupId<1>() * {tile};
+  int col0 = ucl::GetGroupId<2>() * {tile};
   auto lhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
-      x + row0 * {k}, dextents<int32_t, 2>({k}, {TILE}));
+      x + row0 * {k}, dextents<int32_t, 2>({k}, {tile}));
   mpp::tensor_ops::matmul2d<
-      mpp::tensor_ops::matmul2d_descriptor({TILE}, {TILE}, mpp::tensor_ops::dynamic_length_v<int>, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+      mpp::tensor_ops::matmul2d_descriptor({tile}, {tile}, mpp::tensor_ops::dynamic_length_v<int>, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
       execution_simdgroups<4>> mm;
   // With relaxed precision disabled, each destination store rounds the
   // product to its ONNX type before the separate bias and activation.
-  threadgroup {elem} tile[{ELEMENTS}];
+  threadgroup {elem} tile[{elements}];
   #pragma unroll
   for (int side = 0; side < 2; ++side) {{
     auto rhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
-        w + (col0 + (side == 0 ? {offset} : {other})) * {k}, dextents<int32_t, 2>({k}, {TILE}));
+        w + (col0 + (side == 0 ? {offset} : {other})) * {k}, dextents<int32_t, 2>({k}, {tile}));
     auto dst = tensor<threadgroup {elem}, dextents<int32_t, 2>, tensor_inline>(
-        tile + side * {AREA}, dextents<int32_t, 2>({TILE}, {TILE}));
+        tile + side * {area}, dextents<int32_t, 2>({tile}, {tile}));
     mm.run(lhs, rhs, dst);
   }}
   ucl::SyncThreads<WorkGroup, Local>();
-  for (int i = ucl::GetLocalId<0>() * 4; i < {AREA}; i += 128 * 4) {{
-    int row = row0 + i / {TILE};
-    int column = col0 + i % {TILE};
+  for (int i = ucl::GetLocalId<0>() * 4; i < {area}; i += 128 * 4) {{
+    int row = row0 + i / {tile};
+    int column = col0 + i % {tile};
     {elem}4 packed;
     #pragma unroll
     for (int d = 0; d < 4; ++d) {{
       int col = column + d;
       float v = float(tile[i+d]);
-      float u = float(tile[i+{AREA}+d]);
+      float u = float(tile[i+{area}+d]);
       {add}
       {body}
       packed[d] = {elem}(result);
@@ -252,7 +255,7 @@ MAIN_FUNCTION($0) {{
                     &source,
                     &ports,
                     &[(c"output", target)],
-                    Some([128, (rows / TILE) as u32, (width / TILE) as u32]),
+                    Some([128, (rows / tile) as u32, (width / tile) as u32]),
                     Some([128, 1, 1]),
                 )
             }?;
