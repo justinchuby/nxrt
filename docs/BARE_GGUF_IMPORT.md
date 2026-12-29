@@ -666,12 +666,16 @@ via three controls:
   and Metal language version. Stored in a private user-owned `0700` directory
   with `0600` atomic `fsync`-backed writes (capped at `256 MiB` on disk and
   `4096` newly compiled pipelines per process). Drift writes the first
-  compilation batch immediately. Subsequent compilations checkpoint the
-  archive when at least 32 new pipelines have accumulated. Normal process
-  teardown saves the remainder. After an abrupt exit, the next run may
-  recompile pipelines added since the last checkpoint. Loaded archives
-  are read-only. Each process collects misses in a fresh in-memory
-  archive. With automatic cache placement and a free regular slot, Drift
+  compilation batch immediately. The automatic cache then sets the next
+  save threshold to one quarter of the pipelines already saved in the
+  active archive, rounded down and bounded between 32 and 256. Reaching
+  the 4096-pipeline limit also triggers a save. An explicit cache directory
+  keeps the fixed threshold of 32 for packaging.
+  Normal process teardown saves the remainder. Between completed graph
+  compilations with successful writes, an abrupt exit can leave up to 255
+  pipelines to recompile in automatic mode or 31 with an explicit directory.
+  Loaded archives are read-only. Each process collects misses in a fresh
+  in-memory archive. With automatic cache placement and a free regular slot, Drift
   keeps a successful checkpoint available for lookup and starts a new
   writer once the process has added at least 128 pipelines including
   a compile miss. Each subsequent split requires at least twice the
