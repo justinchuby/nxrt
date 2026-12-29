@@ -1449,3 +1449,54 @@ An explicit empty plan has no assignments. Partition sizes count nodes before
 private provider rewrites. Provider ownership and the device used for planning
 cannot establish which kernels ran inside a plugin. The Models tab shows up to
 eight assignments in plan order. The diagnostics export omits provider names.
+
+### Check Drift Attention execution
+
+Run the three-step [FP32 causal Attention fixture](native/tests/attention.onnx.textproto)
+alone in a fresh process. Drift samples the trace setting once. Leave tracing off
+for performance measurements. Use a trusted build of the plugin and backend for
+each platform. These commands run from the repository root with a booted simulator
+or an explicitly selected Android emulator.
+
+After [building the Metal frameworks](apple/README.md#bundle-metal-explicitly),
+set `UDID` to the simulator identifier and run
+
+```sh
+set -o pipefail
+xcodebuild -project mobile/apple/Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
+  -destination "platform=iOS Simulator,id=$UDID" -parallel-testing-enabled NO \
+  NXRT_DRIFT_METAL=YES 'OTHER_SWIFT_FLAGS=$(inherited) -DNXRT_TRACE_DRIFT' \
+  -only-testing:DriftTests/DriftTests/testMultiRowAttention test \
+  | python3 mobile/check-drift-attention.py metal
+```
+
+After [bundling GLES](android/README.md#bundle-opengl-es-explicitly) install
+the matching debug application and test APK on the same target. Use the
+instrumentation option only for this isolated test. It temporarily redirects
+native stderr to an unlinked file and returns the three counter lines.
+
+```sh
+set -o pipefail
+adb -s "$ANDROID_SERIAL" shell am instrument -w -r -e nxrtTraceDrift true \
+  -e class ai.nxrt.playground.DriftTest#multiRowAttentionReusesReturnedKeyAndValue \
+  ai.nxrt.playground.test/androidx.test.runner.AndroidJUnitRunner \
+  | python3 mobile/check-drift-attention.py opengl_es
+```
+
+Each provider feeds back its own K/V outputs. The checker requires CPU parity
+(absolute tolerance 1e-5), a single strict Drift region and a successful
+execution trace per round. Logical input and output each grow from 112 to
+144 to 176 bytes at past lengths 3, 5 and 7.
+
+- On Metal the graph counters cover staging, direct output and KV reuse. The
+  backend reports submissions, graph nodes and repacking. For example, the
+  simulator reported zero staged input bytes but repacked 112, 64 and 64
+  bytes. The second and third rounds reused 80 and 112 bytes of KV.
+- On GLES a specialized append can pad history and add a mask. At capacity
+  128 its host executable received 2,632 bytes and produced 2,112 bytes in
+  each round. These counts include the padding. The graph staging counters
+  apply only when the whole graph path runs.
+
+The counters describe specific software boundaries. Do not add them to infer
+bus traffic or use simulator results to claim hardware acceleration. GPU
+kernel names, actual device transfers and performance need a device capture.

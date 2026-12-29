@@ -99,8 +99,24 @@ impl Bucket {
             &strides[3],
             host,
         );
+        // This host executable bypasses GraphKernel staging. Count its actual
+        // FP32 ports (including the mask and padding), not device bus traffic.
+        let dispatch = |inputs: &[TensorView], outputs: &mut [TensorMut]| {
+            let started = crate::drift::graph::graph_timer();
+            b.kernel.execute(inputs, outputs)?;
+            if let Some(started) = started {
+                let elapsed = started.elapsed();
+                let input_bytes: usize = inputs.iter().map(|v| v.byte_size()).sum();
+                let output_bytes: usize = outputs.iter().map(|v| v.byte_size()).sum();
+                eprintln!(
+                    "drift-attention-append past={past} capacity={cap} host_input_bytes={input_bytes} host_output_bytes={output_bytes} run_ms={:.3}",
+                    elapsed.as_secs_f64() * 1000.0,
+                );
+            }
+            Ok(())
+        };
         if pad == 0 {
-            return b.kernel.execute(&feeds, outputs);
+            return dispatch(&feeds, outputs);
         }
         for i in 0..2 {
             let view = &inputs[4 + i];
@@ -134,7 +150,7 @@ impl Bucket {
                 host,
             );
         }
-        b.kernel.execute(&feeds, &mut outs)?;
+        dispatch(&feeds, &mut outs)?;
         for (src, y) in b.present.iter().zip(&mut outputs[1..]) {
             let depth = y.shape[3];
             let ptr = y.data_ptr_mut::<f32>();

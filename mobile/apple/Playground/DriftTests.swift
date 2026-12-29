@@ -82,12 +82,17 @@ final class DriftTests: XCTestCase {
     XCTAssertEqual(try reference[0]["y"]?.floats().first, 1.25)
 
     #if TEST_DRIFT_METAL
+    #if NXRT_TRACE_DRIFT
+    // The plugin reads this once. Run this test alone in a fresh test host.
+    XCTAssertEqual(setenv("NXRT_DRIFT_METAL_TIMING", "1", 1), 0)
+    #endif
     let metal = try await Session.load(url, placement: .requireDriftMetal)
     let evidence = try await metal.preparationReport()
     XCTAssertEqual(evidence.requestedPlacement, .requireDriftMetal)
     XCTAssertEqual(Set(evidence.unresolvedInputs.map(\.name)), ["pk", "pv"])
     let plan = evidence.placement
     XCTAssertNil(plan.fallbackReason)
+    XCTAssertEqual(plan.regions ?? 1, 1)
     let region = try await metal.executionRegion(at: 0)
     XCTAssertEqual(region.provider, "ml_drift")
     let results = try await run(metal)
@@ -105,6 +110,9 @@ final class DriftTests: XCTestCase {
         }
       }
     }
+    #if NXRT_TRACE_DRIFT
+    print("nxrtAttentionVerified=metal")
+    #endif
     #else
     do {
       let unexpected = try await Session.load(url, placement: .requireDriftMetal)
