@@ -72,9 +72,10 @@ constructing a request. The Python package surface supports tensor workflows
 and the regular grid program on Native CPU. Request-driven generation and
 media adapters retain their own entry points.
 
-For tensor workflows the public key comes from `source.name`. Only application
-sources are supplied by the caller. The workflow binds defaults and carries
-state between invocations of its components. For example, a loop can refer to
+For tensor workflows an application input uses `source.name` as its public
+key. An [overridable tensor asset](MODEL_PACKAGE.md#tensor-input-assets)
+uses its workflow input key. The workflow binds defaults and carries state
+between invocations of its components. For example, a loop can refer to
 `limit` internally while the caller supplies `{"cycles": 4}` along with the
 required tensors.
 
@@ -86,6 +87,12 @@ limit:
   required: false
   default: 3
 ```
+
+Keep each public name unique. It may equal its own workflow key. A name
+that also selects a different workflow input, even a private literal or
+asset, fails compilation. For example, if the workflow already has an
+input called `cycles`, rename the alias above or use that input directly.
+This keeps initial binding and prepared updates consistent.
 
 See the [executable loop example](../../crates/nxrt-python/tests/test_package.py)
 for an invocation-scoped accumulator, an optional scalar operand and a dynamic

@@ -10,7 +10,7 @@ import pytest
 from onnx import TensorProto, helper
 
 
-def test_tensor_iteration(tmp_path):
+def make_loop(tmp_path):
     model = helper.make_model(
         helper.make_graph(
             [helper.make_node("Add", ["x", "offset"], ["y"])],
@@ -99,9 +99,17 @@ def test_tensor_iteration(tmp_path):
             }
         ],
     }
+    return wf
+
+
+def write_loop(tmp_path, wf):
     (tmp_path / "inference_metadata.json").write_text(
         json.dumps({"schema_version": "v2", "pipeline": {"workflow": wf}})
     )
+
+
+def test_tensor_iteration(tmp_path):
+    write_loop(tmp_path, make_loop(tmp_path))
     session = nxrt.load(tmp_path)
     assert set(session.inputs) == {"start", "cycles", "delta"}
     assert session.inputs["cycles"]["default"] == 3
@@ -129,6 +137,48 @@ def test_tensor_iteration(tmp_path):
     packed = nxrt.load(archive)
     assert packed.describe() == session.describe()
     np.testing.assert_array_equal(packed.run({"start": x})["result"], x + 1.5)
+
+
+@pytest.mark.parametrize("allow_override", [False, True])
+def test_package_seed_is_a_per_call_default(tmp_path, allow_override):
+    wf = make_loop(tmp_path)
+    seed = np.array([1, 2], dtype="<f4")
+    (tmp_path / "seed.f32").write_bytes(seed.tobytes())
+    initial = wf["inputs"]["initial"]
+    initial["source"] = {"kind": "artifact", "path": "seed.f32"}
+    initial["externally_suppliable"] = allow_override
+    write_loop(tmp_path, wf)
+    archive = tmp_path / "loop.nxrtpackage"
+    with zipfile.ZipFile(archive, "w") as z:
+        for file in ("inference_metadata.json", "advance.onnx", "seed.f32"):
+            z.write(tmp_path / file, file)
+    for path in (tmp_path, archive):
+        app = nxrt.load(path)
+        np.testing.assert_array_equal(app.run({})["result"], seed + 1.5)
+        replacement = np.array([8, 9], dtype=np.float32)
+        if allow_override:
+            assert app.inputs["initial"]["required"] is False
+            assert app.inputs["initial"]["source"]["kind"] == "artifact"
+            np.testing.assert_array_equal(
+                app.run({"initial": replacement, "cycles": 1})["result"],
+                replacement + 0.5,
+            )
+            with pytest.raises(ValueError, match="initial"):
+                app.run({"initial": replacement[:1]})
+        else:
+            assert "initial" not in app.inputs
+            with pytest.raises(ValueError, match="initial"):
+                app.run({"initial": replacement})
+        np.testing.assert_array_equal(app.run({})["result"], seed + 1.5)
+
+
+@pytest.mark.parametrize("alias", ["initial", "again", "cycles"])
+def test_public_input_names_cannot_select_two_sources(tmp_path, alias):
+    wf = make_loop(tmp_path)
+    wf["inputs"]["increment"]["source"]["name"] = alias
+    write_loop(tmp_path, wf)
+    with pytest.raises(ValueError, match=rf"application input.*{alias}.*increment"):
+        nxrt.load(tmp_path)
 
 
 def test_opaque_history_limits(tmp_path):

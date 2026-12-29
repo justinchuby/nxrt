@@ -303,6 +303,7 @@ CASES = {
         "invoke::slots::segments::immutable_segments_cross_writers_and_materialize_in_lane_order",
         "invoke::slots::segments::checkpoint_streams_segmented_fields_in_dense_lane_order",
         "invoke::slots::workflow::package::application_runs_opaque_loop_from_directory_and_archive",
+        "invoke::slots::workflow::package::prepared_aliases_preserve_package_seed_authority",
         "invoke::slots::workflow::package::bundle::application_empty_bundle_needs_no_kv_limit",
         "invoke::slots::workflow::package::bundle::checkpoint_streams_validated_bundle_fields",
         "invoke::slots::workflow::package::bundle::mixed_trajectory_retains_fixed_versions_at_whole_calls",
