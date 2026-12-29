@@ -264,6 +264,12 @@ Compare `host_weight_upload_bytes`, `mapped_inputs`, `mapped_fallback_bytes`,
 `shared_inputs` and `in_copies` with `NXRT_DRIFT_METAL_TIMING=1`. Measure input GPU
 time with `NXRT_DRIFT_METAL_TRANSFER_TIMING=1` in the same diagnostic run.
 
+A symbolic graph can bind a mapped FP16 or BF16 convolution filter
+starting two bytes into a word. The shader skips the leading half and
+reads only the filter. This requires an exclusive filter layout, a byte
+length divisible by 16, and a certified mapping covering the leading two
+and trailing fourteen bytes. Rebinding without that coverage uses staging.
+
 For host inputs requiring layout conversion, `direct_pack_bytes` counts the
 logical bytes within `repacked_bytes` written directly into shared Metal
 storage. Eligible single-batch FP32 and INT32 planes below the staging

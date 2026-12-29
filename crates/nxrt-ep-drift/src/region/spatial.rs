@@ -371,6 +371,7 @@ fn fp32_paired_windows_require_complete_vectors_and_shared_storage() {
             None,
             nxrt_ir::DataType::Float16,
             false,
+            false,
             [1, 5, width],
             [1, 3, 3],
             [1, 5, width],
@@ -409,6 +410,7 @@ fn fp32_window_sharing_requires_complete_output_tile_pairs() {
             35,
             None,
             nxrt_ir::DataType::BFloat16,
+            false,
             false,
             [1, 5, width],
             [1, 3, 3],
@@ -451,6 +453,7 @@ fn narrow_filter_tensor_product_keeps_fp32_ports_and_one_pixel_tile() {
                 None,
                 dtype,
                 false,
+                false,
                 shape,
                 [1, 3, 3],
                 shape,
@@ -491,6 +494,7 @@ fn fp32_tensor_convolution_reuses_metal_source_across_extents() {
             Some(DataType::Float32),
             dtype,
             false,
+            false,
             shape,
             [1, 3, 3],
             shape,
@@ -528,6 +532,7 @@ fn fp32_staging_reads_complete_padded_tiles_only() {
             35,
             None,
             nxrt_ir::DataType::Float16,
+            false,
             false,
             [1, 5, iw],
             [1, 3, 3],
@@ -567,6 +572,7 @@ fn stride_two_tiles_preserve_fp32_activations_with_narrow_weights() {
             None,
             nxrt_ir::DataType::Float16,
             false,
+            false,
             [1, 5, 69],
             [1, 3, width],
             [1, 3, (71 - width) / 2 + 1],
@@ -596,6 +602,7 @@ fn narrow_mma_requires_matching_activation_precision() {
                 32,
                 None,
                 dtype,
+                false,
                 packed,
                 [1, 32, 32],
                 [1, 3, 3],
@@ -623,6 +630,7 @@ fn direct_half_ports_require_complete_input_and_output_vectors() {
                 8,
                 Some(dtype),
                 dtype,
+                false,
                 true,
                 [1, 8, iw],
                 [1, 3, 3],
@@ -663,6 +671,7 @@ fn pointwise_tiles_cover_ragged_planes_and_require_complete_channels() {
                 ic,
                 Some(dtype),
                 dtype,
+                false,
                 true,
                 [1, h, w],
                 [1; 3],
@@ -727,6 +736,7 @@ fn tensor_convolution_pads_partial_spatial_tiles_but_requires_complete_channels(
                     ic,
                     None,
                     dtype,
+                    false,
                     true,
                     shape,
                     [1, 3, 3],
@@ -790,6 +800,7 @@ fn shared_filter_tiles_fit_the_device_and_stay_in_one_plane() {
                 32,
                 None,
                 nxrt_ir::DataType::Float16,
+                false,
                 true,
                 shape,
                 [1, 3, 3],
@@ -829,6 +840,7 @@ fn small_padded_tiles_share_weights_only_across_complete_rows() {
                 32,
                 None,
                 nxrt_ir::DataType::Float16,
+                false,
                 packed,
                 shape,
                 [1, 3, 3],
@@ -864,6 +876,7 @@ fn conv3d_window_distinguishes_depth_and_height() {
         1,
         None,
         nxrt_ir::DataType::Float16,
+        false,
         false,
         [17, 23, 29],
         [2, 3, 5],
@@ -953,6 +966,7 @@ pub(super) fn build_conv3d_half_program(
     ic: i32,
     bias_dtype: Option<nxrt_ir::DataType>,
     weight_dtype: nxrt_ir::DataType,
+    half_prefix: bool,
     packed_input: bool,
     in_dhw: [i32; 3],
     k_dhw: [i32; 3],
@@ -977,6 +991,11 @@ pub(super) fn build_conv3d_half_program(
             DataType::Float16 => format!("float(as_type<half>({expr}))"),
             _ => unreachable!("validated half dtype"),
         }
+    };
+    let filter = if half_prefix {
+        "(reinterpret_cast<device ushort*>(args.weights.GetHandle()) + 1)"
+    } else {
+        "args.weights.GetHandle()"
     };
     let w_load_fx = widen("w_ptr[w_base + fx]", weight_dtype);
     let bias_epilogue = match bias_dtype {
@@ -1019,12 +1038,12 @@ pub(super) fn build_conv3d_half_program(
             _ => "0.0f".to_string(),
         };
         let code = shader_template!(
-            START, oh, bias_scalar, ow, kd, sd, dd, pd, id, ih, kh, sh, dh, pt, ic, kd_kh, kw,
+            filter, START, oh, bias_scalar, ow, kd, sd, dd, pd, id, ih, kh, sh, dh, pt, ic, kd_kh, kw,
             sw, dw, pl, iw, w_load_fx;
             r#"{START}
   int od_idx = y / {oh};
   int oy = y % {oh};
-  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+  device const ushort* w_ptr = reinterpret_cast<device const ushort*>({filter});
   float b_val = {bias_scalar};
   for (int lane = 0; lane < 4; ++lane) {{
     int ox = slice * 4 + lane;
@@ -1223,7 +1242,7 @@ MAIN_FUNCTION($0) {{
   int p = (gid % {tiles}) * {pixels};
   int o = ucl::GetGroupId<2>() * 16;
   device const {sram_ty}* xp = reinterpret_cast<device const {sram_ty}*>(args.src.GetHandle()) + b*{ic}*{area} + p;
-  device const {sram_ty}* wp = reinterpret_cast<device const {sram_ty}*>(args.weights.GetHandle()) + o*{ic};
+  device const {sram_ty}* wp = reinterpret_cast<device const {sram_ty}*>({filter}) + o*{ic};
   device {sram_ty}* yp = reinterpret_cast<device {sram_ty}*>(args.output.GetHandle()) + (b*{oc}+o)*{area} + p;
   simdgroup_float8x8 acc[2][{steps}];
   #pragma unroll
@@ -1528,11 +1547,11 @@ MAIN_FUNCTION($0) {{
   int sub = tid % 4;
   int oc0 = ucl::GetGroupId<2>() * {channels};
   int od_idx = 0;
-  {coords}  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+  {coords}  device const ushort* w_ptr = reinterpret_cast<device const ushort*>({filter});
   device const {pixel_ty}* x_ptr = reinterpret_cast<device const {pixel_ty}*>(args.src.GetHandle());
   alignas(16) threadgroup {sram_ty}4 X[16][9][{slices}];
   using Bank = tensor<device {bank_ty}, dextents<int32_t, 2>, tensor_inline>;
-  auto bank = Bank(reinterpret_cast<device {bank_ty}*>(args.weights.GetHandle()), dextents<int32_t, 2>({ic}*9, {oc_expr}));
+  auto bank = Bank(reinterpret_cast<device {bank_ty}*>({filter}), dextents<int32_t, 2>({ic}*9, {oc_expr}));
   using Matrix = tensor<threadgroup {sram_ty}, dextents<int32_t, 2>, tensor_inline>;
   auto shape = dextents<int32_t, 2>({pixels}, {channels});
   mpp::tensor_ops::matmul2d<
@@ -1659,7 +1678,7 @@ MAIN_FUNCTION($0) {{
         };
         let [offset1, offset2, offset3] = [step, 2 * step, 3 * step];
         shader_template!(
-            spatial_axis, channel_axis, y_per_batch, x_tiles, pl, oh, sram_ty, kw, oc, kd, sd, dd, pd, id, ih, kh, sh, dh,
+            filter, spatial_axis, channel_axis, y_per_batch, x_tiles, pl, oh, sram_ty, kw, oc, kd, sd, dd, pd, id, ih, kh, sh, dh,
             pt, ic, kd_kh, w_load_sram, zero_sram, mma_ty, bias_epilogue, repair_v0, repair_v1, sw, pitch, tap,
             tiles_per_group, spatial_parts, batch_parts, weight_rows, distinct_rows, stage, offset1, offset2, offset3, tile_rows, ow, limit, store0, store1;
             r#"
@@ -1679,7 +1698,7 @@ MAIN_FUNCTION($0) {{
   int oc0 = ucl::GetGroupId<{channel_axis}>() * 32;
   int od_idx = y / {oh};
   int oy = y % {oh};
-  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+  device const ushort* w_ptr = reinterpret_cast<device const ushort*>({filter});
 
   simdgroup_float8x8 c0 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
@@ -1779,7 +1798,7 @@ MAIN_FUNCTION($0) {{
   int od_idx = local_y / {y_tiles_per_d};
   int oy0 = (local_y % {y_tiles_per_d}) * 2;
   int oc0 = ucl::GetGroupId<2>() * 32;
-  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+  device const ushort* w_ptr = reinterpret_cast<device const ushort*>({filter});
 
   simdgroup_float8x8 c0 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
@@ -1959,7 +1978,7 @@ MAIN_FUNCTION($0) {{
             stage
         };
         shader_template!(
-            y_per_batch, x_tiles, pl, oh, oc, kd, sd, dd, pd, id, ih, kh, sh, dh, pt, ic,
+            filter, y_per_batch, x_tiles, pl, oh, oc, kd, sd, dd, pd, id, ih, kh, sh, dh, pt, ic,
             channels, stage, kw, kd_kh, w_load_fx, bias_epilogue, repair_v0,
             repair_v1;
             r#"
@@ -1978,7 +1997,7 @@ MAIN_FUNCTION($0) {{
   int oc0 = ucl::GetGroupId<1>() * {channels};
   int od_idx = y / {oh};
   int oy = y % {oh};
-  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+  device const ushort* w_ptr = reinterpret_cast<device const ushort*>({filter});
 
   simdgroup_float8x8 c0 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
@@ -2144,6 +2163,7 @@ pub(crate) fn emit_graph_conv3d_half(
         ic,
         bias.map(|(_, dt)| dt),
         weight_dtype,
+        weights.half_prefix(),
         false,
         in_dhw,
         k_dhw,
@@ -2182,6 +2202,7 @@ impl super::Conv3d {
             self.ic,
             bias_dtype,
             dtype,
+            false,
             packed,
             self.in_dhw,
             self.k_dhw,
