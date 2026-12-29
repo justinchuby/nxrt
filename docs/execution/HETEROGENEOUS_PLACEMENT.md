@@ -1620,8 +1620,10 @@ port, static shape and dtype before borrowing its address. The executor
 checks capacity before dispatch. The caller keeps the allocation valid and
 synchronized for the loan.
 
-Both plans bind the current addresses on each call and report transfers
-in caller order. After successful synchronous execution each temporary
+A single loan loop binds current addresses and retires descriptors for
+both layouts. Identity ports use one stack-local group. Projected ports
+record a transfer permutation only when a group's indices diverge from
+caller order. After successful synchronous execution each temporary
 descriptor retires its own validation registration without waiting again.
 A retained owner keeps its independent registration. Failure or unwind
 still runs conservative cleanup and a lost completion invalidates the
