@@ -13,7 +13,7 @@ pub(super) fn choice(
     let seed = graph.input("seed", DataType::Uint64, vec![])?;
     let mut op = graph.ops();
     let root = op.philox_root(&seed)?;
-    let (samples, _) = op.philox_draw(&root, shape, RngDistribution::Normal)?;
+    let samples = op.philox_samples(&root, shape, RngDistribution::Normal)?;
     graph.output("samples", &samples)?;
     select(
         wf,
@@ -362,7 +362,7 @@ pub(super) fn latents(
         NoiseInput::Philox => {
             let mut g = GraphBuilder::new(limits);
             let stream = g.input("stream", DataType::Uint32, vec![6.into()])?;
-            let (values, _) = g.ops().philox_draw(
+            let values = g.ops().philox_samples(
                 &stream,
                 &latent,
                 nxrt_mobius::state::RngDistribution::Normal,
