@@ -370,6 +370,30 @@ impl PagedHistory {
 }
 
 impl StoredKv for PagedHistory {
+    fn record_storage<'a>(
+        &'a self,
+        units: &mut nxrt_session::state::StateStorageUnits<'a>,
+    ) -> Result<()> {
+        let loan = self.store.read().map_err(failure)?;
+        let table = &loan.cache().page_table;
+        let ids = table.get_sequence(self.sequence).ok_or_else(|| {
+            SessionError::UnsupportedExecutionState {
+                reason: "missing paged history, inspect a retained version".into(),
+            }
+        })?;
+        for id in ids {
+            let page = table
+                .pages()
+                .get(id)
+                .filter(|p| p.ref_count > 0)
+                .ok_or_else(|| SessionError::UnsupportedExecutionState {
+                    reason: "missing backing page, inspect a retained version".into(),
+                })?;
+            units.record(&self.store.0, u64::from(*id), page.allocated_bytes())?;
+        }
+        Ok(())
+    }
+
     fn row_loan_access(&self) -> Option<KvRowAccess<'_>> {
         Some(KvRowAccess::pool(&self.store.0))
     }

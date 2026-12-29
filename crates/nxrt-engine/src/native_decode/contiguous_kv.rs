@@ -447,6 +447,13 @@ impl Version {
 }
 
 impl StoredKv for Version {
+    fn record_storage<'a>(
+        &'a self,
+        units: &mut nxrt_session::state::StateStorageUnits<'a>,
+    ) -> Result<()> {
+        units.record(&self.bank, 0, self.bank.store.bank_bytes(self.h)? as u64)
+    }
+
     fn supports_exact_export(&self) -> bool {
         true
     }

@@ -660,6 +660,13 @@ forks a session onto a sibling worker before its first request and compares
 both first replies. The existing zero-token tensor workflow must still move
 its populated accumulator and both histories.
 
+The [live storage examples](../../genai/WORKFLOW_CHECKPOINTS.md#measure-live-storage-across-branches)
+compare three forks before and after two independent writes. Check that
+equal contents in separate pools never alias and closing an unselected
+session leaves the result unchanged. Count a segmented tensor base once
+across three versions. Reject a mixed query with unknown backing before
+any row read or export.
+
 The [generation offer test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
 compares two peers with an 88 B logical copy. Check 112 B peak for pages
 versus 528 B for a fixed bank including the execution allowance. Reject
