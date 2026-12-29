@@ -235,6 +235,8 @@ To reuse a committed turn after the original session closes, see
 When several candidates share an intermediate result, you can
 [publish a nested choice](genai/WORKFLOW_CHECKPOINTS.md#publish-a-nested-choice-without-changing-intermediate-branches)
 in one step and keep the intermediate available for other trials.
+For named sessions on one `Engine`, see
+[selecting a live or saved descendant](NATIVE_SESSION_STATE.md#choose-a-nested-result-on-one-engine).
 If the parent advanced while you were scoring a candidate,
 [recover the candidate](genai/WORKFLOW_CHECKPOINTS.md#keep-a-candidate-when-promotion-fails)
 and continue independently.

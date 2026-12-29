@@ -671,6 +671,14 @@ A fresh mapping must read the bytes again. The session test verifies that
 changing a single interior byte on a replacement mapping changes the
 EPContext key and leaves the original key intact.
 
+For [a single publication into a named session](../../NATIVE_SESSION_STATE.md#choose-a-nested-result-on-one-engine),
+select a live descendant and a pin after its leaf closes. Keep all
+intermediate versions current. Verify an out-of-order path, a replaced
+ancestor, Native rollback after CPU KV writes, and a failed workflow
+staging attempt followed by a retry. Compare the next tokens and
+private slot contents with uninterrupted execution across dense, paged
+and contiguous storage.
+
 Compare nested Native promotion with independent execution for RNG, KV,
 hidden state and pending tokens. Select an earlier cut after advancing a
 leaf. Close the intermediate child, publish its pin and check that the live

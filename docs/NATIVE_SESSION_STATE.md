@@ -1130,9 +1130,10 @@ let accepted = engine.checkpoint_native_session(child)?;
 let head = engine.promote_native_session_checkpoint(base, &accepted)?;
 ```
 
-Only a direct child of the unchanged parent version can win. For nested
-choices, promote leaf to child, checkpoint that child, then promote to the
-root. Success advances the parent version, invalidating sibling claims
+This API selects a direct child of the unchanged parent. For nested
+choices, [publish the path once](#choose-a-nested-result-on-one-engine)
+or promote leaf to child, checkpoint that child, then promote to the root.
+Success advances the parent version, invalidating sibling claims
 even if the token history is unchanged. The caller owns the losing sessions
 and pins and can close or drop them independently. A stale base returns
 `SessionVersionConflict` before a decoder write.
@@ -1229,6 +1230,85 @@ choice preserves the receiving parent's own edge. A reset, a file import
 or a move to another worker gives the recipient a new incarnation without
 an edge. Branch permission suffices for a private slot group. It need not
 allow export. A refused selection leaves both committed states unchanged.
+
+### Choose a nested result on one engine
+
+Use this when the application owns several named sessions on the same
+`Engine`. For example, an editor may want to adopt one completion while
+keeping the draft unchanged for another comparison.
+
+```text
+root at R ──fork──► draft at D ──fork──► completion at C ──► more work
+    ▲                                       │
+    └────── publish C after checking R and D ┘
+```
+
+Observe R just before forking the draft and D just before forking the
+completion. Keep the stamps, even if scoring takes a long time. The
+intermediate slice runs from the first child down to the leaf's parent.
+For the diagram it contains only D. The two endpoints are separate.
+
+```rust
+use nxrt_engine::{Engine, SessionCheckpoint, SessionVersion};
+
+pub fn choose_live(
+    engine: &mut Engine,
+    root: &SessionVersion,
+    draft: &SessionVersion,
+    completion: &SessionVersion,
+) -> anyhow::Result<SessionVersion> {
+    engine.promote_session_path_at_version(
+        root, std::slice::from_ref(draft), completion,
+    )
+}
+
+pub fn choose_saved(
+    engine: &mut Engine,
+    root: &SessionVersion,
+    draft: &SessionVersion,
+    saved: &SessionCheckpoint,
+) -> anyhow::Result<SessionVersion> {
+    saved.promote_path_at_version(engine, root, std::slice::from_ref(draft))
+}
+```
+
+- **Live.** Call `choose_live` with the completion version you scored.
+  All three sessions must still be current.
+- **Saved.** Before doing more work, call
+  `let saved = engine.checkpoint_session_at_version(&completion)?;`.
+  You can then advance or close the completion and pass `&saved` to
+  `choose_saved`. Keep the draft and root open and unchanged.
+- **After success.** Use the returned version for the next root operation.
+  The draft keeps its original contents. Its old right to replace the
+  root has expired. Release unneeded pins and sessions separately.
+  Selection neither runs the model nor delivers output.
+- **After refusal.** A stale or missing edge cannot be repaired by
+  substituting a newer stamp. Keep working on the other branches or fork
+  from a fresh root. For a temporary staging denial, release memory and
+  retry the same pin while the original path is still current.
+
+Every direct edge is checked before publication. Native decode requires
+a complete Host cut that extends every ancestor's token prefix and
+preserves its conditioning and materialized position. A workflow stages
+the chosen state once, including private slots. Intermediates need no
+new snapshots. To update the draft too, use separate direct promotions,
+each with its own commit. The serving lease API below selects direct
+children only.
+
+From the repository root, run the CPU examples without downloading a model.
+
+```sh
+bazelisk test //:nxrt-engine-test //:nxrt-engine-test-state_kv_pages \
+  //:nxrt-engine-test-workflow_session_continuation \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=session_path_ --test_arg=native_promotion_ \
+  --test_arg=workflow_selection_ --test_arg=versioned_pin_ \
+  --test_arg=managed_session_selection --test_output=all --nocache_test_results
+```
+
+Expect 8 engine, 3 slot and 4 workflow checks. The tests compare the
+next tokens with an uninterrupted run, exercise a closed leaf and check
+rollback after a failed KV write and retry after a Host staging refusal.
 
 ### Serving
 

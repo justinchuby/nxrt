@@ -376,62 +376,108 @@ impl Engine {
         expected_parent: NativeSessionVersion,
         selected: NativeSessionVersion,
     ) -> anyhow::Result<NativeSessionVersion> {
+        self.promote_native_live_path(expected_parent, &[], selected)
+    }
+
+    pub(super) fn promote_native_live_path(
+        &mut self,
+        expected_parent: NativeSessionVersion,
+        intermediates: &[SessionVersion],
+        selected: NativeSessionVersion,
+    ) -> anyhow::Result<NativeSessionVersion> {
         self.require_native_snapshot_backend()?;
         // Reject stale decisions and unrelated children before any capture.
-        let parent = self.native_state_at_version(expected_parent)?;
-        require_healthy(expected_parent.session_id(), parent)?;
         let child = self.native_state_at_version(selected)?;
-        anyhow::ensure!(
-            child
-                .fork_point
-                .as_ref()
-                .is_some_and(|point| point.parent == expected_parent),
-            "Native selection requires a direct child of this unchanged parent. Fork a fresh candidate from the current parent"
-        );
+        self.check_native_path(
+            expected_parent,
+            intermediates,
+            child.fork_point.as_deref(),
+            |_, _| Ok(()),
+        )?;
         // Plan only a complete Host cut. A device-local restore point cannot
         // authorize installation on a different logical owner.
         let cut = self.plan_native_checkpoint(
             selected.session_id(),
             SessionPosition::new(child.tokens.len()),
         )?;
-        self.promote_native_session_checkpoint(expected_parent, &cut)
+        self.promote_native_checkpoint_path(expected_parent, intermediates, &cut)
+    }
+
+    // Walk back from the leaf. Every edge must be current before live
+    // capture. At installation the same walk checks the final cut against
+    // every parent without taking snapshots of the intermediate sessions.
+    fn check_native_path<'a>(
+        &'a self,
+        destination: NativeSessionVersion,
+        intermediates: &[SessionVersion],
+        mut edge: Option<&'a model::NativeForkPoint>,
+        check_cut: impl Fn(&model::NativeForkPoint, &NativeSessionState) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let root = SessionVersion::Native(destination);
+        for step in intermediates.iter().rev().chain([&root]) {
+            let SessionVersion::Native(version) = step else {
+                anyhow::bail!(
+                    "session {} is a workflow intermediate, supply only Native versions from this engine",
+                    step.session_id()
+                );
+            };
+            let parent = self.native_state_at_version(*version)?;
+            require_healthy(version.session_id(), parent)?;
+            let point = edge.context(
+                "Native checkpoint has no preserved fork point. Select a committed continuation of the original fork"
+            )?;
+            anyhow::ensure!(
+                point.parent == *version && point.position.get() == parent.tokens.len(),
+                "Native selection requires a direct child of unchanged session {}. Supply every intermediate in fork order or fork a fresh candidate",
+                version.session_id()
+            );
+            check_cut(point, parent)?;
+            edge = parent.fork_point.as_deref();
+        }
+        Ok(())
     }
 
     /// Adopt the selected exact Host checkpoint of a direct child. The parent
     /// must still be at the version from which that child forked. A pin remains
     /// selectable after the child advances or closes. The child is never mutated.
     /// For partial acceptance, select a checkpoint captured at the accepted cut.
-    /// Promote nested branches one edge at a time, from the leaves inward.
+    /// Use [SessionCheckpoint::promote_path_at_version] for nested choices.
     pub fn promote_native_session_checkpoint(
         &mut self,
         expected_parent: NativeSessionVersion,
         selected: &NativeSessionCheckpoint,
     ) -> anyhow::Result<NativeSessionVersion> {
+        self.promote_native_checkpoint_path(expected_parent, &[], selected)
+    }
+
+    pub(super) fn promote_native_checkpoint_path(
+        &mut self,
+        expected_parent: NativeSessionVersion,
+        intermediates: &[SessionVersion],
+        selected: &NativeSessionCheckpoint,
+    ) -> anyhow::Result<NativeSessionVersion> {
         self.require_native_snapshot_backend()?;
         let target = expected_parent.session_id();
-        let parent = self.native_state_at_version(expected_parent)?;
-        require_healthy(target, parent)?;
-        let point = selected.fork_point.as_ref().context(
-            "Native checkpoint has no preserved fork point. Select a committed continuation of the original fork"
-        )?;
         anyhow::ensure!(
-            point.parent == expected_parent
-                && selected.version.origin == self.session_fork_origin
-                && point.position.get() == parent.tokens.len()
-                && selected
-                    .tokens
-                    .as_slice()
-                    .starts_with(parent.tokens.as_slice()),
-            "Native checkpoint does not extend this exact parent version. Select a direct child of the unchanged parent"
+            selected.version.origin == self.session_fork_origin,
+            "foreign Native checkpoint, select a pin from the original engine"
         );
         let NativeCheckpointBoundary::Host(boundary) = &selected.boundary else {
             anyhow::bail!("Native promotion requires a complete Host fork checkpoint");
         };
-        anyhow::ensure!(
-            boundary.snapshot().len() >= point.materialized
-                && boundary.snapshot().conditioning_identity() == point.conditioning,
-            "Native checkpoint lost the fork cursor or changed conditioning. Select a continuation with the original bindings"
-        );
+        let conditioning = boundary.snapshot().conditioning_identity();
+        self.check_native_path(expected_parent, intermediates, selected.fork_point.as_deref(), |point, parent| {
+            anyhow::ensure!(
+                selected.tokens.as_slice().starts_with(parent.tokens.as_slice()),
+                "Native checkpoint does not extend session {}. Select a continuation of the original token prefix", point.parent.session_id()
+            );
+            anyhow::ensure!(
+                boundary.snapshot().len() >= point.materialized
+                    && conditioning == point.conditioning,
+                "Native checkpoint lost the fork cursor or changed conditioning for session {}. Select a continuation with the original bindings", point.parent.session_id()
+            );
+            Ok(())
+        })?;
         let next = self.next_native_commit_version(target)?;
         let native = self
             .native_session

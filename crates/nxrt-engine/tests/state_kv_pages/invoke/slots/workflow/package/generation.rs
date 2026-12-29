@@ -1901,6 +1901,87 @@ fn versioned_pin_managed_keeps_private_slots_after_child_close() -> anyhow::Resu
 }
 
 #[test]
+fn session_path_workflow_publishes_private_slots_once() -> anyhow::Result<()> {
+    use nxrt_engine::managed::ManagedKvStorage::{Contiguous, Dense, Paged};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    fixture(&root)?;
+    let archive = temp.path().join("generation.nxrtpackage");
+    pack(&root, &archive)?;
+    let step = |e: &mut Engine, id| e.generate_in_session(id, input("unused").request);
+    let rows = |e: &Engine, id: nxrt_engine::SessionId| -> anyhow::Result<_> {
+        Ok(e.export_workflow_kv(&id.to_string(), "left")?
+            .map(|t| t.to_vec_f32()))
+    };
+    for managed_kv in [Dense, Paged, Contiguous] {
+        let config = EngineConfig {
+            managed_kv,
+            page_size: 2,
+            ..Default::default()
+        };
+        for pinned in [false, true] {
+            let mut engine =
+                Engine::from_workflow_package(&archive, None, &config, 32.try_into()?, None)?;
+            let parent = engine.create_session()?;
+            step(&mut engine, parent)?;
+            let prefix = rows(&engine, parent)?;
+            let base = engine.session_version(parent)?;
+            let plan = engine.prepare_session_fork_at_version(parent, &base)?;
+            let child = engine.fork_session(plan)?;
+            step(&mut engine, child)?;
+            let intermediate = rows(&engine, child)?;
+            let via = [engine.session_version(child)?];
+            let plan = engine.prepare_session_fork_at_version(child, &via[0])?;
+            let leaf = engine.fork_session(plan)?;
+            step(&mut engine, leaf)?;
+            let tip = engine.session_version(leaf)?;
+            let chosen = rows(&engine, leaf)?;
+            let count = engine.session_token_count(leaf)?;
+            let saved = engine.checkpoint_session_at_version(&tip)?;
+            assert!(saved.promote_at_version(&mut engine, &base).is_err());
+            assert_eq!(rows(&engine, parent)?, prefix);
+            let next = if pinned {
+                step(&mut engine, leaf)?;
+                assert!(
+                    engine
+                        .promote_session_path_at_version(&base, &via, &tip)
+                        .is_err()
+                );
+                engine.close_session(leaf)?;
+                saved.promote_path_at_version(&mut engine, &base, &via)?
+            } else {
+                let result = engine.promote_session_path_at_version(&base, &via, &tip)?;
+                assert_eq!(engine.session_version(leaf)?, tip);
+                result
+            };
+            assert_ne!(next, base);
+            assert_eq!(engine.session_version(parent)?, next);
+            assert_eq!(engine.session_version(child)?, via[0]);
+            assert_eq!(rows(&engine, child)?, intermediate);
+            assert_eq!(rows(&engine, parent)?, chosen);
+            assert_eq!(engine.session_token_count(parent)?, count);
+            assert!(
+                saved
+                    .promote_path_at_version(&mut engine, &next, &via)
+                    .is_err()
+            );
+            let fresh = engine.create_session()?;
+            for _ in 0..3 {
+                step(&mut engine, fresh)?;
+            }
+            assert_eq!(
+                step(&mut engine, parent)?.token_ids,
+                step(&mut engine, fresh)?.token_ids
+            );
+            assert_eq!(rows(&engine, parent)?, rows(&engine, fresh)?);
+            step(&mut engine, child)?;
+            assert_eq!(rows(&engine, child)?, chosen);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn managed_session_selection_replaces_private_slots_and_keeps_siblings_isolated()
 -> anyhow::Result<()> {
     use nxrt_engine::managed::ManagedKvStorage;

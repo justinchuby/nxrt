@@ -2559,6 +2559,57 @@ fn pinned_fork_workflow_restores_one_cut_after_close_and_admission_failure() -> 
 }
 
 #[test]
+fn session_path_workflow_retries_failed_staging_without_publishing() -> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    let mut engine = portable_component_engine(package.path())?;
+    let draw = |e: &mut Engine, id| -> anyhow::Result<_> {
+        Ok(e.generate_in_session(id, tokens(&[2, 4, 3], 1))?.token_ids[0])
+    };
+    let root = engine.create_session()?;
+    assert_eq!(draw(&mut engine, root)?, expected[0]);
+    let base = engine.session_version(root)?;
+    let before = workflow_file(&engine, root)?;
+    let plan = engine.prepare_session_fork_at_version(root, &base)?;
+    let child = engine.fork_session(plan)?;
+    assert_eq!(draw(&mut engine, child)?, expected[1]);
+    let via = [engine.session_version(child)?];
+    let middle = workflow_file(&engine, child)?;
+    let plan = engine.prepare_session_fork_at_version(child, &via[0])?;
+    let leaf = engine.fork_session(plan)?;
+    assert_eq!(draw(&mut engine, leaf)?, expected[2]);
+    let tip = engine.session_version(leaf)?;
+    let saved = workflow_file(&engine, leaf)?;
+    let pin = engine.checkpoint_session_at_version(&tip)?;
+    engine.close_session(leaf)?;
+    engine.take_committed_workflow_publications();
+
+    let manager = engine.governor().process_memory_manager();
+    let baseline = manager.process_used(Tier::Host);
+    let limit = manager.process_limit(Tier::Host);
+    manager.set_process_limit(Tier::Host, baseline)?;
+    let denied = pin.promote_path_at_version(&mut engine, &base, &via);
+    manager.set_process_limit(Tier::Host, limit)?;
+    assert!(denied.is_err());
+    assert_eq!(manager.process_used(Tier::Host), baseline);
+    assert_eq!(engine.session_version(root)?, base);
+    assert!(workflow_file(&engine, root)? == before);
+    assert_eq!(engine.session_version(child)?, via[0]);
+    assert!(workflow_file(&engine, child)? == middle);
+
+    let next = pin.promote_path_at_version(&mut engine, &base, &via)?;
+    assert_eq!(engine.session_version(root)?, next);
+    assert!(workflow_file(&engine, root)? == saved);
+    assert_eq!(engine.session_version(child)?, via[0]);
+    assert!(workflow_file(&engine, child)? == middle);
+    assert!(engine.take_committed_workflow_publications().is_empty());
+    assert_eq!(draw(&mut engine, root)?, expected[3]);
+    assert_eq!(draw(&mut engine, child)?, expected[2]);
+    Ok(())
+}
+
+#[test]
 fn versioned_pin_workflow_retries_nested_selection_from_a_closed_child() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
     let package = native_random_component_package()?;

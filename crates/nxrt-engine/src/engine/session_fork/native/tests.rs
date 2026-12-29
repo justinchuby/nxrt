@@ -597,6 +597,129 @@ fn versioned_pin_native_selects_a_closed_child_and_guards_rollback() -> anyhow::
 }
 
 #[test]
+fn session_path_native_selects_only_the_root_and_matches_fresh_execution() -> anyhow::Result<()> {
+    for fixture in [
+        "tiny-native-random-state",
+        "tiny-native-scalar-gqa",
+        "tiny-mtp-full",
+    ] {
+        for pinned in [false, true] {
+            let mut host = engine(fixture)?;
+            let mut reference = engine(fixture)?;
+            let root = host.create_session()?;
+            let oracle = reference.create_session()?;
+            host.generate_in_session(root, request([0], 2))?;
+            reference.generate_in_session(oracle, request([0], 2))?;
+            let base = host.session_version(root)?;
+            let first = fork(&mut host, root)?;
+            extend(&mut host, first, 1)?;
+            let second = fork(&mut host, first)?;
+            extend(&mut host, second, 1)?;
+            let via = [host.session_version(first)?, host.session_version(second)?];
+            let leaf = fork(&mut host, second)?;
+            extend(&mut host, leaf, 2)?;
+            for count in [1, 1, 2] {
+                extend(&mut reference, oracle, count)?;
+            }
+            let tip = host.session_version(leaf)?;
+            assert!(host.promote_session_at_version(&base, &tip).is_err());
+            assert!(
+                host.promote_session_path_at_version(&base, &via[1..], &tip)
+                    .is_err()
+            );
+            assert!(
+                host.promote_session_path_at_version(
+                    &base,
+                    &[via[1].clone(), via[0].clone()],
+                    &tip
+                )
+                .is_err()
+            );
+            assert_eq!(host.session_version(root)?, base);
+            let next = if pinned {
+                let pin = host.checkpoint_session_at_version(&tip)?;
+                extend(&mut host, leaf, 1)?;
+                host.close_session(leaf)?;
+                pin.promote_path_at_version(&mut host, &base, &via)?
+            } else {
+                let result = host.promote_session_path_at_version(&base, &via, &tip)?;
+                assert_eq!(host.native_active_session, Some(leaf));
+                assert_eq!(host.session_version(leaf)?, tip);
+                result
+            };
+            assert_ne!(base, next);
+            assert_eq!(host.session_version(root)?, next);
+            assert_eq!(host.session_version(first)?, via[0]);
+            assert_eq!(host.session_version(second)?, via[1]);
+            assert_eq!(
+                host.native_sessions[&root].tokens.as_slice(),
+                reference.native_sessions[&oracle].tokens.as_slice()
+            );
+            assert_eq!(
+                extend(&mut host, root, 2)?.token_ids,
+                extend(&mut reference, oracle, 2)?.token_ids
+            );
+            let actual = host.native_session.as_mut().unwrap().snapshot_past()?;
+            let expected = reference.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(actual.semantic_contents(), expected.semantic_contents());
+            assert_eq!(actual.cpu_kv_snapshot(), expected.cpu_kv_snapshot());
+            assert_eq!(actual.host_contents(), expected.host_contents());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn session_path_native_rolls_back_root_and_rejects_replaced_ancestors() -> anyhow::Result<()> {
+    let mut host = engine("tiny-native-scalar-gqa")?;
+    let root = host.create_session()?;
+    host.generate_in_session(root, request([0], 2))?;
+    let base = host.session_version(root)?;
+    let child = fork(&mut host, root)?;
+    let via = [host.session_version(child)?];
+    let leaf = fork(&mut host, child)?;
+    let tip = host.session_version(leaf)?;
+    let pin = host.checkpoint_session_at_version(&tip)?;
+    let before = host.native_session.as_mut().unwrap().snapshot_past()?;
+    host.native_session
+        .as_mut()
+        .unwrap()
+        .fail_past_restores_for_test(1);
+    let err = pin
+        .promote_path_at_version(&mut host, &base, &via)
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("after CPU KV writes"),
+        "{err:#}"
+    );
+    assert_eq!(host.native_active_session, Some(root));
+    assert_eq!(host.session_version(root)?, base);
+    assert_eq!(host.session_version(child)?, via[0]);
+    assert_eq!(host.session_version(leaf)?, tip);
+    let after = host.native_session.as_mut().unwrap().snapshot_past()?;
+    assert_eq!(before.cpu_kv_snapshot(), after.cpu_kv_snapshot());
+    assert_eq!(before.host_contents(), after.host_contents());
+    // Selecting the same history still advances the intermediate revision.
+    let replaced = pin.promote_at_version(&mut host, &via[0])?;
+    let stale = host
+        .promote_session_path_at_version(&base, &via, &tip)
+        .unwrap_err();
+    assert_eq!(
+        stale
+            .downcast_ref::<SessionVersionConflict>()
+            .unwrap()
+            .session,
+        child
+    );
+    assert!(
+        pin.promote_path_at_version(&mut host, &base, &[replaced])
+            .is_err()
+    );
+    assert_eq!(host.session_version(root)?, base);
+    Ok(())
+}
+
+#[test]
 fn native_promotion_selects_nested_pin_without_replaying_or_stealing_the_live_lane()
 -> anyhow::Result<()> {
     for fixture in [
