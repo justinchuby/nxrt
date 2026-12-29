@@ -3808,6 +3808,7 @@ fn invalid_compiler_policy_is_rejected_before_probing_ane() {
     let mut provider = crate::AneExecutionProvider::default();
     for key in [
         "allow_fp16_group_norm",
+        "stabilize_rms",
         "stabilize_short_norm",
         "stabilize_attention",
     ] {
@@ -3823,6 +3824,7 @@ fn invalid_compiler_policy_is_rejected_before_probing_ane() {
         );
     }
     for key in [
+        "stabilize_rms",
         "stabilize_short_norm",
         "stabilize_attention",
         "allow_fp16_compute",
@@ -6215,9 +6217,13 @@ fn native_sequence_pad_preserves_batch_and_nonzero_fill() {
 }
 
 fn scaled_rms(shape: &[usize], scale: f32) -> Graph {
+    rms_graph(shape, scale, 8, 1e-6)
+}
+
+fn rms_graph(shape: &[usize], scale: f32, width: usize, epsilon: f32) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let x = g.create_value(DataType::Float32, static_shape([2, 3, 8]));
+    let x = g.create_value(DataType::Float32, static_shape([2, 3, width]));
     g.add_input(x);
     let s = weight(
         &mut g,
@@ -6229,11 +6235,67 @@ fn scaled_rms(shape: &[usize], scale: f32) -> Graph {
         &mut g,
         "RMSNormalization",
         &[x, s],
-        &[2, 3, 8],
-        &[("epsilon", Attribute::Float(1e-6))],
+        &[2, 3, width],
+        &[("epsilon", Attribute::Float(epsilon))],
     );
     g.add_output(y);
     g
+}
+
+#[test]
+fn rms_lift_requires_lossy_epsilon_and_bounded_width() {
+    for (width, epsilon, eligible) in [
+        (512, 1e-6, true),
+        (8192, 1e-6, true),
+        (8193, 1e-6, false),
+        (8, 1e-4, false),
+        (8, 2.0f32.powi(-20), false),
+    ] {
+        let g = rms_graph(&[], 1., width, epsilon);
+        for stabilize_rms in [false, true] {
+            let policy = Normalization {
+                stabilize_rms,
+                ..Default::default()
+            };
+            let p = policy.plan(&g).unwrap();
+            let program = p.graph.program(&p.outputs, &[Float32]).unwrap();
+            assert_eq!(
+                program.operations().iter().any(|op| op == "reduce_max"),
+                eligible && stabilize_rms
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_rms_lift_preserves_tiny_and_extreme_rows() {
+    for width in [8, 512] {
+        let mut data = Vec::new();
+        for peak in [0., 1. / 2048., 1. / 1024., 2048., -2050., 65504.] {
+            data.extend([peak, -peak, peak * 0.5, 0.].repeat(width / 4));
+        }
+        let out = run_native_policy(
+            rms_graph(&[width], -0.5, width, 1e-6),
+            &[&data],
+            None,
+            Normalization {
+                stabilize_rms: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(out[0].len(), data.len());
+        for (x, y) in data.chunks_exact(width).zip(out[0].chunks_exact(width)) {
+            let rms = (x.iter().map(|v| v * v).sum::<f32>() / width as f32 + 1e-6).sqrt();
+            for (&v, &actual) in x.iter().zip(y) {
+                let expected = -0.5 * v / rms;
+                assert!(
+                    (actual - expected).abs() < 0.001,
+                    "width={width} v={v}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
