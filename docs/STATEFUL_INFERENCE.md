@@ -20,6 +20,8 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | Two Native sessions with common instructions | [Request a checkpoint once](NATIVE_SESSION_STATE.md#reuse-a-checkpoint-without-repeating-the-hint) and let the next session select a complete prefix |
 | A batch of requests from different users | [Run the scoped batch example](NATIVE_SESSION_STATE.md#reuse-a-prefix-in-a-continuous-batch) to share eligible blocks only within each authorized group |
 | A Rust service selecting a candidate after a tool returns | [Append exact tokens, select a branch and undo](RUST_SERVING.md#choose-a-branch-and-keep-an-undo-point) by public session name and committed version |
+| A cleanup job for an old branch | [Close at the observed version](RUST_SERVING.md#discard-only-the-turn-you-observed) so a later edit or a replacement session survives |
+| A Rust service moving a live session between workers | [Guard the next write with the destination version](NATIVE_SESSION_STATE.md#use-the-published-session-version) even when another turn finishes during handoff |
 | Independent text prompts or chats in a Rust service | [Partition prefix reuse](RUST_SERVING.md#partition-prefix-reuse-across-requests) and inspect hits in buffered or streamed responses |
 | A recurrent model moving between a batch and a named session | [Save an exact checkpoint](NATIVE_SESSION_STATE.md#share-an-exact-checkpoint-between-a-batch-and-a-named-session) even with the block store disabled |
 | Multiple sessions using LoRA or frozen request tensors | [Share conditioned prefixes](NATIVE_SESSION_STATE.md#share-conditioned-prefixes) inside an authorized scope |

@@ -203,18 +203,23 @@ and [managed package](../../../crates/nxrt-server/src/tests/managed_package.rs)
 checks from the repository root.
 
 ```sh
-bazelisk test //:nxrt-serving-test-runtime //:nxrt-server-test \
+bazelisk test //:nxrt-serving-test-runtime //:nxrt-server-test //:nxrt-serving-test \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
-  --test_arg=named_version_ --test_output=all --nocache_test_results
+  --test_arg=named_version_ --test_arg=versioned_close_ \
+  --test_arg=chat_revision_rejects_reused_name_ --test_output=all --nocache_test_results
 ```
 
-Expect three tests. Native CPU selects a pinned grandchild after it
+Expect five tests. Native CPU selects a pinned grandchild after it
 advances and closes. Compare the next output and cursor with a fresh run,
 then restore and replay the earlier input. Refuse stale, busy or incomplete
 paths without changing the parent. For a standalone `.nxrtpackage`, remove
 the source directory, publish a live child from Rust and close the child.
 Send the same input over HTTP to the parent and a fresh conversation.
 The promoted history ends after one token. The fresh history emits two.
+Check that [delayed cleanup](../../RUST_SERVING.md#discard-only-the-turn-you-observed)
+leaves an edited child or a new owner with the same name and local ID
+intact. Disconnect before and after detachment on Native and workflow
+owners. Only a committed close should free a worker slot.
 
 ## Session publication
 

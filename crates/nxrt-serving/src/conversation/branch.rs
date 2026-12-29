@@ -24,6 +24,23 @@ impl<'a> NamedVersion<'a> {
         Self { id, version }
     }
 
+    /// Release just this observed turn. A stale stamp leaves the current
+    /// binding intact and reports [crate::SessionVersionConflict]. After a
+    /// lost acknowledgement, inspect the binding before retrying.
+    pub async fn close(self, runtime: &Runtime) -> Result<()> {
+        let (handle, source) = lease_owner(runtime, self.id)?;
+        handle
+            .engine
+            .close_session_at_version(
+                runtime.sessions.clone(),
+                self.id.to_owned(),
+                source,
+                self.version.clone(),
+            )
+            .await
+            .with_context(|| format!("close observed session {:?}", self.id))
+    }
+
     /// Keep this exact cut on its worker without holding the live session
     /// busy. Drop the last clone to release it. A pin cannot survive unload.
     pub async fn pin(self, runtime: &Runtime) -> Result<LocalSessionPin> {

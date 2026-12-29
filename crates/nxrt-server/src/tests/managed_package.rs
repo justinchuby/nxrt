@@ -554,7 +554,7 @@ async fn declared_protocol_delivers_the_selected_tool_over_http() -> anyhow::Res
 #[tokio::test]
 async fn named_version_publishes_packaged_history_to_http() -> anyhow::Result<()> {
     use nxrt_serving::conversation::{
-        Branch, NamedVersion, create_session, delete_session, fork_session, session_version,
+        Branch, NamedVersion, create_session, fork_session, session_version,
     };
     let source = tempfile::tempdir()?;
     let files = tempfile::tempdir()?;
@@ -593,7 +593,16 @@ async fn named_version_publishes_packaged_history_to_http() -> anyhow::Result<()
             Branch::Live(NamedVersion::new(&child, &selected)),
         )
         .await?;
-    delete_session(runtime, &child).await?;
+    assert!(
+        NamedVersion::new(&child, &fork)
+            .close(runtime)
+            .await
+            .unwrap_err()
+            .is::<nxrt_serving::SessionVersionConflict>()
+    );
+    assert_eq!(session_version(runtime, &child).await?, selected);
+    NamedVersion::new(&child, &selected).close(runtime).await?;
+    assert!(runtime.sessions.inspect_placement(&child)?.is_none());
     assert_eq!(session_version(runtime, &root).await?, version);
 
     // The three-token input is a workflow port on every turn. Only the

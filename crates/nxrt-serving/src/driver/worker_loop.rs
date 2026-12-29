@@ -1036,16 +1036,33 @@ pub(super) fn handle_driver_command(
             let _ = response.send(outcome);
         }
         DriverCommand::CloseSession {
-            lease,
+            target,
             accounting,
             response,
         } => {
-            let held_lease = lease;
-            let result = engine.close_session(held_lease.placement().engine_session_id);
-            if result.is_ok() {
+            let result = (|| {
+                let retirement = match target {
+                    CloseTarget::Detached(retirement) => retirement,
+                    CloseTarget::AtVersion {
+                        source,
+                        registry,
+                        client_id,
+                        expected,
+                    } => {
+                        engine.require_session_version(
+                            source.placement().engine_session_id,
+                            &expected,
+                        )?;
+                        registry.detach(&client_id, &source, || response.is_closed())?;
+                        SessionRetirement(source)
+                    }
+                };
+                // Once detached, losing the reply cannot cancel retirement.
+                engine.close_session(retirement.placement().engine_session_id)
+                    .context("failed to close detached session. Check worker health before opening a replacement")?;
                 accounting.session_closed();
-            }
-            drop(held_lease);
+                Ok(())
+            })();
             complete_driver_reply(engine, completion, response, result, ());
         }
         DriverCommand::ExportSession {
