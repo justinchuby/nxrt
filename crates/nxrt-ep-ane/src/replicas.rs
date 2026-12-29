@@ -37,7 +37,7 @@ impl AneProgramCache {
         } else {
             let limit = engine_count()?;
             let plan = specialize::plan(graph)?;
-            let first = compile(graph, &plan, DataType::Float32, false)?;
+            let first = compile(graph, &plan, DataType::Float32, ProgramPolicy::Independent)?;
             let mut replicas = AneReplicas { lanes: vec![first] };
             replicas.resize(requested.min(limit))?;
             self.entry = Some((graph.clone(), limit, replicas));

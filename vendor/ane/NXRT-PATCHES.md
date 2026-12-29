@@ -13,6 +13,14 @@ Pass the compilation descriptor through to the model loader. NXRT adds
 Only the normal compile path may stage and clean up source files or purge
 a stale entry. Preserve the explicit cache miss and load errors on refresh.
 
+The optional `share_loaded_program` policy indexes live stateless models by
+quality of service and SHA-256 digests of the MIL and ordered weight chunks.
+Hash before constructing a native descriptor using CommonCrypto from libSystem.
+Use at most eight workers per load, including the calling thread. Look up
+and publish under the lifecycle lock.
+Weak references preserve last-owner unload. Each executable retains its own
+request cache. Strict system-cache loads bypass this index.
+
 Keep the minimum surface request in `TensorSpec::requested_surface_bytes`.
 Use `surface_page_bytes` for page-rounded admission and verify the returned allocation.
 The allocator and NXRT's feedback admission use the same size rule.

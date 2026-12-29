@@ -19,6 +19,14 @@ Start with [measurement discipline](../../../.github/skills/measurement-discipli
 - Check [replica cache ownership](../../../crates/nxrt-ep-ane/src/replicas.rs). Keep one cache per hot component and reuse the same graph Arc and requested lane count. Alternating components in one cache evicts the entry. Verify a hit, a changed graph or lane request, and a failed replacement that leaves the previous entry usable.
 - Trace mapped weight ownership, input staging, native bindings and output readback separately. Unified memory allows aliasing when layout, lifetime and access agree. Check for dtype conversion, padding and copies even when the backing allocation is shared.
 
+## Diagnose repeated ANE loads
+
+- Separate three experiments. Reuse one session across concrete shapes to test specialization. Start a fresh process with exclusive placement and `ep.ane.require_cached_model=1` to verify a system cache load. Repeat after the full workload because macOS can evict a warmed entry.
+- For live reuse, keep an opted-in session alive and build peers from the same plugin image. Alternate independent and shared peers in both orders with identical weights, shape and QoS. Enable `ep.ane.share_loaded_program=1` on the owner and shared peers only. A separate CLI process cannot hit this index.
+- Time session creation and first execution separately. Force symbolic inputs through first execution before counting a model as resident. Verify changed weights miss and a peer still computes after the owner exits. Check simultaneous throughput separately because synchronous calls on one native model serialize.
+- When a confirmed hit saves little time, instrument native descriptor creation separately from system cache lookup and loading. Large weights can make descriptor creation dominate even on a warm host. Measure RSS and peak footprint separately with one and two live sessions. Match system cache warmth across both arms. Cold compilation can change the footprint even when the resulting graph is identical. Retaining source buffers for exact comparison can pin a second copy of large weights. Use content digests before descriptor creation and cover a change in the last partial chunk.
+- If the ANE compiler reports a file backing allocation failure, record free disk space during compilation and retry the same input after freeing temporary benchmark data. Staged weights and compiled artifacts can overlap.
+
 ## Test parallelism within a request
 
 - Time identical ordered jobs on one lane, on available lanes with simultaneous launch, and with measured launch spacing. Compare wall time through completion for the entire wave. macOS selects engines. Lane count and fast submission alone cannot prove physical overlap.

@@ -8,6 +8,9 @@ pub struct CompilationDescriptor {
     /// Require a successful load from the system compiler cache. Never
     /// compile, invalidate or stage source files in this mode.
     pub require_cached_model: bool,
+    /// Reuse a live stateless model with the same native identifier and QoS.
+    /// Strict compiler cache checks always bypass the live index.
+    pub share_loaded_program: bool,
     pub quality_of_service: NSQualityOfService,
 }
 
@@ -16,6 +19,7 @@ impl Default for CompilationDescriptor {
         Self {
             output_types: None,
             require_cached_model: false,
+            share_loaded_program: false,
             quality_of_service: NSQualityOfService::Default,
         }
     }
