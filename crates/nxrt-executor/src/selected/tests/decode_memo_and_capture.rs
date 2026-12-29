@@ -3679,6 +3679,55 @@ fn capacity_kv_output_shapes_seed_only_for_pinned_capacity_attention() {
 
 #[test]
 fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
+    replay_fixture(ReplayProbe::Views);
+}
+
+#[test]
+fn segmented_replay_consumes_deferred_validation_before_returning() {
+    replay_fixture(ReplayProbe::Validation { whole: false });
+}
+
+#[test]
+fn whole_replay_consumes_deferred_validation_before_returning() {
+    replay_fixture(ReplayProbe::Validation { whole: true });
+}
+
+#[test]
+fn whole_replay_retires_failed_launch_after_one_fence() {
+    replay_fixture(ReplayProbe::FailedLaunch { whole: true });
+}
+
+#[test]
+fn segmented_replay_retires_failed_launch_after_one_fence() {
+    replay_fixture(ReplayProbe::FailedLaunch { whole: false });
+}
+
+#[test]
+fn failed_replay_fence_keeps_storage_but_revokes_the_schedule() {
+    for whole in [false, true] {
+        for launch_failed in [false, true] {
+            replay_fixture(ReplayProbe::FailedFence {
+                whole,
+                launch_failed,
+            });
+        }
+    }
+}
+
+#[test]
+fn replay_shape_change_completes_the_eager_suffix_before_retirement() {
+    replay_fixture(ReplayProbe::Branch);
+}
+
+enum ReplayProbe {
+    Views,
+    Branch,
+    FailedFence { whole: bool, launch_failed: bool },
+    Validation { whole: bool },
+    FailedLaunch { whole: bool },
+}
+
+fn replay_fixture(probe: ReplayProbe) {
     use crate::tensor::DeviceBindingSpec;
     use nxrt_ep_api::{
         CaptureSupport, Cost, DeviceBuffer, DeviceGraphResource, EpConfig, ExecutionProvider,
@@ -3735,6 +3784,10 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         fail_lookup: Mutex<bool>,
         fail_reset: Mutex<bool>,
         report_extra_segment: Mutex<bool>,
+        validation: Mutex<Option<u32>>,
+        syncs: Mutex<usize>,
+        additions: Arc<AtomicUsize>,
+        fail_sync: Mutex<bool>,
         replay_calls: Mutex<usize>,
         fail_install: Mutex<bool>,
         fail_abort: Mutex<bool>,
@@ -3752,6 +3805,10 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
                 fail_lookup: Mutex::new(false),
                 fail_reset: Mutex::new(false),
                 report_extra_segment: Mutex::new(false),
+                validation: Mutex::new(None),
+                syncs: Mutex::new(0),
+                additions: Arc::new(AtomicUsize::new(0)),
+                fail_sync: Mutex::new(false),
                 replay_calls: Mutex::new(0),
                 fail_install: Mutex::new(false),
                 fail_abort: Mutex::new(false),
@@ -3768,7 +3825,9 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
             let len: usize = inputs[0].shape.iter().product();
             let in_ptr = inputs[0].data.as_ptr::<f32>() as usize;
             let out_ptr = outputs[0].data.as_ptr::<f32>() as usize;
+            let additions = Arc::clone(&self.ep.additions);
             let run = move || unsafe {
+                additions.fetch_add(1, Ordering::Relaxed);
                 let src = std::slice::from_raw_parts(in_ptr as *const f32, len);
                 let dst = std::slice::from_raw_parts_mut(out_ptr as *mut f32, len);
                 for i in 0..len {
@@ -3928,7 +3987,23 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
             self.0.cpu.copy_to_host(src, dst)
         }
         fn sync(&self) -> EpResult<()> {
+            *self.0.syncs.lock().unwrap() += 1;
+            if std::mem::take(&mut *self.0.fail_sync.lock().unwrap()) {
+                return Err(EpError::KernelFailed(
+                    "injected replay fence failure".into(),
+                ));
+            }
             self.0.cpu.sync()
+        }
+        fn defers_device_validation(&self) -> bool {
+            self.0.validation.lock().unwrap().is_some()
+        }
+        fn consume_device_validation_error(
+            &self,
+            _: &nxrt_ep_api::DeviceValidationRegistration,
+            _: nxrt_ep_api::DeviceValidationToken,
+        ) -> EpResult<u32> {
+            Ok(self.0.validation.lock().unwrap().take().unwrap_or(0))
         }
         fn needs_capture_warm_shapes(&self) -> bool {
             true
@@ -4045,23 +4120,61 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         }
     }
 
+    let whole = match probe {
+        ReplayProbe::Views | ReplayProbe::Branch => false,
+        ReplayProbe::Validation { whole }
+        | ReplayProbe::FailedFence { whole, .. }
+        | ReplayProbe::FailedLaunch { whole } => whole,
+    };
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
-    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let branch = matches!(probe, ReplayProbe::Branch);
+    let input_shape = if branch { vec![1, 2] } else { vec![2] };
+    let x = graph.create_named_value("x", DataType::Float32, static_shape(input_shape.clone()));
     graph.add_input(x);
-    let a = graph.create_named_value("a", DataType::Float32, static_shape([2]));
-    let v = graph.create_named_value("v", DataType::Float32, static_shape([1, 2]));
-    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    let a = graph.create_named_value("a", DataType::Float32, static_shape(input_shape.clone()));
+    let view_shape = if branch {
+        ["rows", "cols"]
+            .map(|s| nxrt_ir::Dim::Symbolic(graph.intern_symbol(s)))
+            .to_vec()
+    } else {
+        static_shape([1, 2])
+    };
+    let v = graph.create_named_value("v", DataType::Float32, view_shape);
+    let output_shape = if whole { vec![2] } else { vec![1, 2] };
+    let y = graph.create_named_value("y", DataType::Float32, static_shape(output_shape.clone()));
     graph.add_output(y);
 
-    graph.insert_node(Node::new(NodeId(0), "AddOne", vec![Some(x)], vec![a]));
-    graph.insert_node(Node::new(
-        NodeId(1),
-        "UnsqueezeView",
-        vec![Some(a)],
-        vec![v],
-    ));
-    graph.insert_node(Node::new(NodeId(2), "EagerDouble", vec![Some(v)], vec![y]));
+    if whole {
+        graph.insert_node(Node::new(NodeId(0), "AddOne", vec![Some(x)], vec![y]));
+    } else if branch {
+        let cond = graph.create_named_value("cond", DataType::Bool, static_shape([1]));
+        graph.add_input(cond);
+        let alt = graph.create_named_value("alt", DataType::Float32, static_shape([2, 1]));
+        graph.add_input(alt);
+        graph.insert_node(Node::new(NodeId(0), "AddOne", vec![Some(x)], vec![a]));
+        let gate = graph.insert_node(Node::new(NodeId(1), "If", vec![Some(cond)], vec![v]));
+        for (name, source, shape) in [("then_branch", "a", [1, 2]), ("else_branch", "alt", [2, 1])]
+        {
+            let mut body = Graph::new();
+            body.set_opset_import(String::new(), 17);
+            let input = body.create_named_value(source, DataType::Float32, static_shape(shape));
+            let out = body.create_named_value("out", DataType::Float32, static_shape(shape));
+            body.insert_node(Node::new(NodeId(0), "AddOne", vec![Some(input)], vec![out]));
+            body.add_output(out);
+            graph.set_subgraph(gate, name, body);
+        }
+        graph.insert_node(Node::new(NodeId(2), "AddOne", vec![Some(v)], vec![y]));
+    } else {
+        graph.insert_node(Node::new(NodeId(0), "AddOne", vec![Some(x)], vec![a]));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "UnsqueezeView",
+            vec![Some(a)],
+            vec![v],
+        ));
+        graph.insert_node(Node::new(NodeId(2), "EagerDouble", vec![Some(v)], vec![y]));
+    }
 
     let state = SegmentedViewMockEp::new();
     let ep: Arc<dyn ExecutionProvider> = Arc::new(SharedMockEp(Arc::clone(&state)));
@@ -4075,40 +4188,27 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
     )
     .unwrap();
 
-    let mut x_binding = DeviceIoBinding::allocate(
-        Arc::clone(&ep),
-        DeviceBindingSpec {
-            input_name: "x".into(),
-            bind_input: true,
-            output_name: None,
-            dtype: DataType::Float32,
-            physical_shape: vec![2],
-            logical_shape: vec![2],
-            expose_logical_input_shape: false,
-            decode_freeze_safe_mask: false,
-            fixed_physical_strides: false,
-            allocation_bytes: None,
-            committed_ranges: None,
-        },
-    )
-    .unwrap();
-    let mut y_binding = DeviceIoBinding::allocate(
-        Arc::clone(&ep),
-        DeviceBindingSpec {
-            input_name: "y".into(),
-            bind_input: false,
-            output_name: Some("y".into()),
-            dtype: DataType::Float32,
-            physical_shape: vec![1, 2],
-            logical_shape: vec![1, 2],
-            expose_logical_input_shape: false,
-            decode_freeze_safe_mask: false,
-            fixed_physical_strides: false,
-            allocation_bytes: None,
-            committed_ranges: None,
-        },
-    )
-    .unwrap();
+    let binding = |name: &str, dtype, shape: Vec<usize>, output: bool| {
+        DeviceIoBinding::allocate(
+            Arc::clone(&ep),
+            DeviceBindingSpec {
+                input_name: name.into(),
+                bind_input: !output,
+                output_name: output.then(|| name.into()),
+                dtype,
+                physical_shape: shape.clone(),
+                logical_shape: shape,
+                expose_logical_input_shape: false,
+                decode_freeze_safe_mask: false,
+                fixed_physical_strides: false,
+                allocation_bytes: None,
+                committed_ranges: None,
+            },
+        )
+        .unwrap()
+    };
+    let mut x_binding = binding("x", DataType::Float32, input_shape, false);
+    let mut y_binding = binding("y", DataType::Float32, output_shape, true);
 
     let write_f32 = |binding: &mut DeviceIoBinding, vals: &[f32]| {
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -4125,9 +4225,115 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
     write_f32(&mut x_binding, &[1.0, 2.0]);
     write_f32(&mut y_binding, &[f32::NAN, f32::NAN]);
     let mut bindings = vec![x_binding, y_binding];
+    if branch {
+        let mut cond = binding("cond", DataType::Bool, vec![1], false);
+        cond.write_bytes(0, &[1]).unwrap();
+        let mut alt = binding("alt", DataType::Float32, vec![2, 1], false);
+        write_f32(&mut alt, &[10., 20.]);
+        bindings.extend([cond, alt]);
+    }
 
     // Step 1: eager warmup.
     exec.run_with_device_bindings(&[], &mut bindings).unwrap();
+    if !matches!(probe, ReplayProbe::Views) {
+        assert!(matches!(
+            exec.try_capture_with_device_bindings(&[], &mut bindings)
+                .unwrap(),
+            DeviceGraphCaptureResult::Captured(_)
+        ));
+        assert_eq!(
+            exec.cap()
+                .capture_schedule
+                .as_ref()
+                .unwrap()
+                .is_single_graph(),
+            whole
+        );
+        let sealed = state.sealed.lock().unwrap().clone().unwrap();
+        if branch {
+            assert_eq!(read_f32(&mut bindings[1]), vec![4., 5.]);
+            assert_eq!(exec.captured_segment_count(), 2);
+            bindings[2].write_bytes(0, &[0]).unwrap();
+            let before = state.additions.load(Ordering::Relaxed);
+            assert_eq!(
+                exec.replay_device_graph(&mut bindings).unwrap(),
+                DeviceGraphReplayResult::ExecutedAndRetired
+            );
+            // One captured prefix, one selected branch and one eager suffix.
+            assert_eq!(state.additions.load(Ordering::Relaxed) - before, 3);
+            assert_eq!(read_f32(&mut bindings[1]), vec![12., 22.]);
+            assert!(exec.pending_device_validation.is_none());
+            assert!(exec.cap().installed.is_none());
+            assert!(sealed.segments.lock().unwrap().is_none());
+            return;
+        }
+        let before = *state.syncs.lock().unwrap();
+        if matches!(probe, ReplayProbe::Validation { .. }) {
+            *state.validation.lock().unwrap() = Some(0x40);
+            let error = exec.replay_device_graph(&mut bindings).unwrap_err();
+            assert!(error.to_string().contains("flags=0x40"), "{error}");
+            assert!(state.validation.lock().unwrap().is_none());
+            assert!(exec.pending_device_validation.is_none());
+        } else {
+            let lose_fence = matches!(probe, ReplayProbe::FailedFence { .. });
+            let launch_failed = !matches!(
+                probe,
+                ReplayProbe::FailedFence {
+                    launch_failed: false,
+                    ..
+                }
+            );
+            *sealed.fail_after_launch.lock().unwrap() = launch_failed;
+            *state.fail_sync.lock().unwrap() = lose_fence;
+            let error = exec.replay_device_graph(&mut bindings).unwrap_err();
+            if launch_failed {
+                assert!(
+                    error.to_string().contains("injected post-launch failure"),
+                    "{error}"
+                );
+            }
+            assert!(exec.cap().capture_schedule.is_none());
+            if lose_fence {
+                assert_eq!(
+                    matches!(error, RuntimeError::DeviceGraphCleanupFailed { .. }),
+                    launch_failed
+                );
+                assert!(
+                    error.to_string().contains("injected replay fence failure"),
+                    "{error}"
+                );
+                assert!(exec.pending_device_validation.is_some());
+                assert!(exec.cap().installed.is_some());
+                assert!(sealed.segments.lock().unwrap().is_some());
+            } else {
+                assert!(exec.cap().installed.is_none());
+                assert!(sealed.segments.lock().unwrap().is_none());
+            }
+        }
+        let fences = *state.syncs.lock().unwrap() - before;
+        assert_eq!(fences, 1);
+        assert!(exec.workspace_completion == WorkspaceCompletion::Pending);
+        if matches!(probe, ReplayProbe::Validation { .. }) {
+            // The next request can reuse a recording after a completed validation error.
+            *state.validation.lock().unwrap() = Some(0);
+            assert_eq!(
+                exec.replay_device_graph(&mut bindings).unwrap(),
+                DeviceGraphReplayResult::Replayed
+            );
+            assert!(exec.pending_device_validation.is_none());
+            assert!(exec.workspace_completion == WorkspaceCompletion::Completed);
+            assert_eq!(
+                read_f32(&mut bindings[1]),
+                if whole { vec![2., 3.] } else { vec![4., 6.] }
+            );
+        }
+        if matches!(probe, ReplayProbe::FailedFence { .. }) {
+            assert!(exec.reset_device_graph().unwrap());
+            assert!(exec.pending_device_validation.is_none());
+            assert!(sealed.segments.lock().unwrap().is_none());
+        }
+        return;
+    }
     // This provider uses CPU buffers but records device graphs.
     assert!(exec.cap().capture_warm_signature.is_some());
     assert!(!exec.cap().capture_warm_shapes.is_empty());

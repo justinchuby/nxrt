@@ -2093,27 +2093,19 @@ impl Executor {
             let artifact_use = self
                 .provider_artifacts
                 .acquire_use(Some(exact_requirement))?;
-            let mut validation_submission =
-                self.begin_device_validation_submission_for_bindings(bindings, &mut [])?;
+            let submission = self.begin_device_validation_submission(bindings, &mut [])?;
             let replay = self.launch_installed_segment(0);
-            let sync = self.ep.sync();
-            drop(artifact_use);
-            let validation = match sync {
-                Ok(()) => self.finish_device_validation_boundary_after_sync(route_residency),
-                Err(error) => Err(error.into()),
-            };
-            validation_submission.disarm();
-            return match (replay, validation) {
-                (Ok(()), Ok(())) => Ok(DeviceGraphReplayResult::Replayed),
-                (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-                (Err(replay), Err(validation)) => Err(RuntimeError::Internal(format!(
-                    "device graph replay failed: {replay}; deferred validation cleanup also failed: {validation}"
-                ))),
-            };
+            self.complete_submission(
+                replay,
+                run::SubmissionBoundary::Replay,
+                submission,
+                artifact_use,
+                route_residency,
+            )?;
+            return Ok(DeviceGraphReplayResult::Replayed);
         }
         let artifact_requirement = exact_requirement.clone();
-        let validation_submission =
-            self.begin_device_validation_submission_for_bindings(bindings, &mut [])?;
+        let validation_submission = self.begin_device_validation_submission(bindings, &mut [])?;
         let scope = BindingScope::persistent(self, bindings, PortGeometry::Current)?;
         let mut outputs =
             crate::DeviceBindingOutputs::with_capacity(scope.executor.graph.outputs().len());
@@ -2164,6 +2156,11 @@ impl Executor {
         if !self.finish_pending_device_validation()? {
             self.ep.sync()?;
         }
+        self.retire_synchronized_graph()
+    }
+
+    /// The caller has already fenced the exact graph and consumed validation.
+    pub(super) fn retire_synchronized_graph(&mut self) -> Result<bool> {
         let mut reset = false;
         if let Some(graph) = &self.cap().device_graph {
             reset = graph.retire()?;
