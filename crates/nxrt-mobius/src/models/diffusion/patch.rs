@@ -633,6 +633,11 @@ impl PatchTransformer {
         }
         let x = g.input("sample", F, shape)?;
         let t = g.input("timestep", F, vec![batch])?;
+        let caption_tokens = if spatial {
+            Some(g.symbol("caption_tokens")?)
+        } else {
+            None
+        };
         let (input, frequency_shift) = match &self.conditioning {
             PatchConditioning::Labels { layers, .. } if layers.len() == n => {
                 (g.input("class_labels", DataType::Int64, vec![batch])?, 1.)
@@ -646,7 +651,11 @@ impl PatchTransformer {
                 g.input(
                     "encoder_hidden_states",
                     F,
-                    vec![batch, (*tokens).into(), (*channels).into()],
+                    vec![
+                        batch,
+                        caption_tokens.unwrap_or_else(|| (*tokens).into()),
+                        (*channels).into(),
+                    ],
                 )?,
                 0.,
             ),
@@ -658,7 +667,11 @@ impl PatchTransformer {
             ..
         } = &self.conditioning
         {
-            Some(g.input("encoder_attention_mask", F, vec![batch, (*tokens).into()])?)
+            Some(g.input(
+                "encoder_attention_mask",
+                F,
+                vec![batch, caption_tokens.unwrap_or_else(|| (*tokens).into())],
+            )?)
         } else {
             None
         };
