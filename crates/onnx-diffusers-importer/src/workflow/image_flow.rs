@@ -96,6 +96,7 @@ pub(super) fn assemble(
     let index: Index = read_json(&root.join("model_index.json"), cfg)?;
     let profile = index.profile;
     let dit = profile == Profile::DiT;
+    let video = profile == Profile::Latte;
     if dit {
         ensure!(
             o.t5_tokens.is_none() && matches!(captions, Captions::Pipeline),
@@ -117,8 +118,8 @@ pub(super) fn assemble(
     let edit = o.noise.edit();
     ensure!(
         matches!(o.noise, NoiseInput::Supplied)
-            || (profile == Profile::Sd3 && text_tokens.is_none() && edit.is_some()),
-        "supply a seed or latent noise. Image editing requires an SD3 prompt pipeline"
+            || (!video && text_tokens.is_none() && edit.is_some()),
+        "supply a seed or noise. Editing requires a still image pipeline with prompts or class IDs"
     );
     ensure!(
         text_tokens.is_none() || o.t5_tokens.is_none(),
@@ -137,7 +138,6 @@ pub(super) fn assemble(
         Profile::Latte => "LatteTransformer3DModel",
     };
     let sd3 = profile == Profile::Sd3;
-    let video = profile == Profile::Latte;
     let read = |dir: &str, role, declaration, name: &str| {
         let class = recipe::declared_class(dir, declaration, "diffusers", &[name])?;
         Component::read(root.join(dir), role, class, cfg)
@@ -159,11 +159,14 @@ pub(super) fn assemble(
             "FlowMatchEulerDiscreteScheduler"
         },
     )?;
-    let grid = if discrete {
-        scheduler.sampling_grid(o.steps)?
-    } else {
-        scheduler.training_flow(!sd3)?
+    let sampling_grid = || {
+        if discrete {
+            scheduler.sampling_grid(o.steps)
+        } else {
+            scheduler.training_flow(!sd3)
+        }
     };
+    let grid = sampling_grid()?;
     if let Some((_, strength)) = edit {
         grid.edit_steps(o.steps, strength)?;
     }
@@ -270,7 +273,7 @@ pub(super) fn assemble(
         &o,
         request_shape,
         spatial,
-        || scheduler.training_flow(false),
+        sampling_grid,
         &mut stages,
     )?;
     stages.extend([
@@ -519,5 +522,13 @@ pub(super) fn assemble(
         .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))
         .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]))
         .emit("image", "rgb", WorkflowEmitMode::Replace);
-    finish_image(model, image_programs(wf.build()?, requests)?, assets)
+    finish_image(
+        model,
+        image_programs(
+            wf.build()?,
+            requests,
+            if dit { "class2image" } else { "text2image" },
+        )?,
+        assets,
+    )
 }

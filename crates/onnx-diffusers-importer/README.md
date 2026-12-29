@@ -327,6 +327,12 @@ when comparing implementations with different RNG algorithms.
 
 ## Editing RGB or an existing latent
 
+Export with `--edit-strength` from a supported SD, SDXL, SD3, SD3.5, FLUX,
+AuraFlow, PixArt Alpha, PixArt Sigma or DiT snapshot. For PixArt, DiT and
+AuraFlow the importer composes the image pipeline with VAE encoding and
+the scheduler's noise mixing rule. Video and precomputed caption profiles
+do not accept these image editing inputs.
+
 Each request derives the batch and image dimensions from its source.
 The VAE expansion converts latent sizes to pixels. The optional `batch`,
 `width` and `height` inputs must agree with the source, as must the shape
@@ -339,12 +345,13 @@ Supply a `seed` or independent `noise` at latent resolution. The workflow normal
 the input and uses the deterministic VAE posterior mean. Both directions
 share the admitted original VAE files.
 
-An RGB edit export also declares `latent2image` and `text2image` in the
-same package. All three workflows use the same component registry and
+An RGB edit export also declares `latent2image` and a source-free workflow
+(`class2image` for DiT, `text2image` for prompt pipelines) in the same
+package. All three workflows use the same component registry and
 weights. Both named workflows skip the VAE encoder. For `latent2image`,
 pass `source_latent` in scheduler coordinates as described below.
 The CLI reads it from a SafeTensors file with a tensor named `source_latent`.
-Select `text2image` to omit the source and strength. Use the latent-only
+Select the source-free workflow to omit the source and strength. Use the latent-only
 export below when the source snapshot has no encoder weights.
 
 Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, skipped-PRK PNDM, discrete Euler, or flow
@@ -358,8 +365,8 @@ independent standard normal `noise` of the same shape. The source is already in 
 after applying the VAE shift and scale. The workflow adds noise at the first
 retained coordinate before any packing. Neither edit mode needs a mask.
 
-SD and SDXL keep `floor(steps * strength)` steps. Skipped-PRK PNDM adds a
-startup evaluation and starts with fresh history. FLUX, SD3 and SD3.5 skip the first
+SD, SDXL, PixArt and DiT keep `floor(steps * strength)` steps. Skipped-PRK PNDM adds a
+startup evaluation and starts with fresh history. FLUX, SD3, SD3.5 and AuraFlow skip the first
 `floor(steps - steps * strength)` steps. For example, with seven steps
 and strength 0.2, SD retains one step and FLUX retains two.
 
@@ -689,6 +696,15 @@ IDs start at zero and must be below `num_embeds_ada_norm`. The next row is
 reserved for unconditional guidance. The default guidance scale is 4 unless
 set at import. Values at or below 1 skip the unconditional prediction.
 Request dimensions must map to whole latent patches within the pixel budget.
+
+An edit export takes class IDs in all three workflows. Each image needs
+one ID unless a single ID is shared across the batch.
+
+```sh
+nxrt import ./dit --package-dir dit-edit --edit-strength 0.6
+nxrt generate ./dit-edit --source-image bird.png --class-label 4 --seed 42 --output edited.png
+nxrt generate ./dit-edit --workflow class2image --class-label 4 --seed 42 --output fresh.png
+```
 
 ### DiT and PixArt predictions
 
