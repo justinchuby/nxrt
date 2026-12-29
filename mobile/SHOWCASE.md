@@ -11,7 +11,7 @@ new example after both apps can actually run its pinned model.
 | Experience | Interaction and visible result | Acceptance beyond successful loading |
 | --- | --- | --- |
 | Decisions | Edit one support ticket. Route it to a team, estimate urgency and check whether it asks for a refund. | Compare distributions, expected score and yes probability with the reference. Change a detail and rerun. |
-| Text to speech | Type a sentence, choose a bundled licensed voice and hear the first audio while later chunks run. | Compare phoneme IDs and PCM against reference fixtures. Check sample rate, clipping, interruption, headphone changes and replay. |
+| Text to speech | MMS English already renders a short sentence. Next add selectable voices and play the first chunk while later chunks run. | Check input IDs and PCM against pinned fixtures. Check sample rate, clipping, interruption, headphone changes and replay. |
 | Multimodal chat | Pick a photo, ask about an object, then ask about its color without attaching again. | Include a counterexample with the same class label and a different color. Reuse image features for follow-ups. Clear them when the image or conversation changes. |
 | Music generation | Pick a seed, duration and musical description. Generate a short original instrumental loop locally. | Validate codec frame count, waveform duration and a deterministic short reference. Stop mid-generation and verify no further PCM is queued. |
 | Text to image | Change a prompt while holding the seed fixed. Show denoising progress and the final picture. | Compare the initial latent, one scheduler step and decoded output with reference tolerances. Verify memory admission before loading the largest stage. |

@@ -806,6 +806,17 @@ extension PlaygroundUITests {
 
 extension PlaygroundUITests {
   @MainActor
+  func testSynthesis() throws {
+    try catalogExample("Download MMS voice", ready: "Synthesize speech", deleteBelow: true, large: true) { app, tap in
+      try tap("Synthesize speech", false)
+      let summary = app.staticTexts["speechReady"]
+      XCTAssertTrue(summary.waitForExistence(timeout: 60), app.debugDescription)
+      XCTAssertTrue(summary.label.contains("16 kHz mono"))
+      XCTAssertTrue(app.buttons["Play speech"].exists)
+    }
+  }
+
+  @MainActor
   func testDecision() throws {
     try catalogExample("Download MobileBERT", ready: "Analyze ticket", deleteBelow: true) { app, tap in
       for team in ["Billing", "Technical"] {
@@ -852,7 +863,7 @@ extension PlaygroundUITests {
   }
 
   @MainActor
-  private func catalogExample(_ download: String, ready: String = "Inspect model", deleteBelow: Bool = false,
+  private func catalogExample(_ download: String, ready: String = "Inspect model", deleteBelow: Bool = false, large: Bool = false,
                               check: (XCUIApplication, (String, Bool) throws -> Void) throws -> Void) throws {
     let app = XCUIApplication()
     app.launch()
@@ -868,8 +879,12 @@ extension PlaygroundUITests {
     if !app.buttons["Check Hub file"].waitForExistence(timeout: 5) {
       try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
     }
+    if large {
+      app.buttons["modelLimit"].tap()
+      app.buttons["256 MiB"].tap()
+    }
     try tap(download)
-    XCTAssertTrue(app.buttons[ready].waitForExistence(timeout: 90), app.debugDescription)
+    XCTAssertTrue(app.buttons[ready].waitForExistence(timeout: large ? 180 : 90), app.debugDescription)
     try check(app, tap)
     if deleteBelow { app.swipeUp(velocity: .slow) } else { app.swipeDown(velocity: .slow) }
     try tap("Delete from Models", up: deleteBelow)

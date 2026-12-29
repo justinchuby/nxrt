@@ -418,6 +418,7 @@ internal fun Models(lifecycle: Lifecycle) {
     val host = LocalAdmission.current
     val activity = LocalContext.current
     val context = activity.applicationContext
+    val voice = remember { Synthesis(context) }
     val decision = remember { Decision(context) }
     val stories = remember { Stories(context) }
     val speech = remember {
@@ -754,6 +755,13 @@ internal fun Models(lifecycle: Lifecycle) {
             if (slot != null) TextButton({ select(null) }, enabled = idle) { Text("Add model") }
         }
         if (slot != null) {
+            if (slot.source == voice.model.url.toString()) {
+                if (modelLimit < voice.model.bytes) {
+                    Text("Choose 256 MiB or higher under Model limit to load the installed voice.")
+                } else {
+                    key(slot.root) { SynthesisLab(voice, slot.root, lifecycle, idle) { useModel(slot, it) } }
+                }
+            }
             if (slot.source == decision.model.url.toString()) {
                 key(slot.root) { DecisionLab(decision, slot.root, lifecycle, idle) { useModel(slot, it) } }
             }
@@ -1000,6 +1008,16 @@ internal fun Models(lifecycle: Lifecycle) {
             Button({
                 start { refresh(library.install(stories.model, null, companions = listOf(stories.tokenizer))) }
             }, enabled = idle) { Text("Download TinyStories") }
+            Text("Text to speech · English", style = MaterialTheme.typography.titleMedium)
+            Text("Xenova/mms-tts-eng · 115 MB · Base model CC BY-NC 4.0 · Noncommercial use only")
+            TextButton({ links.openUri("https://huggingface.co/facebook/mms-tts-eng") }) {
+                Text("Review MMS voice license")
+            }
+            val fitsVoice = modelLimit >= voice.model.bytes + voice.vocab.bytes
+            if (!fitsVoice) Text("Choose 256 MiB or higher under Model limit to download this voice.")
+            Button({
+                start { refresh(library.install(voice.model, null, companions = listOf(voice.vocab), budget = modelLimit)) }
+            }, enabled = idle && fitsVoice) { Text("Download MMS voice") }
             Text("Decision · English", style = MaterialTheme.typography.titleMedium)
             Text("Xenova/mobilebert-uncased-mnli · 28 MB including tokenizer · License unspecified")
             TextButton({ links.openUri("https://huggingface.co/Xenova/mobilebert-uncased-mnli") }) {

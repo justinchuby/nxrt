@@ -1,11 +1,30 @@
 package ai.nxrt.playground
 
+import ai.nxrt.Tensor
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
 class SpeechStreamTest {
+    @Test fun synthesis() {
+        val vocab = mapOf('k' to 0L, 'a' to 26L, ' ' to 19L)
+        assertArrayEquals(longArrayOf(0, 0, 0, 19, 0, 26, 0), voiceIds(" K, a!", vocab::getValue))
+        for (text in listOf("", "!!!", "A2", "你好", "a".repeat(101))) {
+            assertThrows(IllegalArgumentException::class.java) { voiceIds(text, vocab::getValue) }
+        }
+        val output = Tensor.floats(longArrayOf(1, 3), floatArrayOf(-1.2f, .5f, 1.2f))
+        assertArrayEquals(shortArrayOf(-32767, 16383, 32767), voicePcm(output))
+        for (bad in listOf(0f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                voicePcm(Tensor.floats(longArrayOf(1, 1), floatArrayOf(bad)))
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            voicePcm(Tensor.floats(longArrayOf(1), floatArrayOf(1f)))
+        }
+    }
+
     private fun collect(length: Int) = runBlocking {
         speechWindows { samples, offset, requested ->
             val count = minOf(317, requested, length - offset)

@@ -186,6 +186,32 @@ class PlaygroundTest {
         waitForText(download)
     }
 
+    @Test fun synthesis() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("Download MMS voice")
+        ui.onNodeWithText("Download MMS voice").assertIsNotEnabled()
+        ui.onNodeWithText("Model limit · 64 MiB").performScrollTo().performClick()
+        ui.onNodeWithText("256 MiB").performClick()
+        ui.onNodeWithText("Download MMS voice").performScrollTo().performClick()
+        waitForText("Synthesize speech", 180000)
+        ui.onNodeWithText("Synthesize speech").performScrollTo().performClick()
+        waitForText("16 kHz mono", 90000, substring = true)
+        ui.onNodeWithText("Play speech").assertExists()
+        if (InstrumentationRegistry.getArguments().getString("playSpeech") == "true") {
+            ui.onNodeWithText("Play speech").performScrollTo().performClick()
+            waitForText("Stop playback")
+            ui.onNodeWithText("Stop playback").performScrollTo().performClick()
+            waitForText("Play speech")
+            ui.waitUntil(10000) { ui.onAllNodes(hasText("Play speech") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("Play speech").performScrollTo().performClick()
+            waitForText("Stop playback")
+            waitForText("Play speech", 35000)
+            ui.onNodeWithText("Audio playback stalled", substring = true).assertDoesNotExist()
+        }
+        removeExample("Download MMS voice")
+    }
+
     @Test fun decision() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()
