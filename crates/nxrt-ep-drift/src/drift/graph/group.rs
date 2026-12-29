@@ -75,16 +75,17 @@ pub(super) fn lower(
             .and_then(|spec| spec.group_matrix())
             .ok_or_else(|| unsupported(node, "invalid grouped normalization geometry"))?;
         let rows = builder.reshape(x, matrix)?;
-        let (centered, std, mean) =
-            centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
-        // Match RegionProgram::normalize_rows, including rounding
-        // the inverse before multiplication on deep residual paths.
-        let one = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &1f32.to_le_bytes())?;
-        let one = expand_wire(builder, &one, std.shape())?;
-        let inverse = builder.binary(Binary::Div, &one, &std)?;
         if subgroup && rank == 4 && aligned(x.shape(), matrix) {
-            // Recompute the subtraction in the affine shader so the centered
-            // tensor has one consumer and can fuse into the variance square.
+            let (std, mean) =
+                if builder.supports_x_workgroup(256)? && builder.max_workgroup_bytes()? >= 4096 {
+                    let (mean, var) = spatial_statistics(builder, &rows)?;
+                    (standard_deviation(builder, &var, eps)?, mean)
+                } else {
+                    let (_, std, mean) =
+                        centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
+                    (std, mean)
+                };
+            let inverse = reciprocal(builder, &std)?;
             let fused = swish(graph, *output);
             let value = emit(
                 builder,
@@ -97,6 +98,9 @@ pub(super) fn lower(
             )?;
             return Ok((value, fused));
         }
+        let (centered, std, _) =
+            centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
+        let inverse = reciprocal(builder, &std)?;
         let normalized = builder.binary(Binary::Mul, &centered, &inverse)?;
         builder.reshape(&normalized, x.shape())?
     } else {
@@ -106,6 +110,74 @@ pub(super) fn lower(
     let bias = builder.reshape(bias, affine)?;
     let scaled = builder.binary(Binary::Mul, &normed, &scale)?;
     Ok((builder.binary(Binary::Add, &scaled, &bias)?, None))
+}
+
+// Match RegionProgram::normalize_rows, including rounding the inverse
+// before multiplication on deep residual paths.
+fn reciprocal(builder: &mut Builder, std: &Value) -> Result<Value> {
+    let one = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &1f32.to_le_bytes())?;
+    let one = expand_wire(builder, &one, std.shape())?;
+    builder.binary(Binary::Div, &one, std)
+}
+
+// The native channel mean uses 256 lanes for rows with at least 1024
+// elements. Reproduce its four-way reduction tree and two scaling points
+// while computing the squared differences in registers. Keep the native
+// mean itself so its rounding is identical even at large offsets.
+fn spatial_statistics(builder: &mut Builder, rows: &Value) -> Result<(Value, Value)> {
+    let [_, _, groups, size] = rows.shape();
+    let mean = builder.reduce(crate::drift::builder::Reduction::Mean, rows, 0b1000)?;
+    // Match the host-computed multiplier even for non-power-of-two rows.
+    // A scalar port lets different row widths share the same pipeline.
+    let factor = (256.0 / f64::from(size)) as f32;
+    let scale = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &factor.to_le_bytes())?;
+    let output = Tensor::new([1, 1, groups, 1], Scalar::F32)?;
+    let shader = r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGroupId<1>();
+  int lane = ucl::GetLocalId<0>();
+  threadgroup float4 sums[256];
+  float4 total = float4(0.0f);
+  float center = args.avg.Read(row, 0, 0, 0).x;
+  for (int i = lane; i < args.src.Slices(); i += 256) {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    float4 d = args.src.Read(row, 0, i, 0) - center;
+    total += d * d;
+  }
+  sums[lane] = total * args.scale.Read(0, 0, 0, 0).x;
+  ucl::SyncThreads<WorkGroup, Local>();
+  #pragma unroll
+  for (int stride = 1; stride <= 4; stride *= 4) {
+    if (lane < 64 / stride) {
+      int base = lane * stride * 4;
+      sums[base] = sums[base] + sums[base + stride]
+                   + sums[base + 2 * stride] + sums[base + 3 * stride];
+    }
+    ucl::SyncThreads<WorkGroup, Local>();
+  }
+  if (lane != 0) return;
+  float4 sum = sums[0];
+  #pragma unroll
+  for (int i = 16; i < 256; i += 16) sum += sums[i];
+  sum *= 1.0f / 256.0f;
+  sum.x += sum.y;
+  sum.x += sum.z;
+  sum.x += sum.w;
+  args.variance.Write(sum, row, 0, 0, 0);
+}
+"#;
+    // SAFETY: each workgroup owns one complete row. All lanes reach every barrier.
+    let values = unsafe {
+        builder.shader(
+            shader,
+            &[(c"src", rows), (c"avg", &mean), (c"scale", &scale)],
+            &[(c"variance", output)],
+            Some([256, groups as u32, 1]),
+            Some([256, 1, 1]),
+        )?
+    };
+    Ok((mean, values[0].clone()))
 }
 
 fn emit(
@@ -226,6 +298,9 @@ fn metal_spatial_group_matches_unfused_rounding() -> anyhow::Result<()> {
         (2, 43, 12, 2),
         (2, 32, 64, 2),
         (2, 80, 128, 2),
+        // Non-power-of-two multiplier and a partial final 256-lane pass.
+        (2, 129, 260, 2),
+        (1, 512, 512, 1),
         (1, 43, 12, 1),
         (2, 32, 64, 4),
     ] {
