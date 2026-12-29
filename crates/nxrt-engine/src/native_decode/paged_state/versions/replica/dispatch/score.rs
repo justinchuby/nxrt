@@ -169,6 +169,7 @@ pub(super) fn check_windows(
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Policy {
+    pub(super) query_heads: usize,
     pub(super) width: usize,
     pub(super) log_normalizer: bool,
     pub(super) score: ScorePort,
@@ -397,7 +398,7 @@ impl Policy {
             .enumerate()
         {
             let width = width.get();
-            let heads = |shared| if shared { 1 } else { region.query_heads() };
+            let heads = |shared| if shared { 1 } else { rule.query_heads };
             let score = match rule.score {
                 None => ScorePort::Plain,
                 Some(KvScoreKind::Visibility {
@@ -505,6 +506,7 @@ impl Policy {
                 Window::Lengths
             };
             policies.push(Policy {
+                query_heads: rule.query_heads,
                 log_normalizer: rule.log_normalizer,
                 width,
                 score,
@@ -550,7 +552,7 @@ impl Policy {
         let key = |policy: &Self, edge, grid: bool| {
             (!matches!(policy.window, Window::Rebased(_))).then_some((
                 edge,
-                grid.then_some(policy.mask_rows),
+                grid.then_some((policy.mask_rows, policy.query_heads)),
                 policy.window == Window::PaddedStart,
             ))
         };
@@ -563,7 +565,12 @@ impl Policy {
             // a finite window would cover every representable key.
             let span = (left.is_none(), left);
             let rows = policies[index].mask_rows;
-            let (reader, best, shared_rows) = widest.entry(binding).or_insert((index, span, rows));
+            let heads = policies[index].query_heads;
+            let (reader, best, shared_rows, shared_heads) =
+                widest.entry(binding).or_insert((index, span, rows, heads));
+            if heads != *shared_heads {
+                *shared_heads = 1;
+            }
             if rows != *shared_rows {
                 *shared_rows = 1;
             }
@@ -576,8 +583,16 @@ impl Policy {
             let Some(binding) = key(&policies[index], edge, grid) else {
                 continue;
             };
-            let (reader, span, rows) = widest[&binding];
+            let (reader, span, rows, heads) = widest[&binding];
             policies[index].mask_rows = rows;
+            // Unequal Hq forces a shared direct mask to broadcast even
+            // when its head axis is symbolic. Stage that singleton once.
+            if heads == 1
+                && let ScorePort::Rows(_, h) | ScorePort::Repeated(_, h) =
+                    &mut policies[index].score
+            {
+                *h = 1;
+            }
             if index == reader || matches!(policies[index].score, ScorePort::Plain) {
                 continue;
             }

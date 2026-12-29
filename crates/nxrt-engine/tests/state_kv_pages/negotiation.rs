@@ -947,7 +947,7 @@ fn a_write_without_contexts_still_requires_one_successful_append() -> anyhow::Re
     };
     let region = proof();
     assert_eq!(region.readers(), 0);
-    assert_eq!(region.query_heads(), 0);
+    assert_eq!(region.reader_options().count(), 0);
     let feeds = [("x", &[1., 2.][..])];
     let inputs = KvRowInputs::unmasked(&feeds);
     let bound = region.bind(0, 1, 2, 2, inputs).unwrap();

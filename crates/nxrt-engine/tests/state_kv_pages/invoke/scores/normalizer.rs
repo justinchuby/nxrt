@@ -375,6 +375,15 @@ fn long_read_returns_one_normalizer_per_row_and_validates_ep_completion() -> any
 
 #[test]
 fn causal_readers_share_one_padding_row_but_align_their_own_queries() -> anyhow::Result<()> {
+    causal_readers(2, false)
+}
+
+#[test]
+fn different_query_heads_align_masks_and_normalizers() -> anyhow::Result<()> {
+    causal_readers(4, true)
+}
+
+fn causal_readers(heads: usize, symbolic_mask: bool) -> anyhow::Result<()> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
         max_inline_bytes: 128,
@@ -388,12 +397,19 @@ fn causal_readers_share_one_padding_row_but_align_their_own_queries() -> anyhow:
     let long = g.input(
         "long",
         DataType::Float32,
-        vec![1.into(), 2.into(), 3.into(), 2.into()],
+        vec![1.into(), heads.into(), 3.into(), 2.into()],
     )?;
+    // Both readers accept a singleton at run time. A projected mask
+    // expanded for the short reader cannot be reused for the long one.
+    let mask_heads = if symbolic_mask {
+        g.symbol("mask_heads")?
+    } else {
+        1.into()
+    };
     let mask = g.input(
         "keep",
         DataType::Bool,
-        vec![1.into(), 1.into(), 1.into(), 4.into()],
+        vec![1.into(), mask_heads, 1.into(), 4.into()],
     )?;
     let mut options = KvAttentionOptions::default();
     options.visibility.causal = true;
@@ -419,7 +435,7 @@ fn causal_readers_share_one_padding_row_but_align_their_own_queries() -> anyhow:
     let cap = 4.try_into()?;
     let owner = KvOwner::with_store(cap, calls.observe(pool(4)?));
     let short = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
-    let long = Tensor::zeros(DataType::Float32, vec![1, 2, 3, 2])?;
+    let long = Tensor::zeros(DataType::Float32, vec![1, heads, 3, 2])?;
     let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 4], &[1, 0, 1, 1])?;
     for (index, mut s) in [
         session(graph.clone(), cpu()?, &KvOwner::dense(cap))?,
@@ -442,13 +458,19 @@ fn causal_readers_share_one_padding_row_but_align_their_own_queries() -> anyhow:
         )?;
         assert_eq!(s.has_tensor_projection(), index == 0, "session {index}");
         let last = 20f32 / 3.;
-        for (name, n, width, expected) in [
-            ("one", 1, 2, vec![last; 4]),
-            ("many", 3, 2, [2., 2., 4., 4., last, last].repeat(2)),
-            ("z", 3, 1, [0., 2f32.ln(), 3f32.ln()].repeat(2)),
+        for (name, h, n, width, expected) in [
+            ("one", 2, 1, 2, vec![last; 4]),
+            (
+                "many",
+                heads,
+                3,
+                2,
+                [2., 2., 4., 4., last, last].repeat(heads),
+            ),
+            ("z", heads, 3, 1, [0., 2f32.ln(), 3f32.ln()].repeat(heads)),
         ] {
             let y = result.tensor(name)?;
-            assert_eq!(y.shape, [1, 2, n, width]);
+            assert_eq!(y.shape, [1, h, n, width]);
             for (a, b) in y.to_vec_f32().into_iter().zip(expected) {
                 assert!((a - b).abs() < 2e-5, "session {index} {name}: {a} vs {b}");
             }

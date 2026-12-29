@@ -40,21 +40,24 @@ impl StateCompiler<KvRowRegion> for CpuExecutionProvider {
 
     fn compile(&self, region: &KvRowRegion) -> Result<Box<dyn StateKernel<KvRowRegion>>> {
         Ok(Box::new(RowAttention {
-            heads: region.query_heads(),
-            readers: region.readers(),
+            heads: region.reader_options().map(|r| r.query_heads).collect(),
         }))
     }
 }
 
 struct RowAttention {
-    heads: usize,
-    readers: usize,
+    heads: Box<[usize]>,
 }
 
 impl StateKernel<KvRowRegion> for RowAttention {
     fn run(&self, call: &mut KvRowDispatch<'_>) -> Result<Vec<Vec<f32>>> {
         let rows = call.rows();
-        if rows.region().query_heads() != self.heads || rows.queries().len() != self.readers {
+        if self
+            .heads
+            .iter()
+            .copied()
+            .ne(rows.queries().iter().map(|r| r.query_heads))
+        {
             return Err(EpError::KernelFailed(
                 "KV query profile changed, recompile the complete row region".into(),
             ));
@@ -62,19 +65,19 @@ impl StateKernel<KvRowRegion> for RowAttention {
         // Even a write with no attention output must acquire its private
         // successor exactly once. No score storage or history read is needed.
         let history = call.acquire()?;
-        if self.readers == 0 {
+        if self.heads.is_empty() {
             return Ok(Vec::new());
         }
         let key_width = rows.key_width();
         let value_width = rows.value_width();
-        let group = self.heads / rows.kv_heads();
         let default_scale = 1.0 / (key_width as f32).sqrt();
         let end = rows.read_len();
         // Reuse score storage across heads and readers. Sparse masks only
         // populate visible entries, and no per-head index list is needed.
         let mut scores = Vec::new();
-        let mut outputs = Vec::with_capacity(self.readers);
+        let mut outputs = Vec::with_capacity(self.heads.len());
         for reader in rows.queries() {
+            let group = reader.query_heads / rows.kv_heads();
             let scale = reader.options.scale.unwrap_or(default_scale);
             // Decode contiguous padding once per reader. A mask with
             // holes still filters the bounded interval in logical order.
@@ -111,7 +114,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
             let mut output = vec![0.; reader.context_len];
             let mut normalizers = reader
                 .log_normalizer
-                .then(|| vec![0.; self.heads * reader.count]);
+                .then(|| vec![0.; reader.query_heads * reader.count]);
             for (index, (q, out)) in reader
                 .values
                 .chunks_exact(key_width)
