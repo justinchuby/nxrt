@@ -126,3 +126,6 @@ docs/validation/2026-12-06-phi3-window/Phi-3-mini-128k-instruct-config.json whit
 /bazel/** text eol=lf
 /MODULE.bazel* text eol=lf
 /BUILD.bazel text eol=lf
+
+# Native ABI headers are compared byte-for-byte in CI.
+/crates/nxrt-capi/include/*.h text eol=lf

@@ -1,0 +1,17 @@
+language = "C"
+no_includes = true
+usize_is_size_t = true
+style = "both"
+documentation = true
+documentation_style = "c"
+line_length = 100
+[defines]
+"feature = hub" = "NXRT_HUB"
+[export.rename]
+OrtSession = "NxrtSession"
+OrtSessionOptions = "NxrtSessionOptions"
+OrtStatus = "NxrtStatus"
+OrtValue = "NxrtValue"
+OrtErrorCode = "NxrtErrorCode"
+[enum]
+rename_variants = "QualifiedScreamingSnakeCase"

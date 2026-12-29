@@ -2,12 +2,15 @@
 use super::{OrtErrorCode, OrtSession, OrtStatus, guard};
 use nxrt_ir::Dim;
 
-/// A view valid until the next operation on the session. See nxrt.h.
+/// Prepared graph facts, not an execution guarantee. Copy before the next session call.
 #[repr(C)]
 pub struct NxrtPort {
+    /// Borrowed UTF-8 bytes, not NUL-terminated.
     pub name: *const u8,
     pub name_len: usize,
+    /// ONNX tensor element type. Zero when unknown.
     pub data_type: i32,
+    /// -1 for an unknown rank or non-tensor, 0 for a scalar.
     pub rank: i64,
 }
 
@@ -25,7 +28,7 @@ fn ports(session: &OrtSession, output: i32) -> Result<&[nxrt_ir::ValueId], (OrtE
     }
 }
 
-/// Return the number of session input or output ports.
+/// Return the number of session ports. Pass output=0 for inputs or 1 for outputs.
 ///
 /// # Safety
 /// Provide a live owner-thread session and disjoint writable output.
@@ -54,6 +57,10 @@ fn extent(dim: Dim) -> Result<i64, (OrtErrorCode, String)> {
 }
 
 /// Describe one port and optionally copy dimensions into a caller-owned array.
+/// Pass output=0 for inputs or 1 for outputs. Query with dimensions=NULL and
+/// capacity=0 first. For known rank, repeat with rank writable int64_t elements.
+/// Equal negative dimensions indicate the same symbol within this session.
+/// Replace them with concrete sizes before inference.
 ///
 /// # Safety
 /// Provide a live owner-thread session and a writable port. The optional dimensions

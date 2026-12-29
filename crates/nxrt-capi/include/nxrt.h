@@ -1,97 +1,349 @@
+/* Generated from nxrt-capi by python3 scripts/generate_capi.py. Do not edit. */
 #ifndef NXRT_CAPI_H
 #define NXRT_CAPI_H
 
 #include <stddef.h>
 #include <stdint.h>
 
+/* All strings passed as C strings are NUL-terminated UTF-8.
+ * A NULL status means success. Release every owned handle exactly once.
+ * Serialize session access and destruction on its owner thread. */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Standalone Native ABI. Keep handles opaque across language boundaries.
- * Every returned non-null status is an owned error. NULL means success.
- * Release every owned handle exactly once. All release functions accept NULL.
- * Serialize access to a session and its destruction on one owner thread.
- * All string inputs are NUL-terminated UTF-8 without interior NUL bytes. */
-typedef struct NxrtSession NxrtSession;
-typedef struct NxrtSessionOptions NxrtSessionOptions;
-typedef struct NxrtValue NxrtValue;
-typedef struct NxrtStatus NxrtStatus;
-
+/*
+ ORT-compatible status code for the C API layer.
+ */
 typedef enum NxrtErrorCode {
-    NXRT_OK = 0,
-    NXRT_FAIL = 1,
-    NXRT_INVALID_ARGUMENT = 2,
-    NXRT_NO_SUCH_FILE = 3,
-    NXRT_NO_MODEL = 4,
-    NXRT_ENGINE_MISMATCH = 5,
-    NXRT_INVALID_PROTOBUF = 6,
-    NXRT_MODEL_LOADED = 7,
-    NXRT_NOT_IMPLEMENTED = 8,
-    NXRT_INVALID_GRAPH = 10,
-    NXRT_EP_FAIL = 11
+  NXRT_OK = 0,
+  NXRT_FAIL = 1,
+  NXRT_INVALID_ARGUMENT = 2,
+  NXRT_NO_SUCH_FILE = 3,
+  NXRT_NO_MODEL = 4,
+  NXRT_ENGINE_MISMATCH = 5,
+  NXRT_INVALID_PROTOBUF = 6,
+  NXRT_MODEL_LOADED = 7,
+  NXRT_NOT_IMPLEMENTED = 8,
+  NXRT_INVALID_GRAPH = 10,
+  NXRT_EP_FAIL = 11,
 } NxrtErrorCode;
 
-/* The version lives for the process lifetime. Copy an error message before
- * releasing its status. Neither string belongs to the caller. */
-const char *nxrt_get_version_string(void);
-NxrtErrorCode nxrt_get_error_code(const NxrtStatus *status);
-const char *nxrt_get_error_message(const NxrtStatus *status);
-void nxrt_release_status(NxrtStatus *status);
+/*
+ Opaque session handle wrapping an [`InferenceSession`].
+ */
+typedef struct NxrtSession NxrtSession;
 
-NxrtStatus *nxrt_create_session_options(NxrtSessionOptions **out);
-NxrtStatus *nxrt_add_session_config_entry(NxrtSessionOptions *options,
-                                          const char *key, const char *value);
-void nxrt_release_session_options(NxrtSessionOptions *options);
+/*
+ Opaque session-options handle: an ordered bag of string key/value config
+ entries set via [`nxrt_add_session_config_entry`] (ORT's
+ `AddSessionConfigEntry`) and consumed by [`nxrt_create_session_with_options`].
 
-/* Model paths refer to local files. Options are borrowed only during creation. */
-NxrtStatus *nxrt_create_session(const char *model_path, NxrtSession **out);
-NxrtStatus *nxrt_create_session_with_options(const char *model_path,
-                                             const NxrtSessionOptions *options,
-                                             NxrtSession **out);
-void nxrt_release_session(NxrtSession *session);
+ This is the C-API path by which ORT tooling sets the `ep.context_*` options
+ that drive the EPContext dump: the entries are forwarded verbatim to
+ [`SessionBuilder::option`], so their parsing/validation lives in one place
+ (the session layer) and the C API adds no divergent option logic.
+ */
+typedef struct NxrtSessionOptions NxrtSessionOptions;
 
-/* Prepared graph facts, not an execution guarantee. Set output to 0 for
- * inputs or 1 for outputs. Call with dimensions=NULL and capacity=0 first.
- * For a known rank, repeat with a buffer of rank int64_t elements.
- * Negative extents identify symbolic axes within this session only.
- * Equal negative values denote the same symbol. Do not feed them to Run. */
+/*
+ An owned error status: a code plus a NUL-terminated message. Returned from
+ fallible entry points as `*mut NxrtStatus` (null == success). The caller owns
+ any non-null status and must free it with [`nxrt_release_status`].
+ */
+typedef struct NxrtStatus NxrtStatus;
+
+/*
+ Opaque tensor value handle wrapping an owned [`Tensor`].
+ */
+typedef struct NxrtValue NxrtValue;
+
+/*
+ Prepared graph facts, not an execution guarantee. Copy before the next session call.
+ */
 typedef struct NxrtPort {
-    const uint8_t *name; /* borrowed UTF-8, copy before next session call */
-    size_t name_len;
-    int32_t data_type;   /* ONNX type, 0 if no known tensor type */
-    int64_t rank;        /* -1 unknown/non-tensor, 0 scalar */
+  /*
+   Borrowed UTF-8 bytes, not NUL-terminated.
+   */
+  const uint8_t *name;
+  size_t name_len;
+  /*
+   ONNX tensor element type. Zero when unknown.
+   */
+  int32_t data_type;
+  /*
+   -1 for an unknown rank or non-tensor, 0 for a scalar.
+   */
+  int64_t rank;
 } NxrtPort;
-NxrtStatus *nxrt_session_port_count(const NxrtSession *session, int32_t output, size_t *count);
-NxrtStatus *nxrt_session_port(const NxrtSession *session, int32_t output, size_t index,
-                              NxrtPort *port, int64_t *dimensions, size_t capacity);
 
-/* The input bytes and shape are copied. data_type uses ONNX TensorProto
- * DataType codes. Use little-endian bytes. A scalar has rank zero and may
- * pass NULL for shape. data may be NULL only for an empty buffer. */
-NxrtStatus *nxrt_create_tensor(const void *data, size_t data_len,
-                               const int64_t *shape, size_t rank,
-                               int32_t data_type, NxrtValue **out);
-void nxrt_release_value(NxrtValue *value);
-NxrtStatus *nxrt_get_tensor_dtype(const NxrtValue *value, int32_t *out);
-NxrtStatus *nxrt_get_tensor_rank(const NxrtValue *value, size_t *out);
-/* Provide exactly rank writable dimensions. NULL is allowed for scalars. */
-NxrtStatus *nxrt_get_tensor_shape(const NxrtValue *value, int64_t *out_dims,
-                                  size_t rank);
-/* Bytes are borrowed until value is released. Use memcpy for typed access.
- * String tensors do not expose a raw byte buffer. */
-NxrtStatus *nxrt_get_tensor_data(const NxrtValue *value, const void **out_data,
-                                 size_t *out_len);
+/*
+ Return the runtime version as a C string (`ORT`'s `GetVersionString`).
 
-/* Synchronous. Names and input handles are borrowed through return. Each
- * input array has n_inputs entries and each output array has n_outputs.
- * Empty arrays may be NULL. Provide distinct writable slots initialized to
- * NULL in out_values. On success release each returned value independently
- * in any order. Results follow output_names, even after releasing session. */
-NxrtStatus *nxrt_run(NxrtSession *session, const char *const *input_names,
-                     const NxrtValue *const *input_values, size_t n_inputs,
-                     const char *const *output_names, size_t n_outputs,
-                     NxrtValue **out_values);
+ # Safety
+ The returned pointer is valid for the lifetime of the process and must not
+ be freed by the caller.
+ */
+const char *nxrt_get_version_string(void);
+
+/*
+ Get the status code of a status. Returns [`NxrtErrorCode::Ok`] for a null
+ status (which by convention means "no error").
+
+ # Safety
+ `status`, if non-null, must be a pointer returned by this library and not
+ yet released.
+ */
+enum NxrtErrorCode nxrt_get_error_code(const struct NxrtStatus *status);
+
+/*
+ Get the NUL-terminated error message of a status. Returns an empty string
+ for a null status. The pointer is valid until the status is released.
+
+ # Safety
+ `status`, if non-null, must be a pointer returned by this library and not
+ yet released. The returned pointer must not be freed by the caller and must
+ not be used after [`nxrt_release_status`] frees `status`.
+ */
+const char *nxrt_get_error_message(const struct NxrtStatus *status);
+
+/*
+ Free a status returned by this library. Null-tolerant. Must be called
+ *exactly once* per non-null status.
+
+ # Safety
+ `status`, if non-null, must be a pointer returned by this library that has
+ not already been released. After this call the pointer is dangling and must
+ not be used again.
+ */
+void nxrt_release_status(struct NxrtStatus *status);
+
+/*
+ Create a session from an on-disk model path, writing an owned session handle
+ to `*out` on success. Wraps [`InferenceSession::load`] (auto CPU device).
+
+ On success returns null and `*out` holds a handle to release with
+ [`nxrt_release_session`]. On error returns a status and leaves `*out` null.
+
+ # Safety
+ * `model_path` must be a non-null pointer to a NUL-terminated C string that
+   is valid UTF-8.
+ * `out` must be a non-null, writable, well-aligned pointer to a
+   `*mut NxrtSession` slot.
+ */
+struct NxrtStatus *nxrt_create_session(const char *model_path, struct NxrtSession **out);
+
+/*
+ Free a session created by [`nxrt_create_session`]. Null-tolerant. Must be
+ called *exactly once* per non-null session.
+
+ # Safety
+ `session`, if non-null, must be a handle from [`nxrt_create_session`] that
+ has not already been released. After this call the pointer is dangling.
+ */
+void nxrt_release_session(struct NxrtSession *session);
+
+/*
+ Create an empty session-options handle, writing it to `*out`.
+
+ On success returns null and `*out` holds a handle to release with
+ [`nxrt_release_session_options`].
+
+ # Safety
+ `out` must be a non-null, writable, well-aligned pointer to a
+ `*mut NxrtSessionOptions` slot.
+ */
+struct NxrtStatus *nxrt_create_session_options(struct NxrtSessionOptions **out);
+
+/*
+ Free a session-options handle from [`nxrt_create_session_options`].
+ Null-tolerant. Must be called *exactly once* per non-null handle.
+
+ # Safety
+ `options`, if non-null, must be an unreleased handle from
+ [`nxrt_create_session_options`]. After this call the pointer is dangling.
+ */
+void nxrt_release_session_options(struct NxrtSessionOptions *options);
+
+/*
+ Add a string key/value config entry to `options` (ORT's
+ `AddSessionConfigEntry`). The entry is stored verbatim and only validated
+ when a session is built from these options — an unknown key or invalid value
+ surfaces then as `InvalidArgument` (mirroring [`SessionBuilder::build`]).
+
+ The `ep.context_enable` / `ep.context_file_path` / `ep.context_embed_mode`
+ keys reach the session's EPContext dump config this way.
+
+ # Safety
+ * `options` must be a non-null, unreleased handle from
+   [`nxrt_create_session_options`].
+ * `key` and `value` must be non-null pointers to NUL-terminated, valid UTF-8
+   C strings.
+ */
+struct NxrtStatus *nxrt_add_session_config_entry(struct NxrtSessionOptions *options,
+                                                 const char *key,
+                                                 const char *value);
+
+/*
+ Create a session from an on-disk model path, applying the string key/value
+ config entries in `options`. Each entry is forwarded to
+ [`SessionBuilder::option`], so option parsing/validation is the session
+ layer's (an unknown key or bad value fails here as `InvalidArgument`).
+
+ `options` may be null, in which case this behaves like
+ [`nxrt_create_session`] (no extra options).
+
+ # Safety
+ * `model_path` must be a non-null pointer to a NUL-terminated, valid UTF-8
+   C string.
+ * `options`, if non-null, must be an unreleased handle from
+   [`nxrt_create_session_options`].
+ * `out` must be a non-null, writable, well-aligned pointer to a
+   `*mut NxrtSession` slot.
+ */
+struct NxrtStatus *nxrt_create_session_with_options(const char *model_path,
+                                                    const struct NxrtSessionOptions *options,
+                                                    struct NxrtSession **out);
+
+/*
+ Create an input tensor value from caller-owned bytes, copying them into an
+ owned [`Tensor`]. Validates that `data_len` equals the storage size implied
+ by `dtype` and `shape`.
+
+ `data_type` is the ONNX `TensorProto.DataType` integer (e.g. 1 = FLOAT,
+ 7 = INT64). The bytes are interpreted little-endian, matching the runtime.
+
+ # Safety
+ * `out` must be a non-null, writable, well-aligned `*mut NxrtValue` slot.
+ * `shape` must point to `rank` readable, well-aligned `i64` values (may be
+   null iff `rank == 0`, denoting a scalar).
+ * `data` must point to `data_len` readable bytes (may be null iff
+   `data_len == 0`). The bytes are copied; the caller retains ownership.
+ */
+struct NxrtStatus *nxrt_create_tensor(const void *data,
+                                      size_t data_len,
+                                      const int64_t *shape,
+                                      size_t rank,
+                                      int32_t data_type,
+                                      struct NxrtValue **out);
+
+/*
+ Free a value created by [`nxrt_create_tensor`] or returned from
+ [`nxrt_run`]. Null-tolerant. Must be called *exactly once* per non-null
+ value.
+
+ # Safety
+ `value`, if non-null, must be a handle produced by this library that has not
+ already been released. After this call the pointer is dangling.
+ */
+void nxrt_release_value(struct NxrtValue *value);
+
+/*
+ Write the ONNX `TensorProto.DataType` integer of a value to `*out`.
+
+ # Safety
+ * `value` must be a non-null, unreleased [`NxrtValue`] handle.
+ * `out` must be a non-null, writable, well-aligned `*mut i32`.
+ */
+struct NxrtStatus *nxrt_get_tensor_dtype(const struct NxrtValue *value, int32_t *out);
+
+/*
+ Write the rank (number of dimensions) of a value to `*out`.
+
+ # Safety
+ * `value` must be a non-null, unreleased [`NxrtValue`] handle.
+ * `out` must be a non-null, writable, well-aligned `*mut usize`.
+ */
+struct NxrtStatus *nxrt_get_tensor_rank(const struct NxrtValue *value, size_t *out);
+
+/*
+ Copy the value's dimensions into the caller's `out_dims` buffer. `rank` must
+ equal the value's rank (query it first with [`nxrt_get_tensor_rank`]); a
+ mismatch is rejected as an error.
+
+ # Safety
+ * `value` must be a non-null, unreleased [`NxrtValue`] handle.
+ * `out_dims` must point to `rank` writable, well-aligned `i64` slots (may be
+   null iff `rank == 0`).
+ */
+struct NxrtStatus *nxrt_get_tensor_shape(const struct NxrtValue *value,
+                                         int64_t *out_dims,
+                                         size_t rank);
+
+/*
+ Expose a read-only pointer to a value's raw little-endian element bytes and
+ its byte length. The pointer is valid until the value is released.
+ Use memcpy for typed access. String tensors have no raw byte buffer.
+
+ # Safety
+ * `value` must be a non-null, unreleased [`NxrtValue`] handle.
+ * `out_data` must be a non-null, writable `*mut *const c_void`.
+ * `out_len` must be a non-null, writable `*mut usize`.
+ * The returned pointer must not be used after the value is released.
+ */
+struct NxrtStatus *nxrt_get_tensor_data(const struct NxrtValue *value,
+                                        const void **out_data,
+                                        size_t *out_len);
+
+/*
+ Run inference. Binds `n_inputs` named input values, drives
+ [`InferenceSession::run`], then writes `n_outputs` owned output value handles
+ (selected by `output_names`) into `out_values`.
+
+ Output order follows `output_names`: each requested name is matched against
+ the model's declared outputs. On any error nothing is written to the
+ caller's slots (they are pre-nulled) and all partially-produced handles are
+ freed, so the caller never owns a leaked or half-initialized value.
+ Release each successful result with nxrt_release_value. Results outlive the session.
+
+ # Safety
+ * `session` must be a non-null, unreleased [`NxrtSession`] handle.
+ * `input_names` / `input_values` must each point to `n_inputs` readable
+   elements (may be null iff `n_inputs == 0`). Each name must be a non-null
+   NUL-terminated UTF-8 C string; each value a non-null unreleased
+   [`NxrtValue`].
+ * `output_names` must point to `n_outputs` readable non-null NUL-terminated
+   UTF-8 C strings (may be null iff `n_outputs == 0`).
+ * `out_values` must point to `n_outputs` writable `*mut NxrtValue` slots (may
+   be null iff `n_outputs == 0`).
+ */
+struct NxrtStatus *nxrt_run(struct NxrtSession *session,
+                            const char *const *input_names,
+                            const struct NxrtValue *const *input_values,
+                            size_t n_inputs,
+                            const char *const *output_names,
+                            size_t n_outputs,
+                            struct NxrtValue **out_values);
+
+/*
+ Return the number of session ports. Pass output=0 for inputs or 1 for outputs.
+
+ # Safety
+ Provide a live owner-thread session and disjoint writable output.
+ */
+struct NxrtStatus *nxrt_session_port_count(const struct NxrtSession *session,
+                                           int32_t output,
+                                           size_t *count);
+
+/*
+ Describe one port and optionally copy dimensions into a caller-owned array.
+ Pass output=0 for inputs or 1 for outputs. Query with dimensions=NULL and
+ capacity=0 first. For known rank, repeat with rank writable int64_t elements.
+ Equal negative dimensions indicate the same symbol within this session.
+ Replace them with concrete sizes before inference.
+
+ # Safety
+ Provide a live owner-thread session and a writable port. The optional dimensions
+ array must hold capacity elements. All outputs must be disjoint from each other
+ and the session. Copy name bytes before any further operation on the session.
+ */
+struct NxrtStatus *nxrt_session_port(const struct NxrtSession *session,
+                                     int32_t output,
+                                     size_t index,
+                                     struct NxrtPort *port,
+                                     int64_t *dimensions,
+                                     size_t capacity);
 
 #ifdef __cplusplus
 }
