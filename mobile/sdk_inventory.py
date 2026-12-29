@@ -84,6 +84,28 @@ def android(root, version):
                 f"{name} has unexpected libraries {libs}",
             )
             with zipfile.ZipFile(io.BytesIO(aar.read("classes.jar"))) as jar:
+                wrappers = {
+                    "ModelSource",
+                    "LocalFileSource",
+                    "StagingPolicy",
+                    "ModelStore",
+                }
+                if "hub" in features:
+                    wrappers.add("HubSelection")
+                with zipfile.ZipFile(root / (base + "-sources.jar")) as sources:
+                    for wrapper in wrappers:
+                        jar.getinfo(f"ai/nxrt/{wrapper}.class")
+                        source = (
+                            "ModelSource"
+                            if wrapper in {"LocalFileSource", "StagingPolicy"}
+                            else wrapper
+                        )
+                        sources.getinfo(f"ai/nxrt/{source}.kt")
+                require(
+                    ("ai/nxrt/HubSelection.class" in jar.namelist())
+                    == ("hub" in features),
+                    f"{name} has the wrong Hub selection capability",
+                )
                 bindings = sorted(
                     p for p in jar.namelist() if p.endswith("Native.class")
                 )
@@ -130,7 +152,16 @@ def apple(root, version, genai):
         zipfile.ZipFile(root / names[1]) as swift,
     ):
         swift.getinfo("sdk/LICENSE")
-        swift.getinfo("sdk/apple/Package.swift")
+        for path in (
+            "Package.swift",
+            "Sources/NXRTModelSource/ModelSource.swift",
+            "Sources/NXRTModelSource/ModelStore.swift",
+            "Sources/NXRTHub/HubSelection.swift",
+            "HuggingFace/Package.swift",
+            "HuggingFace/Package.resolved",
+            "HuggingFace/Sources/NXRTHuggingFace/HuggingFaceSource.swift",
+        ):
+            swift.getinfo("sdk/apple/" + path)
         for archive in (native, swift):
             paths = archive.namelist()
             require(

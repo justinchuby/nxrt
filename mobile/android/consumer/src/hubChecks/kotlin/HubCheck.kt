@@ -2,6 +2,7 @@ package ai.nxrt.consumer
 
 import ai.nxrt.HubArtifact
 import ai.nxrt.HubGroup
+import ai.nxrt.HubSelection
 import ai.nxrt.Session
 import ai.nxrt.Tensor
 import android.content.Context
@@ -62,6 +63,9 @@ private fun checkExternal(context: Context, directory: File) {
     check(plan.downloadBytes == 8L && plan.additionalPeakBytes == entry.bytes + 16)
     check(runCatching { plan.publish(directory) }.isFailure)
     plan.files.single().install(weights, directory)
+    val selection = HubSelection(entry, plan.files, 4096)
+    check(HubSelection.restore(selection.descriptor, 4096).open(directory) ==
+        selection.files.map { it.file(directory) })
     plan.publish(directory)
     val path = HubGroup.open(plan.descriptor, directory, 4096)
     Session.open(path.absolutePath).use { session ->

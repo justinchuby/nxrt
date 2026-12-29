@@ -2,6 +2,11 @@ name: Mobile SDK consumers
 
 on:
   workflow_dispatch:
+    inputs:
+      snapshots:
+        description: Retain checked pre-release SDKs and Android native symbols for seven days
+        type: boolean
+        default: false
   pull_request:
     paths:
       - mobile/**
@@ -64,6 +69,30 @@ jobs:
           xcodebuild -project Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
             -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO -derivedDataPath DerivedData build
           python3 ../../scripts/verify_apple_mobile.py DerivedData/Build/Products/Release-iphoneos/Playground.app/Playground
+      - name: Record Apple snapshot toolchain
+        if: github.event_name == 'workflow_dispatch' && inputs.snapshots
+        run: |
+          {
+            echo "source=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            rustc -Vv
+            xcodebuild -version
+            swift --version
+            xcrun --sdk iphoneos --show-sdk-version
+            xcrun --sdk iphonesimulator --show-sdk-version
+            shasum -a 256 Cargo.lock mobile/apple/HuggingFace/Package.resolved
+          } > mobile/apple/Artifacts/build-info.txt
+      - name: Retain checked Apple SDK snapshots
+        if: github.event_name == 'workflow_dispatch' && inputs.snapshots
+        uses: actions/upload-artifact@v7
+        with:
+          name: nxrt-apple-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            mobile/apple/Artifacts/build-info.txt
+            mobile/apple/Artifacts/release/
+            mobile/apple/Artifacts/release-genai/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
 
   kotlin:
     runs-on: ubuntu-24.04
@@ -93,3 +122,35 @@ jobs:
           mobile/android/stage-maven.sh :playground:assembleDebug :playground:assembleDebugAndroidTest \
             :playground:testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest
           mobile/android/check-maven.sh
+      - name: Record Android snapshot toolchain
+        if: github.event_name == 'workflow_dispatch' && inputs.snapshots
+        run: |
+          {
+            echo "source=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            rustc -Vv
+            java -version 2>&1
+            gradle --version
+            cat "$ANDROID_HOME/ndk/28.2.13676358/source.properties"
+            sha256sum Cargo.lock mobile/android/build.gradle.kts
+          } > mobile/android/build/maven/build-info.txt
+          cd mobile/android/build/symbols
+          find . -name libnxrt_jni.so -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 5
+          sha256sum -c SHA256SUMS
+      - name: Retain checked Android Maven snapshot
+        if: github.event_name == 'workflow_dispatch' && inputs.snapshots
+        uses: actions/upload-artifact@v7
+        with:
+          name: nxrt-maven-${{ github.sha }}-${{ github.run_attempt }}
+          path: mobile/android/build/maven/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - name: Retain matching native symbols separately
+        if: github.event_name == 'workflow_dispatch' && inputs.snapshots
+        uses: actions/upload-artifact@v7
+        with:
+          name: nxrt-android-symbols-${{ github.sha }}-${{ github.run_attempt }}
+          path: mobile/android/build/symbols/
+          retention-days: 7
+          if-no-files-found: error
