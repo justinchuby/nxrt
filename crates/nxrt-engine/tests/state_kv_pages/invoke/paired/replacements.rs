@@ -652,6 +652,110 @@ fn reader_graph(
 }
 
 #[test]
+fn fixed_attention_effects_observe_the_exact_old_and_new_versions() -> anyhow::Result<()> {
+    use nxrt_ir::state::{KvAlignment, KvBinding, KvOp, RecognizedKvGraph};
+    let capacity = 8.try_into()?;
+    for mode in [None, Some(IndexedMode::Linear), Some(IndexedMode::Circular)] {
+        let (mut g, b) = reader_graph(mode, KvOwner::dense(capacity), false)?;
+        let new = g.outputs()[0];
+        let old = *g.outputs().last().unwrap();
+        let reader = g.value(new).producer().unwrap();
+        let valid = g.create_named_value("valid", DataType::Int64, static_shape([1]));
+        g.add_input(valid);
+        let mut node = g.node(reader).clone();
+        node.extend_inputs([None, None, Some(valid)]);
+        g.replace_node(reader, node);
+        let binding = KvBinding {
+            past: b.past,
+            present: b.present.map(|(_, pair)| pair),
+            capacity,
+        };
+        let graph = RecognizedKvGraph::new(g, &[binding]).unwrap();
+        let ops = graph.plan().kv().unwrap().operations();
+        let [
+            KvOp::Import { state, .. },
+            KvOp::Update { past, next, .. },
+            reads @ ..,
+        ] = ops
+        else {
+            panic!("missing indexed effect in {ops:?}")
+        };
+        assert_eq!(state, past);
+        assert_ne!(past, next);
+        assert_eq!(reads.len(), 2);
+        for op in reads {
+            let KvOp::Attention {
+                state,
+                alignment,
+                output,
+                ..
+            } = op
+            else {
+                panic!("unexpected read {op:?}")
+            };
+            if *output == new {
+                assert_eq!(state, next);
+                assert_eq!(*alignment, KvAlignment::External(valid));
+            } else {
+                assert_eq!(*output, old);
+                assert_eq!(state, past);
+                assert_eq!(*alignment, KvAlignment::End);
+            }
+        }
+        let split = graph.replacements().expect("whole-bank split");
+        assert!(split.readers_bound_by_source);
+        assert!(split.writes[0].observed);
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_mask_keeps_tensor_execution_and_the_other_reader_guard() -> anyhow::Result<()> {
+    use nxrt_ir::state::{KvBinding, KvOp, RecognizedKvGraph};
+    let capacity = 8.try_into()?;
+    let (mut g, b) = reader_graph(None, pages(8)?.1, false)?;
+    let new = g.outputs()[0];
+    let old = *g.outputs().last().unwrap();
+    let reader = g.value(new).producer().unwrap();
+    let mut inputs = g.node(reader).inputs().to_vec();
+    let inverse = g.create_named_value("inverse", DataType::Bool, static_shape([8]));
+    g.insert_node(Node::new(NodeId(0), "Not", vec![inputs[3]], vec![inverse]));
+    inputs[3] = Some(inverse);
+    g.set_node_inputs(reader, inputs);
+    let binding = KvBinding {
+        past: b.past,
+        present: b.present.map(|(_, pair)| pair),
+        capacity,
+    };
+    let graph = RecognizedKvGraph::new(g.clone(), &[binding]).unwrap();
+    assert!(matches!(graph.plan().kv().unwrap().operations(), [
+        KvOp::Import {state, ..}, KvOp::Update {..}, KvOp::Attention { state: read, output, .. }
+    ] if state == read && *output == old));
+    assert!(graph.replacements().is_none());
+    let mut session = open(g, b)?;
+    assert!(session.has_tensor_projection());
+    let parent = session.initial("bank", data(8, 0)?)?;
+    let [k, v] = data(2, 100)?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 4, 1, 1])?;
+    let keep = Tensor::from_raw(DataType::Bool, vec![8], &[1, 1, 1, 1, 1, 1, 1, 0])?;
+    let slots = Tensor::from_i64(&[1, 2], &[6, 7])?;
+    let outputs = session.invoke(
+        &[
+            ("k", &k),
+            ("v", &v),
+            ("q", &q),
+            ("keep", &keep),
+            ("slots", &slots),
+        ],
+        &[("bank", &parent)],
+    )?;
+    // Only the new reader sees slot 7. The original bank averages slots 0..7.
+    assert_eq!(outputs.tensor("new")?.to_vec_f32()[0], 102.);
+    assert_eq!(outputs.tensor("old")?.to_vec_f32()[0], 6.);
+    Ok(())
+}
+
+#[test]
 fn read_both_versions_without_exporting_the_bank() -> anyhow::Result<()> {
     for (mode, slots) in [
         (None, Tensor::from_i64(&[1, 2], &[-1, 6])?),
@@ -991,6 +1095,29 @@ fn prefix_windows_intersect_physical_holes_without_export_or_truncation() -> any
     let keep = Tensor::from_raw(DataType::Bool, vec![8], &[1, 0, 1, 1, 0, 1, 1, 1])?;
     let start = Tensor::from_i64(&[1], &[6])?;
     let q = Tensor::zeros(DataType::Float32, vec![1, 4, 3, 1])?;
+    // Bad frontiers are binding failures even when the reader would run
+    // as tensors. Reject before export, replacement or lazy fallback.
+    for n in [-1, 9] {
+        let valid = Tensor::from_i64(&[1], &[n])?;
+        let feeds = [
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("slots", &start),
+            ("keep", &keep),
+            ("valid", &valid),
+        ];
+        for (session, bank) in [(&mut paged, &old), (&mut dense, &reference)] {
+            let err = session
+                .invoke(&feeds, &[("bank", bank)])
+                .err()
+                .expect("invalid prefix");
+            assert!(err.to_string().contains("nonpad_kv_seqlen"), "{err}");
+        }
+        assert!(!paged.has_tensor_projection());
+        assert_eq!(counts.calls(), (1, 0, 0));
+        assert_eq!((counts.reads(), counts.replacements()), (0, 0));
+    }
     for n in [0, 1, 3, 7, 8, 4] {
         let valid = Tensor::from_i64(&[1], &[n])?;
         let feeds = [

@@ -5588,10 +5588,24 @@ including identical input shapes. A mode mismatch, different offset
 operand or arbitrary ScatterElements assignment declines recognition.
 Append-only page kernels decline this plan too.
 
-The guard covers the write. Ordinary Attention and its mask construction
-continue to consume the exact old or new physical tensors. The caller
-remains responsible for read origins, valid lengths and visible keys.
+A proven Attention over either physical pair reads that exact version in
+the same effect plan as the write. A ring address never implies a read
+origin. The caller supplies the valid prefix, order and visible keys.
 Changing the origin affects the read order even if the bank never changes.
+
+```text
+physical v0 ──► indexed write ──► physical v1
+     │                                │
+     └─► old Attention                └─► new Attention + valid prefix
+```
+
+The source plan validates proven readers before writing pages or exporting
+the bank. A split can reuse that binding when every residual read matches
+its source operands and options and takes a direct query and optional mask.
+Store write width and query length are independent. Derived operands may
+require a separate proof in the isolated region. When a custom mask defies
+recognition, keep ordinary tensor execution, the write guards and any
+independently proven direct reads.
 
 ```rust,ignore
 let bank = g.indexed_kv_input("cache", 0, spec.circular_slots(), StateAliasing::Forbidden)?;

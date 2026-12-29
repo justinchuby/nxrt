@@ -58,6 +58,9 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             versions.resolve(g, present)?;
         }
     }
+    // Track only the extra effects inferred for physical pairs. An
+    // unrelated tensor consumer cannot invalidate the normal KV proof.
+    let mut indexed_readers = HashSet::new();
     for id in order {
         let n = g.node(id);
         if n.op_type != "Attention" {
@@ -86,26 +89,33 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             continue;
         }
         let state = [k, v];
-        // Indexed readers may build an arbitrary physical visibility mask.
-        // Preserve the original tensor reader and every input to that mask.
-        if !versions.resolve(g, state)? || versions.indexed.contains(&state) {
+        if !versions.resolve(g, state)? {
             continue;
         }
-        if pk.is_some() || pv.is_some() || nk.is_some() || nv.is_some() {
-            return None;
-        }
-        // Preserve an explicit external frontier even when the same
-        // version also feeds full readers. Only a proven full vector can
-        // be erased. Other computed lengths stay on the tensor path.
-        let aligned = match lengths {
-            None => alignment(g, query, k, KvAlignment::Start)?,
-            Some(id) if g.value(id).is_graph_input() => KvAlignment::External(id),
-            Some(_) => {
-                let _ = full_lengths(g, n)?;
-                KvAlignment::End
+        // A fixed bank proves physical storage, not chronological order.
+        // A plain Attention on that pair has the ordinary ONNX alignment.
+        // Keep other consumers (including custom ring masks) in the graph.
+        let read = || {
+            if pk.is_some() || pv.is_some() || nk.is_some() || nv.is_some() {
+                return None;
             }
+            let aligned = match lengths {
+                None => alignment(g, query, k, KvAlignment::Start)?,
+                Some(id) if g.value(id).is_graph_input() => KvAlignment::External(id),
+                Some(_) => {
+                    let _ = full_lengths(g, n)?;
+                    KvAlignment::End
+                }
+            };
+            attention(n, state, query, mask, output?, score, aligned)
         };
-        let reader = attention(n, state, query, mask, output?, score, aligned)?;
+        let reader = if versions.indexed.contains(&state) {
+            let Some(reader) = read() else { continue };
+            indexed_readers.insert(output?);
+            reader
+        } else {
+            read()?
+        };
         if let Some(seen) = versions.read_only.get_mut(&state) {
             *seen = true;
         }
@@ -123,7 +133,36 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             return None;
         }
     }
+    if !indexed_readers.is_empty() {
+        // Try all physical readers, then the directly bound ones. A custom
+        // mask must not erase a sibling's proven length or mask checks.
+        let physical = |op: &KvOp<KvSource>| matches!(op, KvOp::Attention { output, .. } if indexed_readers.contains(output));
+        if let Ok(plan) = KvPlan::new(g, versions.ops.clone(), &HashMap::new()) {
+            return Some(plan);
+        }
+        let total = versions.ops.len();
+        versions
+            .ops
+            .retain(|op| !physical(op) || op.direct_reader(g));
+        if versions.ops.len() < total
+            && versions.ops.iter().any(physical)
+            && let Ok(plan) = KvPlan::new(g, versions.ops.clone(), &HashMap::new())
+        {
+            return Some(plan);
+        }
+        versions.ops.retain(|op| !physical(op));
+    }
     KvPlan::new(g, versions.ops, &HashMap::new()).ok()
+}
+
+impl KvOp<KvSource> {
+    // These operands keep their entire binding proof when the two physical
+    // tensors become inputs of an isolated reader. Computed masks and
+    // projections can depend on producers outside that region.
+    pub(super) fn direct_reader(&self, g: &Graph) -> bool {
+        matches!(*self, Self::Attention {query, mask, ..}
+            if g.value(query).is_graph_input() && mask.is_none_or(|m| g.value(m).is_graph_input()))
+    }
 }
 
 #[derive(Default)]

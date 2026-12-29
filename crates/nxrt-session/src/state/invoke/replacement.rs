@@ -6,6 +6,7 @@ use state::{KvReplacement, KvWrite};
 pub(super) struct Readers {
     pub rows: Rows,
     pub wider: Wider,
+    pub bound_by_source: bool,
 }
 
 /// A checked write into an immutable full bank. Borrowed data is valid

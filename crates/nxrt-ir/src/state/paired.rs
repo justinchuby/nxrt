@@ -19,6 +19,9 @@ pub struct KvReplacement {
 pub struct KvReplacements {
     pub writes: Vec<KvReplacement>,
     pub readers: Option<RecognizedKvGraph>,
+    /// Every residual read has the same state, direct operands and semantics
+    /// in the source plan. Its row counts can be used without a second bind.
+    pub readers_bound_by_source: bool,
 }
 
 #[derive(Clone)]
@@ -83,6 +86,7 @@ impl RecognizedKvGraph {
         let mut banks = Vec::new();
         let mut outputs = HashSet::new();
         let mut writes = HashMap::new();
+        let mut reads = HashMap::new();
         let feed = |id| {
             let v = g.value(id);
             (v.is_graph_input()
@@ -140,13 +144,9 @@ impl RecognizedKvGraph {
                     );
                     outputs.extend(next);
                 }
-                // Recognition leaves indexed readers in the tensor graph.
-                // Independent read-only imports already have a proven reader.
-                // Recheck both together in the residual graph below.
-                KvOp::Attention {
-                    state: KvSource::Tensors(pair),
-                    ..
-                } if roots.contains_key(&pair) => {}
+                KvOp::Attention { output, .. } => {
+                    reads.insert(output, op);
+                }
                 _ => return None,
             }
         }
@@ -224,7 +224,25 @@ impl RecognizedKvGraph {
             .iter()
             .filter_map(|id| writes.remove(id))
             .collect();
-        Some(KvReplacements { writes, readers })
+        // isolate_region preserves graph-local IDs. Compare by output,
+        // independent of reader order and the residual plan's version IDs.
+        // Derived operand proofs can change when a write becomes an input.
+        let readers_bound_by_source = readers.as_ref().is_some_and(|r| {
+            r.plan.kv().is_some_and(|kv| {
+                kv.source_operations().all(|op| match op {
+                    KvOp::Import { .. } => true,
+                    KvOp::Attention { output, .. } => {
+                        reads.get(&output) == Some(&op) && op.direct_reader(g)
+                    }
+                    _ => false,
+                })
+            })
+        });
+        Some(KvReplacements {
+            writes,
+            readers,
+            readers_bound_by_source,
+        })
     }
 
     pub fn partition_kv_rows(&self) -> Option<KvRowPartition<'_>> {
