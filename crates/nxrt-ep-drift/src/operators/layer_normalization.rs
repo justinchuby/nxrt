@@ -789,9 +789,16 @@ MAIN_FUNCTION($0) {{
             }
             None => return None,
         };
+        // Affine vectors pack channel pairs. Activation words span a
+        // whole group row, so an even spatial extent also aligns rows.
         if !matches!(x.dtype(), DataType::Float16 | DataType::BFloat16)
             || channels == 0
-            || !channels.is_multiple_of(groups * 2)
+            || !channels.is_multiple_of(2)
+            || !channels.is_multiple_of(groups)
+            || (!(channels / groups).is_multiple_of(2)
+                && !shape[2..]
+                    .iter()
+                    .any(|d| d.as_static().is_some_and(|v| v.is_multiple_of(2))))
             || shape.iter().any(|d| d.as_static() == Some(0))
             || n.inputs()
                 .iter()
@@ -843,7 +850,9 @@ MAIN_FUNCTION($0) {{
             || !subgroup
             || !builder.supports_x_workgroup(256)?
             || builder.max_workgroup_bytes()? < 64
-            || !channels.is_multiple_of(groups * 2)
+            || !channels.is_multiple_of(2)
+            || !channels.is_multiple_of(groups)
+            || !width.is_multiple_of(2)
             || target.shape() != [1, 1, 1, (count / 2) as i32]
         {
             return Err(fail());
