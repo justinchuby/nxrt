@@ -279,3 +279,77 @@ private func read(_ url: URL, maxBytes: UInt64, offset: UInt64 = 0,
   try Task.checkCancellation()
   if !chunk.isEmpty { try consume(chunk) }
 }
+
+/// A pinned graph and the files required by its external tensor declarations.
+/// Persist the descriptor in private storage. Obtain consent before downloading files.
+public struct HubGroup: Sendable {
+  public let descriptor: Data
+  public let files: [HubArtifact]
+  public let downloadBytes: UInt64
+  public let additionalPeakBytes: UInt64
+  private let maxBytes: UInt64
+  private let maxFiles: Int
+
+  /// Fetch metadata for the graph's pinned revision. No weight transfer.
+  public static func plan(graph: HubArtifact, in directory: URL, maxBytes: UInt64,
+                          maxFiles: Int = 10000) async throws -> Self {
+    struct Pin: Decodable {
+      let repository: String
+      let revision: String
+    }
+    let pin = try JSONDecoder().decode(Pin.self, from: graph.descriptor)
+    let listing = try await metadata(pin.repository, pin.revision)
+    try Task.checkCancellation()
+    return try plan(graph: graph, in: directory, listing: listing, maxBytes: maxBytes, maxFiles: maxFiles)
+  }
+
+  /// Synchronous disk inspection using a previously fetched sized listing.
+  public static func plan(graph: HubArtifact, in directory: URL, listing: Data, maxBytes: UInt64,
+                          maxFiles: Int = 10000) throws -> Self {
+    guard maxFiles > 0 else { throw HubError("Provide a positive file limit.") }
+    let root = try localPath(directory)
+    let json = String(decoding: graph.descriptor, as: UTF8.self)
+    let text = try listing.withUnsafeBytes { raw in
+      try result {
+        nxrt_hub_plan_external(json, root, raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
+                               maxBytes, maxFiles, $0)
+      }
+    }
+    let data = Data(text.utf8)
+    guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let dependencies = object["files"] as? [[String: Any]]
+    else { throw HubError("Invalid Hub plan. Check the linked NXRT library version.") }
+    let files = try dependencies.map {
+      try HubArtifact(descriptor: JSONSerialization.data(withJSONObject: $0), maxBytes: maxBytes)
+    }
+    struct Report: Decodable {
+      let downloadBytes: UInt64
+      let additionalPeakBytes: UInt64
+    }
+    let report = try JSONDecoder().decode(Report.self, from: data)
+    return Self(descriptor: data, files: files, downloadBytes: report.downloadBytes,
+                additionalPeakBytes: report.additionalPeakBytes, maxBytes: maxBytes, maxFiles: maxFiles)
+  }
+
+  /// Assemble the graph and all downloaded files in an exclusive private directory.
+  public func publish(in directory: URL) throws -> URL {
+    try Self.path(descriptor, directory, maxBytes, maxFiles, true)
+  }
+
+  /// Reverify a trusted saved plan against its installed tree without network access.
+  public static func open(descriptor: Data, in directory: URL, maxBytes: UInt64,
+                          maxFiles: Int = 10000) throws -> URL {
+    try path(descriptor, directory, maxBytes, maxFiles, false)
+  }
+
+  private static func path(_ descriptor: Data, _ directory: URL, _ maxBytes: UInt64,
+                           _ maxFiles: Int, _ publish: Bool) throws -> URL {
+    guard maxFiles > 0, descriptor.count <= 8 * 1024 * 1024,
+          let plan = String(data: descriptor, encoding: .utf8), !plan.utf8.contains(0)
+    else { throw HubError("Use a positive file count and a saved UTF-8 Hub plan up to 8 MiB.") }
+    let root = try localPath(directory)
+    return URL(fileURLWithPath: try result {
+      nxrt_hub_group_path(plan, root, maxBytes, maxFiles, publish ? 1 : 0, $0)
+    })
+  }
+}

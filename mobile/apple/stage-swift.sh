@@ -10,7 +10,7 @@ work=$(mktemp -d "$out/build.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/sdk/apple/Artifacts" "$work/sdk/native" "$work/sdk/catalog"
 cp ../../LICENSE "$work/sdk/"
-cp ../native/{relu,history,accumulator}.onnx.textproto "$work/sdk/native/"
+cp ../native/{relu,history,accumulator,external}.onnx.textproto "$work/sdk/native/"
 cp ../catalog/mnist.json "$work/sdk/catalog/"
 cp -R Package.swift Sources Tests "$work/sdk/apple/"
 cp -R Artifacts/CNXRT.xcframework "$work/sdk/apple/Artifacts/"

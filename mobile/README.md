@@ -160,7 +160,53 @@ matches.firstOrNull { !it.restricted && it.repository == "onnxmodelzoo/mnist-12"
 }
 ```
 
-Multi-file installs, managed workflows from
+### Install an ONNX graph with external weights
+
+After installing a pinned graph into a fresh private directory, ask for
+its external dependencies. Planning fetches the listing at the graph's
+commit, checks the graph digest and validates the required byte ranges.
+Pass a saved sized listing to the synchronous overload to avoid network
+access. The total byte limit includes the graph. The file count limit also
+applies to the listing. Review the requested files, their total size and
+the free space required for staging before granting consent.
+`additionalPeakBytes` reserves the sidecars plus an assembled copy of the
+graph and every sidecar if the filesystem denies hard links. Allow extra
+room for filesystem overhead and unrelated writes.
+
+Swift, off the main actor
+
+```swift
+let group = try await HubGroup.plan(graph: graph, in: root, maxBytes: budget)
+if approved(group.downloadBytes) {
+  for file in group.files { try await file.download(to: root) }
+  let path = try group.publish(in: root)
+  // Save group.descriptor with the app's private library record.
+  let model = try await Session.load(path)
+  await model.close()
+}
+```
+
+Kotlin, on a worker thread
+
+```kotlin
+val group = HubGroup.plan(graph, root, budget)
+if (approved(group.downloadBytes)) {
+    group.files.forEach { it.download(root) }
+    val path = group.publish(root)
+    // Save group.descriptor with the app's private library record.
+    Session.open(path.absolutePath).use { model -> println(model.signature()) }
+}
+```
+
+Use `HubGroup.open` with the saved descriptor, root and budget to verify
+the assembled graph and weights on offline restart. Supply only trusted
+app-owned descriptors. Keep each installation on a private volume with
+atomic renames. Keep it immutable through session use.
+See the [native contract](native/README.md#hub-groups-for-onnx-external-data)
+for lifecycle and failure handling. The Playground library still supports
+self-contained ONNX selection and its curated examples.
+
+Managed workflows from
 `.nxrtpackage` archives and text streaming have separate integration work in
 [SDK](https://github.com/justinchuby/nxrt/issues/6383),
 [Hub](https://github.com/justinchuby/nxrt/issues/6384) and

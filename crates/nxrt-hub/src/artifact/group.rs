@@ -35,6 +35,31 @@ impl Artifact {
         Ok(name)
     }
 
+    fn stage_member(
+        &self,
+        source: &Path,
+        target: &Path,
+        link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<()> {
+        match link(source, target) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                // Android app sandboxes can deny link(2) inside private storage.
+                // Never overwrite a colliding path, even on case-folding volumes.
+                let mut output = fs::File::create_new(target)?;
+                self.copy_checked(fs::File::open(source)?, &mut output)?;
+                output.sync_all()?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Resolve required relative paths and minimum lengths in one immutable listing.
     /// The byte budget covers selected files including the entrypoint.
     pub fn group(
@@ -132,7 +157,27 @@ impl ArtifactGroup {
     }
 
     pub fn to_json(&self) -> Result<Vec<u8>> {
-        let data = serde_json::to_vec(self)?;
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Estimate<'a> {
+            #[serde(flatten)]
+            group: &'a ArtifactGroup,
+            download_bytes: u64,
+            additional_peak_bytes: u64,
+        }
+        // validate() bounded the sum by the total byte grant. The graph is
+        // already present. Reserve all sidecars plus one complete assembly
+        // in case the filesystem cannot create hard links.
+        let download_bytes: u64 = self.files.iter().map(Artifact::bytes).sum();
+        let additional_peak_bytes = download_bytes
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(self.entry.bytes()))
+            .context("Hub assembly exceeds the storage counter; choose a smaller selection")?;
+        let data = serde_json::to_vec(&Estimate {
+            group: self,
+            download_bytes,
+            additional_peak_bytes,
+        })?;
         ensure!(
             data.len() <= INFO_BYTES,
             "Hub selection exceeds {INFO_BYTES} bytes; select fewer files"
@@ -203,7 +248,7 @@ impl ArtifactGroup {
     }
 
     /// Publish a fresh directory atomically. Inputs are verified blobs installed
-    /// under root. Hard links preserve layout without duplicating weight bytes.
+    /// under root. Budget one extra copy on filesystems that deny hard links.
     /// Callers grant exclusive access to this private root while publishing.
     pub fn publish(&self, root: &Path) -> Result<PathBuf> {
         let dest = root.join("assembly");
@@ -217,12 +262,14 @@ impl ArtifactGroup {
             let source = member.open(root)?;
             let target = stage.path().join(self.entry.relative(member)?);
             fs::create_dir_all(target.parent().context("missing Hub parent directory")?)?;
-            fs::hard_link(source, &target).with_context(|| {
-                format!(
-                    "link {:?}; use a private volume supporting hard links and distinct filenames",
-                    member.0.filename
-                )
-            })?;
+            member
+                .stage_member(&source, &target, |src, dst| fs::hard_link(src, dst))
+                .with_context(|| {
+                    format!(
+                        "assemble {:?}; check space and distinct filenames",
+                        member.0.filename
+                    )
+                })?;
         }
         fs::rename(stage.path(), &dest).context("publish Hub assembly; check writable storage")?;
         Ok(dest.join(self.entry.relative(&self.entry)?))
@@ -303,12 +350,35 @@ mod tests {
         assert!(group.publish(dir).is_err());
         assert_eq!(graph, dir.join("assembly/m.onnx"));
         fs::remove_file(data)?;
+        let report: Value = serde_json::from_slice(&group.to_json()?)?;
+        assert_eq!(report["downloadBytes"], 4);
+        assert_eq!(report["additionalPeakBytes"], 13);
         let saved = ArtifactGroup::from_json(&group.to_json()?, LIMITS)?;
         assert_eq!(saved.open(dir)?, graph);
         let weights = dir.join("assembly/sub/data");
         assert_eq!(fs::read(&weights)?, b"1234");
         fs::write(weights, b"0000")?;
         assert!(saved.open(dir).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_copy_checks_digest_and_never_overwrites() -> Result<()> {
+        let group = plan(listing(), 4)?;
+        let weight = &group.files()[0];
+        let dir = tempfile::tempdir()?;
+        let source = weight.install(dir.path(), &b"1234"[..])?;
+        let target = dir.path().join("w");
+        let denied = |_: &Path, _: &Path| Err(std::io::ErrorKind::PermissionDenied.into());
+        weight.stage_member(&source, &target, denied)?;
+        fs::write(&source, b"bad!")?;
+        assert!(weight.stage_member(&source, &target, denied).is_err());
+        assert_eq!(fs::read(&target)?, b"1234");
+        assert!(
+            weight
+                .stage_member(&source, &dir.path().join("other"), denied)
+                .is_err()
+        );
         Ok(())
     }
 

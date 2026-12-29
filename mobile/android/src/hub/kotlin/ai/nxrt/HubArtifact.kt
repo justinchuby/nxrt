@@ -76,6 +76,55 @@ private fun metadata(repo: ByteArray, rev: ByteArray, checkCancelled: () -> Unit
     return listing.toByteArray()
 }
 
+/** A pinned graph and the verified payloads required by its external_data fields.
+ * Persist descriptor in private app storage. All methods that touch disk or HTTP
+ * must run on a worker thread. Download files only after consent.
+ */
+class HubGroup private constructor(
+    val descriptor: String, val files: List<HubArtifact>,
+    val downloadBytes: Long, val additionalPeakBytes: Long,
+    private val maxBytes: Long, private val maxFiles: Int
+) {
+
+    companion object {
+        /** Fetch metadata at the graph's pinned commit. No weight transfer. */
+        fun plan(graph: HubArtifact, directory: File, maxBytes: Long, maxFiles: Int = 10000,
+                 checkCancelled: () -> Unit = {}): HubGroup {
+            require(maxBytes > 0 && maxFiles > 0)
+            val pin = JSONObject(graph.descriptor)
+            val listing = metadata(pin.getString("repository").encoded(), pin.getString("revision").encoded(), checkCancelled)
+            checkCancelled()
+            return plan(graph, directory, listing, maxBytes, maxFiles)
+        }
+
+        /** Offline planning with an already fetched sized Hub listing. */
+        fun plan(graph: HubArtifact, directory: File, listing: ByteArray, maxBytes: Long, maxFiles: Int = 10000): HubGroup {
+            require(maxBytes > 0 && maxFiles > 0 && listing.size <= 8 * 1024 * 1024)
+            val plan = HubNative.planExternal(graph.descriptor.encoded(), directory.absolutePath.encoded(),
+                listing, maxBytes, maxFiles).decodeToString()
+            val report = JSONObject(plan)
+            val dependencies = report.getJSONArray("files")
+            val files = List(dependencies.length()) { HubArtifact(dependencies.getJSONObject(it).toString(), maxBytes) }
+            val peak = report.getString("additionalPeakBytes").toLongOrNull()
+                ?: error("Assembly exceeds the storage counter. Choose a smaller model.")
+            return HubGroup(plan, files, report.getLong("downloadBytes"), peak, maxBytes, maxFiles)
+        }
+
+        /** Reverify an app-owned plan against its installed tree without network access. */
+        fun open(descriptor: String, directory: File, maxBytes: Long, maxFiles: Int = 10000): File =
+            path(descriptor, directory, maxBytes, maxFiles, false)
+
+        private fun path(plan: String, directory: File, maxBytes: Long, maxFiles: Int, publish: Boolean): File {
+            val data = plan.encoded()
+            require(maxBytes > 0 && maxFiles > 0 && data.size <= 8 * 1024 * 1024)
+            return File(HubNative.groupPath(data, directory.absolutePath.encoded(), maxBytes, maxFiles, publish).decodeToString())
+        }
+    }
+
+    /** Assemble the graph and all downloaded files under an exclusive private directory. */
+    fun publish(directory: File): File = path(descriptor, directory, maxBytes, maxFiles, true)
+}
+
 /** One explicit, pinned file. Run network and disk operations on a worker thread.
  * A verified file may still require other assets or unsupported operators.
  */
@@ -203,6 +252,8 @@ private fun read(url: URL, limit: Long, checkCancelled: () -> Unit, offset: Long
 private object HubNative {
     init { System.loadLibrary("nxrt_jni") }
 
+    external fun planExternal(graph: ByteArray, root: ByteArray, listing: ByteArray, limit: Long, count: Int): ByteArray
+    external fun groupPath(plan: ByteArray, root: ByteArray, limit: Long, count: Int, publish: Boolean): ByteArray
     external fun begin(json: ByteArray, limit: Long, cache: ByteArray, offset: LongArray): Long
     external fun accept(handle: Long, status: Int, range: ByteArray?)
     external fun write(handle: Long, data: ByteArray, count: Int)
