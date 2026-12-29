@@ -194,17 +194,16 @@ impl RegionRouting {
             self.last_transfer_count += transfers;
             return Ok(CompletedBatch::Ordinary(1));
         };
+        let mut cold = DeviceBindings::default();
+        let (bindings, scratch) = match lane.workspace.as_deref_mut() {
+            Some(cache) => (&mut cache.bindings, Some(&mut cache.region_scratch)),
+            None => (&mut cold, None),
+        };
         if let Some(sequences) = &mut lane.fixed_sequences
             && (sequences.policy != FixedSequencePolicy::Automatic
                 || self.program.first_device() == Some(index))
         {
-            match self.try_run_fixed_sequence(
-                index,
-                run,
-                stream,
-                sequences,
-                lane.workspace.as_deref_mut(),
-            ) {
+            match self.try_run_fixed_sequence(index, run, stream, sequences, bindings) {
                 Ok(0) => {}
                 Ok(count) => return Ok(CompletedBatch::PrivatePorts(count)),
                 Err(error) => {
@@ -215,7 +214,7 @@ impl RegionRouting {
                 }
             }
         }
-        self.run_eager_device_regions(index, run, stream, lane.workspace.as_deref_mut())
+        self.run_eager_device_regions(index, run, stream, bindings, scratch)
     }
 
     fn run_eager_device_regions(
@@ -223,7 +222,8 @@ impl RegionRouting {
         index: usize,
         run: &mut DeviceRun<'_, '_>,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
-        workspace: Option<&mut DeviceWorkspace>,
+        bindings: &mut DeviceBindings,
+        scratch: Option<&mut HashMap<usize, Vec<PluginDeviceAllocation>>>,
     ) -> Result<CompletedBatch> {
         let part = &self.program.steps[index];
         let call = part.device_call();
@@ -236,28 +236,18 @@ impl RegionRouting {
                 RegionTarget::Native(_) => false,
             })
             .count();
-        let mut cold = DeviceBindings::default();
-        let mut batch = Vec::new();
-        let (bindings, table, mut scratch) = match workspace {
-            Some(cache) => (
-                &mut cache.bindings,
-                &mut cache.dispatches,
-                (count == 0).then(|| cache.region_scratch.entry(index)),
-            ),
-            None => (&mut cold, &mut batch, None),
-        };
         // Only a batch can have dependencies on unpublished earlier outputs.
         // Single calls share inline submission, overlap and publication, with
         // dynamic scratch available only outside ordered execution.
         if count > 1 {
-            let mut dispatches = std::mem::take(table);
-            self.prepare_device_sequence(index, count, run, stream, bindings, &mut dispatches)?;
+            let mut dispatches =
+                self.prepare_device_sequence(index, count, run, stream, bindings)?;
             let _span = Self::sequence_span(count);
             let completed = stream.run_certified_dispatches_during(&mut dispatches, || {
                 run.advance(self, index + count);
             })?;
             dispatches.clear();
-            *table = dispatches;
+            bindings.dispatches = dispatches;
             for (offset, result) in completed.into_iter().enumerate() {
                 Self::publish_device_outputs(
                     &self.program.steps[index + offset],
@@ -267,6 +257,9 @@ impl RegionRouting {
             }
             return Ok(CompletedBatch::Ordinary(count));
         }
+        let mut scratch = scratch
+            .filter(|_| count == 0)
+            .map(|cache| cache.entry(index));
         let completed = if count == 1 {
             let mut dispatch = self.prepare_ordered_call(index, index, run, stream, bindings)?;
             let _span = Self::sequence_span(1);
@@ -322,13 +315,14 @@ impl RegionRouting {
         run: &mut DeviceRun<'_, '_>,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
         bindings: &mut DeviceBindings,
-        dispatches: &mut Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>,
-    ) -> Result<()> {
+    ) -> Result<Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>> {
+        // A failed bind must drop all partial calls, even on unwind.
+        let mut dispatches = std::mem::take(&mut bindings.dispatches);
         dispatches.reserve(count);
         for index in first..first + count {
             dispatches.push(self.prepare_ordered_call(first, index, run, stream, bindings)?);
         }
-        Ok(())
+        Ok(dispatches)
     }
 
     fn prepare_ordered_call(
@@ -415,7 +409,7 @@ impl RegionRouting {
         run: &mut DeviceRun<'_, '_>,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
         sequences: &mut FixedSequences,
-        workspace: Option<&mut DeviceWorkspace>,
+        bindings: &mut DeviceBindings,
     ) -> Result<usize> {
         let automatic = sequences.policy == FixedSequencePolicy::Automatic;
         let mut prepared = None;
@@ -427,13 +421,22 @@ impl RegionRouting {
                     sequences.starts.insert(first, FixedSequence::Declined);
                     return Ok(0);
                 };
-                let mut cold = DeviceBindings::default();
-                let bindings = workspace
-                    .filter(|_| automatic)
-                    .map_or(&mut cold, |w| &mut w.bindings);
-                let mut dispatches = Vec::new();
-                self.prepare_device_sequence(first, count, run, stream, bindings, &mut dispatches)?;
-                let sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
+                let sequence = if count == 1 {
+                    let call = self.prepare_ordered_call(first, first, run, stream, bindings)?;
+                    stream.prepare_fixed_sequence(&mut [call])?
+                } else {
+                    // Reuse an eager table but do not pin a second call table
+                    // for the lifetime of a fixed-only lane.
+                    let reusable = bindings.dispatches.capacity() >= count;
+                    let mut calls =
+                        self.prepare_device_sequence(first, count, run, stream, bindings)?;
+                    let sequence = stream.prepare_fixed_sequence(&mut calls)?;
+                    if reusable {
+                        calls.clear();
+                        bindings.dispatches = calls;
+                    }
+                    sequence
+                };
                 // The sequence owns the uploaded ports. Host sources keep their
                 // normal last uses, including publication.
                 for &(region, slot) in self.program.fixed_refills(first, count) {

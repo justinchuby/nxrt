@@ -117,7 +117,7 @@ fn ordered_sequence_stages_ready_inputs_until_the_first_device_release() {
             let expected = if host_prefix { -x } else { x };
             assert_eq!(result[2].to_vec_f32(), [expected + 1.]);
             assert_eq!(flushes() - before, 2);
-            let calls = &lane.device.workspace.as_ref().unwrap().dispatches;
+            let calls = &lane.device.workspace.as_ref().unwrap().bindings.dispatches;
             assert!(calls.is_empty() && calls.capacity() >= 2);
             assert_eq!(*table.get_or_insert(calls.as_ptr()), calls.as_ptr());
         }
@@ -297,6 +297,9 @@ fn fixed_sequence_refills_late_ingress_and_forwards_private_outputs() {
             lane.fixed_sequence_at(0).unwrap(),
             Some(FixedSequence::Prepared { calls: 3, .. })
         ));
+        let bindings = &lane.device.workspace.as_ref().unwrap().bindings;
+        assert!(bindings.output_slots.is_empty() && bindings.output_slots.capacity() > 0);
+        assert_eq!(bindings.dispatches.capacity(), 0);
         let after = stats();
         assert_eq!(after[0] - baseline[0], 5);
         assert_eq!(after[1] - baseline[1], 8 * (round + 1));
@@ -700,14 +703,14 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     assert!(cache.bindings.output_slots.capacity() > 0);
     let slots = cache.bindings.output_slots.as_ptr();
     // One certified call must not allocate a sequence table.
-    assert_eq!(cache.dispatches.capacity(), 0);
+    assert_eq!(cache.bindings.dispatches.capacity(), 0);
     let before = stats();
     let changed = lane
         .run(&[("a", &a), ("x", &second), ("idx", &idx), ("past", &a)])
         .unwrap();
     let cache = lane.device.workspace.as_ref().unwrap();
-    assert!(cache.dispatches.is_empty());
-    assert_eq!(cache.dispatches.capacity(), 0);
+    assert!(cache.bindings.dispatches.is_empty());
+    assert_eq!(cache.bindings.dispatches.capacity(), 0);
     assert_eq!(cache.bindings.output_slots.as_ptr(), slots);
     assert!(cache.bindings.output_slots.is_empty());
     assert!(cache.region_scratch.is_empty());
@@ -723,6 +726,9 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     // keeps private bindings and refills them on the next run.
     assert_byte_identical(&lane.run(&inputs).unwrap(), &reference);
     assert_eq!(lane.captured_device_sequence_count(), 0);
+    let cache = &lane.device.workspace.as_ref().unwrap().bindings;
+    assert_eq!(cache.dispatches.capacity(), 0);
+    assert_eq!(cache.output_slots.as_ptr(), slots);
     assert_eq!(stats()[0] - before[0], 2);
     assert_eq!(ledger.used(Tier::Device), 8);
     assert!(

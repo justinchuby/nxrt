@@ -397,7 +397,6 @@ pub(super) enum FixedSequencePolicy {
 pub(super) struct DeviceWorkspace {
     pub(super) region_scratch: HashMap<usize, Vec<PluginDeviceAllocation>>,
     pub(super) bindings: DeviceBindings,
-    pub(super) dispatches: Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>,
 }
 
 #[derive(Default)]
@@ -405,6 +404,7 @@ pub(super) struct DeviceBindings {
     pub(super) ports: PluginDevicePorts,
     // Successful binding drains the allocations. Only capacity survives.
     pub(super) output_slots: Vec<PluginDeviceAllocation>,
+    pub(super) dispatches: Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>,
 }
 
 /// Compiled once in region order. Both tables use absolute (region, port)
