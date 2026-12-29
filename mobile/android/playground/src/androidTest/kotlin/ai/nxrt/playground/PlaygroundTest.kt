@@ -7,6 +7,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
@@ -241,6 +242,48 @@ class PlaygroundTest {
         ui.onNodeWithText("Audio 2040 ms", substring = true).assertExists()
         ui.onNodeWithText("ms · RTF", substring = true).assertExists()
         removeExample("Download NeMo")
+    }
+
+    // Explicit opt-in on a disposable emulator with a synthetic camera only.
+    @Test fun liveCamera() {
+        val mode = InstrumentationRegistry.getArguments().getString("syntheticCamera")
+        assumeTrue(mode == "granted" || mode == "denied")
+        assumeTrue(android.os.Build.FINGERPRINT.contains("emulator") || android.os.Build.MODEL.contains("sdk"))
+        ui.onNodeWithText("Models").performClick()
+        waitForText("Download MobileNetV2")
+        ui.onNodeWithText("Download MobileNetV2").performScrollTo().performClick()
+        waitForText("Start live camera", 75000)
+        fun start() {
+            ui.onNodeWithText("Start live camera").performScrollTo().performClick()
+            if (mode == "denied") {
+                // The system permission activity can briefly own the foreground.
+                ui.waitUntil(10000) {
+                    ui.onAllNodesWithText("Camera permission denied.", substring = true)
+                        .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                ui.onNodeWithText("Choose photo").assertIsEnabled()
+                return
+            }
+            ui.waitUntil(30000) {
+                val label = ui.onAllNodesWithText("Live camera · Classified frames ", substring = true)
+                    .fetchSemanticsNodes().singleOrNull()?.config?.get(SemanticsProperties.Text)?.singleOrNull()
+                (label?.text?.substringAfterLast(' ')?.toIntOrNull() ?: 0) >= 2
+            }
+            ui.onNodeWithContentDescription("Center crop").assertExists()
+        }
+        start()
+        if (mode == "granted") {
+            ui.onNodeWithText("Delete from Models").assertIsNotEnabled()
+            ui.onNodeWithText("Stop camera").performScrollTo().performClick()
+            waitForText("Start live camera")
+            ui.onNodeWithContentDescription("Center crop").assertDoesNotExist()
+            start()
+            ui.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
+            ui.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+            waitForText("Start live camera")
+            ui.onNodeWithContentDescription("Center crop").assertDoesNotExist()
+        }
+        removeExample("Download MobileNetV2")
     }
 
     @Test fun vision() {
