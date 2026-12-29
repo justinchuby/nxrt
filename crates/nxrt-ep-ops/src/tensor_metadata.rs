@@ -3,7 +3,10 @@
 use nxrt_ep_api::kernel::check_arity;
 use nxrt_ep_api::tensor::host::{validate_host_output, write_dense_bytes};
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use nxrt_ir::{Attribute, DataType, Node};
+use nxrt_ir::{
+    DataType, Node,
+    shape_transform::{element_count, is_descriptor_query, shape_axes, shape_bounds},
+};
 
 pub struct ShapeFactory;
 
@@ -29,39 +32,19 @@ pub enum TensorMetadataQuery {
 
 impl TensorMetadataQuery {
     pub fn for_node(node: &Node, opset: u64) -> Option<Self> {
-        if !node.is_default_domain()
-            || opset < 1
-            || !matches!(node.inputs(), [Some(_)])
-            || !matches!(node.outputs(), [Some(_)])
-        {
+        if !is_descriptor_query(node, opset) {
             return None;
         }
         match node.op_type.as_str() {
-            "Shape"
-                if node
-                    .attributes
-                    .keys()
-                    .all(|name| opset >= 15 && matches!(name.as_str(), "start" | "end")) =>
-            {
-                Self::shape(node).ok()
-            }
-            "Size" if node.attributes.is_empty() => Some(Self::Size),
+            "Shape" => Self::shape(node).ok(),
+            "Size" => Some(Self::Size),
             _ => None,
         }
     }
 
     fn shape(node: &Node) -> Result<Self> {
-        let integer = |name| match node.attr(name) {
-            None => Ok(None),
-            Some(Attribute::Int(value)) => Ok(Some(*value)),
-            Some(_) => Err(EpError::KernelFailed(format!(
-                "Shape: `{name}` must be an integer; repair the ONNX attribute"
-            ))),
-        };
-        Ok(Self::Shape {
-            start: integer("start")?.unwrap_or(0),
-            end: integer("end")?,
-        })
+        let (start, end) = shape_bounds(node).map_err(EpError::KernelFailed)?;
+        Ok(Self::Shape { start, end })
     }
 
     fn name(self) -> &'static str {
@@ -96,17 +79,8 @@ impl Kernel for TensorMetadataQuery {
         }
         match *self {
             Self::Shape { start, end } => {
-                let dims = input.shape;
-                let rank = i64::try_from(dims.len()).map_err(|_| {
-                    EpError::KernelFailed(format!("Shape: input rank {} exceeds i64", dims.len()))
-                })?;
-                let clamp = |index: i64| {
-                    let index = if index < 0 { index + rank } else { index };
-                    index.clamp(0, rank) as usize
-                };
-                let start = clamp(start);
-                let end = clamp(end.unwrap_or(rank)).max(start);
-                let dims = &dims[start..end];
+                let dims = &input.shape
+                    [shape_axes(input.shape.len(), start, end).map_err(EpError::KernelFailed)?];
                 if output.shape != [dims.len()] {
                     return Err(EpError::KernelFailed(format!(
                         "Shape: output shape {:?} must be [{}]; allocate it for the selected dimensions",
@@ -147,15 +121,7 @@ impl Kernel for TensorMetadataQuery {
                         output.shape
                     )));
                 }
-                let count = input
-                    .checked_numel()
-                    .and_then(|count| i64::try_from(count).ok())
-                    .ok_or_else(|| {
-                        EpError::KernelFailed(format!(
-                            "Size: element count for shape {:?} exceeds the addressable Int64 range; reduce the tensor dimensions",
-                            input.shape
-                        ))
-                    })?;
+                let count = element_count(input.shape).map_err(EpError::KernelFailed)?;
                 write_dense_bytes(output, &count.to_le_bytes())
             }
         }

@@ -1,6 +1,7 @@
 //! Tensor-only execution. Resolve source names once and preserve all
 //! original binding guards even when the EP rewrites the tensor graph.
 use super::*;
+mod descriptor;
 
 pub(super) enum Wider {
     Source(Box<InvocationGraph>, Arc<WeightStore>, SessionResources),
@@ -38,6 +39,7 @@ pub(super) struct Projection {
     session: InferenceSession,
     pub(super) kv_plan: Option<Arc<KvPlan>>,
     feeds: HashMap<ValueId, Vec<(usize, String)>>,
+    descriptors: Vec<descriptor::Feed>,
 }
 
 struct Export<'a> {
@@ -56,7 +58,14 @@ impl Projection {
         weights: Arc<WeightStore>,
         resources: &SessionResources,
     ) -> Result<Self> {
-        let projected = admitted.lower().map_err(rejected)?;
+        let inspect = matches!(&admitted, InvocationGraph::Native(_))
+            && resources.providers.primary.device_id().is_host_accessible();
+        let mut projected = admitted.lower().map_err(rejected)?;
+        let descriptors = if inspect {
+            descriptor::prepare(&mut projected)
+        } else {
+            Vec::new()
+        };
         let mut graph = projected.graph;
         // Only narrow this private session signature. Portable lowering
         // retains both ports, and the original plan still validates both.
@@ -107,14 +116,7 @@ impl Projection {
             }
         }
         if !unused.is_empty() {
-            graph.set_inputs(
-                graph
-                    .inputs()
-                    .iter()
-                    .copied()
-                    .filter(|id| !unused.contains(id))
-                    .collect(),
-            );
+            graph.retain_inputs(|id| !unused.contains(&id));
             for id in unused {
                 graph.gc_value_if_orphan(id);
             }
@@ -125,6 +127,7 @@ impl Projection {
             session,
             kv_plan,
             feeds,
+            descriptors,
         })
     }
 
@@ -173,8 +176,19 @@ impl Projection {
             ))?;
             export.fields = export.source.project_stored(allocator, export.required)?;
         }
-        let mut args = tensors
-            .arguments(tensors.iter().len() + self.feeds.values().map(Vec::len).sum::<usize>());
+        let descriptors = self
+            .descriptors
+            .iter()
+            .map(|feed| feed.bind(states, staging))
+            .collect::<Result<Vec<_>>>()?;
+        let mut args = tensors.arguments(
+            tensors.iter().len()
+                + self.feeds.values().map(Vec::len).sum::<usize>()
+                + descriptors.len(),
+        );
+        for (feed, tensor) in self.descriptors.iter().zip(&descriptors) {
+            args.push(&feed.name, Input::Tensor(tensor))?;
+        }
         for (name, value) in tensors.iter() {
             args.push(name, value)?;
         }

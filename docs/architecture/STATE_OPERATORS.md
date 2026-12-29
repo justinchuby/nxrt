@@ -5200,8 +5200,12 @@ views. The portable tensor fallback can export the full paged input, costing
 `4 × B × H × P × (D + Dv)` bytes before intermediate allocations. All readers
 of one version share its projected fields. A private flat projection can
 [omit an unused K or V feed](../STATEFUL_INFERENCE.md#read-only-keys-or-only-values).
-The original graph still validates the entire history. Standard ONNX export
-retains both input ports. Use `KVAttention` for standard
+The original graph still validates the entire history. If the only consumers
+of one input field query its [shape or size](../STATEFUL_INFERENCE.md#query-history-length-without-reading-the-rows),
+the private session can bind those INT64 results from the current pin.
+Equal Shape slices share one input per field. Normalization uses ONNX
+axis bounds and checked logical element counts. The private plan never
+caches an invocation's length. Standard ONNX export retains both input ports. Use `KVAttention` for standard
 attention so eligible graphs can run directly against pages.
 
 `attention_with_scores` selects the ONNX `qk_matmul_output_mode` stage.
