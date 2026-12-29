@@ -10,13 +10,57 @@ private struct LabError: LocalizedError {
   init(_ message: String) { self.message = message }
 }
 
-// A single user-managed slot. Publish the payload and its origin together.
-private enum Slot {
-  static let root = URL.applicationSupportDirectory.appendingPathComponent("ModelLab")
+private struct Entry: Identifiable, Sendable {
+  let id: URL
+  let label: String
+  let source: URL?
+
+  func open() async throws -> URL {
+    if let plan = try Library.storedPlan(in: id) { return try plan.open(in: id) }
+    return Library.localFile(in: id)
+  }
+
+  func delete() async throws { try FileManager.default.removeItem(at: id) }
+}
+
+private enum Library {
+  static let directory = URL.applicationSupportDirectory
   static let limit: UInt64 = 64 * 1024 * 1024
+  static let prefix = "ModelLab-"
   static let pin = "hub.json"
-  static let local = "local.onnx"
-  static var exists: Bool { FileManager.default.fileExists(atPath: root.path) }
+  static let example = "relu.onnx.textproto"
+
+  static func localFile(in root: URL) -> URL {
+    let bundled = root.appendingPathComponent(example)
+    return FileManager.default.fileExists(atPath: bundled.path) ? bundled : root.appendingPathComponent("local.onnx")
+  }
+
+  // Only committed directories appear here. ModelLab is the original single install.
+  static func entries() async throws -> [Entry] {
+    let fm = FileManager.default
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+    var entries: [Entry] = []
+    for root in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys)) {
+      let name = root.lastPathComponent
+      guard name == "ModelLab" || (name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil)
+      else { continue }
+      let values = try root.resourceValues(forKeys: keys)
+      guard values.isDirectory == true, values.isSymbolicLink != true else { continue }
+      let suffix = name.suffix(6)
+      do {
+        let plan = try storedPlan(in: root)
+        let file = plan?.file(in: root) ?? localFile(in: root)
+        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        let title = plan?.url.lastPathComponent
+          ?? (try? String(contentsOf: root.appendingPathComponent("title"), encoding: .utf8)) ?? "Local ONNX"
+        entries.append(Entry(id: root, label: "\(title) · \(size) bytes · \(suffix)", source: plan?.url))
+      } catch {
+        entries.append(Entry(id: root, label: "Unreadable model · \(suffix)", source: nil))
+      }
+    }
+    return entries.sorted { $0.label < $1.label }
+  }
 
   static func inspect(_ plan: HubArtifact) async throws -> InstallReport {
     let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityKey])
@@ -24,7 +68,14 @@ private enum Slot {
     return try plan.inspectInstall(availableBytes: budget)
   }
 
-  static func install(hub: HubArtifact?, localFile: URL?) async throws {
+  static func install(hub: HubArtifact?, localFile: URL?, bundled: Bool = false) async throws -> URL {
+    if bundled, try await entries().contains(where: { self.localFile(in: $0.id).lastPathComponent == example }) {
+      throw LabError("ReLU is already installed. Select it from the library.")
+    }
+    if let hub, try await entries().contains(where: { $0.source == hub.url }) {
+      throw LabError("This revision is already installed. Select it from the library.")
+    }
+    let root = directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
     let fm = FileManager.default
     let stage = root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at: stage, withIntermediateDirectories: true)
@@ -38,15 +89,22 @@ private enum Slot {
       guard (report.shortfallBytes ?? 0) == 0 else { throw LabError(report.explanation) }
       try await hub.download(to: stage)
       try hub.descriptor.write(to: stage.appendingPathComponent(pin))
+    } else if bundled {
+      guard let file = Bundle.main.url(forResource: "relu.onnx", withExtension: "textproto") else {
+        throw LabError("Bundled ReLU model missing. Reinstall Playground.")
+      }
+      try fm.copyItem(at: file, to: stage.appendingPathComponent(example))
+      try Data(example.utf8).write(to: stage.appendingPathComponent("title"))
     } else if let source = localFile {
       let scoped = source.startAccessingSecurityScopedResource()
       defer { if scoped { source.stopAccessingSecurityScopedResource() } }
       guard source.pathExtension.lowercased() == "onnx" else {
         throw LabError("Choose a self-contained binary .onnx file.")
       }
+      try Data(source.lastPathComponent.prefix(128).utf8).write(to: stage.appendingPathComponent("title"))
       let input = try FileHandle(forReadingFrom: source)
       defer { try? input.close() }
-      let path = stage.appendingPathComponent(local)
+      let path = stage.appendingPathComponent("local.onnx")
       try Data().write(to: path)
       let output = try FileHandle(forWritingTo: path)
       do {
@@ -66,19 +124,15 @@ private enum Slot {
     } else { throw LabError("Select a local file or resolve a Hub file first.") }
     try Task.checkCancellation()
     try fm.moveItem(at: stage, to: root)
+    return root
   }
 
-  static func storedPlan() async throws -> HubArtifact? {
+  static func storedPlan(in root: URL) throws -> HubArtifact? {
     let descriptor = root.appendingPathComponent(pin)
     if FileManager.default.fileExists(atPath: descriptor.path) {
       return try HubArtifact(descriptor: Data(contentsOf: descriptor), maxBytes: limit)
     }
     return nil
-  }
-
-  static func open() async throws -> URL {
-    if let plan = try await storedPlan() { return try plan.open(in: root) }
-    return root.appendingPathComponent(local)
   }
 }
 
@@ -176,9 +230,10 @@ struct Models: View {
   @State private var filename = "mnist-12.onnx"
   @State private var storage = ""
   @State private var plan: HubArtifact?
-  @State private var installed = Slot.exists
+  @State private var entries: [Entry]?
+  @State private var selected: Entry?
+  @State private var showingLibrary = false
   @State private var picker = false
-  @State private var source = ""
   @State private var job: Task<Void, Never>?
   @State private var message: String?
   @State private var declaration: ModelDeclaration?
@@ -190,29 +245,62 @@ struct Models: View {
     NavigationStack {
       Form {
         Section {
-          Text("One offline model · 64 MiB file limit")
+          Text("Offline library · 64 MiB per file")
           Text("Use trusted, self-contained ONNX files. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
           if let message { Text(message).foregroundStyle(.red).textSelection(.enabled) }
           if job != nil { Button("Cancel") { job?.cancel() } }
         }
         Group {
-          if installed { library } else { sources }
+          if let entries {
+            if !entries.isEmpty {
+              Section {
+                Button("Library (\(entries.count))") { showingLibrary = true }
+                if selected != nil { Button("Add model") { select(nil) } }
+              }
+            }
+            if let selected { library(selected) } else { sources }
+          }
         }.disabled(job != nil)
       }
       .navigationTitle("Models")
+      .sheet(isPresented: $showingLibrary) {
+        NavigationStack {
+          List(entries ?? []) { entry in
+            Button {
+              select(entry)
+              showingLibrary = false
+            } label: {
+              Text(entry.label).multilineTextAlignment(.leading)
+            }
+          }
+          .navigationTitle("Saved models")
+          .toolbar { Button("Cancel") { showingLibrary = false } }
+        }
+      }
       .fileImporter(isPresented: $picker, allowedContentTypes: [.data]) { choice in
         start {
-          try await Slot.install(hub: nil, localFile: choice.get())
-          installed = true
+          let root = try await Library.install(hub: nil, localFile: choice.get())
+          try await refresh(preferred: root)
         }
       }
       .onDisappear { job?.cancel() }
       .onChange(of: phase) { if $0 == .background { job?.cancel() } }
-      .onAppear { installed = Slot.exists }
+      .task {
+        guard entries == nil else { return }
+        do { try await refresh() } catch { message = error.localizedDescription }
+      }
     }
   }
 
   @ViewBuilder private var sources: some View {
+    Section {
+      Button("Add bundled ReLU") {
+        start {
+          let root = try await Library.install(hub: nil, localFile: nil, bundled: true)
+          try await refresh(preferred: root)
+        }
+      }
+    }
     Section("Hugging Face") {
       if let plan {
         Text(plan.url.absoluteString).font(.caption).textSelection(.enabled)
@@ -220,9 +308,8 @@ struct Models: View {
         Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
         Button("Install model") {
           start {
-            try await Slot.install(hub: plan, localFile: nil)
-            installed = true
-            self.plan = nil
+            let root = try await Library.install(hub: plan, localFile: nil)
+            try await refresh(preferred: root)
           }
         }
         Button("Change file") { self.plan = nil }
@@ -235,8 +322,8 @@ struct Models: View {
         Button("Check Hub file") {
           start {
             guard filename.lowercased().hasSuffix(".onnx") else { throw LabError("Select a binary .onnx file.") }
-            let pin = try await HubArtifact.resolve(repository: repo, revision: revision, filename: filename, maxBytes: Slot.limit)
-            storage = try await Slot.inspect(pin).explanation
+            let pin = try await HubArtifact.resolve(repository: repo, revision: revision, filename: filename, maxBytes: Library.limit)
+            storage = try await Library.inspect(pin).explanation
             plan = pin
           }
         }
@@ -245,22 +332,32 @@ struct Models: View {
     Section { Button("Choose local ONNX") { picker = true } }
   }
 
-  @ViewBuilder private var library: some View {
+  private func select(_ entry: Entry?) {
+    selected = entry
+    declaration = nil
+    signature = nil
+    edits = [:]
+    result = nil
+    report = nil
+    message = nil
+    plan = nil
+  }
+
+  private func refresh(preferred: URL? = nil) async throws {
+    let items = try await Library.entries()
+    entries = items
+    select(items.first { $0.id == preferred } ?? items.first)
+  }
+
+  @ViewBuilder private func library(_ entry: Entry) -> some View {
     Section("On this device") {
-      Text(source).font(.caption).textSelection(.enabled)
-        .task {
-          do { source = try await Slot.storedPlan()?.url.absoluteString ?? "Local ONNX file" }
-          catch { source = "Cannot read the saved source. Inspect for details." }
-        }
+      Text(entry.label)
+      if let url = entry.source { Text(url.absoluteString).font(.caption).textSelection(.enabled) }
       Button("Inspect model") { start { try await inspect(run: false) } }
       Button("Delete from Models", role: .destructive) {
         start {
-          try FileManager.default.removeItem(at: Slot.root)
-          installed = false
-          declaration = nil
-          signature = nil
-          edits = [:]
-          plan = nil
+          try await entry.delete()
+          try await refresh()
         }
       }
     }
@@ -317,14 +414,15 @@ struct Models: View {
   }
 
   private func inspect(run: Bool, measure: Bool = false) async throws {
-    let path = try await Slot.open()
+    guard let selected else { throw LabError("Select a saved model.") }
+    let path = try await selected.open()
     if !run {
-      let source = try await Session.inspect(path, maxLoadBytes: Int(Slot.limit))
+      let source = try await Session.inspect(path, maxLoadBytes: Int(Library.limit))
       declaration = source
       signature = source.signature
       return
     }
-    let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: Int(Slot.limit), placement: choice.policy)
+    let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: Int(Library.limit), placement: choice.policy)
     do {
       guard let declaration else { throw LabError("Inspect the model before running it.") }
       let ports = try await declaration.usingDefaults(session.signature())

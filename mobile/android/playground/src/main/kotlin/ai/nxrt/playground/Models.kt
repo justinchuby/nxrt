@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import java.io.File
+import java.util.UUID
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
@@ -43,17 +44,62 @@ private val devicePolicies = listOf(
 
 private const val limit = 64L * 1024 * 1024
 
-/** Publish the selected model and its pin together. Never run a file on import. */
-private class Slot(private val context: Context) {
-    private val root = File(context.noBackupFilesDir, "ModelLab")
-    val exists get() = root.isDirectory
+private const val example = "relu.onnx.textproto"
+
+private fun localFile(root: File) = File(root, example).takeIf { it.isFile } ?: File(root, "local.onnx")
+
+private data class Entry(val root: File, val label: String = "", val source: String? = null) {
+    fun storedPlan(): HubArtifact? {
+        val pin = File(root, "hub.json")
+        return if (pin.isFile) HubArtifact(pin.readText(), limit) else null
+    }
+
+    fun open(): File = storedPlan()?.open(root) ?: localFile(root)
+
+    fun delete() {
+        check(root.deleteRecursively()) { "Could not delete the local model. Check storage and retry." }
+    }
+}
+
+/** Only committed directories appear in the library. ModelLab is the original single install. */
+private class Library(private val context: Context) {
+    private val directory = context.noBackupFilesDir
+
+    fun entries(): List<Entry> = checkNotNull(directory.listFiles()) { "Cannot read the model library." }
+        .filter { root ->
+            val suffix = root.name.removePrefix("ModelLab-")
+            val known = root.name == "ModelLab" || (suffix != root.name &&
+                runCatching { UUID.fromString(suffix).toString() == suffix }.getOrDefault(false))
+            known && root.isDirectory && !Files.isSymbolicLink(root.toPath())
+        }
+        .map { root ->
+            runCatching {
+                val plan = Entry(root).storedPlan()
+                val name = if (plan != null) plan.url.path.substringAfterLast('/') else {
+                    val title = File(root, "title")
+                    if (title.isFile) title.readText() else "Local ONNX"
+                }
+                val payload = plan?.file(root) ?: localFile(root)
+                Entry(root, "$name · ${payload.length()} bytes · ${root.name.takeLast(6)}", plan?.url?.toString())
+            }.getOrDefault(Entry(root, "Unreadable model · ${root.name.takeLast(6)}"))
+        }
+        .sortedBy { it.label }
 
     fun inspect(plan: HubArtifact) = plan.inspectInstall(
         try { android.os.StatFs(context.noBackupFilesDir.path).availableBytes }
         catch (_: IllegalArgumentException) { null }
     )
 
-    suspend fun install(plan: HubArtifact?, uri: Uri?) = withContext(Dispatchers.IO) {
+    suspend fun install(plan: HubArtifact?, uri: Uri?, bundled: Boolean = false) = withContext(Dispatchers.IO) {
+        if (bundled) check(entries().none { File(it.root, example).exists() }) {
+            "ReLU is already installed. Select it from the library."
+        }
+        if (plan != null) {
+            check(entries().none { it.source == plan.url.toString() }) {
+                "This revision is already installed. Select it from the library."
+            }
+        }
+        val root = File(directory, "ModelLab-${UUID.randomUUID()}")
         val stage = Files.createTempDirectory(context.noBackupFilesDir.toPath(), "selection").toFile()
         try {
             val task = currentCoroutineContext()
@@ -62,10 +108,23 @@ private class Slot(private val context: Context) {
                 check((report.shortfallBytes ?: 0L) == 0L) { report.explanation }
                 plan.download(stage) { task.ensureActive() }
                 File(stage, "hub.json").writeText(plan.descriptor)
+            } else if (bundled) {
+                context.assets.open(example).use { input ->
+                    File(stage, example).outputStream().use { output -> input.copyTo(output) }
+                }
+                File(stage, "title").writeText(example)
             } else {
-                val input = context.contentResolver.openInputStream(requireNotNull(uri))
+                val source = requireNotNull(uri)
+                val input = context.contentResolver.openInputStream(source)
                     ?: error("Cannot open the selected file. Check your read permission.")
                 input.use {
+                    val title = runCatching {
+                        val columns = arrayOf(android.provider.OpenableColumns.DISPLAY_NAME)
+                        context.contentResolver.query(source, columns, null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst()) cursor.getString(0) else null
+                        }
+                    }.getOrNull()
+                    File(stage, "title").writeText(title?.take(128) ?: "Local ONNX")
                     File(stage, "local.onnx").outputStream().use { output ->
                         val buffer = ByteArray(65536)
                         var total = 0L
@@ -83,21 +142,10 @@ private class Slot(private val context: Context) {
             }
             task.ensureActive()
             Files.move(stage.toPath(), root.toPath(), StandardCopyOption.ATOMIC_MOVE)
-            Unit
+            root
         } finally {
             stage.deleteRecursively()
         }
-    }
-
-    fun storedPlan(): HubArtifact? {
-        val pin = File(root, "hub.json")
-        return if (pin.isFile) HubArtifact(pin.readText(), limit) else null
-    }
-
-    fun open(): File = storedPlan()?.open(root) ?: File(root, "local.onnx")
-
-    fun delete() {
-        check(root.deleteRecursively()) { "Could not delete the local model. Check storage and retry." }
     }
 }
 
@@ -187,7 +235,7 @@ private class Measurement(val session: SessionDiagnostics, val samples: List<Lon
 internal fun Models(lifecycle: Lifecycle) {
     val activity = LocalContext.current
     val context = activity.applicationContext
-    val slot = remember { Slot(context) }
+    val library = remember { Library(context) }
     val scope = rememberCoroutineScope()
     var repo by remember { mutableStateOf("onnxmodelzoo/mnist-12") }
     var revision by remember { mutableStateOf("main") }
@@ -195,7 +243,8 @@ internal fun Models(lifecycle: Lifecycle) {
     var policy by remember { mutableStateOf(devicePolicies.first()) }
     var storage by remember { mutableStateOf("") }
     var plan by remember { mutableStateOf<HubArtifact?>(null) }
-    var installed by remember { mutableStateOf(slot.exists) }
+    var entries by remember { mutableStateOf<List<Entry>?>(null) }
+    var selectedEntry by remember { mutableStateOf<Entry?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var declaration by remember { mutableStateOf<ModelDeclaration?>(null) }
@@ -211,6 +260,29 @@ internal fun Models(lifecycle: Lifecycle) {
     }
     val edits = remember { mutableStateMapOf<String, String>() }
 
+    fun select(entry: Entry?) {
+        selectedEntry = entry
+        plan = null
+        declaration = null
+        ports = null
+        edits.clear()
+        message = null
+        result = null
+        report = null
+    }
+
+    suspend fun refresh(preferred: File? = null) {
+        val items = withContext(Dispatchers.IO) { library.entries() }
+        entries = items
+        select(items.find { it.root == preferred } ?: items.firstOrNull())
+    }
+
+    LaunchedEffect(library) {
+        try { refresh() }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { message = e.message }
+    }
+
     fun start(action: suspend () -> Unit) {
         if (job != null) return
         message = null
@@ -224,7 +296,6 @@ internal fun Models(lifecycle: Lifecycle) {
             } catch (error: Exception) {
                 message = error.message ?: error.javaClass.simpleName
             } finally {
-                installed = slot.exists
                 job = null
             }
         }
@@ -232,10 +303,11 @@ internal fun Models(lifecycle: Lifecycle) {
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) start { slot.install(null, uri); plan = null }
+        if (uri != null) start { refresh(library.install(null, uri)) }
     }
 
     fun inspect(run: Boolean, measure: Boolean = false) = start {
+        val slot = checkNotNull(selectedEntry)
         if (!run) {
             val source = withContext(Dispatchers.IO) { Session.inspect(slot.open().absolutePath, limit) }
             declaration = source
@@ -285,25 +357,32 @@ internal fun Models(lifecycle: Lifecycle) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("Models", style = MaterialTheme.typography.headlineMedium)
-        Text("One offline model · 64 MiB file limit")
+        Text("Offline library · 64 MiB per file")
         Text("Use trusted, self-contained ONNX files. Check the license before downloading. File size does not predict runtime memory.")
         message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (!idle) TextButton({ job?.cancel() }) { Text("Cancel") }
-        if (installed) {
-            val source by produceState("Reading source…", slot) {
-                value = withContext(Dispatchers.IO) {
-                    runCatching { slot.storedPlan()?.url?.toString() ?: "Local ONNX file" }
-                        .getOrDefault("Cannot read the saved source. Inspect for details.")
+        val items = entries ?: return@Column
+        val slot = selectedEntry
+        if (items.isNotEmpty()) {
+            var expanded by remember { mutableStateOf(false) }
+            Box {
+                OutlinedButton({ expanded = true }, enabled = idle) { Text("Library (${items.size})") }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    items.forEach { item ->
+                        DropdownMenuItem(text = { Text(item.label) }, onClick = { expanded = false; select(item) })
+                    }
                 }
             }
-            Text(source, style = MaterialTheme.typography.bodySmall)
+            if (slot != null) TextButton({ select(null) }, enabled = idle) { Text("Add model") }
+        }
+        if (slot != null) {
+            Text(slot.label)
+            slot.source?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             Button({ inspect(false) }, enabled = idle) { Text("Inspect model") }
             TextButton({
                 start {
                     withContext(Dispatchers.IO) { slot.delete() }
-                    declaration = null
-                    ports = null
-                    edits.clear()
+                    refresh()
                 }
             }, enabled = idle) { Text("Delete from Models") }
             val external = declaration?.externalInitializerTensors ?: 0L
@@ -357,6 +436,9 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
             }
         } else {
+            OutlinedButton({ start { refresh(library.install(null, null, bundled = true)) } }, enabled = idle) {
+                Text("Add bundled ReLU")
+            }
             val selected = plan
             Text("Hugging Face", style = MaterialTheme.typography.titleMedium)
             if (selected == null) {
@@ -369,7 +451,7 @@ internal fun Models(lifecycle: Lifecycle) {
                         val checked = withContext(Dispatchers.IO) {
                             val task = currentCoroutineContext()
                             val pin = HubArtifact.resolve(repo, filename, limit, revision) { task.ensureActive() }
-                            pin to slot.inspect(pin).explanation
+                            pin to library.inspect(pin).explanation
                         }
                         storage = checked.second
                         plan = checked.first
@@ -379,7 +461,7 @@ internal fun Models(lifecycle: Lifecycle) {
                 Text(selected.url.toString())
                 Text(storage)
                 Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
-                Button({ start { slot.install(selected, null); plan = null } }, enabled = idle) { Text("Install model") }
+                Button({ start { refresh(library.install(selected, null)) } }, enabled = idle) { Text("Install model") }
                 TextButton({ plan = null }, enabled = idle) { Text("Change file") }
             }
             OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX") }
