@@ -672,9 +672,13 @@ via three controls:
   recompile pipelines added since the last checkpoint. Loaded archives
   are read-only. Each process with misses checkpoints a separate archive
   to avoid reserializing a file-backed Metal object. The per-device cache
-  can look up 32 snapshots per OS and language version. When all slots
-  are occupied, a writer can atomically replace the oldest numbered
-  snapshot it loaded if the file still matches its original identity,
+  has 32 regular snapshot slots per OS and language version. Four extra
+  slots hold small copies of frequently needed pipelines from archives
+  larger than 8 MiB. A writer can copy up to 64 pipelines before its
+  first miss. These copies rotate separately, so a full regular cache
+  can still avoid reopening large archives on subsequent runs.
+  When a set fills, a writer can atomically replace the oldest numbered
+  snapshot it loaded in that set if the file still matches its original identity,
   size and modification time. Rotation skips the unnumbered archive,
   which can contain a prepared package, and files replaced by other
   writers. If no candidate qualifies, compilation continues in memory.

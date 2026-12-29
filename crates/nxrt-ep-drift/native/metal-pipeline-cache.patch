@@ -645,7 +645,7 @@
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,9 +301,807 @@
+@@ -268,9 +301,819 @@
      }
    }
  #endif
@@ -999,7 +999,11 @@
 +// A file-backed Metal archive can fault inside serializeToURL after new
 +// pipelines are added. Keep disk snapshots strictly lookup-only. Every
 +// process serializes only its own initially empty in-memory archive.
-+constexpr size_t kArchiveSlots = 32;
++// Mirrors of late hits must not displace newly compiled pipelines, even
++// when every regular slot is in use. Rotate them in their own small ring.
++constexpr size_t kRegularSlots = 32;
++constexpr size_t kArchiveSlots = kRegularSlots + 4;
++constexpr bool MirrorSlot(size_t slot) { return slot >= kRegularSlots; }
 +std::string ArchiveSlot(const std::string& base, size_t slot) {
 +  return slot == 0 ? base : base + "." + std::to_string(slot) + ".metallib";
 +}
@@ -1027,10 +1031,11 @@
 +};
 +
 +struct Rotation {
++  bool mirrors = false;
 +  size_t slot = kArchiveSlots;
 +  Snapshot oldest;
 +  constexpr void Consider(size_t i, Snapshot opened, Snapshot live) {
-+    if (i && opened.Matches(live) &&
++    if (i && MirrorSlot(i) == mirrors && opened.Matches(live) &&
 +        (slot == kArchiveSlots || opened.OlderThan(oldest))) {
 +      slot = i;
 +      oldest = opened;
@@ -1048,7 +1053,15 @@
 +  r.Consider(3, newer, newer);
 +  r.Consider(4, old, old);
 +  r.Consider(5, newer, newer);
-+  return r.slot == 4;
++  r.Consider(kRegularSlots, old, old);
++  if (r.slot != 4) return false;
++  Rotation mirrors{true};
++  mirrors.Consider(1, old, old);
++  mirrors.Consider(kRegularSlots, old, newer);
++  if (mirrors.slot != kArchiveSlots) return false;
++  mirrors.Consider(kRegularSlots + 1, newer, newer);
++  mirrors.Consider(kRegularSlots + 2, old, old);
++  return mirrors.slot == kRegularSlots + 2;
 +}(), "rotate only unchanged secondary snapshots, oldest first");
 +
 +// Large multi-model archives can dominate startup even on all-hit runs.
@@ -1056,20 +1069,13 @@
 +static_assert(!DeferArchive(8 << 20) && DeferArchive((8 << 20) + 1));
 +
 +// A single late lookup can force a large archive open on every launch.
-+// Mirror a bounded working set per writer. Reserve the last two
-+// slots for new pipelines and never rotate a snapshot for a copy.
-+constexpr bool PromoteDeferredHit(size_t hits, size_t misses, size_t snapshots,
-+                                  size_t promoted = 0) {
-+  return hits != 0 && misses == 0 && snapshots < kArchiveSlots - 2 &&
-+         promoted < 64;
++constexpr bool PromoteDeferredHit(size_t hits, size_t misses, size_t promoted) {
++  return hits != 0 && misses == 0 && promoted < 64;
 +}
-+static_assert(PromoteDeferredHit(1, 0, 29));
-+static_assert(!PromoteDeferredHit(0, 0, 1));
-+static_assert(!PromoteDeferredHit(1, 1, 1));
-+static_assert(!PromoteDeferredHit(1, 0, 30));
-+
-+static_assert(PromoteDeferredHit(4, 0, 29, 63));
-+static_assert(!PromoteDeferredHit(4, 0, 29, 64));
++static_assert(PromoteDeferredHit(4, 0, 63));
++static_assert(!PromoteDeferredHit(0, 0, 0));
++static_assert(!PromoteDeferredHit(1, 1, 0));
++static_assert(!PromoteDeferredHit(4, 0, 64));
 +
 +struct BinaryArchiveEntry {
 +  void Flush(bool closing);
@@ -1083,6 +1089,7 @@
 +  std::string filename;
 +  std::string path;
 +  Snapshot checkpoint;
++  bool mirror_checkpoint = false;
 +  Snapshot opened[kArchiveSlots] = {};
 +  Snapshot deferred[kArchiveSlots] = {};
 +  bool has_deferred = false;
@@ -1156,10 +1163,16 @@
 +  // capacity only rotate a snapshot we opened, never a peer's new file.
 +  bool SelectSlot() {
 +    struct stat st {};
-+    if (checkpoint.inode && ValidateExistingArchiveAt(dir_fd, filename.c_str(), &st) &&
++    // A later compile miss turns this process's writer into a regular
++    // archive. Leave any previously published mirror in its own ring.
++    const bool mirrors = added_count == promoted;
++    if (mirror_checkpoint == mirrors && checkpoint.inode &&
++        ValidateExistingArchiveAt(dir_fd, filename.c_str(), &st) &&
 +        checkpoint.Matches(Snapshot::From(st)))
 +      return true;
-+    for (size_t i = 0; i < kArchiveSlots; ++i) {
++    const size_t begin = mirrors ? kRegularSlots : 0;
++    const size_t end = mirrors ? kArchiveSlots : kRegularSlots;
++    for (size_t i = begin; i < end; ++i) {
 +      auto name = ArchiveSlot(base, i);
 +      if (fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 &&
 +          errno == ENOENT) {
@@ -1168,9 +1181,8 @@
 +        return true;
 +      }
 +    }
-+    if (added_count == promoted) return false;
-+    Rotation rotation;
-+    for (size_t i = 1; i < kArchiveSlots; ++i) {
++    Rotation rotation{mirrors};
++    for (size_t i = begin; i < end; ++i) {
 +      if (opened[i].inode &&
 +          ValidateExistingArchiveAt(dir_fd, ArchiveSlot(base, i).c_str(), &st))
 +        rotation.Consider(i, opened[i], Snapshot::From(st));
@@ -1289,7 +1301,7 @@
 +          // Keep probing the small set first while collecting late hits.
 +          // Once the budget runs out, probe the combined archives directly.
 +          const bool probe = entry->compact && PromoteDeferredHit(
-+              entry->hits, entry->misses, entry->lookup.count - 1, entry->promoted);
++              entry->hits, entry->misses, entry->promoted);
 +          bool retry = false;
 +          do {
 +            pipeline_desc.binaryArchives = probe && !retry ? entry->compact : entry->lookup;
@@ -1299,8 +1311,7 @@
 +                                                          reflection:nullptr
 +                                                               error:&miss_err];
 +            if (*program) {
-+              if (retry && PromoteDeferredHit(entry->hits, entry->misses,
-+                                               entry->lookup.count - 1, entry->promoted)) {
++              if (retry && PromoteDeferredHit(entry->hits, entry->misses, entry->promoted)) {
 +                pipeline_desc.binaryArchives = nil;
 +                if (entry->AddPipeline(pipeline_desc)) ++entry->promoted;
 +              }
@@ -1382,8 +1393,8 @@
 +      ScopedFileLock file_lock(entry->dir_fd);
 +      if (file_lock.Locked()) {
 +        if (!SelectSlot()) {
-+          // Losing the last free slot to a peer must not disable later
-+          // writes of genuinely new pipelines.
++          // A lost race in the mirror ring must not disable later writes
++          // of genuinely new pipelines.
 +          if (added_count == promoted) pending = 0;
 +          else frozen = true;
 +        } else {
@@ -1417,6 +1428,7 @@
 +                  flushed = true;
 +                  written_bytes = static_cast<size_t>(st.st_size);
 +                  entry->checkpoint = Snapshot::From(st);
++                  mirror_checkpoint = added_count == promoted;
 +                  PruneObsoleteArchivesLocked(entry->dir_fd, entry->filename);
 +                }
 +              } else {
@@ -1453,7 +1465,7 @@
  absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                    const std::string& function_name,
                                    const std::map<std::string, std::string>& macros,
-@@ -278,15 +1109,9 @@
+@@ -278,15 +1121,9 @@
    id<MTLFunction> function;
    ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
  
@@ -1472,7 +1484,7 @@
  }
  
  absl::Status CreateComputeProgramWithArgumentBuffer(
-@@ -302,18 +1127,7 @@
+@@ -302,18 +1139,7 @@
      }
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
@@ -1492,7 +1504,7 @@
    } else {
      return absl::InternalError("Metal argument buffers available since ios 11, tvos 11 or macos "
                                 "10.13.");
-@@ -335,18 +1149,7 @@
+@@ -335,18 +1161,7 @@
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
      pipeline_desc.supportIndirectCommandBuffers = TRUE;
