@@ -361,6 +361,33 @@ missing files, relaunch and leaving the screen during execution. Record OS,
 hardware, configuration, artifact size and observed result. A host pass or
 unsigned device build alone does not verify device execution.
 
+### Offline SDK inventory
+
+Staging writes `nxrt-<distribution>-<version>.json` next to the Apple ZIPs
+or at the Maven repository root. Keep a trusted copy from the build that
+produced the SDK. Verify before extracting or resolving dependencies with
+Python 3.11+ and the [standalone checker](sdk_inventory.py).
+
+```sh
+version=0.1.0-dev.9
+python3 mobile/sdk_inventory.py apple mobile/apple/Artifacts/release "$version"
+python3 mobile/sdk_inventory.py apple-genai mobile/apple/Artifacts/release-genai "$version"
+python3 mobile/sdk_inventory.py android mobile/android/build/maven "$version"
+```
+
+Choose the command matching your distribution. Only maintainers staging new
+artifacts should use `--write`. The check reads the archives without installing
+the SDK. It compares SHA-256 and size for the selected release files. On Apple
+it compares every XCFramework payload in the two ZIPs and checks the declared
+arm64 slices and header sets. On Android it checks the five coordinates,
+Gradle file references, Maven checksums, minimum API level, packaged JNI
+library paths and native binding classes. Other versions in the repository
+are outside this check. Build-time symbol and device tests remain separate.
+
+A matching inventory establishes consistency with the supplied reference.
+Anyone able to replace both the inventory and the artifacts could regenerate
+the hashes. Obtain them through a trusted release channel.
+
 ### Standalone SDK startup
 
 After staging the [Apple](apple/README.md) or [Android](android/README.md)

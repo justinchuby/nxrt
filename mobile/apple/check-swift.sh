@@ -14,6 +14,7 @@ dir="$PWD/Artifacts/release$suffix"
     echo "Missing or inconsistent artifacts. Run mobile/apple/stage-swift.sh." >&2
     exit 1
 }
+python3 ../sdk_inventory.py "apple$suffix" "$dir" "$version"
 work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-swift.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 ditto -x -k "$dir/nxrt-swift$suffix-$version.zip" "$work"
