@@ -57,6 +57,35 @@ pub(super) fn probe_shape(g: &Graph) -> Result<Graph> {
             }
         }
     }
+    let probe = concrete(g, &bindings)?;
+    // A concatenated sequence can be longer than a unit probe of an
+    // independent cache input. Use its inferred extent for admission only.
+    // Re-fold with consistent bindings so all consumers see the same shape.
+    let mut inferred = Bindings::new();
+    for node in probe
+        .nodes()
+        .values()
+        .filter(|n| n.is_default_domain() && n.op_type == "RotaryEmbedding")
+    {
+        let [Some(x), Some(cos), Some(sin)] = node.inputs() else {
+            continue;
+        };
+        let seq = match probe.value(*x).shape() {
+            [_, Dim::Static(n), _] | [_, _, Dim::Static(n), _] => *n,
+            _ => continue,
+        };
+        for cache in [*cos, *sin] {
+            if g.inputs().contains(&cache)
+                && let [_, Dim::Symbolic(s), _] = g.value(cache).shape()
+            {
+                bind(g, &mut inferred, *s, seq)?;
+            }
+        }
+    }
+    if inferred.iter().all(|(s, n)| bindings.get(s) == Some(n)) {
+        return Ok(probe);
+    }
+    bindings.extend(inferred);
     concrete(g, &bindings)
 }
 
@@ -261,6 +290,71 @@ mod tests {
             TensorMetadata::new(DataType::Float32, &[8, 2, 2, 3], true),
         ])?;
         assert_eq!(shapes, Some(vec![vec![2, 8, 4, 5]]));
+        Ok(())
+    }
+
+    #[test]
+    fn rotary_probe_follows_concatenation_without_relaxing_runtime_checks() -> Result<()> {
+        for packed in [false, true] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let batch = Dim::Symbolic(g.intern_symbol("batch"));
+            let left = Dim::Symbolic(g.intern_symbol("left"));
+            let right = Dim::Symbolic(g.intern_symbol("right"));
+            let joined = Dim::Symbolic(g.intern_symbol("joined"));
+            let cache = Dim::Symbolic(g.intern_symbol("cache"));
+            let shape = |seq| {
+                if packed {
+                    vec![batch, seq, Dim::Static(16)]
+                } else {
+                    vec![batch, Dim::Static(2), seq, Dim::Static(8)]
+                }
+            };
+            let [a, b, x, y] = [left, right, joined, joined]
+                .map(|seq| g.create_value(DataType::Float32, shape(seq)));
+            let [cos, sin] = std::array::from_fn(|_| {
+                g.create_value(DataType::Float32, vec![batch, cache, Dim::Static(4)])
+            });
+            g.set_inputs(vec![a, b, cos, sin]);
+            g.set_outputs(vec![y]);
+            let mut concat = Node::new(NodeId(0), "Concat", vec![Some(a), Some(b)], vec![x]);
+            concat.attributes.insert(
+                "axis".into(),
+                nxrt_ir::Attribute::Int(if packed { 1 } else { 2 }),
+            );
+            g.insert_node(concat);
+            let mut rope = Node::new(
+                NodeId(1),
+                "RotaryEmbedding",
+                vec![Some(x), Some(cos), Some(sin)],
+                vec![y],
+            );
+            rope.attributes
+                .insert("num_heads".into(), nxrt_ir::Attribute::Int(2));
+            g.insert_node(rope);
+            let probe = probe_shape(&g)?;
+            assert_eq!(probe.value(cos).shape(), nxrt_ir::static_shape([1, 2, 4]));
+            specialize::borrowed_plan(&probe, &Default::default())?;
+            assert_eq!(g.value(cos).shape()[1], cache);
+            let kernel = Dynamic::new(&g, &Default::default());
+            for length in [8, 7, 8] {
+                let input = |n| {
+                    if packed {
+                        vec![2, n, 16]
+                    } else {
+                        vec![2, 2, n, 8]
+                    }
+                };
+                let shapes = [input(3), input(5), vec![2, length, 4], vec![2, length, 4]];
+                let feeds = shapes
+                    .iter()
+                    .map(|s| TensorMetadata::new(DataType::Float32, s, true));
+                let actual = kernel.select(feeds, |entry| {
+                    specialize::borrowed_plan(&entry.graph, &Default::default())
+                });
+                assert_eq!(actual.is_ok(), length == 8);
+            }
+        }
         Ok(())
     }
 
