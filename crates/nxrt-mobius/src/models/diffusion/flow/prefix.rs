@@ -58,7 +58,12 @@ impl JointAttention {
                     .type_info(&query)?
                     .and_then(|t| t.shape.first()?.as_const())
                     .ok_or_else(|| invalid("prefix attention requires a fixed batch"))?;
-                let lengths = op.onnx("Expand", &[Input::I64(end), Input::Ints(&[batch])], &[])?;
+                let stop = op.literal_value(Input::I64(end))?;
+                let mut length_key = b"attention.prefix_lengths".to_vec();
+                length_key.extend_from_slice(&batch.to_le_bytes());
+                let lengths = op.memo_value(&stop, length_key, |op| {
+                    op.onnx("Expand", &[(&stop).into(), Input::Ints(&[batch])], &[])
+                })?;
                 let y = op.onnx(
                     "Attention",
                     &[

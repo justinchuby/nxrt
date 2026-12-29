@@ -50,7 +50,11 @@ impl DistilledFlow {
         };
         let t = expand(&time, width)?;
         let z = expand(&zero, width)?;
-        let ids = expand(&indices, width * 2)?;
+        let ids = if b == 1 {
+            indices
+        } else {
+            expand(&indices, width * 2)?
+        };
         let x = op.onnx(
             "Concat",
             &[(&t).into(), (&z).into(), (&ids).into()],

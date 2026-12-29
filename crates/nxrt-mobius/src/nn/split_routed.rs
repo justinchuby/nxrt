@@ -171,11 +171,7 @@ impl Module for SplitRoutedMlp {
         let updates = concat(op, &outputs)?;
         let count = op.shape(&ids)?;
         let hidden = self.router.input_width() as i64;
-        let shape = op.onnx(
-            "Concat",
-            &[(&count).into(), Input::Ints(&[hidden])],
-            &[("axis", Attribute::Int(0))],
-        )?;
+        let shape = op.concatenate_dims(&[(&count).into(), Input::Ints(&[hidden])])?;
         let zeros = op.onnx("ConstantOfShape", &[(&shape).into()], &[])?;
         let distributed = op.onnx(
             "ScatterND",

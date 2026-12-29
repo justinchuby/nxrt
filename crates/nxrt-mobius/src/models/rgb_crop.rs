@@ -134,7 +134,14 @@ fn dynamic_table(
     let resized = op.div(&size, shortest)?;
     let excess = op.onnx("Sub", &[(&resized).into(), edge.into()], &[])?;
     let offset = op.onnx("Div", &[(&excess).into(), Input::I64(2)], &[])?;
-    let positions = op.onnx("Range", &[Input::I64(0), edge.into(), Input::I64(1)], &[])?;
+    let extent = op.literal_value(Input::I64(edge))?;
+    let positions = op.memo_value(&extent, b"crop.positions".to_vec(), |op| {
+        op.onnx(
+            "Range",
+            &[Input::I64(0), (&extent).into(), Input::I64(1)],
+            &[],
+        )
+    })?;
     let positions = op.add(&positions, &offset)?;
     let positions = op.reshape_to(&positions, &[edge, 1])?;
     let positions = op.cast(&positions, DataType::Float64)?;
@@ -283,8 +290,14 @@ pub fn bicubic_rgb_crop(op: &mut OpBuilder<'_>, image: &Value, edge: usize) -> R
         };
         let x = quantize(op, image)?;
         let x = fixed_pass(op, &x, w, size(w)?, edge)?;
-        let x = op.transpose(&x, &[0, 1, 3, 2])?;
-        fixed_pass(op, &x, h, size(h)?, edge)?
+        let height = size(h)?;
+        if h == edge && height == edge {
+            x
+        } else {
+            let x = op.transpose(&x, &[0, 1, 3, 2])?;
+            let x = fixed_pass(op, &x, h, height, edge)?;
+            op.transpose(&x, &[0, 1, 3, 2])?
+        }
     } else {
         let shape = op.shape(image)?;
         let h = op.onnx("Gather", &[(&shape).into(), Input::I64(2)], &[])?;
@@ -312,9 +325,9 @@ pub fn bicubic_rgb_crop(op: &mut OpBuilder<'_>, image: &Value, edge: usize) -> R
         let x = apply(op, &x, &columns, &horizontal)?;
         let x = op.transpose(&x, &[0, 1, 3, 2])?;
         let x = apply(op, &x, &rows, &vertical)?;
-        op.reshape_to(&x, &[-1, 3, edge, edge])?
+        let x = op.reshape_to(&x, &[-1, 3, edge, edge])?;
+        op.transpose(&x, &[0, 1, 3, 2])?
     };
-    let x = op.transpose(&x, &[0, 1, 3, 2])?;
     let x = op.cast(&x, DataType::Float32)?;
     op.onnx("Div", &[(&x).into(), 255f32.into()], &[])
 }

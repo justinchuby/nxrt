@@ -68,3 +68,36 @@ after EOS returns unchanged fields and no frames.
 
 See the [GGUF importer](../onnx-gguf-importer/README.md) for executable import,
 header-only inspection, and architecture-specific source coverage.
+
+## Checking graph quality
+
+Run the offline model fixtures from the workspace root with the dependencies
+already cached.
+
+```sh
+cargo test --offline --locked -p nxrt-mobius -p onnx-diffusers-importer -p onnx-gguf-importer -p onnx-transformers-importer --tests
+```
+
+The [shared test helper](tests/support/quality.rs) inspects the authored graph
+before provider rewrites. A failure gives the node ID, name, operator and
+reason. Nested failures also identify the owning node and graph attribute.
+For workflow tests, start with the reported component name.
+
+| Check | What the test can prove |
+| --- | --- |
+| Liveness | A standard node has no path to an output, including through lexical captures. Subgraphs are checked in their own scopes. |
+| Repeated work | An allowlisted deterministic expression has the same ordered operands, optional slots, effective opset and exact attributes. The check follows equivalent chains. |
+| Views and casts | A cast preserves dtype, a permutation is an identity or cancels a private transpose, or a view preserves all extents under the checked broadcast and reshape rules. |
+| Static dimensions | A Shape span, Size or selected dimensions of a partially dynamic Shape are known. |
+| Standard operators | Private activation chains can use Swish, HardSwish or Mish at the imported opset. Model-specific assertions also check operators such as Attention and RotaryEmbedding. |
+
+The checker deliberately preserves independent draws, precision boundaries,
+overridable inputs, externally visible intermediates and shape checks that
+can fail for zero extents. It never reads external weights. Fixtures comparing
+two implementations on the same inputs can check sharing per output while
+keeping whole-graph liveness. Keep those exceptions local to the comparison.
+
+These checks cover the fixtures that call them. An untested model variant
+can still generate a different graph. Pair structural checks with numerical
+references, state transitions and affected EP fusion tests. Node counts
+alone do not predict latency.

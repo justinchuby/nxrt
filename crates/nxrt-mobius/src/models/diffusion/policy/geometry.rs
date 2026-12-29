@@ -118,13 +118,15 @@ impl ImageGeometry {
 
     // Check each divisor before use. Bounding the product through division
     // avoids overflow even for INT64_MAX requests and zero-sized noise.
-    fn checked(
+    // All three bounds contribute to the guard. Apply it only to the
+    // dimensions actually consumed by each caller.
+    fn extent_guard(
         self,
         op: &mut OpBuilder<'_>,
         b: &Value,
         h: &Value,
         w: &Value,
-    ) -> Result<(Value, Value, Value)> {
+    ) -> Result<Value> {
         let area = self
             .expansion
             .checked_mul(self.expansion)
@@ -173,8 +175,7 @@ impl ImageGeometry {
                 valid = op.onnx("And", &[(&valid).into(), (&aligned).into()], &[])?;
             }
         }
-        let guard = valid_index(op, &valid)?;
-        Ok((op.add(b, &guard)?, op.add(h, &guard)?, op.add(w, &guard)?))
+        valid_index(op, &valid)
     }
 
     /// Build one draw with no full-size template tensor.
@@ -224,7 +225,10 @@ impl ImageGeometry {
         };
         let h = axis(&height)?;
         let w = axis(&width)?;
-        let (b, h, w) = self.checked(&mut op, &batch, &h, &w)?;
+        let guard = self.extent_guard(&mut op, &batch, &h, &w)?;
+        let b = op.add(&batch, &guard)?;
+        let h = op.add(&h, &guard)?;
+        let w = op.add(&w, &guard)?;
         let area = op.mul(&h, &w)?;
         let cells = op.mul(&b, &area)?;
         let size = op.onnx("Mul", &[(&cells).into(), Input::I64(c)], &[])?;
@@ -264,10 +268,13 @@ impl ImageGeometry {
         let b = column(&mut g.ops(), &shape, count_axis)?;
         let h = column(&mut g.ops(), &shape, -2)?;
         let w = column(&mut g.ops(), &shape, -1)?;
-        let (b, h, w) = self.checked(&mut g.ops(), &b, &h, &w)?;
+        let guard = self.extent_guard(&mut g.ops(), &b, &h, &w)?;
+        let h = g.ops().add(&h, &guard)?;
+        let w = g.ops().add(&w, &guard)?;
         let height = requested_axis(g, "height", &h, f)?;
         let width = requested_axis(g, "width", &w, f)?;
         if self.batch.dynamic() {
+            let b = g.ops().add(&b, &guard)?;
             let actual = requested_axis(g, "batch", &b, 1)?;
             g.output("actual_batch", &actual)?;
         }

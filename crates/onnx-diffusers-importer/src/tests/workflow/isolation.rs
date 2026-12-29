@@ -139,7 +139,7 @@ fn check_isolation(pipeline: Pipeline, noise: NoiseInput) -> Result<()> {
                     ..options
                 },
             )?;
-            WorkflowPackage::from_assembly(&text)?.write(
+            checked_package(&text)?.write(
                 &standalone,
                 ModelFormat::Binary,
                 WeightExport::External,
@@ -148,18 +148,14 @@ fn check_isolation(pipeline: Pipeline, noise: NoiseInput) -> Result<()> {
         options.noise = noise;
         let model = import_diffusers(root.path(), Arc::new(Admission), options)?;
         for format in formats {
-            let mut observed = WorkflowPackage::from_assembly(&model)?;
+            let mut observed = checked_package(&model)?;
             expose_noise(&mut observed);
             observed.write(
                 &exported.path().join(format.extension()),
                 format,
                 WeightExport::External,
             )?;
-            WorkflowPackage::from_assembly(&model)?.write(
-                &keyed(format),
-                format,
-                WeightExport::ByName,
-            )?;
+            checked_package(&model)?.write(&keyed(format), format, WeightExport::ByName)?;
             bind_weights(root.path(), &keyed(format), pipeline, format)?;
         }
     }

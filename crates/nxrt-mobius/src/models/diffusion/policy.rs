@@ -397,7 +397,12 @@ fn cfg_rows(op: &mut OpBuilder<'_>, scale: &Value, prompts: Input<'_>) -> Result
 
 fn prompt_indices(op: &mut OpBuilder<'_>, paired: &Value, prompts: Input<'_>) -> Result<Value> {
     let offset = op.onnx("Where", &[paired.into(), Input::I64(0), prompts], &[])?;
-    let end = op.onnx("Add", &[prompts, prompts], &[])?;
+    let end = match prompts {
+        Input::Value(count) => op.memo_value(count, b"cfg.paired_rows".to_vec(), |op| {
+            op.add(count, count)
+        })?,
+        _ => op.onnx("Add", &[prompts, prompts], &[])?,
+    };
     op.onnx(
         "Range",
         &[(&offset).into(), (&end).into(), Input::I64(1)],
@@ -950,7 +955,7 @@ fn prepare_inputs(
         sample
     };
     let timeline = if shared { state } else { &x };
-    let rows = op.onnx("Shape", &[timeline.into()], &[("end", Attribute::Int(1))])?;
+    let rows = op.shape_span(timeline, 0..1)?;
     let time = op.onnx("Expand", &[(&t).into(), (&rows).into()], &[])?;
     g.output("sample", &x)?;
     g.output("timestep", &time)?;

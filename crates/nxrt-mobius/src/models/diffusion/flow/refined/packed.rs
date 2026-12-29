@@ -148,10 +148,12 @@ impl PackedRefiner {
         let image = self.image.forward(op, image)?;
         let mut image = op.add(&image, &image_id)?;
         if let Some(table) = &self.reference_indicator {
-            let [none, id] = indicator(op, table)?;
+            let table = read_parameter(op, table, F)?;
+            let none = op.onnx("Gather", &[(&table).into(), Input::I64(0)], &[])?;
             text = op.add(&text, &none)?;
             image = op.add(&image, &none)?;
             if let (Some(layer), Some(rows)) = (&self.reference, reference) {
+                let id = op.onnx("Gather", &[(&table).into(), Input::I64(1)], &[])?;
                 let rows = layer.forward(op, rows)?;
                 let rows = op.add(&rows, &other)?;
                 let rows = op.add(&rows, &id)?;

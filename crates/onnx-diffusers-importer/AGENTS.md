@@ -17,3 +17,14 @@ primitives, session execution and provider policy.
 Use the loader for original weight admission, the Transformers frontend for
 text checkpoints, Mobius for graphs and metadata for workflow contracts.
 Engine and EPs stay outside production dependencies.
+
+## Authored graph checks
+
+Use `checked_package` in workflow tests, including tests that edit the package
+before export. It checks every component under its registry name before
+serialization. For a standalone component, call `quality::assert_clean` on its
+graph before execution. Keep numerical, layout and checkpoint rejection tests.
+
+If a fixed configuration removes a branch, bind and validate the original
+parameters first. Account for exact omitted keys with `finish_omitting` and
+exercise a configuration where the branch is live.

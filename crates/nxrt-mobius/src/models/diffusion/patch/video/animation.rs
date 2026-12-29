@@ -51,7 +51,9 @@ fn slice(op: &mut OpBuilder<'_>, x: &Value, axis: i64, start: i64, end: i64) -> 
     )
 }
 fn scale(op: &mut OpBuilder<'_>, x: &Value, a: f32) -> Result<Value> {
-    op.onnx("Mul", &[x.into(), Input::F32(a)], &[])
+    let mut key = b"animation.scale".to_vec();
+    key.extend_from_slice(&a.to_bits().to_le_bytes());
+    op.memo_value(x, key, |op| op.onnx("Mul", &[x.into(), Input::F32(a)], &[]))
 }
 fn cat(op: &mut OpBuilder<'_>, a: &Value, b: &Value, axis: i64) -> Result<Value> {
     op.onnx(
@@ -74,7 +76,15 @@ impl MotionConv {
                 })
                 .collect();
             let k = op.constant(&TensorData::from_raw(F, vec![1, 1, 4, 4], bytes))?;
-            let k = op.onnx("Expand", &[(&k).into(), Input::Ints(&[c, 1, 4, 4])], &[])?;
+            let mut key = b"animation.filter".to_vec();
+            key.extend_from_slice(&c.to_le_bytes());
+            let k = if c == 1 {
+                k
+            } else {
+                op.memo_value(&k, key, |op| {
+                    op.onnx("Expand", &[(&k).into(), Input::Ints(&[c, 1, 4, 4])], &[])
+                })?
+            };
             let pad = (self.kernel as i64 + 1) / 2;
             x = op.onnx(
                 "Conv",
@@ -163,7 +173,7 @@ fn synthesize(
         )?;
         if j + 1 < cols {
             let rest = slice(op, &w, 1, 1, i64::MAX)?;
-            let vt = op.transpose(&v, &[1, 0])?;
+            let vt = reflector_row(op, &v)?;
             let proj = op.onnx("MatMul", &[(&vt).into(), (&rest).into()], &[])?;
             let proj = scale(op, &proj, 2.)?;
             let delta = op.mul(&v, &proj)?;
@@ -189,7 +199,7 @@ fn synthesize(
     for v in vectors.iter().rev() {
         let proj = op.onnx("MatMul", &[(&y).into(), v.into()], &[])?;
         let proj = scale(op, &proj, 2.)?;
-        let vt = op.transpose(v, &[1, 0])?;
+        let vt = reflector_row(op, v)?;
         let delta = op.mul(&proj, &vt)?;
         y = op.onnx("Sub", &[(&y).into(), (&delta).into()], &[])?;
     }
@@ -352,4 +362,10 @@ impl Animation {
         let y = op.reshape_to(&y, &[m.batch as i64, -1, d])?;
         op.add(&x, &y)
     }
+}
+
+fn reflector_row(op: &mut OpBuilder<'_>, v: &Value) -> Result<Value> {
+    op.memo_value(v, b"animation.reflector_row".to_vec(), |op| {
+        op.transpose(v, &[1, 0])
+    })
 }

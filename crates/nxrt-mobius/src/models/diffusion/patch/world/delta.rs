@@ -11,9 +11,6 @@ pub struct Delta {
 }
 
 fn split_frames(op: &mut OpBuilder<'_>, x: &Value, frames: usize) -> Result<Vec<Value>> {
-    if frames == 1 {
-        return Ok(vec![x.clone()]);
-    }
     op.onnx_multi(
         "Split",
         frames,
@@ -35,7 +32,7 @@ fn scan(
     let frames = decay.len();
     let kt = op.transpose(key, &[0, 1, 2, 4, 3])?;
     let write = op.matmul(&kt, values)?;
-    if frames == 1 {
+    if decay.is_empty() {
         return op.matmul(query, &write);
     }
     let weighted = op.mul(key, beta)?;
@@ -124,24 +121,30 @@ impl Delta {
         let beta = self.beta.forward(op, x.clone())?;
         let beta = op.onnx("Sigmoid", &[(&beta).into()], &[])?;
         let beta = split(op, &beta)?;
-        let x = op.reshape_to(x, &[0, f, s, d])?;
-        let mean = op.onnx(
-            "ReduceMean",
-            &[(&x).into(), Input::Ints(&[2])],
-            &[("keepdims", Attribute::Int(0))],
-        )?;
-        let gate = self.gate.forward(op, mean)?;
-        let dt = read_parameter(op, &self.dt, F)?;
-        let gate = op.add(&gate, &dt)?;
-        let gate = op.onnx("Softplus", &[(&gate).into()], &[])?;
-        let rate = read_parameter(op, &self.log_rate, F)?;
-        let rate = op.onnx("Exp", &[(&rate).into()], &[])?;
-        let decay = op.mul(&rate, &gate)?;
-        let decay = op.onnx("Neg", &[(&decay).into()], &[])?;
-        let decay = op.onnx("Exp", &[(&decay).into()], &[])?;
-        let decay = op.transpose(&decay, &[0, 2, 1])?;
-        let decay = unsqueeze(op, &decay, &[3, 4])?;
-        let decay = split_frames(op, &decay, layout.frames)?;
+        // One frame has no preceding or following state to decay. Both
+        // scans then read only their own update.
+        let decay = if layout.frames == 1 {
+            Vec::new()
+        } else {
+            let x = op.reshape_to(x, &[0, f, s, d])?;
+            let mean = op.onnx(
+                "ReduceMean",
+                &[(&x).into(), Input::Ints(&[2])],
+                &[("keepdims", Attribute::Int(0))],
+            )?;
+            let gate = self.gate.forward(op, mean)?;
+            let dt = read_parameter(op, &self.dt, F)?;
+            let gate = op.add(&gate, &dt)?;
+            let gate = op.onnx("Softplus", &[(&gate).into()], &[])?;
+            let rate = read_parameter(op, &self.log_rate, F)?;
+            let rate = op.onnx("Exp", &[(&rate).into()], &[])?;
+            let decay = op.mul(&rate, &gate)?;
+            let decay = op.onnx("Neg", &[(&decay).into()], &[])?;
+            let decay = op.onnx("Exp", &[(&decay).into()], &[])?;
+            let decay = op.transpose(&decay, &[0, 2, 1])?;
+            let decay = unsqueeze(op, &decay, &[3, 4])?;
+            split_frames(op, &decay, layout.frames)?
+        };
         let q = op.onnx("Relu", &[(&q).into()], &[])?;
         let k = op.onnx("Relu", &[(&k).into()], &[])?;
         let scale = ((d / h) as f32 * s as f32).sqrt().recip();

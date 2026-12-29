@@ -59,12 +59,18 @@ pub(crate) fn batch_row_indices(
     let end = batch
         .checked_mul(rows)
         .ok_or_else(|| invalid("row index overflow"))?;
-    let offsets = op.onnx(
-        "Range",
-        &[Input::I64(0), Input::I64(end), Input::I64(rows)],
-        &[],
-    )?;
-    let offsets = op.reshape_to(&offsets, &[batch, 1, 1])?;
+    let extent = op.literal_value(Input::I64(end))?;
+    let mut key = b"batch.row_offsets".to_vec();
+    key.extend_from_slice(&rows.to_le_bytes());
+    key.extend_from_slice(&batch.to_le_bytes());
+    let offsets = op.memo_value(&extent, key, |op| {
+        let offsets = op.onnx(
+            "Range",
+            &[Input::I64(0), (&extent).into(), Input::I64(rows)],
+            &[],
+        )?;
+        op.reshape_to(&offsets, &[batch, 1, 1])
+    })?;
     op.add(ids, &offsets)
 }
 
