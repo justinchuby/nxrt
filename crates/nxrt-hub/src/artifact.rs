@@ -1,9 +1,11 @@
 //! An explicit file is data. Model I/O determines whether it can be executed.
+mod group;
 use super::{
     HubLimits, RepositoryInfo, admit_files, commit_pin, valid_file, validate_commit,
     validate_repository,
 };
 use anyhow::{Context, Result, ensure};
+pub use group::ArtifactGroup;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -61,6 +63,7 @@ struct Descriptor {
 }
 
 /// A single pinned artifact. A digest is mandatory for autonomous installation.
+#[derive(Serialize)]
 pub struct Artifact(Descriptor);
 
 /// Same-volume download followed by verified installation in an empty slot.
@@ -232,7 +235,12 @@ impl Artifact {
     /// The caller grants an app-private root. Verify every restored blob before use.
     pub fn open(&self, root: &Path) -> Result<PathBuf> {
         let path = self.path(root);
-        let meta = fs::symlink_metadata(&path)
+        self.verify(&path)?;
+        Ok(path)
+    }
+
+    fn verify(&self, path: &Path) -> Result<()> {
+        let meta = fs::symlink_metadata(path)
             .with_context(|| format!("inspect {}; download the artifact first", path.display()))?;
         ensure!(
             meta.is_file() && meta.len() == self.bytes(),
@@ -240,8 +248,7 @@ impl Artifact {
             path.display(),
             self.bytes()
         );
-        self.copy_checked(fs::File::open(&path)?, std::io::sink())?;
-        Ok(path)
+        self.copy_checked(fs::File::open(path)?, std::io::sink())
     }
 
     /// Stage on the destination volume. Dropping a failed write leaves the old blob untouched.

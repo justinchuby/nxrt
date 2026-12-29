@@ -180,7 +180,7 @@ mod artifact;
 mod discovery;
 mod link;
 mod transfer;
-pub use artifact::{Artifact, InstallReport, metadata_url};
+pub use artifact::{Artifact, ArtifactGroup, InstallReport, metadata_url};
 pub use discovery::{SEARCH_BYTES, browse, search_results, search_url};
 pub use link::FileLink;
 pub use transfer::{Transfer, response_offset};

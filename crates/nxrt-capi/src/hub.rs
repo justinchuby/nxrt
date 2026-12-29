@@ -191,6 +191,92 @@ pub unsafe extern "C" fn nxrt_hub_resolve(
     })
 }
 
+/// Plan all ONNX external tensor files relative to an already installed graph.
+/// Pass its pinned listing. The total byte limit includes the graph. Returns
+/// JSON with entry and files descriptors. Download files only after consent.
+///
+/// # Safety
+/// Provide live C strings, a readable listing of length bytes and a disjoint
+/// writable output. Keep the private directory immutable through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_plan_external(
+    descriptor: *const c_char,
+    directory: *const c_char,
+    listing: *const u8,
+    length: usize,
+    max_bytes: u64,
+    max_files: usize,
+    out: *mut *mut c_char,
+) -> *mut OrtStatus {
+    // SAFETY: caller guarantees disjoint inputs and output through return.
+    guard(|| unsafe {
+        output(out.as_mut(), || {
+            let entry =
+                Artifact::from_json(string(descriptor, "descriptor")?.as_bytes(), max_bytes)
+                    .map_err(invalid)?;
+            let listing = response(listing, length, nxrt_hub::INFO_BYTES)?;
+            let path = entry
+                .open(Path::new(string(directory, "directory")?))
+                .map_err(invalid)?;
+            let requirements = nxrt_loader::read_external_files(
+                path,
+                &super::declarations::limits(entry.bytes().try_into().unwrap_or(usize::MAX)),
+            )
+            .map_err(|error| (super::map_loader_error(&error), error.to_string()))?;
+            entry
+                .group(
+                    listing,
+                    &requirements,
+                    HubLimits {
+                        bytes: max_bytes,
+                        files: max_files,
+                    },
+                )
+                .and_then(|group| group.to_json())
+                .map_err(invalid)
+        })
+    })
+}
+
+/// Atomically assemble verified files in a fresh private root (publish=1),
+/// or verify and reopen an existing assembly offline (publish=0).
+/// The saved plan must be trusted by the application. Returns the graph path.
+///
+/// # Safety
+/// Provide live C strings and a disjoint writable output. Use an exclusive
+/// private root for publication. Keep files immutable through session use.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_group_path(
+    plan: *const c_char,
+    directory: *const c_char,
+    max_bytes: u64,
+    max_files: usize,
+    publish: u8,
+    out: *mut *mut c_char,
+) -> *mut OrtStatus {
+    // SAFETY: caller guarantees disjoint strings and output through return.
+    guard(|| unsafe {
+        output(out.as_mut(), || {
+            let group = nxrt_hub::ArtifactGroup::from_json(
+                string(plan, "group")?.as_bytes(),
+                HubLimits {
+                    bytes: max_bytes,
+                    files: max_files,
+                },
+            )
+            .map_err(invalid)?;
+            let root = Path::new(string(directory, "directory")?);
+            let path = match publish {
+                0 => group.open(root),
+                1 => group.publish(root),
+                _ => return Err(invalid("use publish=1 to assemble or 0 to reopen")),
+            }
+            .map_err(|error| (OrtErrorCode::Fail, format!("Hub assembly: {error:#}")))?;
+            Ok(path.into_os_string().into_encoded_bytes())
+        })
+    })
+}
+
 /// Inspect the disk budget for a fresh same-volume transfer and verified copy.
 /// Pass a null available_bytes for an unknown budget. Returns UTF-8 JSON.
 ///
