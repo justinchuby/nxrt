@@ -8753,46 +8753,153 @@ fn native_shared_patch_filter_preserves_both_planes() {
 }
 
 fn coordinate_bank(start: i64, pad: bool) -> Graph {
+    coordinate_rows(start, pad, 3)
+}
+
+fn coordinate_rows(start: i64, pad: bool, tokens: usize) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let src = g.create_value(DataType::Float32, static_shape([2, 3, 3]));
+    let src = g.create_value(DataType::Float32, static_shape([2, 3, tokens]));
     g.add_input(src);
     let first = weight(&mut g, DataType::Int64, &[1], &[start]);
     let end = weight(&mut g, DataType::Int64, &[1], &[start + 2]);
     let axis = weight(&mut g, DataType::Int64, &[1], &[1i64]);
-    let x = op(&mut g, "Slice", &[src, first, end, axis], &[2, 2, 3], &[]);
+    let x = op(
+        &mut g,
+        "Slice",
+        &[src, first, end, axis],
+        &[2, 2, tokens],
+        &[],
+    );
     let base = weight(&mut g, DataType::Float32, &[1, 2, 1], &[12f32, 20.]);
-    let x = op(&mut g, "Div", &[x, base], &[2, 2, 3], &[]);
+    let x = op(&mut g, "Div", &[x, base], &[2, 2, tokens], &[]);
     let x = op(
         &mut g,
         "Transpose",
         &[x],
-        &[2, 3, 2],
+        &[2, tokens, 2],
         &[("perm", Attribute::Ints(vec![0, 2, 1]))],
     );
     let two = weight(&mut g, DataType::Float32, &[], &[2f32]);
     let one = weight(&mut g, DataType::Float32, &[], &[1f32]);
-    let x = op(&mut g, "Mul", &[x, two], &[2, 3, 2], &[]);
-    let x = op(&mut g, "Sub", &[x, one], &[2, 3, 2], &[]);
+    let x = op(&mut g, "Mul", &[x, two], &[2, tokens, 2], &[]);
+    let x = op(&mut g, "Sub", &[x, one], &[2, tokens, 2], &[]);
     let axis = weight(&mut g, DataType::Int64, &[1], &[2i64]);
-    let x = op(&mut g, "Unsqueeze", &[x, axis], &[2, 3, 1, 2], &[]);
+    let x = op(&mut g, "Unsqueeze", &[x, axis], &[2, tokens, 1, 2], &[]);
     let freq = weight(&mut g, DataType::Float32, &[2, 1], &[1.57f32, 15707.963]);
-    let x = op(&mut g, "Mul", &[x, freq], &[2, 3, 2, 2], &[]);
-    let shape = weight(&mut g, DataType::Int64, &[3], &[2i64, 3, 4]);
-    let x = op(&mut g, "Reshape", &[x, shape], &[2, 3, 4], &[]);
+    let x = op(&mut g, "Mul", &[x, freq], &[2, tokens, 2, 2], &[]);
+    let shape = weight(&mut g, DataType::Int64, &[3], &[2i64, tokens as i64, 4]);
+    let x = op(&mut g, "Reshape", &[x, shape], &[2, tokens, 4], &[]);
     let width = if pad { 5 } else { 4 };
     let x = if pad {
         let pads = weight(&mut g, DataType::Int64, &[6], &[0i64, 0, 1, 0, 0, 0]);
-        op(&mut g, "Pad", &[x, pads], &[2, 3, width], &[])
+        op(&mut g, "Pad", &[x, pads], &[2, tokens, width], &[])
     } else {
         x
     };
     for kind in ["Sin", "Cos"] {
-        let y = op(&mut g, kind, &[x], &[2, 3, width], &[]);
-        let z = op(&mut g, "Neg", &[y], &[2, 3, width], &[]);
+        let y = op(&mut g, kind, &[x], &[2, tokens, width], &[]);
+        let z = op(&mut g, "Neg", &[y], &[2, tokens, width], &[]);
         g.add_output(z);
     }
     g
+}
+
+#[test]
+fn coordinate_bank_tiles_only_complete_rows() {
+    for (tokens, expected) in [
+        (1024, Some(vec![16384])),
+        (1025, None),
+        (2048, Some(vec![256, 128])),
+    ] {
+        let plan = build(&coordinate_rows(0, false, tokens)).unwrap();
+        let shape = plan.inputs.iter().find_map(|(port, (_, transform))| {
+            matches!(transform, Some(Transform::Coordinates(_))).then(|| port.shape().to_vec())
+        });
+        assert_eq!(shape, expected);
+    }
+}
+
+#[test]
+fn coordinate_bank_key_tracks_content_and_failed_writes() {
+    let key = crate::CoordinateKey::default();
+    let mut bytes = [1, 2, 3, 4];
+    key.stage(&bytes, || Ok(())).unwrap();
+    key.stage(&bytes, || panic!("repeated write")).unwrap();
+    bytes[3] = 5;
+    assert!(
+        key.stage(&bytes, || Err(crate::error("incomplete")))
+            .is_err()
+    );
+    bytes[3] = 4;
+    let mut wrote = false;
+    key.stage(&bytes, || {
+        wrote = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(wrote);
+
+    let large = vec![0; 256 * 1024 + 1];
+    key.stage(&large, || Ok(())).unwrap();
+    assert!(key.stage(&large, || Err(crate::error("uncached"))).is_err());
+}
+
+#[test]
+fn coordinate_bank_reuses_only_matching_axes_within_a_batch() {
+    let plan = build(&coordinate_bank(0, true)).unwrap();
+    let bank = plan
+        .inputs
+        .values()
+        .find_map(|(_, t)| match t {
+            Some(Transform::Coordinates(bank)) => Some(bank),
+            _ => None,
+        })
+        .unwrap();
+    let input = [
+        1f32, 1., 3., 4., 5., 5., 0., 0., 0., 3., 2., 2., 6., 6., 7., 0., 0., 0.,
+    ];
+    let mut table = [f32::NAN; 60];
+    bank.write(bytemuck::cast_slice(&input), &mut table)
+        .unwrap();
+    for (i, row) in table[..30].chunks_exact(5).enumerate() {
+        let c = &table[30 + i * 5..][..5];
+        assert_eq!((row[0], c[0]), (0., 1.));
+        for j in 0..4 {
+            let axis = j % 2;
+            let value = input[i / 3 * 9 + axis * 3 + i % 3];
+            let angle = (value / [12., 20.][axis] * 2. - 1.) * [1.57f32, 15707.963][j / 2];
+            assert_eq!((row[j + 1], c[j + 1]), angle.sin_cos());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_tiled_coordinate_bank() {
+    let tokens = 2048;
+    let data = (0..6 * tokens)
+        .map(|i| {
+            let t = i % tokens;
+            let p = if (i / tokens) % 3 == 0 {
+                t / 64
+            } else {
+                t % 64
+            };
+            (p as f32 + 0.123 + (i / (3 * tokens)) as f32) * 0.031
+        })
+        .collect::<Vec<_>>();
+    let out = run_native(coordinate_rows(0, false, tokens), &[&data]);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].len(), tokens * 8);
+    assert_eq!(out[1].len(), tokens * 8);
+    for (i, (&s, &c)) in out[0].iter().zip(&out[1]).enumerate() {
+        let axis = i % 2;
+        let x = data[(i / (tokens * 4) * 3 + axis) * tokens + i / 4 % tokens];
+        let angle = (x / [12., 20.][axis] * 2. - 1.) * [1.57f32, 15707.963][i / 2 % 2];
+        assert!((s + angle.sin()).abs() < 0.001);
+        assert!((c + angle.cos()).abs() < 0.001);
+    }
 }
 
 #[test]

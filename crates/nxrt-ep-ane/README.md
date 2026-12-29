@@ -623,7 +623,19 @@ EP precomputes constant trailing coordinates appended by Concat or Pad
 after live coordinate scaling. Leading padding stays in the graph. The EP
 writes the bounded feature rows directly into the input IOSurface and
 shares that binding within a wave. Other live consumers retain their
-original graph dependencies. For FP32 feeds cast to INT64 and back, the EP
+original graph dependencies.
+
+For paired multi-axis rotations, the EP stages up to 16,384 FP32 features
+per feed in a flat surface. Larger groups use a two-dimensional surface
+up to 4 MiB when each sine and cosine table fills complete 128-element
+rows. Within a batch, adjacent identical coordinates reuse the previous
+row's features for that axis. On ordinary partition calls, each lane
+compares up to 256 KiB of dense coordinate bytes per feed with the last
+successful write to its own surface. A hit skips synthesis and upload.
+Changing coordinates can cost more than evaluating the phases in FP16,
+particularly for large grids. Fixed feedback bindings skip the cache.
+
+For FP32 feeds cast to INT64 and back, the EP
 truncates before scaling or staging to FP16. Boolean masks lifted through
 static Unsqueeze test the original FP32 values for nonzero. The compiled graph still uses FP16 compute.
 

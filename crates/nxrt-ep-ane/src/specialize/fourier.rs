@@ -6,6 +6,9 @@ use std::sync::Arc;
 
 // Bound FP32 feature synthesis and surface size per coordinate feed.
 const MAX_FEATURES: usize = 16_384;
+// Keep each slice on a whole row and cap a tiled FP32 surface at 4 MiB.
+const TILE: usize = 128;
+const MAX_TILED_FEATURES: usize = 1 << 20;
 
 #[derive(Clone)]
 pub(crate) struct Fourier {
@@ -276,7 +279,9 @@ impl CoordinateBank {
     fn detect(g: &Source, n: &Node, out: ValueId) -> Option<(usize, Self)> {
         let shape: [usize; 3] = dims(g, out).ok()?.try_into().ok()?;
         let [batch, tokens, width] = shape;
-        if g.value(out).is_graph_output() || nxrt_ir::checked_numel(&shape)? > MAX_FEATURES / 2 {
+        if g.value(out).is_graph_output()
+            || nxrt_ir::checked_numel(&shape)? > MAX_TILED_FEATURES / 2
+        {
             return None;
         }
         let mut phase = input(n, 0).ok()?;
@@ -377,6 +382,7 @@ impl CoordinateBank {
         let axes = self.divisors.len();
         let padding = width - axes * self.frequencies.len();
         let (sin, cos) = dst.split_at_mut(self.len());
+        let mut previous: Option<(&[f32], &[f32])> = None;
         for (i, (s, c)) in sin
             .chunks_exact_mut(width)
             .zip(cos.chunks_exact_mut(width))
@@ -386,13 +392,28 @@ impl CoordinateBank {
             c[..padding].fill(1.);
             let start = i / tokens * self.source_axes * tokens + i % tokens;
             for (axis, divisor) in self.divisors.iter().enumerate() {
-                let x = f32::from_ne_bytes(values[start + axis * tokens]);
+                // Spatial and temporal axes often stay fixed across a scanline.
+                // Compare bits so opposite signed zeros still take separate paths.
+                let pos = start + axis * tokens;
+                if let Some((last_s, last_c)) = previous
+                    && i % tokens != 0
+                    && values[pos] == values[pos - 1]
+                {
+                    for j in 0..self.frequencies.len() {
+                        let lane = padding + j * axes + axis;
+                        s[lane] = last_s[lane];
+                        c[lane] = last_c[lane];
+                    }
+                    continue;
+                }
+                let x = f32::from_ne_bytes(values[pos]);
                 let value = x / divisor * self.multiplier - self.offset;
                 for (j, f) in self.frequencies.iter().enumerate() {
                     let lane = padding + j * axes + axis;
                     (s[lane], c[lane]) = (value * f).sin_cos();
                 }
             }
+            previous = Some((s, c));
         }
         Ok(())
     }
@@ -447,17 +468,36 @@ impl Coordinates {
             }
         }
         let mut views = HashMap::new();
-        for (slot, group) in groups {
-            let len: usize = group.iter().map(|(_, bank)| 2 * bank.len()).sum();
-            if len > MAX_FEATURES {
-                continue;
+        for (slot, mut group) in groups {
+            let mut len: usize = group.iter().map(|(_, bank)| 2 * bank.len()).sum();
+            if len > MAX_TILED_FEATURES
+                || (len > MAX_FEATURES
+                    && group
+                        .iter()
+                        .any(|(_, bank)| !bank.len().is_multiple_of(TILE)))
+            {
+                // A new large bank must not displace previously eligible small banks.
+                group.retain(|(_, bank)| bank.len() <= MAX_FEATURES / 2);
+                len = group.iter().map(|(_, bank)| 2 * bank.len()).sum();
+                if len == 0 || len > MAX_FEATURES {
+                    continue;
+                }
             }
-            let port = b.placeholder([len], Float32)?;
+            let tiled = len > MAX_FEATURES;
+            let port = if tiled {
+                b.placeholder([len / TILE, TILE], Float32)?
+            } else {
+                b.placeholder([len], Float32)?
+            };
             let mut offset = 0;
             let mut banks = Vec::with_capacity(group.len());
             for (pair, bank) in group {
                 for out in pair {
-                    let slice = b.slice(&port, [offset], [bank.len()])?;
+                    let slice = if tiled {
+                        b.slice(&port, [offset / TILE, 0], [bank.len() / TILE, TILE])?
+                    } else {
+                        b.slice(&port, [offset], [bank.len()])?
+                    };
                     views.insert(out, b.reshape(&slice, bank.shape)?);
                     offset += bank.len();
                 }

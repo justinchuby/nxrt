@@ -434,7 +434,9 @@ struct Feed {
     binding: std::sync::Arc<FeedSpec>,
     // A replica borrows the primary surface until its first distinct input.
     buffer: std::cell::OnceCell<ane::TensorData>,
-    // Only trusted session constants can persist across executions.
+    // A coordinate hit is valid only for this lane's own surface.
+    coordinates: Option<Box<CoordinateKey>>,
+    // Only trusted session constants can skip reading the source.
     resident: Option<std::cell::Cell<bool>>,
 }
 
@@ -544,9 +546,16 @@ impl FeedSpec {
     }
 
     fn write(&self, v: &TensorView, buf: &ane::TensorData, rhs: Option<&TensorView>) -> Result<()> {
+        self.write_dense(&host::dense_bytes(v)?, buf, rhs)
+    }
+
+    fn write_dense(
+        &self,
+        bytes: &[u8],
+        buf: &ane::TensorData,
+        rhs: Option<&TensorView>,
+    ) -> Result<()> {
         let i = self.index;
-        let dense = host::dense_bytes(v)?;
-        let bytes = dense.as_ref();
         if let Some(specialize::Transform::IntegerRatio(divisor)) = self.transform {
             let (lanes, tail) = bytes.as_chunks::<8>();
             if self.dtype != DataType::Int64 || !tail.is_empty() || lanes.len() != 1 {
@@ -700,9 +709,36 @@ impl FeedSpec {
     }
 }
 
+// Keep the last compact input, never a second copy of the expanded table.
+// Do not use pointer identity: callers can update a tensor in place.
+#[derive(Default)]
+struct CoordinateKey(std::cell::Cell<Vec<u8>>);
+
+impl CoordinateKey {
+    fn stage(&self, bytes: &[u8], write: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut last = self.0.take();
+        if last.is_empty() || last != bytes {
+            // Taking the key before writing also invalidates a partially written surface.
+            write()?;
+            if bytes.len() > 256 * 1024 {
+                return Ok(());
+            }
+            last.clear();
+            last.extend_from_slice(bytes);
+        }
+        self.0.set(last);
+        Ok(())
+    }
+}
+
 impl Feed {
     fn new(binding: std::sync::Arc<FeedSpec>) -> Self {
         Self {
+            coordinates: matches!(
+                binding.transform,
+                Some(specialize::Transform::Coordinates(_))
+            )
+            .then(Box::default),
             binding,
             buffer: Default::default(),
             resident: None,
@@ -861,7 +897,12 @@ impl Partition {
             if feed.resident.as_ref().is_some_and(std::cell::Cell::get) {
                 continue;
             }
-            feed.binding.write(v, buf, auxiliary.map(|j| &inputs[j]))?;
+            if let Some(key) = &feed.coordinates {
+                let bytes = host::dense_bytes(v)?;
+                key.stage(&bytes, || feed.binding.write_dense(&bytes, buf, None))?;
+            } else {
+                feed.binding.write(v, buf, auxiliary.map(|j| &inputs[j]))?;
+            }
             if let Some(loaded) = &feed.resident {
                 loaded.set(true);
             }
