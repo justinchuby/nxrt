@@ -54,32 +54,39 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
             assert_eq!(proposal.rows().get(), 4);
             let observed = proposal.inspect()?["y"].as_tensor().unwrap().to_vec_f32();
             assert_eq!(branch.version()?, base);
-            if accepted == 0 {
+            let cut = if let Some(rows) = NonZeroUsize::new(accepted) {
+                let cut = proposal.publish(rows)?;
+                assert_eq!(cut.version().epoch(), base.epoch() + 1);
+                cut
+            } else {
                 drop(proposal);
                 assert_eq!(branch.version()?, base);
-                continue;
-            }
-            let cut = proposal.publish(accepted.try_into()?)?;
-            assert_eq!(cut.version().epoch(), base.epoch() + 1);
+                branch.pin()?
+            };
             let serial = StateSlots::start(&[(
                 "history",
                 reference
                     .session()
                     .initial("kv_tensor_0", original.get().get("history")?.export()?)?,
             )])?;
-            let [ks, vs, qs] = feeds(accepted, 10.)?;
-            let exact = reference.run(
-                serial.reserve(&serial.version()?)?,
-                &[("k", &ks), ("q", &qs), ("v", &vs)],
-            )?;
-            // The unmasked verifier read every row, including the rejected
-            // suffix. Even its first query is invalid as committed output.
-            if accepted < 4 {
-                assert!(
-                    (observed[0] - exact.outputs["y"].as_tensor().unwrap().to_vec_f32()[0]).abs()
-                        > 0.1
-                );
-            }
+            let exact = if accepted == 0 {
+                serial.pin()?
+            } else {
+                let [ks, vs, qs] = feeds(accepted, 10.)?;
+                let result = reference.run(
+                    serial.reserve(&serial.version()?)?,
+                    &[("k", &ks), ("q", &qs), ("v", &vs)],
+                )?;
+                // An unmasked early query can see rejected rows.
+                if accepted < 4 {
+                    assert!(
+                        (observed[0] - result.outputs["y"].as_tensor().unwrap().to_vec_f32()[0])
+                            .abs()
+                            > 0.1
+                    );
+                }
+                result.state
+            };
             let check = |a: &StateSlots, b: &StateSlots| -> anyhow::Result<()> {
                 for (actual, want) in a
                     .get("history")?
@@ -92,10 +99,10 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
                 }
                 Ok(())
             };
-            check(cut.get(), exact.state.get())?;
+            check(cut.get(), exact.get())?;
             let next = [("k", &k1), ("v", &v1), ("q", &q1)];
             let actual = bound.run(branch.reserve(cut.version())?, &next)?;
-            let expected = reference.run(serial.reserve(exact.state.version())?, &next)?;
+            let expected = reference.run(serial.reserve(exact.version())?, &next)?;
             // Apply the same correction across sessions without publishing
             // the verifier's prefix or carrying any of its ordinary outputs.
             let private = original.fork();
@@ -105,7 +112,7 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
                     private.reserve(&initial)?,
                     &[("k", &k), ("q", &q), ("v", &v)],
                 )?
-                .select_prefix(accepted.try_into()?)?;
+                .select_prefix(accepted)?;
             assert!(prefix.inspect()?.is_empty());
             assert!(private.reserve(&initial).is_err());
             let corrected = prefix.then(&mut correction, &[], &next)?;
@@ -118,7 +125,7 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
                 actual.outputs["y"].as_tensor().unwrap().as_bytes()
             );
             check(actual.state.get(), expected.state.get())?;
-            check(cut.get(), exact.state.get())?;
+            check(cut.get(), exact.get())?;
             for (x, y) in actual.outputs["y"]
                 .as_tensor()
                 .unwrap()
@@ -324,7 +331,7 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     for cancel in [false, true] {
         let chunk = p.stage_append_chunk("populate", &state, &base, &feeds)?;
         let token = chunk.cancellation();
-        let trial = chunk.select_prefix(two, two)?;
+        let trial = chunk.select_prefix(2, two)?;
         if cancel {
             assert_eq!(token.cancel(), WriteOutcome::Aborted);
             assert!(trial.publish(1.try_into()?).is_err());
@@ -338,7 +345,7 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     let initial = branch.version()?;
     let trial = p
         .stage_append_chunk("populate", &branch, &initial, &feeds)?
-        .select_prefix(two, two)?;
+        .select_prefix(2, two)?;
     let replacement = batch(&[8.])?;
     let trial = p.advance(
         "populate",
@@ -402,6 +409,45 @@ fn chained_successor_is_not_a_single_append() -> anyhow::Result<()> {
 }
 
 #[test]
+fn zero_rows_keep_the_writer_and_release_all_proposals_before_commit() -> anyhow::Result<()> {
+    use nxrt_session::state::StateHandle;
+
+    let store = pool(8)?;
+    let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
+    let mut verify = two_writers(&owner, &owner, false, None)?.bind_slots(&PAIR)?;
+    let a = verify.session().empty("a")?;
+    let b = verify
+        .session()
+        .initial("b", [batch(&[7.])?, batch(&[9.])?])?;
+    let slots = StateSlots::new(&[("first", a), ("second", b)])?;
+    let head = StateHandle::new(slots.with_carry(3_u64));
+    let base = head.pin()?;
+    let live = store.live_page_counts()?;
+    let x = batch(&[1., 2., 3., 4.])?;
+    let feeds = [("x", &x), ("y", &x)];
+    let chunk = verify.stage_append_chunk(head.reserve(base.version())?, &feeds)?;
+    let cancellation = chunk.cancellation();
+    let late = chunk.select_prefix(0)?;
+    assert_eq!(store.live_page_counts()?, live);
+    assert!(head.reserve(base.version()).is_err());
+    assert_eq!(cancellation.cancel(), WriteOutcome::Aborted);
+    assert_eq!(head.version()?, *base.version());
+    let committed = verify
+        .stage_append_chunk(head.reserve(base.version())?, &feeds)?
+        .select_prefix(0)?
+        .publish_with(4)?;
+    assert!(late.publish_with(99).is_err());
+    assert!(committed.outputs.is_empty());
+    assert_eq!(head.version()?.epoch(), base.version().epoch() + 1);
+    assert_eq!(*head.pin()?.get().carry(), 4);
+    assert_eq!(*base.get().carry(), 3);
+    assert_eq!(committed.state.get().get("first")?.history()?.length, 0);
+    assert_eq!(committed.state.get().get("second")?.history()?.length, 1);
+    assert_eq!(store.live_page_counts()?, live);
+    Ok(())
+}
+
+#[test]
 fn carry_and_corrected_slots_survive_cancellation_retry_and_promotion() -> anyhow::Result<()> {
     use nxrt_session::state::StateHandle;
 
@@ -444,7 +490,7 @@ fn carry_and_corrected_slots_survive_cancellation_retry_and_promotion() -> anyho
         };
         let pending = verify
             .stage_append_chunk(ticket, &feeds)?
-            .select_prefix(2.try_into()?)?
+            .select_prefix(2)?
             .then(&mut correct, &[], &fix)?;
         Ok((pending, next, cancel))
     };
@@ -511,6 +557,22 @@ fn carry_with_managed_groups_follows_the_pinned_version() -> anyhow::Result<()> 
     let saved = program
         .stage_append_chunk("populate", &state, &state.version()?, &feeds)?
         .publish_with(two, 2)?;
+    // Reject every row, run one replacement, and commit both groups and
+    // the new cursor without publishing an intermediate checkpoint.
+    let retry = saved.fork()?;
+    let base = retry.version()?;
+    let trial = program
+        .stage_append_chunk("populate", &retry, &base, &feeds)?
+        .select_prefix(0, two)?;
+    let replacement = batch(&[8.])?;
+    let trial = program.advance(
+        "populate",
+        trial,
+        &[("x", &replacement), ("y", &replacement)],
+    )?;
+    assert_eq!(retry.version()?, base);
+    let (corrected, _) = trial.publish_with(two, 3)?;
+    assert_eq!(corrected.version().epoch(), base.epoch() + 1);
     let (child, point) = saved.fork_for_promotion()?;
     let trial = program.stage("populate", &child, &child.version()?, two, &feeds)?;
     let replacement = batch(&[2.])?;
@@ -523,7 +585,7 @@ fn carry_with_managed_groups_follows_the_pinned_version() -> anyhow::Result<()> 
     let current = state.promote(&point, &chosen)?;
     let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
     let query = [("query", &q)];
-    for (snapshot, cursor, mean) in [(&saved, 2, 2.), (&current, 6, 6.)] {
+    for (snapshot, cursor, mean) in [(&saved, 2, 2.), (&corrected, 3, 4.), (&current, 6, 6.)] {
         assert_eq!(*snapshot.carry(), cursor);
         let output = program.read("inspect", snapshot, &query)?;
         for x in output["result"].as_tensor().unwrap().to_vec_f32() {

@@ -298,6 +298,7 @@ CASES = {
         "semantic_session_fork_clones_token_and_convolution_histories_for_both_geometries",
     ],
     "nxrt-engine-test-state_kv_pages": [
+        "invoke::slots::chunk::zero_rows_keep_the_writer_and_release_all_proposals_before_commit",
         "invoke::slots::chunk::carry_with_managed_groups_follows_the_pinned_version",
         "invoke::slots::chunk::carry_and_corrected_slots_survive_cancellation_retry_and_promotion",
         "invoke::slots::chunk::every_interior_cut_resumes_without_rejected_rows",

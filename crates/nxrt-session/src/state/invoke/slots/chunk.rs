@@ -5,7 +5,7 @@ use super::*;
 
 use std::collections::BTreeMap;
 
-#[must_use = "select or publish a nonempty row prefix, or drop to reject the chunk"]
+#[must_use = "select a row prefix, publish a nonempty prefix, or drop to abort"]
 pub struct PendingAppendChunk<C = ()> {
     pending: PendingInvocation<StateSlots<C>>,
     rows: NonZeroUsize,
@@ -153,14 +153,17 @@ impl<C> PendingAppendChunk<C> {
 
     /// Keep the selected state private under the original writer. Continue
     /// with [PendingInvocation::then] or [PendingInvocation::retain].
+    /// Choose zero to discard all proposed rows and continue from the exact
+    /// base, or commit only a new carry. Publishing still advances the epoch.
+    /// Drop the chunk instead to leave the version unchanged.
     /// The result has no tensor outputs, even at full width. Inspect the
     /// original chunk before selection. A failed selection aborts the writer.
     /// For application data, pass the carry at the chosen cut to
     /// [PendingInvocation::publish_with] after all corrections.
-    pub fn select_prefix(self, accepted: NonZeroUsize) -> Result<PendingInvocation<StateSlots<C>>> {
+    pub fn select_prefix(self, accepted: usize) -> Result<PendingInvocation<StateSlots<C>>> {
         let PendingInvocation { ticket, point } = self.pending;
         ticket.ensure_active()?;
-        if accepted > self.rows {
+        if accepted > self.rows.get() {
             return Err(rejected(format!(
                 "requested {accepted} rows, choose at most {} or drop this chunk",
                 self.rows
@@ -168,10 +171,16 @@ impl<C> PendingAppendChunk<C> {
         }
         let Candidate { mut state, outputs } = point;
         drop(outputs);
-        if accepted < self.rows {
+        if accepted < self.rows.get() {
             for (slot, cut) in self.cuts {
                 ticket.ensure_active()?;
                 let current = state.0.get_mut(&slot).expect("verified selected slot");
+                // Restore the original pin even for a nonempty history. No
+                // prefix reconstruction or store allocation is needed at zero.
+                let Some(accepted) = NonZeroUsize::new(accepted) else {
+                    *current = ticket.base().get().get(&slot)?.clone();
+                    continue;
+                };
                 // Staging checked start + full width against the actual length.
                 *current = match cut {
                     Cut::Kv { start } => {
@@ -206,6 +215,6 @@ impl PendingAppendChunk {
     /// Publish only state. Drop this object to accept zero rows without
     /// spending an epoch. Failed cuts release every private version.
     pub fn publish(self, accepted: NonZeroUsize) -> Result<VersionPin<StateSlots>> {
-        Ok(self.select_prefix(accepted)?.publish()?.state)
+        Ok(self.select_prefix(accepted.get())?.publish()?.state)
     }
 }
