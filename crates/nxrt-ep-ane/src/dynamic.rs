@@ -12,14 +12,48 @@ pub(super) fn needed(g: &Graph) -> bool {
         .any(|&v| !nxrt_ir::is_fully_static(g.value(v).shape()))
 }
 
-// Discovery checks the operator set at unit extents. Never publish this
+// Probe a single receptive field for unpadded, non-overlapping convolutions.
+// Unit extents would produce an empty grid for any larger kernel. Never publish this
 // geometry or use it in place of the invocation's actual input dimensions.
 pub(super) fn probe_shape(g: &Graph) -> Result<Graph> {
+    let mut minimum = Bindings::new();
+    for n in g
+        .nodes()
+        .values()
+        .filter(|n| n.is_default_domain() && n.op_type == "Conv")
+    {
+        let [Some(x), Some(w), ..] = n.inputs() else {
+            continue;
+        };
+        let Some(strides) = n.attr("strides").and_then(|a| a.as_ints()) else {
+            continue;
+        };
+        let input = g.value(*x).shape();
+        let kernel = g.value(*w).shape();
+        if input.len() != strides.len() + 2
+            || kernel.len() != input.len()
+            || n.attr("auto_pad").is_some()
+            || n.attr("pads")
+                .is_some_and(|a| a.as_ints().is_none_or(|p| p.iter().any(|&v| v != 0)))
+            || n.attr("dilations")
+                .is_some_and(|a| a.as_ints().is_none_or(|p| p.iter().any(|&v| v != 1)))
+        {
+            continue;
+        }
+        for ((&axis, &k), &stride) in input[2..].iter().zip(&kernel[2..]).zip(strides) {
+            if let (Dim::Symbolic(s), Dim::Static(size)) = (axis, k)
+                && i64::try_from(size) == Ok(stride)
+            {
+                let extent = minimum.entry(s).or_insert(1);
+                *extent = (*extent).max(size);
+            }
+        }
+    }
     let mut bindings = Bindings::new();
     for &v in g.inputs() {
         for &d in g.value(v).shape() {
             if let Dim::Symbolic(s) = d {
-                bind(g, &mut bindings, s, 1)?;
+                bind(g, &mut bindings, s, minimum.get(&s).copied().unwrap_or(1))?;
             }
         }
     }
@@ -198,6 +232,37 @@ impl Kernel for Dynamic {
 mod tests {
     use super::*;
     use nxrt_ir::NodeId;
+
+    #[test]
+    fn probe_covers_one_unpadded_strided_window_without_freezing_the_input() -> Result<()> {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let batch = Dim::Symbolic(g.intern_symbol("batch"));
+        let h = Dim::Symbolic(g.intern_symbol("height"));
+        let w = Dim::Symbolic(g.intern_symbol("width"));
+        let x = g.create_value(DataType::Float32, vec![batch, Dim::Static(2), h, w]);
+        let filter = g.create_value(DataType::Float32, nxrt_ir::static_shape([8, 2, 2, 3]));
+        let oh = Dim::Symbolic(g.intern_symbol("rows"));
+        let ow = Dim::Symbolic(g.intern_symbol("columns"));
+        let y = g.create_value(DataType::Float32, vec![batch, Dim::Static(8), oh, ow]);
+        g.set_inputs(vec![x, filter]);
+        g.set_outputs(vec![y]);
+        let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(filter)], vec![y]);
+        conv.attributes
+            .insert("strides".into(), nxrt_ir::Attribute::Ints(vec![2, 3]));
+        g.insert_node(conv);
+        let probe = probe_shape(&g)?;
+        assert_eq!(probe.value(x).shape(), nxrt_ir::static_shape([1, 2, 2, 3]));
+        assert_eq!(probe.value(y).shape(), nxrt_ir::static_shape([1, 8, 1, 1]));
+        assert!(needed(&g));
+        let kernel = Dynamic::new(&g, &Default::default());
+        let shapes = kernel.resolve_output_shapes(&[
+            TensorMetadata::new(DataType::Float32, &[2, 2, 8, 15], true),
+            TensorMetadata::new(DataType::Float32, &[8, 2, 2, 3], true),
+        ])?;
+        assert_eq!(shapes, Some(vec![vec![2, 8, 4, 5]]));
+        Ok(())
+    }
 
     #[test]
     fn shared_dimensions_and_lru_are_resolved_without_device_or_payloads() -> Result<()> {
