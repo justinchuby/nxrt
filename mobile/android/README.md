@@ -133,7 +133,13 @@ From this directory, maintainers with the build prerequisites above and Python
 command publishes to `build/maven` only. Keep `build/symbols` separately for
 native crash analysis. The second copies the [consumer](consumer) to a clean
 directory and builds four R8-minified APKs with a debug signing key. It checks
-the AAR and APK library inventory, ELF segments and ZIP alignment. Set
+the AAR and APK library inventory, ELF segments and ZIP alignment.
+For each variant it generates temporary JNI declarations from the compiled
+Kotlin classes with JDK 17, type-checks the C++ bridge with the build NDK,
+and compares the stripped library's Java exports and native dependencies
+against the expected inventory. Keep native methods public, non-overloaded
+and on top-level binding classes. JVM reference types that map to the same
+JNI type still need runtime tests. Set
 `ANDROID_SERIAL` to an arm64 test emulator to also install and run each APK.
 Repeat with both 4 KB and 16 KB images. Without a serial it skips installation.
 
