@@ -196,6 +196,7 @@ metadata. Metadata describes the workflow and port roles; a model name alone
 does not establish compatibility.
 
 - [Model packages](docs/genai/MODEL_PACKAGE.md): package layout and loading.
+- [Run a stateful model](docs/STATEFUL_INFERENCE.md) with a bare graph, shared slots or a package. Try it on CPU without downloading a model.
 - [Save and resume a workflow session](docs/genai/WORKFLOW_CHECKPOINTS.md) with a runnable Rust example.
 - [Inference metadata](docs/genai/INFERENCE_METADATA_DECISIONS.md): the execution contract.
 - [Examples](examples/README.md): package and workflow examples.
