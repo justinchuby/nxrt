@@ -171,11 +171,7 @@ impl ConditionalUnet {
                 // Guidance duplicates samples but shares the frame timeline.
                 // All temporal view parameters depend only on input shapes.
                 let f = op.shape(&timestep)?;
-                let rows = op.onnx(
-                    "Shape",
-                    &[sample.into()],
-                    &[("end", nxrt_ir::Attribute::Int(1))],
-                )?;
+                let rows = op.shape_span(sample, 0..1)?;
                 let groups = op.onnx("Div", &[(&rows).into(), (&f).into()], &[])?;
                 (
                     Some(MotionAxes::Dynamic(groups, f)),
