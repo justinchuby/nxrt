@@ -2010,6 +2010,17 @@ pub(super) enum RunBindingLifetime {
     Scoped,
 }
 
+/// Source indices always number direct bindings before projected ones.
+pub(super) fn device_binding_at<'a>(
+    direct: &'a [DeviceIoBinding],
+    projected: &'a [RegionBinding<'_>],
+    index: usize,
+) -> Option<&'a DeviceIoBinding> {
+    direct
+        .get(index)
+        .or_else(|| projected.get(index - direct.len()).map(|p| &*p.binding))
+}
+
 #[derive(Default)]
 pub(super) struct ExternalBindings<'input> {
     pub(super) device_bindings: &'input [DeviceIoBinding],
@@ -2084,15 +2095,10 @@ impl<'input> ExternalBindings<'input> {
             .get(&value)
             .or_else(|| self.outputs.get(&value))?;
         match value.backing_source? {
-            RunBackingSource::DeviceBinding(index) => self
-                .device_bindings
-                .get(index)
-                .or_else(|| {
-                    self.regional
-                        .get(index - self.device_bindings.len())
-                        .map(|port| &*port.binding)
-                })?
-                .borrowed_input_backing(),
+            RunBackingSource::DeviceBinding(index) => {
+                device_binding_at(self.device_bindings, self.regional, index)?
+                    .borrowed_input_backing()
+            }
             RunBackingSource::CompactKvOutput { .. } => None,
             RunBackingSource::RegionBuffer(index) => match self.region_buffers.get(index)? {
                 RegionBuffer::Input { retained, .. } => *retained,

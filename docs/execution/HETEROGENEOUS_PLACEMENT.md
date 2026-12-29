@@ -2039,6 +2039,12 @@ without redirecting allocations to standalone Host memory.
 
 The executor and the mixed scheduler publish directly into the requested
 tensor, typed value or externally bound result collection. Synchronous
+The device port pass records whether current input shapes use logical
+extents, physical capacity or both. Only a mixed set needs to reconcile
+shared non-batch symbols. It uses the resolved input IDs and the same
+binding indices as retained storage. Cached geometry without a current
+owner cannot supply a symbol. Capacity reservation keeps its own bounds.
+
 Host calls, routed numeric regions, capture and segmented replay use the
 same count of distinct bound outputs. Repeated positions share one writer.
 Owned results, including control-flow bodies with external storage for

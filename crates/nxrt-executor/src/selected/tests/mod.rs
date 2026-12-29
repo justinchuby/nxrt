@@ -5972,14 +5972,15 @@ fn shared_symbolic_kv_dim_downgrades_physical_capacity_when_any_peer_exposes_log
     // Mixed full + sliding-window attention (e.g. Gemma-3): sliding-window KV
     // exposes logical extent, so full-attention KV sharing `past_tokens` must
     // downgrade to logical extent too instead of triggering `SymbolConflict`.
-    let (exec_mixed, full_k, full_v, peer_k, peer_v) = build_graph(true);
-    for vid in [full_k, full_v, peer_k, peer_v] {
-        assert!(
-            !exec_mixed.binding_consumers_use_physical_capacity(vid),
-            "input {vid:?} sharing logical-only past_tokens must not bind physical capacity"
-        );
+    {
+        let (exec_mixed, full_k, full_v, peer_k, peer_v) = build_graph(true);
+        for vid in [full_k, full_v, peer_k, peer_v] {
+            assert!(
+                !exec_mixed.binding_consumers_use_physical_capacity(vid),
+                "input {vid:?} sharing logical-only past_tokens must not bind physical capacity"
+            );
+        }
     }
-
     // Even when all peers statically support physical capacity on output-aliasing
     // bindings (`exec_uniform`), binding one peer input-only (`exposes_logical == true`)
     // and another output-aliasing (`exposes_logical == false`) with `logical < physical`
@@ -6031,6 +6032,43 @@ fn shared_symbolic_kv_dim_downgrades_physical_capacity_when_any_peer_exposes_log
         }
     });
     assert_eq!(allocations, 0);
+
+    // Reuse the same table while projecting each owner in turn. The local
+    // input IDs change, and stale entries must never supply a symbol.
+    let [logical, physical] = &mut mixed_bindings;
+    let mut check =
+        |direct: &mut DeviceIoBinding, projected: RegionBinding<'_>, ids: [ValueId; 2]| {
+            let mut projection = [projected];
+            let mut scope = BindingScope::device(
+                &mut exec_mixed_mode,
+                std::slice::from_mut(direct),
+                &mut projection,
+                PortMode::Scoped(None),
+            )
+            .unwrap();
+            scope.bindings.finish_ports();
+            assert_eq!(scope.bindings.inputs.len(), 2);
+            for id in ids {
+                assert_eq!(scope.bindings.inputs[&id].shape, [1, 1, 3, 4]);
+            }
+        };
+    check(
+        physical,
+        RegionBinding::new(logical, Some("peer_k".into()), None).unwrap(),
+        [peer_k, full_v],
+    );
+    check(
+        logical,
+        RegionBinding::new(physical, Some("peer_v".into()), Some("out_full_v".into())).unwrap(),
+        [full_k, peer_v],
+    );
+    let scope = BindingScope::persistent(
+        &mut exec_mixed_mode,
+        std::slice::from_mut(physical),
+        PortGeometry::Current,
+    )
+    .unwrap();
+    assert_eq!(scope.bindings.inputs[&full_v].shape, [1, 1, 8, 4]);
 }
 
 #[test]
