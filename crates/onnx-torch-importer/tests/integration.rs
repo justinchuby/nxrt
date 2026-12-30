@@ -2195,7 +2195,10 @@ fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip()
             .graph
             .nodes()
             .values()
-            .any(|node| nxrt_ir::packed_matmul::is_transposed_gemm(&imported.graph, node))
+            .any(
+                |node| nxrt_ir::gemm::linear_trans_b(&imported.graph, node) == Some(true)
+                    && matches!(node.inputs(), [Some(_), Some(_), Some(_)])
+            )
     );
     assert!(
         imported
