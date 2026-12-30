@@ -149,12 +149,12 @@ internal fun captureBlocks(read: suspend (FloatArray, Int, Int) -> Int) = flow {
 
 // Never suspend the recorder behind inference. Even a series of short stalls can
 // exhaust AudioRecord's own buffer without a single slow send.
-internal fun Flow<FloatArray>.captionQueue() = channelFlow {
+internal fun Flow<FloatArray>.captionQueue(capacity: Int = 20) = channelFlow {
     this@captionQueue.collect { block ->
         currentCoroutineContext().ensureActive()
         check(trySend(block).isSuccess) { "Audio input overrun. Close other tasks and retry." }
     }
-}.buffer(20).flowOn(Dispatchers.IO)
+}.buffer(capacity).flowOn(Dispatchers.IO)
 
 private suspend fun Context.captions(selection: HubSelection, root: File, host: HostAdmission, sample: Boolean,
                                      stop: Deferred<Unit>, ready: () -> Unit, update: (String, String) -> Unit) {
@@ -207,19 +207,21 @@ private suspend fun Context.captions(selection: HubSelection, root: File, host: 
 }
 
 @Composable
-internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecycle, idle: Boolean,
+internal fun CaptionLab(selection: HubSelection, nano: Boolean, root: File, lifecycle: Lifecycle, idle: Boolean,
                          start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
     val host = LocalAdmission.current
     var text by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
+    var stamps by remember { mutableStateOf("") }
+    var expanded by remember { mutableStateOf(false) }
     var metrics by remember { mutableStateOf("") }
     var stop by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) job?.cancel()
-            if (event == Lifecycle.Event.ON_STOP) { text = ""; status = ""; metrics = "" }
+            if (event == Lifecycle.Event.ON_STOP) { text = ""; status = ""; metrics = ""; stamps = "" }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); job?.cancel() }
@@ -228,15 +230,20 @@ internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecyc
         start {
             job = currentCoroutineContext().job
             text = ""
+            stamps = ""
+            expanded = false
             metrics = ""
             status = "Preparing captions…"
             val finish = CompletableDeferred<Unit>()
             try {
                 lifecycle.withResumed { Unit }
-                context.captions(selection, root, host, sample, finish, {
+                val ready = {
                     stop = finish
                     status = if (sample) "Streaming Chinese, English and Japanese…" else "Listening…"
-                }) { value, summary -> text = value; metrics = summary }
+                }
+                val update = { value: String, summary: String -> text = value; metrics = summary }
+                if (nano) context.cohereCaptions(selection, root, host, sample, finish, { stamps = it }, ready, update)
+                else context.captions(selection, root, host, sample, finish, ready, update)
                 status = if (text.isBlank()) "No speech detected" else "Captions complete"
             } catch (error: Throwable) {
                 metrics = ""
@@ -252,8 +259,8 @@ internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecyc
         if (it && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) begin(false)
         else status = "Allow microphone access in Settings or stream the sample."
     }
-    Text("Continuous captions · Starling", style = MaterialTheme.typography.titleMedium)
-    if (job == null) Text("Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.")
+    Text(if (nano) "Continuous captions · Cohere Transcribe 2 Nano" else "Continuous captions · Starling", style = MaterialTheme.typography.titleMedium)
+    if (job == null) Text(if (nano) "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)." else "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.")
     if (job == null) {
         Button({ begin(true) }, enabled = idle) { Text("Stream three languages") }
         OutlinedButton({ permission.launch(android.Manifest.permission.RECORD_AUDIO) }, enabled = idle) {
@@ -265,6 +272,10 @@ internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecyc
     }
     if (status.isNotEmpty()) Text(status)
     if (metrics.isNotEmpty()) Text(metrics, style = MaterialTheme.typography.bodySmall)
+    if (job == null && stamps.isNotEmpty()) {
+        TextButton({ expanded = !expanded }) { Text("Word & token timestamps") }
+        if (expanded) Text(stamps, style = MaterialTheme.typography.bodySmall)
+    }
     if (text.isNotEmpty()) {
         val captions = remember { BringIntoViewRequester() }
         Text(if (job == null) text else text.takeLast(200), modifier = Modifier.bringIntoViewRequester(captions))

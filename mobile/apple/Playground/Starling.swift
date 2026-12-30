@@ -64,7 +64,7 @@ struct CaptionTiming: Sendable {
 }
 
 private struct Starling {
-  typealias Update = @MainActor @Sendable (String, CaptionTiming) -> Void
+  typealias Update = @MainActor @Sendable (String, String) -> Void
   private var timing = CaptionTiming()
   let front, encoder, decoder, joiner: Session
   let tokens: [String]
@@ -140,7 +140,7 @@ private struct Starling {
         }
       }
       if !flushing { timing.record(start.duration(to: .now)) }
-      if !flushing || before != text { await update(text, timing) }
+      if !flushing || before != text { await update(text, timing.summary) }
     }
   }
 
@@ -180,7 +180,9 @@ private struct Starling {
   }
 }
 
-struct StarlingLab: View {
+struct CaptionLab: View {
+  static let nano = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("cohere.json")), maxBytes: Downloads.ceiling)
+  private var nanoSelected: Bool { selection.files.first?.url == Self.nano?.files.first?.url }
   static let pins = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: Downloads.ceiling)
   let selection: HubSelection
   let root: URL
@@ -191,11 +193,13 @@ struct StarlingLab: View {
   @State private var text = ""
   @State private var status = ""
   @State private var metrics = ""
+  @State private var stamps = ""
+  @State private var expanded = false
 
   var body: some View {
-    Section("Continuous captions · Starling") {
+    Section(nanoSelected ? "Continuous captions · Cohere Transcribe 2 Nano" : "Continuous captions · Starling") {
       if control == nil {
-        Text("Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.").font(.footnote)
+        Text(nanoSelected ? "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)." : "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.").font(.footnote)
         Button("Stream three languages") { begin(sample: true) }
         Button("Start continuous captions") { begin(sample: false) }
       }
@@ -203,14 +207,22 @@ struct StarlingLab: View {
       if control == nil && !metrics.isEmpty {
         Text(metrics).font(.footnote).monospacedDigit().accessibilityIdentifier("captionTiming")
       }
+      if control == nil && !stamps.isEmpty {
+        Button("Word & token timestamps") { expanded.toggle() }
+        if expanded {
+          Text(stamps).monospacedDigit().textSelection(.enabled).accessibilityIdentifier("nanoTimeline")
+        }
+      }
       if control == nil && !text.isEmpty { Text(text).textSelection(.enabled).accessibilityIdentifier("captions") }
     }
-    .onChange(of: phase) { if $0 == .background { text = ""; status = ""; metrics = "" } }
+    .onChange(of: phase) { if $0 == .background { text = ""; status = ""; metrics = ""; stamps = "" } }
   }
 
   private func begin(sample: Bool) {
     start {
       text = ""
+      stamps = ""
+      expanded = false
       status = ""
       metrics = ""
       if !sample {
@@ -221,17 +233,25 @@ struct StarlingLab: View {
       control = .preparing
       defer { control = nil }
       do {
-        try await Starling.run(selection, root: root, admission: admission, sample: sample) { finish in
+        let ready: SpeechStream.Ready = { finish in
           guard !Task.isCancelled else { return }
           control = .active("Finish captions", finish)
           status = sample ? "Streaming Chinese, English and Japanese…" : "Listening…"
-        } update: { value, timing in
+        }
+        let update: Starling.Update = { value, timing in
           guard !Task.isCancelled && phase == .active else { return }
-          metrics = timing.summary
+          metrics = timing
           text = value
           if case .active(let label, let finish, _, _) = control {
             control = .active(label, finish, captions: String(value.suffix(200)), timing: metrics)
           }
+        }
+        if nanoSelected {
+          try await Cohere.run(selection, root: root, admission: admission, sample: sample, timeline: { lines in
+            if !Task.isCancelled && phase == .active { stamps = lines }
+          }, ready: ready, update: update)
+        } else {
+          try await Starling.run(selection, root: root, admission: admission, sample: sample, ready: ready, update: update)
         }
         try Task.checkCancellation()
         status = text.isEmpty ? "No speech detected" : "Captions complete"

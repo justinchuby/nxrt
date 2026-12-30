@@ -44,6 +44,51 @@ Reuse sessions on their owner threads for repeated frames if memory permits.
 
 ## Continuous multilingual captions
 
+### Cohere Transcribe 2 Nano
+
+Open **Models → Add model**, choose **1024 MiB** or higher under **Model limit**
+and tap **Download Nano**. The [pinned Q4 export](https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX/tree/772ddbc4c50b683b944afd58dc48e1bbc9040797)
+uses about 548 MB of storage. Allow extra RAM for inference. If Android denies hard links,
+the app stages temporary copies of the two graphs and their weights (up to 546 MB).
+[The model](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+automatically detects Arabic, Chinese, Dutch, English, French, German, Greek,
+Italian, Japanese, Korean, Polish, Portuguese, Spanish and Vietnamese.
+
+* **Stream three languages** downloads only the [three public WAVs](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10/tree/c6726c1147387ad2a11148b33973135d92a55e6c/test_wavs)
+  on first use (0.84 MB, license unspecified, review before use). The app caches
+  them separately and feeds Chinese, English and Japanese with pauses.
+* **Start continuous captions** uses the microphone locally with no sample download.
+  Pause between languages. **Finish captions** flushes the last phrase.
+  Only the latest 1,600 characters stay on screen.
+* Once finished, expand **Word & token timestamps** to see the last 128
+  aligned units in minutes, seconds and hundredths from the start of capture.
+  Chinese and Japanese use tokenizer pieces, with byte fallback joined.
+  Other languages use whitespace-separated words. Drafts have no fixed times.
+
+On final predictions, request both alignment heads from the same encoder run.
+Follow the [processor's alignment approach](https://github.com/huggingface/transformers/blob/main/src/transformers/models/cohere_asr_v2/processing_cohere_asr_v2.py).
+A separate alignment tokenizer produces CTC labels. Find the highest-scoring
+path through the 80 ms frames, splitting frames in two if necessary for fast
+speech. Use boundary scores on a 10 ms grid to refine ordered spans within
+480 ms of each anchor, allowing at least 60 ms per unit. Keep CTC times when
+refinement is infeasible. Show “Timing unavailable” if CTC alignment fails.
+The displayed precision is a grid resolution, not an accuracy guarantee.
+Add the original PCM offset including skipped silence, independent of inference latency.
+
+[Swift](../apple/Playground/Cohere.swift) and [Kotlin](../android/playground/src/main/kotlin/ai/nxrt/playground/Cohere.kt)
+run the [128-bin log-mel frontend](cohere_features.onnx.textproto) without random
+dither, the audio encoder and a greedy decoder. Nano has no streaming encoder
+cache in this export. Each draft re-encodes the current utterance at 2, 5 and
+10 seconds of input and reuses decoder KV only within that prediction.
+A simple energy gate commits after 800 ms of quiet or at 15 seconds. Very short
+phrases can be missed, noise can defeat the gate and the hard cutoff can split
+words. Compute RTF divides cumulative prediction time (including draft revisions)
+by audio consumed through the latest prediction, excluding capture wait and setup.
+An RTF above 1 means inference is behind the input. A full microphone queue
+ends the run with an error.
+
+### Starling with streaming encoder cache
+
 1. Open **Models** and choose **Add model** if the library is open. Set
    **Model limit** to **1024 MiB** or higher. This is an admission setting,
    not a guarantee of sufficient free RAM.

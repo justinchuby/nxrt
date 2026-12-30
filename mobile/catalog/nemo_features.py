@@ -1,7 +1,7 @@
 # /// script
 # dependencies = ["onnx==1.19.1"]
 # ///
-"""Generate the bundled 16 kHz mono waveform to NeMo feature graph."""
+"""Generate the bundled 16 kHz mono NeMo and Cohere feature graphs."""
 
 import math
 from pathlib import Path
@@ -11,7 +11,7 @@ from google.protobuf import text_format
 from onnx import TensorProto, helper
 
 
-def build() -> onnx.ModelProto:
+def build(*, cohere=False) -> onnx.ModelProto:
     constants = []
     nodes = []
 
@@ -26,14 +26,14 @@ def build() -> onnx.ModelProto:
     def integer(name, values, dims=None):
         const(name, values, dims, TensorProto.INT64)
 
-    # Zero-history preemphasis followed by centered, reflected STFT.
+    # Zero-history preemphasis followed by centered STFT.
     integer("delay", [0, 1, 0, -1])
     const("coefficient", [0.97])
     op("previous", "Pad", "pcm", "delay")
     op("history", "Mul", "previous", "coefficient")
     op("emphasized", "Sub", "pcm", "history")
     integer("padding", [0, 256, 0, 256])
-    op("padded", "Pad", "emphasized", "padding", mode="reflect")
+    op("padded", "Pad", "emphasized", "padding", mode="constant" if cohere else "reflect")
     integer("last", [-1])
     op("signal", "Unsqueeze", "padded", "last")
     integer("hop", [160], [])
@@ -45,14 +45,15 @@ def build() -> onnx.ModelProto:
     op("power", "ReduceSum", "squares", "last", keepdims=0)
 
     # Slaney triangular filters with area normalization. Keep the constants
-    # compact and let the provider fold construction of the 257 x 80 bank.
+    # compact and let the provider fold construction of the filter bank.
     def hz(mel):
         if mel < 15:
             return mel * 200 / 3
         return 1000 * math.exp((mel - 15) * math.log(6.4) / 27)
 
     high = 15 + 27 * math.log(8) / math.log(6.4)
-    edges = [hz(i * high / 81) for i in range(82)]
+    bins = 128 if cohere else 80
+    edges = [hz(i * high / (bins + 1)) for i in range(bins + 2)]
     const("freq", [i * 16000 / 512 for i in range(257)], [257, 1])
     const("left", edges[:-2])
     const("peak", edges[1:-1])
@@ -73,7 +74,13 @@ def build() -> onnx.ModelProto:
     const("floor", [2**-24])
     op("guarded", "Add", "energy", "floor")
     op("logmel", "Log", "guarded")
-    op("features", "Transpose", "logmel", perm=[0, 2, 1])
+    if cohere:
+        # Use only floor(samples/hop) frames, matching the unpadded feature mask.
+        integer("begin", [0])
+        integer("end", [-1])
+        integer("axis", [1])
+        op("valid", "Slice", "logmel", "begin", "end", "axis")
+    op("features", "Transpose", "valid" if cohere else "logmel", perm=[0, 2, 1])
 
     # Sample standard deviation per frequency, with epsilon outside sqrt.
     op("length", "Shape", "features", start=2)
@@ -91,20 +98,23 @@ def build() -> onnx.ModelProto:
     op("audio_signal", "Div", "centered", "denominator")
 
     port = helper.make_tensor_value_info
+    if cohere:
+        op("input_features", "Transpose", "audio_signal", perm=[0, 2, 1])
     graph = helper.make_graph(
         nodes,
-        "nemo_features",
+        "cohere_features" if cohere else "nemo_features",
         [port("pcm", TensorProto.FLOAT, [1, "samples"])],
-        [
+        [port("input_features", TensorProto.FLOAT, [1, "frames", bins])] if cohere else [
             port("audio_signal", TensorProto.FLOAT, [1, 80, "frames"]),
             port("length", TensorProto.INT64, [1]),
         ],
         constants,
     )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 24)])
+    model = helper.make_model_gen_version(graph, opset_imports=[helper.make_opsetid("", 24)])
     onnx.checker.check_model(model, full_check=True)
     return model
 
 
 if __name__ == "__main__":
     Path(__file__).with_suffix(".onnx.textproto").write_text(text_format.MessageToString(build()))
+    Path(__file__).with_name("cohere_features.onnx.textproto").write_text(text_format.MessageToString(build(cohere=True)))

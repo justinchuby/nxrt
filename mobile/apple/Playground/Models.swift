@@ -804,8 +804,20 @@ struct Models: View {
         }
       }
     }
-    if let starling = StarlingLab.pins {
+    if let nano = CaptionLab.nano {
       Section("Continuous multilingual captions") {
+        Text("Cohere Transcribe 2 Nano · Q4 · 548 MB · 14 languages · Apache 2.0")
+        Link("Review Nano model", destination: URL(string: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX")!)
+        if modelLimit < nano.bytes {
+          Text("Choose 1024 MiB or higher under Model limit.").font(.footnote)
+        }
+        Button("Download Nano") {
+          start { try await download(nano.files[0], companions: Array(nano.files.dropFirst())) }
+        }.disabled(modelLimit < nano.bytes)
+      }
+    }
+    if let starling = CaptionLab.pins {
+      Section("Streaming with encoder cache") {
         Text("PengChengStarling · 340 MB · 8 languages · License unspecified")
         Link("Review Starling model and samples", destination: URL(string: "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10")!)
         if modelLimit < starling.bytes {
@@ -980,11 +992,11 @@ struct Models: View {
   }
 
   @ViewBuilder private func library(_ entry: Entry) -> some View {
-    if let starling = StarlingLab.pins, entry.source == starling.files[0].url {
-      if modelLimit < starling.bytes {
-        Text("Choose 1024 MiB or higher to run Starling.")
+    if let captions = [CaptionLab.nano, CaptionLab.pins].compactMap({ $0 }).first(where: { entry.source == $0.files[0].url }) {
+      if modelLimit < captions.bytes {
+        Text("Choose 1024 MiB or higher to run captions.")
       } else {
-        StarlingLab(selection: starling, root: entry.id, admission: admission,
+        CaptionLab(selection: captions, root: entry.id, admission: admission,
                     start: { useModel(entry, $0) }, control: $speechControl).id(entry.id)
       }
     }

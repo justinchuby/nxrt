@@ -1,0 +1,8 @@
+[
+  "{\"repository\":\"onnx-community/cohere-transcribe-2.0-nano-ONNX\",\"revision\":\"772ddbc4c50b683b944afd58dc48e1bbc9040797\",\"filename\":\"onnx/encoder_model_q4.onnx\",\"sha256\":\"785079b9d128be0c60875457f9d532d54a3877f9872a508618951c5806341030\",\"bytes\":963817}",
+  "{\"repository\":\"onnx-community/cohere-transcribe-2.0-nano-ONNX\",\"revision\":\"772ddbc4c50b683b944afd58dc48e1bbc9040797\",\"filename\":\"onnx/encoder_model_q4.onnx_data\",\"sha256\":\"455bd3e0856f847048a851f46bdbd1ae1b4e270ba2b1f0e9268bfc94a5e4cfaa\",\"bytes\":423022036}",
+  "{\"repository\":\"onnx-community/cohere-transcribe-2.0-nano-ONNX\",\"revision\":\"772ddbc4c50b683b944afd58dc48e1bbc9040797\",\"filename\":\"onnx/decoder_model_merged_q4.onnx\",\"sha256\":\"4cfefda868de8c21a6dc61f1b02866fa9a6a2a6adc665f3fa2ed7d7d4aae2a87\",\"bytes\":231730}",
+  "{\"repository\":\"onnx-community/cohere-transcribe-2.0-nano-ONNX\",\"revision\":\"772ddbc4c50b683b944afd58dc48e1bbc9040797\",\"filename\":\"onnx/decoder_model_merged_q4.onnx_data\",\"sha256\":\"f16753ba8f7be5743b85430768d2f956aee6cf88bd16ca858e2234488a385a67\",\"bytes\":119590912}",
+  "{\"repository\":\"onnx-community/cohere-transcribe-2.0-nano-ONNX\",\"revision\":\"772ddbc4c50b683b944afd58dc48e1bbc9040797\",\"filename\":\"tokenizer.json\",\"sha256\":\"e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5\",\"bytes\":1816684}",
+  "{\"repository\":\"onnx-community/cohere-transcribe-2.0-nano-ONNX\",\"revision\":\"772ddbc4c50b683b944afd58dc48e1bbc9040797\",\"filename\":\"alignment_tokenizer/tokenizer.json\",\"sha256\":\"408e25243b93fe1e1bf62eb77bc2dece0e969f2a9175d95b0b0ba98aaea40801\",\"bytes\":1640211}"
+]
