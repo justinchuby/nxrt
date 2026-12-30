@@ -9,6 +9,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod readback;
+use readback::{ReplayTarget, SingleOutput};
+
 static NEXT_SLOT: AtomicU64 = AtomicU64::new(1);
 
 // The lowered ComputeInfo is opaque to Native. Bound its descriptor exchange
@@ -1840,14 +1843,14 @@ impl PreparedDeviceReplay {
         Ok(())
     }
 
-    fn run_forward<T: ReadbackTarget>(
+    fn run_forward<T: ReplayTarget>(
         &mut self,
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
         candidate: Option<&ReplayPosition>,
         source_turn: Option<&PreparedDeviceReplayTurn<'_>>,
         target: T,
-    ) -> Result<(Vec<Option<T::Output>>, ReplayPosition)> {
+    ) -> Result<(T::Outputs, ReplayPosition)> {
         let shared = &self.shared;
         let runtime = &shared.runtime;
         let contract = shared.ports.device().expect("replay Device contract");
@@ -1992,7 +1995,7 @@ impl PreparedDeviceReplay {
         // Host funding may invoke external code. Reserve all destinations
         // before acquiring the submission right or changing the replay bank.
         let plan = ReadbackPlan::Prepared(&self.host_slots);
-        let mut readbacks = plan.prepare(&partition, &shared.host_provider, target)?;
+        let mut readbacks = target.reserve(&self.host_slots, &partition, &shared.host_provider)?;
         let reservation =
             bound::DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
         let generation = owner.generation.checked_add(1).ok_or_else(|| {
@@ -2090,7 +2093,7 @@ impl PreparedDeviceReplay {
                     SubmissionFailure::Quarantine
                 },
             )?;
-            plan.complete(state, Some(&owner.transfer), written, &mut readbacks)?;
+            plan.complete(state, Some(&owner.transfer), written, readbacks.as_mut())?;
             Ok(())
         })();
         match outcome {
@@ -2105,14 +2108,8 @@ impl PreparedDeviceReplay {
                 );
             }
         }
-        let mut result: Vec<_> = std::iter::repeat_with(|| None)
-            .take(partition.outputs.len())
-            .collect();
-        for (index, host) in plan.slots(result.len()).zip(readbacks) {
-            result[index] = Some(target.finish(host));
-        }
         Ok((
-            result,
+            target.collect_outputs(&self.host_slots, partition.outputs.len(), readbacks),
             ReplayPosition {
                 bank: slot,
                 geometry: match append {
@@ -2146,14 +2143,14 @@ enum TurnProgress {
 }
 
 impl TurnProgress {
-    fn run<T: ReadbackTarget>(
+    fn run<T: ReplayTarget>(
         &mut self,
         plan: &mut PreparedDeviceReplay,
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
         source_turn: Option<&PreparedDeviceReplayTurn<'_>>,
         target: T,
-    ) -> Result<Vec<Option<T::Output>>> {
+    ) -> Result<T::Outputs> {
         // Reject publication even if a refill fails or unwinds after an
         // earlier forward succeeded. The owner still holds the baseline.
         let previous = std::mem::replace(self, Self::Failed);
@@ -2275,6 +2272,20 @@ impl PreparedDeviceReplayTurn<'_> {
     ) -> Result<Vec<Option<PluginHostReadback>>> {
         self.progress
             .run(self.plan, inputs, extents, source_turn, owner)
+    }
+
+    /// Return the single public result and its compiled output slot. Private
+    /// state stays on Device. As with `run_in`, publication requires commit.
+    #[doc(hidden)]
+    pub fn run_single_in(
+        &mut self,
+        inputs: &[Option<&[u8]>],
+        extents: &HashMap<SymbolId, usize>,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+        source_turn: Option<&PreparedDeviceReplayTurn<'_>>,
+    ) -> Result<(usize, PluginHostReadback)> {
+        self.progress
+            .run(self.plan, inputs, extents, source_turn, SingleOutput(owner))
     }
 
     /// Publish the final already-fenced successor logically, without a Device copy.
