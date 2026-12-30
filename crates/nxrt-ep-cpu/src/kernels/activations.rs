@@ -204,7 +204,11 @@ fn silu_f64(x: f64) -> f64 {
 /// Both SIMD approximations are validated on this finite input band. Outside
 /// it, use the stable scalar formula: MLAS clamps its logistic input and the
 /// native exp(-x) reconstruction would otherwise distort negative tails.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 const SILU_APPROX_SAFE_BOUND: f32 = 18.0;
 
 pub struct ActivationKernel {
@@ -802,13 +806,110 @@ fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
             }
             return;
         }
-        for (output, &input) in output.iter_mut().zip(input) {
-            *output = silu(input);
-        }
     }
-    #[cfg(not(any(all(target_arch = "aarch64", not(miri)), target_arch = "x86_64")))]
+    #[cfg(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "x86", target_feature = "sse2")
+        )
+    ))]
+    // SAFETY: the target guarantees SSE2.
+    unsafe {
+        silu_f32_sse2(input, output)
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "x86", target_feature = "sse2")
+        ))
+    ))]
     for (output, &input) in output.iter_mut().zip(input) {
         *output = silu(input);
+    }
+}
+
+/// Baseline SSE2 SiLU. Reduce two doubles at a time so rounding to f32
+/// precedes the numerator multiply, as in the wider SiLU kernels.
+#[cfg(all(
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    )
+))]
+#[target_feature(enable = "sse2")]
+unsafe fn silu_f32_sse2(input: &[f32], output: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    assert_eq!(input.len(), output.len());
+    let exp_pair = |v| {
+        let y = _mm_cvtps_pd(v);
+        let n = _mm_cvtpd_epi32(_mm_mul_pd(y, _mm_set1_pd(std::f64::consts::LOG2_E)));
+        let r = _mm_sub_pd(
+            y,
+            _mm_mul_pd(_mm_cvtepi32_pd(n), _mm_set1_pd(std::f64::consts::LN_2)),
+        );
+        let mut p = _mm_set1_pd(1.0 / 479001600.0);
+        // Degree 12 on |r| <= ln(2)/2 keeps truncation below 3e-16.
+        for c in [
+            1. / 39916800.,
+            1. / 3628800.,
+            1. / 362880.,
+            1. / 40320.,
+            1. / 5040.,
+            1. / 720.,
+            1. / 120.,
+            1. / 24.,
+            1. / 6.,
+            0.5,
+            1.,
+            1.,
+        ] {
+            p = _mm_add_pd(_mm_mul_pd(r, p), _mm_set1_pd(c));
+        }
+        let biased = _mm_add_epi32(n, _mm_set1_epi32(1023));
+        let scale = _mm_slli_epi64::<52>(_mm_unpacklo_epi32(biased, _mm_setzero_si128()));
+        _mm_cvtpd_ps(_mm_mul_pd(p, _mm_castsi128_pd(scale)))
+    };
+    for (xs, ys) in input.chunks(4).zip(output.chunks_mut(4)) {
+        let mut lanes = [0.0; 4];
+        let src = if xs.len() == 4 {
+            xs.as_ptr()
+        } else {
+            lanes[..xs.len()].copy_from_slice(xs);
+            lanes.as_ptr()
+        };
+        // SAFETY: both the full input chunk and padded tail span four floats.
+        let x = unsafe { _mm_loadu_ps(src) };
+        let y = _mm_or_ps(_mm_set1_ps(-0.0), x);
+        let valid = _mm_cmpge_ps(y, _mm_set1_ps(-SILU_APPROX_SAFE_BOUND));
+        let v = _mm_and_ps(valid, y);
+        let e = _mm_movelh_ps(exp_pair(v), exp_pair(_mm_movehl_ps(v, v)));
+        let positive = _mm_cmpge_ps(x, _mm_setzero_ps());
+        let numerator = _mm_or_ps(
+            _mm_and_ps(positive, x),
+            _mm_andnot_ps(positive, _mm_mul_ps(x, e)),
+        );
+        let result = _mm_div_ps(numerator, _mm_add_ps(_mm_set1_ps(1.0), e));
+        if ys.len() == 4 {
+            // SAFETY: the entire output chunk is writable.
+            unsafe { _mm_storeu_ps(ys.as_mut_ptr(), result) };
+        } else {
+            // SAFETY: lanes has room for all four results.
+            unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), result) };
+            ys.copy_from_slice(&lanes[..ys.len()]);
+        }
+        let mut repair = !(_mm_movemask_ps(valid) as u32) & ((1 << xs.len()) - 1);
+        while repair != 0 {
+            let i = repair.trailing_zeros() as usize;
+            ys[i] = silu(xs[i]);
+            repair &= repair - 1;
+        }
     }
 }
 
@@ -1217,6 +1318,19 @@ mod tests {
         if !(crate::isa::avx2_fma()) {
             return;
         }
+        // SAFETY: runtime verified AVX2 + FMA above.
+        check_silu_x86(|x, y| unsafe { silu_f32_avx2(x, y) });
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn silu_sse2_matches_scalar_across_band_tails_and_specials() {
+        // SAFETY: SSE2 is guaranteed by x86-64.
+        check_silu_x86(|x, y| unsafe { silu_f32_sse2(x, y) });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn check_silu_x86(kernel: fn(&[f32], &mut [f32])) {
         let mut x = vec![
             0.0,
             -0.0,
@@ -1244,8 +1358,7 @@ mod tests {
         for len in [0, 1, 3, 7, 8, 9, 15, 16, 17, x.len()] {
             let slice = &x[..len];
             let mut got = vec![f32::NAN; len];
-            // SAFETY: runtime verified avx2 + fma above.
-            unsafe { silu_f32_avx2(slice, &mut got) };
+            kernel(slice, &mut got);
             for (idx, (&v, &y)) in slice.iter().zip(&got).enumerate() {
                 let want = silu(v);
                 if want.is_nan() {
