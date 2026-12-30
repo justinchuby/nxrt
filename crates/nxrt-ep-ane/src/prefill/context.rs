@@ -18,7 +18,7 @@ pub(super) fn match_input(
         return None;
     };
     let opset = g.effective_opset(n)?;
-    if opset < 23
+    if !(23..=nxrt_ir::TARGET_ONNX_OPSET).contains(&opset)
         || n.attributes
             .iter()
             .any(|(key, a)| key != "is_causal" || a.as_int() != Some(0))
@@ -81,10 +81,12 @@ impl Attention {
             .ok_or_else(invalid)?;
         let layout = heads::Heads::checked(*b, *s, *width, heads)?;
         let shape = [*b, heads as usize, *s, layout.dim];
-        let version = n
-            .attr(OPSET)
+        // The marker records the source revision. Direct dispatch below builds
+        // a fresh node for the shared noncausal, boolean-mask subset.
+        n.attr(OPSET)
             .and_then(Attribute::as_int)
-            .filter(|&v| v >= 23)
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| (23..=nxrt_ir::TARGET_ONNX_OPSET).contains(v))
             .ok_or_else(invalid)?;
         if k != v
             || !matches!(
@@ -108,7 +110,7 @@ impl Attention {
         let kernel = host.get_kernel(
             &node,
             &[shape.to_vec(), k.clone(), v.clone(), mask.clone()],
-            version as u64,
+            nxrt_ir::TARGET_ONNX_OPSET,
         )?;
         if kernel.uses_workspace() {
             return Err(error(
@@ -191,6 +193,35 @@ impl Attention {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_attention_dispatch_validates_source_revision() {
+        let cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
+        let mut n = Node::new(
+            NodeId(0),
+            residual::LINEAR,
+            (0..6).map(|i| Some(ValueId(i))).collect(),
+            vec![ValueId(6)],
+        );
+        n.attributes.insert(heads::HEADS.into(), Attribute::Int(4));
+        let shapes = [
+            vec![1, 64, 32],
+            vec![32, 1, 34],
+            vec![1, 64, 32],
+            vec![1, 4, 2, 8],
+            vec![1, 4, 2, 8],
+            vec![64, 2],
+        ];
+        let target = nxrt_ir::TARGET_ONNX_OPSET as i64;
+        for revision in [22, 23, 24, target, target + 1] {
+            n.attributes.insert(OPSET.into(), Attribute::Int(revision));
+            assert_eq!(
+                Attention::compile(&cpu, &n, &shapes).is_ok(),
+                (23..=target).contains(&revision),
+                "source opset {revision}"
+            );
+        }
+    }
 
     #[test]
     #[ignore = "requires Apple Neural Engine and IOSurface access"]

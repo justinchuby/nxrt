@@ -232,7 +232,11 @@ impl Norm {
         );
         rms.attributes
             .insert("epsilon".into(), Attribute::Float(epsilon));
-        let kernel = host.get_kernel(&rms, &[vec![rows, width], vec![width]], 23)?;
+        let kernel = host.get_kernel(
+            &rms,
+            &[vec![rows, width], vec![width]],
+            nxrt_ir::TARGET_ONNX_OPSET,
+        )?;
         Ok(Self {
             kernel,
             kind,
@@ -512,6 +516,8 @@ mod tests {
         );
         n.attributes.insert(EPS.into(), Attribute::Float(0.25));
         let shapes = [vec![ROWS, WIDTH], vec![], vec![], vec![], vec![WIDTH]];
+        // Untiled host execution also dispatches a newly authored RMS node.
+        assert_eq!(Norm::compile(&cpu, &n, &shapes, None)?.unwrap().rows, ROWS);
         let norm = Norm::compile(&cpu, &n, &shapes, Some(ROWS))?.unwrap();
         let bytes = norm.requirement()?.capacity.preferred() as usize;
         assert!(bytes < ROWS * WIDTH * 4 && !ROWS.is_multiple_of(norm.rows));
