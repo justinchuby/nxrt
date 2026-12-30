@@ -278,7 +278,22 @@ fn checkpoint(
         };
         let imported = onnx_transformers_importer::import_for_export(source, budget, target)
             .with_context(|| format!("import Transformers checkpoint {}", source.display()))?;
-        (imported.graph, imported.weights, imported.metadata)
+        match imported {
+            onnx_transformers_importer::CheckpointExport::Single(single) => {
+                (single.graph, single.weights, single.metadata)
+            }
+            onnx_transformers_importer::CheckpointExport::Assembly(model) => {
+                let dir =
+                    package.context("multi-component Transformers models require --package-dir")?;
+                nxrt_model_io::WorkflowPackage::from_assembly(&model)?.write(
+                    &dir,
+                    ModelFormat::for_path(std::path::Path::new(name)),
+                    mode,
+                )?;
+                println!("Wrote ONNX package to {}", dir.display());
+                return Ok(());
+            }
+        }
     } else {
         let imported =
             nxrt_engine::engine::import_gguf_decoder(source, budget, workflow.then_some(name))

@@ -24,6 +24,10 @@ pub enum ConformerReadout<'a> {
     None,
     DecoderMemory(&'a Linear),
     LayerLogits {
+        memory: Option<(
+            &'a Linear,
+            &'a [super::normalized_cross_attention::NormalizedCrossAttention],
+        )>,
         index: usize,
         projection: &'a Linear,
         boundary: Option<(usize, &'a FrameBoundary)>,
@@ -129,6 +133,7 @@ pub fn build_conformer_encoder(
             index,
             projection,
             boundary,
+            ..
         } = readout
         {
             if i == index {
@@ -144,7 +149,15 @@ pub fn build_conformer_encoder(
     }
     let x = narrow_rms(op, &x, final_norm, dtype, epsilon)?;
     let mask = op.cast(&mask, DataType::Int32)?;
-    let memory = if let ConformerReadout::DecoderMemory(bridge) = readout {
+    let bridge = match readout {
+        ConformerReadout::DecoderMemory(bridge) => Some(bridge),
+        ConformerReadout::LayerLogits {
+            memory: Some((bridge, _)),
+            ..
+        } => Some(bridge),
+        _ => None,
+    };
+    let memory = if let Some(bridge) = bridge {
         let wide = op.shared_f32(&x)?;
         let memory = bridge.forward(op, wide)?;
         Some(op.cast(&memory, dtype)?)
@@ -153,7 +166,24 @@ pub fn build_conformer_encoder(
     };
     graph.output("hidden_states", &x)?;
     graph.output("output_attention_mask", &mask)?;
-    if let Some(memory) = memory {
+    if let (
+        Some(memory),
+        ConformerReadout::LayerLogits {
+            memory: Some((_, layers)),
+            ..
+        },
+    ) = (&memory, &readout)
+    {
+        for (i, layer) in layers.iter().enumerate() {
+            layer.validate()?;
+
+            let op = &mut graph.ops();
+            let bank = layer.project_memory(op, memory)?;
+            let [k, v] = bank.operands();
+            graph.output(&format!("key.{i}"), k)?;
+            graph.output(&format!("value.{i}"), v)?;
+        }
+    } else if let Some(memory) = memory {
         graph.output("encoder_memory", &memory)?;
     }
     if let Some(logits) = logits {

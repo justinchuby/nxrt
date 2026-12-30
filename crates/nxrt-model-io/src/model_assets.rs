@@ -284,6 +284,33 @@ fn resolve_pipeline_tokenizers(
         .or_else(|| (assets.len() == 1).then(|| &assets[0]))
         .ok_or_else(|| ModelIoError::InvalidArgument("package.tokenizer.artifacts must identify one canonical tokenizer.json artifact when multiple standalone tokenizer files are declared".into()))?;
     resolved.shared = Some(canonical.clone());
+    // Alignment uses a different token inventory. Resolve its declared
+    // component through the same bounded directory or archive as text.
+    use nxrt_metadata::transcription::paired;
+    if let Some(ext) = metadata
+        .extensions
+        .get(paired::ID)
+        .filter(|e| e.version == paired::VERSION)
+    {
+        let profile: paired::Profile = serde_json::from_value(
+            serde_json::to_value(&ext.config)
+                .map_err(|e| ModelIoError::InvalidArgument(e.to_string()))?,
+        )
+        .map_err(|e| ModelIoError::InvalidArgument(format!("invalid speech extension: {e}")))?;
+        let a = profile.alignment;
+        let (_, asset) = tokenizer
+            .artifacts
+            .iter()
+            .zip(&assets)
+            .find(|(decl, _)| decl.location == a.tokenizer)
+            .ok_or_else(|| {
+                ModelIoError::InvalidArgument(format!(
+                    "declare alignment tokenizer {:?} in package.tokenizer.artifacts",
+                    a.tokenizer
+                ))
+            })?;
+        resolved.per_component.insert(a.component, asset.clone());
+    }
     if let Some(preprocessing) = &metadata.preprocessing {
         for binding in preprocessing.text.values() {
             let asset = tokenizer

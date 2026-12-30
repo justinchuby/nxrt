@@ -2,7 +2,9 @@ use super::{cross_attention::bind_cross_attention, *};
 use nxrt_mobius::{
     models::{
         clipped_swiglu::ClippedSwiGlu,
-        normalized_cross_decoder::{NormalizedCrossDecoderLayer, build_normalized_cross_decoder},
+        normalized_cross_decoder::{
+            DecoderMemory, NormalizedCrossDecoderLayer, build_normalized_cross_decoder,
+        },
         normalized_qkv::SplitRotary,
         rounded_causal_attention::RoundedCausalAttention,
     },
@@ -53,6 +55,25 @@ pub fn import_cohere_asr_v2_decoder_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<(ComponentArtifact, Arc<WeightStore>)> {
+    Ok(import_decoder(
+        directory,
+        admission,
+        options,
+        DecoderMemory::ProjectOnDemand,
+    )?
+    .0)
+}
+
+pub(super) type DecoderParts = (
+    (ComponentArtifact, Arc<WeightStore>),
+    Vec<nxrt_mobius::models::normalized_cross_attention::NormalizedCrossAttention>,
+);
+pub(super) fn import_decoder(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mode: DecoderMemory,
+) -> Result<DecoderParts> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     ensure!(
         resolver::checkpoint_identity(&bytes)?.model_type == "cohere_asr_v2",
@@ -194,10 +215,13 @@ pub fn import_cohere_asr_v2_decoder_checkpoint(
         &rotary,
         &layers,
         embedding,
-        &final_norm,
-        epsilon,
+        (&final_norm, epsilon),
+        mode,
         options.graph_limits,
     )
     .context("build Cohere ASR v2 tied decoder with typed self KV feedback")?;
-    bind_component("cohere_asr_v2_decoder", artifact, &source, admission)
+    Ok((
+        bind_component("cohere_asr_v2_decoder", artifact, &source, admission)?,
+        layers.into_iter().map(|l| l.cross).collect(),
+    ))
 }

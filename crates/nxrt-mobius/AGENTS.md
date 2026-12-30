@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Construct paired encoder and decoder graphs from typed layers. Keep state reads and projected row publication separate when eager rounding prevents a direct append.
 - Audit graphs before optimization using `nxrt_optimizer::expression` as a test-only dependency. Keep source-specific parameter naming and comparison-output scope here. Never rewrite a graph to make the audit pass.
 - Build conditioned grid and mesh transfers and block-local attention from typed geometry bindings.
 - Finalize named single-decoder export workflows using the supplied token facts and actual graph ports.

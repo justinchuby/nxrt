@@ -851,3 +851,82 @@ fn cohere_asr_v2_subsampler_preserves_bf16_and_masks_each_stage() {
     assert_eq!(&long[0].as_bytes()[4..], voxtral_bf16_bytes(&[0.25, -0.5]));
     assert_eq!(long[1].as_bytes(), [1, 0]);
 }
+
+#[test]
+#[ignore = "requires a local original checkpoint in NXRT_ASR_CHECKPOINT"]
+fn cohere_asr_v2_full_package() -> anyhow::Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("NXRT_ASR_CHECKPOINT")?);
+    let model = onnx_transformers_importer::import_cohere_asr_v2_checkpoint(
+        &dir,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )?;
+    for (_, component) in model.components() {
+        quality::assert_clean(component.component().graph());
+    }
+    let tmp = tempfile::tempdir()?;
+    let path = std::env::var_os("NXRT_ASR_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| tmp.path().join("package"));
+    nxrt_model_io::WorkflowPackage::from_assembly(&model)?.write(
+        &path,
+        nxrt_model_io::ModelFormat::for_path(std::path::Path::new("encoder.onnx")),
+        nxrt_model_io::WeightExport::External,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an exported speech program and 16 kHz speech sample directory"]
+fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
+    use nxrt_engine::managed::ManagedLoadOptions;
+    let path = std::path::PathBuf::from(std::env::var("NXRT_SPEECH")?);
+    let options = ManagedLoadOptions {
+        resources: nxrt_session::ExecutionProviderOrder::new(cpu_for_test("none")).into(),
+        scope: nxrt_engine::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        allocator: nxrt_session::HostTensorAllocator::standalone(),
+        owners: Default::default(),
+        capacity: 512.try_into()?,
+        limits: Default::default(),
+        mapping_admission: Some(Arc::new(Admission::default())),
+    };
+    let mut model = nxrt_engine::transcription::paired::SpeechModel::open(&path, options)?;
+    use nxrt_preprocess::audio::{AudioDecodeLimits, decode_audio};
+    let samples = std::path::PathBuf::from(std::env::var("NXRT_SAMPLE")?);
+    for (language, expected) in [("en", "yellow lamps"), ("zh", "研究"), ("ja", "看板")] {
+        let wav = decode_audio(
+            &std::fs::read(samples.join(format!("{language}.wav")))?,
+            AudioDecodeLimits::APPLICATION_POLICY,
+        )?;
+        let audio = model.encode(&wav.samples, wav.sample_rate)?;
+        assert!(model.start(&audio, Some("unknown"), None).is_err());
+        assert!(model.start(&audio, None, Some("unknown")).is_err());
+        let mut c = model.transcribe(&audio, None, None)?;
+        assert_eq!(
+            c.stop(),
+            Some(nxrt_engine::transcription::paired::Stop::End)
+        );
+        assert!(model.step(&mut c)?.is_none());
+        let text = model.text(&c)?;
+        let times = model.timestamps(&c)?;
+        eprintln!(
+            "{language} {:?} {text} {:?} {:?}",
+            c.stop(),
+            times.first(),
+            times.last()
+        );
+        assert!(text.contains(expected));
+        assert!(
+            !times.is_empty()
+                && times
+                    .windows(2)
+                    .all(|w| w[0].milliseconds.end <= w[1].milliseconds.start)
+        );
+        let mut retry = model.start(&audio, Some(language), Some("clean"))?;
+        assert!(model.step(&mut retry)?.is_some());
+        assert_eq!(model.text(&c)?, text);
+        let mut replay = model.start(&audio, None, None)?;
+        assert_eq!(model.step(&mut replay)?, c.tokens().first().copied());
+    }
+    Ok(())
+}

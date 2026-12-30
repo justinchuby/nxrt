@@ -1,5 +1,6 @@
 //! One-pass frame decoding through a package-declared acoustic workflow.
 pub mod generative;
+pub mod paired;
 use crate::{Engine, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest};
 use anyhow::{Context, ensure};
 use nxrt_metadata::transcription::{
