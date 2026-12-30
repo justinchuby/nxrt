@@ -320,6 +320,31 @@ unsafe fn create_ep_impl(
                 c"MLXExecutionProvider expects exactly one device".as_ptr(),
             );
         }
+        #[cfg(feature = "fusion-ablation")]
+        let ablation = {
+            use nxrt_optimizer::ablation::{Ablation, Fusion};
+            let key = c"ep.mlx.ablation";
+            match crate::config::value(&*f.ort_api, session_options, key) {
+                Ok(Some(names)) => {
+                    let mut policy = Ablation::default().observed();
+                    for name in names.split(',').filter(|n| *n != "none") {
+                        let Some(rule) = Fusion::named(name).filter(|r| {
+                            r.optional() && matches!(r.descriptor().0, "mlx" | "shared")
+                        }) else {
+                            return crate::config::invalid(
+                                &*f.ort_api,
+                                key,
+                                "unknown MLX fusion rule",
+                            );
+                        };
+                        policy = policy.without_exact([rule]);
+                    }
+                    policy
+                }
+                Ok(None) => Ablation::default(),
+                Err(status) => return status,
+            }
+        };
         let enable_compile =
             match crate::config::boolean(&*f.ort_api, session_options, c"ep.mlx.enable_compile") {
                 Ok(value) => value.unwrap_or(true),
@@ -363,6 +388,11 @@ unsafe fn create_ep_impl(
             execution_mode,
             memory,
         );
+        #[cfg(feature = "fusion-ablation")]
+        {
+            LAST.with(|slot| slot.replace(Some(ablation.clone())));
+            mlx_ep.ablation = ablation;
+        }
         if f.stream_aware {
             mlx_ep.enable_invocation_stream();
         }
@@ -454,3 +484,33 @@ pub unsafe fn release_factory(p: *mut ort::OrtEpFactory) {
 const _: fn() = || {
     let _ = std::mem::size_of::<*mut c_void>();
 };
+
+// Only a diagnostic handle is thread-local. The EP owns all selection state.
+// Read immediately after synchronous session construction on its calling thread.
+#[cfg(feature = "fusion-ablation")]
+thread_local! {static LAST: std::cell::RefCell<Option<nxrt_optimizer::ablation::Ablation>>=const {std::cell::RefCell::new(None)};}
+/// # Safety
+/// name must be a live NUL-terminated UTF-8 rule name for the duration of the call.
+#[cfg(feature = "fusion-ablation")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_mlx_ablation_v1(name: *const std::ffi::c_char, field: u32) -> usize {
+    std::panic::catch_unwind(|| {
+        // SAFETY: the diagnostic caller supplies a live CString.
+        let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_str().ok()?;
+        let rule = nxrt_optimizer::ablation::Fusion::named(name)?;
+        LAST.with(|slot| {
+            let stats = slot.borrow().as_ref()?.snapshot();
+            let c = stats.get(&rule).cloned().unwrap_or_default();
+            Some(match field {
+                0 => c.attempts,
+                1 => c.proposals,
+                2 => c.changed,
+                3 => c.skipped,
+                _ => return None,
+            })
+        })
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(usize::MAX)
+}

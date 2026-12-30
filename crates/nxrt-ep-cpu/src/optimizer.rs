@@ -5,6 +5,7 @@ use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
 use nxrt_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
 };
+#[cfg(not(feature = "fusion-ablation"))]
 use nxrt_optimizer::OpFusion;
 use nxrt_optimizer::RecognitionRule;
 use nxrt_optimizer::recognition::{
@@ -167,7 +168,12 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
     // The generic fusion machinery emits contrib/private fused ops that the CPU
     // EP registers kernels for. Keeping it EP-scoped prevents those rewrites from
     // shrinking another provider's chance to claim the original standard ops.
+    #[cfg(not(feature = "fusion-ablation"))]
     passes.push(Box::new(OpFusion::new()));
+    // The built-in scanner already processes each pattern to completion
+    // before advancing. Preserve its order while exposing individual rules.
+    #[cfg(feature = "fusion-ablation")]
+    passes.extend(nxrt_optimizer::ablation::builtin_patterns());
     // Q/K/V sibling-projection merge: when 3 (or 2) FusedMatMulBias nodes share
     // the same activation input, merge them into a single wider GEMM + Split.
     //

@@ -264,6 +264,8 @@ pub enum QnnLogLevel {
 /// Complete configuration for a [`crate::QnnExecutionProvider`] or [`crate::QnnSharedContext`].
 #[derive(Clone, Debug)]
 pub struct QnnConfig {
+    #[cfg(feature = "fusion-ablation")]
+    pub ablation: nxrt_optimizer::ablation::Ablation,
     /// Accelerator backend (`Htp` or `Gpu`).
     pub backend: QnnBackendKind,
     /// Explicit path to `QnnHtp.dll`/`libQnnHtp.so` or `QnnGpu.dll`/`libQnnGpu.so`.
@@ -288,6 +290,8 @@ impl QnnConfig {
     /// Create a default configuration for the Hexagon NPU (`QnnHtp`) backend.
     pub fn htp() -> Self {
         Self {
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             backend: QnnBackendKind::Htp,
             backend_library_path: None,
             system_library_path: None,
@@ -303,6 +307,8 @@ impl QnnConfig {
     /// Create a default configuration for the Adreno GPU (`QnnGpu`) backend.
     pub fn gpu() -> Self {
         Self {
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             backend: QnnBackendKind::Gpu,
             backend_library_path: None,
             system_library_path: None,

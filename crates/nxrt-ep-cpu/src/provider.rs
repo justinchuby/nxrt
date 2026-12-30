@@ -383,7 +383,7 @@ impl CpuExecutionProvider {
             graph_compiler: self.graph_compiler.clone(),
             compile_host_regions: self.compile_host_regions,
             #[cfg(feature = "fusion-ablation")]
-            ablation: self.ablation,
+            ablation: self.ablation.clone(),
             skip_optional_passes: self.skip_optional_passes,
             expert_target: Some(std::sync::Arc::new(ExpertBodyTarget {
                 provider,
@@ -457,7 +457,7 @@ impl CpuExecutionProvider {
             graph_compiler: None,
             compile_host_regions: false,
             #[cfg(feature = "fusion-ablation")]
-            ablation: self.ablation,
+            ablation: self.ablation.clone(),
             skip_optional_passes: self.skip_optional_passes,
             expert_target: self.expert_target.clone(),
         })
@@ -875,7 +875,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         // observable packed base. Keep it for the CPU projection passes.
         nxrt_ep_ops::optimize::standard_with_rules(graph, ctx, self, |rules| {
             #[cfg(feature = "fusion-ablation")]
-            let rules = rules.with_ablation(self.ablation);
+            let rules = rules.with_ablation(self.ablation.clone());
             rules.defer_matmul_bias()
         })
     }
@@ -938,7 +938,7 @@ impl ExecutionProvider for CpuExecutionProvider {
                     graph_compiler: None,
                     compile_host_regions: false,
                     #[cfg(feature = "fusion-ablation")]
-                    ablation: self.ablation,
+                    ablation: self.ablation.clone(),
                     skip_optional_passes: self.skip_optional_passes,
                     expert_target: self.expert_target.clone(),
                 };
@@ -1525,7 +1525,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         passes.extend(cpu_sparse_preparation_passes());
         // Sparse reads are selected before ordinary compute passes.
         #[cfg(feature = "fusion-ablation")]
-        self.ablation.filter(&mut passes);
+        self.ablation.register(&mut passes);
         passes
     }
 
@@ -1578,22 +1578,7 @@ impl ExecutionProvider for CpuExecutionProvider {
             passes.push(Box::new(nxrt_optimizer::routed_moe::RoutedMoeFusion));
         }
         #[cfg(feature = "fusion-ablation")]
-        {
-            self.ablation.filter(&mut passes);
-            use nxrt_optimizer::ablation::Fusion;
-            passes.retain(|p| {
-                self.ablation.allows(match p.name() {
-                    "CpuBlockQuantizedBiasFusion" => Fusion::PackedBias,
-                    "CpuBlockQuantizedSwiGluFusion" => Fusion::PackedSwiGlu,
-                    "CpuBlockQuantizedSiblingFusion" => Fusion::PackedSibling,
-                    "CpuBlockQuantizedShortConvFusion" => Fusion::PackedShortConv,
-                    "CpuBlockQuantizedEpilogueFusion" => Fusion::PackedEpilogue,
-                    "CpuSiluFusion" => Fusion::Activation,
-                    "CpuProjectionFusion" => Fusion::Projection,
-                    _ => return true,
-                })
-            });
-        }
+        self.ablation.register(&mut passes);
         passes
     }
 

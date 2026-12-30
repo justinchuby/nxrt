@@ -45,6 +45,7 @@ pub(crate) unsafe fn get_capability(
     graph: *const ort::OrtGraph,
     support: *mut ort::OrtEpGraphSupportInfo,
     enable_compile: bool,
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
     shadow: &crate::shadow::ShadowPipeline,
 ) -> *mut ort::OrtStatus {
     unsafe {
@@ -454,12 +455,13 @@ pub(crate) unsafe fn get_capability(
             .collect();
         let mut guarded_declines = HashSet::new();
         loop {
-            let broken = broken_atomic_region_nodes(
-                &snapshot.ir,
-                &clusters,
-                &protected_regions,
-                crate::ops::packed::fusion_enabled(),
-            );
+            let broken = broken_atomic_region_nodes(&snapshot.ir, &clusters, &protected_regions, {
+                let enabled = crate::ops::packed::fusion_enabled();
+                #[cfg(feature = "fusion-ablation")]
+                let enabled =
+                    enabled && ablation.allows(nxrt_optimizer::ablation::Fusion::MlxPackedGrouped);
+                enabled
+            });
             let newly_declined: Vec<_> = broken
                 .into_iter()
                 .filter(|node| supported[positions[node]])

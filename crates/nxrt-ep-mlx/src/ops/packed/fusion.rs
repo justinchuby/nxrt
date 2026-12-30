@@ -883,10 +883,17 @@ fn routed_packed_source(
 }
 
 pub(crate) fn recognize(
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
     nodes: &mut [NodeDesc],
     boundaries: &std::collections::HashSet<String>,
 ) -> Result<(), MlxError> {
-    recognize_in_scope(nodes, fusion_enabled(), boundaries)
+    recognize_scoped(
+        #[cfg(feature = "fusion-ablation")]
+        ablation,
+        nodes,
+        fusion_enabled(),
+        boundaries,
+    )
 }
 
 #[cfg(test)]
@@ -894,7 +901,22 @@ fn recognize_with_policy(nodes: &mut [NodeDesc], enabled: bool) -> Result<(), Ml
     recognize_in_scope(nodes, enabled, &std::collections::HashSet::new())
 }
 
+#[cfg(test)]
 fn recognize_in_scope(
+    nodes: &mut [NodeDesc],
+    enabled: bool,
+    boundaries: &std::collections::HashSet<String>,
+) -> Result<(), MlxError> {
+    recognize_scoped(
+        #[cfg(feature = "fusion-ablation")]
+        &Default::default(),
+        nodes,
+        enabled,
+        boundaries,
+    )
+}
+fn recognize_scoped(
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
     nodes: &mut [NodeDesc],
     enabled: bool,
     boundaries: &std::collections::HashSet<String>,
@@ -920,6 +942,23 @@ fn recognize_in_scope(
                 .collect::<Vec<_>>(),
         )
     };
+    #[cfg(feature = "fusion-ablation")]
+    let found: Vec<_> = found
+        .into_iter()
+        .zip(nodes.iter())
+        .map(|(w, node)| {
+            w.filter(|_| {
+                use nxrt_optimizer::ablation::Fusion;
+                !enabled
+                    || ablation.select(match node.op_type.as_str() {
+                        "GroupedMatMul" => Fusion::MlxPackedGrouped,
+                        "Conv" => Fusion::MlxPackedConv,
+                        "Gather" => Fusion::MlxPackedGather,
+                        _ => Fusion::MlxPackedMatMul,
+                    })
+            })
+        })
+        .collect();
     // Validate the complete plan before installing any certificates. A changed
     // fusion setting between GetCapability and Compile must not select dense W.
     for ((node, weight), required) in nodes.iter().zip(&found).zip(required) {
@@ -2537,6 +2576,26 @@ mod certification_tests {
             recognize_with_policy(&mut nodes, true).unwrap();
             assert!(nodes[1].packed_weight.is_some());
         }
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn ablation_preserves_grouped_certification() {
+        use nxrt_optimizer::ablation::{Ablation, Fusion};
+        let off = Ablation::default()
+            .without([Fusion::MlxPackedGrouped])
+            .observed();
+        let mut nodes = source(256);
+        let bounds = std::collections::HashSet::new();
+        assert!(
+            recognize_scoped(&off, &mut nodes, true, &bounds)
+                .unwrap_err()
+                .contains("cannot certify")
+        );
+        assert!(nodes.iter().all(|n| n.packed_weight.is_none()));
+        assert_eq!(off.snapshot()[&Fusion::MlxPackedGrouped].skipped, 1);
+        recognize_scoped(&Ablation::default(), &mut nodes, true, &bounds).unwrap();
+        assert!(nodes.last().unwrap().packed_weight.is_some());
     }
 
     #[test]

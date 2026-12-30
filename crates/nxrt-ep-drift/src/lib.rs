@@ -1480,25 +1480,13 @@ impl ExecutionProvider for DriftProvider {
             passes.push(Box::new(drift::graph::prefix::Fuse));
         }
         passes.push(Box::new(region_defaults()));
-        passes.push(Box::new(region::FuseRegions));
+        passes.push(Box::new(region::FuseRegions {
+            #[cfg(feature = "fusion-ablation")]
+            ablation: self.backend.primitive_api.ablation.clone(),
+        }));
         passes.push(Box::new(elementwise::FuseSigmoidMul));
         #[cfg(feature = "fusion-ablation")]
-        {
-            use nxrt_optimizer::ablation::Fusion;
-            let policy = self.backend.primitive_api.ablation;
-            policy.filter(&mut passes);
-            passes.retain(|p| {
-                policy.allows(match p.name() {
-                    "MLDriftFuseSigmoidMul" | "DriftGroupNormSwish" => Fusion::Activation,
-                    "ChannelBiasFusion" => Fusion::Projection,
-                    "DriftIndexedAttention" => Fusion::Attention,
-                    "StreamAttentionFusion" | "LinearAttentionReadoutFusion" => {
-                        Fusion::LinearAttention
-                    }
-                    _ => return true,
-                })
-            });
-        }
+        self.backend.primitive_api.ablation.register(&mut passes);
         passes
     }
 

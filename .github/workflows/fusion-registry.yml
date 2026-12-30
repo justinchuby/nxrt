@@ -1,0 +1,43 @@
+name: Fusion registry
+on:
+  pull_request:
+    paths:
+      - 'crates/nxrt-ep-*/**'
+      - 'crates/nxrt-optimizer/**'
+      - 'crates/nxrt-bench/**'
+      - 'crates/nxrt-session/**'
+      - 'scripts/check_fusion_registry.py'
+      - '.github/workflows/fusion-registry.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fusion-registry-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  registry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      RUST_MIN_STACK: 16777216
+    steps:
+      - uses: actions/checkout@v7
+      - name: Audit pass names and compiler selectors
+        run: python3 scripts/check_fusion_registry.py
+      - name: Check registry invariants and session isolation
+        run: |
+          cargo test --locked -p nxrt-optimizer --features fusion-ablation --lib
+          cargo test --locked -p nxrt-ep-qnn --features fusion-ablation --lib ablation_declines_qdq
+          cargo test --locked -p nxrt-session --features fusion-ablation --test packed_fusion_perf
+      - name: Verify actual CPU plans and outputs
+        run: |
+          cargo build --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench
+          python3 scripts/check_fusion_registry.py --bench target/debug/nxrt-bench
+      - name: Type-check Linux provider adapters without GPU hardware
+        run: cargo check --locked -p nxrt-bench --features ablate-amdgpu,ablate-cuda,ablate-drift --bin nxrt-bench

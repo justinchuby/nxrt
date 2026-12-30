@@ -16,3 +16,13 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Graph compiler layer; depends downward only on `nxrt-ir` and `nxrt-tracer`.
+
+## Fusion registration
+
+The feature-gated `ablation::registry!` owns stable diagnostic IDs, EP ownership,
+families and availability. Keep private matchers, ordering and hardware admission
+in their EP. Route pass lists through `Ablation::register`, direct invocations
+through `run` and compiler matches through `select` before consuming producers.
+Add an entry with each new rule. Classify mandatory lowering, cleanup and opaque
+vendor compilers explicitly. Run `python3 scripts/check_fusion_registry.py` from
+the workspace root. Keep these controls out of nxrt-ir and shipped builds.
