@@ -1,4 +1,5 @@
 mod checker;
+mod inpaint;
 mod isolation;
 mod precision;
 mod traces;
@@ -30,7 +31,9 @@ fn snapshot(xl: bool) -> TempDir {
     snapshot_with_storage(xl, "F32")
 }
 fn snapshot_with_storage(xl: bool, storage: &str) -> TempDir {
-    let root = unet::checkpoint(xl, storage);
+    image_snapshot(unet::checkpoint(xl, storage), xl, storage)
+}
+fn image_snapshot(root: TempDir, xl: bool, storage: &str) -> TempDir {
     let p = root.path();
     let decoder = vae::decoder_with_storage(
         if xl {

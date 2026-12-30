@@ -415,6 +415,48 @@ impl WaveGeometry {
     }
 }
 
+/// Apply a binary repaint mask in normalized RGB space and sample it at
+/// the VAE lattice origins (nearest, asymmetric coordinates).
+pub fn inpaint_mask(limits: Limits, expansion: usize) -> Result<Graph> {
+    let stride = i64::try_from(expansion)
+        .ok()
+        .filter(|&s| s > 0)
+        .ok_or_else(|| invalid("invalid mask stride"))?;
+    let mut g = GraphBuilder::new(limits);
+    let (b, h, w) = (g.symbol("batch")?, g.symbol("height")?, g.symbol("width")?);
+    let rgb = g.input("rgb", F, vec![b, 3.into(), h, w])?;
+    let mask = g.input("mask", F, vec![b, 1.into(), h, w])?;
+    let strength = g.input("strength", F, vec![])?;
+    let mut op = g.ops();
+    let full = op.onnx("Equal", &[(&strength).into(), Input::F32(1.)], &[])?;
+    let repaint = op.onnx("GreaterOrEqual", &[(&mask).into(), Input::F32(0.5)], &[])?;
+    let masked = op.onnx(
+        "Where",
+        &[(&repaint).into(), Input::F32(0.), (&rgb).into()],
+        &[],
+    )?;
+    let small = if stride == 1 {
+        repaint
+    } else {
+        op.onnx(
+            "Slice",
+            &[
+                (&repaint).into(),
+                Input::Ints(&[0, 0]),
+                Input::Ints(&[i64::MAX, i64::MAX]),
+                Input::Ints(&[2, 3]),
+                Input::Ints(&[stride, stride]),
+            ],
+            &[],
+        )?
+    };
+    let binary = op.cast(&small, F)?;
+    g.output("masked_rgb", &masked)?;
+    g.output("latent_mask", &binary)?;
+    g.output("full", &full)?;
+    g.finish()
+}
+
 /// Validate a half-open clip window before encoding text or running the solver.
 pub fn audio_window(
     limits: Limits,

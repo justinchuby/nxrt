@@ -263,7 +263,8 @@ center crop for the original projected CLIP vision tower, checks special
 and ordinary concept thresholds and emits a Boolean `flagged` vector.
 Only the checked full-resolution image is published. Flagged rows become
 black, and other rows preserve their floating pixel values. The supported
-profile requires an FP32 checker and equal scalar resize and crop sizes.
+profile uses FP32 checker computation with homogeneous FP32, FP16 or BF16
+weights and requires equal scalar resize and crop sizes.
 
 For dynamic packages the checker builds bicubic sampling tables at the
 requested size. The same checked package can process rectangular images
@@ -335,6 +336,23 @@ the draw. Use distinct seeds or split labels for independent requests.
 
 Transcendental rounding can vary by provider. Use identical supplied noise
 when comparing implementations with different RNG algorithms.
+
+## Inpainting
+
+For a nine-channel `StableDiffusionInpaintPipeline` or
+`StableDiffusionXLInpaintPipeline`, pass a prompt, FP32 `source_image`
+[B,3,H,W] in [0,1], FP32 `mask` [B,1,H,W] and a seed or latent noise to
+the metadata pipeline. Values at or above 0.5 select pixels to repaint.
+The mask and image must have matching batch and spatial dimensions.
+
+The workflow encodes the masked image once using the VAE posterior mode.
+At strength 1 it starts from noise. Lower strengths also encode the
+unmasked source and mix it with noise at the first retained step.
+Only the noisy latent is scaled by the scheduler. The binary mask and
+masked latent stay fixed throughout denoising. The SD and SDXL defaults
+are 1 and 0.9999 respectively. Both accept runtime `steps` and `strength`.
+The four-channel inpainting variant that blends latents after each step
+is unsupported.
 
 ## Editing RGB or an existing latent
 

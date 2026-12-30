@@ -334,6 +334,40 @@ impl Step {
         }
     }
 
+    /// Condition a spatial denoiser without widening the solver state.
+    /// Only the noisy channels receive the schedule's input scaling.
+    pub fn prepare_inpaint(self, limits: Limits, guided: bool) -> Result<Graph> {
+        let LatentShape::Spatial { channels, .. } = self.shape else {
+            return Err(invalid("inpainting requires spatial samples"));
+        };
+        let mut g = GraphBuilder::new(limits);
+        let mut dims = self.shape.dims(&mut g, guided)?;
+        let state = g.input("state", F, dims.clone())?;
+        let masked = g.input("masked", F, dims.clone())?;
+        dims[1] = 1.into();
+        let mask = g.input("mask", F, dims)?;
+        channels
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| invalid("inpainting width overflow"))?;
+        let row = schedule_row(&mut g, 4)?;
+        let mut op = g.ops();
+        let time = column(&mut op, &row, 0)?;
+        let sample = if self.unit_input {
+            state.clone()
+        } else {
+            let scale = column(&mut op, &row, 1)?;
+            op.mul(&state, &scale)?
+        };
+        let x = op.onnx(
+            "Concat",
+            &[(&sample).into(), (&mask).into(), (&masked).into()],
+            &[("axis", Attribute::Int(1))],
+        )?;
+        prepare_batch(&mut g, &state, x, time, guided, false)?;
+        g.finish()
+    }
+
     /// Apply the first-order update using the grid's state gain.
     pub fn solver(self, limits: Limits, dtype: DataType) -> Result<Graph> {
         self.shape.solver_rows(limits, dtype, self.unit_state)

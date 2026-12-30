@@ -361,6 +361,21 @@ fn assemble(
     motion: Option<(&Path, VideoCompute)>,
 ) -> Result<ModelArtifact<WeightStore>> {
     let i = inspect_diffusers(root, o.config_limits)?;
+    if i.inpaint {
+        if matches!(o.noise, NoiseInput::Supplied) {
+            o.noise = NoiseInput::ImageEdit {
+                strength: if i.pipeline == Pipeline::StableDiffusionXLPipeline {
+                    0.9999
+                } else {
+                    1.
+                },
+            };
+        }
+        ensure!(
+            matches!(o.noise, NoiseInput::ImageEdit { .. }) && motion.is_none(),
+            "inpainting requires an RGB source and mask"
+        );
+    }
     let saved = root.join("unet");
     let motion = if i.components[&Role::Denoiser].class == "UNetMotionModel" {
         ensure!(
@@ -530,7 +545,20 @@ fn assemble(
 
     let step = grid.step(shape);
     let shared = motion.is_some() && (dynamic || i.pipeline == Pipeline::StableDiffusionXLPipeline);
-    let prepare_graph = |cfg| step.prepare(limits, cfg, f, shared);
+    let prepare_graph = |cfg| {
+        if i.inpaint {
+            step.prepare_inpaint(limits, cfg)
+        } else {
+            step.prepare(limits, cfg, f, shared)
+        }
+    };
+    let prepare = |name| {
+        if i.inpaint {
+            inpaint::prepare(name)
+        } else {
+            prepare(name)
+        }
+    };
     let prep = Stage::policy("prepare", prepare_graph(guided)?);
     let mut initial = None;
     let mut frame_limit = None;
@@ -706,14 +734,18 @@ fn assemble(
             text_default,
             &mut stages,
         )?;
-        noise::spatial_requests(
-            wf,
-            &o,
-            latent,
-            profile,
-            || i.sampling_grid(o.steps),
-            &mut stages,
-        )?
+        if i.inpaint {
+            inpaint::request(wf, limits, latent, profile, &mut stages)?
+        } else {
+            noise::spatial_requests(
+                wf,
+                &o,
+                latent,
+                profile,
+                || i.sampling_grid(o.steps),
+                &mut stages,
+            )?
+        }
     } else {
         let (wf, noise) = noise::latents(o.noise, limits, latent)?;
         let wf = flow_text_inputs(wf, &o, dynamic, text_default, &mut stages)?;
@@ -845,7 +877,16 @@ fn assemble(
         requests.generation = requests.generation.map(|wf| wf.step(step.clone()));
         requests = requests.step_primary_and_latent(step);
     }
-    if edit.is_some() {
+    if i.inpaint {
+        requests.primary = inpaint::initialize(
+            requests.primary,
+            &mut stages,
+            limits,
+            latent,
+            factor,
+            encoder.context("missing inpaint encoder")?,
+        )?;
+    } else if edit.is_some() {
         requests = edit_initialization(
             requests,
             &mut stages,
@@ -874,7 +915,7 @@ fn assemble(
             "initial_noise"
         }));
         requests.generation = requests.generation.map(|wf| wf.step(pack("initial_noise")));
-    } else {
+    } else if !i.inpaint {
         stages.push(Stage::policy(
             "initialize",
             nxrt_mobius::models::diffusion::policy::schedule::initialize(limits, latent, false)?,
@@ -999,6 +1040,33 @@ impl EditEncoder {
             })
             .transpose()
     }
+
+    fn register(
+        self,
+        stages: &mut Vec<Stage>,
+        limits: GraphLimits,
+        latent: [usize; 4],
+    ) -> Result<()> {
+        let Self {
+            stage: encoder,
+            image,
+            scale,
+            shift,
+        } = self;
+        stages.extend([
+            transform("scale_rgb", limits, &image, 2., -1., false)?,
+            encoder,
+            transform(
+                "scale_source",
+                limits,
+                &latent,
+                scale,
+                -shift * scale,
+                false,
+            )?,
+        ]);
+        Ok(())
+    }
 }
 
 fn edit_initialization(
@@ -1019,25 +1087,8 @@ fn edit_initialization(
             schedule::initialize(limits, latent, true)?
         },
     ));
-    if let Some(EditEncoder {
-        stage: encoder,
-        image,
-        scale,
-        shift,
-    }) = encoder
-    {
-        stages.extend([
-            transform("scale_rgb", limits, &image, 2., -1., false)?,
-            encoder,
-            transform(
-                "scale_source",
-                limits,
-                &latent,
-                scale,
-                -shift * scale,
-                false,
-            )?,
-        ]);
+    if let Some(encoder) = encoder {
+        encoder.register(stages, limits, latent)?;
         requests.primary = requests
             .primary
             .step(invoke(
@@ -1749,6 +1800,7 @@ fn check_pixels([images, h, w]: [usize; 3], expansion: usize, max_pixels: usize)
 }
 
 mod image_flow;
+mod inpaint;
 pub use image_flow::{import_conditioned_image_flow, import_conditioned_patch};
 pub(super) mod pixel;
 pub(super) mod video;

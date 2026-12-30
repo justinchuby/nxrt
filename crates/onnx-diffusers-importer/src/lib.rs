@@ -43,6 +43,8 @@ pub struct Inventory {
     pub pipeline: Pipeline,
     pub diffusers_version: Option<String>,
     pub components: BTreeMap<Role, Component>,
+    /// The UNet consumes the noisy latent, binary mask and masked source latent.
+    pub inpaint: bool,
     pub latent_channels: u64,
     pub conditioning_width: u64,
     pub force_zeros_for_empty_prompt: Option<bool>,
