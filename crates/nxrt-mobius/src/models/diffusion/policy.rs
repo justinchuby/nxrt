@@ -267,6 +267,25 @@ impl LatentShape {
         self.prepare_rows(limits, guided, dtype, false)
     }
 
+    /// Prepare an unscaled flow state. The grid stores normalized time,
+    /// while the denoiser may embed time in training units.
+    pub fn prepare_flow(self, limits: Limits, time_scale: f32) -> Result<Graph> {
+        if !time_scale.is_finite() || time_scale <= 0. {
+            return Err(invalid("expected positive finite flow time scale"));
+        }
+        let mut g = GraphBuilder::new(limits);
+        let dims = self.dims(&mut g, false)?;
+        let state = g.input("state", F, dims)?;
+        let row = schedule_row(&mut g, 4)?;
+        let mut op = g.ops();
+        let mut time = column(&mut op, &row, 0)?;
+        if time_scale != 1. {
+            time = op.onnx("Mul", &[(&time).into(), time_scale.into()], &[])?;
+        }
+        prepare_batch(&mut g, &state, state.clone(), time, false, false)?;
+        g.finish()
+    }
+
     /// Keep one timestep per physical frame, shared by both guidance branches.
     pub fn prepare_clip(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
         self.prepare_rows(limits, guided, dtype, true)

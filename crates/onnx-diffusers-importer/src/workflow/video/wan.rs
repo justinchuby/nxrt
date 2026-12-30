@@ -173,10 +173,7 @@ pub(super) fn assemble(
         &["T5TokenizerFast", "T5Tokenizer"],
     )?;
     let cfg = o.config_limits;
-    let read = |dir: &str, role, declaration, class: &str| {
-        let name = recipe::declared_class(dir, declaration, "diffusers", &[class])?;
-        Component::read(root.join(dir), role, name, cfg)
-    };
+    let read = components(root, cfg);
     let model = read(
         "transformer",
         Role::Denoiser,

@@ -63,7 +63,8 @@ pub struct TokenPipelineOptions {
     pub latent_width: Option<usize>,
     /// Default for the scalar steps input. The grid derives the evaluation count.
     pub steps: usize,
-    /// Stable Audio or FLUX padded length. A default for dynamic text packages and a cap for dynamic token inputs.
+    /// Caption length. A default for dynamic text packages and a cap for dynamic token inputs.
+    /// For fixed HunyuanVideo states, specify the unpadded text row length.
     pub t5_tokens: Option<std::num::NonZeroUsize>,
     /// Default guidance scale. Dynamic SD text packages default to 1 (positive only).
     /// Dynamic FLUX with guidance embeddings defaults to 3.5 for generation and 7 for editing.

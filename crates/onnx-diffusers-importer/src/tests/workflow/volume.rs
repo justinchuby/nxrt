@@ -681,15 +681,12 @@ fn grouped_weights(t: &mut TensorWriter<'_>) {
     norm(t, "decoder.conv_norm_out", 2);
     filter(t, "decoder.conv_out.conv", 2, 3, 3);
 }
-#[test]
-fn hunyuan_video_decoder_matches_frame_prefix_attention_and_replicated_edges() -> Result<()> {
-    let tmp = tempdir()?;
-    let dir = tmp.path().join("vae");
-    let mut cfg = json!({"_class_name":"AutoencoderKLHunyuanVideo","act_fn":"silu","block_out_channels":[2,4,4],
+pub(super) fn grouped_fixture(dir: &std::path::Path) -> serde_json::Value {
+    let cfg = json!({"_class_name":"AutoencoderKLHunyuanVideo","act_fn":"silu","block_out_channels":[2,4,4],
  "down_block_types":vec!["HunyuanVideoDownBlock3D";3],"up_block_types":vec!["HunyuanVideoUpBlock3D";3],
  "in_channels":3,"out_channels":3,"latent_channels":2,"layers_per_block":1,"norm_num_groups":1,
  "scaling_factor":0.476986,"temporal_compression_ratio":4,"spatial_compression_ratio":4,"mid_block_add_attention":true});
-    write(&dir, "config.json", cfg.clone());
+    write(dir, "config.json", cfg.clone());
     named_weights(
         &dir.join("diffusion_pytorch_model.safetensors"),
         "F32",
@@ -712,6 +709,13 @@ fn hunyuan_video_decoder_matches_frame_prefix_attention_and_replicated_edges() -
         },
         grouped_weights,
     );
+    cfg
+}
+#[test]
+fn hunyuan_video_decoder_matches_frame_prefix_attention_and_replicated_edges() -> Result<()> {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("vae");
+    let mut cfg = grouped_fixture(&dir);
     let import = |t| {
         import_hunyuan_video_decoder(
             &dir,

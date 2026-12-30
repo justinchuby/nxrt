@@ -1,5 +1,6 @@
 //! Single-clip video sampling with a causal, temporally compressed decoder.
 use super::*;
+mod joint;
 mod wan;
 
 #[derive(Deserialize)]
@@ -12,10 +13,14 @@ struct Index {
     vae: Declaration,
     text_encoder: Declaration,
     tokenizer: Declaration,
+    text_encoder_2: Option<Declaration>,
+    tokenizer_2: Option<Declaration>,
 }
 
 /// Import precomputed caption states with NTCHW noise for CogVideoX or NCTHW
-/// noise for Wan 2.1. For both, the final RGB video is TCHW. Supply negative rows first for CFG.
+/// noise for Wan 2.1 and HunyuanVideo. The final RGB video is TCHW.
+/// Supply negative rows first for CFG. Distilled HunyuanVideo uses a single
+/// positive row plus pooled projections and an explicit caption length.
 pub fn import_conditioned_video(
     root: &Path,
     frames: usize,
@@ -52,6 +57,13 @@ pub(super) fn assemble(
     );
     let cfg = o.config_limits;
     let index: Index = read_json(&root.join("model_index.json"), cfg)?;
+    if index._class_name == "HunyuanVideoPipeline" {
+        return joint::assemble(root, index, captions, admission, o);
+    }
+    ensure!(
+        index.text_encoder_2.is_none() && index.tokenizer_2.is_none(),
+        "unexpected second caption tower"
+    );
     if index._class_name == "WanPipeline" {
         return wan::assemble(root, index, captions, admission, o);
     }
@@ -71,10 +83,7 @@ pub(super) fn assemble(
         "transformers",
         &["T5Tokenizer", "T5TokenizerFast"],
     )?;
-    let read = |dir: &str, role, declaration, class: &str| {
-        let name = recipe::declared_class(dir, declaration, "diffusers", &[class])?;
-        Component::read(root.join(dir), role, name, cfg)
-    };
+    let read = components(root, cfg);
     let model = read(
         "transformer",
         Role::Denoiser,
@@ -393,5 +402,15 @@ impl VideoCaption<'_> {
                 files: vec![tower.tokenizer],
             }),
         ))
+    }
+}
+
+fn components(
+    root: &Path,
+    cfg: Limits,
+) -> impl Fn(&str, Role, Declaration, &str) -> Result<Component> + '_ {
+    move |dir, role, declaration, class| {
+        let name = recipe::declared_class(dir, declaration, "diffusers", &[class])?;
+        Component::read(root.join(dir), role, name, cfg)
     }
 }

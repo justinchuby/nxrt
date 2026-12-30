@@ -228,11 +228,7 @@ fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
     for (v15, packed) in [(false, false), (true, false), (false, true)] {
         let root = tempdir()?;
         let dir = root.path().join("transformer");
-        let mut cfg = json!({
-            "in_channels":2,"out_channels":2,"num_attention_heads":2,"attention_head_dim":8,"num_layers":1,
-            "num_refiner_layers":1,"mlp_ratio":4.0,"patch_size":2,"patch_size_t":1,"qk_norm":"rms_norm",
-            "text_embed_dim":10,"rope_theta":256.0,"rope_axes_dim":[4,2,2]
-        });
+        let mut cfg = video_config();
         let model = if v15 {
             cfg["_class_name"] = json!("HunyuanVideo15Transformer3DModel");
             cfg["text_embed_2_dim"] = json!(8);
@@ -677,4 +673,101 @@ fn motif_video_text_attention_and_decoder() -> Result<()> {
         assert!(build(vision.then_some(2)).is_err());
     }
     comparisons.finish()
+}
+
+fn video_config() -> serde_json::Value {
+    json!({
+        "in_channels":2,"out_channels":2,"num_attention_heads":2,"attention_head_dim":8,"num_layers":1,
+        "num_refiner_layers":1,"mlp_ratio":4.0,"patch_size":2,"patch_size_t":1,"qk_norm":"rms_norm",
+        "text_embed_dim":10,"rope_theta":256.0,"rope_axes_dim":[4,2,2]
+    })
+}
+#[test]
+fn hunyuan_distilled_flow_runs_once_per_step() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    super::volume::grouped_fixture(&root.join("vae"));
+    let mut cfg = video_config();
+    cfg["_class_name"] = json!("HunyuanVideoTransformer3DModel");
+    cfg["num_single_layers"] = json!(1);
+    cfg["pooled_projection_dim"] = json!(8);
+    cfg["guidance_embeds"] = json!(true);
+    write(root, "transformer/config.json", cfg);
+    weights(&root.join("transformer"), Fixture::Video);
+    write(
+        root,
+        "model_index.json",
+        json!({"_class_name":"HunyuanVideoPipeline","vae":["diffusers","AutoencoderKLHunyuanVideo"],"transformer":["diffusers","HunyuanVideoTransformer3DModel"],"scheduler":["diffusers","FlowMatchEulerDiscreteScheduler"],"text_encoder":["transformers","LlamaModel"],"tokenizer":["transformers","LlamaTokenizerFast"],"text_encoder_2":["transformers","CLIPTextModel"],"tokenizer_2":["transformers","CLIPTokenizer"]}),
+    );
+    write(
+        root,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,"shift":7.,"use_dynamic_shifting":false}),
+    );
+    let import = |budget| {
+        let mut o = media_options(NoiseInput::Supplied, 1, 2);
+        o.t5_tokens = std::num::NonZeroUsize::new(3);
+        o.latent_height = Some(4);
+        o.latent_width = Some(4);
+        o.max_output_pixels = budget;
+        import_conditioned_video(root, 2, Arc::new(Admission), o)
+    };
+    assert!(import(1279).is_err());
+    let mut engine = package(root, import(1280)?)?;
+    // Diffusers 0.44.0, explicit unit sigmas, shift 7. Model time and
+    // distilled guidance both use training units. Green channel at (3,4).
+    for (steps, scale, expected) in [
+        (
+            2,
+            None,
+            [0.38408157, 0.38413802, 0.3842318, 0.38428026, 0.38411498],
+        ),
+        (
+            3,
+            Some(2.5),
+            [0.42191586, 0.42208076, 0.4219144, 0.42194217, 0.42261136],
+        ),
+        (
+            1,
+            Some(0.),
+            [0.38817444, 0.38828138, 0.38851768, 0.3887446, 0.38890195],
+        ),
+    ] {
+        let mut req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(&values(64), &[1, 2, 2, 4, 4])?,
+                )
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+                )
+                .with_input(
+                    "pooled_projections",
+                    Tensor::from_slice_f32(&values(8), &[1, 8])?,
+                );
+        if let Some(v) = scale {
+            req = req
+                .with_input("steps", Tensor::from_slice_i64(&[steps], &[])?)
+                .with_input("guidance_scale", Tensor::from_slice_f32(&[v], &[])?);
+        }
+        let out = engine.run_pipeline_outputs(req)?;
+        let y = out.aggregate("video").unwrap();
+        assert_eq!(y.shape(), &[5, 3, 16, 16]);
+        let data = y.to_vec_f32()?;
+        for (frame, v) in expected.into_iter().enumerate() {
+            let actual = data[(3 * frame + 1) * 256 + 52];
+            assert!(
+                (actual - v).abs() < 3e-5,
+                "{steps} steps, frame {frame}: {actual} vs {v}"
+            );
+        }
+        let calls = engine.component_invocations();
+        assert_eq!(calls["transformer"], steps as u64);
+        for name in ["sampling_grid", "distill", "vae"] {
+            assert_eq!(calls[name], 1);
+        }
+    }
+    Ok(())
 }

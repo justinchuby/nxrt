@@ -1506,6 +1506,23 @@ and one prediction, including the upstream attention padding. It
 recomputes history on each call and has no persistent KV cache.
 These profiles cover inference without a separate clean training clip.
 
+### HunyuanVideo sampling with precomputed dual text inputs
+
+For the original guidance-distilled HunyuanVideoPipeline use
+`import_conditioned_video(root, frames, admission, options)`. Set the
+latent height and width, batch one, `NoiseInput::Supplied` and the exact
+unpadded caption length in `t5_tokens`. For this model the caption tensor
+is produced by Llama. Provide FP32 `encoder_hidden_states` shaped
+[1, tokens, text_embed_dim] and FP32 CLIP `pooled_projections` shaped
+[1, pooled_projection_dim]. Supply either `seed` or NCTHW `noise`.
+
+One inference metadata request returns RGB `video` in TCHW order in
+[0, 1]. It accepts runtime `steps` and `guidance_scale` (default 6).
+The workflow scales guidance once per request and applies the fixed flow
+shift to explicit unit sigmas. Only one positive row is evaluated per
+step. External text encoding, true classifier-free guidance, image
+conditioning and HunyuanVideo 1.5 are outside this profile.
+
 ### HunyuanVideo causal video decoder
 
 Use `import_hunyuan_video_decoder(dir, [frames, height, width],
@@ -1537,7 +1554,7 @@ embeddings of the specified lengths. Read `noise_pred` in sample order.
   batch disables image attention. MeanFlow checkpoints take `timestep_r`.
 
 These profiles use RMS query/key normalization and 4× feed-forward
-expansion. Prompt encoding, sampling and video decoding remain external.
+expansion. For these standalone transformer calls, prompt encoding, sampling and video decoding remain external.
 
 For `HunyuanVideo::Framepack`, supply four fixed lists of frame indices
 in current, clean, 2× history and 4× history order. Each list must be
