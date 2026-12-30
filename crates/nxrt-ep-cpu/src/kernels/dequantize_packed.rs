@@ -393,12 +393,9 @@ impl RowDecoder {
         let mut block = [0.; 256];
         let element = self.dtype.byte_size();
         if self.width == 1 {
-            let lut = &*E4M3;
             for (src, dst) in packed.chunks(256).zip(output.chunks_mut(256 * element)) {
                 let values = &mut block[..src.len()];
-                for (y, &x) in values.iter_mut().zip(src) {
-                    *y = lut[usize::from(x)];
-                }
+                decode_fp8(src, values);
                 write_values(self.dtype, values, dst);
             }
             return;
@@ -411,6 +408,13 @@ impl RowDecoder {
             (self.decode)(src, values);
             write_values(self.dtype, values, dst);
         }
+    }
+}
+
+pub(super) fn decode_fp8(src: &[u8], values: &mut [f32]) {
+    let lut = &*E4M3;
+    for (y, &x) in values.iter_mut().zip(src) {
+        *y = lut[usize::from(x)];
     }
 }
 
@@ -442,6 +446,19 @@ pub(super) fn write_values(dtype: DataType, values: &[f32], output: &mut [MaybeU
             }
         }
         DataType::Float64 => convert(values, output, |v| f64::from(v).to_ne_bytes()),
+        DataType::Float16 | DataType::BFloat16 if output.as_ptr().cast::<u16>().is_aligned() => {
+            assert_eq!(output.len(), values.len() * 2);
+            let dst = output.as_mut_ptr().cast::<u16>();
+            // SAFETY: checked alignment and capacity. The byte slice is exclusive
+            // and disjoint from the initialized source. No destination read.
+            unsafe {
+                if dtype == DataType::Float16 {
+                    crate::dtype::narrow_f16_slice_into_ptr(values, dst);
+                } else {
+                    crate::dtype::narrow_bf16_slice_into_ptr(values, dst);
+                }
+            }
+        }
         DataType::Float16 => convert(values, output, |v| half::f16::from_f32(v).to_ne_bytes()),
         DataType::BFloat16 => convert(values, output, |v| half::bf16::from_f32(v).to_ne_bytes()),
         _ => unreachable!("Metadata validated output dtype"),
