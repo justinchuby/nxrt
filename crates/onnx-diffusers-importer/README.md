@@ -201,8 +201,13 @@ projection. Every other weight must be used. The decoder accepts either the comp
 Call `import_diffusers(root, admission, options)` with `TokenPipelineOptions`
 to include fixed-length tokenizer assets in the model artifact. CLIP accepts
 a serialized BPE `tokenizer.json` or the pair `vocab.json` and `merges.txt`.
-The default per-file configuration limit is 4 MiB. T5 needs a Unigram `tokenizer.json` with
-the standard trailing EOS template. The importer binds each application input
+The default per-file configuration limit is 4 MiB. T5 accepts a Unigram `tokenizer.json` with
+the standard trailing EOS template. If that file is absent, legacy
+`T5Tokenizer` snapshots can supply `spiece.model` and a complete
+`added_tokens_decoder` with contiguous, reverse-numbered extra IDs.
+This path supports deterministic Unigram with identity or precompiled
+`nmt_nfkc` normalization and standard SentencePiece whitespace handling.
+The importer packages the resulting tokenizer with the model. The importer binds each application input
 to its tower and packaged tokenizer in `preprocessing.text`. Pass
 `GeneratePrompt::Text` to `run_pipeline_outputs` along with the noise input
 described below. Each tower applies its own padding and truncation.
