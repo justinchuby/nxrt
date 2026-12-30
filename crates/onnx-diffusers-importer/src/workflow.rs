@@ -261,6 +261,9 @@ pub fn import_with_audio_limit(
         max_audio_samples.is_none() || class == "DanceDiffusionPipeline",
         "an audio sample limit requires DanceDiffusionPipeline"
     );
+    if class == "CogVideoXPipeline" {
+        return video::assemble(root, video::Captions::Prompt(None), admission, options);
+    }
     if let Some(family) = recipe::motion_family(class) {
         let xl = family == Pipeline::StableDiffusionXLPipeline;
         options
@@ -1198,6 +1201,117 @@ fn image_programs(
 }
 
 const MAX_TEXT_TOKENS: usize = 1_048_576;
+
+struct CaptionTower {
+    tokenizer: tokenizer::PromptTokenizer,
+    len: usize,
+    default: usize,
+    stage: Stage,
+    output: String,
+}
+
+enum CaptionLength {
+    Fixed(usize),
+    Dynamic { default: usize },
+}
+
+struct CaptionSource {
+    encoder: (std::path::PathBuf, String),
+    tokenizer: (std::path::PathBuf, String),
+    input: &'static str,
+    asset: &'static str,
+    length: CaptionLength,
+    mode: tokenizer::TokenizerMode,
+}
+impl CaptionSource {
+    fn load(
+        self,
+        o: &TokenPipelineOptions,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        joint: usize,
+    ) -> Result<CaptionTower> {
+        let Self {
+            encoder,
+            tokenizer,
+            input,
+            asset,
+            length,
+            mode,
+        } = self;
+        let cfg = o.config_limits;
+        let (dir, class) = encoder;
+        let encoder = Component::read(dir.clone(), Role::TextEncoder, class, cfg)?;
+        ensure!(
+            encoder.dimension("d_model")? == joint as u64,
+            "T5 width mismatch"
+        );
+        let (tok, class) = tokenizer;
+        let tokenizer = Component::read(tok.clone(), Role::Tokenizer, class, cfg)?;
+        let capacity = |limit| {
+            t5_capacity(&encoder.config, Some(&tokenizer.config), limit)
+                .map(std::num::NonZeroUsize::get)
+        };
+        let (len, default) = match length {
+            CaptionLength::Fixed(n) => {
+                ensure!(capacity(n)? == n, "T5 context shorter than requested");
+                (n, n)
+            }
+            CaptionLength::Dynamic { default } => {
+                let len = capacity(512)?;
+                (
+                    len,
+                    o.t5_tokens
+                        .map_or(default.min(len), std::num::NonZeroUsize::get),
+                )
+            }
+        };
+        ensure!(
+            (2..=len).contains(&default),
+            "requested T5 length {default} outside 2..={len}"
+        );
+        let vocab = usize::try_from(encoder.dimension("vocab_size")?)?;
+        let bytes = tokenizer::tokenizer_bytes(
+            &tok,
+            &tokenizer.config,
+            cfg,
+            encoder.dimension("vocab_size")?,
+            len,
+            mode,
+        )?;
+        let t5 = onnx_transformers_importer::import_t5_encoder_batch(
+            &dir,
+            admission,
+            ImportOptions {
+                graph_limits: o.graph_limits,
+                context_limit: std::num::NonZeroUsize::new(len),
+            },
+            None,
+        )?;
+        ensure!(
+            t5.encoder.max_sequence_length == len,
+            "T5 context shorter than requested"
+        );
+
+        Ok(CaptionTower {
+            tokenizer: tokenizer::PromptTokenizer {
+                file: asset,
+                input,
+                component: "t5",
+                unigram: true,
+                vocab,
+                bytes,
+            },
+            len,
+            default,
+            output: t5.encoder.output_name,
+            stage: Stage {
+                name: "t5",
+                graph: t5.encoder.graph,
+                weights: t5.encoder_weights,
+            },
+        })
+    }
+}
 
 fn t5_capacity(
     encoder: &serde_json::Value,

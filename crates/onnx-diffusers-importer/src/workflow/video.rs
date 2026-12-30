@@ -21,11 +21,32 @@ pub fn import_conditioned_video(
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
+    assemble(root, Captions::States(frames), admission, o)
+}
+
+/// Package a single raw-prompt CogVideoX clip with a fixed latent frame count.
+pub fn import_text_video(
+    root: &Path,
+    frames: usize,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    o: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
+    assemble(root, Captions::Prompt(Some(frames)), admission, o)
+}
+
+pub(super) enum Captions {
+    States(usize),
+    Prompt(Option<usize>),
+}
+
+pub(super) fn assemble(
+    root: &Path,
+    captions: Captions,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    o: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
     ensure!(
-        frames % 2 == 1
-            && o.batch == 1
-            && matches!(o.noise, NoiseInput::Supplied)
-            && o.t5_tokens.is_none(),
+        o.batch == 1 && matches!(o.noise, NoiseInput::Supplied) && o.t5_tokens.is_none(),
         "expected one odd-length latent clip, fixed caption length and seed or noise"
     );
     let cfg = o.config_limits;
@@ -34,13 +55,13 @@ pub fn import_conditioned_video(
         index._class_name == "CogVideoXPipeline",
         "expected CogVideoXPipeline"
     );
-    recipe::declared_class(
+    let encoder_class = recipe::declared_class(
         "text_encoder",
         index.text_encoder,
         "transformers",
         &["T5EncoderModel"],
     )?;
-    recipe::declared_class(
+    let tokenizer_class = recipe::declared_class(
         "tokenizer",
         index.tokenizer,
         "transformers",
@@ -82,8 +103,25 @@ pub fn import_conditioned_video(
             && codec.dimension("temporal_compression_ratio")? == ratio as u64,
         "incompatible video latent channels or compression"
     );
-    let height = o.latent_height.context("missing latent height")?;
-    let width = o.latent_width.context("missing latent width")?;
+    let frames = match captions {
+        Captions::States(n) | Captions::Prompt(Some(n)) => n,
+        Captions::Prompt(None) => {
+            let span = dim("sample_frames")? - 1;
+            ensure!(
+                span.is_multiple_of(ratio),
+                "training clip does not align with temporal compression"
+            );
+            span / ratio + 1
+        }
+    };
+    ensure!(frames % 2 == 1, "expected an odd number of latent frames");
+    let (height, width) = match (o.latent_height, o.latent_width) {
+        (Some(h), Some(w)) => (h, w),
+        (None, None) if matches!(captions, Captions::Prompt(_)) => {
+            (dim("sample_height")?, dim("sample_width")?)
+        }
+        _ => bail!("specify both latent height and width"),
+    };
     let count = (frames - 1)
         .checked_mul(ratio)
         .and_then(|v| v.checked_add(1))
@@ -114,11 +152,55 @@ pub fn import_conditioned_video(
         wf = guidance_control(wf, scale)?;
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
     }
-    wf = wf.application_input(
-        "encoder_hidden_states",
-        "encoder_hidden_states",
-        contract("float32", &[batch, tokens, dim("text_embed_dim")?])?,
-    );
+    let joint = dim("text_embed_dim")?;
+    let assets = match captions {
+        Captions::States(_) => {
+            wf = wf.application_input(
+                "encoder_hidden_states",
+                "encoder_hidden_states",
+                contract("float32", &[batch, tokens, joint])?,
+            );
+            None
+        }
+        Captions::Prompt(_) => {
+            ensure!(
+                tokens <= MAX_TEXT_TOKENS / batch,
+                "video caption batch exceeds token budget"
+            );
+            let tower = CaptionSource {
+                encoder: (root.join("text_encoder"), encoder_class),
+                tokenizer: (root.join("tokenizer"), tokenizer_class),
+                input: "input_ids",
+                asset: "tokenizer.json",
+                length: CaptionLength::Fixed(tokens),
+                mode: tokenizer::TokenizerMode::T5,
+            }
+            .load(&o, admission.clone(), joint)?;
+            let ids = contract("int64", &[batch, tokens])?;
+            // CogVideoX calls T5 without a mask. Padding participates in attention.
+            wf = wf
+                .application_input(tower.tokenizer.input, tower.tokenizer.input, ids.clone())
+                .literal_input(
+                    "mask",
+                    ids,
+                    LiteralValue::Elements(vec![ScalarValue::Integer(1); batch * tokens]),
+                )
+                .step(invoke(
+                    "t5",
+                    [
+                        ("input_ids", tower.tokenizer.input),
+                        ("attention_mask", "mask"),
+                    ],
+                    [(tower.output.as_str(), "encoder_hidden_states")],
+                ));
+            stages.push(tower.stage);
+            Some(PromptAssets {
+                copies: 1,
+                guided: batch == 2,
+                files: vec![tower.tokenizer],
+            })
+        }
+    };
     let transformer = JointClip {
         model: JointVideoModel::CogVideoX,
         batch,
@@ -208,7 +290,5 @@ pub fn import_conditioned_video(
         ))
         .step(invoke("pixels", [("x", "ordered")], [("y", "rgb")]))
         .emit("video", "rgb", WorkflowEmitMode::Replace);
-    Ok(model
-        .metadata(MetadataBuilder::new().workflow(wf.build()?).build()?)?
-        .finish()?)
+    finish_image(model, MetadataBuilder::new().workflow(wf.build()?), assets)
 }

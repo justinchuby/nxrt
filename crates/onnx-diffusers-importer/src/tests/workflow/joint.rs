@@ -40,7 +40,13 @@ fn face_weights(t: &mut TensorWriter<'_>) {
         t(&format!("{n}.1.3.weight"), &[8, 16]);
     }
 }
-pub(super) fn weights(t: &mut TensorWriter<'_>, easy: bool, temporal: bool, out: usize) {
+pub(super) fn weights(
+    t: &mut TensorWriter<'_>,
+    easy: bool,
+    temporal: bool,
+    out: usize,
+    text: usize,
+) {
     let prefix = if easy { "" } else { "patch_embed." };
     if temporal {
         linear(t, "patch_embed.proj", 16, 32);
@@ -51,7 +57,7 @@ pub(super) fn weights(t: &mut TensorWriter<'_>, easy: bool, temporal: bool, out:
         );
         t(&format!("{prefix}proj.bias"), &[32]);
     }
-    linear(t, &format!("{prefix}text_proj"), 10, 32);
+    linear(t, &format!("{prefix}text_proj"), text, 32);
     linear(t, "time_embedding.linear_1", 32, 12);
     linear(t, "time_embedding.linear_2", 12, 12);
     if temporal {
@@ -186,7 +192,7 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
                 v
             },
             |t| {
-                weights(t, easy, temporal, 1);
+                weights(t, easy, temporal, 1, 10);
                 if face {
                     face_weights(t);
                 }

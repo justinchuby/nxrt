@@ -31,17 +31,6 @@ fn concat(g: &mut GraphBuilder, x: &GraphValue, y: &GraphValue, axis: i64) -> Re
     )?)
 }
 
-struct CaptionTower {
-    input: &'static str,
-    asset: &'static str,
-    bytes: Vec<u8>,
-    vocab: usize,
-    len: usize,
-    default: usize,
-    stage: Stage,
-    output: String,
-}
-
 fn caption_tower(
     root: &Path,
     index: &Index,
@@ -51,8 +40,7 @@ fn caption_tower(
 ) -> Result<CaptionTower> {
     let profile = index.profile;
     let sd3 = profile == Profile::Sd3;
-    let cfg = o.config_limits;
-    let limits = o.graph_limits;
+
     let default = match profile {
         Profile::Latte | Profile::PixArtAlpha => 120,
         Profile::PixArtSigma => 300,
@@ -83,63 +71,22 @@ fn caption_tower(
             "input_ids",
         )
     };
-    let dir = root.join(folder);
-    let class = declared(enc, folder, &[expected])?;
-    let encoder = Component::read(dir.clone(), Role::TextEncoder, class, cfg)?;
-    ensure!(
-        encoder.dimension("d_model")? == joint as u64,
-        "T5 width mismatch"
-    );
-    let tok = root.join(token_dir);
-    let class = declared(tokenizer, token_dir, &["T5Tokenizer", "T5TokenizerFast"])?;
-    let tokenizer = Component::read(tok.clone(), Role::Tokenizer, class, cfg)?;
-    let len = t5_capacity(&encoder.config, Some(&tokenizer.config), 512)?.get();
-    let default = o.t5_tokens.map_or(default.min(len), NonZeroUsize::get);
-    ensure!(
-        (2..=len).contains(&default),
-        "requested T5 length {default} outside 2..={len}"
-    );
-    let vocab = usize::try_from(encoder.dimension("vocab_size")?)?;
-    let bytes = tokenizer::tokenizer_bytes(
-        &tok,
-        &tokenizer.config,
-        cfg,
-        encoder.dimension("vocab_size")?,
-        len,
-        if profile.discrete() {
+    CaptionSource {
+        encoder: (root.join(folder), declared(enc, folder, &[expected])?),
+        tokenizer: (
+            root.join(token_dir),
+            declared(tokenizer, token_dir, &["T5Tokenizer", "T5TokenizerFast"])?,
+        ),
+        input,
+        asset,
+        length: CaptionLength::Dynamic { default },
+        mode: if profile.discrete() {
             TokenizerMode::LowercaseT5
         } else {
             TokenizerMode::T5
         },
-    )?;
-    let t5 = onnx_transformers_importer::import_t5_encoder_batch(
-        &dir,
-        admission,
-        ImportOptions {
-            graph_limits: limits,
-            context_limit: NonZeroUsize::new(len),
-        },
-        None,
-    )?;
-    ensure!(
-        t5.encoder.max_sequence_length == len,
-        "T5 context shorter than requested"
-    );
-
-    Ok(CaptionTower {
-        input,
-        asset,
-        bytes,
-        vocab,
-        len,
-        default,
-        output: t5.encoder.output_name,
-        stage: Stage {
-            name: "t5",
-            graph: t5.encoder.graph,
-            weights: t5.encoder_weights,
-        },
-    })
+    }
+    .load(o, admission, joint)
 }
 
 pub(super) fn encode(
@@ -312,23 +259,14 @@ pub(super) fn encode(
         (context, Some(pool), 2 * seq)
     } else {
         let CaptionTower {
-            input,
-            asset,
-            bytes,
-            vocab,
+            tokenizer,
             len,
             default,
             stage,
             output,
         } = caption_tower(root, index, o, admission, joint)?;
-        assets.push(tokenizer::PromptTokenizer {
-            file: asset,
-            input,
-            component: "t5",
-            unigram: true,
-            vocab,
-            bytes,
-        });
+        let input = tokenizer.input;
+        assets.push(tokenizer);
         let ids = contract("int64", &[rows, len])?;
         wf = wf.application_input(input, input, ids);
         paired.push((input, len));

@@ -148,8 +148,7 @@ fn causal_video_decoder_matches_windowed_reference() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn video_caption_sampling_and_decode_share_one_request() -> Result<()> {
+fn video_fixture(text: usize) -> Result<TempDir> {
     let tmp = tempdir()?;
     let root = tmp.path();
     fixture(&root.join("vae"));
@@ -167,14 +166,21 @@ fn video_caption_sampling_and_decode_share_one_request() -> Result<()> {
     write(
         &dir,
         "config.json",
-        json!({"_class_name":"CogVideoXTransformer3DModel","in_channels":2,"out_channels":2,"num_attention_heads":2,"attention_head_dim":16,"time_embed_dim":12,"text_embed_dim":10,"num_layers":2,"sample_width":6,"sample_height":4,"patch_size":2,"flip_sin_to_cos":true,"freq_shift":0,"activation_fn":"gelu-approximate","timestep_activation_fn":"silu","norm_elementwise_affine":true,"norm_eps":1e-5,"attention_bias":true,"sample_frames":5,"temporal_compression_ratio":2,"max_text_seq_length":3,"spatial_interpolation_scale":1.875,"temporal_interpolation_scale":1.0,"use_rotary_positional_embeddings":false,"use_learned_positional_embeddings":false}),
+        json!({"_class_name":"CogVideoXTransformer3DModel","in_channels":2,"out_channels":2,"num_attention_heads":2,"attention_head_dim":16,"time_embed_dim":12,"text_embed_dim":text,"num_layers":2,"sample_width":6,"sample_height":4,"patch_size":2,"flip_sin_to_cos":true,"freq_shift":0,"activation_fn":"gelu-approximate","timestep_activation_fn":"silu","norm_elementwise_affine":true,"norm_eps":1e-5,"attention_bias":true,"sample_frames":5,"temporal_compression_ratio":2,"max_text_seq_length":3,"spatial_interpolation_scale":1.875,"temporal_interpolation_scale":1.0,"use_rotary_positional_embeddings":false,"use_learned_positional_embeddings":false}),
     );
     named_weights(
         &dir.join("diffusion_pytorch_model.safetensors"),
         "F32",
         distinct_weights,
-        |t| joint::weights(t, false, false, 2),
+        |t| joint::weights(t, false, false, 2, text),
     );
+    Ok(tmp)
+}
+
+#[test]
+fn video_caption_sampling_and_decode_share_one_request() -> Result<()> {
+    let tmp = video_fixture(10)?;
+    let root = tmp.path();
     let import = |pixels| {
         let mut o = media_options(NoiseInput::Supplied, 1, 4);
         o.latent_height = Some(2);
@@ -225,5 +231,102 @@ fn video_caption_sampling_and_decode_share_one_request() -> Result<()> {
     for key in ["sampling_grid", "vae", "unscale"] {
         assert_eq!(calls[key], 1);
     }
+    Ok(())
+}
+
+fn prompt_fixture() -> Result<TempDir> {
+    let tmp = video_fixture(32)?;
+    let root = tmp.path();
+    let flow = flow_text_snapshot()?;
+    for folder in ["tokenizer", "text_encoder"] {
+        fs::rename(flow.path().join(format!("{folder}_2")), root.join(folder))?;
+    }
+    Ok(tmp)
+}
+
+#[test]
+fn video_caption_prompt_runs_once_before_guided_sampling() -> Result<()> {
+    let tmp = prompt_fixture()?;
+    let root = tmp.path();
+    let mut o = media_options(NoiseInput::Supplied, 1, 2);
+    o.latent_height = Some(2);
+    o.latent_width = Some(4);
+    o.max_output_pixels = 160;
+    o.guidance_scale = Some(3.);
+    let mut engine = package(root, import_diffusers(root, Arc::new(Admission), o)?)?;
+    let run = |engine: &mut Engine, text: &str, negative: &str| -> Result<_> {
+        let req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(text.into())))
+                .with_negative_prompt(negative)
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(&distinct_weights("noise", 48), &[1, 3, 2, 2, 4])?,
+                );
+        let result = engine.run_pipeline_outputs(req)?;
+        let video = result.aggregate("video").unwrap();
+        assert_eq!(video.shape(), &[5, 3, 4, 8]);
+        let calls = engine.component_invocations();
+        for key in ["t5", "vae"] {
+            assert_eq!(calls[key], 1);
+        }
+        for key in ["transformer", "guidance"] {
+            assert_eq!(calls[key], 2);
+        }
+        Ok(video.to_vec_f32()?)
+    };
+    let a = run(&mut engine, "a", "b")?;
+    // Transformers T5EncoderModel without a padding mask on [[4,1,0],[3,1,0]],
+    // followed by Diffusers 0.44.0. Check blue at (0,1) across all frames.
+    for (t, expected) in [0.3728179, 0.3737341, 0.3742314, 0.36973387, 0.37640134]
+        .into_iter()
+        .enumerate()
+    {
+        let actual = a[t * 96 + 65];
+        assert!(
+            (actual - expected).abs() < 3e-6,
+            "frame {t}: {actual} vs {expected}"
+        );
+    }
+    let b = run(&mut engine, "b", "a")?;
+    assert!(a.iter().zip(b).any(|(a, b)| (a - b).abs() > 1e-5));
+    Ok(())
+}
+
+#[test]
+fn video_caption_seed_uses_checkpoint_grid_and_explicit_clip_length() -> Result<()> {
+    let tmp = prompt_fixture()?;
+    let root = tmp.path();
+    let import = |frames| {
+        let mut o = media_options(NoiseInput::Supplied, 1, 2);
+        o.latent_height = None;
+        o.latent_width = None;
+        o.max_output_pixels = 96;
+        import_text_video(root, frames, Arc::new(Admission), o)
+    };
+    assert!(import(2).is_err());
+    let mut engine = package(root, import(1)?)?;
+    let mut render = |seed: u64| -> Result<_> {
+        let req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+                .with_input(
+                    "seed",
+                    Tensor::from_raw_bytes(
+                        seed.to_le_bytes().to_vec(),
+                        &[],
+                        nxrt_model_io::DataType::Uint64,
+                    )?,
+                );
+        let output = engine.run_pipeline_outputs(req)?;
+        let video = output.aggregate("video").unwrap();
+        assert_eq!(video.shape(), &[1, 3, 8, 12]);
+        let calls = engine.component_invocations();
+        assert_eq!(calls["draw_noise"], 1);
+        assert_eq!(calls["t5"], 1);
+        assert!(!calls.contains_key("guidance"));
+        Ok(video.to_vec_f32()?)
+    };
+    let first = render(42)?;
+    assert_ne!(first, render(43)?);
+    assert_eq!(first, render(42)?);
     Ok(())
 }

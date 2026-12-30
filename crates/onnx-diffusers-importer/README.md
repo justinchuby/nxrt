@@ -1249,6 +1249,24 @@ Plücker projections. All frames must be valid. It uses precomputed Plücker
 features without the separate raw-camera ray transform branch. The two
 scans are unrolled at import time, so graph size grows with clip length.
 
+### CogVideoX prompt to video
+
+`import_diffusers(root, admission, options)` recognizes CogVideoXPipeline
+with spatial patches and a causal RGB decoder. The default clip uses
+`sample_frames` and the checkpoint compression ratio. To set the duration,
+call `import_text_video(root, latent_frames, admission, options)` with an odd
+latent frame count. Specify both latent dimensions or leave both unset to
+use the training grid. Set the output pixel budget for the whole clip.
+
+For example, use three latent frames, height 12 and width 16 with
+CogVideoX-2B. Pass a text prompt and a scalar UINT64 `seed` in one request.
+Read `video` as FP32 [9, 3, 96, 128] in [0, 1]. For CFG set
+`guidance_scale` at import and optionally provide a negative prompt.
+The package tokenizes and encodes both rows together once before sampling.
+T5 attends to the entire padded sequence, including pad tokens. The caption
+length is fixed by the transformer, so leave `t5_tokens` unset. The same
+noise and step controls as the precomputed caption workflow apply.
+
 ### CogVideoX sampling with precomputed captions
 
 `import_conditioned_video(root, latent_frames, admission, options)` builds a
