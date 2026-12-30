@@ -123,3 +123,55 @@ and 154–189 tokens/s at S=32 and 34–43, 44–45 and 28–46 at S=128
 increase in TPOT across all three modes warrant further investigation
 before changing policy. These measurements do not predict device transfer
 costs or performance with paged KV, other providers or continuous batching.
+
+## Follow-up on the decode latency jump
+
+With a 120-token prompt the first eight single-token calls stayed near
+4 ms. As the next call reached 129 visible keys it took 17 ms, then about
+20 ms per token. All calls used the dense tensor projection. For 64-wide
+heads, the 129th key crosses the inline SIMD cutoff of 8,192 elements per
+head. A CPU sample at 384 input tokens showed the calling thread waiting
+inside Accelerate attention's Rayon dispatch. There are 30 attention
+calls per generated token in this model.
+
+The CPU EP now chooses how to schedule a single query separately from
+how to compute its two matrix products. For example, 9 heads × 129 keys
+× (64 + 64) dimensions gives 148,608 multiply-accumulates. This stays on
+the calling thread. Larger workloads can use the CPU task runtime under
+the existing SDPA work threshold. A range that cannot split into two
+tasks skips pool initialization and Host probing. Explicit persistent
+decode pools keep their own scheduling. No API or model change is needed.
+
+To compare builds, save a copy of the release executable at eaad2abeb,
+then rebuild with the change. Use the same archives and input IDs above.
+For each table row run both binaries four times in alternating order
+(AB, BA, AB, BA). Repeat the prompt 1, 4 or 16 times to get the stated
+length. Compare all four outputs per process before taking the median
+of the final invocation (`repeat=1`, `run=1`) across the four processes.
+
+Each cell shows baseline → updated on the same M5 Ultra. Peak is the
+largest process maximum across the four trials. All 160 requests produced
+matching IDs for their prompt and passed final KV length checks.
+
+| S | Plan | TTFT ms | TPOT ms | Generated tokens/s | Peak RSS MiB |
+|---|---|---|---|---|---|
+|32|Specialized|50.2 → 46.6|5.86 → 6.38|114 → 116|413 → 418|
+|128|Dynamic|69.3 → 72.2|20.03 → 5.13|43 → 107|703 → 702|
+|128|Specialized|63.9 → 66.0|19.23 → 4.88|46 → 109|645 → 665|
+|128|Split|64.2 → 62.5|19.83 → 4.38|44 → 124|625 → 656|
+|512|Specialized|160.8 → 161.1|23.60 → 5.93|31 → 64|513 → 596|
+
+Other builds were active during the short control. At S=32 the attention
+kernel stays on the existing inline path. Eight additional pairs gave
+3.62 → 3.62 ms TPOT and 183 → 178 tokens/s. Do not infer a short-prompt
+speedup or a memory saving.
+
+**Budget for peak residency.** At S=512 all four updated runs had larger
+peak RSS (576–596 vs 504–513 MiB). In a separate pair, stopping each
+process after its third JSON line and reading `vmmap -summary` showed
+96.6 → 96.2 MiB allocated in malloc zones, but 85.3 → 141.1 MiB resident
+in empty small-allocation regions. This accounts for most of the physical
+footprint difference in that snapshot (234 → 291 MiB). It does not
+establish peak live bytes or guarantee reclamation under pressure. Dense
+execution still builds present tensors. Recheck RSS under the intended
+allocator and concurrency before increasing session capacity.
