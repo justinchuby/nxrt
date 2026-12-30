@@ -1506,6 +1506,21 @@ and one prediction, including the upstream attention padding. It
 recomputes history on each call and has no persistent KV cache.
 These profiles cover inference without a separate clean training clip.
 
+### HunyuanVideo causal video decoder
+
+Use `import_hunyuan_video_decoder(dir, [frames, height, width],
+config_limits, weight_limits, graph_limits, admission)` for the original
+AutoencoderKLHunyuanVideo profile. Divide the denoised latents by the
+returned scaling factor before calling the decoder. Package the component
+with `component.into_video_decoder()`. Both the FP32 `latent` input and the
+unclipped RGB `video` output use NCTHW layout with a single clip.
+
+For the original four-stage VAE, [1, 16, 5, 24, 32] yields [1, 3, 17, 192,
+256]. Frame queries see all spatial positions through the current frame.
+The default temporal windows advance three latent intervals at a time and
+blend four decoded frames. Windows share the original parameters. Increase
+the graph node budget for long clips.
+
 ### HunyuanVideo and HunyuanVideo 1.5
 
 Call `import_hunyuan_video` with `VideoGeometry` and convert the result with

@@ -418,25 +418,7 @@ fn wan_causal_decoder_matches_bypassed_first_frame_and_learned_phases() -> Resul
             ][..],
         ),
     ] {
-        let output = tempdir()?;
-        let mut engine = package(output.path(), import(t)?.into_video_decoder()?)?;
-        let req =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-                .with_input(
-                    "latent",
-                    Tensor::from_slice_f32(&data(12 * t), &[1, 2, t as i64, 2, 3])?,
-                );
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("video").unwrap();
-        assert_eq!(y.shape(), &[1, 3, expected.len() as i64, 8, 12]);
-        let pixels = y.to_vec_f32()?;
-        for (i, v) in expected.iter().enumerate() {
-            let actual = pixels[(expected.len() + i) * 96 + 40];
-            assert!(
-                (actual - v).abs() < 2e-5,
-                "frame {i} of {t} latents: {actual} vs {v}"
-            );
-        }
+        check_clip(import(t)?, t, expected)?;
     }
     save(15);
     assert!(
@@ -628,5 +610,172 @@ fn wan_prompt_encodes_once_and_masks_padding_before_sampling() -> Result<()> {
     }
     assert_ne!(first, run("b")?);
     assert_eq!(first, run("a")?);
+    Ok(())
+}
+
+fn check_clip(component: ComponentGraph, t: usize, expected: &[f32]) -> Result<()> {
+    let output = tempdir()?;
+    let mut engine = package(output.path(), component.into_video_decoder()?)?;
+    let req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+        .with_input(
+            "latent",
+            Tensor::from_slice_f32(&data(12 * t), &[1, 2, t as i64, 2, 3])?,
+        );
+    let result = engine.run_pipeline_outputs(req)?;
+    let y = result.aggregate("video").unwrap();
+    assert_eq!(y.shape(), &[1, 3, expected.len() as i64, 8, 12]);
+    let pixels = y.to_vec_f32()?;
+    for (i, v) in expected.iter().enumerate() {
+        let actual = pixels[(expected.len() + i) * 96 + 40];
+        assert!(
+            (actual - v).abs() < 2e-5,
+            "frame {i} of {t} latents: {actual} vs {v}"
+        );
+    }
+
+    Ok(())
+}
+
+fn grouped_weights(t: &mut TensorWriter<'_>) {
+    fn norm(t: &mut TensorWriter<'_>, n: &str, c: usize) {
+        for p in ["weight", "bias"] {
+            t(&format!("{n}.{p}"), &[c]);
+        }
+    }
+    filter(t, "post_quant_conv", 2, 2, 1);
+    filter(t, "decoder.conv_in.conv", 2, 4, 3);
+    let attention = "decoder.mid_block.attentions.0";
+    norm(t, &format!("{attention}.group_norm"), 4);
+    for p in ["to_q", "to_k", "to_v", "to_out.0"] {
+        t(&format!("{attention}.{p}.weight"), &[4, 4]);
+        t(&format!("{attention}.{p}.bias"), &[4]);
+    }
+    let mut input = 4;
+    for (stage, out) in [
+        ("mid_block", 4),
+        ("up_blocks.0", 4),
+        ("up_blocks.1", 4),
+        ("up_blocks.2", 2),
+    ] {
+        for j in 0..2 {
+            let n = format!("decoder.{stage}.resnets.{j}");
+            norm(t, &format!("{n}.norm1"), input);
+            norm(t, &format!("{n}.norm2"), out);
+            filter(t, &format!("{n}.conv1.conv"), input, out, 3);
+            filter(t, &format!("{n}.conv2.conv"), out, out, 3);
+            if input != out {
+                filter(t, &format!("{n}.conv_shortcut.conv"), input, out, 1);
+            }
+            input = out;
+        }
+        if matches!(stage, "up_blocks.0" | "up_blocks.1") {
+            filter(
+                t,
+                &format!("decoder.{stage}.upsamplers.0.conv.conv"),
+                out,
+                out,
+                3,
+            );
+        }
+    }
+    norm(t, "decoder.conv_norm_out", 2);
+    filter(t, "decoder.conv_out.conv", 2, 3, 3);
+}
+#[test]
+fn hunyuan_video_decoder_matches_frame_prefix_attention_and_replicated_edges() -> Result<()> {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("vae");
+    let mut cfg = json!({"_class_name":"AutoencoderKLHunyuanVideo","act_fn":"silu","block_out_channels":[2,4,4],
+ "down_block_types":vec!["HunyuanVideoDownBlock3D";3],"up_block_types":vec!["HunyuanVideoUpBlock3D";3],
+ "in_channels":3,"out_channels":3,"latent_channels":2,"layers_per_block":1,"norm_num_groups":1,
+ "scaling_factor":0.476986,"temporal_compression_ratio":4,"spatial_compression_ratio":4,"mid_block_add_attention":true});
+    write(&dir, "config.json", cfg.clone());
+    named_weights(
+        &dir.join("diffusion_pytorch_model.safetensors"),
+        "F32",
+        |k, n| {
+            let mut a = distinct_weights(k, n);
+            if k.ends_with(".weight") {
+                // Vary filters independently so repeated coefficients do not
+                // collapse the group variance at replicated boundaries.
+                let offset = k.bytes().map(usize::from).sum::<usize>();
+                for (j, v) in a.iter_mut().enumerate() {
+                    if k.contains("norm") {
+                        *v += 1.;
+                    } else if !k.contains("attentions") {
+                        let i = (offset + j) % 101;
+                        *v = (((i * i * 17 + i * 11) % 101) as f32 - 50.) / 512.;
+                    }
+                }
+            }
+            a
+        },
+        grouped_weights,
+    );
+    let import = |t| {
+        import_hunyuan_video_decoder(
+            &dir,
+            [t, 2, 3],
+            Limits::default(),
+            WeightLimits::default(),
+            nxrt_mobius::builder::Limits {
+                max_nodes: 2048,
+                max_inline_bytes: 65536,
+            },
+            Arc::new(Admission),
+        )
+    };
+    // Diffusers 0.44.0 FP32, green channel at (3,4) for every decoded frame.
+    for (t, expected) in [
+        (1, &[-0.3222491][..]),
+        (
+            2,
+            &[-0.2757782, -0.275859, -0.2761056, -0.2765604, -0.2771][..],
+        ),
+        (
+            3,
+            &[
+                -0.32151, -0.3215086, -0.3215132, -0.3215363, -0.3215543, -0.3215327, -0.3215697,
+                -0.3215064, -0.3214527,
+            ][..],
+        ),
+        (
+            5,
+            &[
+                -0.2508488, -0.2508039, -0.2504256, -0.2499756, -0.2501006, -0.2515363, -0.2512039,
+                -0.253552, -0.2583134, -0.2602925, -0.2613217, -0.2638741, -0.2709642, -0.2735901,
+                -0.2880434, -0.3012431, -0.3129982,
+            ][..],
+        ),
+        (
+            7,
+            &[
+                -0.3176231, -0.3176144, -0.3176158, -0.31761, -0.317542, -0.3177402, -0.3175854,
+                -0.3176223, -0.3174888, -0.3172684, -0.317867, -0.3178575, -0.3186084, -0.3175625,
+                -0.3187607, -0.3188142, -0.3204234, -0.3220402, -0.3218152, -0.3220355, -0.3220128,
+                -0.3220413, -0.3225106, -0.3218811, -0.3235451,
+            ][..],
+        ),
+        (
+            8,
+            &[
+                -0.3225288, -0.3225202, -0.3224989, -0.3223992, -0.3222727, -0.3222904, -0.3220071,
+                -0.3223724, -0.322364, -0.3225873, -0.3225473, -0.3223211, -0.3215765, -0.3216367,
+                -0.3063794, -0.2912121, -0.2763543, -0.2616999, -0.2609027, -0.2590206, -0.259686,
+                -0.2620609, -0.2541272, -0.253156, -0.2542748, -0.2517711, -0.2637798, -0.2875042,
+                -0.3066744,
+            ][..],
+        ),
+    ] {
+        let graph = import(t)?;
+        assert_eq!(graph.spatial_factor, 4);
+        assert_eq!(graph.scaling_factor, 0.476986);
+        check_clip(graph.component, t, expected)?;
+    }
+    assert!(import(0).is_err());
+    assert!(import(usize::MAX).is_err());
+    cfg["temporal_compression_ratio"] = json!(2);
+    write(&dir, "config.json", cfg);
+    assert!(import(2).is_err());
     Ok(())
 }
