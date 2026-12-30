@@ -728,3 +728,65 @@ fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
     build(8)?;
     Ok(())
 }
+
+#[test]
+fn synthesis_windows_match_full_decode_across_odd_strides() -> Result<()> {
+    use nxrt_mobius::models::diffusion::audio::oobleck::synthesis_window;
+    use nxrt_session::{InferenceSession, Tensor};
+    let root = tempdir()?;
+    let dir = root.path().join("vae");
+    oobleck(&dir, "F32", true, 2);
+    let decoder = crate::audio::oobleck::decode(
+        &dir,
+        Limits::default(),
+        WeightLimits::default(),
+        dance::limits(),
+        Arc::new(Admission),
+    )?;
+    assert!(synthesis_window(dance::limits(), 2, &[1]).is_err());
+    assert!(synthesis_window(dance::limits(), 2, &[256; 8]).is_err());
+    let graph = synthesis_window(dance::limits(), decoder.latent_channels, &decoder.ratios)?;
+    crate::tests::quality::assert_clean(&graph);
+    let mut window = InferenceSession::builder()
+        .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+        .build()?;
+    let model = decoder.component;
+    crate::tests::quality::assert_clean(&model.graph);
+    let mut vae = InferenceSession::builder()
+        .model_graph_with_keyed_weights(model.graph, model.weights.keyed_files())
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+        .build()?;
+    let frames = 128;
+    let latent = Tensor::from_f32(&[1, 2, frames], &values(2 * frames))?;
+    let full = vae.run(&[("latent", &latent)])?[0].to_vec_f32();
+    let samples = frames * 6 - 2;
+    assert_eq!(full.len(), 2 * samples);
+    for (start, end) in [
+        (0, 1),
+        (357, 401),
+        (360, 402),
+        (samples - 13, samples),
+        (0, samples),
+    ] {
+        let selected = window.run(&[
+            ("latent", &latent),
+            ("start", &Tensor::from_i64(&[], &[start as i64])?),
+            ("end", &Tensor::from_i64(&[], &[end as i64])?),
+        ])?;
+        if end - start < samples {
+            assert!(selected[0].shape[2] < frames);
+        }
+        let a = selected[1].to_vec_i64()[0] as usize;
+        let b = selected[2].to_vec_i64()[0] as usize;
+        assert_eq!(b - a, end - start);
+        let decoded = vae.run(&[("latent", &selected[0])])?[0].to_vec_f32();
+        for (part, reference) in decoded
+            .chunks_exact(decoded.len() / 2)
+            .zip(full.chunks_exact(samples))
+        {
+            assert_eq!(&part[a..b], &reference[start..end], "{start}..{end}");
+        }
+    }
+    Ok(())
+}

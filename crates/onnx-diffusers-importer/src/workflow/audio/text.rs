@@ -245,6 +245,14 @@ impl TextTower {
             ),
             self.stage,
             Stage::learned("projection_model", projection)?,
+            Stage::policy(
+                "synthesis_window",
+                nxrt_mobius::models::diffusion::audio::oobleck::synthesis_window(
+                    limits,
+                    decoder.latent_channels,
+                    &decoder.ratios,
+                )?,
+            ),
             Stage::policy("crop", crop_audio(limits, decoder.channels)?),
             Stage::policy(
                 "select_context",
