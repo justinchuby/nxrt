@@ -8,6 +8,7 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 
+pub mod grouped;
 pub mod temporal;
 
 fn raster(
@@ -152,9 +153,18 @@ pub struct VolumeDecoder {
 }
 
 fn enlarge(op: &mut OpBuilder<'_>, x: &Value, frames: i64, double_time: bool) -> Result<Value> {
+    enlarge_clip(op, x, frames, double_time, frames % 2 == 1)
+}
+fn enlarge_clip(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    frames: i64,
+    double_time: bool,
+    singleton_first: bool,
+) -> Result<Value> {
     let mut y = x.clone();
     if double_time && frames > 1 {
-        // An odd clip has a singleton first frame. The rest repeat in pairs.
+        // Some decoders preserve the first frame even for even-length clips.
         let bytes = usize::try_from(frames)
             .ok()
             .and_then(|n| n.checked_mul(16))
@@ -162,7 +172,7 @@ fn enlarge(op: &mut OpBuilder<'_>, x: &Value, frames: i64, double_time: bool) ->
         op.check_inline_budget(bytes)?;
         let indices = (0..frames)
             .flat_map(|i| [i, i])
-            .skip((frames % 2) as usize)
+            .skip(usize::from(singleton_first))
             .collect::<Vec<_>>();
         y = op.onnx(
             "Gather",

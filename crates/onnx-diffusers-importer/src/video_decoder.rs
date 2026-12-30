@@ -223,3 +223,6 @@ pub fn import_cogvideo_decoder(
 
 mod wan;
 pub use wan::import_wan_decoder;
+
+mod grouped;
+pub use grouped::import_hunyuan_video_decoder;

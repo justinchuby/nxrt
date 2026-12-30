@@ -147,7 +147,9 @@ pub use spatial::ComponentGraph;
 mod vae;
 mod video_decoder;
 pub use vae::DecoderGraph;
-pub use video_decoder::{import_cogvideo_decoder, import_wan_decoder};
+pub use video_decoder::{
+    import_cogvideo_decoder, import_hunyuan_video_decoder, import_wan_decoder,
+};
 
 mod tokenizer;
 mod workflow;
