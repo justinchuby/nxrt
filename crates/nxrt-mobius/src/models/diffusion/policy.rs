@@ -12,6 +12,7 @@ pub mod edm;
 pub mod geometry;
 pub mod ipndm;
 pub mod schedule;
+pub mod unipc;
 
 const F: DataType = DataType::Float32;
 
@@ -967,6 +968,18 @@ fn prepare_inputs(
     let scale = column(&mut op, row, 1)?;
     let scaled = op.mul(state, &scale)?;
     let sample = op.cast(&scaled, check_dtype(dtype)?)?;
+    prepare_batch(g, state, sample, t, guided, shared)
+}
+
+fn prepare_batch(
+    g: &mut GraphBuilder,
+    state: &Value,
+    sample: Value,
+    t: Value,
+    guided: bool,
+    shared: bool,
+) -> Result<()> {
+    let mut op = g.ops();
     let x = if guided {
         op.onnx(
             "Concat",
@@ -1004,7 +1017,7 @@ mod tests {
         max_nodes: 32,
         max_inline_bytes: 256,
     };
-    fn session(g: Graph) -> InferenceSession {
+    pub(super) fn session(g: Graph) -> InferenceSession {
         InferenceSession::builder()
             .model_graph(g, Arc::new(nxrt_loader::WeightStore::new()))
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
