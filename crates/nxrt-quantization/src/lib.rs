@@ -1290,6 +1290,8 @@ pub const IQ3S_GRID: [u32; 512] = [
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
 ];
 
+mod lanes;
+pub use lanes::Reconstruction;
 mod q8_0;
 pub use q8_0::{Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, dequantize_q8_0_block};
 mod gguf_blocks;

@@ -478,3 +478,82 @@ fn narrow_packed_writes_match_scalar_bits_at_both_byte_alignments() {
         }
     }
 }
+
+#[cfg(all(debug_assertions, not(feature = "scalar-fallback")))]
+#[test]
+fn packed_every_format_reconstructs_full_rows_with_simd() {
+    use nxrt_quantization::dequantize_packed_conformance::take_vector_lanes;
+    for &format in Format::ALL {
+        let (width, bytes) = format.block();
+        let packed = vec![0x35; bytes * (256 / width)];
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let kernel = kernel(format, dtype, 256 / width);
+            let mut output = vec![MaybeUninit::uninit(); 256 * dtype.byte_size()];
+            take_vector_lanes();
+            RowDecoder::new(&kernel.0).decode(&packed, &mut output);
+            assert_eq!(
+                take_vector_lanes(),
+                256,
+                "{format:?} {dtype:?} missed SIMD reconstruction"
+            );
+        }
+    }
+}
+
+#[test]
+fn packed_signs_preserve_every_bit_including_nan_and_negative_zero() {
+    for d in [0, 0x80000000, 0x7fc01234, 0xffc01234, 0x3f800000] {
+        for b in 0..=u8::MAX {
+            let mut out = [0.; 8];
+            byte_planes::signs(b, d, &mut out);
+            for (j, v) in out.iter().enumerate() {
+                assert_eq!(v.to_bits(), d ^ (u32::from((!b >> j) & 1) << 31));
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_fp8_to_bf16_preserves_every_code_and_unaligned_tail() {
+    for tail in 0..16 {
+        let packed: Vec<_> = (0..256 + tail).map(|i| i as u8).collect();
+        let kernel = kernel(Format::F8E4M3, DataType::BFloat16, packed.len());
+        let mut dst = vec![MaybeUninit::new(0x55); 2 * packed.len() + 2];
+        RowDecoder::new(&kernel.0).decode(&packed, &mut dst[1..1 + 2 * packed.len()]);
+        // SAFETY: all bytes, including both canaries, were initialized above.
+        let bytes: Vec<_> = dst
+            .into_iter()
+            .map(|v| unsafe { v.assume_init() })
+            .collect();
+        assert_eq!((bytes[0], bytes[bytes.len() - 1]), (0x55, 0x55));
+        for (&x, actual) in packed.iter().zip(bytes[1..].as_chunks::<2>().0) {
+            let f = nxrt_ep_ops::block_dequant::decode_e4m3fn(x);
+            assert_eq!(*actual, half::bf16::from_f32(f).to_ne_bytes(), "code {x}");
+        }
+    }
+}
+
+#[test]
+fn packed_q2_and_ternary_cover_every_input_byte() {
+    for x in 0..=u8::MAX {
+        let mut q = [x; 18];
+        q[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+        let mut out = [0.; 256];
+        decoder(Format::Q2_0)(&q, &mut out[..64]);
+        for (i, &value) in out[..64].iter().enumerate() {
+            assert_eq!(value, f32::from((x >> (2 * (i % 4))) & 3) - 1.);
+        }
+        let mut t = [x; 54];
+        t[52..].copy_from_slice(&half::f16::ONE.to_le_bytes());
+        decoder(Format::Tq1_0)(&t, &mut out);
+        for (i, &value) in out.iter().enumerate() {
+            let plane = match i {
+                0..160 => i / 32,
+                160..240 => (i - 160) / 16,
+                _ => (i - 240) / 4,
+            };
+            let trit = (((u32::from(x) * 3u32.pow(plane as u32)) % 256) * 3 / 256) as i32 - 1;
+            assert_eq!(value, trit as f32, "TQ1_0 byte {x} lane {i}");
+        }
+    }
+}

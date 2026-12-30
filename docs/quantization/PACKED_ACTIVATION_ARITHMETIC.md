@@ -263,4 +263,15 @@ cargo build -p nxrt-ep-cpu --features scalar-fallback
 bazel build //:nxrt-ep-cpu --//bazel:features=nxrt-ep-cpu/scalar-fallback
 ```
 
-Keep the option off for ordinary kernel tests. Use a separate portable build to exercise the fallback. A successful build proves that the packed integer primitives have an implementation for the target. It cannot establish vectorization of unrelated operators or every format-specific bit unpacker.
+Keep the option off for ordinary kernel tests. The debug test
+`packed_every_format_reconstructs_full_rows_with_simd` counts vector output lanes
+for a 256-element row of every packed format in FP32, FP16 and BF16. It must
+observe the full row even if a scalar implementation would produce identical
+bits. Independent GGML conformance fixtures check output values. The counters
+are absent from release builds.
+
+Q8_0 activation conversion rounds halfway cases away from zero. Q8_K rounds
+them to even and records little-endian sums for each group of sixteen codes.
+Both keep the existing scale selection and zero padding. Format metadata,
+table indices, short tails and exceptional values can still use scalar work.
+The lane checks cover reconstruction and do not certify unrelated operators.

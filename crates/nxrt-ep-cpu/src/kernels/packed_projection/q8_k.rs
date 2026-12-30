@@ -893,16 +893,26 @@ fn prepare_activations<'a>(
 /// Quantize one activation row into `ceil(K/256)` Q8_K blocks.
 pub(super) fn quantize_row(row: usize, values: &[f32], target: &mut [u8]) -> Result<()> {
     #[cfg(target_arch = "x86_64")]
-    let result = if std::arch::is_x86_feature_detected!("avx2") {
-        codec::encode_row_with(values, target, |values, iscale, codes, sums| {
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let result = codec::encode_row_with(values, target, |values, iscale, codes, sums| {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
             // SAFETY: AVX2 was detected and the codec supplies full blocks.
-            unsafe { avx2::quantize_block_256(values, iscale, codes, sums) }
-        })
-    } else {
-        codec::encode_row(values, target)
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let result = codec::encode_row(values, target);
+            unsafe {
+                avx2::quantize_block_256(values, iscale, codes, sums);
+            }
+            return;
+        }
+        for ((src, dst), sum) in values
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(codes.as_chunks_mut::<16>().0)
+            .zip(sums.as_chunks_mut::<2>().0)
+        {
+            *sum = super::activation::encode16::<true>(src, iscale, dst).to_le_bytes();
+        }
+    });
 
     result.map_err(|err| match err {
         Q8KError::NonFinite { column } => error(format!(
