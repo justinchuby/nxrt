@@ -11,16 +11,24 @@ fn binding<'a>(slot: &'a str, input: &'a str, successor: Option<&'a str>) -> Slo
 }
 
 fn pair_graph() -> anyhow::Result<Graph> {
+    pair_graph_with_rows(Some(1))
+}
+
+fn pair_graph_with_rows(rows: Option<usize>) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 5,
         max_inline_bytes: 64,
     });
     let a = g.kv_state_input("a")?;
     let b = g.kv_state_input("b")?;
+    let rows = match rows {
+        Some(n) => n.into(),
+        None => g.symbol("rows")?,
+    };
     let x = g.input(
         "x",
         DataType::Float32,
-        vec![1.into(), 1.into(), 1.into(), 2.into()],
+        vec![1.into(), 1.into(), rows, 2.into()],
     )?;
     let bias = g.ops().constant(&nxrt_ir::TensorData::from_raw(
         DataType::Float32,

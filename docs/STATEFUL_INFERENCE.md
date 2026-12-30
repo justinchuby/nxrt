@@ -22,6 +22,7 @@ It takes one command and creates its own model.
 | Read a large history | Start with |
 | --- | --- |
 | A graph that needs only the logical length or element count | [Query history length without reading the rows](#query-history-length-without-reading-the-rows) |
+| A new execution shape and storage owner | [Move state between specialized sessions](#move-state-between-specialized-sessions) and keep a retry point |
 | Several sessions derived from one graph | [Choose a session by tensor shape](#choose-a-session-by-tensor-shape) before materializing feeds |
 | A decoder that needs only some logits | [Select logits before projection](#select-logits-before-projection) and keep the full KV append |
 | A custom reader that uses one KV field | [Read only keys or only values](#read-only-keys-or-only-values) with a smaller Host staging budget |
@@ -788,6 +789,59 @@ overflow where only one of the two tensors declares the update length.
 bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=bank_admission_ --test_output=all
+```
+
+## Move state between specialized sessions
+
+Suppose a four-row producer owns dense KV and a one-row consumer uses
+pages. Both were prepared from the same symbolic graph. There are two
+independent compatibility checks.
+
+1. **Executable.** Resolve the prepared artifact against the actual
+   tensor stage after specialization. Shape changes can change its graph
+   fingerprint even when the weights and host profile match. A missing
+   match permits ordinary source planning. If the matching artifact
+   fails authorization, stop preparation and retain the producer.
+2. **State.** Bind each logical slot to the intended input of the consumer.
+   Reuse a compatible owner directly. For a different owner, [plan an
+   exact migration](#move-state-with-a-host-memory-limit) and check the
+   combined memory requirement before staging. Keep the old snapshot
+   until every slot and the new call succeed.
+
+For a destination session already bound to slots, stage the first
+call under one ticket. Here `first` and `second` are the two privately
+imported values. Keep the receiving head private until publication.
+
+```rust,ignore
+use nxrt_session::state::StateSlots;
+
+let head = StateSlots::start(&[("first", first), ("second", second)])?;
+let base = head.pin()?;
+let ticket = head.reserve(base.version())?;
+let cancellation = ticket.cancellation();
+let pending = writer.stage(ticket, &feeds)?;
+if request_cancelled {
+    cancellation.cancel();
+    drop(pending);
+} else {
+    let committed = pending.publish()?;
+    // Hand off the receiving head and deliver committed.outputs together.
+}
+```
+
+Cancellation after evaluation can still abort publication. Discard the
+private candidate and retry from the pinned base with a fresh ticket.
+For a managed workflow with tensor carries, use the existing
+[workflow handoff](genai/WORKFLOW_CHECKPOINTS.md#move-a-session-between-live-engines)
+to transfer the whole bundle.
+
+The [Native CPU test](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+uses a deliberately denied test artifact to verify the selection boundary.
+It then migrates two histories of different lengths, cancels, retries,
+and compares both histories with a dense continuation.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages --test_arg=specialized_handoff
 ```
 
 ## Move state with a Host memory limit
