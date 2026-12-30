@@ -40,15 +40,12 @@ fn weights(t: &mut TensorWriter<'_>) {
     filter(t, "decoder.conv_out.conv", 2, 3, 3);
 }
 
-#[test]
-fn causal_video_decoder_matches_windowed_reference() -> Result<()> {
-    let root = tempdir()?;
-    let dir = root.path().join("vae");
-    let mut cfg = json!({"_class_name":"AutoencoderKLCogVideoX","act_fn":"silu","block_out_channels":[2,4],
+fn fixture(dir: &std::path::Path) -> serde_json::Value {
+    let cfg = json!({"_class_name":"AutoencoderKLCogVideoX","act_fn":"silu","block_out_channels":[2,4],
  "down_block_types":["CogVideoXDownBlock3D","CogVideoXDownBlock3D"],"up_block_types":["CogVideoXUpBlock3D","CogVideoXUpBlock3D"],
  "latent_channels":2,"in_channels":3,"out_channels":3,"layers_per_block":1,"norm_num_groups":1,"norm_eps":1e-6,"force_upcast":true,
  "scaling_factor":1.1,"use_quant_conv":false,"use_post_quant_conv":false,"temporal_compression_ratio":2});
-    write(&dir, "config.json", cfg.clone());
+    write(dir, "config.json", cfg.clone());
     named_weights(
         &dir.join("diffusion_pytorch_model.safetensors"),
         "F32",
@@ -64,6 +61,14 @@ fn causal_video_decoder_matches_windowed_reference() -> Result<()> {
         },
         |t| weights(t),
     );
+    cfg
+}
+
+#[test]
+fn causal_video_decoder_matches_windowed_reference() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path().join("vae");
+    let mut cfg = fixture(&dir);
     let import = |t| {
         import_cogvideo_decoder(
             &dir,
@@ -140,5 +145,85 @@ fn causal_video_decoder_matches_windowed_reference() -> Result<()> {
             .to_string()
             .contains("temporal compression")
     );
+    Ok(())
+}
+
+#[test]
+fn video_caption_sampling_and_decode_share_one_request() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    fixture(&root.join("vae"));
+    write(
+        root,
+        "model_index.json",
+        json!({"_class_name":"CogVideoXPipeline","vae":["diffusers","AutoencoderKLCogVideoX"],"transformer":["diffusers","CogVideoXTransformer3DModel"],"scheduler":["diffusers","CogVideoXDDIMScheduler"],"text_encoder":["transformers","T5EncoderModel"],"tokenizer":["transformers","T5Tokenizer"]}),
+    );
+    write(
+        &root.join("scheduler"),
+        "scheduler_config.json",
+        json!({"_class_name":"CogVideoXDDIMScheduler","beta_end":0.012,"beta_schedule":"scaled_linear","beta_start":0.00085,"clip_sample":false,"num_train_timesteps":1000,"prediction_type":"v_prediction","rescale_betas_zero_snr":true,"set_alpha_to_one":true,"snr_shift_scale":3.0,"steps_offset":0,"timestep_spacing":"trailing"}),
+    );
+    let dir = root.join("transformer");
+    write(
+        &dir,
+        "config.json",
+        json!({"_class_name":"CogVideoXTransformer3DModel","in_channels":2,"out_channels":2,"num_attention_heads":2,"attention_head_dim":16,"time_embed_dim":12,"text_embed_dim":10,"num_layers":2,"sample_width":6,"sample_height":4,"patch_size":2,"flip_sin_to_cos":true,"freq_shift":0,"activation_fn":"gelu-approximate","timestep_activation_fn":"silu","norm_elementwise_affine":true,"norm_eps":1e-5,"attention_bias":true,"sample_frames":5,"temporal_compression_ratio":2,"max_text_seq_length":3,"spatial_interpolation_scale":1.875,"temporal_interpolation_scale":1.0,"use_rotary_positional_embeddings":false,"use_learned_positional_embeddings":false}),
+    );
+    named_weights(
+        &dir.join("diffusion_pytorch_model.safetensors"),
+        "F32",
+        distinct_weights,
+        |t| joint::weights(t, false, false, 2),
+    );
+    let import = |pixels| {
+        let mut o = media_options(NoiseInput::Supplied, 1, 4);
+        o.latent_height = Some(2);
+        o.latent_width = Some(4);
+        o.max_output_pixels = pixels;
+        o.guidance_scale = Some(3.);
+        import_conditioned_video(root, 3, Arc::new(Admission), o)
+    };
+    assert!(import(159).is_err());
+    let mut engine = package(root, import(160)?)?;
+    let req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+        .with_input(
+            "noise",
+            Tensor::from_slice_f32(&distinct_weights("noise", 48), &[1, 3, 2, 2, 4])?,
+        )
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&distinct_weights("text", 60), &[2, 3, 10])?,
+        )
+        .with_input("steps", Tensor::from_slice_i64(&[2], &[])?);
+    let result = engine.run_pipeline_outputs(req)?;
+    let video = result.aggregate("video").unwrap();
+    assert_eq!(video.shape(), &[5, 3, 4, 8]);
+    let data = video.to_vec_f32()?;
+    assert!(data.iter().all(|x| (0.0..=1.0).contains(x)));
+    // Diffusers 0.44.0 FP32, two trailing DDIM steps with CFG 3.
+    // Pixel (0, 1) from all three channels across the causal boundary.
+    for (c, reference) in [
+        [0.4132533, 0.41294825, 0.41416577, 0.41099012, 0.41269746],
+        [0.3345422, 0.33505875, 0.33515322, 0.33139795, 0.33927506],
+        [0.3727532, 0.37367186, 0.374175, 0.3696654, 0.37636358],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (t, expected) in reference.into_iter().enumerate() {
+            let actual = data[(t * 3 + c) * 32 + 1];
+            assert!(
+                (actual - expected).abs() < 2e-5,
+                "frame {t} channel {c}: {actual} vs {expected}"
+            );
+        }
+    }
+    let calls = engine.component_invocations();
+    for key in ["transformer", "guidance", "solver"] {
+        assert_eq!(calls[key], 2);
+    }
+    for key in ["sampling_grid", "vae", "unscale"] {
+        assert_eq!(calls[key], 1);
+    }
     Ok(())
 }

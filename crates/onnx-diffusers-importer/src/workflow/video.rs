@@ -1,0 +1,214 @@
+//! Frame-major video sampling with a causal, temporally compressed decoder.
+use super::*;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    _class_name: String,
+    _diffusers_version: Option<String>,
+    transformer: Declaration,
+    scheduler: Declaration,
+    vae: Declaration,
+    text_encoder: Declaration,
+    tokenizer: Declaration,
+}
+
+/// Import a single CogVideoX clip with precomputed caption states. The noise
+/// grid is NTCHW, the final RGB video is TCHW. Supply negative rows first for CFG.
+pub fn import_conditioned_video(
+    root: &Path,
+    frames: usize,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    o: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
+    ensure!(
+        frames % 2 == 1
+            && o.batch == 1
+            && matches!(o.noise, NoiseInput::Supplied)
+            && o.t5_tokens.is_none(),
+        "expected one odd-length latent clip, fixed caption length and seed or noise"
+    );
+    let cfg = o.config_limits;
+    let index: Index = read_json(&root.join("model_index.json"), cfg)?;
+    ensure!(
+        index._class_name == "CogVideoXPipeline",
+        "expected CogVideoXPipeline"
+    );
+    recipe::declared_class(
+        "text_encoder",
+        index.text_encoder,
+        "transformers",
+        &["T5EncoderModel"],
+    )?;
+    recipe::declared_class(
+        "tokenizer",
+        index.tokenizer,
+        "transformers",
+        &["T5Tokenizer", "T5TokenizerFast"],
+    )?;
+    let read = |dir: &str, role, declaration, class: &str| {
+        let name = recipe::declared_class(dir, declaration, "diffusers", &[class])?;
+        Component::read(root.join(dir), role, name, cfg)
+    };
+    let model = read(
+        "transformer",
+        Role::Denoiser,
+        index.transformer,
+        "CogVideoXTransformer3DModel",
+    )?;
+    let codec = read(
+        "vae",
+        Role::Autoencoder,
+        index.vae,
+        "AutoencoderKLCogVideoX",
+    )?;
+    let scheduler = read(
+        "scheduler",
+        Role::Scheduler,
+        index.scheduler,
+        "CogVideoXDDIMScheduler",
+    )?;
+    let grid = scheduler.sampling_grid(o.steps)?;
+    let dim = |key| usize::try_from(model.dimension(key)?).context("invalid clip dimension");
+    ensure!(
+        model.config["ofs_embed_dim"].is_null() && model.config["patch_size_t"].is_null(),
+        "expected spatial video patches without offset embeddings"
+    );
+    let channels = dim("in_channels")?;
+    let ratio = dim("temporal_compression_ratio")?;
+    ensure!(
+        dim("out_channels")? == channels
+            && codec.dimension("latent_channels")? == channels as u64
+            && codec.dimension("temporal_compression_ratio")? == ratio as u64,
+        "incompatible video latent channels or compression"
+    );
+    let height = o.latent_height.context("missing latent height")?;
+    let width = o.latent_width.context("missing latent width")?;
+    let count = (frames - 1)
+        .checked_mul(ratio)
+        .and_then(|v| v.checked_add(1))
+        .context("video frame overflow")?;
+    let factor = image_expansion(&codec, o.max_output_pixels, [count, height, width])?;
+    let tokens = dim("max_text_seq_length")?;
+    let batch = if o.guidance_scale.is_some() { 2 } else { 1 };
+    let limits = o.graph_limits;
+    let shape = LatentShape::FrameMajor {
+        batch: 1,
+        frames,
+        channels,
+        height,
+        width,
+    };
+    let dims = [1, frames, channels, height, width];
+    let f = DataType::Float32;
+    let mut stages = vec![
+        Stage::policy("prepare", shape.prepare(limits, batch == 2, f)?),
+        Stage::policy("solver", shape.solver(limits, f)?),
+    ];
+    let (wf, draw) = noise::choice(WorkflowBuilder::new(), limits, &dims)?;
+    stages.push(draw);
+    let mut wf = scheduled(wf, o.steps, &grid, None, None, "sampling_grid")?;
+    stages.push(Stage::policy("sampling_grid", grid.build(limits, None)?));
+    if let Some(scale) = o.guidance_scale {
+        ensure!(scale.is_finite(), "expected finite guidance");
+        wf = guidance_control(wf, scale)?;
+        stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
+    }
+    wf = wf.application_input(
+        "encoder_hidden_states",
+        "encoder_hidden_states",
+        contract("float32", &[batch, tokens, dim("text_embed_dim")?])?,
+    );
+    let transformer = JointClip {
+        model: JointVideoModel::CogVideoX,
+        batch,
+        frames,
+        text_tokens: tokens,
+        latent_size: Some([height, width]),
+    }
+    .import(
+        &root.join("transformer"),
+        cfg,
+        o.weight_limits,
+        limits,
+        admission.clone(),
+    )?;
+    let primary = Stage::learned("transformer", transformer)?;
+    let decoder = import_cogvideo_decoder(
+        &root.join("vae"),
+        [frames, height, width],
+        cfg,
+        o.weight_limits,
+        limits,
+        admission,
+    )?;
+    let graph = &decoder.component.graph;
+    let dtype = graph
+        .value(graph.inputs()[0])
+        .tensor_dtype()
+        .context("missing VAE dtype")?;
+    let mut g = GraphBuilder::new(limits);
+    let input = g.input("x", f, dims.map(Into::into).to_vec())?;
+    let mut op = g.ops();
+    let scaled = op.onnx(
+        "Div",
+        &[(&input).into(), decoder.scaling_factor.into()],
+        &[],
+    )?;
+    let volume = op.transpose(&scaled, &[0, 2, 1, 3, 4])?;
+    let latent = op.cast(&volume, dtype)?;
+    g.output("latent", &latent)?;
+    stages.push(Stage::policy("unscale", g.finish()?));
+    stages.push(Stage::learned("vae", decoder.component)?);
+    let image = [count, 3, height * factor, width * factor];
+    let mut g = GraphBuilder::new(limits);
+    let raw = g.input(
+        "video",
+        dtype,
+        [1, 3, count, image[2], image[3]].map(Into::into).to_vec(),
+    )?;
+    let mut op = g.ops();
+    let squeezed = op.onnx(
+        "Squeeze",
+        &[(&raw).into(), nxrt_mobius::builder::Input::Ints(&[0])],
+        &[],
+    )?;
+    let ordered = op.transpose(&squeezed, &[1, 0, 2, 3])?;
+    let pixels = op.cast(&ordered, f)?;
+    g.output("frames", &pixels)?;
+    stages.push(Stage::policy("frames", g.finish()?));
+    stages.push(transform("pixels", limits, &image, 0.5, 0.5, true)?);
+    let (wf, model) = register_stages(wf, primary, stages)?;
+    let prediction = invoke(
+        "transformer",
+        [
+            ("sample", "sample"),
+            ("timestep", "time"),
+            ("encoder_hidden_states", "encoder_hidden_states"),
+        ],
+        [("noise_pred", "prediction")],
+    );
+    let wf = wf
+        .state(
+            "state",
+            state_cell(contract("float32", &dims)?, "initial_noise"),
+        )
+        .output_raw("video", rgb_output(contract("float32", &image)?, true))
+        .step(first_order_loop(
+            prediction,
+            o.guidance_scale.map(|_| "guidance_scale"),
+            None,
+        )?)
+        .step(invoke("unscale", [("x", "state")], [("latent", "latent")]))
+        .step(invoke("vae", [("latent", "latent")], [("video", "raw")]))
+        .step(invoke(
+            "frames",
+            [("video", "raw")],
+            [("frames", "ordered")],
+        ))
+        .step(invoke("pixels", [("x", "ordered")], [("y", "rgb")]))
+        .emit("video", "rgb", WorkflowEmitMode::Replace);
+    Ok(model
+        .metadata(MetadataBuilder::new().workflow(wf.build()?).build()?)?
+        .finish()?)
+}

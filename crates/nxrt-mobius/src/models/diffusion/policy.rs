@@ -17,6 +17,14 @@ const F: DataType = DataType::Float32;
 
 #[derive(Clone, Copy)]
 pub enum LatentShape {
+    /// One denoising state per clip in NTCHW order.
+    FrameMajor {
+        batch: usize,
+        frames: usize,
+        channels: usize,
+        height: usize,
+        width: usize,
+    },
     /// One denoising state per clip in NCTHW order.
     Volume {
         batch: usize,
@@ -109,6 +117,13 @@ impl LatentShape {
 
     fn extents(self, duplicate: bool) -> Result<Vec<usize>> {
         let mut shape = match self {
+            Self::FrameMajor {
+                batch,
+                frames,
+                channels,
+                height,
+                width,
+            } => vec![batch, frames, channels, height, width],
             Self::Volume {
                 batch,
                 channels,
@@ -150,6 +165,13 @@ impl LatentShape {
         self.extents(duplicate)?;
         let batch = g.symbol("batch")?;
         Ok(match self {
+            Self::FrameMajor { channels, .. } => vec![
+                batch,
+                g.symbol("frames")?,
+                channels.into(),
+                g.symbol("height")?,
+                g.symbol("width")?,
+            ],
             Self::Volume { channels, .. } => vec![
                 batch,
                 channels.into(),
@@ -1211,6 +1233,13 @@ mod tests {
         let table = Tensor::from_f32(&[1, 4], &[0.75, 0.5, 1., -0.25]).unwrap();
         let scale = Tensor::from_f32(&[], &[2.]).unwrap();
         for profile in [
+            LatentShape::FrameMajor {
+                batch: 1,
+                frames: 2,
+                channels: 2,
+                height: 4,
+                width: 6,
+            },
             LatentShape::Volume {
                 batch: 1,
                 channels: 2,
@@ -1235,6 +1264,7 @@ mod tests {
             let mut solve = session(profile.solver(LIMITS, F).unwrap());
             for (batch, h, w) in [(1, 4, 6), (3, 6, 2), (2, 4, 4), (1, 4, 6)] {
                 let dims = match profile {
+                    LatentShape::FrameMajor { .. } => vec![batch, h / 2, 2, h, w],
                     LatentShape::Volume { .. } => vec![batch, 2, h / 2, h, w],
                     LatentShape::Spatial { .. } => vec![batch, 2, h, w],
                     LatentShape::Packed { .. } => vec![batch, h * w / 4, 8],

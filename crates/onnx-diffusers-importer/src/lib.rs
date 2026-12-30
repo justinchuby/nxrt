@@ -240,3 +240,4 @@ pub use flow::omnigen::{OmniReference, import_omnigen};
 pub use flow::prior::{PriorOptions, import_prior};
 pub use flow::prx::import_prx;
 pub use video::VideoDenoiser;
+pub use workflow::video::import_conditioned_video;

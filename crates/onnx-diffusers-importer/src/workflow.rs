@@ -1636,6 +1636,7 @@ fn image_expansion(
 mod image_flow;
 pub use image_flow::{import_conditioned_image_flow, import_conditioned_patch};
 pub(super) mod pixel;
+pub(super) mod video;
 fn select_output_frames(
     request: WorkflowBuilder,
     stages: &mut Vec<Stage>,

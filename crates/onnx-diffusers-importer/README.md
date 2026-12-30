@@ -1249,6 +1249,22 @@ Plücker projections. All frames must be valid. It uses precomputed Plücker
 features without the separate raw-camera ray transform branch. The two
 scans are unrolled at import time, so graph size grows with clip length.
 
+### CogVideoX sampling with precomputed captions
+
+`import_conditioned_video(root, latent_frames, admission, options)` builds a
+single inference metadata workflow for CogVideoX-2B. Set batch to one,
+supply both latent dimensions and an odd latent frame count, and use
+`NoiseInput::Supplied`. For example, three latent frames at 12 by 16
+produce nine 96 by 128 RGB frames. The output budget covers all nine frames.
+
+Pass FP32 `encoder_hidden_states` of shape [1, 226, 4096] and either a
+UINT64 scalar `seed` or FP32 `noise` of shape [1, 3, 16, 12, 16].
+For a guided package supply [2, 226, 4096] with the negative row first.
+One request runs the DDIM schedule, the transformer loop and causal decoder.
+Override `steps` with an INT64 scalar and, for guided packages,
+`guidance_scale` with a FLOAT scalar. Read `video` as FP32 [frames, 3,
+height, width] in [0, 1]. Caption encoding and container encoding are external.
+
 ### CogVideoX video decoder
 
 Call `import_cogvideo_decoder(vae_dir, [frames, height, width], config_limits,
