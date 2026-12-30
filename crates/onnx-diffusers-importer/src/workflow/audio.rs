@@ -173,20 +173,32 @@ fn finish_decoder(
 ) -> Result<ModelArtifact<WeightStore>> {
     let mut output = contract("float32", &[1, channels, 1])?;
     output.shape[2] = TensorDimension::Symbol("samples".into());
-    let wf = waveform_output(wf, output, rate, channels)?.step(invoke(
-        "vae",
-        [("latent", "latent")],
-        [("audio", "decoded")],
-    ));
+    let wf = waveform_output(wf, output, rate, channels)?;
+    let decode = |source| invoke("vae", [("latent", source)], [("audio", "decoded")]);
     let wf = if assets.is_some() {
         wf.step(invoke(
+            "synthesis_window",
+            [("latent", "latent"), ("start", "start"), ("end", "end")],
+            [
+                ("frames", "decode_frames"),
+                ("local_start", "crop_start"),
+                ("local_end", "crop_end"),
+            ],
+        ))
+        .step(decode("decode_frames"))
+        .step(invoke(
             "crop",
-            [("wave", "decoded"), ("start", "start"), ("end", "end")],
+            [
+                ("wave", "decoded"),
+                ("start", "crop_start"),
+                ("end", "crop_end"),
+            ],
             [("audio", "pcm")],
         ))
         .emit("audio", "pcm", WorkflowEmitMode::Replace)
     } else {
-        wf.emit("audio", "decoded", WorkflowEmitMode::Replace)
+        wf.step(decode("latent"))
+            .emit("audio", "decoded", WorkflowEmitMode::Replace)
     };
     let builder = MetadataBuilder::new().workflow(wf.build()?);
     let (model, builder) = if let Some(assets) = assets {

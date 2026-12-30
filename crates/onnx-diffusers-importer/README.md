@@ -917,8 +917,10 @@ decoded clip. For example, `--start-sample 16000 --audio-samples 8000` selects
 the half-open interval [16000, 24000) per channel. The CLI converts `--audio-seconds` to samples at the declared
 rate. With no length, conditioning uses the nominal checkpoint duration
 and the output extends to the last available sample. Shorter requests
-change the timing embeddings and crop the waveform after full-length
-denoising and decoding. They do not reduce the number of latent frames.
+change the timing embeddings and still denoise the full latent sequence.
+Before decoding, the workflow selects the requested interval plus the
+neighboring frames needed by the decoder filters. It then trims the
+waveform to the requested sample boundaries.
 Audio-to-audio initialization is unsupported.
 
 ### Stable Audio from projected conditioning
