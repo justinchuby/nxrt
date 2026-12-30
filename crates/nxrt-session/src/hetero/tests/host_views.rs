@@ -444,19 +444,28 @@ fn mixed_host_views_rebind_without_enabling_capture() {
 }
 
 #[test]
-fn logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portability() {
+fn logical_child_mixed_execution_requires_complete_inventory() {
     let graph = build_chain(&["Relu", "Abs"]);
     let input = Tensor::from_f32(&[4], &[-2.0, 1.0, -3.0, 4.0]).unwrap();
     let inputs = [("x", &input)];
     let expected = reference(&graph, &inputs);
-    let (mut child, parent_inventory) =
+    let build = |ep| {
         crate::session_build::build_logical_child_with_heterogeneous_enabled(
-            graph,
+            graph.clone(),
             weights(),
-            accel_slot(0, vec!["Relu"]).provider,
+            Arc::new(ep),
             &OnnxLoadLimits::default(),
         )
-        .unwrap();
+    };
+    let ep = AcceleratorEp::new(vec!["Relu"]);
+    let error = build(ep).err().unwrap().to_string();
+    assert!(
+        error.contains("semantic-state inventory") && error.contains("then_branch"),
+        "{error}"
+    );
+    let mut ep = AcceleratorEp::new(vec!["Relu"]);
+    ep.cpu_inventory = true;
+    let (mut child, parent_inventory) = build(ep).unwrap();
     let report = child.heterogeneous_placement_report().unwrap();
     assert!(report.contains("1 node(s) on accel_ep"), "{report}");
     assert!(report.contains("1 node(s) on cpu_ep"), "{report}");
@@ -464,21 +473,11 @@ fn logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portab
         child.run(&inputs).unwrap()[0].as_bytes(),
         expected[0].as_bytes()
     );
-    let error = child.into_control_flow_child().err().unwrap().to_string();
-    assert!(
-        error.contains("cannot certify stateless execution"),
-        "{error}"
-    );
-    let error = parent_inventory.unwrap_err().to_string();
-    assert!(error.contains("then_branch"), "{error}");
-    assert!(
-        error.contains("executed across multiple providers"),
-        "{error}"
-    );
-    assert!(
-        error.contains("before portable capture or restore"),
-        "{error}"
-    );
+    parent_inventory.unwrap();
+    assert!(matches!(
+        child.into_control_flow_child().unwrap(),
+        nxrt_executor::selected::ChildProgram::Routed(_)
+    ));
 }
 
 #[test]

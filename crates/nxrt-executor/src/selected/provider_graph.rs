@@ -106,13 +106,23 @@ pub(super) fn prepare(
     let execution_resources =
         bind_execution_resources(ep.as_ref(), &weights, execution_resources.as_ref())?;
 
-    let (admission, ordered_probe, child_compiler) = match boundary {
-        RegionBoundary::CallerProvided => (RegionAdmission::Direct, false, None),
+    let (admission, ordered_probe, child_compiler, projection) = match boundary {
+        RegionBoundary::CallerProvided => (RegionAdmission::Direct, false, None, None),
+        RegionBoundary::ChildRegion {
+            scope,
+            members,
+            source,
+        } => (
+            RegionAdmission::Direct,
+            false,
+            None,
+            Some((scope, members, source)),
+        ),
         RegionBoundary::KernelOwned {
             admission,
             ordered_probe,
             child_compiler,
-        } => (admission, ordered_probe, Some(child_compiler)),
+        } => (admission, ordered_probe, Some(child_compiler), None),
     };
     let has_source_bodies = !graph.subgraphs().is_empty();
     let (selection, evidence) = place_graph(
@@ -132,6 +142,10 @@ pub(super) fn prepare(
     // Provider preparation may change overridable initializers.
     ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
 
+    let node_state_scope = match projection {
+        Some((scope, members, source)) => Some(scope.project_region(&graph, &ep, members, source)?),
+        None => node_state_scope,
+    };
     let child_context = if graph.subgraphs().is_empty() {
         None
     } else {

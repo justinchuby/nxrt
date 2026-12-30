@@ -247,8 +247,6 @@ impl SessionPlan {
     pub(crate) fn into_control_flow_child(self) -> Result<nxrt_executor::selected::ChildProgram> {
         use nxrt_executor::selected::ChildProgram;
         if self.routes.is_some() {
-            // Different shape specializations may not fork mutable state.
-            self.require_stateless_regions()?;
             return Ok(ChildProgram::Routed(Box::new(self)));
         }
         self.into_selected(|| crate::executor::child_workspace_provider_error().into())

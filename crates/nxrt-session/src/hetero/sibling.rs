@@ -163,6 +163,7 @@ impl<'a> MappedRegion<'a> {
             self.partition,
             &program.providers[&self.partition.ep],
             offer,
+            None,
             preparation,
         )? {
             ControlFlow::Continue(region) => region,
