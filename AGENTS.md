@@ -11,8 +11,8 @@ Follow Conventional Commits when creating a PR.
 
 Use [Bazel](bazel/README.md) by default for local development builds and
 tests. `bazelisk test //...` runs the Cargo unit, integration and binary tests
-of the default features except a few opt-in `manual` suites, and
-`--//bazel:features` enables targets with required features. Use Cargo for other feature combinations, clippy and
+of the default features except ORT tests and a few opt-in `manual` suites, and
+`--//bazel:features` enables targets with required features. Use Cargo for ORT tests, other feature combinations, clippy and
 rustfmt, doctests, examples, benches, Miri, packaging and releases. After changing manifests, run
 `python bazel/generate.py`, then `bazelisk test //...` and review both the
 inventory and lockfile changes.
