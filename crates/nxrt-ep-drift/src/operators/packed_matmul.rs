@@ -1403,16 +1403,19 @@ impl Kernel for PackedMatMul {
     }
 }
 
-// Single-row Q4_0 has no row parallelism or cross-slice sharing. Schedule
-// each four-column slice independently so narrow projections can fan out.
-// Keep the existing four-subgroup tiles for prefill and K-block formats.
+// Single-row projections have no row parallelism or cross-slice sharing.
+// Schedule each four-column slice independently for the 4/5-bit affine
+// formats. Keep groups of four SIMD groups for tiled projections.
 fn projection_subgroups(
     builder: &crate::drift::builder::Builder,
     format: Format,
     rows: usize,
     slices: usize,
 ) -> Result<usize> {
-    if (format == Format::Q4_0 && rows == 1) || slices < 4 || !builder.supports_x_workgroup(128)? {
+    if (matches!(format, Format::Q4_0 | Format::Q4K | Format::Q5K) && rows == 1)
+        || slices < 4
+        || !builder.supports_x_workgroup(128)?
+    {
         Ok(1)
     } else {
         Ok(4)
@@ -1496,17 +1499,21 @@ fn metal_k_projection(
     blocks: usize,
     sg_per_wg: usize,
 ) -> (String, usize) {
-    let tile = rows.min(4);
+    // Balance partial tiles without adding any workgroups. In particular
+    // nine rows now evaluate three groups of three instead of twelve rows.
+    let tile = rows.div_ceil(rows.div_ceil(4));
     let bytes = format.block().1;
     let scales = r#"
-      float d = float(*reinterpret_cast<device const half*>(p));
-      float dm = float(*reinterpret_cast<device const half*>(p+2));
-      int i = (g & 1)*2;
-      uint2 s = uint2(p[4+i], p[5+i]);
-      uint2 m = uint2(p[8+i], p[9+i]);
-      uint2 extra = uint2(p[12+i], p[13+i]);
-      uint2 scale = g < 2 ? s & 63u : (extra & 15u) | ((s >> 6u) << 4u);
-      uint2 bias = g < 2 ? m & 63u : (extra >> 4u) | ((m >> 6u) << 4u);
+      float2 factors = float2(*reinterpret_cast<device const half2*>(p));
+      float d = factors.x, dm = factors.y;
+      // Two consecutive 32-element groups share each pair of scale bytes.
+      // Extract both byte fields in parallel before widening to float.
+      device const ushort* meta = reinterpret_cast<device const ushort*>(p+4) + (g & 1);
+      uint s = meta[0], m = meta[2], extra = meta[4];
+      uint ds = g < 2 ? s & 0x3f3fu : (extra & 0x0f0fu) | ((s & 0xc0c0u) >> 2);
+      uint ms = g < 2 ? m & 0x3f3fu : ((extra >> 4) & 0x0f0fu) | ((m & 0xc0c0u) >> 2);
+      uint2 scale = uint2(ds & 255u, ds >> 8);
+      uint2 bias = uint2(ms & 255u, ms >> 8);
 "#;
     // Four lanes share a 32-value IQ subscale. Each lane reads two
     // four-element vectors sixteen positions apart. K formats use 64-value groups.
@@ -1930,6 +1937,26 @@ fn q8_gate(enabled: bool, row: &str) -> impl std::fmt::Display + '_ {
             Ok(())
         }
     })
+}
+
+#[test]
+fn k_projection_balances_rows_without_extra_weight_reads() {
+    for (rows, tile, groups) in [
+        (1, 1, 1),
+        (4, 4, 1),
+        (5, 3, 2),
+        (6, 3, 2),
+        (7, 4, 2),
+        (8, 4, 2),
+        (9, 3, 3),
+        (10, 4, 3),
+        (16, 4, 4),
+        (33, 4, 9),
+    ] {
+        let (source, actual) = metal_k_projection(Format::Q4K, rows, 13, 2, 1);
+        assert_eq!(actual, groups);
+        assert!(source.contains(&format!("float4 acc[{tile}]")));
+    }
 }
 
 #[test]

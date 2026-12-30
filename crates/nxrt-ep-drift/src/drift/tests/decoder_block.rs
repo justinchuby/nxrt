@@ -13996,7 +13996,7 @@ fn metal_k_quant_simdgroup_projections_match_cpu_reference() -> anyhow::Result<(
     // both the 4-column SIMD-group fast path and the tail-column guard.
     let n = 13usize;
     let k = 512usize;
-    for rows in [1, 2, 3, 4, 5, 9, 16, 33] {
+    for rows in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 33] {
         let x_f32: Vec<f32> = (0..rows * k)
             .map(|i| ((i as f32 * 0.037).sin()) * 0.5)
             .collect();
