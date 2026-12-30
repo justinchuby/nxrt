@@ -762,10 +762,7 @@ impl PreparedModel {
                         && imported.packed_activation_arithmetic
                             == config.gguf_import.packed_activation_arithmetic
                         && imported.fixed_request
-                            == (
-                                config.gguf_import.fixed_attention,
-                                config.gguf_import.prefer_fixed_attention
-                            )
+                            == AttentionRequest::from_policy(&config.gguf_import)
                         && imported
                             .windowed_image
                             .as_ref()
@@ -1167,6 +1164,25 @@ impl RetainedAmdGgufAdmission {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttentionRequest {
+    Standard,
+    PreferFixed,
+    RequireFixed,
+}
+
+impl AttentionRequest {
+    fn from_policy(policy: &super::GgufImportPolicy) -> Self {
+        if policy.fixed_attention {
+            Self::RequireFixed
+        } else if policy.prefer_fixed_attention {
+            Self::PreferFixed
+        } else {
+            Self::Standard
+        }
+    }
+}
+
 pub(crate) struct PreparedImport {
     pub(super) directory: ModelDirectory,
     pub(super) metadata: InferenceMetadata,
@@ -1191,7 +1207,7 @@ pub(crate) struct PreparedImport {
     pub(super) windowed_audio: Option<crate::multimodal::windowed_audio::WindowedAudioWorker>,
     pub(super) projected_media: Option<crate::multimodal::projected_media::ProjectedMediaWorker>,
     pub(super) fixed_attention: bool,
-    fixed_request: (bool, bool),
+    fixed_request: AttentionRequest,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
     kv_storage: super::KvStoragePlan,
     packed_activation_arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
@@ -1600,13 +1616,17 @@ impl PreparedImport {
             gguf::resolve(&group, options, decoder_config)
         }
         .context("resolve original GGUF semantic roles once")?;
-        let fixed_request = (policy.fixed_attention, policy.prefer_fixed_attention);
-        let fixed_attention = policy.fixed_attention
-            || (policy.prefer_fixed_attention
-                && sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
-                && config.mmproj.is_none()
-                && config.native_decode_batch.unwrap_or(1) == 1
-                && module.supports_indexed_causal_decode());
+        let fixed_request = AttentionRequest::from_policy(policy);
+        let fixed_attention = match fixed_request {
+            AttentionRequest::Standard => false,
+            AttentionRequest::RequireFixed => true,
+            AttentionRequest::PreferFixed => {
+                sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
+                    && config.mmproj.is_none()
+                    && config.native_decode_batch.unwrap_or(1) == 1
+                    && module.supports_indexed_causal_decode()
+            }
+        };
         if fixed_attention {
             ensure!(
                 sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
@@ -1831,7 +1851,8 @@ impl PreparedImport {
             .context_limit
             .map_or(source_context, |limit| source_context.min(limit.get()));
         let fixed_sparse_qsa = fixed_qsa && (1..=1_048_576).contains(&profile_context);
-        let valid_tokens = (device.uses_host_step_inputs()
+        let valid_tokens = (!fixed_attention
+            && device.uses_host_step_inputs()
             && logits_indices.is_some()
             && module.supports_valid_tokens_for_qsa(fixed_qsa, fixed_sparse_qsa))
         .then_some("valid_tokens");
@@ -1848,9 +1869,7 @@ impl PreparedImport {
                 || std::env::var_os("NXRT_EXPORT_VERIFY_TRACES").is_some());
         use onnx_gguf_importer::speculative;
         let mut union_taps: Vec<usize> = Vec::new();
-        if let Some(trunk_layers) =
-            module.speculative_trunk_layers(valid_tokens.is_some() && !fixed_attention)
-        {
+        if let Some(trunk_layers) = module.speculative_trunk_layers(valid_tokens.is_some()) {
             let want_taps = config.speculative_pool.needs_layer_taps()
                 || matches!(
                     config.speculative_mode,

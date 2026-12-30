@@ -5306,7 +5306,7 @@ fn preferred_fixed_attention_resolves_against_the_decoder() -> anyhow::Result<()
                 decoder.decode(&[0, 1], 0)?;
                 let snapshot = decoder.snapshot_recurrent_state()?;
                 let draft = [3, 4, 5];
-                decoder.decode(&draft, 2)?;
+                assert_eq!(decoder.decode_verify(&draft, 2)?.len(), draft.len());
                 let names = prepared
                     .inference_metadata()
                     .unwrap()
