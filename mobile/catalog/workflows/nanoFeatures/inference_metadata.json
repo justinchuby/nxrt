@@ -1,0 +1,28 @@
+{
+  "schema_version": "v2",
+  "pipeline": {
+    "workflow": {
+      "publication_mode": "commit_only",
+      "inputs": {
+        "pcm": {"contract": {"dtype": "float32", "shape": [1, "samples"]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "pcm"}}
+      },
+      "outputs": {
+        "input_features": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, "frames", 128]}, "role": "tensor", "stage": "pre_adapter"}
+      },
+      "components": {"nanoFeatures": {"implementation": {"kind": "onnx", "artifact": "cohere_features.onnx.textproto"}}},
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "nanoFeatures",
+          "inputs": {
+            "pcm": "pcm"
+          },
+          "outputs": {
+            "input_features": "r.input_features"
+          }
+        },
+        {"kind": "emit", "value": "r.input_features", "output": "input_features", "mode": "replace"}
+      ]
+    }
+  }
+}

@@ -409,6 +409,12 @@ jobs:
           -p onnx-std-python
       - name: Match Native and GenAI shared library exports to the generated headers
         run: python3 scripts/generate_capi.py --check --verify-exports
+      - name: Validate mobile catalog workflows and both generated bindings
+        shell: bash
+        run: |
+          cargo run --locked -p nxrt-metadata --bin validate_metadata -- --metadata-only mobile/catalog/workflows/*
+          python3 mobile/catalog_bindings.py --check
+          python3 mobile/test_catalog_bindings.py
       - name: Run native CPU and opaque state C consumers
         run: mobile/native/smoke.sh
       # `profile_native` is the tool every decode benchmark in docs/benchmarks
