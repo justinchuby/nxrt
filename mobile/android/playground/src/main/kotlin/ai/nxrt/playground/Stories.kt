@@ -33,7 +33,8 @@ internal class Stories(context: Context) {
     // Only this pinned demo knows which tensor inputs carry KV and their axes.
     fun cacheEstimate(signature: ModelSignature, from: Int, to: Int): String {
         val unknown = "KV payload estimate unavailable"
-        val cache = signature.inputs.filter { it.name.startsWith("past_key_values.") }
+        val names = Catalog.tiny.carries.map { Catalog.tiny.inputPorts.getValue(it) }.toSet()
+        val cache = signature.inputs.filter { it.name in names }
         if (cache.isEmpty()) return unknown
         val begin = mutableMapOf<Long, Long>()
         val end = mutableMapOf<Long, Long>()
@@ -71,42 +72,34 @@ internal class Stories(context: Context) {
                 ensureActive()
                 Session.open(path.absolutePath, maxLoadBytes = 16_000_000, admission = host).use { session ->
                     val ports = session.signature()
-                    val names = ports.outputs.map { it.name }
-                    var past = emptyMap<String, Tensor>()
+                    var past: Map<String, Tensor> = Catalog.tiny.initialState()
                     var offset = 0
                     var previous = codec.decode(sequence.toLongArray(), skipSpecialTokens = true)
                     for (step in 0 until generationLimit) {
                         ensureActive()
-                        val inputs = ports.inputs.associate { port ->
-                            port.name to when (port.name) {
-                                "input_ids" -> ids(next)
-                                "position_ids" -> ids(LongArray(next.size) { (offset + it).toLong() })
-                                "attention_mask" -> ids(LongArray(offset + next.size) { 1L })
-                                else -> {
-                                    check(port.name.startsWith("past_key_values."))
-                                    val shape = checkNotNull(port.shape)
-                                    if (step == 0) Tensor.floats(longArrayOf(1, shape[1], 0, shape[3]), floatArrayOf())
-                                    else past.getValue("present." + port.name.removePrefix("past_key_values."))
-                                }
-                            }
-                        }
+                        val inputs = mutableMapOf(
+                            "input_ids" to ids(next),
+                            "position_ids" to ids(LongArray(next.size) { (offset + it).toLong() }),
+                            "attention_mask" to ids(LongArray(offset + next.size) { 1L }),
+                        )
+                        for (key in Catalog.tiny.carries) inputs[key] = past.getValue(key)
                         val runStart = elapsedRealtimeNanos()
-                        past = session.run(inputs, names)
+                        past = Catalog.tiny.run(session, inputs)
                         if (step == 0) {
                             val seconds = (elapsedRealtimeNanos() - runStart) / 1e9
                             if (seconds > 0) timing.prefillRate = next.size / seconds
                         }
                         ensureActive()
                         val logits = past.getValue("logits").toFloatArray()
-                        val vocab = 50257
+                        val vocab = Catalog.tinyVocabulary
                         check(logits.size == vocab * next.size)
                         val id = (0 until vocab).maxBy { logits[logits.size - vocab + it].also { check(it.isFinite()) } }
-                        if (id == 50256 || step == generationLimit - 1) {
-                            val bytes = past.filterKeys { it.startsWith("present.") }.values.sumOf { it.data.size.toLong() }
+                        if (id.toLong() in Catalog.tinyStops || step == generationLimit - 1) {
+                            val bytes = Catalog.tiny.carries.map { past.getValue(it) }.sumOf { it.data.size.toLong() }
                             timing.cacheSummary = cacheEstimate(ports, promptRows, offset + next.size) +
                                 "\nReturned KV · $bytes B"
                         }
-                        if (id == 50256) {
+                        if (id.toLong() in Catalog.tinyStops) {
                             timing.record((elapsedRealtimeNanos() - start) / 1e9, false)
                             break
                         }

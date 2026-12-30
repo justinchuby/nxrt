@@ -1,8 +1,10 @@
 use std::{collections::HashSet, sync::LazyLock};
 
+#[cfg(test)]
+use nxrt_ir::Attribute;
 use nxrt_ir::graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext};
 use nxrt_ir::pattern::{BoundaryPolicy, MatchBudgetScope, MatchOptions, MatchSession, Pattern};
-use nxrt_ir::{Attribute, Graph, Node, ValueId};
+use nxrt_ir::{Graph, Node, ValueId};
 
 use crate::fp32_pair;
 
@@ -11,15 +13,8 @@ pub(crate) const OP: &str = "SwishMul";
 pub(crate) const SOURCE: &str = concat!(include_str!("swiglu.hip"), "\0");
 
 static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
-    Pattern::parse_ort(
-        r"
-        (gate, up) => {
-            activated = Swish(gate)
-            y = Mul(activated, up) | Mul(up, activated)
-            return y
-        }",
-    )
-    .expect("AMD SwishMul region pattern must compile")
+    Pattern::parse_ort(nxrt_optimizer::recognition::SWIGLU_EXPRESSION)
+        .expect("AMD SwishMul region pattern must compile")
 });
 
 pub(crate) struct Fuse;
@@ -56,10 +51,7 @@ impl OptimizationPass for Fuse {
                     || !node.overload.is_empty()
                     || graph.effective_opset(node) != Some(crate::ONNX_OPSET)
                     || match node.op_type.as_str() {
-                        "Swish" => node.attributes.iter().any(|(name, attr)| {
-                            name != "alpha"
-                                || !matches!(attr, Attribute::Float(alpha) if *alpha == 1.0)
-                        }),
+                        "Swish" => nxrt_optimizer::expression::swish_alpha(node) != Some(1.0),
                         _ => !node.attributes.is_empty(),
                     }
             }) {
@@ -73,10 +65,10 @@ impl OptimizationPass for Fuse {
                 })
             };
             let (gate, up, activated, y) = (
-                capture("gate")?,
+                capture("x")?,
                 capture("up")?,
-                capture("activated")?,
-                capture("y")?,
+                capture("gate")?,
+                capture("out")?,
             );
             if (!graph.value(y).is_graph_output() && graph.uses(y).is_empty())
                 || !check_metadata(graph, [gate, up, activated, y])

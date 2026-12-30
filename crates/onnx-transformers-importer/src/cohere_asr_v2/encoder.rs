@@ -58,7 +58,8 @@ struct TimestampFields {
 }
 
 #[derive(Clone, Copy)]
-enum EncoderTask {
+pub(super) enum EncoderTask<'a> {
+    Paired(&'a [nxrt_mobius::models::normalized_cross_attention::NormalizedCrossAttention]),
     Raw,
     DecoderMemory,
     WordTimestamps,
@@ -106,11 +107,11 @@ pub fn import_cohere_asr_v2_timestamp_encoder_checkpoint(
     import_encoder(directory, admission, options, EncoderTask::WordTimestamps)
 }
 
-fn import_encoder(
+pub(super) fn import_encoder(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
-    task: EncoderTask,
+    task: EncoderTask<'_>,
 ) -> Result<(Graph, Arc<WeightStore>)> {
     ensure!(
         options.context_limit.is_none(),
@@ -166,7 +167,7 @@ fn import_encoder(
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let stem = bind_subsampler(&cfg, &source, layout)?;
     let h = enc.hidden_size.get();
-    let bridge = matches!(task, EncoderTask::DecoderMemory).then(|| -> Result<Linear> {
+    let bridge = matches!(task, EncoderTask::DecoderMemory | EncoderTask::Paired(_)).then(|| -> Result<Linear> {
         let dec = serde_json::from_slice::<BridgeConfig>(&bytes)
             .context("read original Cohere ASR v2 encoder bridge geometry")?.decoder_config;
         ensure!(dec.model_type == "cohere_asr_v2_decoder"
@@ -182,10 +183,13 @@ fn import_encoder(
             "Cohere ASR v2 encoder bridge is biasless; supply the original projection matrix");
         Ok(Linear::new(role.take_parameter("weight", &[dec.hidden_size.get(), h])?, None, DataType::Float32)?)
     }).transpose()?;
-    let timestamp = matches!(task, EncoderTask::WordTimestamps | EncoderTask::Alignment)
-        .then(|| bind_timestamp(&bytes, &source, depth, h, stem.dtype))
-        .transpose()?;
-    let boundary = matches!(task, EncoderTask::Alignment)
+    let timestamp = matches!(
+        task,
+        EncoderTask::WordTimestamps | EncoderTask::Alignment | EncoderTask::Paired(_)
+    )
+    .then(|| bind_timestamp(&bytes, &source, depth, h, stem.dtype))
+    .transpose()?;
+    let boundary = matches!(task, EncoderTask::Alignment | EncoderTask::Paired(_))
         .then(|| bind_boundary(&bytes, &cfg, &source, options.graph_limits.max_nodes))
         .transpose()?;
     let inner = ffn.intermediate_size.get();
@@ -252,8 +256,12 @@ fn import_encoder(
         attn.rms_norm_eps.unwrap_or(2.441_406_2e-10),
         ffn.feed_forward_residual_scale.unwrap_or(0.5),
         match (&bridge, &timestamp) {
-            (Some(bridge), _) => ConformerReadout::DecoderMemory(bridge),
+            (Some(bridge), None) => ConformerReadout::DecoderMemory(bridge),
             (_, Some((index, projection))) => ConformerReadout::LayerLogits {
+                memory: match (task, &bridge) {
+                    (EncoderTask::Paired(layers), Some(bridge)) => Some((bridge, layers)),
+                    _ => None,
+                },
                 index: *index,
                 projection,
                 boundary: boundary.as_ref().map(|(index, head)| (*index, head)),
@@ -268,7 +276,7 @@ fn import_encoder(
             EncoderTask::Raw => "cohere_asr_v2_encoder",
             EncoderTask::DecoderMemory => "cohere_asr_v2_projected_encoder",
             EncoderTask::WordTimestamps => "cohere_asr_v2_timestamp_encoder",
-            EncoderTask::Alignment => "cohere_asr_v2_alignment_encoder",
+            EncoderTask::Alignment | EncoderTask::Paired(_) => "cohere_asr_v2_alignment_encoder",
         },
         ComponentArtifact::from_graph(graph),
         &source,

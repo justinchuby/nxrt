@@ -409,6 +409,16 @@ jobs:
           -p onnx-std-python
       - name: Match Native and GenAI shared library exports to the generated headers
         run: python3 scripts/generate_capi.py --check --verify-exports
+      - name: Validate mobile catalog workflows and both generated bindings
+        shell: bash
+        run: |
+          cargo run --locked -p nxrt-metadata --bin validate_metadata -- --metadata-only mobile/catalog/workflows/*
+          python3 mobile/catalog_bindings.py --check
+          python3 mobile/test_catalog_bindings.py
+      - name: Regenerate and validate v2 graph fixtures
+        shell: bash
+        run: |
+          NXRT_VALIDATE_METADATA="${CARGO_TARGET_DIR:-target}/debug/validate_metadata" python3 scripts/test_tiny_graph_workflows.py
       - name: Run native CPU and opaque state C consumers
         run: mobile/native/smoke.sh
       # `profile_native` is the tool every decode benchmark in docs/benchmarks
@@ -1019,6 +1029,14 @@ jobs:
       # the lockfile has to be present before the subset build starts.
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
+      - name: Extract aligned packages with system ZIP tools
+        run: cargo test --locked -p onnx-model-package --test model_package system_zip_extracts_aligned_package -- --ignored --exact
+      - name: Verify mapped weights on 16 KiB pages
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p nxrt-loader --features package --lib archive::tests::selected_graph_and_weight_stay_pinned_after_path_replacement -- --exact
+      - name: Check ZIP64 alignment beyond 4 GiB
+        if: runner.os == 'Linux' && github.event_name == 'schedule'
+        run: cargo test --locked -p onnx-model-package --test model_package zip64_large_payload_and_offset_interoperate -- --ignored --exact
       # Never replace these explicit packages with bare `cargo test` or
       # `--workspace`. The latter selects nxrt-ort-sys, whose reference tests
       # require a separately provisioned ONNX Runtime distribution. The list is

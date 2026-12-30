@@ -9,6 +9,9 @@ mod writer;
 
 pub use writer::PackageWriter;
 
+/// File offset alignment of each STORE payload, independent of host page size.
+pub const PAYLOAD_ALIGNMENT: u16 = 4096;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::io::{self, Read, Seek, SeekFrom, Write};

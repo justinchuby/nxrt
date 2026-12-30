@@ -6,7 +6,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Run expression sharing only after standalone compute fusions have inspected original reader counts. Preserve private projection and state contracts.
 - Compile the closed FP32 causal convolution profile over borrowed history spans. Share tensor convolution arithmetic and leave raw prefix retention to the caller.
 - Compile the closed FP32 KV row profile for standalone Native use. Read a committed input or staged successor through borrowed rows and leave publication to the caller.
-- Convert native CPU candidates to opset 29 with `require_current_opset`, then run `nxrt_ep_ops::optimize::standard_with_rules`, including bounded constant folding. Defer MatMul bias to CPU passes so packed base identity, activation fusion and intermediate rounding survive. Keep fallback boundary passes separate from ordinary CPU compute fusions so a composite provider can claim its own regions first. Keep legacy kernel semantics available for direct dispatch.
+- Convert native CPU candidates to opset 29 with `require_current_opset`, then run `nxrt_ep_ops::optimize::standard_with_rules`, including bounded constant folding. Defer MatMul bias to CPU passes so packed base identity, activation fusion and intermediate rounding survive. Keep fallback boundary passes separate from ordinary CPU compute fusions so a composite provider can claim its own regions first. Native direct calls use only the current standard ONNX revision. Convert older models as graphs before dispatch. Keep other domains versioned independently. The external ORT bridge uses its separate advertised registry.
 - Native CPU Execution Provider: SIMD/parallel/portable host kernels, CPU capability dispatch, and CPU-specific claim/fusion passes.
 - Runtime CPU feature detection in `src/isa.rs`. A check that needs more than one feature uses a named bundle there, which must cover the gated kernel's `#[target_feature]` list; single-feature checks call the std macro beside the kernel. Dispatch by feature, never by vendor or model.
 - The EP may select graph regions and rewrite, fuse, lower, or compile them in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep provider-specific optimizations out of the generic runtime.
@@ -23,3 +23,10 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## KV storage boundary
 
 Claim typed attention only for supported storage pairs and validated layouts. Fold storage conversions into direct cache reads with FP32 accumulation. Preserve current-row rounding and unit-scale saturating E4M3FN semantics.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Declare private rules locally and expose them only in diagnostic builds. Reuse
+the optimizer's `LocalSwish` and shared alpha reader. Preserve narrow
+intermediate stores, public and captured values, packed projection matches
+and epilogues. Test both authored and decomposed activation paths.

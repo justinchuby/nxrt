@@ -647,7 +647,7 @@ fn closed_host_regions_expand_portable_functions_privately() {
     assert_eq!(selected.plan().partitions[0].ep, EpId(1));
     let mut session = selected.into_session().unwrap();
     assert_eq!(op_count(session.graph(), "OuterFusedAddRelu"), 1);
-    assert_eq!(session.graph().opset_import(""), Some(17));
+    assert_eq!(session.graph().opset_import(""), Some(29));
     let input = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
     assert_eq!(
         session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
@@ -964,7 +964,7 @@ pub(super) fn source_function_cover_can_use_installed_or_forked_host_compilers()
         &allocation_owner
     ));
     assert_eq!(session.graph().node(call).op_type, "OuterFusedAddRelu");
-    assert_eq!(session.graph().opset_import(""), Some(17));
+    assert_eq!(session.graph().opset_import(""), Some(29));
     assert_eq!(session.graph().opset_import("custom.domain"), Some(1));
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
     assert_eq!(forks.load(Ordering::SeqCst), 1);
@@ -1082,7 +1082,7 @@ pub(super) fn source_function_cover_can_use_installed_or_forked_host_compilers()
     assert_eq!(compiles.load(Ordering::SeqCst), 2);
     assert_eq!(two.graph().node(call).op_type, "OuterFusedAddRelu");
     assert_eq!(two.graph().node(neg).op_type, "Second");
-    assert_eq!(two.graph().opset_import(""), Some(17));
+    assert_eq!(two.graph().opset_import(""), Some(29));
     assert_eq!(two.graph().opset_import("custom.domain"), Some(1));
     assert_eq!(
         two.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),

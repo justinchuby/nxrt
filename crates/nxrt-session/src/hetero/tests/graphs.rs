@@ -48,7 +48,7 @@ pub(super) fn weights() -> Arc<WeightStore> {
 /// Build a unary op chain `x -> op0 -> op1 -> ... -> out`.
 pub(super) fn build_chain(ops: &[&str]) -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let mut current = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(current);
     for (i, op) in ops.iter().enumerate() {
@@ -62,7 +62,7 @@ pub(super) fn build_chain(ops: &[&str]) -> Graph {
 
 pub(super) fn unique_chain_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let relu = graph.create_named_value("relu", DataType::Float32, static_shape([4]));
@@ -135,7 +135,7 @@ pub(super) fn inline_i64(dims: &[usize], data: &[i64]) -> WeightRef {
 
 pub(super) fn add_relu_body(name: &str, inner_call: Option<&str>) -> ModelFunction {
     let mut body = Graph::new();
-    body.set_opset_import(String::new(), 17);
+    body.set_opset_import(String::new(), 29);
     let x = body.create_named_value("X", DataType::Float32, static_shape([4]));
     let b = body.create_named_value("B", DataType::Float32, static_shape([4]));
     body.add_input(x);
@@ -167,7 +167,7 @@ pub(super) fn add_relu_body(name: &str, inner_call: Option<&str>) -> ModelFuncti
             output: vec!["Y".to_string()],
             opset_import: vec![onnx::OperatorSetIdProto {
                 domain: String::new(),
-                version: 17,
+                version: 29,
             }],
             ..Default::default()
         },
@@ -177,7 +177,7 @@ pub(super) fn add_relu_body(name: &str, inner_call: Option<&str>) -> ModelFuncti
 
 pub(super) fn kept_fused_add_relu_graph(nested: bool) -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     graph.set_opset_import("custom.domain", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
@@ -213,7 +213,7 @@ pub(super) fn kept_fused_add_relu_graph(nested: bool) -> Graph {
 
 pub(super) fn primitive_add_relu_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let b = graph.create_named_value("b", DataType::Float32, static_shape([4]));
@@ -366,7 +366,7 @@ pub(super) fn state_graph() -> (Graph, ValueId, ValueId) {
 
 pub(super) fn string_then_numeric_graph() -> Graph {
     let mut graph = build_chain(&["Neg"]);
-    graph.set_opset_import(String::new(), 20);
+    graph.set_opset_import(String::new(), 29);
     let input = graph.create_named_value("text", DataType::String, static_shape([4]));
     graph.add_input(input);
     let joined = graph.create_named_value("joined", DataType::String, static_shape([4]));

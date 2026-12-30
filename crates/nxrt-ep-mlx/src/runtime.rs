@@ -141,6 +141,8 @@ impl Drop for ParallelWorker {
 /// Session-owned execution settings copied into each fused plan.
 pub(crate) struct CompileOptions {
     pub enable_compile: bool,
+    #[cfg(feature = "fusion-ablation")]
+    pub ablation: nxrt_optimizer::ablation::Ablation,
     pub quarantine: Arc<SessionQuarantine>,
     pub shadow: Arc<ShadowPipeline>,
     pub parallel_worker: Option<Arc<ParallelWorker>>,
@@ -184,8 +186,14 @@ pub(crate) unsafe fn compile(
         for index in 0..count {
             let graph = *graphs.add(index);
             let fused_node = *fused_nodes.add(index);
-            match plan_builder::build_plan(api, graph, fused_node, host.has_immutable_source_api())
-            {
+            match plan_builder::build_plan(
+                #[cfg(feature = "fusion-ablation")]
+                &options.ablation,
+                api,
+                graph,
+                fused_node,
+                host.has_immutable_source_api(),
+            ) {
                 Ok(bundle) => bundles.push(bundle),
                 Err(message) => {
                     options.shadow.mark_ineligible();

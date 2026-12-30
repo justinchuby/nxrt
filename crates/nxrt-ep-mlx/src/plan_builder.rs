@@ -41,6 +41,7 @@ pub(crate) struct CompiledPlanBundle {
 /// # Safety
 /// `graph` and `fused_node` are live ORT objects for the duration of this call.
 pub(crate) unsafe fn build_plan(
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
     api: &ort::OrtApi,
     graph: *const ort::OrtGraph,
     fused_node: *const ort::OrtNode,
@@ -60,6 +61,8 @@ pub(crate) unsafe fn build_plan(
     let ctx_output_names = boundary_names(&ctx_outputs, &snapshot);
     let lower = |api: &ort::OrtApi, graph: &OrtGraphSnapshot, bindings: &GraphSidecars| {
         build_graph(
+            #[cfg(feature = "fusion-ablation")]
+            ablation,
             api,
             graph,
             bindings,
@@ -77,13 +80,27 @@ pub(crate) unsafe fn build_plan(
         .any(|&id| below_current_opset(&snapshot, id));
     let nodes = if legacy {
         optimize::current(api, &snapshot, &sidecars, |api, graph, bindings, _| {
-            match optimize::partition(api, graph, bindings, lower) {
+            match optimize::partition(
+                #[cfg(feature = "fusion-ablation")]
+                ablation,
+                api,
+                graph,
+                bindings,
+                lower,
+            ) {
                 Some(nodes) => Ok(nodes),
                 None => lower(api, graph, bindings),
             }
         })?
     } else {
-        match optimize::partition(api, &snapshot, &sidecars, lower) {
+        match optimize::partition(
+            #[cfg(feature = "fusion-ablation")]
+            ablation,
+            api,
+            &snapshot,
+            &sidecars,
+            lower,
+        ) {
             Some(nodes) => nodes,
             None => lower(api, &snapshot, &sidecars)?,
         }
@@ -130,6 +147,12 @@ pub(crate) unsafe fn build_plan(
     {
         plan.regional = crate::regional::Schedule::build(&plan.nodes);
     }
+    #[cfg(feature = "fusion-ablation")]
+    ablation.compiled_partition(
+        plan.nodes
+            .iter()
+            .map(|n| format!("{}::{}", n.domain, n.op_type)),
+    );
     Ok(CompiledPlanBundle {
         plan,
         ctx_input_names,
@@ -452,6 +475,7 @@ fn initializer_scope(
     reason = "explicit graph snapshot and root/enclosing binding scopes"
 )]
 fn build_graph(
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
     api: &ort::OrtApi,
     snapshot: &OrtGraphSnapshot,
     sidecars: &GraphSidecars,
@@ -610,6 +634,8 @@ fn build_graph(
         for ((_, attr_name), child) in subgraphs {
             let child_sidecars = &sidecars.subgraphs[&(id, attr_name.clone())];
             let child_nodes = build_graph(
+                #[cfg(feature = "fusion-ablation")]
+                ablation,
                 api,
                 child,
                 child_sidecars,
@@ -660,6 +686,14 @@ fn build_graph(
                 .map(|dtype| (value.name.clone(), dtype.to_onnx() as u32))
         })
         .collect();
+    #[cfg(feature = "fusion-ablation")]
+    if ablation.enter(crate::fusion::Rules::MlxQdq) {
+        crate::ops::qdq::recognize(&mut nodes, &dtypes);
+        if nodes.iter().any(|n| n.qdq.is_some()) {
+            ablation.changed(crate::fusion::Rules::MlxQdq)
+        }
+    }
+    #[cfg(not(feature = "fusion-ablation"))]
     crate::ops::qdq::recognize(&mut nodes, &dtypes);
     let graph_outputs = snapshot
         .graph_output_slots
@@ -667,8 +701,21 @@ fn build_graph(
         .flatten()
         .map(|value| snapshot.values[value].name.clone())
         .collect();
+    #[cfg(feature = "fusion-ablation")]
+    if ablation.enter(crate::fusion::Rules::MlxLut4) {
+        crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
+        if nodes.iter().any(|n| n.lut4.is_some()) {
+            ablation.changed(crate::fusion::Rules::MlxLut4)
+        }
+    }
+    #[cfg(not(feature = "fusion-ablation"))]
     crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
-    crate::ops::packed::recognize(&mut nodes, &graph_outputs)?;
+    crate::ops::packed::recognize(
+        #[cfg(feature = "fusion-ablation")]
+        ablation,
+        &mut nodes,
+        &graph_outputs,
+    )?;
     Ok(nodes)
 }
 

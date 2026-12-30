@@ -292,11 +292,7 @@ impl GridSampleKernel {
                 } else {
                     let period = 2 * (size as i128);
                     let m = index.rem_euclid(period);
-                    if m < size as i128 {
-                        m
-                    } else {
-                        period - 1 - m
-                    }
+                    if m < size as i128 { m } else { period - 1 - m }
                 };
                 Some(reflected.clamp(0, max_i) as usize)
             }
@@ -1052,7 +1048,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_gates_volumetric_input_to_opset20() {
+    fn registry_accepts_planar_and_volumetric_input() {
         let registry = build_cpu_registry().unwrap();
         let node = Node::new(NodeId(0), "GridSample", vec![], vec![]);
         let input_2d = Owned::f32(&[1, 1, 1, 1], &[1.]);
@@ -1060,7 +1056,8 @@ mod tests {
         let input_3d = Owned::f32(&[1, 1, 1, 1, 1], &[1.]);
         let grid_3d = Owned::f32(&[1, 1, 1, 1, 3], &[0., 0., 0.]);
 
-        for opset in [16, 20] {
+        {
+            let opset = 29;
             let mut output = Owned::zeros_f32(&[1, 1, 1, 1]);
             registry
                 .lookup("GridSample", "", opset)
@@ -1073,17 +1070,9 @@ mod tests {
         }
 
         let mut output = Owned::zeros_f32(&[1, 1, 1, 1, 1]);
-        let err = registry
-            .lookup("GridSample", "", 16)
-            .unwrap()
-            .create(&node, &[])
-            .unwrap()
-            .execute(&[input_3d.view(), grid_3d.view()], &mut [output.view_mut()])
-            .unwrap_err();
-        assert!(err.to_string().contains("3D input requires opset 20"));
-
+        assert!(registry.lookup("GridSample", "", 16).is_none());
         registry
-            .lookup("GridSample", "", 20)
+            .lookup("GridSample", "", 29)
             .unwrap()
             .create(&node, &[])
             .unwrap()
@@ -1126,7 +1115,9 @@ mod tests {
         } else {
             (32usize, 32usize, 32usize)
         };
-        let x_data: Vec<f32> = (0..c * h * w).map(|i| ((i % 37) as f32 - 18.0) * 0.5).collect();
+        let x_data: Vec<f32> = (0..c * h * w)
+            .map(|i| ((i % 37) as f32 - 18.0) * 0.5)
+            .collect();
         let g_data: Vec<f32> = (0..h * w)
             .flat_map(|i| {
                 let ox = (i % w) as f32 / (w as f32) * 2.0 - 1.0;
@@ -1187,10 +1178,7 @@ mod tests {
         );
         let flip_grid = Owned::f32(&[1, 2, 2, 2], &[1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, -1.0]);
         kernel(20, Mode::Nearest, PaddingMode::Zeros, true)
-            .execute(
-                &[in_v, flip_grid.view()],
-                std::slice::from_mut(&mut out_v),
-            )
+            .execute(&[in_v, flip_grid.view()], std::slice::from_mut(&mut out_v))
             .unwrap();
         assert_eq!(alias, [4.0, 3.0, 2.0, 1.0]);
 

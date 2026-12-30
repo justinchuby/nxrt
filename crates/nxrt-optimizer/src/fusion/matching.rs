@@ -3,42 +3,9 @@ use crate::recognition::{capture_node, capture_value};
 use nxrt_ir::pattern::{Match, MatchBudgetScope, MatchOptions};
 use std::sync::LazyLock;
 
-pub(super) static LAYERNORM: LazyLock<RecognitionRule> = LazyLock::new(|| {
-    RecognitionRule::parse(
-        "LayerNorm",
-        "(x, power, eps, scale, bias, axes:slots[0:*], vaxes:slots[0:*]) => {
-            mean = ReduceMean(x, ...axes)
-            diff = Sub(x, mean)
-            square = Pow(diff, power)
-            variance = ReduceMean(square, ...vaxes)
-            variance_eps = Add(variance, eps) | Add(eps, variance)
-            std = Sqrt(variance_eps)
-            numerator = diff | Sub(x, mean)
-            norm = Div(numerator, std)
-            scaled = Mul(norm, scale) | Mul(scale, norm)
-            out = Add(scaled, bias) | Add(bias, scaled)
-            return out
-        }",
-        "mean",
-    )
-    .expect("built-in LayerNorm recognition must compile; fix its textual rule")
-});
-
-pub(super) static GELU: LazyLock<RecognitionRule> = LazyLock::new(|| {
-    RecognitionRule::parse(
-        "GELU",
-        "(x, inner_constant, half_constant, one) => {
-            inner = Div(x, inner_constant) | Mul(x, inner_constant) | Mul(inner_constant, x)
-            erf = Erf(inner)
-            plus_one = Add(erf, one) | Add(one, erf)
-            half = Mul(x, half_constant) | Mul(half_constant, x) | Div(x, half_constant)
-            out = Mul(half, plus_one) | Mul(plus_one, half)
-            return out
-        }",
-        "erf",
-    )
-    .expect("built-in GELU recognition must compile; fix its textual rule")
-});
+pub(super) use crate::standard_fusion::{
+    GELU_ERF_HALF_FIRST as GELU, LAYERNORM_POW_BIAS as LAYERNORM,
+};
 
 const SCALE_BODY: &str = "
     scores = MatMul(q, key)

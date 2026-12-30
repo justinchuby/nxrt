@@ -1710,7 +1710,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_cast_claims_are_capability_based_across_opsets() {
+    fn packed_cast_claims_are_capability_based_at_current_opset() {
         let provider = crate::CpuExecutionProvider::new().unwrap();
         let mut node = Node::new(NodeId(0), "Cast", vec![], vec![]);
         node.attributes
@@ -1720,7 +1720,7 @@ mod tests {
             provider
                 .supports_op(
                     &node,
-                    1,
+                    29,
                     std::slice::from_ref(&shape),
                     &[DataType::Uint8],
                     &[]
@@ -1731,7 +1731,7 @@ mod tests {
             .insert("to".into(), Attribute::Int(DataType::Int2 as i64));
         assert!(
             provider
-                .supports_op(&node, 1, &[shape], &[DataType::Uint8], &[])
+                .supports_op(&node, 29, &[shape], &[DataType::Uint8], &[])
                 .is_supported()
         );
 
@@ -1739,7 +1739,7 @@ mod tests {
             .insert("to".into(), Attribute::Int(DataType::Float8E4M3FN as i64));
         assert!(
             provider
-                .supports_op(&node, 25, &[static_shape([7])], &[DataType::Uint4], &[],)
+                .supports_op(&node, 29, &[static_shape([7])], &[DataType::Uint4], &[],)
                 .reason()
                 .is_some_and(|reason| reason.contains("does not support target dtype"))
         );
@@ -1749,7 +1749,7 @@ mod tests {
             provider
                 .supports_op(
                     &node,
-                    25,
+                    29,
                     &[static_shape([7])],
                     &[DataType::Float8E4M3FN],
                     &[],
@@ -1776,13 +1776,13 @@ mod tests {
                     &[],
                 )
                 .reason()
-                .is_some_and(|reason| reason.contains("opset 28"))
+                .is_some_and(|reason| reason.contains("opset 29"))
         );
         assert!(
             provider
                 .supports_op(
                     &cast,
-                    28,
+                    29,
                     std::slice::from_ref(&shape),
                     &[DataType::Float6E2M3],
                     &[],
@@ -1795,7 +1795,7 @@ mod tests {
             provider
                 .supports_op(
                     &cast,
-                    28,
+                    29,
                     std::slice::from_ref(&shape),
                     &[DataType::Float6E2M3],
                     &[],
@@ -1809,7 +1809,7 @@ mod tests {
             provider
                 .supports_op(
                     &cast_like,
-                    15,
+                    29,
                     &[shape.clone(), shape],
                     &[DataType::Float6E2M3, DataType::Float32],
                     &[],

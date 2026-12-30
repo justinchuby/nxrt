@@ -49,7 +49,7 @@ fn half_projection_factories_declare_and_require_their_complete_operation_lane()
                 let mut inputs = vec![a.view(), b.view()];
                 let mut node = Node::new(NodeId(0), name, vec![], vec![]);
                 let opset = if name == "MatMul" {
-                    13
+                    29
                 } else {
                     node.set_domain("com.microsoft");
                     if name == "FusedAttention" {

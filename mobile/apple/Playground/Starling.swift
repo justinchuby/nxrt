@@ -1,3 +1,4 @@
+import PlaygroundKit
 import AVFoundation
 import NXRT
 import NXRTHub
@@ -64,11 +65,10 @@ struct CaptionTiming: Sendable {
 }
 
 private struct Starling {
-  typealias Update = @MainActor @Sendable (String, CaptionTiming) -> Void
+  typealias Update = @MainActor @Sendable (String, String) -> Void
   private var timing = CaptionTiming()
   let front, encoder, decoder, joiner: Session
   let tokens: [String]
-  let outputs: [String]
   var state: [String: Tensor] = [:]
   var prediction: Tensor?
   var last: Int64 = 0
@@ -80,20 +80,13 @@ private struct Starling {
   init(_ sessions: [Session], tokens: [String]) async throws {
     (front, encoder, decoder, joiner) = (sessions[0], sessions[1], sessions[2], sessions[3])
     self.tokens = tokens
-    let signature = try await encoder.signature()
-    outputs = signature.outputs.map(\.name)
-    for port in signature.inputs where port.name != "x" {
-      guard let shape = port.shape else { throw LabError("Missing Starling cache shape. Reinstall the model.") }
-      let dims = shape.map { $0 < 0 ? 1 : $0 }
-      let size = Int(dims.reduce(1, *)) * (port.dataType == 7 ? 8 : 4)
-      state[port.name] = Tensor(dataType: port.dataType, shape: dims, bytes: Data(count: size))
-    }
+    state = try Catalog.starlingEncoder.initialState()
     prediction = try await decode(-1, 0)
   }
 
   private func decode(_ previous: Int64, _ current: Int64) async throws -> Tensor {
     let y = try Tensor(int64: [previous, current], shape: [1, 2])
-    guard let d = try await decoder.run(["y": y], outputs: ["decoder_out"])["decoder_out"] else {
+    guard let d = try await Catalog.starlingDecoder.run(decoder, ["y": y])["decoder_out"] else {
       throw LabError("Missing Starling prediction. Reinstall the model.")
     }
     return d
@@ -113,9 +106,9 @@ private struct Starling {
       pcm.removeFirst(CaptionTiming.hopSamples)
       let start = ContinuousClock.now
       let input = Tensor(window, shape: [7440])
-      let x = try await front.run(["pcm": input], outputs: ["x"])
-      let result = try await encoder.run(state.merging(x) { _, new in new }, outputs: outputs)
-      for key in state.keys { state[key] = result["new_" + key] }
+      let x = try await Catalog.starlingFeatures.run(front, ["pcm": input])
+      let result = try await Catalog.starlingEncoder.run(encoder, state.merging(x) { _, new in new })
+      for key in state.keys { state[key] = result[key] }
       guard let frames = try result["encoder_out"]?.floats(), frames.count == 8 * 512 else {
         throw LabError("Unexpected Starling encoder width. Reinstall the model.")
       }
@@ -123,7 +116,7 @@ private struct Starling {
         try Task.checkCancellation()
         let frame = Tensor(Array(frames[i..<i+512]), shape: [1, 512])
         guard let prediction else { throw LabError("Missing Starling decoder state. Start again.") }
-        let output = try await joiner.run(["encoder_out": frame, "decoder_out": prediction], outputs: ["logit"])
+        let output = try await Catalog.starlingJoiner.run(joiner, ["encoder_out": frame, "decoder_out": prediction])
         guard let scores = try output["logit"]?.floats(), scores.count == tokens.count,
               let best = scores.indices.max(by: { scores[$0] < scores[$1] }) else {
           throw LabError("Starling vocabulary mismatch. Reinstall the model.")
@@ -140,7 +133,7 @@ private struct Starling {
         }
       }
       if !flushing { timing.record(start.duration(to: .now)) }
-      if !flushing || before != text { await update(text, timing) }
+      if !flushing || before != text { await update(text, timing.summary) }
     }
   }
 
@@ -156,7 +149,7 @@ private struct Starling {
     } : nil
     var sessions: [Session] = []
     do {
-      let feature = try Speech.resource("starling_features.onnx.textproto")
+      let feature = try Speech.resource(Catalog.starlingFeatures.artifact)
       for url in [feature] + files.prefix(3) {
         try Task.checkCancellation()
         sessions.append(try await Session.load(url, maxLoadBytes: 300_000_000, admission: admission))
@@ -180,7 +173,9 @@ private struct Starling {
   }
 }
 
-struct StarlingLab: View {
+struct CaptionLab: View {
+  static let nano = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("cohere.json")), maxBytes: Downloads.ceiling)
+  private var nanoSelected: Bool { selection.files.first?.url == Self.nano?.files.first?.url }
   static let pins = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: Downloads.ceiling)
   let selection: HubSelection
   let root: URL
@@ -191,11 +186,13 @@ struct StarlingLab: View {
   @State private var text = ""
   @State private var status = ""
   @State private var metrics = ""
+  @State private var stamps = ""
+  @State private var expanded = false
 
   var body: some View {
-    Section("Continuous captions · Starling") {
+    Section(nanoSelected ? "Continuous captions · Cohere Transcribe 2 Nano" : "Continuous captions · Starling") {
       if control == nil {
-        Text("Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.").font(.footnote)
+        Text(nanoSelected ? "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)." : "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.").font(.footnote)
         Button("Stream three languages") { begin(sample: true) }
         Button("Start continuous captions") { begin(sample: false) }
       }
@@ -203,14 +200,22 @@ struct StarlingLab: View {
       if control == nil && !metrics.isEmpty {
         Text(metrics).font(.footnote).monospacedDigit().accessibilityIdentifier("captionTiming")
       }
+      if control == nil && !stamps.isEmpty {
+        Button("Word & token timestamps") { expanded.toggle() }
+        if expanded {
+          Text(stamps).monospacedDigit().textSelection(.enabled).accessibilityIdentifier("nanoTimeline")
+        }
+      }
       if control == nil && !text.isEmpty { Text(text).textSelection(.enabled).accessibilityIdentifier("captions") }
     }
-    .onChange(of: phase) { if $0 == .background { text = ""; status = ""; metrics = "" } }
+    .onChange(of: phase) { if $0 == .background { text = ""; status = ""; metrics = ""; stamps = "" } }
   }
 
   private func begin(sample: Bool) {
     start {
       text = ""
+      stamps = ""
+      expanded = false
       status = ""
       metrics = ""
       if !sample {
@@ -221,17 +226,25 @@ struct StarlingLab: View {
       control = .preparing
       defer { control = nil }
       do {
-        try await Starling.run(selection, root: root, admission: admission, sample: sample) { finish in
+        let ready: SpeechStream.Ready = { finish in
           guard !Task.isCancelled else { return }
           control = .active("Finish captions", finish)
           status = sample ? "Streaming Chinese, English and Japanese…" : "Listening…"
-        } update: { value, timing in
+        }
+        let update: Starling.Update = { value, timing in
           guard !Task.isCancelled && phase == .active else { return }
-          metrics = timing.summary
+          metrics = timing
           text = value
           if case .active(let label, let finish, _, _) = control {
             control = .active(label, finish, captions: String(value.suffix(200)), timing: metrics)
           }
+        }
+        if nanoSelected {
+          try await Cohere.run(selection, root: root, admission: admission, sample: sample, timeline: { lines in
+            if !Task.isCancelled && phase == .active { stamps = lines }
+          }, ready: ready, update: update)
+        } else {
+          try await Starling.run(selection, root: root, admission: admission, sample: sample, ready: ready, update: update)
         }
         try Task.checkCancellation()
         status = text.isEmpty ? "No speech detected" : "Captions complete"

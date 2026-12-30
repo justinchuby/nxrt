@@ -164,11 +164,8 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
 /// The weight port retains its original GGUF bytes, viewed as little-endian words.
 pub(crate) fn accepts_graph(node: &Node) -> bool {
     matches(node)
-        && Matrix::from_node(node).is_ok_and(|m| {
-            m.weights != DataType::Float32
-                && (m.n * m.row_bytes).is_multiple_of(4)
-                && m.format.is_none_or(|f| !packed_codecs::iq::needs_grid(f))
-        })
+        && Matrix::from_node(node)
+            .is_ok_and(|m| m.weights != DataType::Float32 && (m.n * m.row_bytes).is_multiple_of(4))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -652,10 +649,20 @@ pub(crate) fn emit_graph_with_gate(
         }
         let (block, _) = format.block();
         let blocks = depth / block;
+        let table = packed_codecs::iq::needs_grid(format)
+            .then(|| builder.iq_table())
+            .transpose()?;
+        let mut inputs = vec![(c"x", &activation), (c"weights", weights)];
+        inputs.extend(table.as_ref().map(|value| (c"iq_table", value)));
         if subgroup
             && matches!(
                 format,
-                Format::Q4_0 | Format::Q4K | Format::Q5K | Format::Q6K
+                Format::Q4_0
+                    | Format::Q4K
+                    | Format::Q5K
+                    | Format::Q6K
+                    | Format::Iq4Xs
+                    | Format::Iq3S
             )
             && rows <= 65535
             && builder.supports_x_workgroup(32)?
@@ -673,11 +680,11 @@ pub(crate) fn emit_graph_with_gate(
                 metal_k_projection(format, rows, columns, blocks, sg_per_wg)
             };
             // SAFETY: reads validated `[1, 1, rows, depth]` FP32 activations and exact
-            // block-aligned packed Q4_0/Q4_K/Q5_K/Q6_K weights (`columns * row_bytes`).
+            // block-aligned packed weights (`columns * row_bytes`).
             let result = unsafe {
                 builder.shader(
                     &source,
-                    &[(c"x", &activation), (c"weights", weights)],
+                    &inputs,
                     &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
                     Some([wg_threads, groups_y as u32, groups_z]),
                     Some([wg_threads, 1, 1]),
@@ -712,17 +719,9 @@ pub(crate) fn emit_graph_with_gate(
                 None,
             )
         };
-        // SAFETY: projection_shader reads validated `[1, 1, rows, depth]` activations and
-        // exact block-aligned packed GGUF weights.
-        let partial = unsafe {
-            builder.shader(
-                &source,
-                &[(c"x", &activation), (c"weights", weights)],
-                &[(c"output", out_desc)],
-                grid,
-                group,
-            )
-        }?;
+        // SAFETY: validated packed geometry and the canonical grid used by codec_dot.
+        let partial =
+            unsafe { builder.shader(&source, &inputs, &[(c"output", out_desc)], grid, group) }?;
         let result = if use_subgroup || partials == 1 {
             partial[0].clone()
         } else {
@@ -1509,6 +1508,14 @@ fn metal_k_projection(
       uint2 scale = g < 2 ? s & 63u : (extra & 15u) | ((s >> 6u) << 4u);
       uint2 bias = g < 2 ? m & 63u : (extra >> 4u) | ((m >> 6u) << 4u);
 "#;
+    // Four lanes share a 32-value IQ subscale. Each lane reads two
+    // four-element vectors sixteen positions apart. K formats use 64-value groups.
+    let width = if matches!(format, Format::Iq4Xs | Format::Iq3S) {
+        4
+    } else {
+        8
+    };
+    let iq_decode;
     let (header, decode) = match format {
         Format::Q4K => (
             scales,
@@ -1544,7 +1551,51 @@ fn metal_k_projection(
       float4 hi = float4(((b >> shift) & uchar4(15)) | ((top & uchar4(12)) << 2)) - 32.0f;
 "#,
         ),
-        _ => unreachable!("K projection requires a Q4_K, Q5_K or Q6_K bank"),
+        Format::Iq4Xs => {
+            iq_decode = format!(
+                r#"
+      const char digits[16] = {{ {} }};
+      float d = float(*reinterpret_cast<device const half*>(p));
+      int low = (p[4+g/2] >> (4*(g%2))) & 15;
+      int high = (p[2+g/4] >> (2*(g%4))) & 3;
+      float delta = d * float((low | (high << 4)) - 32);
+      uchar4 codes = *reinterpret_cast<device const uchar4*>(p+8+16*g+j);
+      float4 lo, hi;
+      #pragma unroll
+      for (int t=0;t<4;++t) {{
+        lo[t] = delta * float(digits[codes[t] & 15]);
+        hi[t] = delta * float(digits[codes[t] >> 4]);
+      }}
+"#,
+                nxrt_quantization::IQ4_NL_CODEBOOK
+                    .iter()
+                    .map(i8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            ("", iq_decode.as_str())
+        }
+        Format::Iq3S => {
+            iq_decode = format!(
+                r#"
+      float d = float(*reinterpret_cast<device const half*>(p));
+      float delta = d * float(1 + 2*((p[106+g/2] >> (4*(g%2))) & 15));
+      float4 values[2];
+      #pragma unroll
+      for (int t=0;t<2;++t) {{
+        int v = j/4 + 4*t;
+        int word = {grid} + int(p[2+8*g+v]) + (((p[66+g] >> v) & 1) << 8);
+        uchar4 mag = as_type<uchar4>(args.iq_table.Read(0,0,word/4)[word%4]);
+        uint signs = uint(p[74+4*g+v/2]) >> (4*(v%2));
+        values[t] = select(float4(mag), -float4(mag), (uint4(signs) & uint4(1,2,4,8)) != 0u) * delta;
+      }}
+      float4 lo = values[0], hi = values[1];
+"#,
+                grid = packed_codecs::iq::IQ3S
+            );
+            ("", iq_decode.as_str())
+        }
+        _ => unreachable!("unsupported tiled projection bank"),
     };
     let dot = if matches!(format, Format::Q4K | Format::Q5K) {
         r#"float4 a = xl[r], b = xh[r];
@@ -1553,6 +1604,8 @@ fn metal_k_projection(
         float sl = a.x+a.y+a.z+a.w, sh = b.x+b.y+b.z+b.w;
         acc[r][c] += d * (float(scale.x)*dl + float(scale.y)*dh)
                    - dm * (float(bias.x)*sl + float(bias.y)*sh);"#
+    } else if width == 4 {
+        "acc[r][c] += dot(lo, xl[r]) + dot(hi, xh[r]);"
     } else {
         "acc[r][c] += d * (scale.x*dot(lo, xl[r]) + scale.y*dot(hi, xh[r]));"
     };
@@ -1565,20 +1618,20 @@ MAIN_FUNCTION($0) {{
   int col = slice * 4;
   if (col >= {columns}) return;
   int row = ucl::GetGroupId<1>() * {tile};
-  int g = lane >> 3;
-  int j = (lane & 7) * 4;
+  int g = lane / {width};
+  int j = (lane % {width}) * 4;
   device const uchar* bank = reinterpret_cast<device const uchar*>(args.weights.GetHandle());
   float4 acc[{tile}];
   #pragma unroll
   for (int r=0; r<{tile}; ++r) acc[r] = float4(0.0f);
   for (int blk=0; blk<{blocks}; ++blk) {{
-    int x = blk * 64 + g * 16 + (lane & 7);
+    int x = blk * 64 + g * (2*{width}) + (lane % {width});
     float4 xl[{tile}], xh[{tile}];
     #pragma unroll
     for (int r=0; r<{tile}; ++r) {{
       int src = min(row+r, {rows}-1);
       xl[r] = args.x.Read(src, 0, x);
-      xh[r] = args.x.Read(src, 0, x+8);
+      xh[r] = args.x.Read(src, 0, x+{width});
     }}
     #pragma unroll
     for (int c=0; c<4; ++c) {{

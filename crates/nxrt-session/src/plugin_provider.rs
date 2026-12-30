@@ -399,6 +399,68 @@ impl<'a> DeviceOfferSource<'a> {
     }
 }
 
+/// Compile one program or a selected set with the same effective registration.
+/// Only a selected batch needs the repeated-Compile and stream guarantees.
+struct RegionCompiler<'a> {
+    spec: &'a NativePluginSpec,
+    library: &'a PluginLibrary,
+    cpu: &'a Arc<dyn ExecutionProvider>,
+    initializers: Option<&'a dyn InitializerResolver>,
+    model_path: Option<&'a Path>,
+}
+
+impl RegionCompiler<'_> {
+    fn compile<'g>(
+        &self,
+        graph: &'g Graph,
+        requirement: nxrt_ep_api::abi::PluginClaimRequirement,
+    ) -> nxrt_ep_api::Result<nxrt_ep_api::abi::PluginGraphCompilation<'g>> {
+        let geometry = self
+            .spec
+            .contract()
+            .resident_binding()
+            .map_or(PluginDeviceGeometry::Static, |(_, geometry)| geometry);
+        // SAFETY: the strict spec constructor certifies explicit extents.
+        unsafe {
+            PluginExecutionPlan::compile_region_with_geometry(
+                graph,
+                self.initializers,
+                self.library,
+                self.spec.registration(),
+                self.spec.device_label(),
+                self.cpu.clone(),
+                requirement,
+                geometry,
+                self.model_path,
+            )
+        }
+    }
+
+    /// SAFETY: the caller certifies repeated Compile on this registration.
+    unsafe fn compile_batch(
+        &self,
+        offers: &[StrictDeviceRegionOffer<'_>],
+        geometry: PluginDeviceGeometry,
+        stream_aware: bool,
+    ) -> nxrt_ep_api::Result<Vec<PluginCompiledKernel>> {
+        // SAFETY: repeated Compile is certified by the caller and geometry
+        // was admitted on this same registration.
+        unsafe {
+            PluginExecutionPlan::compile_strict_device_regions(
+                offers.iter().map(StrictDeviceRegionOffer::materialize),
+                self.initializers,
+                self.library,
+                self.spec.registration(),
+                self.spec.device_label(),
+                self.cpu.clone(),
+                geometry,
+                self.model_path,
+                stream_aware,
+            )
+        }
+    }
+}
+
 impl<'a> StrictDeviceRegionOffer<'a> {
     /// Rebind an admission after the selected plan has checked the original
     /// source graph, provider, ordered claim and initializer-store identity.
@@ -429,25 +491,6 @@ impl<'a> StrictDeviceRegionOffer<'a> {
         &self.admission.ports.runtime_inputs
     }
 
-    pub(crate) fn batch_stream_support(offers: &[Self]) -> nxrt_ep_api::Result<bool> {
-        let Some(first) = offers.first() else {
-            return Err(EpError::KernelFailed(
-                "a Device batch needs at least one offer; select a complete cover before compiling"
-                    .into(),
-            ));
-        };
-        if offers
-            .iter()
-            .any(|offer| offer.admission.stream_aware != first.admission.stream_aware)
-        {
-            return Err(EpError::KernelFailed(format!(
-                "provider '{}' reported conflicting stream capabilities for the same Device registration; use one stable factory configuration for all cuts",
-                first.provider.name(),
-            )));
-        }
-        Ok(first.admission.stream_aware)
-    }
-
     fn materialize(&self) -> nxrt_ep_api::Result<Cow<'_, Graph>> {
         let mut region = if self.admission.ports.whole_source {
             Cow::Borrowed(self.source)
@@ -473,12 +516,16 @@ impl<'a> StrictDeviceRegionOffer<'a> {
             .identity
             .effective_configuration(provider.ep_context_override.as_ref())?;
         let graph = self.materialize()?;
-        let compilation = provider.compile_device_region(
+        let compilation = RegionCompiler {
+            spec: &spec,
+            library: &library,
+            cpu: &provider.cpu,
+            initializers: Some(self.initializers),
+            model_path: self.admission.model_path.as_deref(),
+        }
+        .compile(
             &graph,
-            self.initializers,
-            &spec,
-            &library,
-            self.admission.model_path.as_deref(),
+            nxrt_ep_api::abi::PluginClaimRequirement::AtLeastOneNode,
         )?;
         compilation.plan().kernel(0).ok_or_else(|| {
             EpError::KernelFailed(format!(
@@ -501,9 +548,47 @@ impl<'a> StrictDeviceRegionOffer<'a> {
     pub unsafe fn compile_together(
         offers: Vec<Self>,
     ) -> nxrt_ep_api::Result<Vec<PluginCompiledKernel>> {
-        let Some(first) = offers.first() else {
+        if offers.is_empty() {
             return Ok(Vec::new());
+        }
+        // SAFETY: caller guarantees repeated compilation on this provider.
+        unsafe { DeviceBatch::new(&offers)?.compile() }
+    }
+}
+
+/// Keep the stream proof tied to the exact immutable offers until Compile.
+pub(crate) struct DeviceBatch<'s, 'a> {
+    offers: &'s [StrictDeviceRegionOffer<'a>],
+    first: &'s StrictDeviceRegionOffer<'a>,
+}
+
+impl<'s, 'a> DeviceBatch<'s, 'a> {
+    pub(crate) fn new(offers: &'s [StrictDeviceRegionOffer<'a>]) -> nxrt_ep_api::Result<Self> {
+        let Some(first) = offers.first() else {
+            return Err(EpError::KernelFailed(
+                "a Device batch needs at least one offer; select a complete cover before compiling"
+                    .into(),
+            ));
         };
+        if offers
+            .iter()
+            .any(|offer| offer.admission.stream_aware != first.admission.stream_aware)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' reported conflicting stream capabilities for the same Device registration; use one stable factory configuration for all cuts",
+                first.provider.name(),
+            )));
+        }
+        Ok(Self { offers, first })
+    }
+
+    pub(crate) fn stream_aware(&self) -> bool {
+        self.first.admission.stream_aware
+    }
+
+    /// Requires the same repeated-Compile guarantee as compile_together.
+    pub(crate) unsafe fn compile(self) -> nxrt_ep_api::Result<Vec<PluginCompiledKernel>> {
+        let Self { offers, first } = self;
         if offers.iter().any(|offer| {
             !std::ptr::eq(offer.provider, first.provider)
                 || !std::ptr::eq(offer.source, first.source)
@@ -525,23 +610,22 @@ impl<'a> StrictDeviceRegionOffer<'a> {
             .partition_remaining_nodes(&members, |_| false)?;
 
         let provider = first.provider;
-        let stream_aware = Self::batch_stream_support(&offers)?;
         let (spec, library) = provider
             .identity
             .effective_configuration(provider.ep_context_override.as_ref())?;
-        // SAFETY: the caller certifies repeated Compile on this exact provider;
-        // the provider's strict registration already certifies its geometry.
+        let compiler = RegionCompiler {
+            spec: &spec,
+            library: &library,
+            cpu: &provider.cpu,
+            initializers: Some(first.initializers),
+            model_path: first.admission.model_path.as_deref(),
+        };
+        // SAFETY: the caller certifies repeated Compile on this exact provider.
         unsafe {
-            PluginExecutionPlan::compile_strict_device_regions(
-                offers.iter().map(Self::materialize),
-                Some(first.initializers),
-                &library,
-                spec.registration(),
-                spec.device_label(),
-                provider.cpu.clone(),
+            compiler.compile_batch(
+                offers,
                 first.admission.geometry,
-                first.admission.model_path.as_deref(),
-                stream_aware,
+                first.admission.stream_aware,
             )
         }
     }
@@ -1107,45 +1191,6 @@ impl PluginExecutionProvider {
         verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref())
     }
 
-    fn compile_device_region<'g>(
-        &self,
-        graph: &'g Graph,
-        initializers: &dyn InitializerResolver,
-        spec: &NativePluginSpec,
-        library: &PluginLibrary,
-        model_path: Option<&Path>,
-    ) -> nxrt_ep_api::Result<nxrt_ep_api::abi::PluginGraphCompilation<'g>> {
-        use nxrt_ep_api::abi::PluginClaimRequirement;
-        let requirement = PluginClaimRequirement::AtLeastOneNode;
-        if spec.contract().uses_symbolic_geometry() {
-            // SAFETY: the strict registration certifies explicit extent
-            // submission for this exact plugin and configuration.
-            unsafe {
-                PluginExecutionPlan::compile_plan_with_explicit_device_extents_with_requirement(
-                    graph,
-                    Some(initializers),
-                    library,
-                    spec.registration(),
-                    spec.device_label(),
-                    self.cpu.clone(),
-                    requirement,
-                    model_path,
-                )
-            }
-        } else {
-            PluginExecutionPlan::compile_with_device_label_and_model_path(
-                graph,
-                Some(initializers),
-                library,
-                spec.registration(),
-                spec.device_label(),
-                self.cpu.clone(),
-                requirement,
-                model_path,
-            )
-        }
-    }
-
     pub(crate) fn automatic_device_offers<'a>(
         &'a self,
         graph: &'a Graph,
@@ -1189,12 +1234,16 @@ impl PluginExecutionProvider {
             WholeDeviceAdmission::PreviousDecline(reason) => {
                 Err(EpError::DeviceClaimDeclined(reason.to_owned()))
             }
-            WholeDeviceAdmission::Probe => self.compile_device_region(
+            WholeDeviceAdmission::Probe => RegionCompiler {
+                spec: &spec,
+                library: &library,
+                cpu: &self.cpu,
+                initializers: Some(initializers),
+                model_path: model_path.as_deref(),
+            }
+            .compile(
                 &projection,
-                initializers,
-                &spec,
-                &library,
-                model_path.as_deref(),
+                nxrt_ep_api::abi::PluginClaimRequirement::AtLeastOneNode,
             ),
         };
         let whole_decline = match whole_attempt {
@@ -3175,21 +3224,7 @@ impl OptimizationPass for PluginFusionPass {
             let plugin_graph = projection.as_ref();
             let mut declined = Vec::new();
             let mut exclusive_host_coverage = None;
-            let compilation = if spec.contract().uses_symbolic_geometry() {
-                // SAFETY: the unsafe strict spec constructor requires this contract.
-                unsafe {
-                    PluginExecutionPlan::compile_plan_with_explicit_device_extents_with_requirement(
-                        plugin_graph,
-                        ctx.initializer_resolver(),
-                        library,
-                        spec.registration(),
-                        spec.device_label(),
-                        self.cpu.clone(),
-                        requirement,
-                        ctx.model_path(),
-                    )
-                }
-            } else if host_plugin {
+            let compilation = if host_plugin {
                 PluginExecutionPlan::compile_selected_host_claims(
                     plugin_graph,
                     ctx.initializer_resolver(),
@@ -3238,16 +3273,9 @@ impl OptimizationPass for PluginFusionPass {
                     },
                 )
             } else {
-                PluginExecutionPlan::compile_with_device_label_and_model_path(
-                    plugin_graph,
-                    ctx.initializer_resolver(),
-                    library,
-                    spec.registration(),
-                    spec.device_label(),
-                    self.cpu.clone(),
-                    requirement,
-                    ctx.model_path(),
-                )
+                RegionCompiler {
+                    spec, library, cpu: &self.cpu, initializers: ctx.initializer_resolver(), model_path: ctx.model_path(),
+                }.compile(plugin_graph, requirement)
             }
             .map_err(|err| match err {
                 EpError::DeviceClaimDeclined(reason) => OptimizerError::ProviderDeclined {
@@ -4556,7 +4584,7 @@ pub(crate) mod domain_tests {
             Ok::<_, crate::SessionError>((session, provider))
         };
         let mut mixed = graph(2);
-        mixed.set_opset_import(String::new(), 13);
+        mixed.set_opset_import(String::new(), 29);
         let weight =
             mixed.create_named_value("staged_weight", DataType::Float32, static_shape([1]));
         mixed.set_initializer(
@@ -4881,7 +4909,7 @@ pub(crate) mod domain_tests {
         )
         .unwrap();
         let add = Node::new(NodeId(1), "Add", vec![], vec![]);
-        assert!(provider.create_node_run_state(&add, 13).unwrap().is_none());
+        assert!(provider.create_node_run_state(&add, 29).unwrap().is_none());
         let mut custom = Node::new(NodeId(2), "UnregisteredStatefulOp", vec![], vec![]);
         custom.set_domain("unknown.test");
         assert!(provider.create_node_run_state(&custom, 1).is_err());

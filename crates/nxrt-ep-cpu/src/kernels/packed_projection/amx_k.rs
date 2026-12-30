@@ -469,13 +469,13 @@ unsafe fn rows16_tiles(
 mod tests {
     use super::*;
     use crate::kernels::packed_projection::q5_k_rows8::{
-        q5_k_rows8_bytes, q5_k_rows8_scalar, repack_q5_k_rows8,
+        q5_k_rows8_baseline, q5_k_rows8_bytes, repack_q5_k_rows8,
     };
     use crate::kernels::packed_projection::q6_k_rows8::{
-        q6_k_rows8_bytes, q6_k_rows8_scalar, repack_q6_k_rows8,
+        q6_k_rows8_baseline, q6_k_rows8_bytes, repack_q6_k_rows8,
     };
     use crate::kernels::packed_projection::q8_k::{
-        QK_K, q4_k_rows8_bytes, q4_k_rows8_scalar, quantize_row, repack_q4_k_rows8,
+        QK_K, q4_k_rows8_baseline, q4_k_rows8_bytes, quantize_row, repack_q4_k_rows8,
     };
 
     /// Raw GGUF block bytes and the byte offset of each block's `d` (and
@@ -532,9 +532,9 @@ mod tests {
 
     fn scalar(format: KTile, group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
         match format {
-            KTile::Q4K => q4_k_rows8_scalar(group, activations),
-            KTile::Q5K => q5_k_rows8_scalar(group, activations),
-            KTile::Q6K => q6_k_rows8_scalar(group, activations),
+            KTile::Q4K => q4_k_rows8_baseline(group, activations),
+            KTile::Q5K => q5_k_rows8_baseline(group, activations),
+            KTile::Q6K => q6_k_rows8_baseline(group, activations),
         }
     }
 

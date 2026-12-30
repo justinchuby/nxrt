@@ -378,6 +378,8 @@ fn q8_0_dispatch_block_dots_are_bit_identical_to_scalar_at_byte_extremes() {
                 }
             }
             let scalar = q8_0_row_dot_scalar(format, 0, &weights, &activations).unwrap();
+            let baseline = q8_baseline(format, 0, &weights, [&activations[..]; 4]).unwrap();
+            assert_eq!(baseline.map(f32::to_bits), [scalar.to_bits(); 4]);
             let dispatched = q8_0_row_dot(format, 0, &weights, &activations).unwrap();
             assert_eq!(
                 scalar.to_bits(),

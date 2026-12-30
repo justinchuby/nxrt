@@ -394,6 +394,25 @@ impl RegionRouting {
             .count()
     }
 
+    // A fresh CPU worker replays source operators. Compiled offers may
+    // instead own private kernels, resources or state that cannot be cloned.
+    pub(crate) fn cpu_worker_source(&self) -> Result<crate::cpu_workers::CpuWorkerSource<'_>> {
+        if self.program.plan.partitions.iter().any(|part| {
+            !matches!(part.execution, PartitionExecution::Extracted)
+                || self.program.providers[&part.ep].device_type() != DeviceType::Cpu
+        }) {
+            return Err(SessionError::UnsupportedCpuWorkerPlan {
+                reason: "CPU workers require extracted CPU regions. Compiled offers and non-CPU providers can own private execution state".into(),
+            });
+        }
+        let build = &self.program.build;
+        Ok(crate::cpu_workers::CpuWorkerSource {
+            graph: self.graph(),
+            load_limits: build.limits,
+            execution_resources: build.execution_resources.as_ref(),
+        })
+    }
+
     pub(crate) fn weights(&self) -> &Arc<WeightStore> {
         &self.program.weights
     }

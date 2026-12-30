@@ -7,7 +7,7 @@ fn default_registry_keeps_its_native_conv() {
     use nxrt_ir::{Node, NodeId};
     let registry = nxrt_ep_cpu::kernels::build_cpu_registry().unwrap();
     let kernel = registry
-        .lookup("Conv", "", 18)
+        .lookup("Conv", "", 29)
         .unwrap()
         .create(
             &Node::new(NodeId(0), "Conv", vec![], vec![]),
@@ -324,7 +324,7 @@ mod numeric {
         let registry = nxrt_ep_cpu::kernels::build_cpu_registry().unwrap();
         let witness = &cases[0];
         let registered = registry
-            .lookup("Conv", "", 18)
+            .lookup("Conv", "", 29)
             .unwrap()
             .create(
                 &witness.node(false),

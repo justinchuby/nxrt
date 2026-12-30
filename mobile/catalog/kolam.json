@@ -4,7 +4,5 @@
   "filename": "model.onnx",
   "sha256": "3c1bfbb2baeb90bd3323a3b7456366473007198d531954347730cdfe7e4f5c36",
   "bytes": 2206160,
-  "input": "z",
-  "output": "picture",
   "license": "MIT"
 }

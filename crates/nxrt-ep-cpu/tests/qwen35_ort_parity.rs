@@ -361,7 +361,7 @@ fn linear_attention_standard_domain_matches_com_microsoft() {
     let msft_node = linear_attention_node(heads, g::LAA_SCALE);
     let mut std_node = linear_attention_node(heads, g::LAA_SCALE);
     std_node.set_domain(String::new());
-    std_node.version = Some(27);
+    std_node.version = Some(29);
 
     let msft = run_f32(&msft_node, &input_shapes, &input_data, &output_shapes);
     let std = run_f32(&std_node, &input_shapes, &input_data, &output_shapes);

@@ -411,8 +411,18 @@ fn fold_and_fuse_valid(
 /// the provider's version. The plugin must admit the complete
 /// final plan, including its boundary. A decline discards every rewrite.
 pub fn standard_for_partition<T>(
+    graph: Graph,
+    ctx: &PassContext,
+    lower: impl FnOnce(&Graph) -> Option<T>,
+) -> Result<Option<T>> {
+    standard_for_partition_with_rules(graph, ctx, std::convert::identity, lower)
+}
+
+/// Apply the EP's rule selection to its private candidate before admission.
+pub fn standard_for_partition_with_rules<T>(
     mut graph: Graph,
     ctx: &PassContext,
+    select: impl FnOnce(nxrt_optimizer::StandardOpFusion) -> nxrt_optimizer::StandardOpFusion,
     lower: impl FnOnce(&Graph) -> Option<T>,
 ) -> Result<Option<T>> {
     if graph.validate().is_err() {
@@ -421,7 +431,7 @@ pub fn standard_for_partition<T>(
     if nxrt_loader::validate_native_operators(&graph).is_err() {
         return Ok(None);
     }
-    run_folding(&mut graph, ctx, std::convert::identity)?;
+    run_folding(&mut graph, ctx, select)?;
     Ok(lower(&graph))
 }
 
@@ -523,7 +533,20 @@ fn upgrade_with(
             tracing::warn!(diagnostics = %report.diagnostics(), "retaining source ONNX opset");
             continue;
         }
-        let Some(candidate) = candidate else { continue };
+        let Some(mut candidate) = candidate else {
+            continue;
+        };
+        // An ML-only source may import an older standard revision without
+        // using it. Lowering can introduce the first standard operators.
+        // Convert them before capability checks, in the same transaction.
+        if domain == OpsetDomain::Ml
+            && !has_opset_domain_nodes(graph, OpsetDomain::Standard)
+            && has_opset_domain_nodes(&candidate, OpsetDomain::Standard)
+            && let Err(error) = onnx_std::pipeline::require_current_opset(&mut candidate)
+        {
+            tracing::warn!(%error, "retaining source ML opset");
+            continue;
+        }
         if accepts(&candidate, &report) {
             if !report.messages.is_empty() {
                 tracing::warn!(domain = domain.name(), diagnostics = %report.diagnostics(), "ONNX opset conversion succeeded with diagnostics");

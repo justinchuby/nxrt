@@ -103,7 +103,9 @@ pub fn standard_fusion_passes_with_rules(
         allow_opset_bump: config.allow_opset_bump,
         max_opset: config.max_opset,
     };
-    vec![
+    #[cfg(feature = "fusion-ablation")]
+    let policy = rules.policy().clone();
+    let passes: Vec<Box<dyn OptimizationPass>> = vec![
         Box::new(GroupedMatMulTransposeFusion),
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
@@ -112,7 +114,14 @@ pub fn standard_fusion_passes_with_rules(
         Box::new(rules),
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
-    ]
+    ];
+    #[cfg(feature = "fusion-ablation")]
+    let passes = {
+        let mut list = passes;
+        policy.register(&mut list);
+        list
+    };
+    passes
 }
 
 /// Fold constants, then remove unreachable nodes. Providers can use this

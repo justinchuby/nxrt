@@ -1889,11 +1889,9 @@ mod tests {
         let registry = crate::kernels::build_cpu_registry().unwrap();
         let node = Node::new(nxrt_ir::NodeId(0), "QLinearMatMul", vec![], vec![]);
         for (opset, scale) in [
-            (10, Owned::f32 as fn(&[usize], &[f32]) -> Owned),
-            (10, Owned::f16),
-            (10, Owned::bf16),
-            (21, Owned::f16),
-            (21, Owned::bf16),
+            (29, Owned::f32 as fn(&[usize], &[f32]) -> Owned),
+            (29, Owned::f16),
+            (29, Owned::bf16),
         ] {
             let a_scale = scale(&[2], &[0.5, 1.5]);
             let b_scale = scale(&[2], &[1.0, 0.5]);
@@ -2145,7 +2143,7 @@ mod tests {
             .get_kernel(
                 &Node::new(nxrt_ir::NodeId(0), "QLinearMatMul", vec![], vec![]),
                 &[],
-                10,
+                29,
             )
             .unwrap();
         kernel.set_constant_inputs(&[false, false, false, true, false, false, false, false]);

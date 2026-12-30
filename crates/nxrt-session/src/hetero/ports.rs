@@ -113,18 +113,14 @@ impl RegionInput {
     }
 }
 
-pub(super) fn resident_device_stream_requirement(graph: &Graph, value: ValueId) -> String {
-    let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
-    format!(
-        "Device input #{} ('{name}') requires a resident Device value. Select a stream-aware registration",
-        value.0,
-    )
-}
-
-pub(super) fn synchronous_device_cut_resident_input(
+pub(super) fn device_stream_refusal(
+    batch: &DeviceBatch<'_, '_>,
     plan: &HeterogeneousPlan,
     graph: &Graph,
-) -> Result<Option<ValueId>> {
+) -> Result<Option<String>> {
+    if batch.stream_aware() {
+        return Ok(None);
+    }
     let mut slots = RegionSlots::default();
     let transfers = plan.resolve_transfers(graph)?;
     // Host consumers cannot reserve an upload on the Device slot.
@@ -143,7 +139,11 @@ pub(super) fn synchronous_device_cut_resident_input(
                 subgraph_value_name(value),
             )?;
             if matches!(input.source, InputSource::Resident(_)) {
-                return Ok(Some(value));
+                let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
+                return Ok(Some(format!(
+                    "Device input #{} ('{name}') requires a resident Device value. Select a stream-aware registration",
+                    value.0
+                )));
             }
         }
     }

@@ -17,6 +17,7 @@ impl Device {
             inputs: Vec::new(),
             reshapes: std::collections::HashMap::new(),
             half_rowmajor: std::collections::HashMap::new(),
+            iq_table: None,
             poisoned: false,
         })
     }
@@ -158,13 +159,14 @@ pub(crate) struct Builder {
     reshapes: std::collections::HashMap<(ffi::NxrtDriftValue, [i32; 4]), ffi::NxrtDriftValue>,
     half_rowmajor:
         std::collections::HashMap<(ffi::NxrtDriftValue, [i32; 4], nxrt_ir::DataType), Value>,
+    iq_table: Option<Value>,
     poisoned: bool,
 }
 
 impl Builder {
     #[cfg(feature = "fusion-ablation")]
-    pub(super) fn ablation(&self) -> nxrt_optimizer::ablation::Ablation {
-        self.device.api().ablation
+    pub(super) fn ablation(&self) -> &nxrt_optimizer::ablation::Ablation {
+        &self.device.api().ablation
     }
 
     pub(crate) fn supports_shader(&self) -> bool {
@@ -321,6 +323,19 @@ MAIN_FUNCTION($0) {{
         })?;
         self.inputs.push(tensor);
         Ok(self.value(id, tensor))
+    }
+
+    /// All grid-based projections in this executable read the same dictionary.
+    pub(crate) fn iq_table(&mut self) -> Result<Value> {
+        if let Some(value) = &self.iq_table {
+            return Ok(value.clone());
+        }
+        let words = crate::packed_codecs::iq::table_words();
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        let tensor = Tensor::new([1, 1, 1, words.len() as i32], Scalar::I32)?;
+        let value = self.constant(tensor, &bytes)?;
+        self.iq_table = Some(value.clone());
+        Ok(value)
     }
 
     pub(crate) fn constant(&mut self, tensor: Tensor, data: &[u8]) -> Result<Value> {

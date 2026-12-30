@@ -8,6 +8,7 @@ dated performance evidence.
 
 | If you want | Read |
 |---|---|
+| How providers share fusion rules and expose optional diagnostics | [Fusion target architecture](architecture/FUSION.md) |
 | What the project is and how it is put together | [`architecture/DESIGN.md`](architecture/DESIGN.md) |
 | Why crates are separate, and which components are not integrated | [`architecture/CRATE_BOUNDARIES.md`](architecture/CRATE_BOUNDARIES.md) |
 | How to pass, branch and save model state | [Stateful inference quickstart](STATEFUL_INFERENCE.md) |

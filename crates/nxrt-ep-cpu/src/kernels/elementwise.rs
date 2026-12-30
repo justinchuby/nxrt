@@ -2319,7 +2319,7 @@ mod tests {
             );
         }
         native
-            .get_kernel(&node, &concrete, 28)
+            .get_kernel(&node, &concrete, 29)
             .unwrap()
             .execute(&inputs, &mut [out.view_mut()])
             .unwrap();

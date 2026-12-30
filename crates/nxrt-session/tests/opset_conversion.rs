@@ -109,7 +109,11 @@ impl nxrt_ep_api::ExecutionProvider for ReluVersionProvider {
                 );
             }
         }
-        self.cpu.supports_op(node, opset, shapes, dtypes, layouts)
+        // This mock implements legacy source semantics independently of
+        // Native CPU's current-only dispatch contract.
+        nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin()
+            .unwrap()
+            .supports_op(node, opset, shapes, dtypes, layouts)
     }
     fn get_kernel(
         &self,
@@ -120,7 +124,7 @@ impl nxrt_ep_api::ExecutionProvider for ReluVersionProvider {
         if node.op_type == "Relu" {
             self.compiled.lock().unwrap().push(opset);
         }
-        self.cpu.get_kernel(node, shapes, opset)
+        nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin()?.get_kernel(node, shapes, opset)
     }
     fn allocate(
         &self,

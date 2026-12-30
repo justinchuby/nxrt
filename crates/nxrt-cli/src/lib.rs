@@ -3,6 +3,7 @@
 //! Subcommands:
 //! - `serve`    — start the OpenAI-compatible HTTP server
 //! - `generate` — one-shot text generation; image and speech generation use the server APIs
+//! - `pack`     — package a workflow for distribution
 //! - `show`     — inspect a model's resolved files and metadata
 //! - `list`     — list model directories under a models directory
 //! - `version`  — print version and built-in Native execution providers
@@ -90,9 +91,16 @@ enum Commands {
     /// Generate text from a single prompt and exit.
     Generate(Box<GenerateArgs>),
     /// Import a PT2 archive, GGUF decoder, Transformers checkpoint or Diffusers pipeline into ONNX.
-    Import(import::ImportArgs),
+    Import(Box<import::ImportArgs>),
     /// Show a model's resolved files and metadata.
     Show(ShowArgs),
+    /// Pack all regular files in a dedicated workflow directory or imported portable variant.
+    Pack {
+        source: PathBuf,
+        /// New .nxrtpackage file. Existing files are never overwritten.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// List model directories under a models directory.
     #[command(alias = "ls")]
     List(ListArgs),
@@ -439,6 +447,13 @@ struct TranscribeArgs {
     #[arg(long)]
     language: Option<String>,
 
+    /// Package-defined rendering mode for paired speech, e.g. clean or verbatim.
+    #[arg(long)]
+    transcript_mode: Option<String>,
+    /// Emit timed words or tokenizer pieces for paired speech.
+    #[arg(long)]
+    word_timestamps: bool,
+
     /// Optional prior transcript/context, when the model declares prompt conditioning.
     #[arg(long)]
     prompt: Option<String>,
@@ -685,6 +700,11 @@ fn run_command(args: Vec<String>) -> anyhow::Result<()> {
         Commands::Generate(generate_args) => generate(*generate_args, &profiling),
         Commands::Transcribe(transcribe_args) => transcribe(*transcribe_args, &profiling),
         Commands::Import(args) => args.run().map_err(anyhow::Error::msg),
+        Commands::Pack { source, output } => {
+            nxrt_model_io::pack_directory(&source, &output)?;
+            println!("Wrote {}", output.display());
+            Ok(())
+        }
         Commands::Show(show_args) => show(&show_args.model, show_args.workflow.as_deref()),
         Commands::List(list_args) => list(&list_args.models_dir),
         Commands::Version => {

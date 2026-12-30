@@ -348,7 +348,7 @@ fn governed_publication_stage_reuses_one_owner_and_refunds_exact_bytes() {
             .get_kernel(
                 &Node::new(nxrt_ir::NodeId(0), "QLinearMatMul", vec![], vec![]),
                 &[],
-                10,
+                29,
             )
             .unwrap();
         let data = fixture();

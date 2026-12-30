@@ -52,7 +52,7 @@ fn strided_qlinear_output_uses_the_existing_operation_workspace() {
                 .get_kernel(
                     &Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]),
                     &[],
-                    10,
+                    29,
                 )
                 .unwrap();
             let mut bytes = [0xa5; OUTPUT_BYTES * 2 + 1];
@@ -94,7 +94,7 @@ fn broadcast_b_alias_is_preserved_until_all_batches_complete() {
         .get_kernel(
             &Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]),
             &[],
-            10,
+            29,
         )
         .unwrap();
     let mut backing = [0xa5u8; 16];

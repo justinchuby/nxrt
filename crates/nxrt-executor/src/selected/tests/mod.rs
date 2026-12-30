@@ -1195,7 +1195,7 @@ fn listed_region_outputs(
     let region = lanes.activate(regions, 0)?;
     // SAFETY: test fixtures own all buffers through synchronous completion.
     RegionOutputs::bound(count, |outputs| unsafe {
-        region.run(feeds, loans, bindings, regional, buffers, outputs)
+        region.run(feeds, &[], loans, bindings, regional, buffers, outputs)
     })
 }
 
@@ -1230,7 +1230,7 @@ fn routed_strings_leave_numeric_outputs_bound_and_reject_incomplete_plans() {
         let region = lanes.activate(&mut regions, 0).unwrap();
         // SAFETY: no interior buffers are borrowed.
         RegionOutputs::routed(COUNT, slots, |outputs| unsafe {
-            region.run(&feeds, &[], ports, &mut [], &mut [], outputs)
+            region.run(&feeds, &[], &[], ports, &mut [], &mut [], outputs)
         })
     };
     let slots = [1, COUNT - 1];
@@ -1296,7 +1296,7 @@ fn check_routed_allocations(with_text: bool) {
             let region = lanes.activate(&mut regions, 0).unwrap();
             // SAFETY: no interior buffer is borrowed.
             let submit = |outputs: RegionOutputs<'_>| unsafe {
-                region.run(feeds, &[], &mut ports, &mut [], &mut [], outputs)
+                region.run(feeds, &[], &[], &mut ports, &mut [], &mut [], outputs)
             };
             if publish {
                 let outputs = RegionOutputs::bound(COUNT, submit).unwrap();
@@ -1407,7 +1407,15 @@ fn bound_region_checks_destinations_before_launch_and_waits_for_validation() {
         let region = lanes.activate(&mut regions, 0).unwrap();
         // SAFETY: no interior buffer is borrowed.
         RegionOutputs::routed(count, &[], |outputs| unsafe {
-            region.run(&[], &[], &mut ports[..supplied], &mut [], &mut [], outputs)
+            region.run(
+                &[],
+                &[],
+                &[],
+                &mut ports[..supplied],
+                &mut [],
+                &mut [],
+                outputs,
+            )
         })
     };
     assert!(run(2, 2).unwrap_err().to_string().contains("output count"));
@@ -3021,7 +3029,7 @@ fn identity_capture_body() -> Graph {
 /// buffer away, so the later capture would read freed memory.
 fn inplace_capture_if_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let cond = graph.create_named_value("cond", DataType::Bool, static_shape([1]));
@@ -6901,6 +6909,7 @@ fn decomposed_kv_growth_cone_with_position_ids() -> (Graph, NodeId, NodeId, Valu
 #[test]
 fn capacity_append_final_coverage_checks_the_lowered_graph() {
     let (mut graph, key, value, _) = decomposed_kv_growth_cone_with_position_ids();
+    graph.set_opset_import("", 29);
     for name in ["current_key", "current_value", "q"] {
         let id = graph
             .values()

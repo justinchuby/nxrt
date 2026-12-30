@@ -172,6 +172,16 @@ mod tests {
                 .unwrap();
         };
         write(2.);
+        // Third member starts at 12 KiB. A loader that hands this exact offset
+        // to mmap without rounding down fails on 16 KiB hosts.
+        let archive = PackageArchive::open(File::open(&path).unwrap(), Limits::default()).unwrap();
+        let start = archive
+            .stored_range_unverified_full("v/weights.bin")
+            .unwrap()
+            .start;
+        assert_eq!(start % 4096, 0);
+        assert_ne!(start % 16384, 0);
+        drop(archive);
         let (mut scope, model) = default_graph(&path, &limits).unwrap();
         std::fs::rename(&path, dir.path().join("old")).unwrap();
         write(9.);
@@ -182,8 +192,16 @@ mod tests {
                 .external_initializer_tensors,
             1
         );
-        let (_, weights) = scope.executable(&model, &[], &limits).unwrap();
+        let (graph, weights) = scope.executable(&model, &[], &limits).unwrap();
         drop(scope);
+        let weight = graph.initializers().values().next().unwrap();
+        let mapping = weights.retained_external_mappings().next().unwrap();
+        let data = weights.bytes(weight).unwrap();
+        assert!(std::ptr::eq(data, mapping.bytes()));
+        assert_eq!(
+            weights.external_mmap_provenance(weight),
+            Some((mapping.identity(), 0, 4))
+        );
         assert_eq!(
             weights.retained_external_mappings().next().unwrap().bytes(),
             2f32.to_le_bytes()

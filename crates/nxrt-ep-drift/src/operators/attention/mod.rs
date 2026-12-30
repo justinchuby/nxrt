@@ -173,9 +173,6 @@ impl AttentionSpec {
             EpError::KernelFailed("ML Drift whole-graph Attention needs concrete Q/K/V, an optional FP32 bias and paired cache inputs".into())
         };
         let geometry = self.geometry(shapes).ok_or_else(fail)?;
-        if self.external_cache {
-            return Err(fail());
-        }
         let [
             batch,
             qh,
@@ -206,6 +203,43 @@ impl AttentionSpec {
                     builder.reshape(port(slot)?, [1, batch * heads, sequence, channels])
                 }
             };
+        // ONNX lengths are bounded by the physical K extent, which fits i32.
+        // The graph carries INT64 as pairs of words. For one lane the score
+        // shader already reads only the low word of the first pair.
+        let lengths = if self.external_cache {
+            let words = port(6)?;
+            if batch == 1 {
+                Some(words.clone())
+            } else {
+                use crate::drift::builder::{Scalar, Tensor};
+                let count = batch.checked_mul(2).ok_or_else(fail)?;
+                let pairs = builder.reshape(words, [1, 1, 1, count])?;
+                let source = r#"
+MAIN_FUNCTION($0) {
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  int4 lo = args.pairs.Read(0,0,2*slice);
+  int4 hi = args.pairs.Read(0,0,min(2*slice+1,args.pairs.Slices()-1));
+  args.output.Write(int4(lo.x,lo.z,hi.x,hi.z),0,0,slice);
+}
+"#;
+                // SAFETY: two words per batch element, with the last packed read clamped.
+                Some(
+                    unsafe {
+                        builder.shader(
+                            source,
+                            &[(c"pairs", &pairs)],
+                            &[(c"output", Tensor::new([1, 1, 1, batch], Scalar::I32)?)],
+                            None,
+                            None,
+                        )
+                    }?[0]
+                        .clone(),
+                )
+            }
+        } else {
+            None
+        };
         let query = bind(builder, 0, qh, queries, depth)?;
         let mut key = if flat_key.is_some() {
             port(1)?.clone()
@@ -292,7 +326,8 @@ impl AttentionSpec {
         } else {
             1_048_576
         };
-        let fuse_scores = metal_subgroup
+        let fuse_scores = lengths.is_none()
+            && metal_subgroup
             && batch == 1
             && queries == 1
             && past == 0
@@ -309,7 +344,8 @@ impl AttentionSpec {
             && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
             && builder.supports_x_workgroup(workspace)?;
         let total_keys = keys + past;
-        let flash_prefill = metal_subgroup
+        let flash_prefill = lengths.is_none()
+            && metal_subgroup
             && batch == 1
             && queries >= 4
             && window <= 0
@@ -381,7 +417,8 @@ impl AttentionSpec {
                     value_layout,
                 )?
             }
-        } else if metal_subgroup
+        } else if lengths.is_none()
+            && metal_subgroup
             && batch > 1
             && mask.is_none()
             && right.is_none()
@@ -436,7 +473,7 @@ impl AttentionSpec {
                 key.clone(),
                 lowering::ScoreOptions {
                     query_heads: qh,
-                    lengths: None,
+                    lengths,
                     mask,
                     right,
                     causal_offset: past,

@@ -492,7 +492,7 @@ impl std::fmt::Debug for CudaExecutionProvider {
 impl CudaExecutionProvider {
     #[cfg(feature = "fusion-ablation")]
     pub fn with_ablation(mut self, policy: nxrt_optimizer::ablation::Ablation) -> Self {
-        self.ablation = policy;
+        self.ablation = policy.with_registry(crate::fusion::Rules::RULES);
         self
     }
 

@@ -1082,7 +1082,7 @@ impl PluginExecutionPlan {
         requirement: PluginClaimRequirement,
         model_path: Option<&Path>,
     ) -> Result<PluginGraphCompilation<'graph>> {
-        let (claims, plan) = Self::compile_checked(
+        Self::compile_checked(
             graph,
             initializer_resolver,
             library,
@@ -1093,12 +1093,7 @@ impl PluginExecutionPlan {
             PluginDeviceGeometry::Static,
             model_path,
             None,
-        )?;
-        Ok(PluginGraphCompilation {
-            source: graph,
-            claims,
-            plan,
-        })
+        )
     }
 
     /// Select from all validated Host offers before output sizing and `Compile`.
@@ -1124,7 +1119,7 @@ impl PluginExecutionPlan {
                 "claim selection requires a Host plugin graph; use the complete-claim API for a tensor body or Device invocation".into(),
             ));
         }
-        let (claims, plan) = Self::compile_checked(
+        Self::compile_checked(
             graph,
             initializer_resolver,
             library,
@@ -1135,12 +1130,7 @@ impl PluginExecutionPlan {
             PluginDeviceGeometry::Static,
             model_path,
             Some(select),
-        )?;
-        Ok(PluginGraphCompilation {
-            source: graph,
-            claims,
-            plan,
-        })
+        )
     }
 
     /// Compile one complete trusted Device partition whose ranked boundary
@@ -1192,7 +1182,7 @@ impl PluginExecutionPlan {
         host_provider: Arc<dyn ExecutionProvider>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         unsafe {
-            Self::compile_plan_with_explicit_device_extents_with_requirement(
+            Self::compile_region_with_geometry(
                 graph,
                 initializer_resolver,
                 library,
@@ -1200,15 +1190,20 @@ impl PluginExecutionPlan {
                 device_label,
                 host_provider,
                 PluginClaimRequirement::AtLeastOneNode,
+                PluginDeviceGeometry::Symbolic,
                 None,
             )
             .map(PluginGraphCompilation::into_parts)
         }
     }
 
+    /// Compile one region with the geometry admitted by the registration.
+    ///
+    /// # Safety
+    /// Symbolic geometry requires the contract of [`Self::compile_with_explicit_device_extents`].
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn compile_plan_with_explicit_device_extents_with_requirement<'graph>(
+    pub unsafe fn compile_region_with_geometry<'graph>(
         graph: &'graph Graph,
         initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
         library: &PluginLibrary,
@@ -1216,9 +1211,10 @@ impl PluginExecutionPlan {
         device_label: impl Into<String>,
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
+        geometry: PluginDeviceGeometry,
         model_path: Option<&Path>,
     ) -> Result<PluginGraphCompilation<'graph>> {
-        let (claims, plan) = Self::compile_checked(
+        Self::compile_checked(
             graph,
             initializer_resolver,
             library,
@@ -1226,15 +1222,10 @@ impl PluginExecutionPlan {
             device_label.into(),
             host_provider,
             requirement,
-            PluginDeviceGeometry::Symbolic,
+            geometry,
             model_path,
             None,
-        )?;
-        Ok(PluginGraphCompilation {
-            source: graph,
-            claims,
-            plan,
-        })
+        )
     }
 
     /// Compile one complete tensor body without CPU fallback or splitting the
@@ -1259,7 +1250,8 @@ impl PluginExecutionPlan {
             PluginDeviceGeometry::Static,
             None,
             None,
-        )?;
+        )?
+        .into_parts();
         let kernel = plan.kernel(0).ok_or_else(|| EpError::KernelFailed(
             "complete plugin tensor body has no compiled kernel; rebuild the plugin's compile callbacks".into()
         ))?;
@@ -1267,8 +1259,8 @@ impl PluginExecutionPlan {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compile_checked(
-        graph: &Graph,
+    fn compile_checked<'g>(
+        graph: &'g Graph,
         initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
         library: &PluginLibrary,
         registration_name: Option<&CStr>,
@@ -1278,7 +1270,7 @@ impl PluginExecutionPlan {
         geometry: PluginDeviceGeometry,
         model_path: Option<&Path>,
         select_host_claims: Option<&mut HostClaimSelector<'_>>,
-    ) -> Result<(Vec<SubgraphClaim>, Self)> {
+    ) -> Result<PluginGraphCompilation<'g>> {
         Self::validate_host_provider(library, host_provider.as_ref())?;
         if geometry == PluginDeviceGeometry::Symbolic
             && library.contract.resident_binding().is_none()
@@ -1299,13 +1291,18 @@ impl PluginExecutionPlan {
             select_host_claims,
             0,
         )?;
-        Self::publish_compile(
+        let (claims, plan) = Self::publish_compile(
             Arc::new(runtime),
             pending,
             host_provider,
             Arc::from(device_label),
             0,
-        )
+        )?;
+        Ok(PluginGraphCompilation {
+            source: graph,
+            claims,
+            plan,
+        })
     }
 
     fn validate_host_provider(

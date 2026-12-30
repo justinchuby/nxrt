@@ -53,7 +53,7 @@ internal class Decision(context: Context) {
                 val rows = Session.open(model.open(root).absolutePath, maxLoadBytes = 32_000_000, admission = host).use { session ->
                     pairs.map { inputs ->
                         ensureActive()
-                        val output = session.run(inputs, listOf("logits")).getValue("logits")
+                        val output = Catalog.mnli.run(session, inputs).getValue("logits")
                         val row = output.toFloatArray()
                         require(output.shape.contentEquals(longArrayOf(1, 3)) && row.size == 3 && row.all { it.isFinite() }) {
                             "Expected three finite MobileBERT logits. Reinstall the catalog model."

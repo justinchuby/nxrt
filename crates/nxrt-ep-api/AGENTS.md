@@ -23,3 +23,10 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - EP contract layer; depends downward only on `nxrt-ir`, `nxrt-memory-api`, and foundation crates. Must never depend on `nxrt-session`, concrete EPs, or `onnx-genai-*`.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Keep fusion diagnostics a separately discoverable, optional contract. Keep the
+base `ExecutionProvider` trait usable without it. Third-party providers can
+use their own compiler. Ordinary execution must work without optimizer
+types, a fusion registry, observers or diagnostic callbacks.

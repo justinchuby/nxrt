@@ -31,10 +31,10 @@ mod moonshine_streaming;
 pub use cohere_asr_v2::{
     ImportedCohereAsrV2Boundary, import_cohere_asr_v2_alignment_encoder_checkpoint,
     import_cohere_asr_v2_attention_checkpoint, import_cohere_asr_v2_boundary_checkpoint,
-    import_cohere_asr_v2_convolution_checkpoint, import_cohere_asr_v2_cross_attention_checkpoint,
-    import_cohere_asr_v2_decoder_checkpoint, import_cohere_asr_v2_encoder_checkpoint,
-    import_cohere_asr_v2_projected_encoder_checkpoint, import_cohere_asr_v2_subsampler_checkpoint,
-    import_cohere_asr_v2_timestamp_encoder_checkpoint,
+    import_cohere_asr_v2_checkpoint, import_cohere_asr_v2_convolution_checkpoint,
+    import_cohere_asr_v2_cross_attention_checkpoint, import_cohere_asr_v2_decoder_checkpoint,
+    import_cohere_asr_v2_encoder_checkpoint, import_cohere_asr_v2_projected_encoder_checkpoint,
+    import_cohere_asr_v2_subsampler_checkpoint, import_cohere_asr_v2_timestamp_encoder_checkpoint,
 };
 mod fun_asr_nano_encoder;
 mod mel_subsampling;
@@ -497,7 +497,12 @@ pub struct ImportedCheckpoint {
 }
 
 /// A source-bound graph and optional workflow, ready for the shared package writer.
-pub struct CheckpointExport {
+pub enum CheckpointExport {
+    Single(Box<SingleGraphExport>),
+    Assembly(Box<nxrt_mobius::assembly::ModelArtifact<WeightStore>>),
+}
+
+pub struct SingleGraphExport {
     pub graph: nxrt_ir::Graph,
     pub weights: Arc<WeightStore>,
     pub metadata: Option<nxrt_metadata::InferenceMetadata>,
@@ -538,11 +543,11 @@ pub fn import_for_export(
         .artifact()
         .map(|name| decoder_export_metadata(directory, &imported.model, name))
         .transpose()?;
-    Ok(CheckpointExport {
+    Ok(CheckpointExport::Single(Box::new(SingleGraphExport {
         graph: imported.model.graph,
         weights: imported.weights,
         metadata,
-    })
+    })))
 }
 
 /// Bind an imported decoder to an ONNX workflow using the checkpoint's actual

@@ -3570,7 +3570,7 @@ mod tests {
             .insert("equation".into(), Attribute::String(b"ij->i".to_vec()));
         let kernels = providers
             .each_ref()
-            .map(|provider| provider.get_kernel(&node, &[vec![2, 3]], 12).unwrap());
+            .map(|provider| provider.get_kernel(&node, &[vec![2, 3]], 29).unwrap());
         let first = kernels[0]
             .workspace_requirement(
                 &[TensorMetadata::new(DataType::Float64, &[2, 3], true)],
@@ -3670,7 +3670,7 @@ mod tests {
         node.attributes
             .insert("equation".into(), Attribute::String(b"ik,jk->ij".to_vec()));
         let mut first = provider
-            .get_kernel(&node, &[vec![2, 3], vec![2, 3]], 12)
+            .get_kernel(&node, &[vec![2, 3], vec![2, 3]], 29)
             .unwrap();
         first.set_constant_inputs(&[false, true]);
         let b = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
@@ -3689,7 +3689,7 @@ mod tests {
             "the lowered strided constant must own a real Host grant"
         );
         let mut peer = provider
-            .get_kernel(&node, &[vec![4, 3], vec![2, 3]], 12)
+            .get_kernel(&node, &[vec![4, 3], vec![2, 3]], 29)
             .unwrap();
         peer.set_constant_inputs(&[false, true]);
         assert!(
@@ -3756,7 +3756,7 @@ mod tests {
         node.attributes
             .insert("equation".into(), Attribute::String(b"ik,jk->ij".to_vec()));
         let mut kernel = provider
-            .get_kernel(&node, &[vec![2, 3], vec![2, 3]], 12)
+            .get_kernel(&node, &[vec![2, 3], vec![2, 3]], 29)
             .unwrap();
         kernel.set_constant_inputs(&[false, true]);
         let a = Owned::f32(&[2, 3], &[1.; 6]);
@@ -3821,7 +3821,7 @@ mod tests {
             Attribute::String(b"abxy,cdxy->dcab".to_vec()),
         );
         let shapes = [vec![2, 2, 3, 3], vec![2, 2, 3, 3]];
-        let mut kernel = provider.get_kernel(&node, &shapes, 12).unwrap();
+        let mut kernel = provider.get_kernel(&node, &shapes, 29).unwrap();
         kernel.set_constant_inputs(&[false, true]);
         let a = Owned::f32(&shapes[0], &[1.; 36]);
         let b = Owned::f32(&shapes[1], &[1.; 36]);
@@ -3870,7 +3870,7 @@ mod tests {
             .insert("equation".into(), Attribute::String(b"ik,jk->ij".to_vec()));
         for dtype in [DataType::Float16, DataType::Float32] {
             let mut kernel = provider
-                .get_kernel(&node, &[vec![0, 3], vec![2, 3]], 12)
+                .get_kernel(&node, &[vec![0, 3], vec![2, 3]], 29)
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let a = Owned::zeros(dtype, &[0, 3]);
@@ -4484,7 +4484,7 @@ mod tests {
         output_shape: &[usize],
     ) -> FrozenGraph {
         let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 24);
+        graph.set_opset_import(String::new(), 29);
         let left = graph.create_named_value("A", dtype, static_shape([2, 3]));
         let right = graph.create_named_value("B", dtype, static_shape([3, 2]));
         let output =
@@ -4518,7 +4518,7 @@ mod tests {
             let frozen = einsum_graph(dtype);
             let view = frozen.view();
             let node_index = view.nodes().next().expect("one Einsum node");
-            let support = provider.supports_node(&view, node_index, 24);
+            let support = provider.supports_node(&view, node_index, 29);
             assert!(
                 support.is_supported(),
                 "{dtype:?} Einsum must be reachable through normal provider placement: {support:?}"
@@ -4532,7 +4532,7 @@ mod tests {
                 "{dtype:?} Einsum must produce one non-vacuous provider capability"
             );
             let kernel = provider
-                .get_kernel(view.node(node_index), &[vec![2, 3], vec![3, 2]], 24)
+                .get_kernel(view.node(node_index), &[vec![2, 3], vec![3, 2]], 29)
                 .unwrap();
             let (left, right) = match dtype {
                 DataType::Float32 => (
@@ -4560,7 +4560,7 @@ mod tests {
         let frozen = einsum_graph(DataType::BFloat16);
         let view = frozen.view();
         let node_index = view.nodes().next().expect("one Einsum node");
-        let support = provider.supports_node(&view, node_index, 24);
+        let support = provider.supports_node(&view, node_index, 29);
         assert!(
             support.is_supported(),
             "BFloat16 must use the native executable-dtype policy: {support:?}"
@@ -4581,7 +4581,7 @@ mod tests {
         let frozen = einsum_graph_with_equation(DataType::Float32, "Za,aB", &[2, 2]);
         let view = frozen.view();
         let node_index = view.nodes().next().expect("one Einsum node");
-        let support = provider.supports_node(&view, node_index, 24);
+        let support = provider.supports_node(&view, node_index, 29);
         assert!(
             support.is_supported(),
             "mixed-case Einsum must be claimable: {support:?}"
@@ -4594,7 +4594,7 @@ mod tests {
             1
         );
         let kernel = provider
-            .get_kernel(view.node(node_index), &[vec![2, 3], vec![3, 2]], 24)
+            .get_kernel(view.node(node_index), &[vec![2, 3], vec![3, 2]], 29)
             .unwrap();
         let left = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
         let right = Owned::f32(&[3, 2], &[1., 0., 0., 1., 1., 0.]);
@@ -4627,7 +4627,7 @@ mod tests {
         let provider = crate::CpuExecutionProvider::new().unwrap();
         let support = provider.supports_op(
             &node,
-            12,
+            29,
             &shapes,
             &dtypes,
             &[
@@ -4638,7 +4638,7 @@ mod tests {
         );
         assert!(support.is_supported(), "{:?}", support.reason());
         let contraction = provider
-            .get_kernel(&node, &[vec![2, 3], vec![3, 2], vec![2, 2]], 12)
+            .get_kernel(&node, &[vec![2, 3], vec![3, 2], vec![2, 2]], 29)
             .expect("general contraction compiles");
         let a = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
         let b = Owned::f32(&[3, 2], &[1., 0., 0., 1., 1., 1.]);

@@ -54,12 +54,14 @@ impl SplitRotary {
         dtype: DataType,
     ) -> Result<ProjectionValues> {
         let (cos, sin) = self.rotary.phases(op, positions)?;
-        let mut phase = |x| {
-            let x = round_source(op, x, dtype)?;
-            op.onnx("Unsqueeze", &[(&x).into(), Input::Ints(&[2])], &[])
+        let mut phase = |x: Value| {
+            op.memo_value(&x, format!("rotary/round/{dtype:?}").into_bytes(), |op| {
+                round_source(op, x.clone(), dtype)
+            })
         };
         let cos = phase(cos)?;
         let sin = phase(sin)?;
+        let (cos, sin) = op.rotary_head_views(&cos, &sin)?;
         let mut rotate = |x: Value| {
             let x = op.cast(&x, DataType::Float32)?;
             let slice = |op: &mut OpBuilder<'_>, start, end| {

@@ -5,9 +5,8 @@
 //! in `f32`; callers perform one final narrowing step to the requested output
 //! dtype. AVX2 widens bf16 directly and uses F16C when available for f16; NEON
 //! widens bf16 directly and uses FP16 conversion when available. Both SIMD
-//! paths share the same packed-panel structure and fall back to scalar widening
-//! for unsupported layouts or conversion features. A scalar micro-kernel
-//! remains the correctness path on every other CPU. When the host also has FMA
+//! paths share the same packed-panel structure with the SSE2 baseline.
+//! Partial tiles and reference tests use a bounded scalar kernel. When the host also has FMA
 //! (the common AVX2-class case, including CI runners) the x86 inner loop uses a
 //! fused `_mm256_fmadd_ps`; aarch64 uses baseline `vfmaq_f32`.
 
@@ -24,7 +23,27 @@ const MAX_MC: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExecutionPath {
+    #[cfg(any(
+        test,
+        miri,
+        all(
+            feature = "scalar-fallback",
+            not(any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(
+                    any(target_arch = "x86", target_arch = "x86_64"),
+                    target_feature = "sse2"
+                )
+            ))
+        )
+    ))]
     Scalar,
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    ))]
+    X86Sse2,
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     X86Avx2,
     /// AVX2 packing plus a fused-multiply-add (`_mm256_fmadd_ps`) inner loop.
@@ -55,12 +74,29 @@ fn selected_execution_path() -> ExecutionPath {
         return ExecutionPath::X86Avx2;
     }
 
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        return ExecutionPath::Aarch64Neon;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        ExecutionPath::Aarch64Neon
     }
-
-    ExecutionPath::Scalar
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    ))]
+    {
+        ExecutionPath::X86Sse2
+    }
+    #[cfg(all(
+        not(all(target_arch = "aarch64", target_feature = "neon")),
+        not(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2",
+            not(miri)
+        ))
+    ))]
+    {
+        ExecutionPath::Scalar
+    }
 }
 
 /// The 16-bit floating-point storage format used by a GEMM.
@@ -138,14 +174,27 @@ impl HalfElement for F16 {
             return;
         }
 
-        #[cfg(target_arch = "aarch64")]
-        if path == ExecutionPath::Aarch64Neon && std::arch::is_aarch64_feature_detected!("fp16") {
-            // SAFETY: NEON and FP16 were runtime-detected, and the slices have
-            // equal lengths.
-            unsafe { widen_f16_neon(source, destination) };
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        if path == ExecutionPath::Aarch64Neon {
+            // SAFETY: equal lengths checked above. FCVTL only needs ARMv8 base conversion.
+            unsafe {
+                crate::dtype::neon_f16_to_f32_bulk_ptr(source, destination.as_mut_ptr().cast());
+            }
             return;
         }
 
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2",
+            not(miri)
+        ))]
+        if source.len() >= 4 {
+            // SAFETY: equal lengths checked above. SSE2 is enabled.
+            unsafe {
+                crate::dtype::sse2::widen::<false, true>(source, destination.as_mut_ptr().cast());
+            }
+            return;
+        }
         widen_scalar::<Self>(source, destination);
     }
 }
@@ -182,6 +231,18 @@ impl HalfElement for Bf16 {
             return;
         }
 
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2",
+            not(miri)
+        ))]
+        if source.len() >= 4 {
+            // SAFETY: equal lengths checked above. SSE2 is enabled.
+            unsafe {
+                crate::dtype::sse2::widen::<true, true>(source, destination.as_mut_ptr().cast());
+            }
+            return;
+        }
         widen_scalar::<Self>(source, destination);
     }
 }
@@ -240,26 +301,6 @@ unsafe fn widen_bf16_x86(source: &[u16], destination: &mut [MaybeUninit<f32>]) {
         }
     }
     widen_scalar::<Bf16>(&source[index..], &mut destination[index..]);
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon,fp16")]
-unsafe fn widen_f16_neon(source: &[u16], destination: &mut [MaybeUninit<f32>]) {
-    use std::arch::aarch64::*;
-
-    let vectorized_length = source.len() / 4 * 4;
-    let mut index = 0;
-    // SAFETY: the caller guarantees NEON/FP16. Each vector iteration reads and
-    // writes four elements inside equal-length slices.
-    unsafe {
-        while index < vectorized_length {
-            let packed = vld1_u16(source.as_ptr().add(index));
-            let wide = vcvt_f32_f16(vreinterpret_f16_u16(packed));
-            vst1q_f32(destination.as_mut_ptr().add(index).cast(), wide);
-            index += 4;
-        }
-    }
-    widen_scalar::<F16>(&source[index..], &mut destination[index..]);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1134,6 +1175,51 @@ fn micro_kernel(
         }
     }
 
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    ))]
+    if path == ExecutionPath::X86Sse2 && tile_columns == NR {
+        // SAFETY: SSE2 is enabled and a complete eight-column panel is available.
+        unsafe {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86::*;
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64::*;
+            let mut acc = [[_mm_setzero_ps(); 2]; MR];
+            for depth in 0..panel_depth {
+                let start = depth * panel_columns + panel_column_start;
+                let b = &b_panel[start..start + NR];
+                let lo = _mm_loadu_ps(b.as_ptr());
+                let hi = _mm_loadu_ps(b.as_ptr().add(4));
+                for (r, row) in acc.iter_mut().enumerate().take(tile_rows) {
+                    let a = _mm_set1_ps(a_panel[(row_start + r) * panel_depth + depth]);
+                    row[0] = _mm_add_ps(row[0], _mm_mul_ps(a, lo));
+                    row[1] = _mm_add_ps(row[1], _mm_mul_ps(a, hi));
+                }
+            }
+            for (r, row) in acc.iter().enumerate().take(tile_rows) {
+                let start = (row_start + r) * c_columns + column_start + panel_column_start;
+                for (dst, &v) in c[start..start + NR].chunks_exact_mut(4).zip(row) {
+                    _mm_storeu_ps(dst.as_mut_ptr(), _mm_add_ps(_mm_loadu_ps(dst.as_ptr()), v));
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(miri, feature = "scalar-fallback")))]
+    if tile_columns == NR {
+        // Only explicit reference tests may request a complete scalar tile.
+        #[cfg(test)]
+        assert_eq!(
+            path,
+            ExecutionPath::Scalar,
+            "full half GEMM tile missed SIMD dispatch"
+        );
+        #[cfg(not(test))]
+        unreachable!("full half GEMM tile missed SIMD dispatch");
+    }
     micro_kernel_scalar(
         a_panel,
         b_panel,

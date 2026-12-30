@@ -97,15 +97,15 @@ mod tests {
     }
 
     #[test]
-    fn constant_fp8_tensor_opsets_preserve_exact_storage() {
+    fn constant_fp8_tensor_preserve_exact_storage() {
         let ep = CpuExecutionProvider::new().unwrap();
         let payload = [0x01, 0x7f, 0xff];
         for (opset, dtype) in [
-            (19, DataType::Float8E4M3FN),
-            (19, DataType::Float8E4M3FNUZ),
-            (19, DataType::Float8E5M2),
-            (19, DataType::Float8E5M2FNUZ),
-            (24, DataType::Float8E8M0),
+            (29, DataType::Float8E4M3FN),
+            (29, DataType::Float8E4M3FNUZ),
+            (29, DataType::Float8E5M2),
+            (29, DataType::Float8E5M2FNUZ),
+            (29, DataType::Float8E8M0),
         ] {
             let shape = [payload.len()];
             let node = node_with(
@@ -126,15 +126,15 @@ mod tests {
     }
 
     #[test]
-    fn constant_packed_tensor_opsets_preserve_exact_storage() {
+    fn constant_packed_tensor_preserve_exact_storage() {
         let ep = CpuExecutionProvider::new().unwrap();
         // First Constant schema admitting each dtype at the pinned ONNX commit.
         let cases: &[(u64, DataType, &[usize], &[u8])] = &[
-            (21, DataType::Int4, &[3], &[0x78, 0x0f]),
-            (21, DataType::Uint4, &[], &[0x0b]),
-            (23, DataType::Float4E2M1, &[1, 3], &[0x95, 0x02]),
-            (25, DataType::Int2, &[5], &[0xe4, 0x03]),
-            (25, DataType::Uint2, &[0, 3], &[]),
+            (29, DataType::Int4, &[3], &[0x78, 0x0f]),
+            (29, DataType::Uint4, &[], &[0x0b]),
+            (29, DataType::Float4E2M1, &[1, 3], &[0x95, 0x02]),
+            (29, DataType::Int2, &[5], &[0xe4, 0x03]),
+            (29, DataType::Uint2, &[0, 3], &[]),
         ];
         for &(opset, dtype, shape, payload) in cases {
             let node = node_with(

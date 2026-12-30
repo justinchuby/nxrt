@@ -10,6 +10,9 @@ Mobius builds a real checkpoint with:
 The real model is roughly 39M parameters, so this script uses onnx-ir to create
 the smallest encoder/decoder pair with Mobius' exact Whisper port names and KV
 layout. It intentionally tests the pipeline contract, not ASR quality.
+
+The v2 graph fixture exposes tensor calls. The caller implements any
+iteration, selection and media processing described above.
 """
 
 from __future__ import annotations
@@ -18,6 +21,11 @@ import argparse
 import json
 import wave
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 import onnx
@@ -338,38 +346,6 @@ def write_tokenizer(path: Path) -> None:
     path.write_text(json.dumps(tokenizer, indent=2) + "\n")
 
 
-def write_metadata(path: Path) -> None:
-    path.write_text(
-        """pipeline:
-  models:
-    encoder:
-      filename: encoder.onnx.textproto
-      type: encoder
-    decoder:
-      filename: decoder.onnx.textproto
-      type: decoder
-      tokenizer: tokenizer.json
-  dataflow:
-    - from: encoder.encoder_hidden_states
-      to: decoder.encoder_hidden_states
-      dtype: fp32
-      device_transfer: false
-  strategy:
-    kind: composite
-    stages:
-      - name: encode_audio
-        strategy:
-          kind: single_pass
-          model: encoder
-      - name: decode_transcript
-        strategy:
-          kind: autoregressive
-          decoder: decoder
-          max_tokens: 4
-"""
-    )
-
-
 def write_wav(path: Path) -> None:
     samples = np.zeros(1280, dtype=np.int16)
     with wave.open(str(path), "wb") as wav:
@@ -425,7 +401,12 @@ def main() -> None:
     build_encoder(args.output / "encoder.onnx.textproto")
     build_decoder(args.output / "decoder.onnx.textproto")
     write_tokenizer(args.output / "tokenizer.json")
-    write_metadata(args.output / "inference_metadata.yaml")
+    write_stages(
+        args.output, "encoder", "decoder",
+        links=[
+            ("decoder", {"encoder_hidden_states": "encoder_hidden_states"}),
+        ],
+    )
     write_wav(args.output / "tiny.wav")
     if not args.no_validate:
         validate_with_ort(args.output)

@@ -5,7 +5,7 @@ use std::ptr;
 
 use crate::sys::ort;
 
-unsafe fn invalid(api: &ort::OrtApi, key: &CStr, detail: &str) -> *mut ort::OrtStatus {
+pub(crate) unsafe fn invalid(api: &ort::OrtApi, key: &CStr, detail: &str) -> *mut ort::OrtStatus {
     let message = CString::new(format!(
         "MLX session option {}: {detail}",
         key.to_string_lossy()

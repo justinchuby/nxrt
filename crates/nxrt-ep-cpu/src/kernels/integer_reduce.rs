@@ -432,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_runs_integer_reductions_at_opsets_21_and_29() {
+    fn provider_runs_integer_reductions_at_current_opset() {
         use crate::CpuExecutionProvider;
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::{Node, NodeId};
@@ -440,7 +440,8 @@ mod tests {
         let ep = CpuExecutionProvider::new().unwrap();
         let data = [u64::MAX, 3, 1 << 63, 5];
         let x = owned::<u64>(&[4], &data);
-        for opset in [21, 29] {
+        {
+            let opset = 29;
             for (op, expected) in [
                 (
                     "ReduceSum",

@@ -1495,6 +1495,18 @@ fn run_serial(input: &[f32], output: &mut [f32], body: impl FnOnce(&[f32], &mut 
     body(input, output);
 }
 
+#[cfg(all(
+    not(miri),
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        )
+    )
+))]
+mod exact;
+
 /// Select the ISA once per slice. Only exact kernels may switch to scalar
 /// arithmetic for short inputs. The scalar scheduler is independent of this
 /// decision. Bias kernels must split at row boundaries on every ISA.
@@ -1508,12 +1520,28 @@ macro_rules! dispatch {
     ($i:ident, $o:ident, $scalar:path, $avx:path, $neon:path; $scheduler:ident $args:tt) => {
         dispatch!(@flat false, 1, $i, $o, $scalar, $avx, $neon; $scheduler $args)
     };
-    (@exact $i:ident, $o:ident, $scalar:expr, $avx:path) => {
-        dispatch!(@exact $i, $o, $scalar, $avx; run_chunked())
+    (@exact $i:ident, $o:ident, $scalar:expr, $avx:path, $base:expr) => {
+        dispatch!(@exact $i, $o, $scalar, $avx, $base; run_chunked())
     };
-    (@exact $i:ident, $o:ident, $scalar:expr, $avx:path; $scheduler:ident $args:tt) => {
-        dispatch!(@flat false, SIMD_MIN_LEN, $i, $o, $scalar, $avx; $scheduler $args)
-    };
+    (@exact $i:ident, $o:ident, $scalar:expr, $avx:path, $base:expr; $scheduler:ident($($arg:ident),*)) => {{
+        dispatch!(@select false, SIMD_MIN_LEN, $i, $o, $avx; ($($arg),*));
+        let scalar = $scalar;
+        $scheduler($i, $o, |input, output| {
+            #[cfg(all(not(miri), any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"),
+            )))]
+            let n = ($base).apply(input, output);
+            #[cfg(not(all(not(miri), any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"),
+            ))))]
+            let n = 0;
+            for (y, &x) in output[n..].iter_mut().zip(&input[n..]) {
+                *y = scalar(x $(, $arg)*);
+            }
+        });
+    }};
     (@flat $observe:literal, $min:expr, $i:ident, $o:ident, $scalar:expr, $avx:path $(, $neon:path)?; $scheduler:ident($($arg:ident),*)) => {{
         dispatch!(@select $observe, $min, $i, $o, $avx $(, $neon)?; ($($arg),*));
         let scalar = $scalar;
@@ -1577,21 +1605,10 @@ pub(crate) fn tanh_f32_slice(input: &[f32], output: &mut [f32]) {
 
 /// `y = √x`.
 ///
-/// Unlike every other kernel in this module this is **not** an approximation.
-/// `vsqrtps` and `sqrtss` are the same correctly-rounded IEEE-754 square root,
-/// so the vector body, the scalar tail and the pre-existing `f32::sqrt` kernel
-/// this replaces all produce bit-identical results — `-0.0 -> -0.0`,
-/// `x < 0 -> NaN`, `+Inf -> +Inf`, subnormals exact. Nothing here trades
-/// accuracy for speed; the win is eight lanes per instruction plus the caller
-/// no longer materialising an intermediate `Vec` per call.
-///
-/// Both instructions read the same `MXCSR`, so the equivalence also holds under
-/// flush-to-zero / denormals-are-zero: if the host process has set `FTZ`/`DAZ`
-/// then subnormals are flushed by the replacement exactly as they were by the
-/// code it replaces. "Subnormals exact" above is a statement about the default
-/// `MXCSR`, not a guarantee this kernel adds or removes.
+/// The native vector square root and the scalar tail use the same IEEE
+/// rounding and the host floating-point environment, including signed zero.
 pub(crate) fn sqrt_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(@exact input, output, f32::sqrt, sqrt_avx2);
+    dispatch!(@exact input, output, f32::sqrt, sqrt_avx2, exact::Op::Sqrt);
 }
 
 /// `y = 1 / (1 + e^-x)`.
@@ -1703,7 +1720,7 @@ pub(crate) fn cos_f32_slice(input: &[f32], output: &mut [f32]) {
 
 /// `y = LeakyRelu(x, alpha)`.
 pub(crate) fn leaky_relu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
-    dispatch!(@exact input, output, leaky_relu_scalar, leaky_relu_avx2; run_serial(alpha));
+    dispatch!(@exact input, output, leaky_relu_scalar, leaky_relu_avx2, exact::Op::LeakyRelu(alpha); run_serial(alpha));
 }
 
 // Historical ARM64 bodies used only by the same-binary absorption diagnostic.
@@ -1712,12 +1729,12 @@ pub(crate) fn leaky_relu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32
 
 /// `y = HardSigmoid(x, alpha, beta)`.
 pub(crate) fn hard_sigmoid_f32_slice(input: &[f32], output: &mut [f32], alpha: f32, beta: f32) {
-    dispatch!(@exact input, output, hard_sigmoid_scalar, hard_sigmoid_avx2; run_serial(alpha, beta));
+    dispatch!(@exact input, output, hard_sigmoid_scalar, hard_sigmoid_avx2, exact::Op::HardSigmoid(alpha,beta); run_serial(alpha, beta));
 }
 
 /// `y = ThresholdedRelu(x, alpha)`.
 pub(crate) fn thresholded_relu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
-    dispatch!(@exact input, output, thresholded_relu_scalar, thresholded_relu_avx2; run_serial(alpha));
+    dispatch!(@exact input, output, thresholded_relu_scalar, thresholded_relu_avx2, exact::Op::ThresholdedRelu(alpha); run_serial(alpha));
 }
 
 /// `y = Selu(x, alpha, gamma)`.
@@ -1802,12 +1819,12 @@ pub(crate) fn erf_gelu_bias_f32_slice(
 /// `y = -x`. Flips the sign bit; exact for every input, `NaN` keeps its payload
 /// with the sign flipped and `-0.0 -> +0.0`.
 pub(crate) fn neg_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(@exact input, output, |v: f32| -v, neg_avx2);
+    dispatch!(@exact input, output, |v: f32| -v, neg_avx2, exact::Op::Neg);
 }
 
 /// `y = |x|`. Clears the sign bit; exact, and `|NaN|` keeps its payload.
 pub(crate) fn abs_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(@exact input, output, f32::abs, abs_avx2);
+    dispatch!(@exact input, output, f32::abs, abs_avx2, exact::Op::Abs);
 }
 
 /// `y = 1 / x`.
@@ -1817,17 +1834,17 @@ pub(crate) fn abs_f32_slice(input: &[f32], output: &mut [f32]) {
 /// correctly rounded, so this matches `1.0 / x` exactly, including
 /// `1/+0 = +Inf` and `1/-0 = -Inf`.
 pub(crate) fn reciprocal_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(@exact input, output, |v: f32| 1.0 / v, reciprocal_avx2);
+    dispatch!(@exact input, output, |v: f32| 1.0 / v, reciprocal_avx2, exact::Op::Reciprocal);
 }
 
 /// `y = floor(x)`, `vroundps` mode 1 — identical to `f32::floor`.
 pub(crate) fn floor_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(@exact input, output, f32::floor, floor_avx2);
+    dispatch!(@exact input, output, f32::floor, floor_avx2, exact::Op::Floor);
 }
 
 /// `y = ceil(x)`, `vroundps` mode 2 — identical to `f32::ceil`.
 pub(crate) fn ceil_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(@exact input, output, f32::ceil, ceil_avx2);
+    dispatch!(@exact input, output, f32::ceil, ceil_avx2, exact::Op::Ceil);
 }
 
 /// `y = round-half-to-even(x)`, `vroundps` mode 0.
@@ -1836,7 +1853,7 @@ pub(crate) fn ceil_f32_slice(input: &[f32], output: &mut [f32]) {
 /// `_MM_FROUND_TO_NEAREST_INT` — *not* `f32::round`, which rounds halves away
 /// from zero.
 pub(crate) fn round_ties_even_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(@exact input, output, f32::round_ties_even, round_ties_even_avx2);
+    dispatch!(@exact input, output, f32::round_ties_even, round_ties_even_avx2, exact::Op::Round);
 }
 
 /// ONNX `Sign`: `-1` / `0` / `+1`, with `sign(±0) = 0` and `sign(NaN) = NaN`.
@@ -1845,7 +1862,7 @@ pub(crate) fn round_ties_even_f32_slice(input: &[f32], output: &mut [f32]) {
 /// input falls through both selects and is returned unchanged — matching the
 /// scalar `is_nan()` branch bit-for-bit, payload included.
 pub(crate) fn sign_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(@exact input, output, sign_scalar, sign_avx2);
+    dispatch!(@exact input, output, sign_scalar, sign_avx2, exact::Op::Sign);
 }
 
 /// `y = x / (1 + |x|)`, ONNX `Softsign`.
@@ -1853,7 +1870,7 @@ pub(crate) fn sign_f32_slice(input: &[f32], output: &mut [f32]) {
 /// One `vandps` and one `vdivps`, both exact, so this is bit-identical to the
 /// scalar form rather than an approximation of it.
 pub(crate) fn softsign_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(@exact input, output, softsign_scalar, softsign_avx2);
+    dispatch!(@exact input, output, softsign_scalar, softsign_avx2, exact::Op::Softsign);
 }
 
 /// ONNX `Sign`: `-1` / `0` / `+1`, with `sign(±0) = +0` and `sign(NaN) = NaN`.

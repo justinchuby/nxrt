@@ -23,6 +23,7 @@ mod boundary;
 mod cross_attention;
 mod decoder;
 mod encoder;
+mod package;
 pub use attention::import_cohere_asr_v2_attention_checkpoint;
 pub use boundary::{ImportedCohereAsrV2Boundary, import_cohere_asr_v2_boundary_checkpoint};
 pub use cross_attention::import_cohere_asr_v2_cross_attention_checkpoint;
@@ -32,9 +33,10 @@ pub use encoder::{
     import_cohere_asr_v2_projected_encoder_checkpoint,
     import_cohere_asr_v2_timestamp_encoder_checkpoint,
 };
+pub use package::import_cohere_asr_v2_checkpoint;
 
-pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("cohere_asr_v2")
-    .with_explicit_component("import_cohere_asr_v2_encoder_checkpoint");
+pub(crate) const REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("cohere_asr_v2").with_export(package::export);
 pub(crate) const ENCODER_REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("cohere_asr_v2_encoder")
         .with_explicit_component("import_cohere_asr_v2_encoder_checkpoint");

@@ -12,3 +12,17 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Dev/benchmark-only crate; may depend on workspace crates to benchmark them, but no shipped crate may depend on it.
+
+## Fusion ablation
+
+Discover rules and supported controls from the selected diagnostics-enabled
+provider. Keep provider setup separate from rule discovery. Do not maintain
+a private rule list here. Treat missing diagnostics as unsupported and keep
+ordinary provider execution available. See the
+[target protocol](../../docs/architecture/FUSION.md#optional-diagnostics).
+
+Compare fresh sessions on identical graphs and inputs. Require plan or
+compiler evidence and output parity before timing. Report unverified arms
+without speedups. Use `--verify-only` in CI and the default `tq run` queue for
+local timings. The [current CLI guide](../../docs/architecture/EP_GRAPH_PREPARATION.md#measuring-fusion-on-identical-graphs)
+describes provider discovery and the optional V1 plugin protocol.

@@ -81,34 +81,25 @@ internal class CaptionWindows {
 
 private class Starling(private val features: Session, private val encoder: Session,
                        private val decoder: Session, private val joiner: Session, private val tokens: List<String>) {
-    private val signature = encoder.signature()
-    private val outputs = signature.outputs.map { it.name }
-    private val state = signature.inputs.filter { it.name != "x" }.associate { port ->
-        val dims = requireNotNull(port.shape).map { if (it < 0) 1L else it }.toLongArray()
-        val width = if (port.dtype == 7) 8 else 4
-        port.name to Tensor(port.dtype, dims, ByteArray(dims.fold(width) { n, d -> Math.multiplyExact(n, d.toInt()) }))
-    }.toMutableMap()
-
+    private val state = Catalog.starlingEncoder.initialState()
     private var last = 0L
     private fun decode(previous: Long, current: Long) =
-        decoder.run(mapOf("y" to Tensor.longs(longArrayOf(1, 2), longArrayOf(previous, current))),
-            listOf("decoder_out")).getValue("decoder_out")
+        Catalog.starlingDecoder.run(decoder, mapOf("y" to Tensor.longs(longArrayOf(1, 2), longArrayOf(previous, current)))).getValue("decoder_out")
     private var prediction = decode(-1, 0)
     private var blanks = 0
     private var text = ""
 
     suspend fun step(block: FloatArray): String {
         currentCoroutineContext().ensureActive()
-        val x = features.run(mapOf("pcm" to Tensor.floats(longArrayOf(7440), block)), listOf("x"))
-        val result = encoder.run(state + x, outputs)
-        for (key in state.keys) state[key] = result.getValue("new_$key")
+        val x = Catalog.starlingFeatures.run(features, mapOf("pcm" to Tensor.floats(longArrayOf(7440), block)))
+        val result = Catalog.starlingEncoder.run(encoder, state + x)
+        for (key in state.keys) state[key] = result.getValue(key)
         val frames = result.getValue("encoder_out").toFloatArray()
         require(frames.size == 8 * 512) { "Unexpected Starling encoder width. Reinstall the model." }
         for (i in frames.indices step 512) {
             currentCoroutineContext().ensureActive()
             val frame = Tensor.floats(longArrayOf(1, 512), frames.copyOfRange(i, i + 512))
-            val scores = joiner.run(mapOf("encoder_out" to frame, "decoder_out" to prediction),
-                listOf("logit")).getValue("logit").toFloatArray()
+            val scores = Catalog.starlingJoiner.run(joiner, mapOf("encoder_out" to frame, "decoder_out" to prediction)).getValue("logit").toFloatArray()
             require(scores.size == tokens.size) { "Starling vocabulary mismatch. Reinstall the model." }
             var best = 0
             for (j in scores.indices) if (scores[j] > scores[best]) best = j
@@ -149,12 +140,12 @@ internal fun captureBlocks(read: suspend (FloatArray, Int, Int) -> Int) = flow {
 
 // Never suspend the recorder behind inference. Even a series of short stalls can
 // exhaust AudioRecord's own buffer without a single slow send.
-internal fun Flow<FloatArray>.captionQueue() = channelFlow {
+internal fun Flow<FloatArray>.captionQueue(capacity: Int = 20) = channelFlow {
     this@captionQueue.collect { block ->
         currentCoroutineContext().ensureActive()
         check(trySend(block).isSuccess) { "Audio input overrun. Close other tasks and retry." }
     }
-}.buffer(20).flowOn(Dispatchers.IO)
+}.buffer(capacity).flowOn(Dispatchers.IO)
 
 private suspend fun Context.captions(selection: HubSelection, root: File, host: HostAdmission, sample: Boolean,
                                      stop: Deferred<Unit>, ready: () -> Unit, update: (String, String) -> Unit) {
@@ -164,7 +155,7 @@ private suspend fun Context.captions(selection: HubSelection, root: File, host: 
             fun open(i: Int) = Session.open(files[i].absolutePath, maxLoadBytes = selection.files[i].bytes, admission = host)
             // Exclude the 16 trailing disambiguation symbols from the joiner vocabulary.
             val tokens = files[3].readLines().take(16000).map { it.substringBeforeLast(' ') }
-            withFeatures(host, "starling_features.onnx.textproto") { features ->
+            withFeatures(host, Catalog.starlingFeatures.artifact) { features ->
                 open(0).use { encoder -> open(1).use { decoder -> open(2).use { joiner ->
                     val model = Starling(features, encoder, decoder, joiner, tokens)
                     val windows = CaptionWindows()
@@ -207,19 +198,21 @@ private suspend fun Context.captions(selection: HubSelection, root: File, host: 
 }
 
 @Composable
-internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecycle, idle: Boolean,
+internal fun CaptionLab(selection: HubSelection, nano: Boolean, root: File, lifecycle: Lifecycle, idle: Boolean,
                          start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
     val host = LocalAdmission.current
     var text by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
+    var stamps by remember { mutableStateOf("") }
+    var expanded by remember { mutableStateOf(false) }
     var metrics by remember { mutableStateOf("") }
     var stop by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) job?.cancel()
-            if (event == Lifecycle.Event.ON_STOP) { text = ""; status = ""; metrics = "" }
+            if (event == Lifecycle.Event.ON_STOP) { text = ""; status = ""; metrics = ""; stamps = "" }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); job?.cancel() }
@@ -228,15 +221,20 @@ internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecyc
         start {
             job = currentCoroutineContext().job
             text = ""
+            stamps = ""
+            expanded = false
             metrics = ""
             status = "Preparing captions…"
             val finish = CompletableDeferred<Unit>()
             try {
                 lifecycle.withResumed { Unit }
-                context.captions(selection, root, host, sample, finish, {
+                val ready = {
                     stop = finish
                     status = if (sample) "Streaming Chinese, English and Japanese…" else "Listening…"
-                }) { value, summary -> text = value; metrics = summary }
+                }
+                val update = { value: String, summary: String -> text = value; metrics = summary }
+                if (nano) context.cohereCaptions(selection, root, host, sample, finish, { stamps = it }, ready, update)
+                else context.captions(selection, root, host, sample, finish, ready, update)
                 status = if (text.isBlank()) "No speech detected" else "Captions complete"
             } catch (error: Throwable) {
                 metrics = ""
@@ -252,8 +250,8 @@ internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecyc
         if (it && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) begin(false)
         else status = "Allow microphone access in Settings or stream the sample."
     }
-    Text("Continuous captions · Starling", style = MaterialTheme.typography.titleMedium)
-    if (job == null) Text("Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.")
+    Text(if (nano) "Continuous captions · Cohere Transcribe 2 Nano" else "Continuous captions · Starling", style = MaterialTheme.typography.titleMedium)
+    if (job == null) Text(if (nano) "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)." else "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.")
     if (job == null) {
         Button({ begin(true) }, enabled = idle) { Text("Stream three languages") }
         OutlinedButton({ permission.launch(android.Manifest.permission.RECORD_AUDIO) }, enabled = idle) {
@@ -265,6 +263,10 @@ internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecyc
     }
     if (status.isNotEmpty()) Text(status)
     if (metrics.isNotEmpty()) Text(metrics, style = MaterialTheme.typography.bodySmall)
+    if (job == null && stamps.isNotEmpty()) {
+        TextButton({ expanded = !expanded }) { Text("Word & token timestamps") }
+        if (expanded) Text(stamps, style = MaterialTheme.typography.bodySmall)
+    }
     if (text.isNotEmpty()) {
         val captions = remember { BringIntoViewRequester() }
         Text(if (job == null) text else text.takeLast(200), modifier = Modifier.bringIntoViewRequester(captions))

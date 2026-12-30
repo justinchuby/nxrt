@@ -66,12 +66,12 @@ fn exact_half_unary_calls_have_no_tensor_sized_allocation() {
             let layouts = vec![TensorLayout::contiguous(); input_count];
             assert!(
                 matches!(
-                    cpu.supports_op(&node, 24, &declared_shapes, &dtypes, &layouts),
+                    cpu.supports_op(&node, 29, &declared_shapes, &dtypes, &layouts),
                     KernelMatch::Supported { .. }
                 ),
                 "the real provider must claim the typed standard ONNX fixture"
             );
-            let kernel = cpu.get_kernel(&node, &input_shapes, 24).unwrap();
+            let kernel = cpu.get_kernel(&node, &input_shapes, 29).unwrap();
             let bounds = [encode(0.), encode(1.)];
             let minimum = TensorView::new(
                 DevicePtr(bounds.as_ptr().cast()),

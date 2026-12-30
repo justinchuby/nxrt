@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md), especially Rule 7.
 
 ## Owns
+- Resolve paired speech tokenizer inventories, processor settings and control tokens from the local checkpoint. Return one portable assembly for export.
 - Select export graphs from checkpoint configuration and supply task-specific workflow metadata.
 - Resolve decoder export token IDs from the local configuration and delegate workflow construction to Mobius.
 - Resolve explicitly supported local Transformers configuration and SafeTensors tensor roles into source-neutral Mobius declarations.

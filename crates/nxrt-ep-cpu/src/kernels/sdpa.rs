@@ -415,7 +415,7 @@ pub(super) fn sdpa_f32_into(
         return;
     }
     #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
-    if qk.is_none() && crate::backend::has_simd_x86() {
+    if qk.is_none() && (cfg!(target_feature = "sse2") || crate::backend::has_simd_x86()) {
         sdpa_f32_simd(t, cfg, bias, mask, y);
         return;
     }
@@ -435,7 +435,7 @@ pub(super) fn sdpa_f32_windowed(
     if qk.is_none() {
         let simd = cfg!(target_arch = "aarch64");
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let simd = simd || crate::backend::has_simd_x86();
+        let simd = simd || cfg!(target_feature = "sse2") || crate::backend::has_simd_x86();
         let max_width = bounds
             .iter()
             .map(|(start, end)| end - start)
@@ -463,7 +463,7 @@ pub fn sdpa_f32_native(
     #[cfg(not(target_arch = "aarch64"))]
     {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if crate::backend::has_simd_x86() {
+        if cfg!(target_feature = "sse2") || crate::backend::has_simd_x86() {
             sdpa_f32_simd(t, cfg, bias, mask, y);
             return;
         }
@@ -1028,9 +1028,49 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        return dot_neon(a, b);
+        dot_neon(a, b)
     }
-    #[allow(unreachable_code)]
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    {
+        assert_eq!(a.len(), b.len());
+        let mut sum = 0.;
+        let mut i = 0;
+        // SAFETY: SSE2 is enabled. Each load covers four elements of both slices.
+        unsafe {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86::*;
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64::*;
+            while i + 4 <= a.len() {
+                let mut product = [0.; 4];
+                _mm_storeu_ps(
+                    product.as_mut_ptr(),
+                    _mm_mul_ps(
+                        _mm_loadu_ps(a.as_ptr().add(i)),
+                        _mm_loadu_ps(b.as_ptr().add(i)),
+                    ),
+                );
+                for x in product {
+                    sum += x;
+                }
+                i += 4;
+            }
+        }
+        for j in i..a.len() {
+            sum += a[j] * b[j];
+        }
+        sum
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        )
+    )))]
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
@@ -1048,9 +1088,39 @@ fn axpy_f32(dst: &mut [f32], scalar: f32, src: &[f32]) {
     #[cfg(target_arch = "aarch64")]
     {
         axpy_neon(dst, scalar, src);
-        return;
     }
-    #[allow(unreachable_code)]
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    {
+        assert_eq!(dst.len(), src.len());
+        let mut i = 0;
+        // SAFETY: SSE2 is enabled and each vector covers four complete lanes.
+        unsafe {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86::*;
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64::*;
+            let factor = _mm_set1_ps(scalar);
+            while i + 4 <= dst.len() {
+                let d = dst.as_mut_ptr().add(i);
+                let v = _mm_mul_ps(factor, _mm_loadu_ps(src.as_ptr().add(i)));
+                _mm_storeu_ps(d, _mm_add_ps(_mm_loadu_ps(d), v));
+                i += 4;
+            }
+        }
+        for j in i..dst.len() {
+            dst[j] += scalar * src[j];
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        )
+    )))]
     for (d, s) in dst.iter_mut().zip(src) {
         *d += scalar * s;
     }

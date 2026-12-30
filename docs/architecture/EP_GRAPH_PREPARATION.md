@@ -497,6 +497,11 @@ separately. Hardware-specific kernels require their respective device suites.
 
 ## Measuring fusion on identical graphs
 
+This section describes the current implementation. The
+[fusion target architecture](FUSION.md) tracks the migration from the central
+test catalog to provider-local registration and optional discovery. Today
+`--list` reads the compiled catalog and cannot prove device availability.
+
 Use the opt-in Cargo feature `fusion-ablation` in Rust tests. A control
 clones the source graph and passes an `Ablation` to a fresh provider. The
 candidate passes the default policy to the same provider factory. Keep
@@ -513,13 +518,67 @@ let group = single.without([Fusion::PackedBias, Fusion::PackedSwiGlu]);
 let all_enrolled = Ablation::ALL;
 ```
 
-CPU and CUDA accept the policy with `with_ablation`. Drift's Rust
-`open_provider_with_ablation` carries it to whole-graph compilation as
-well as pass registration. The policy is local to the provider. It adds
-no environment switch, model metadata or plugin ABI entry. `ALL` covers
-only explicitly enrolled rules. It does not promise scalar execution or
-disable opaque vendor kernels. Enroll alternative matching sites together
-and verify the resulting plan before attributing time to a rule.
+### Registering a fusion path
+
+Declare shared IDs in `nxrt-optimizer/src/ablation.rs` and private IDs in
+the owning provider's `src/fusion.rs`. The diagnostic-only
+`nxrt_optimizer::fusion_rules!` macro generates local constants for direct
+selections and a catalog. The provider attaches its own pass descriptors
+with `with_registry(Rules::RULES)`. Each pass uses its stable name within
+that registry. Register the ordered list with `policy.register(&mut passes)`,
+use `policy.run` for individual passes and `policy.select` before consuming
+producers for a compiler choice. Preserve fallback when a choice is disabled.
+Mandatory lowering, cleanup and opaque compilers remain enabled.
+
+CPU, CUDA, AMDGPU and ANE accept `with_ablation`. Drift uses
+`open_provider_with_ablation` and QNN uses its configuration. Only enabled
+adapters can list rules. The catalog includes eligible families and portable
+tools. Use the session report to establish what actually ran.
+
+MLX and independent host plugins can opt into the
+[V1 diagnostics extension](../../crates/nxrt-ep-api/include/nxrt_ep_extensions.h).
+Use `--ep mlx --library PATH` or `--ep NAME --plugin --library PATH` with a
+trusted library. Query zero lists descriptors. Before building each session,
+the host sets `nxrt.fusion.v1` with a unique positive ID and disabled
+owner/name pairs. Query that ID while the session is alive for counters and
+committed partition plans. The host copies the data before releasing the
+library. An absent callback makes the experiment unsupported. Production
+plugins need no new entry point.
+
+Use `--fusion owner/name` to disambiguate names. The default disables family
+alternatives. Add `--exact` to disable just the selected sites. An explicit
+unmatched request fails validation. The all sweep uses exact selections.
+
+### Comparing plans
+
+```sh
+cargo build --release --locked -p nxrt-bench --bin nxrt-bench --features fusion-ablation
+target/release/nxrt-bench ablate --ep cpu --list
+target/release/nxrt-bench ablate --model net.onnx --fusion Activation --verify-only
+tq run target/release/nxrt-bench ablate --model net.onnx --fusion all --runs 15
+```
+
+Use `ablate-cuda`, `ablate-amdgpu`, `ablate-drift` or `ablate-ane` for the
+corresponding direct adapter. Supply a trusted `--library` for Drift or MLX,
+or an SDK directory for AMDGPU or QNN. Select `--backend htp` or `gpu` for QNN.
+Build MLX separately with `fusion-ablation`. ANE uses a CPU host and controls
+only its own passes. Availability depends on the hardware and EP profile.
+
+`all` sweeps individual observed rules. `all-off` disables optional rules
+together. Comma-separated names or groups form a single arm. Disabling a
+family also suppresses its registered alternatives. Use `--exact` to isolate a single site as in the `all` sweep. Explicit requests fail if the arm cannot be verified. Supply dynamic dimensions
+with `--shape ids=1,128` and representative little-endian data with
+`--input ids=ids.bin`. Defaults are deterministic floats and zeros for other
+types. Both sessions see the same source graph and inputs.
+
+JSON lines distinguish pass attempts, proposals, changed invocations and
+skips. A skipped pass can be filtered at registration. A proposal alone
+does not prove a committed rewrite. The benchmark requires a changed operator
+sequence or an internal compiler selection and skip, then checks output
+shape, type and values before timing. Unsupported, unverified and unmatched
+cases carry no speedup claim. Timings alternate execution order after warmup.
+Speedup is disabled median divided by default median. The activation estimate
+covers the session memory plan only. Vendor compiler internals remain opaque.
 
 For the packed CPU probe, run from the checkout root under the default
 shared queue. For CUDA add `gpu-tests` and select `packed_fusion_cuda_release_ab`.

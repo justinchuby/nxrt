@@ -4,7 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Build the provider and its plugin registration, device configuration and extension callbacks together through `nxrt-ep-plugin`. Production hosts load the dynamic library. Keep direct Rust dependencies confined to tests.
-- Run `nxrt_ep_ops::optimize::standard` on private native candidates. Select weight evaluation for the private candidate. Keep ORT partition claims scoped to the supplied source graph.
+- Use `nxrt_ep_ops::optimize::fold_and_fuse` or its rule-selecting variant on private native candidates. Select weight evaluation for the private candidate. Keep ORT partition claims scoped to the supplied source graph.
 - Native CUDA Execution Provider: dynamically loaded CUDA/cuBLAS/cuDNN/cuFFT, NVRTC kernels, CUDA graph capture, and CUDA claim/fusion passes.
 - The EP may select graph regions and rewrite, fuse, lower, or compile them in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep provider-specific optimizations out of the generic runtime.
 - Where applicable, the EP chooses physical KV layout and storage and schedules updates internally. Preserve observable ONNX semantics and declared state, device, and ABI contracts: physical capacity must not change logical KV extents or token visibility under masking.
@@ -20,3 +20,10 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Concrete EP; depends downward on `ep-api`, `ep-ops`, `ir`, `optimizer`, `quantization`, `cuda-memory`/`memory*`, and `nxrt-tracer` for profiling settings. Must not depend in production on `nxrt-session`, another EP, or `onnx-genai-*`. CPU EP comparisons are test-only.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Declare private rules locally and expose them only in diagnostic builds. Share
+activation recognition. Preserve the observable intermediate rounding of
+decomposed FP16 and BF16 Sigmoid and Mul. Check both standalone and plugin
+lowering and downstream SwiGLU matches before retiring a private rule.

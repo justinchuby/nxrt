@@ -63,6 +63,25 @@ fn build_tensors(inputs: &[Inp], dtype: FloatDType) -> Vec<Tensor> {
 }
 
 fn try_run_case(case: &OpCase, dtype: FloatDType) -> nxrt_ep_api::Result<Vec<f32>> {
+    let cpu = CpuExecutionProvider::new().unwrap();
+    run_at_revision(
+        case,
+        dtype,
+        &cpu,
+        if matches!(case.domain, "" | "ai.onnx") {
+            29
+        } else {
+            case.opset
+        },
+    )
+}
+
+fn run_at_revision(
+    case: &OpCase,
+    dtype: FloatDType,
+    cpu: &CpuExecutionProvider,
+    opset: u64,
+) -> nxrt_ep_api::Result<Vec<f32>> {
     let mut node = Node::new(NodeId(0), case.op, vec![], vec![]);
     node.set_domain(case.domain);
     for (name, value) in &case.attrs {
@@ -79,15 +98,13 @@ fn try_run_case(case: &OpCase, dtype: FloatDType) -> nxrt_ep_api::Result<Vec<f32
         })
         .collect();
 
-    let cpu = CpuExecutionProvider::new().unwrap();
-    let kernel = cpu.get_kernel(&node, &input_shapes, case.opset)?;
-
+    let kernel = cpu.get_kernel(&node, &input_shapes, opset)?;
     let inputs = build_tensors(&case.inputs, dtype);
     let mut output = Tensor::zeros(dtype, &case.out_shape);
 
     let views: Vec<TensorView<'_>> = inputs.iter().map(|t| t.view()).collect();
     let mut out_view = [output.view_mut()];
-    let mut kernel = PreparedKernel::new(&cpu, kernel, &views, &out_view);
+    let mut kernel = PreparedKernel::new(cpu, kernel, &views, &out_view);
     kernel.execute(&views, &mut out_view)?;
     Ok(output.to_f32())
 }
@@ -127,7 +144,7 @@ fn assert_bf16_matches_f32(case: &OpCase) {
 
 #[test]
 fn window_pool_bf16_starts_at_opset_22_and_executes_natively() {
-    let ep = CpuExecutionProvider::new().unwrap();
+    let ep = CpuExecutionProvider::for_ort_plugin().unwrap();
     let input_values: Vec<f32> = (1..=16).map(|value| value as f32).collect();
     let shape = static_shape([1, 1, 4, 4]);
 
@@ -182,7 +199,7 @@ fn window_pool_bf16_starts_at_opset_22_and_executes_natively() {
 
 #[test]
 fn lp_normalization_supported_dtypes_are_admitted_across_opsets() {
-    let ep = CpuExecutionProvider::new().unwrap();
+    let ep = CpuExecutionProvider::for_ort_plugin().unwrap();
     let node = Node::new(
         NodeId(0),
         "LpNormalization",
@@ -210,7 +227,7 @@ fn lp_normalization_supported_dtypes_are_admitted_across_opsets() {
 
 #[test]
 fn instance_normalization_dtype_admission_changes_at_opset22() {
-    let ep = CpuExecutionProvider::new().unwrap();
+    let ep = CpuExecutionProvider::for_ort_plugin().unwrap();
     let node = Node::new(
         NodeId(0),
         "InstanceNormalization",
@@ -245,7 +262,7 @@ fn instance_normalization_dtype_admission_changes_at_opset22() {
 }
 
 #[test]
-fn lp_normalization_bf16_legacy_opset_matches_independent_golden() {
+fn lp_normalization_bf16_matches_independent_golden() {
     let case = OpCase {
         op: "LpNormalization",
         domain: "",
@@ -355,9 +372,9 @@ fn trig_cases() -> impl Iterator<Item = OpCase> {
 }
 
 #[test]
-fn trig_bf16_native_opset_boundary() {
-    let ep = CpuExecutionProvider::new().unwrap();
-    for mut case in trig_cases() {
+fn trig_bf16_plugin_opset_boundary() {
+    let ep = CpuExecutionProvider::for_ort_plugin().unwrap();
+    for case in trig_cases() {
         let node = Node::new(NodeId(0), case.op, vec![], vec![]);
         let shapes = [nxrt_ir::static_shape([2, 3])];
         let bf16 = [DataType::BFloat16];
@@ -367,11 +384,10 @@ fn trig_bf16_native_opset_boundary() {
         );
         assert_bf16_matches_f32(&case);
 
-        case.opset = 21;
         let claim = ep.supports_op(&node, 21, &shapes, &bf16, &[]);
         let reason = format!("{} does not accept BF16 (BFloat16) at opset 21", case.op);
         assert!(claim.reason().is_some_and(|s| s.contains(&reason)));
-        let error = try_run_case(&case, FloatDType::Bf16).unwrap_err();
+        let error = run_at_revision(&case, FloatDType::Bf16, &ep, 21).unwrap_err();
         assert!(error.to_string().contains(&reason), "{error}");
 
         for dtype in [DataType::Float16, DataType::Float32, DataType::Float64] {
@@ -676,7 +692,7 @@ fn no_op_rejects_bf16_at_runtime() {
 }
 
 #[test]
-fn opset_22_activations_match_independent_bf16_goldens() {
+fn activations_match_independent_bf16_goldens() {
     let values = vec![-2.0, -0.5, 0.0, 0.5, 2.0];
     let cases = [
         (

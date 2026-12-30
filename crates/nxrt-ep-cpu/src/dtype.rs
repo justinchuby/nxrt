@@ -870,15 +870,21 @@ pub(crate) mod bf16x {
     }
 }
 
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2",
+    not(miri)
+))]
+pub(crate) mod sse2;
+
 /// Widen a contiguous `f16` slice (as raw `u16` bit patterns) into an equal-length
-/// `f32` slice, using the [`f16c`] hardware path when available and falling back
-/// to the scalar [`half`] conversion otherwise. `src.len()` must equal `dst.len()`.
+/// `f32` slice using F16C, SSE2, NEON or portable conversion.
 ///
 /// Exposed so hot-path kernels (e.g. GroupQueryAttention building its `present`
 /// KV cache) can widen a past-cache head-run *directly into* their destination
 /// buffer, skipping a separate owned widen followed by an `f32`→`f32` copy.
 pub fn widen_f16_slice_into(src: &[u16], dst: &mut [f32]) {
-    debug_assert_eq!(src.len(), dst.len());
+    assert_eq!(src.len(), dst.len());
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if f16c::available() {
         // SAFETY: `f16c::available()` confirmed `f16c` + `avx2`; lengths match.
@@ -887,6 +893,20 @@ pub fn widen_f16_slice_into(src: &[u16], dst: &mut [f32]) {
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     neon_f16_to_f32_bulk(src, dst);
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    ))]
+    // SAFETY: SSE2 is enabled and the destination covers every source lane.
+    unsafe {
+        sse2::widen::<false, true>(src, dst.as_mut_ptr());
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    )))]
     #[cfg(not(all(target_arch = "aarch64", not(miri))))]
     for (d, &s) in dst.iter_mut().zip(src) {
         #[cfg(miri)]
@@ -905,7 +925,7 @@ pub fn widen_f16_slice_into(src: &[u16], dst: &mut [f32]) {
 /// BF16 is the high 16 bits of IEEE f32, so widening is an exact shift with no
 /// floating-point conversion or rounding.
 pub fn widen_bf16_slice_into(src: &[u16], dst: &mut [f32]) {
-    debug_assert_eq!(src.len(), dst.len());
+    assert_eq!(src.len(), dst.len());
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if bf16x::available() {
         // SAFETY: `bf16x::available()` confirmed `avx2`; lengths match.
@@ -914,6 +934,20 @@ pub fn widen_bf16_slice_into(src: &[u16], dst: &mut [f32]) {
     }
     #[cfg(target_arch = "aarch64")]
     neon_bf16_to_f32_bulk(src, dst);
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    ))]
+    // SAFETY: SSE2 is enabled and the destination covers every source lane.
+    unsafe {
+        sse2::widen::<true, false>(src, dst.as_mut_ptr());
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    )))]
     #[cfg(not(target_arch = "aarch64"))]
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = f32::from_bits((s as u32) << 16);
@@ -930,7 +964,7 @@ pub fn widen_bf16_slice_into(src: &[u16], dst: &mut [f32]) {
 /// silently change the bits every downstream kernel sees. Use the raw
 /// [`widen_bf16_slice_into`] only where no such contract exists.
 pub fn widen_bf16_slice_quieting_into(src: &[u16], dst: &mut [f32]) {
-    debug_assert_eq!(src.len(), dst.len());
+    assert_eq!(src.len(), dst.len());
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if bf16x::available() {
         // SAFETY: `bf16x::available()` confirmed `avx2`; lengths match.
@@ -939,16 +973,26 @@ pub fn widen_bf16_slice_quieting_into(src: &[u16], dst: &mut [f32]) {
     }
     #[cfg(target_arch = "aarch64")]
     neon_bf16_to_f32_quieting_bulk(src, dst);
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    ))]
+    // SAFETY: SSE2 is enabled and the destination covers every source lane.
+    unsafe {
+        sse2::widen::<true, true>(src, dst.as_mut_ptr());
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    )))]
     #[cfg(not(target_arch = "aarch64"))]
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = half::bf16::from_bits(s).to_f32();
     }
 }
 
-/// Narrow contiguous `f32` values into `f16` bit patterns.
-///
-/// Counterpart to [`widen_f16_slice_into`]: F16C `vcvtps2ph` on x86 with F16C +
-/// AVX2, NEON `fcvtn` on aarch64, scalar [`half`] otherwise. All three round to
 /// Narrow contiguous `f32` values into raw `f16` output pointer `dst`,
 /// rounding to nearest-even and writing through raw pointers so uninitialized
 /// output buffers remain sound.
@@ -968,6 +1012,20 @@ pub(crate) unsafe fn narrow_f16_slice_into_ptr(src: &[f32], dst: *mut u16) {
     unsafe {
         neon_f32_to_f16_bulk_ptr(src, dst);
     }
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    ))]
+    // SAFETY: SSE2 is enabled and the destination covers every source lane.
+    unsafe {
+        sse2::narrow::<false>(src, dst);
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    )))]
     #[cfg(not(all(target_arch = "aarch64", not(miri))))]
     for (i, &s) in src.iter().enumerate() {
         #[cfg(miri)]
@@ -1018,6 +1076,20 @@ pub(crate) unsafe fn narrow_bf16_slice_into_ptr(src: &[f32], dst: *mut u16) {
     unsafe {
         neon_f32_to_bf16_bulk_ptr(src, dst);
     }
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    ))]
+    // SAFETY: SSE2 is enabled and the destination covers every source lane.
+    unsafe {
+        sse2::narrow::<true>(src, dst);
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2",
+        not(miri)
+    )))]
     #[cfg(not(target_arch = "aarch64"))]
     for (i, &s) in src.iter().enumerate() {
         // SAFETY: caller guarantees `dst` has `src.len()` writable aligned `u16` slots.

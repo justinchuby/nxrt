@@ -829,7 +829,9 @@ impl Engine {
                     }
                 }
             }
-            if !verify_k_candidates.is_empty() && native.has_verify_trajectories() {
+            if !verify_k_candidates.is_empty()
+                && (native.has_verify_trajectories() || native.supports_dflash2_target())
+            {
                 let max_verify_rows =
                     (nxrt_mobius::models::hybrid_causal::MAX_VERIFY_TRAJECTORY_STEPS as usize)
                         .min(max_ctx.saturating_sub(32));

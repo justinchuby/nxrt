@@ -93,11 +93,11 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
     val model = pin.open(root)
     val ready = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
-    val features = withFeatures(host) { it.run(mapOf("pcm" to signal), listOf("audio_signal", "length")) }
+    val features = withFeatures(host) { Catalog.nemoFeatures.run(it, mapOf("pcm" to signal)) }
     val prepared = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
     val logits = Session.open(model.absolutePath, maxLoadBytes = 30_000_000, admission = host).use {
-        it.run(features, listOf("logprobs")).getValue("logprobs")
+        Catalog.nemo.run(it, features).getValue("logprobs")
     }
     val recognized = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
@@ -107,7 +107,7 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
         recognized - prepared, end - recognized))
 }
 
-internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, asset: String = "nemo_features.onnx.textproto", block: (Session) -> T): T {
+internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, asset: String = Catalog.nemoFeatures.artifact, block: (Session) -> T): T {
     val graph = File.createTempFile("features", ".onnx.textproto", cacheDir)
     return try {
         assets.open(asset).use { input ->

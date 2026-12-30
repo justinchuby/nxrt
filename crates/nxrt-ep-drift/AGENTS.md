@@ -3,7 +3,6 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Apply test-only fusion controls both at pass registration and when the whole-graph compiler rediscovers a pattern. Keep production plugin ABI unchanged.
 - Offer synchronous typed convolution and whole-chain compilation to explicit in-process Rust callers. Keep intermediate signals inside the graph and export chronological histories at the requested cut. Reuse the backend and shader from tensor execution. Keep history publication, placement and fallback outside Drift.
 - Match GGUF and projection patterns before `region_defaults` supplies literal ONNX attributes for region fusion. Convert privately to opset 29. Keep physical input/output counts because kernel selection can depend on arity.
 - MLDrift-backed graph-compiling dynamic plugin EP (`metal` / `opencl` / `opengl_es` / `webgpu`) lowering claimed ONNX subgraphs to MLDrift executables.
@@ -18,3 +17,18 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Dependency boundary
 - Concrete plugin EP; depends downward on `ep-api`, `ep-plugin`, `ep-ops`, `ir`, `shape-inference`, `optimizer`, `onnx-std` (schema defaults within claimed regions), `quantization`, and `mldrift-sys`.
 - Consume the graph compiler through `GraphKernelCompiler`; the factory uses `nxrt-executor` and the compact-row leaf binds portable Host kernels from lower crates. `nxrt-session` and `nxrt-ep-cpu` are test-only.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Declare private rules locally and expose them only in diagnostic builds.
+Separate discovery, conflict resolution, layout selection and dispatch
+emission. Use a validated regional plan to own consumed nodes and outputs.
+Check the same policy at pass and whole-graph selection sites before consuming
+views. Keep distinct-input Sigmoid products separate from Swish and preserve
+larger packed, attention and recurrent matches.
+
+Finish private graph mutation in `drift/graph/prepare.rs` before indexing.
+Use `selection::Candidate` and `admit!` for closed regions. Include every
+non-anchor result the dispatch publishes. Discover paired state writers in
+`scatter_pairs.rs`. Upgrade competing plans atomically with `selection::combine`.
+Test the rejected path as well as the winning dispatch.

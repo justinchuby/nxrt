@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Keep test-only fusion identifiers and explicit optional pass selection in the fusion-ablation feature. Never classify passes by a name suffix or suppress mandatory preparation.
+- Supply composable rule sets and typed match results. Keep diagnostics optional and preserve mandatory preparation under every selection.
 - Verify broadcast targets from exact dataflow or static extents. Keep state writers and their index tensors explicit. Preserve private attention scales, rotary signs and normalization constants unless their values and use boundaries prove the standard replacement.
 - Own read-only expression recognition shared with the Mobius authoring audit. Keep rewrite decisions, scope and scheduling separate from matching. Run compound fusions before sharing expressions that would change reader counts.
 - Canonicalize closed FP32 linear projections with a channel Add into standard Gemm C. Respect the caller's opset limits and allow providers to defer MatMul bias to larger fusions. Keep low-precision intermediate rounding observable.
@@ -16,3 +16,25 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Graph compiler layer; depends downward only on `nxrt-ir` and `nxrt-tracer`.
+
+## Fusion registration
+
+Own portable rules and reusable registration, selection and observation tools.
+A shared rule describes its own identity and family. Keep provider-private
+identifiers, hardware predicates, ordering and dispatch with their provider.
+Prefer one recognizer for standard ONNX rewrites and compound consumers.
+Allow an EP to defer a rewrite when it would hide a larger match or change
+rounding. Never infer a rule from a name suffix.
+
+Keep `portable_rules!` limited to shared transformations. First-party EPs
+use `fusion_rules!` in their own `src/fusion.rs` under `fusion-ablation`.
+Keep `python3 scripts/check_fusion_registry.py` passing when changing IDs,
+families or compiler selectors. Run `python3 scripts/check_fusion_patterns.py`
+for declarative rules. Review procedural and generated patterns separately.
+Use the same expression with separate native and ORT boundary policies
+when both callers need the same algebra.
+
+When moving a rule, test standard and decomposed inputs. Check numerical
+and state semantics, downstream compound matches and fallback. Review the
+[current preparation pipeline](../../docs/architecture/EP_GRAPH_PREPARATION.md)
+alongside the target architecture.

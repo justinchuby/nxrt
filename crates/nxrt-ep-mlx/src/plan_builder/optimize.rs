@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(super) fn partition(
+    #[cfg(feature = "fusion-ablation")] policy: &nxrt_optimizer::ablation::Ablation,
     api: &ort::OrtApi,
     source: &OrtGraphSnapshot,
     bindings: &GraphSidecars,
@@ -23,51 +24,61 @@ pub(super) fn partition(
     let _phase = crate::trace::tracer().phase("optimize");
     let graph = candidate(api, source, bindings)?;
     let inputs = graph.inputs().to_vec();
-    nxrt_ep_ops::optimize::standard_for_partition(graph, &PassContext::new(), |graph| {
-        graph.validate().ok()?;
-        if graph
-            .outputs()
-            .iter()
-            .any(|&id| graph.value(id).producer().is_none())
-        {
-            // The final output copy must still have an MLX producer.
-            return None;
-        }
-        with_ort_graph(graph, |local, raw| {
-            // Never mix this projection with the host's callback table.
-            // SAFETY: with_ort_graph owns the live graph and matching API here.
-            let rewritten = unsafe { OrtGraphSnapshot::from_ort(local, raw) }?;
-            if !same_boundary(source, &inputs, &rewritten) {
-                return Err("rewrite changed partition input or output metadata".to_owned());
+    nxrt_ep_ops::optimize::standard_for_partition_with_rules(
+        graph,
+        &PassContext::new(),
+        |rules| {
+            #[cfg(feature = "fusion-ablation")]
+            let rules = rules.with_ablation(policy.clone());
+            rules
+        },
+        |graph| {
+            graph.validate().ok()?;
+            if graph
+                .outputs()
+                .iter()
+                .any(|&id| graph.value(id).producer().is_none())
+            {
+                // The final output copy must still have an MLX producer.
+                return None;
             }
-            // SAFETY: the only initializers in this projection are compiler
-            // literals. The normal owned-initializer path copies them on lowering.
-            let mut sidecars =
-                unsafe { GraphSidecars::capture(local, raw, &rewritten, &HashMap::new()) }?;
-            for &raw_node in sidecars.nodes.values() {
-                let view = NodeView::new(local, raw_node);
-                claim_decision(&view).map_err(|reason| format!("{}: {reason}", view.op_type()))?;
-                if node_uses_float64(&view) {
-                    return Err(format!(
-                        "{} requires a different execution stream",
-                        view.op_type()
-                    ));
+            with_ort_graph(graph, |local, raw| {
+                // Never mix this projection with the host's callback table.
+                // SAFETY: with_ort_graph owns the live graph and matching API here.
+                let rewritten = unsafe { OrtGraphSnapshot::from_ort(local, raw) }?;
+                if !same_boundary(source, &inputs, &rewritten) {
+                    return Err("rewrite changed partition input or output metadata".to_owned());
                 }
-            }
-            for (&id, data) in &bindings.initializers {
-                let name = &source.values[&id].name;
-                // same_boundary checked the lifted weight inputs as well.
-                let slot = rewritten.value_by_name[name];
-                if sidecars.initializers.insert(slot, data.clone()).is_some() {
-                    return Err(format!("rewrite shadowed weight {name}"));
+                // SAFETY: the only initializers in this projection are compiler
+                // literals. The normal owned-initializer path copies them on lowering.
+                let mut sidecars =
+                    unsafe { GraphSidecars::capture(local, raw, &rewritten, &HashMap::new()) }?;
+                for &raw_node in sidecars.nodes.values() {
+                    let view = NodeView::new(local, raw_node);
+                    claim_decision(&view)
+                        .map_err(|reason| format!("{}: {reason}", view.op_type()))?;
+                    if node_uses_float64(&view) {
+                        return Err(format!(
+                            "{} requires a different execution stream",
+                            view.op_type()
+                        ));
+                    }
                 }
-            }
-            lower(local, &rewritten, &sidecars)
-        })
-        .flatten()
-        .inspect_err(|reason| log::debug!("MLX retained the source partition: {reason}"))
-        .ok()
-    })
+                for (&id, data) in &bindings.initializers {
+                    let name = &source.values[&id].name;
+                    // same_boundary checked the lifted weight inputs as well.
+                    let slot = rewritten.value_by_name[name];
+                    if sidecars.initializers.insert(slot, data.clone()).is_some() {
+                        return Err(format!("rewrite shadowed weight {name}"));
+                    }
+                }
+                lower(local, &rewritten, &sidecars)
+            })
+            .flatten()
+            .inspect_err(|reason| log::debug!("MLX retained the source partition: {reason}"))
+            .ok()
+        },
+    )
     .inspect_err(|reason| log::debug!("MLX skipped ONNX rewrites: {reason}"))
     .ok()?
 }
@@ -450,17 +461,24 @@ mod tests {
             let bindings =
                 unsafe { GraphSidecars::capture(api, raw, &source, &HashMap::new()) }.unwrap();
             let mut attempted = false;
-            let result = partition(api, &source, &bindings, |_, rewritten, bindings| {
-                attempted = true;
-                let expand = rewritten.nodes.values().next().unwrap();
-                assert_eq!(expand.since_version, 29);
-                assert!(
-                    bindings
-                        .initializers
-                        .contains_key(&expand.input_slots[1].unwrap())
-                );
-                Err("declined at lowering".into())
-            });
+            let result = partition(
+                #[cfg(feature = "fusion-ablation")]
+                &Default::default(),
+                api,
+                &source,
+                &bindings,
+                |_, rewritten, bindings| {
+                    attempted = true;
+                    let expand = rewritten.nodes.values().next().unwrap();
+                    assert_eq!(expand.since_version, 29);
+                    assert!(
+                        bindings
+                            .initializers
+                            .contains_key(&expand.input_slots[1].unwrap())
+                    );
+                    Err("declined at lowering".into())
+                },
+            );
             assert!(attempted && result.is_none());
             let original = candidate(api, &source, &bindings).unwrap();
             let expand = original.nodes().values().next().unwrap();

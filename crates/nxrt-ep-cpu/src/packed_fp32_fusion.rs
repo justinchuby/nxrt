@@ -337,10 +337,7 @@ fn is_silu_activation_node(node: &Node) -> bool {
         return false;
     }
     if node.is_default_domain() && node.op_type == "Swish" {
-        match node.attr("alpha") {
-            None => true,
-            Some(a) => a.as_float().is_some_and(|v| v == 1.0),
-        }
+        nxrt_optimizer::expression::swish_alpha(node) == Some(1.0)
     } else {
         node.domain() == MICROSOFT_DOMAIN && node.op_type == "Silu" && node.attributes.is_empty()
     }

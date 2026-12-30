@@ -248,16 +248,26 @@ fn candidate(
     {
         return Err("router must use FLOAT Softmax over all experts before selection");
     }
-    let down_reshape = get(down, "Reshape")?;
-    require(down_reshape, "Reshape", &[])?;
-    let [down_proj, down_shape] = inputs(down_reshape)?;
+    let (down_proj, down_shape) = if producer(g, down, "Reshape").is_ok() {
+        let reshape = get(down, "Reshape")?;
+        require(reshape, "Reshape", &[])?;
+        let [source, shape] = inputs(reshape)?;
+        (source, Some(shape))
+    } else {
+        (down, None)
+    };
     let p2 = projection(g, down_proj)?;
     let act_reshape = get(p2.activation, "Reshape")?;
     require(act_reshape, "Reshape", &[])?;
     let [act, act_shape] = inputs(act_reshape)?;
-    let select_reshape = get(p2.routes, "Reshape")?;
-    require(select_reshape, "Reshape", &[])?;
-    let [down_ids, select_shape] = inputs(select_reshape)?;
+    let (down_ids, select_shape) = if producer(g, p2.routes, "Reshape").is_ok() {
+        let reshape = get(p2.routes, "Reshape")?;
+        require(reshape, "Reshape", &[])?;
+        let [source, shape] = inputs(reshape)?;
+        (source, Some(shape))
+    } else {
+        (p2.routes, None)
+    };
 
     // Match the explicit FLOAT SiLU arithmetic, including its rounding points.
     let activation = get(act, "Mul")?;
@@ -323,9 +333,11 @@ fn candidate(
         || !eq(split_sizes, &[ih, ih])
         || !axis(split, 3, 2, None)
         || split.attributes.len() != 1
-        || !eq(down_shape, &[-1, kh, hh])
+        // Only k=1 leaves [T,1,H] and [T,1] unchanged. The shape
+        // checks below also prove that the token axis is shared.
+        || down_shape.map_or(k != 1, |shape| !eq(shape, &[-1, kh, hh]))
         || !eq(act_shape, &[-1, ih])
-        || !eq(select_shape, &[-1, 1])
+        || select_shape.map_or(k != 1, |shape| !eq(shape, &[-1, 1]))
         || down_ids != *selected
         || p1.routes != *selected
         || *gate_out != gate

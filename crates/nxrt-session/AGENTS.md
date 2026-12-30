@@ -49,3 +49,9 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## KV storage boundary
 
 Apply KV storage conversions only on explicit execution copies with declared bindings. Keep standard ONNX boundaries visible to EPs. Leave ordinary ONNX model loading and unrelated state untouched. E4M3FN storage uses saturating conversion with unit scale. Packed Q4_1 storage keeps `uint8` rows of self-contained 32-element blocks; it encodes only appended rows and attends over their decoded values, so chunked and one-shot steps store identical bytes.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Keep rule discovery and fusion ordering outside session orchestration. Preserve
+the original graph for other providers and retain the last admitted candidate
+on decline. Never require diagnostics for placement or execution.

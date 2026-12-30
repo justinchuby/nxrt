@@ -40,14 +40,10 @@ fn region_schedule_checks_identity_workspace_before_publication() {
             .prepare_with_device_bindings(&feeds, &mut bindings, None),
     );
     rejects(session.exec.run(&feeds));
-    rejects(session.exec.run_host_inputs(&views));
-    rejects(session.exec.run_scoped_host_inputs(&views));
+    rejects(session.run_host_inputs(&views));
+    rejects(session.run_scoped_host_inputs(&views));
     rejects(session.exec.run_with_device_bindings(&feeds, &mut bindings));
-    rejects(
-        session
-            .exec
-            .run_scoped_host_inputs_with_device_bindings(&views, &mut bindings),
-    );
+    rejects(session.run_host_inputs_with_device_bindings(&views, &mut bindings));
     rejects(
         session
             .exec
@@ -83,6 +79,7 @@ fn traffic_observation_keeps_bound_execution_on_the_session_plan() {
     struct Probe {
         inner: Box<dyn Kernel>,
         armed: bool,
+        fail_on: Option<u32>,
         bytes: AtomicUsize,
     }
     impl Kernel for Probe {
@@ -95,8 +92,13 @@ fn traffic_observation_keeps_bound_execution_on_the_session_plan() {
             Ok(())
         }
 
-        fn arm_block_quantized_moe_traffic(&mut self, _: u32) -> EpResult<bool> {
+        fn arm_block_quantized_moe_traffic(&mut self, request: u32) -> EpResult<bool> {
             assert!(!self.armed);
+            if self.fail_on == Some(request) {
+                return Err(nxrt_ep_api::EpError::KernelFailed(
+                    "probe arm failed".into(),
+                ));
+            }
             self.armed = true;
             self.reset_block_quantized_moe_traffic()?;
             Ok(true)
@@ -128,12 +130,33 @@ fn traffic_observation_keeps_bound_execution_on_the_session_plan() {
         Box::new(Probe {
             inner,
             armed: false,
+            fail_on: None,
             bytes: AtomicUsize::new(0),
         })
     });
+    let mut other = AcceleratorEp::new(vec!["Neg"]);
+    other.device = DeviceId::cpu();
+    other.wrap_kernel = Some(|inner| {
+        Box::new(Probe {
+            inner,
+            armed: false,
+            fail_on: Some(19),
+            bytes: AtomicUsize::new(0),
+        })
+    });
+    let slots = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(ep),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::new(other),
+        },
+    ];
     let mut session = crate::InferenceSession::builder()
         .model_graph(build_chain(&["Relu"]), weights())
-        .execution_provider(Arc::new(ep))
+        .execution_provider(slots[0].provider.clone())
         .build()
         .unwrap();
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
@@ -169,6 +192,75 @@ fn traffic_observation_keeps_bound_execution_on_the_session_plan() {
             observer.finish().unwrap();
         }
     }
+    let graph = build_chain(&["Relu", "Neg"]);
+    let limits = OnnxLoadLimits::default();
+    let mut routed = plan(&graph, &slots, &limits)
+        .unwrap()
+        .into_session(&graph, &weights(), &slots, &limits)
+        .unwrap();
+    assert_eq!(routed.exec.native_regions().len(), 2);
+    let expected = routed.run(&feeds).unwrap();
+    let failed = routed
+        .observe_block_quantized_moe_traffic(BlockQuantizedMoeTrafficConfig { request_id: 19 })
+        .err()
+        .unwrap();
+    assert!(failed.to_string().contains("probe arm failed"));
+    let mut observer = routed
+        .observe_block_quantized_moe_traffic(BlockQuantizedMoeTrafficConfig { request_id: 20 })
+        .unwrap();
+    let output = observer.run_with_device_bindings(&feeds, &mut []).unwrap();
+    assert_eq!(
+        output[0].as_ref().unwrap().as_bytes(),
+        expected[0].as_bytes()
+    );
+    assert_eq!(
+        observer
+            .snapshot()
+            .unwrap()
+            .traffic
+            .logical_route_demand_bytes,
+        32
+    );
+    observer
+        .reset_phase(BlockQuantizedMoeTrafficPhase::Decode)
+        .unwrap();
+    assert_eq!(
+        observer
+            .snapshot()
+            .unwrap()
+            .traffic
+            .logical_route_demand_bytes,
+        0
+    );
+    observer.finish().unwrap();
+}
+
+#[test]
+fn activation_estimates_are_local_to_each_native_region() {
+    let slots = [cpu_slot(0), cpu_slot(1)];
+    let graph = build_chain(&["Relu", "Neg"]);
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let mut routed = plan_assigned(std::borrow::Cow::Borrowed(&graph), false, &slots, |id| {
+        Some(EpId(id.0))
+    })
+    .unwrap()
+    .into_session(&graph, &weights(), &slots, &Default::default())
+    .unwrap();
+    assert!(!routed.enable_activation_memory_plan());
+    assert_eq!(routed.enable_region_activation_memory_plans(), 2);
+    assert!(
+        routed
+            .region_activation_memory_plan_stats()
+            .all(|(_, stats)| stats.is_none())
+    );
+    routed.run(&[("x", &input)]).unwrap();
+    let stats = routed
+        .region_activation_memory_plan_stats()
+        .collect::<Vec<_>>();
+    assert_eq!(stats.len(), 2);
+    assert_ne!(stats[0].0, stats[1].0);
+    assert!(stats.iter().all(|(_, s)| s.is_some()));
+    assert!(routed.activation_memory_plan_stats().is_none());
 }
 
 fn softmax_chain(providers: &[ProviderPlacement]) -> (Graph, Vec<Partition>) {

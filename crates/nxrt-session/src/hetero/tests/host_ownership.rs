@@ -899,15 +899,12 @@ fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
         provider: chosen.clone(),
     }];
     let limits = OnnxLoadLimits::default();
-    let error = execute(
-        &saved.heterogeneous,
-        &graph,
-        &weights(),
-        &slots,
-        &[("x", &x)],
-        &limits,
-    )
-    .expect_err("the saved offer must keep its discovery initializer store");
+    let error = saved
+        .heterogeneous
+        .clone()
+        .into_session(&graph, &weights(), &slots, &limits)
+        .and_then(|mut session| session.run(&[("x", &x)]))
+        .expect_err("the saved offer must keep its discovery initializer store");
     assert!(
         error
             .to_string()
@@ -916,15 +913,10 @@ fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
     );
     let mut changed = saved.heterogeneous.clone();
     changed.legalized_graph = Some(Arc::new(graph.clone()));
-    let error = execute(
-        &changed,
-        &graph,
-        session.initializer_store(),
-        &slots,
-        &[("x", &x)],
-        &limits,
-    )
-    .expect_err("a cloned source is not the selected claim snapshot");
+    let error = changed
+        .into_session(&graph, session.initializer_store(), &slots, &limits)
+        .and_then(|mut session| session.run(&[("x", &x)]))
+        .expect_err("a cloned source is not the selected claim snapshot");
     assert!(error.to_string().contains("discovery source"), "{error}");
     assert_eq!(*chosen.compiled_host_claims.lock().unwrap(), offers);
     assert_eq!(
@@ -1595,7 +1587,7 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
                 matches!(
                     &error,
                     SessionError::RegionBuild { provider, region, source: nxrt_ep_api::EpError::KernelFailed(message) }
-                        if provider == "accel_ep" && region.contains("ai.onnx::Relu@17")
+                        if provider == "accel_ep" && region.contains("ai.onnx::Relu@29")
                             && message == "recorded model source path"
                 ),
                 "{error}"

@@ -1,4 +1,5 @@
-//! Admission for frame-synchronous, non-generative speech workflows.
+//! Admission for speech workflows.
+pub mod paired;
 use crate::schema::SequenceDecodingSpec;
 use crate::task_profiles::EncodedMediaInput;
 use crate::{

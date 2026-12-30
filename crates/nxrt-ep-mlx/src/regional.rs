@@ -1043,6 +1043,8 @@ mod tests {
         let mut disabled = planned();
         let mut independent = planned();
         crate::runtime::CompileOptions {
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             enable_compile: false,
             shadow: std::sync::Arc::new(crate::shadow::ShadowPipeline::new()),
             quarantine: std::sync::Arc::new(crate::runtime::SessionQuarantine::new()),
@@ -1057,6 +1059,8 @@ mod tests {
         // Enabling compilation must not promote a family rejected by its own guard.
         independent.compiled.enabled = false;
         crate::runtime::CompileOptions {
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             enable_compile: true,
             shadow: std::sync::Arc::new(crate::shadow::ShadowPipeline::new()),
             quarantine: std::sync::Arc::new(crate::runtime::SessionQuarantine::new()),

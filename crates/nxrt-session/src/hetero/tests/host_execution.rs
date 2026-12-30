@@ -43,10 +43,13 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
             .iter()
             .map(|&(name, tensor)| (name, tensor.borrow_host().unwrap()))
             .collect::<Vec<_>>();
-        let error = executor.run_host_inputs(&views).unwrap_err().to_string();
+        let error = executor
+            .run_inputs(RegionInputs::Host(&views), None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(reason), "{error}");
         let error = executor
-            .run_scoped_host_inputs(&views)
+            .run_inputs(RegionInputs::ScopedHost(&views), None)
             .unwrap_err()
             .to_string();
         assert!(error.contains(reason), "{error}");
@@ -67,8 +70,15 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
                 (feeds[0].0, feeds[0].1.borrow_host().unwrap()),
                 (feeds[1].0, view),
             ];
-            assert_byte_identical(&executor.run_host_inputs(&views).unwrap(), &expected);
-            let outputs = executor.run_scoped_host_inputs(&views).unwrap();
+            assert_byte_identical(
+                &executor
+                    .run_inputs(RegionInputs::Host(&views), None)
+                    .unwrap(),
+                &expected,
+            );
+            let outputs = executor
+                .run_inputs(RegionInputs::ScopedHost(&views), None)
+                .unwrap();
             padded.fill(0);
             outputs
         };
@@ -160,7 +170,9 @@ fn repeated_string_results_match_across_whole_and_mixed_plans() {
         let feeds = [("x", &x), ("text", &strings)];
         for outputs in [
             whole.run_outputs(&feeds).unwrap(),
-            mixed.run_outputs(&feeds).unwrap(),
+            mixed
+                .run_input_values(RegionInputs::Tensors(&feeds))
+                .unwrap(),
             mixed.run_outputs_with_maps(&feeds, &[]).unwrap(),
         ] {
             assert_eq!(outputs[3].as_tensor().unwrap().to_vec_f32(), [-value; 4]);
@@ -942,7 +954,7 @@ fn empty_graph_has_no_partitions() {
     // A graph with a single pass-through value (input == output) and no nodes:
     // no partitions, no transfers; execution returns the input unchanged.
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let v = graph.create_named_value("x", DataType::Float32, static_shape([3]));
     graph.add_input(v);
     graph.add_output(v);
@@ -953,15 +965,10 @@ fn empty_graph_has_no_partitions() {
     assert!(plan.transfers.is_empty());
 
     let x = Tensor::from_f32(&[3], &[7.0, 8.0, 9.0]).unwrap();
-    let out = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &x)],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let out = plan
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[("x", &x)]))
+        .unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].as_bytes(), x.as_bytes());
 }
@@ -969,7 +976,7 @@ fn empty_graph_has_no_partitions() {
 #[test]
 fn initializer_only_outputs_use_canonical_bytes_including_zero_size() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let values = graph.create_named_value("values", DataType::Int64, static_shape([3]));
     graph.set_initializer(values, inline_i64(&[3], &[7, -2, 99]));
     graph.add_output(values);
@@ -982,15 +989,10 @@ fn initializer_only_outputs_use_canonical_bytes_including_zero_size() {
     assert!(plan.partitions.is_empty());
     assert!(plan.transfers.is_empty());
 
-    let output = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let output = plan
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[]))
+        .unwrap();
     assert_eq!(output.len(), 2);
     assert_eq!(output[0].dtype, DataType::Int64);
     assert_eq!(output[0].shape, [3]);
@@ -1011,7 +1013,7 @@ fn initializer_only_outputs_use_canonical_bytes_including_zero_size() {
 #[test]
 fn initializer_consumed_by_partition_and_returned_as_output_is_not_a_transfer() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let bias = graph.create_named_value("bias", DataType::Float32, static_shape([4]));
@@ -1091,16 +1093,11 @@ fn unknown_producerless_output_fails_with_source_classification() {
     graph.add_output(orphan);
     let providers = vec![cpu_slot(0)];
     let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
-    let error = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap_err()
-    .to_string();
+    let error = plan
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[]))
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("orphan"), "{error}");
     assert!(
         error.contains("neither a graph input nor an initializer"),
@@ -1127,7 +1124,7 @@ fn node_unsupported_by_all_providers_fails_before_execution() {
         "the error must preserve both provider decline reasons: {msg}"
     );
     assert!(msg.contains("ai.onnx::Sqrt"), "{msg}");
-    assert!(msg.contains("opset 17"), "{msg}");
+    assert!(msg.contains("opset 29"), "{msg}");
 }
 
 #[test]
@@ -1140,4 +1137,89 @@ fn placement_is_deterministic_across_runs() {
     assert_eq!(a.node_placement, b.node_placement);
     assert_eq!(a.partitions, b.partitions);
     assert_eq!(a.transfers, b.transfers);
+}
+
+#[test]
+fn routed_map_inputs_validate_before_dispatch_and_preserve_output_order() {
+    use crate::map_sequence::{MapKeys, MapSequence};
+    fn map_type(keys: DataType, values: DataType) -> nxrt_ir::onnx::TypeProto {
+        use nxrt_ir::onnx::{TypeProto, type_proto};
+        TypeProto {
+            value: Some(type_proto::Value::MapType(Box::new(type_proto::Map {
+                key_type: keys.to_onnx(),
+                value_type: Some(Box::new(TypeProto {
+                    value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                        elem_type: values.to_onnx(),
+                        shape: None,
+                    })),
+                    ..Default::default()
+                })),
+            }))),
+            ..Default::default()
+        }
+    }
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let map = graph.create_named_value("map", DataType::Undefined, vec![]);
+    graph
+        .value_mut(map)
+        .set_declared_type(Some(map_type(DataType::Int64, DataType::Float32)));
+    let y = graph.create_named_value("vector", DataType::Float32, static_shape([1, 2]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([1, 2]));
+    graph.set_inputs(vec![map]);
+    graph.set_outputs(vec![map, z, map]);
+    let mut vectorize = Node::new(NodeId(0), "DictVectorizer", vec![Some(map)], vec![y]);
+    vectorize.set_domain("ai.onnx.ml");
+    vectorize.attributes.insert(
+        "int64_vocabulary".into(),
+        nxrt_ir::Attribute::Ints(vec![1, 2]),
+    );
+    let reader = graph.insert_node(vectorize);
+    graph.insert_node(Node::new(NodeId(1), "Neg", vec![Some(y)], vec![z]));
+    let providers = [cpu_slot(0), accel_slot(1, vec!["Neg"])];
+    let limits = OnnxLoadLimits::default();
+    let plan = plan_assigned(Cow::Borrowed(&graph), false, &providers, |id| {
+        Some(if id == reader { EpId(0) } else { EpId(1) })
+    })
+    .unwrap();
+    assert_eq!(plan.partitions.len(), 2);
+    let mut session = plan
+        .into_session(&graph, &weights(), &providers, &limits)
+        .unwrap();
+    let maps =
+        MapSequence::from_columns(MapKeys::Int64(vec![2, 1]), 2, vec![3., 4., 5., 6.]).unwrap();
+    let first = maps.at(0).unwrap();
+    let second = maps.at(1).unwrap();
+    assert!(session.run_outputs_with_maps(&[], &[]).is_err());
+    assert!(
+        session
+            .run_outputs_with_maps(&[], &[("unknown", &first)])
+            .is_err()
+    );
+    let wrong = MapSequence::from_columns(MapKeys::String(vec!["a".into()]), 1, vec![9.])
+        .unwrap()
+        .at(0)
+        .unwrap();
+    assert!(
+        session
+            .run_outputs_with_maps(&[], &[("map", &wrong)])
+            .is_err()
+    );
+    assert!(
+        session
+            .run_outputs_with_maps(&[], &[("map", &first), ("map", &second)])
+            .is_err()
+    );
+    for (input, expected) in [
+        (&first, [-4., -3.]),
+        (&second, [-6., -5.]),
+        (&first, [-4., -3.]),
+    ] {
+        let out = session
+            .run_outputs_with_maps(&[], &[("map", input)])
+            .unwrap();
+        assert!(out[0].as_map().is_some() && out[2].as_map().is_some());
+        assert_eq!(out[1].as_tensor().unwrap().to_vec_f32(), expected);
+    }
 }

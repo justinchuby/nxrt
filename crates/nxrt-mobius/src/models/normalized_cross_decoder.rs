@@ -11,6 +11,7 @@ use crate::{
     nn::{Linear, Projection3, ProjectionValues, read_parameter},
 };
 use nxrt_ir::{Attribute, DataType};
+use std::num::NonZeroUsize;
 
 pub struct NormalizedCrossDecoderLayer {
     pub self_norm: Parameter,
@@ -23,15 +24,24 @@ pub struct NormalizedCrossDecoderLayer {
     pub ffn: ClippedSwiGlu,
 }
 
+/// The tensor interface is for stand-alone replay. The paired interface
+/// consumes encoder-owned immutable projections and advances opaque history.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DecoderMemory {
+    ProjectOnDemand,
+    Prepared,
+}
+
 /// Unpadded chronological text chunks with explicit self KV feedback.
-/// Cross K/V is projected from read-only encoder memory on every call.
+/// Prepared mode reads opaque history and projected audio. Standalone mode
+/// projects encoder memory on demand and exposes tensor feedback.
 pub fn build_normalized_cross_decoder(
     attention: &RoundedCausalAttention,
     rotary: &SplitRotary,
     layers: &[NormalizedCrossDecoderLayer],
     embedding: Parameter,
-    final_norm: &Parameter,
-    epsilon: f32,
+    (final_norm, epsilon): (&Parameter, f32),
+    memory_mode: DecoderMemory,
     limits: Limits,
 ) -> Result<ComponentArtifact> {
     attention.validate()?;
@@ -84,11 +94,16 @@ pub fn build_normalized_cross_decoder(
     let past_tokens = graph.symbol("past_tokens")?;
     let ids = graph.input("input_ids", DataType::Int64, vec![batch, tokens])?;
     let pos = graph.input("position_ids", DataType::Int64, vec![batch, tokens])?;
-    let memory = graph.input(
-        "encoder_memory",
-        dtype,
-        vec![batch, frames, memory_width.into()],
-    )?;
+    let prepared = memory_mode == DecoderMemory::Prepared;
+    let memory = (!prepared)
+        .then(|| {
+            graph.input(
+                "encoder_memory",
+                dtype,
+                vec![batch, frames, memory_width.into()],
+            )
+        })
+        .transpose()?;
     let mask = graph.input(
         "output_attention_mask",
         DataType::Int32,
@@ -101,15 +116,28 @@ pub fn build_normalized_cross_decoder(
         &[(&table).into(), (&ids).into()],
         &[("axis", Attribute::Int(0))],
     )?;
+    let mut successors = Vec::new();
     let mut feedback = Vec::with_capacity(layers.len());
     for (i, l) in layers.iter().enumerate() {
-        let past = attention.declare(
-            &mut graph,
-            &format!("self_attention.{i}"),
-            i,
-            batch,
-            past_tokens,
-        )?;
+        let native = if prepared {
+            Some((
+                graph.kv_state_input(&format!("history.{i}"))?,
+                graph.kv_state_input(&format!("memory.{i}"))?,
+            ))
+        } else {
+            None
+        };
+        let past = (!prepared)
+            .then(|| {
+                attention.declare(
+                    &mut graph,
+                    &format!("self_attention.{i}"),
+                    i,
+                    batch,
+                    past_tokens,
+                )
+            })
+            .transpose()?;
         let (y, next) = graph.ops().with_scope(format!("layers/{i}"), |op| {
             let h = narrow_rms(op, &x, &l.self_norm, dtype, epsilon)?;
             let h = op.cast(&h, DataType::Float32)?;
@@ -124,13 +152,72 @@ pub fn build_normalized_cross_decoder(
             let query = narrow_rms(op, &query, &l.self_head_norms[0], dtype, epsilon)?;
             let key = narrow_rms(op, &key, &l.self_head_norms[1], dtype, epsilon)?;
             let p = rotary.forward(op, ProjectionValues { query, key, value }, &pos, dtype)?;
-            let (h, next) = attention.forward(op, [p.query, p.key, p.value], &past)?;
+            let (h, next) = if let Some((history, _)) = &native {
+                // Preserve eager BF16 score/probability rounding. KVRead exposes
+                // chronological values without prescribing storage to an EP.
+                let mut head_major = |v: &crate::builder::Value| {
+                    let x = op.cast(v, DataType::Float32)?;
+                    op.transpose(&x, &[0, 2, 1, 3])
+                };
+                let q = head_major(&p.query)?;
+                let k = head_major(&p.key)?;
+                let v = head_major(&p.value)?;
+                let [pk, pv] = history.read(op)?;
+                let mut extend = |prior: &crate::builder::Value, row: &crate::builder::Value| {
+                    op.onnx(
+                        "Concat",
+                        &[prior.into(), row.into()],
+                        &[("axis", Attribute::Int(2))],
+                    )
+                };
+                let full_k = extend(&pk, &k)?;
+                let full_v = extend(&pv, &v)?;
+                successors.push((format!("key.{i}"), k));
+                successors.push((format!("value.{i}"), v));
+                let (k, v) = (full_k, full_v);
+                let end = op.axis_extent(&k, 2)?;
+                let indices = op.onnx("Range", &[0i64.into(), (&end).into(), 1i64.into()], &[])?;
+                let positions = op.memo_value(&pos, b"causal/positions".to_vec(), |op| {
+                    op.onnx(
+                        "Unsqueeze",
+                        &[(&pos).into(), crate::builder::Input::Ints(&[1, 3])],
+                        &[],
+                    )
+                })?;
+                let keep = op.onnx(
+                    "LessOrEqual",
+                    &[(&indices).into(), (&positions).into()],
+                    &[],
+                )?;
+
+                (attention.score(op, q, [&k, &v], keep)?, None)
+            } else {
+                let prior = past.as_ref().ok_or_else(|| {
+                    MobiusError::InvalidArgument(
+                        "supply tensor history for stand-alone cross decoder".into(),
+                    )
+                })?;
+                let (context, next) = attention.forward(op, [p.query, p.key, p.value], prior)?;
+                (context, Some(next))
+            };
             let h = op.cast(&h, DataType::Float32)?;
             let h = l.self_output.forward(op, h)?;
             let h = op.cast(&h, dtype)?;
             let x = op.add(&x, &h)?;
             let h = narrow_rms(op, &x, &l.cross_norm, dtype, epsilon)?;
-            let bank = l.cross.project_memory(op, &memory)?;
+            let bank = if let Some((_, memory)) = &native {
+                let [key, value] = memory.read(op)?;
+                op.read_only_kv(&key, &value)?
+            } else {
+                l.cross.project_memory(
+                    op,
+                    memory.as_ref().ok_or_else(|| {
+                        MobiusError::InvalidArgument(
+                            "supply encoder memory for cross attention".into(),
+                        )
+                    })?,
+                )?
+            };
             let h = l.cross.attend(op, &h, &bank, &mask)?;
             let x = op.add(&x, &h)?;
             let h = narrow_rms(op, &x, &l.ffn_norm, dtype, epsilon)?;
@@ -138,7 +225,7 @@ pub fn build_normalized_cross_decoder(
             Ok((op.add(&x, &h)?, next))
         })?;
         x = y;
-        feedback.push((past, next));
+        feedback.extend(past.zip(next));
     }
     let op = &mut graph.ops();
     let x = narrow_rms(op, &x, final_norm, dtype, epsilon)?;
@@ -148,6 +235,31 @@ pub fn build_normalized_cross_decoder(
     graph.output("logits", &logits)?;
     for (past, next) in feedback {
         graph.kv_output(&past, &next)?;
+    }
+    for (name, successor) in successors {
+        graph.output(&name, &successor)?;
+    }
+    graph.finish_component()
+}
+
+/// State mutation is a separate publication step. Each operand is an actual
+/// graph feed, so no projection proof is needed for an arbitrary producer.
+pub fn build_kv_commit(
+    depth: NonZeroUsize,
+    heads: NonZeroUsize,
+    width: NonZeroUsize,
+    limits: Limits,
+) -> Result<ComponentArtifact> {
+    let mut graph = GraphBuilder::new(limits);
+    let batch = 1usize.into(); // One independently owned stream per state.
+    let rows = graph.symbol("rows")?;
+    for i in 0..depth.get() {
+        let prior = graph.kv_state_input(&format!("prior.{i}"))?;
+        let dims = vec![batch, heads.get().into(), rows, width.get().into()];
+        let key = graph.input(&format!("key.{i}"), DataType::Float32, dims.clone())?;
+        let value = graph.input(&format!("value.{i}"), DataType::Float32, dims)?;
+        let next = prior.append(&mut graph.ops(), &key, &value)?;
+        graph.kv_state_output(&format!("next.{i}"), &next)?;
     }
     graph.finish_component()
 }

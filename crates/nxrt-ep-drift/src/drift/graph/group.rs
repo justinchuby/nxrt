@@ -87,6 +87,12 @@ pub(super) fn lower(
                 };
             let inverse = reciprocal(builder, &std)?;
             let fused = swish(graph, *output);
+            #[cfg(feature = "fusion-ablation")]
+            let fused = fused.filter(|_| {
+                builder
+                    .ablation()
+                    .select(crate::fusion::Rules::DriftGroupSwish)
+            });
             let value = emit(
                 builder,
                 x.shape(),

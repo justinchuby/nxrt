@@ -11,3 +11,10 @@ Follow the repository [rules](../../RULES.md) and the [Metal verification instru
 - Use workspace API types, IR and tracing. Share operator semantics in `nxrt-ep-ops` and ABI contracts in `nxrt-ep-api`.
 - Keep session policy, model loading and other providers outside this crate. `nxrt-session` and `nxrt-ep-cpu` are test dependencies only.
 - Preserve upstream provenance and notices when updating MLX sources or the scoped allocator patch.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Declare private rules locally and expose them only in diagnostic builds.
+Register regional and packed selections before installing certificates.
+Preserve grouped-weight certification when a rule is disabled. Decline unsafe
+expansion. Keep diagnostics opt-in and isolate reports across plugin instances.

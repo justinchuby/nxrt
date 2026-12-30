@@ -515,7 +515,10 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
     let replaced = PlacementPlanner::new(candidates(&unknown)).with_cost_model(model.clone());
     let error = replaced.estimate_lowered_cover(&graph, &plan).unwrap_err();
     assert!(error.to_string().contains("offering provider"));
-    let error = execute(&plan, &graph, &original, &unknown, &[], &Default::default())
+    let error = plan
+        .clone()
+        .into_session(&graph, &original, &unknown, &Default::default())
+        .and_then(|mut session| session.run(&[]))
         .expect_err("reject the replacement before compiling the first partition");
     assert!(error.to_string().contains("offering provider"));
 
@@ -543,7 +546,11 @@ fn explicit_host_discovery_rejects_replaced_owners_before_compilation() {
     let original = weights();
     let plan = plan_with_host_region_discovery(&graph, &providers, &original, &limits).unwrap();
 
-    let error = execute(&plan, &graph, &weights(), &providers, &[], &limits).unwrap_err();
+    let error = plan
+        .clone()
+        .into_session(&graph, &weights(), &providers, &limits)
+        .and_then(|mut session| session.run(&[]))
+        .unwrap_err();
     assert!(
         error
             .to_string()
@@ -552,7 +559,10 @@ fn explicit_host_discovery_rejects_replaced_owners_before_compilation() {
     );
     let mut replaced = plan.clone();
     replaced.legalized_graph = Some(Arc::new(graph.clone()));
-    let error = execute(&replaced, &graph, &original, &providers, &[], &limits).unwrap_err();
+    let error = replaced
+        .into_session(&graph, &original, &providers, &limits)
+        .and_then(|mut session| session.run(&[]))
+        .unwrap_err();
     assert!(error.to_string().contains("discovery source"), "{error}");
     assert!(host.compiled_host_claims.lock().unwrap().is_empty());
 
@@ -580,15 +590,11 @@ fn explicit_host_discovery_rejects_replaced_owners_before_compilation() {
             },
         )
         .unwrap();
-    let error = execute(
-        &observed.unwrap(),
-        &graph,
-        &original,
-        &providers,
-        &[],
-        &limits,
-    )
-    .unwrap_err();
+    let error = observed
+        .unwrap()
+        .into_session(&graph, &original, &providers, &limits)
+        .and_then(|mut session| session.run(&[]))
+        .unwrap_err();
     assert!(
         error.to_string().contains("no bound discovery context"),
         "{error}"
@@ -597,7 +603,10 @@ fn explicit_host_discovery_rejects_replaced_owners_before_compilation() {
 
     let same_store = Arc::clone(&original);
     drop(original);
-    let error = execute(&plan, &graph, &same_store, &providers, &[], &limits).unwrap_err();
+    let error = plan
+        .into_session(&graph, &same_store, &providers, &limits)
+        .and_then(|mut session| session.run(&[]))
+        .unwrap_err();
     assert!(
         error.to_string().contains("recorded model source path"),
         "{error}"
@@ -639,15 +648,10 @@ fn compiled_host_partition_passes_the_original_offer_to_compile() {
     .unwrap();
     let mut changed = plan.clone();
     changed.partitions[0].inputs.swap(0, 1);
-    let error = execute(
-        &changed,
-        &graph,
-        &weights,
-        std::slice::from_ref(&slot),
-        &[],
-        &limits,
-    )
-    .expect_err("a modified partition must not reach compilation");
+    let error = changed
+        .into_session(&graph, &weights, std::slice::from_ref(&slot), &limits)
+        .and_then(|mut session| session.run(&[]))
+        .expect_err("a modified partition must not reach compilation");
     assert!(
         error
             .to_string()
@@ -655,7 +659,9 @@ fn compiled_host_partition_passes_the_original_offer_to_compile() {
     );
     assert!(host.compiled_host_claims.lock().unwrap().is_empty());
 
-    let error = execute(&plan, &graph, &weights, &[slot], &[], &limits)
+    let error = plan
+        .into_session(&graph, &weights, &[slot], &limits)
+        .and_then(|mut session| session.run(&[]))
         .expect_err("the fixture must stop at compilation");
     assert!(error.to_string().contains("recorded model source path"));
     assert_eq!(*host.compiled_host_claims.lock().unwrap(), [claim]);
@@ -736,14 +742,21 @@ fn selected_host_regions_discover_compiled_fallback_without_reassigning_the_seed
     let x = Tensor::from_f32(&[4], &[-5., 4., -12., 30.]).unwrap();
     let inputs = [("x", &x)];
     let unrelated = Arc::new(WeightStore::new());
-    let wrong_weights =
-        execute(&plan, &graph, &unrelated, &providers, &inputs, &limits).unwrap_err();
+    let wrong_weights = plan
+        .clone()
+        .into_session(&graph, &unrelated, &providers, &limits)
+        .and_then(|mut session| session.run(&inputs))
+        .unwrap_err();
     assert!(
         wrong_weights
             .to_string()
             .contains("initializer store from discovery")
     );
-    let outputs = execute(&plan, &graph, &weights, &providers, &inputs, &limits).unwrap();
+    let outputs = plan
+        .clone()
+        .into_session(&graph, &weights, &providers, &limits)
+        .and_then(|mut session| session.run(&inputs))
+        .unwrap();
     assert_eq!(outputs[0].to_vec_f32(), [0., 1., 0., 10.]);
 
     let tail = SourceRegionClaim::query_with_retained_regions(
@@ -768,7 +781,10 @@ fn selected_host_regions_discover_compiled_fallback_without_reassigning_the_seed
     .expect("a retained input may come from an unassigned producer");
     assert_eq!(plan.node_placement[add], providers[1].ep);
     assert_eq!(plan.node_placement[relu], providers[0].ep);
-    let outputs = execute(&plan, &graph, &weights, &providers, &inputs, &limits).unwrap();
+    let outputs = plan
+        .into_session(&graph, &weights, &providers, &limits)
+        .and_then(|mut session| session.run(&inputs))
+        .unwrap();
     assert_eq!(outputs[0].to_vec_f32(), [0., 1., 0., 10.]);
 }
 
