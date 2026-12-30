@@ -462,6 +462,25 @@ mod route_tests {
     use crate::kernels::testutil::Owned;
     use crate::kernels::testutil::PreparedTestKernel;
 
+    fn check_projection(a: &Owned, b: &Owned, bias: &Owned, got: &[f32], n: usize) {
+        let x = a.to_f16_as_f32();
+        let w = b.to_f16_as_f32();
+        let bias = bias.to_f16_as_f32();
+        assert_eq!(got.len(), n);
+        for (j, &value) in got.iter().enumerate() {
+            let dot: f64 = x
+                .iter()
+                .zip(w.chunks_exact(n))
+                .map(|(&a, row)| f64::from(a) * f64::from(row[j]))
+                .sum();
+            let want = dot + f64::from(bias[j % bias.len()]);
+            assert!(
+                (f64::from(value) - want).abs() <= 1e-3 * (1. + want.abs()),
+                "column {j}: {value} vs {want}"
+            );
+        }
+    }
+
     fn f16_weight(k: usize, n: usize) -> Vec<f32> {
         (0..k * n)
             .map(|i| ((i as f32) * 0.017).sin() * 0.5)
@@ -483,7 +502,8 @@ mod route_tests {
         let bias = Owned::f16(&[n], &(0..n).map(|i| i as f32 * 0.03).collect::<Vec<_>>());
         let mut y = Owned::zeros(nxrt_ir::DataType::Float16, &[1, n]);
 
-        let mut kernel = FusedMatMulBiasKernel::default();
+        let mut kernel =
+            FusedMatMulBiasKernel::new(Default::default(), crate::backend::CpuBackend::Generic);
         kernel.set_constant_inputs(&[false, true, true]);
         reset_half_decode_gemv_calls();
         reset_half_decode_transposed_calls();
@@ -491,6 +511,14 @@ mod route_tests {
             .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [y.view_mut()])
             .unwrap();
 
+        if !crate::isa::avx2_fma_f16c() {
+            assert_eq!(
+                (half_decode_gemv_calls(), half_decode_transposed_calls()),
+                (0, 0)
+            );
+            check_projection(&a, &b, &bias, &y.to_f16_as_f32(), n);
+            return;
+        }
         assert_eq!(
             half_decode_gemv_calls(),
             1,
@@ -533,7 +561,10 @@ mod route_tests {
                 let _gate = HalfDecodeGemvScope::new(gemv);
                 reset_half_decode_gemv_calls();
                 let mut y = Owned::zeros_f32(&[1, n]);
-                let mut kernel = FusedMatMulBiasKernel::default();
+                let mut kernel = FusedMatMulBiasKernel::new(
+                    Default::default(),
+                    crate::backend::CpuBackend::Generic,
+                );
                 kernel.set_constant_inputs(&[false, true, true]);
                 kernel
                     .execute_prepared(&[a.view(), b.view(), bias.view()], &mut [y.view_mut()])
@@ -541,6 +572,13 @@ mod route_tests {
                 (y.to_f32(), half_decode_gemv_calls())
             };
             let (with_gemv, gemv_calls) = run(true);
+            if !crate::isa::avx2_fma_f16c() {
+                // Without the wide kernel, compare to independent arithmetic
+                // instead of running the identical fallback twice.
+                assert_eq!(gemv_calls, 0);
+                check_projection(&a, &b, &bias, &with_gemv, n);
+                continue;
+            }
             let (without, fallback_calls) = run(false);
 
             // Without this the comparison can pass while both arms take the

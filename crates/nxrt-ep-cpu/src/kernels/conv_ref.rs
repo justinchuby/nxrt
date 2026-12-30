@@ -1324,7 +1324,9 @@ fn scalar_ref_execute(
                     coords[axis] = rem / output_strides[axis];
                     rem %= output_strides[axis];
                 }
-                let mut sum = bias.map_or(0.0, |b| b[oc]);
+                // An independent wider accumulator avoids attributing the reference
+                // reduction's own f32 rounding error to the backend.
+                let mut sum = bias.map_or(0.0, |b| f64::from(b[oc]));
                 for ic in 0..channels_per_group {
                     let abs_c = grp * channels_per_group + ic;
                     for kl in 0..kernel_size {
@@ -1350,14 +1352,14 @@ fn scalar_ref_execute(
                         if ok {
                             let xi = (batch * input_channels + abs_c) * input_spatial_size + io;
                             let wi = (oc * channels_per_group + ic) * kernel_size + kl;
-                            sum += x[xi] * weights[wi];
+                            sum += f64::from(x[xi]) * f64::from(weights[wi]);
                         }
                     }
                 }
                 if relu {
                     sum = sum.max(0.0);
                 }
-                output[(batch * output_channels + oc) * output_spatial_size + ol] = sum;
+                output[(batch * output_channels + oc) * output_spatial_size + ol] = sum as f32;
             }
         }
     }
@@ -2561,11 +2563,43 @@ mod tests {
                 Attribute::Ints(pads.iter().map(|&p| p as i64).collect()),
             ));
         }
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        APPLE_CONV_LAST_DISPATCH.set(None);
         let tiered = run(x_shape, &x, w_shape, &w, Some(&bias), &output_shape, &attrs);
+        // On x86 macOS the system BNNS convolution can differ from the
+        // independent dot product by more than 1e-4 at individual points.
+        // Check that route against the direct BNNS contract, and also
+        // exercise the complete GEMM fallback at its original tighter limit.
+        #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+        let tiered = if x_shape.len() == 4
+            && APPLE_CONV_LAST_DISPATCH.get() == Some(AppleConvDispatch::Bnns)
+        {
+            check_bnns(&reference, &tiered);
+            convolution_gemm_fixture(
+                &x,
+                &w,
+                Some(&bias),
+                x_shape,
+                w_shape,
+                &output_shape,
+                group,
+                strides,
+                dilations,
+                pads,
+                false,
+            )
+            .unwrap()
+        } else {
+            tiered
+        };
         assert_eq!(reference.len(), tiered.len());
+        assert!(
+            tiered.iter().all(|x| x.is_finite()),
+            "nonfinite output for finite convolution fixture"
+        );
         let max_diff = reference
             .iter()
-            .zip(tiered.iter())
+            .zip(&tiered)
             .map(|(r, t)| (r - t).abs())
             .fold(0.0f32, f32::max);
         assert!(
@@ -2822,13 +2856,20 @@ mod tests {
             false,
         );
         let bnns_out = bnns_result.expect("BNNS should accept this config");
-        assert_eq!(reference.len(), bnns_out.len());
-        let max_diff = reference
-            .iter()
-            .zip(bnns_out.iter())
-            .map(|(r, b)| (r - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(max_diff < 1e-3, "BNNS vs scalar ref max_diff={max_diff}");
+        check_bnns(&reference, &bnns_out);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn check_bnns(reference: &[f32], actual: &[f32]) {
+        assert_eq!(reference.len(), actual.len());
+        let mut squared = 0.0;
+        for (i, (&r, &y)) in reference.iter().zip(actual).enumerate() {
+            let diff = f64::from(r) - f64::from(y);
+            assert!(diff.abs() < 1e-3, "BNNS output {i}: {y}, reference {r}");
+            squared += diff * diff;
+        }
+        let rms = (squared / reference.len() as f64).sqrt();
+        assert!(rms < 1e-4, "BNNS root mean square error {rms} exceeds 1e-4");
     }
 
     /// A/B micro-benchmark: BNNS Conv vs im2col+GEMM for 1×1 pointwise.

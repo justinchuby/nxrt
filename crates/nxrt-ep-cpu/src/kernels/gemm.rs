@@ -2829,7 +2829,7 @@ mod half_decode_route_tests {
         };
         let mut out = Owned::zeros_f32(&[1, n]);
         let mut kernel = GemmKernel {
-            backend: crate::backend::CpuBackend::from_env().unwrap(),
+            backend: crate::backend::CpuBackend::Generic,
             alpha: 1.0,
             beta: 1.0,
             trans_a: false,
@@ -2853,7 +2853,11 @@ mod half_decode_route_tests {
         let a_t = Owned::f16(&[1, k], a);
         let b_t = Owned::f16(&[k, n], b);
         let mut out = Owned::zeros_f32(&[1, n]);
-        let mut kernel = matmul::MatMulKernel::default();
+        let mut kernel = matmul::MatMulKernel::new(
+            Default::default(),
+            None,
+            crate::backend::CpuBackend::Generic,
+        );
         kernel.set_constant_inputs(&[false, true]);
         matmul::reset_half_decode_gemv_calls();
         kernel
@@ -2887,6 +2891,11 @@ mod half_decode_route_tests {
     }
 
     fn worst_rel(got: &[f32], want: &[f64]) -> f64 {
+        assert_eq!(got.len(), want.len());
+        assert!(
+            got.iter().all(|x| x.is_finite()),
+            "nonfinite result for finite decode fixture"
+        );
         got.iter()
             .zip(want)
             .map(|(&got, &want)| (f64::from(got) - want).abs() / (1.0 + want.abs()))
@@ -2933,17 +2942,29 @@ mod half_decode_route_tests {
             let (gemm_nk, gemm_nk_calls) = decode_gemm(true, k, n, &a, &b_nk, true);
             let (mm_kn, mm_calls) = decode_matmul(k, n, &a, &b_kn);
 
-            assert_eq!(
-                (gemm_kn_calls, gemm_nk_calls, mm_calls),
-                (1, 1, 1),
-                "{k}x{n}: every spelling must be served by the decode GEMV"
-            );
-            assert_eq!(
-                transposed_after_kn, 1,
-                "{k}x{n}: a constant [K, N] weight must reach the [N, K] kernel \
+            if !crate::isa::avx2_fma_f16c() {
+                // A baseline x86 host has no F16C decode kernel. Prove
+                // all three paths actually computed the narrow product.
+                assert_eq!(
+                    (gemm_kn_calls, gemm_nk_calls, mm_calls, transposed_after_kn),
+                    (0, 0, 0, 0)
+                );
+                let want = reference(k, n, &a, &b_kn);
+                for got in [&gemm_kn, &gemm_nk, &mm_kn] {
+                    assert!(worst_rel(got, &want) <= 2e-3);
+                }
+            } else {
+                assert_eq!(
+                    (gemm_kn_calls, gemm_nk_calls, mm_calls),
+                    (1, 1, 1),
+                    "{k}x{n}: every spelling must be served by the decode GEMV"
+                );
+                assert_eq!(
+                    transposed_after_kn, 1,
+                    "{k}x{n}: a constant [K, N] weight must reach the [N, K] kernel \
                  through the transpose cache, not be read in place"
-            );
-
+                );
+            }
             for (index, ((&kn, &nk), &mm)) in gemm_kn
                 .iter()
                 .zip(gemm_nk.iter())
@@ -2979,7 +3000,11 @@ mod half_decode_route_tests {
         matmul::reset_half_decode_transposed_calls();
         let (out, calls) = decode_gemm(false, k, n, &a, &b_kn, false);
 
-        assert_eq!(calls, 1, "the decode GEMV must still serve the call");
+        assert_eq!(
+            calls,
+            u64::from(crate::isa::avx2_fma_f16c()),
+            "cache refusal must preserve the ISA-selected route"
+        );
         assert_eq!(
             matmul::half_decode_transposed_calls(),
             0,
