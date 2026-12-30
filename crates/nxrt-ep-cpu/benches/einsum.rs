@@ -900,7 +900,7 @@ fn interleaved_comparison(allowed: &AllowedCpus) {
     let views = tensors.iter().map(Tensor::view).collect::<Vec<_>>();
     let (mut einsum, einsum_setup) = kernel_with_mode(&case, "optimized");
     let matmul_start = Instant::now();
-    let matmul = make_kernel("MatMul", [], &case.input_shapes, 24);
+    let matmul = make_kernel("MatMul", [], &case.input_shapes);
     let matmul_setup = matmul_start.elapsed();
     let mut einsum_output = Tensor::zeros(case.dtype, &case.output_shape);
     let mut matmul_output = Tensor::zeros(case.dtype, &case.output_shape);
@@ -1030,8 +1030,8 @@ fn null_control(allowed: &AllowedCpus) {
         .expect("friendly GEMM case exists");
     let tensors = inputs(&case);
     let views = tensors.iter().map(Tensor::view).collect::<Vec<_>>();
-    let left = make_kernel("MatMul", [], &case.input_shapes, 24);
-    let right = make_kernel("MatMul", [], &case.input_shapes, 24);
+    let left = make_kernel("MatMul", [], &case.input_shapes);
+    let right = make_kernel("MatMul", [], &case.input_shapes);
     let mut left_output = Tensor::zeros(case.dtype, &case.output_shape);
     let mut right_output = Tensor::zeros(case.dtype, &case.output_shape);
     for _ in 0..8 {
@@ -1292,7 +1292,7 @@ fn bench_einsum(c: &mut Criterion, allowed: &AllowedCpus, emit_evidence: bool) {
     let control_tensors = inputs(&case);
     let control_views = control_tensors.iter().map(Tensor::view).collect::<Vec<_>>();
     let control_start = Instant::now();
-    let matmul = make_kernel("MatMul", [], &case.input_shapes, 24);
+    let matmul = make_kernel("MatMul", [], &case.input_shapes);
     let control_setup = control_start.elapsed();
     let mut output = Tensor::zeros(case.dtype, &case.output_shape);
     reset_allocations();

@@ -33,7 +33,7 @@ fn mixed_report_fixture() -> (
         plans: Default::default(),
     });
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     for (id, count) in [(0, 3), (1, 8)] {
         let output = graph.create_named_value(
             format!("output_{id}"),
@@ -189,7 +189,7 @@ fn nested_unknown_rank_defers_instead_of_becoming_a_scalar_specialization() {
         ));
         branch.add_output(output);
         let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(String::new(), 29);
         let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
         graph.add_input(condition);
         let data = graph.create_named_value("data", DataType::Float32, static_shape([]));
@@ -268,7 +268,7 @@ fn complete_metadata_memo_reacquires_storage_and_failed_growth_preserves_signatu
         plans: Default::default(),
     });
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let rows = graph.create_symbol(None);
     let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(rows)]);
     let output = graph.create_named_value("output", DataType::Float32, vec![Dim::Symbolic(rows)]);
@@ -456,7 +456,7 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
     let (_base, ep, books, pool, manager) = mixed_report_fixture();
     let graph = || {
         let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(String::new(), 29);
         let output = graph.create_named_value("output", DataType::Float32, static_shape([8]));
         graph.add_output(output);
         graph.insert_node(Node::new(
@@ -548,7 +548,7 @@ fn failed_reservation_keeps_previous_partial_collection_and_retry_still_admits_b
         plans: Default::default(),
     });
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import(String::new(), 29);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
     let cache = graph.create_named_value("cache", DataType::Float32, static_shape([1, 1, 2, 4]));
@@ -661,7 +661,7 @@ fn retirement_floor_uses_minima_and_never_discharge_unknown_children() {
 fn bounded_ready_collection_is_complete_but_cannot_certify_another_roots_floor() {
     let (base, ep, books, pool, manager) = mixed_report_fixture();
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let axis = graph.create_symbol(Some("bounded_axis".into()));
     graph.symbol_constraints.get_mut(&axis).unwrap().max = Some(8);
     let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(axis)]);
@@ -772,10 +772,10 @@ fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
         let (base, ep, books, pool, manager) = mixed_report_fixture();
         drop(base);
         let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(String::new(), 29);
         let rows = graph.create_symbol(None);
         let mut site = if nested { Graph::new() } else { graph.clone() };
-        site.set_opset_import(String::new(), 17);
+        site.set_opset_import(String::new(), 29);
         let input = site.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(rows)]);
         site.add_input(input);
         let output = site.create_named_value("output", DataType::Float32, static_shape([3]));
@@ -893,7 +893,7 @@ fn temporary_nested_kernel_estimate_does_not_certify_retirement_for_the_root() {
     drop(base);
     let graph = |known: bool| {
         let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(String::new(), 29);
         let output = graph.create_named_value("output", DataType::Float32, static_shape([8]));
         graph.add_output(output);
         let mut node = Node::new(NodeId(0), "OutputWorkspaceProbe", vec![], vec![output]);
@@ -954,7 +954,7 @@ fn unrelated_dynamic_kernel_eviction_preserves_the_workspace_collection_memo() {
     let (base, ep, books, pool, manager) = mixed_report_fixture();
     drop(base);
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let rows = graph.create_symbol(None);
     let input = graph.create_named_value("kv", DataType::Float32, vec![Dim::Symbolic(rows)]);
     let output =
@@ -1106,7 +1106,7 @@ fn actual_capacity_pinning_revokes_the_previous_workspace_collection() {
     let (base, ep, _books, pool, manager) = mixed_report_fixture();
     drop(base);
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import(String::new(), 29);
     let seq = graph.create_symbol(None);
     let q = graph.create_named_value("q", DataType::Float32, static_shape([1]));
     let mask = graph.create_named_value("mask", DataType::Float32, static_shape([1]));
@@ -1235,7 +1235,7 @@ fn run_refresh_frontier_selects_only_consumers_of_changed_symbols() {
     let (base, ep, books, pool, manager) = mixed_report_fixture();
     drop(base);
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let a = graph.create_symbol(None);
     let b = graph.create_symbol(None);
     let first = graph.create_named_value("a", DataType::Float32, vec![Dim::Symbolic(a)]);
@@ -1330,7 +1330,7 @@ fn dirty_preparation_patches_only_changed_nodes_and_preserves_transaction_failur
     let (base, ep, books, pool, manager) = mixed_report_fixture();
     drop(base);
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let rows = graph.create_symbol(None);
     let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(rows)]);
     graph.add_input(input);
@@ -1572,7 +1572,7 @@ fn dirty_patch_uses_recorded_plan_position_across_nodes_without_workspace() {
     let (base, ep, books, pool, manager) = mixed_report_fixture();
     drop(base);
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let rows = graph.create_symbol(None);
     let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(rows)]);
     let middle = graph.create_named_value("middle", DataType::Float32, vec![Dim::Symbolic(rows)]);

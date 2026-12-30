@@ -28,7 +28,7 @@ These durable rules bind every human contributor and every AI coding agent worki
 
 - Rename, remove, or reshape an API completely; update all callers, docs, fixtures, and tests in the same change.
 - Do not retain duplicate old symbols “just in case.”
-- This does not waive product compatibility requirements such as supported ONNX opsets or the documented ORT/plugin ABI surface.
+- Preserve supported ONNX input models through graph conversion. Native CPU direct dispatch accepts only the current standard ONNX opset after conversion. Nonstandard domains retain their own versions. Preserve the documented external ORT/plugin ABI.
 
 See [`docs/architecture/CRATE_RESERVATION.md`](docs/architecture/CRATE_RESERVATION.md).
 

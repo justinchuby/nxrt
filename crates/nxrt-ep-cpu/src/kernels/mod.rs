@@ -1,18 +1,8 @@
-//! CPU kernels for the Phase-1 BERT-on-CPU correctness milestone. One
-//! [`nxrt_ep_api::Kernel`] per ONNX op, keyed purely by op type — there are **no**
-//! model-specific shapes or names anywhere in this crate; BERT is only the
-//! validation target.
+//! CPU kernels for the native provider and the external ORT bridge.
 //!
-//! ## Pure-Rust reference kernels (architecture decision)
-//!
-//! These are straightforward, **correct** pure-Rust kernels — the ops other than
-//! the GEMM hot spot use naive loops with no FFI or `cc` build dependency. The
-//! MatMul GEMM went through the Phase-1.5 perf pass: its
-//! default backend is a blocked, register-tiled, rayon-parallelized pure-Rust
-//! kernel. Every kernel sits behind the
-//! [`nxrt_ep_api::Kernel`] trait, so backends swap in **without touching the EP contract or
-//! the session**. The seam is [`nxrt_ep_api::Kernel`] itself; see [`matmul`] for the hot spot
-//! and [`crate::backend`] for backend selection.
+//! Native ONNX candidates are converted before dispatch. Kernel selection
+//! uses operator semantics, tensor layout and runtime CPU capabilities.
+//! The ORT bridge exposes a separate versioned registry.
 //!
 //! ## Strided inputs
 //!
@@ -1331,13 +1321,8 @@ register_operator_group!(register_cnn_ops, "ops-cnn", |registry, backend| {
     );
 });
 
-/// Build an [`OpRegistry`] populated with every Phase-1 CPU kernel factory.
-///
-/// The provider consults this to instantiate kernels, and Track D (session) can
-/// reuse the same registry for its own placement/lookup. All ops are registered
-/// under the default domain (`""`) at `since_version` 1; the registry's
-/// `lookup` picks the highest applicable version, so future opset-specialized
-/// kernels can be added alongside these.
+/// Build the Native registry. Standard ONNX operators have exactly one
+/// executable revision. Other domains keep their own version ranges.
 pub fn build_cpu_registry() -> nxrt_ep_api::Result<OpRegistry> {
     Ok(build_cpu_registry_with_resources(
         crate::CpuMemoryResources::default(),
@@ -1764,12 +1749,14 @@ pub(crate) fn build_cpu_registry_with_resources(
         Box::new(causal_conv::CausalConvWithStateFactory),
     );
     // The factory resolves the versioned dilation attribute for the standard op.
-    rec.register_through(
-        OpKey::new("CausalConvWithState", "", 27),
-        28,
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(causal_conv::CausalConvWithStateFactory),
-    );
+    if !standalone {
+        rec.register_through(
+            OpKey::new("CausalConvWithState", "", 27),
+            28,
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(causal_conv::CausalConvWithStateFactory),
+        );
+    }
     rec.register(
         OpKey::new("CausalConvWithState", "", 29),
         nxrt_ep_api::WorkspacePlanning::None,
@@ -1780,12 +1767,14 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(linear_attention::LinearAttentionFactory),
     );
-    rec.register_through(
-        OpKey::new("LinearAttention", "", 27),
-        28,
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(linear_attention::LinearAttentionFactory),
-    );
+    if !standalone {
+        rec.register_through(
+            OpKey::new("LinearAttention", "", 27),
+            28,
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(linear_attention::LinearAttentionFactory),
+        );
+    }
     if standalone {
         rec.register(
             OpKey::new("LinearAttention", "", 29),
@@ -1944,12 +1933,6 @@ pub(crate) fn build_cpu_registry_with_resources(
         Box::new(elementwise::DivFactory),
     );
     let mod_28 = nxrt_ir::modulo::FLOAT_FLOOR_SINCE;
-    rec.register_through(
-        OpKey::new("Mod", "", 10),
-        if standalone { mod_28 - 1 } else { u64::MAX },
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(elementwise::ModFactory { since_version: 10 }),
-    );
     if standalone {
         rec.register(
             OpKey::new("Mod", "", mod_28),
@@ -1957,6 +1940,12 @@ pub(crate) fn build_cpu_registry_with_resources(
             Box::new(elementwise::ModFactory {
                 since_version: mod_28,
             }),
+        );
+    } else {
+        rec.register(
+            OpKey::new("Mod", "", 10),
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(elementwise::ModFactory { since_version: 10 }),
         );
     }
     rec.register(
@@ -2064,11 +2053,13 @@ pub(crate) fn build_cpu_registry_with_resources(
     }
     // Softmax: legacy coerce-to-2D at opset ≤ 12, per-axis at opset ≥ 13. The
     // provider's opset-aware lookup selects the version-correct kernel.
-    rec.register(
-        OpKey::new("Softmax", "", 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(softmax::SoftmaxLegacyFactory),
-    );
+    if !standalone {
+        rec.register(
+            OpKey::new("Softmax", "", 1),
+            nxrt_ep_api::WorkspacePlanning::Metadata,
+            Box::new(softmax::SoftmaxLegacyFactory),
+        );
+    }
     rec.register(
         OpKey::new("Softmax", "", 13),
         nxrt_ep_api::WorkspacePlanning::Metadata,
@@ -2076,11 +2067,13 @@ pub(crate) fn build_cpu_registry_with_resources(
     );
     // LogSoftmax shares Softmax's opset split: legacy flattened trailing axes
     // through opset 12, then one-axis normalization from opset 13.
-    rec.register(
-        OpKey::new("LogSoftmax", "", 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(log_softmax::LogSoftmaxLegacyFactory),
-    );
+    if !standalone {
+        rec.register(
+            OpKey::new("LogSoftmax", "", 1),
+            nxrt_ep_api::WorkspacePlanning::Metadata,
+            Box::new(log_softmax::LogSoftmaxLegacyFactory),
+        );
+    }
     rec.register(
         OpKey::new("LogSoftmax", "", 13),
         nxrt_ep_api::WorkspacePlanning::Metadata,
@@ -2468,21 +2461,18 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(activations::EluFactory),
     );
-    // Celu is opset 12, Mish opset 18 -- registering at their introducing
-    // opset keeps older models routing to whatever handled them before.
-    let celu12 = OpKey::new("Celu", "", 12);
-    let legacy = Box::new(activations::CeluFactory {
-        require_same_dtype: standalone,
-    });
     if standalone {
-        rec.register_through(celu12, 27, nxrt_ep_api::WorkspacePlanning::None, legacy);
         rec.register(
             OpKey::new("Celu", "", 28),
             nxrt_ep_api::WorkspacePlanning::None,
             Box::new(activations::Celu28Factory),
         );
     } else {
-        rec.register(celu12, nxrt_ep_api::WorkspacePlanning::None, legacy);
+        rec.register(
+            OpKey::new("Celu", "", 12),
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(activations::CeluFactory),
+        );
     }
     rec.register(
         OpKey::new("HardSwish", "", 14),
@@ -2713,12 +2703,14 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(sequence::TileFactory),
     );
-    rec.register_through(
-        OpKey::new("Range", "", 11),
-        26,
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(sequence::RangeFactory),
-    );
+    if !standalone {
+        rec.register_through(
+            OpKey::new("Range", "", 11),
+            26,
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(sequence::RangeFactory),
+        );
+    }
     rec.register(
         OpKey::new("Range", "", 27),
         nxrt_ep_api::WorkspacePlanning::None,
@@ -2730,12 +2722,14 @@ pub(crate) fn build_cpu_registry_with_resources(
         Box::new(sequence::CumSumFactory),
     );
     for op in ["RNN", "GRU", "LSTM"] {
-        rec.register_through(
-            OpKey::new(op, "", 14),
-            21,
-            nxrt_ep_api::WorkspacePlanning::None,
-            Box::new(rnn::Factory),
-        );
+        if !standalone {
+            rec.register_through(
+                OpKey::new(op, "", 14),
+                21,
+                nxrt_ep_api::WorkspacePlanning::None,
+                Box::new(rnn::Factory),
+            );
+        }
         rec.register(
             OpKey::new(op, "", 22),
             nxrt_ep_api::WorkspacePlanning::None,
@@ -2752,12 +2746,14 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(window::HannWindowFactory),
     );
-    rec.register_through(
-        OpKey::new("HammingWindow", "", 17),
-        28,
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(window::HammingWindowFactory { since_version: 17 }),
-    );
+    if !standalone {
+        rec.register_through(
+            OpKey::new("HammingWindow", "", 17),
+            28,
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(window::HammingWindowFactory { since_version: 17 }),
+        );
+    }
     rec.register(
         OpKey::new("HammingWindow", "", 29),
         nxrt_ep_api::WorkspacePlanning::None,
@@ -2841,7 +2837,11 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(hardmax::HardmaxFactory),
     );
-    rec
+    if standalone {
+        rec.into_domain_revision("", nxrt_ir::TARGET_ONNX_OPSET)
+    } else {
+        rec
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3748,7 +3748,7 @@ pub(crate) mod testutil {
 mod tests {
 
     #[test]
-    fn unique_bfloat16_admission_starts_at_opset_28() {
+    fn unique_bfloat16_requires_current_revision() {
         use super::testutil::Owned;
         use nxrt_ep_api::{ExecutionProvider, resources::KernelExecutionContext};
         use nxrt_ir::{DataType, Node, NodeId, TensorLayout, ValueId, static_shape};
@@ -3761,7 +3761,7 @@ mod tests {
             vec![ValueId(1)],
         );
         let input = Owned::zeros(DataType::BFloat16, &[2]);
-        for opset in [27, 28] {
+        for opset in [27, 29] {
             let claim = provider.supports_op(
                 &node,
                 opset,
@@ -3769,23 +3769,19 @@ mod tests {
                 &[DataType::BFloat16],
                 &[TensorLayout::contiguous()],
             );
-            let output = provider
-                .get_kernel(&node, &[vec![2]], opset)
-                .unwrap()
-                .execute_kernel_sized(
-                    &[input.view()],
-                    &[true],
-                    KernelExecutionContext::new(None, None),
-                );
             if opset == 27 {
-                assert!(claim.reason().unwrap().contains("requires opset 28"));
-                assert!(
-                    output
-                        .unwrap_err()
-                        .to_string()
-                        .contains("requires opset 28")
-                );
+                assert!(claim.reason().unwrap().contains("requires opset 29"));
+                assert!(provider.get_kernel(&node, &[vec![2]], opset).is_err());
             } else {
+                let output = provider
+                    .get_kernel(&node, &[vec![2]], opset)
+                    .unwrap()
+                    .execute_kernel_sized(
+                        &[input.view()],
+                        &[true],
+                        KernelExecutionContext::new(None, None),
+                    );
+
                 assert!(claim.is_supported(), "{claim:?}");
                 let output = output.unwrap();
                 let y = output[0].as_ref().unwrap();
@@ -4254,81 +4250,14 @@ mod tests {
     #[test]
     fn registry_has_all_phase1_ops() {
         let reg = build_cpu_registry().unwrap();
-        // Every Phase-1 op has at least one factory at the current opset.
-        // `Softmax` is registered twice (legacy v1 + per-axis
-        // v13), and `LayerNormalization`, `FusedMatMulBias`, `FusedGemm`,
-        // `FusedAttention` and the fused exact-GELU `Gelu` add contrib
-        // (`com.microsoft`) entries. Standard `ai.onnx::Attention` is registered
-        // at opsets 23, 24 and 25 (three default-domain entries not in
-        // `PHASE1_OPS`). The standard LLM primitives `Gelu` (opset 20),
-        // `RMSNormalization` (23), `RotaryEmbedding` (23) and `Swish` (24) add
-        // four more default-domain entries not in `PHASE1_OPS`; `Softmax` and
-        // `LogSoftmax` each have a legacy and an opset-13 entry. Five contrib
-        // (`com.microsoft`) fused transformer entries (BiasGelu, FastGelu,
-        // QuickGelu, Silu, SkipLayerNormalization, SimplifiedLayerNormalization,
-        // SkipSimplifiedLayerNormalization) add seven more; `MoE`, `QMoE`, and
-        // `GroupQueryAttention` add one contrib entry each.
-        // QuantizeLinear and DequantizeLinear each add six versioned entries,
-        // while DynamicQuantizeLinear and QLinearMatMul add one each
-        // (twenty-nine over the
-        // op-name count). Pooling adds fourteen more versioned entries: six each
-        // for AveragePool and MaxPool, plus the two global pool operators, for
-        // forty-two over the op-name count. ScatterElements also has distinct
-        // opset-11 and opset-16 registrations. BatchNormalization,
-        // InstanceNormalization and PRelu add one registration each, while
-        // GroupNormalization adds opset-18 and opset-21 entries, for forty-seven
-        // registrations over the Phase-1 op-name count in total. ScatterND has
-        // opset-11, -16, and -18 entries, adding two more.
-        // ReduceLogSumExp adds a separate opset-18 axes-input registration.
-        // BitwiseAnd,
-        // BitwiseOr, BitwiseXor, BitwiseNot, and Hardmax add five more.
-        // MatMulNBits, BlockQuantizedMatMul, BlockQuantizedMoE, IndexShare,
-        // DsaIndexSelect (the GLM-5.2 DSA query-dependent index-selection
-        // counterpart to IndexShare),
-        // VarlenAttention, PackedVarlenAttention, PackedMultiHeadAttention,
-        // SparseKvGather, CompressedSparseAttention, and GroupQueryAttention add
-        // private/contrib registrations.
-        // CumProd and the three standard window generators add four more
-        // default-domain entries beyond the original Phase-1 set.
-        // GridSample has separate opset-16 and opset-20 registrations.
-        // `CausalConvWithState` and `LinearAttention` (Qwen3.5 hybrid
-        // linear-attention primitives) add two more contrib entries, and
-        // `LinearAttention` is additionally registered under the standard ONNX
-        // domain (onnx/onnx#7689), reusing the same kernel, for one more entry.
-        // `GatherBlockQuantized` (block-quantized embedding gather) adds one,
-        // the `com.microsoft::RotaryEmbedding` contrib alias adds one,
-        // `com.microsoft::MultiHeadAttention` (separate-QKV SDPA) adds one, and
-        // `com.microsoft::Attention` (packed-QKV SDPA) adds one.
-        // Standard Conv is registered twice so schema-governed descriptors can
-        // Conv is registered twice so schema-governed plugin descriptors can
-        // advertise opsets 1-21 and 22+ accurately. Standalone execution uses
-        // the same factory for both ranges and may accept additional
-        // kernel-supported dtypes when the operator semantics are unchanged.
-        // `IsNaN` (opset-9 float NaN predicate) adds one default-domain entry.
-        // `TensorScatter` (opset-24 KV-cache update) adds one more, and the
-        // standard-domain `CausalConvWithState` (opsets 27 and 29) adds two alongside
-        // its `com.microsoft` spelling.
-        // `STFT` and `DequantizePacked` each add a standard-domain registration.
-        // The EP-owned affine and GGUF Gather and grouped-projection fusions each add one.
-        // DeformConv and MaxRoiPool each add two schema-version entries.
-        // Opset 29 adds the three indexing revisions; ScatterElements also
-        // gets a distinct opset 18 registration for max/min.
-        // Opset-28 Cast, standalone Celu, and standalone Mod each add one registration.
-        // MeanVarianceNormalization-29 adds one registration.
-        // Cast and CastLike each add FP8 registrations at opsets 19 and 24.
-        // Opset-29 LinearAttention adds one standalone registration.
-        // Standalone QLinearMatMul-21 adds one registration.
-        // RNN, GRU, and LSTM each have separate opset-14-through-21 and opset-22 registrations.
-        // HammingWindow adds an opset-29 registration with alpha/beta defaults (0.54/0.46).
-        // The four random generators each have a second (opset-22) revision.
-        // NegativeLogLikelihoodLoss adds opset 12, 13, and 22 entries.
-        // Det and ReverseSequence add one registration each, while MaxUnpool
-        // adds three schema-version registrations.
-        // Contrib CDist and Inverse each add one registration, and the eight
-        // pkg.torch.aten linalg ops add eight more.
-        // The typed softmax-first routed-MoE fusion adds one runtime-domain
-        // registration beyond the previously counted private routed-MoE entry.
-        // PackedMatMul adds a private packed dense projection.
+        let current = nxrt_ir::TARGET_ONNX_OPSET;
+        for key in reg.keys().filter(|k| k.domain.is_empty()) {
+            assert_eq!(key.since_version, current, "{}", key.op_type);
+            assert!(reg.supports(&key.op_type, "ai.onnx", current));
+            for revision in [1, current - 1, current + 1] {
+                assert!(!reg.supports(&key.op_type, "", revision));
+            }
+        }
         assert_eq!(
             reg.keys()
                 .filter(|key| {
@@ -4339,66 +4268,38 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1],
         );
-        assert_eq!(
-            reg.len(),
-            PHASE1_OPS.len()
-                + 175 // Includes standalone gated convolution and AttentionWithLogNormalizer.
-                + 10 // Native ONNX ML labels, trees, feature assembly, categories, and linear/SVM models.
-                + nxrt_ep_ops::ml_preprocess::OPS.len()
-                + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
-                + nxrt_ir::ai_ggml::reduction::Reduction::ALL.len()
-                + nxrt_ir::ai_ggml::normalization::Kind::ALL.len()
-                + nxrt_ir::ai_ggml::unary::Kind::ALL
-                    .iter()
-                    .filter(|kind| !kind.direct())
-                    .count()
-                + nxrt_ir::roi_align::VERSIONS.len()
-                + nxrt_ep_api::reverse_sequence::VERSIONS.len()
-                + nxrt_ep_api::negative_log_likelihood_loss::VERSIONS.len()
-        );
-        for op in PHASE1_OPS {
-            let since = reg
-                .earliest_since_version(op, "")
-                .unwrap_or_else(|| panic!("no standard-domain registration for {op}"));
-            let opset = 21.max(since);
+        for op in PHASE1_OPS.iter().copied().chain([
+            "AveragePool",
+            "BitCast",
+            "BlackmanWindow",
+            "Conv",
+            "ConvTranspose",
+            "CumProd",
+            "CumSum",
+            "DFT",
+            "Dropout",
+            "GlobalLpPool",
+            "GridSample",
+            "HammingWindow",
+            "HannWindow",
+            "LogSoftmax",
+            "LpPool",
+            "MaxPool",
+            "QLinearMatMul",
+            "ReduceLogSumExp",
+            "Resize",
+            "STFT",
+            "ScatterND",
+            "Softmax",
+            "SpaceToDepth",
+            "Split",
+            "Unique",
+        ]) {
             assert!(
-                reg.lookup(op, "", opset).is_some(),
-                "missing factory for {op} at opset {opset}"
+                reg.lookup(op, "", current).is_some(),
+                "missing {op} at opset {current}"
             );
         }
-        // Softmax selects legacy at opset ≤ 12 and per-axis at opset ≥ 13.
-        assert!(reg.lookup("Softmax", "", 12).is_some());
-        assert!(reg.lookup("Softmax", "", 13).is_some());
-        assert!(reg.lookup("LogSoftmax", "", 12).is_some());
-        assert!(reg.lookup("LogSoftmax", "", 13).is_some());
-        assert!(reg.lookup("ReduceLogSumExp", "", 17).is_some());
-        assert!(reg.lookup("ReduceLogSumExp", "", 18).is_some());
-        assert!(reg.lookup("CumSum", "", 14).is_some());
-        assert!(reg.lookup("CumProd", "", 26).is_some());
-        assert!(reg.lookup("BitCast", "", 25).is_none());
-        assert!(reg.lookup("BitCast", "", 26).is_some());
-        assert!(reg.lookup("HannWindow", "", 17).is_some());
-        assert!(reg.lookup("HammingWindow", "", 17).is_some());
-        assert!(reg.lookup("BlackmanWindow", "", 17).is_some());
-        assert!(reg.lookup("DFT", "", 17).is_some());
-        assert!(reg.lookup("STFT", "", 17).is_some());
-        assert!(reg.lookup("Conv", "", 22).is_some());
-        assert!(reg.lookup("AveragePool", "", 22).is_some());
-        assert!(reg.lookup("MaxPool", "", 22).is_some());
-        assert!(reg.lookup("LpPool", "", 18).is_some());
-        assert!(reg.lookup("GlobalLpPool", "", 2).is_some());
-        assert!(reg.lookup("SpaceToDepth", "", 13).is_some());
-        assert!(reg.lookup("Split", "", 18).is_some());
-        assert!(reg.lookup("Unique", "", 11).is_some());
-        assert!(reg.lookup("Dropout", "", 13).is_some());
-        assert!(reg.lookup("Dropout", "", 22).is_some());
-        assert!(reg.lookup("GridSample", "", 16).is_some());
-        assert!(reg.lookup("GridSample", "", 20).is_some());
-        assert!(reg.lookup("Resize", "", 10).is_some());
-        assert!(reg.lookup("Resize", "", 25).is_some());
-        assert!(reg.lookup("ConvTranspose", "", 22).is_some());
-        assert!(reg.lookup("ScatterND", "", 18).is_some());
-        assert!(reg.lookup("QLinearMatMul", "", 10).is_some());
         assert!(reg.lookup("MatMulNBits", "com.microsoft", 1).is_some());
         assert!(reg.lookup("QMoE", "com.microsoft", 1).is_some());
         assert_eq!(nxrt_ir::RUNTIME_DOMAIN, "pkg.nxrt._private");
@@ -4468,7 +4369,7 @@ mod tests {
             reg.lookup("CompressedSparseAttention", nxrt_ir::RUNTIME_DOMAIN, 1)
                 .is_some()
         );
-        assert!(reg.lookup("Conv", "", 21).is_some());
+        assert!(reg.lookup("Conv", "", 29).is_some());
         assert!(
             reg.lookup("GroupQueryAttention", "com.microsoft", 1)
                 .is_some()
@@ -4484,7 +4385,7 @@ mod tests {
         assert!(reg.lookup("LinearAttention", "com.microsoft", 1).is_some());
         for op in ["LinearAttention", "CausalConvWithState"] {
             assert!(!reg.supports(op, "", 26));
-            assert!(reg.supports(op, "ai.onnx", 28));
+            assert!(!reg.supports(op, "ai.onnx", 28));
             assert!(reg.supports(op, "", 29));
             assert!(reg.lookup(op, "", 29).is_some());
         }
@@ -4492,7 +4393,7 @@ mod tests {
             reg.lookup("GatherBlockQuantized", "com.microsoft", 1)
                 .is_some()
         );
-        assert!(reg.lookup("SimplifiedLayerNormalization", "", 21).is_some());
+        assert!(reg.lookup("SimplifiedLayerNormalization", "", 29).is_some());
         // The fused contrib-domain LayerNormalization resolves to the same
         // kernel as the standard default-domain op.
         assert!(
@@ -4500,7 +4401,7 @@ mod tests {
                 .is_some()
         );
         assert!(reg.supports("LayerNormalization", "com.microsoft", 1));
-        assert!(reg.supports("MatMul", "ai.onnx", 1));
+        assert!(reg.supports("MatMul", "ai.onnx", 29));
         // The `MatMul + Add` fusion's contrib op now has a CPU kernel.
         assert!(reg.supports("FusedMatMulBias", "com.microsoft", 1));
         // The `MatMul + Add + Relu` fusion's contrib op now has a CPU kernel.
@@ -4524,31 +4425,21 @@ mod tests {
                 "missing contrib factory for {op}"
             );
         }
-        // Standard `ai.onnx::Gelu` (opset 20) is now registered in the default
-        // domain; it resolves at opset ≥ 20 but not below its since-version.
-        assert!(reg.lookup("Gelu", "", 21).is_some());
-        assert!(reg.lookup("Gelu", "", 20).is_some());
-        assert!(reg.lookup("Gelu", "", 19).is_none());
-        // Standard LLM primitives resolve at/after their since-versions.
-        assert!(reg.lookup("RMSNormalization", "", 23).is_some());
-        assert!(reg.lookup("RMSNormalization", "", 22).is_none());
-        assert!(reg.lookup("BatchNormalization", "", 15).is_some());
-        assert!(reg.lookup("BatchNormalization", "", 7).is_some());
-        assert!(reg.lookup("BatchNormalization", "", 6).is_none());
-        assert!(reg.lookup("InstanceNormalization", "", 6).is_some());
-        assert!(reg.lookup("MeanVarianceNormalization", "", 29).is_some());
-        assert!(reg.lookup("MeanVarianceNormalization", "", 28).is_none());
-        assert!(reg.lookup("GroupNormalization", "", 18).is_some());
-        assert!(reg.lookup("GroupNormalization", "", 21).is_some());
-        assert!(reg.lookup("GroupNormalization", "", 17).is_none());
-        assert!(reg.lookup("PRelu", "", 16).is_some());
-        assert!(reg.lookup("PRelu", "", 15).is_none());
-        assert!(reg.lookup("LpNormalization", "", 1).is_some());
-        assert!(reg.lookup("Selu", "", 6).is_some());
-        assert!(reg.lookup("Selu", "", 5).is_none());
-        assert!(reg.lookup("ThresholdedRelu", "", 10).is_some());
-        assert!(reg.lookup("ThresholdedRelu", "", 9).is_none());
-        assert!(reg.lookup("RotaryEmbedding", "", 23).is_some());
+        for op in [
+            "BatchNormalization",
+            "Gelu",
+            "GroupNormalization",
+            "InstanceNormalization",
+            "LpNormalization",
+            "MeanVarianceNormalization",
+            "PRelu",
+            "RMSNormalization",
+            "RotaryEmbedding",
+            "Selu",
+            "ThresholdedRelu",
+        ] {
+            assert!(reg.lookup(op, "", current).is_some(), "{op}");
+        }
         assert!(reg.lookup("RotaryEmbedding", "com.microsoft", 1).is_some());
         for &op in nxrt_ir::linalg_ops::OPS {
             assert!(
@@ -4557,20 +4448,9 @@ mod tests {
                 "missing factory for pkg.torch.aten::{op}"
             );
         }
-        assert!(reg.lookup("RotaryEmbedding", "", 22).is_none());
-        assert!(reg.lookup("Swish", "", 24).is_some());
-        assert!(reg.lookup("Swish", "", 23).is_none());
-        // Standard ai.onnx::Attention resolves at opsets 23–26 (default domain
-        // and the `ai.onnx` alias), but not below its since-version. Opset 23
-        // resolves to the v23 kernel; 24 to v24; 25/26 to v25.
-        assert!(reg.lookup("Attention", "", 23).is_some());
-        assert!(reg.lookup("Attention", "", 24).is_some());
-        assert!(reg.lookup("Attention", "", 25).is_some());
-        assert!(reg.lookup("Attention", "", 26).is_some());
-        assert!(reg.lookup("Attention", "ai.onnx", 23).is_some());
-        assert!(reg.lookup("Attention", "ai.onnx", 26).is_some());
-        assert!(reg.lookup("Attention", "", 22).is_none());
-        assert!(reg.supports("Attention", "", 23));
+        for op in ["Swish", "Attention"] {
+            assert!(reg.lookup(op, "ai.onnx", current).is_some());
+        }
     }
 
     #[test]
@@ -4673,64 +4553,20 @@ mod tests {
         // `InstanceNormalization`, `GroupNormalization`, `Conv`, pooling,
         // `Resize`, ...) was claimed by `supports_op` and then silently handed
         // back to ORT's CPU EP at capability time.
-        let provider = crate::CpuExecutionProvider::new().unwrap();
-        let reg = provider.registry().unwrap();
-        let (_reg2, descriptors) = shared_registry_with_descriptors();
-
-        let described: std::collections::BTreeSet<(&str, &str, u64)> = descriptors
+        let (reg, descriptors) = shared_registry_with_descriptors();
+        let advertised: std::collections::BTreeSet<_> = descriptors
             .iter()
             .map(|d| (d.op_type.as_str(), d.domain.as_str(), d.since_version))
             .collect();
-        let missing: std::collections::BTreeSet<_> = reg
-            .keys()
+        let expected: std::collections::BTreeSet<_> = reg
+            .plugin_keys()
             .filter(|k| {
-                !described.contains(&(k.op_type.as_str(), k.domain.as_str(), k.since_version))
+                !(k.domain.is_empty() && matches!(k.op_type.as_str(), "RoiAlign" | "MaxRoiPool"))
             })
             .map(|k| (k.op_type.as_str(), k.domain.as_str(), k.since_version))
             .collect();
-        let expected: std::collections::BTreeSet<_> = [
-            ("Mod", "", nxrt_ir::modulo::FLOAT_FLOOR_SINCE),
-            (
-                nxrt_ir::storage_attention::WITH_LOG_NORMALIZER,
-                nxrt_ir::RUNTIME_DOMAIN,
-                1,
-            ),
-            ("LinearAttention", "", 29),
-            ("MatMulInteger", "", 10),
-            ("Cast", "", 19),
-            ("Cast", "", 24),
-            ("CastLike", "", 19),
-            ("CastLike", "", 24),
-            (
-                "QLinearMatMul",
-                "",
-                nxrt_ir::qlinear_matmul::HALF_SCALE_SINCE_VERSION,
-            ),
-            ("Celu", "", 28),
-            ("LabelEncoder", "ai.onnx.ml", 1),
-            ("CategoryMapper", "ai.onnx.ml", 1),
-            ("OneHotEncoder", "ai.onnx.ml", 1),
-            ("LinearClassifier", "ai.onnx.ml", 1),
-            ("SVMClassifier", "ai.onnx.ml", 1),
-            ("ArrayFeatureExtractor", "ai.onnx.ml", 1),
-            ("TreeEnsemble", "ai.onnx.ml", 5),
-        ]
-        .into_iter()
-        .chain(
-            nxrt_ir::roi_align::VERSIONS
-                .into_iter()
-                .map(|version| ("RoiAlign", "", version))
-                .chain([("DepthToSpace", "", 1), ("SpaceToDepth", "", 1)])
-                .chain([("MaxRoiPool", "", 1), ("MaxRoiPool", "", 22)])
-                .filter(|_| cfg!(feature = "ops-cnn")),
-        )
-        .collect();
-        assert_eq!(missing, expected);
-        assert_eq!(
-            descriptors.len() + missing.len(),
-            reg.len(),
-            "plugin descriptors plus standalone-only entries must match the registry exactly"
-        );
+        assert_eq!(advertised, expected);
+        assert_eq!(descriptors.len(), expected.len());
     }
 
     #[test]

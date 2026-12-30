@@ -358,7 +358,7 @@ fn benchmark_adapter_runs_deferred_half_matmul_in_its_prepared_pool() {
             let cpu = CpuExecutionProvider::new().unwrap();
             let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
             let kernel = cpu
-                .get_kernel(&node, &[vec![8, 9], vec![9, 7]], 13)
+                .get_kernel(&node, &[vec![8, 9], vec![9, 7]], 29)
                 .unwrap();
             let a = Tensor::floats(FloatDType::F16, &[8, 9], &[1.; 72]);
             let b = Tensor::floats(FloatDType::F16, &[9, 7], &[1.; 63]);

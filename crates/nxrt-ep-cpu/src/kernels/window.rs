@@ -518,7 +518,9 @@ mod tests {
 
         // Opset 17 preserves 25/46 and 21/46 defaults.
         let mut out17 = Owned::f32(&[5], &[f32::NAN; 5]);
-        ep.get_kernel(&make_node(1, None, None), &[], 17)
+        CpuExecutionProvider::for_ort_plugin()
+            .unwrap()
+            .get_kernel(&make_node(1, None, None), &[], 17)
             .unwrap()
             .execute(&[size.view()], &mut [out17.view_mut()])
             .unwrap();

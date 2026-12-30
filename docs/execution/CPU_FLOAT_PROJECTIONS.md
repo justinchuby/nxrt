@@ -13,8 +13,7 @@ The shape and attribute contracts remain those of
 [ONNX Gemm](https://onnx.ai/onnx/operators/onnx__Gemm.html): vector promotion,
 leading-dimension broadcasting, transposition, alpha/beta and compatible bias.
 Gemm still enforces the actual revision's rank/type relationships, including its
-opset-29 ND contract. Existing standalone mixed-floating extensions before
-opset 29 do not change ONNX schema conformance or the shipped ORT ABI surface.
+opset-29 ND contract. Native direct Gemm calls require a shared operand and output dtype. The external ORT bridge retains its advertised legacy revisions.
 
 F64 constants do not enter the F32 conversion/transpose/panel caches. The graph
 predictor excludes nodes with a declared F64 participant from retained F32

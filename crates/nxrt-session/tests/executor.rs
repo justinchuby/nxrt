@@ -763,7 +763,7 @@ impl ExecutionProvider for HostDownloadCountingEp {
 
 fn unresolved_unsqueeze_model(axes_dtype: DataType, axes_shape: &[usize]) -> Vec<u8> {
     let mut g = Graph::new();
-    g.set_opset_import(String::new(), 17);
+    g.set_opset_import(String::new(), 29);
     let data = input(&mut g, "data", DataType::Float32, &[2]);
     let axes = input(&mut g, "axes", axes_dtype, axes_shape);
     let dynamic = g.intern_symbol("dynamic_unsqueeze_extent");
@@ -781,7 +781,7 @@ fn unresolved_unsqueeze_model(axes_dtype: DataType, axes_shape: &[usize]) -> Vec
 
 fn unresolved_unsqueeze_from_large_slice_model() -> Vec<u8> {
     let mut g = Graph::new();
-    g.set_opset_import(String::new(), 17);
+    g.set_opset_import(String::new(), 29);
     let len = MAX_SHAPE_DATA_ELEMS + 1;
     let source = input(&mut g, "source", DataType::Int64, &[len]);
     let starts = i64_init(&mut g, "starts", &[1], &[0]);
@@ -1762,8 +1762,8 @@ fn eye_like_22_native_cpu_matches_onnx_reference() {
 }
 
 #[test]
-fn eye_like_22_cpu_claim_gates_input_and_output_bf16_independently() {
-    let cpu = CpuExecutionProvider::new().unwrap();
+fn eye_like_22_plugin_claim_gates_input_and_output_bf16_independently() {
+    let cpu = CpuExecutionProvider::for_ort_plugin().unwrap();
     let mut node = Node::new(
         NodeId(0),
         "EyeLike",
@@ -1857,7 +1857,8 @@ fn too_new_kernel_is_declined_with_actionable_reason() {
     let dtypes = [DataType::Float32];
     let claim = |opset| cpu.supports_op(node, opset, &shapes, &dtypes, &[]);
     assert!(!claim(19).is_supported());
-    assert!(claim(20).is_supported());
+    assert!(!claim(20).is_supported());
+    assert!(claim(29).is_supported());
 }
 
 #[test]
@@ -2777,12 +2778,12 @@ fn from_graph_rejects_initializer_reused_as_node_output() {
 // ---------------------------------------------------------------------------
 
 fn static_gelu_model() -> Vec<u8> {
-    encode_model(&Model::new(&standard_gelu_graph(20))).expect("encode static Gelu model")
+    encode_model(&Model::new(&standard_gelu_graph(29))).expect("encode static Gelu model")
 }
 
 fn symbolic_gelu_model() -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 20);
+    graph.set_opset_import(String::new(), 29);
     let extent = graph.intern_symbol("dynamic_extent");
     let shape = vec![Dim::Symbolic(extent)];
     let x = input_shaped(&mut graph, "x", DataType::Float32, shape.clone());
@@ -2794,7 +2795,7 @@ fn symbolic_gelu_model() -> Vec<u8> {
 
 fn runtime_dispatch_specialization_model() -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 20);
+    graph.set_opset_import(String::new(), 29);
     let elements = graph.intern_symbol("elements");
     let data = input_shaped(
         &mut graph,

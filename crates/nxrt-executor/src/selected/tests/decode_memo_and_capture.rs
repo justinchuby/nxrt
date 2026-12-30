@@ -1745,7 +1745,7 @@ fn growing_kv_paths_are_not_pinned_and_stay_vetoed() {
 #[test]
 fn executor_pin_fixed_capacity_kv_admits_gqa() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     graph.set_opset_import("com.microsoft", 1);
 
     let sym = Dim::Symbolic;
@@ -1844,7 +1844,7 @@ fn executor_pin_fixed_capacity_kv_admits_gqa() {
                 &[DataType::Float32],
                 &[false],
                 &[None],
-                17,
+                29,
                 exec.kernel_shape_facts[pi],
                 &mut exec.provider_artifacts,
                 exec.ep.as_ref(),

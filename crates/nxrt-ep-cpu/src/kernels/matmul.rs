@@ -4457,6 +4457,24 @@ mod result_workspace_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Mixed Gemm storage is an ORT-bridge contract. Test its underlying
+    // factory directly while exercising native dispatch for the other ops.
+    fn mixed_projection_kernel(
+        provider: &crate::CpuExecutionProvider,
+        resources: &CpuMemoryResources,
+        node: &nxrt_ir::Node,
+        shapes: &[Vec<usize>],
+    ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
+        use nxrt_ep_api::{ExecutionProvider, KernelFactory};
+        if node.op_type == "Gemm" {
+            let mut legacy = node.clone();
+            legacy.version = Some(17);
+            return crate::kernels::gemm::GemmFactory::new(resources.clone(), provider.backend())
+                .create(&legacy, shapes);
+        }
+        provider.get_kernel(node, shapes, if node.is_default_domain() { 29 } else { 1 })
+    }
+
     #[test]
     fn graph_projection_resolves_broadcast_and_vector_matmul() {
         let kernel = MatMulKernel::default();
@@ -4510,7 +4528,7 @@ mod tests {
                 node.set_domain("com.microsoft");
             }
             let mut kernel = provider
-                .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 17)
+                .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 29)
                 .unwrap();
             kernel.set_constant_inputs(&[false, true, true]);
             let mut output = Owned::zeros(DataType::Float64, &[1, 1]);
@@ -4855,7 +4873,7 @@ mod tests {
             return;
         }
         use crate::kernels::testutil::RecordingGovernor;
-        use nxrt_ep_api::ExecutionProvider;
+
         use nxrt_ir::{Attribute, NodeId};
         use nxrt_memory_api::{MemoryRole, Tier};
         use nxrt_memory_governor::{HolderId, MemoryGovernor};
@@ -4869,7 +4887,8 @@ mod tests {
                     Default::default(),
                 )
                 .unwrap();
-                let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
+                let provider =
+                    crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
                 assert_eq!(provider.backend(), CpuBackend::Accelerate);
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if fused {
@@ -4882,9 +4901,13 @@ mod tests {
                 let b = Owned::bf16(&shape, &[0.5; 6]);
                 let bias = Owned::f32(&[2], &[0.125; 2]);
                 let make = |rows| {
-                    let mut kernel = provider
-                        .get_kernel(&node, &[vec![rows, 3], shape.clone()], 17)
-                        .unwrap();
+                    let mut kernel = mixed_projection_kernel(
+                        &provider,
+                        &resources,
+                        &node,
+                        &[vec![rows, 3], shape.clone()],
+                    )
+                    .unwrap();
                     kernel.set_constant_inputs(&[false, true]);
                     kernel
                 };
@@ -4972,14 +4995,14 @@ mod tests {
             let resources =
                 CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
                     .unwrap();
-            let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
+            let provider = crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if fused {
                 node.set_domain("com.microsoft");
             }
-            let mut kernel = provider
-                .get_kernel(&node, &[vec![1, 3], vec![3, 2]], 17)
-                .unwrap();
+            let mut kernel =
+                mixed_projection_kernel(&provider, &resources, &node, &[vec![1, 3], vec![3, 2]])
+                    .unwrap();
             kernel.set_constant_inputs(&[true, true]);
             let a = Owned::bf16(&[1, 3], &[0.25; 3]);
             let b = Owned::f32(&[3, 2], &[0.5; 6]);
@@ -5224,7 +5247,7 @@ mod tests {
                 "{op}: declared transpose footprint must cover the executed f32 route"
             );
             let mut kernel = provider
-                .get_kernel(&node, &[vec![1, 5], shape.clone()], 17)
+                .get_kernel(&node, &[vec![1, 5], shape.clone()], 29)
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let a = Owned::f32(&[1, 5], &[0.25; 5]);
@@ -5472,7 +5495,7 @@ mod tests {
                 node.set_domain("com.microsoft");
             }
             let mut kernel = provider
-                .get_kernel(&node, &[vec![1, 5], vec![5, 7]], 17)
+                .get_kernel(&node, &[vec![1, 5], vec![5, 7]], 29)
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let a = Owned::f16(&[1, 5], &[0.25; 5]);
@@ -5547,7 +5570,7 @@ mod tests {
             let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
             let mut kernel = provider
-                .get_kernel(&node, &[vec![2, 3], vec![3, 2]], 17)
+                .get_kernel(&node, &[vec![2, 3], vec![3, 2]], 29)
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let a = Owned::f32(&[2, 3], &[0.25; 6]);
@@ -5746,11 +5769,11 @@ mod tests {
                 let b = Owned::f64(&[k, n], &vec![1.; k * n]);
                 let bias = Owned::f64(&[n], &vec![0.; n]);
                 let mut first = provider
-                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 17)
+                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 29)
                     .unwrap();
                 first.set_constant_inputs(&[slot == 0, slot == 1]);
                 let mut peer = provider
-                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 17)
+                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 29)
                     .unwrap();
                 peer.set_constant_inputs(&[slot == 0, slot == 1]);
                 for (index, strides) in [[4, 1], [1, 2], [4, 1]].iter().enumerate() {
@@ -5804,7 +5827,7 @@ mod tests {
         ) {
             return;
         }
-        use nxrt_ep_api::ExecutionProvider;
+
         use nxrt_ir::NodeId;
         use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
         use nxrt_memory_governor::{
@@ -5840,7 +5863,8 @@ mod tests {
                     crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
                 assert!(!memory.supports_pressure_reclaim());
                 let resources = CpuMemoryResources::new(memory, Default::default()).unwrap();
-                let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
+                let provider =
+                    crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                     node.set_domain("com.microsoft");
@@ -5872,20 +5896,20 @@ mod tests {
                 };
                 let bias = Owned::f32(&[b_shape[1]], &vec![0.; b_shape[1]]);
                 let bias2 = Owned::f32(&[next_b[1]], &vec![0.; next_b[1]]);
-                let mut first = provider
-                    .get_kernel(
-                        &node,
-                        &[a_shape.to_vec(), b_shape.to_vec(), vec![b_shape[1]]],
-                        17,
-                    )
-                    .unwrap();
-                let mut peer = provider
-                    .get_kernel(
-                        &node,
-                        &[next_a.to_vec(), next_b.to_vec(), vec![next_b[1]]],
-                        17,
-                    )
-                    .unwrap();
+                let mut first = mixed_projection_kernel(
+                    &provider,
+                    &resources,
+                    &node,
+                    &[a_shape.to_vec(), b_shape.to_vec(), vec![b_shape[1]]],
+                )
+                .unwrap();
+                let mut peer = mixed_projection_kernel(
+                    &provider,
+                    &resources,
+                    &node,
+                    &[next_a.to_vec(), next_b.to_vec(), vec![next_b[1]]],
+                )
+                .unwrap();
                 let flags = [constant_slot == 0, constant_slot == 1, true];
                 first.set_constant_inputs(&flags);
                 peer.set_constant_inputs(&flags);
@@ -6351,7 +6375,7 @@ mod tests {
             let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
             let mut kernel = provider
-                .get_kernel(&node, &[vec![m, k], vec![k, n]], 17)
+                .get_kernel(&node, &[vec![m, k], vec![k, n]], 29)
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let run = || {
@@ -6750,7 +6774,7 @@ mod tests {
         ) {
             return;
         }
-        use nxrt_ep_api::ExecutionProvider;
+
         use nxrt_ir::NodeId;
         use nxrt_memory_api::{MemoryRole, Tier};
         use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
@@ -6766,14 +6790,19 @@ mod tests {
                 )
                 .unwrap()
                 .with_cache_retention(crate::CpuCacheRetention::new(retained));
-                let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
+                let provider =
+                    crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                     node.set_domain("com.microsoft");
                 }
-                let mut kernel = provider
-                    .get_kernel(&node, &[vec![2, 3], vec![3, 2], vec![2]], 17)
-                    .unwrap();
+                let mut kernel = mixed_projection_kernel(
+                    &provider,
+                    &resources,
+                    &node,
+                    &[vec![2, 3], vec![3, 2], vec![2]],
+                )
+                .unwrap();
                 kernel.set_constant_inputs(&[false, true, true]);
                 let run = || {
                     let mut out = Owned::zeros(DataType::Float32, &[2, 2]);
@@ -7131,7 +7160,7 @@ mod tests {
                 let state = provider
                     .prepare_static_constants(
                         &node,
-                        17,
+                        29,
                         &[constant_a, true],
                         &[
                             None,
@@ -7150,7 +7179,7 @@ mod tests {
                     assert!(prepack.weights.half_transposes.test_first().is_some());
                     let weights = prepack.weights.clone();
                     let mut runtime = provider
-                        .get_kernel(&node, &[vec![1, 5], vec![5, 7]], 17)
+                        .get_kernel(&node, &[vec![1, 5], vec![5, 7]], 29)
                         .unwrap();
                     runtime.set_constant_inputs(&[constant_a, true]);
                     assert!(runtime.adopt_shareable_constant_state(state).unwrap());
@@ -7208,7 +7237,7 @@ mod tests {
             let second = make(!first_admitted);
             let compile = |provider: &crate::CpuExecutionProvider| {
                 let mut kernel = provider
-                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 17)
+                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 29)
                     .unwrap();
                 kernel.set_constant_inputs(&[false, true]);
                 kernel

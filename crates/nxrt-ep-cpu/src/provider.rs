@@ -193,6 +193,21 @@ impl CpuExecutionProvider {
         passes
     }
 
+    fn direct_revision_error(&self, op: &Node, opset: u64) -> Option<String> {
+        let target = nxrt_ir::TARGET_ONNX_OPSET;
+        if !self.standalone || !op.is_default_domain() {
+            return None;
+        }
+        let local = op.local_opset();
+        if opset == target && local.is_none_or(|v| v == target) {
+            return None;
+        }
+        Some(format!(
+            "Native CPU direct dispatch of ai.onnx::{} requires opset {target}, got {opset} (local revision {local:?}). Load the model through graph preparation to convert earlier revisions",
+            op.op_type
+        ))
+    }
+
     /// Construct a CPU EP bound to `CPU:0` with all Phase-1 kernels registered.
     pub fn new() -> Result<Self> {
         Self::with_resources(CpuMemoryResources::default())
@@ -1182,6 +1197,9 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
         let specialized = specialized_gguf_node(op);
         let (op, opset) = specialized.as_ref().map_or((op, opset), |(s, o)| (s, *o));
+        if let Some(reason) = self.direct_revision_error(op, opset) {
+            return KernelMatch::unsupported(reason);
+        }
         // Keyed on (op_type, domain, opset) via the registry — the single source
         // of truth for "is this operator version supported". This
         // accepts standard default-domain (`""`/`ai.onnx`) ops and any contrib
@@ -1487,10 +1505,9 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
         let specialized = specialized_gguf_node(op);
         let (op, opset) = specialized.as_ref().map_or((op, opset), |(s, o)| (s, *o));
-        // Select the highest registered `since_version` that is <= the graph's
-        // effective opset for this op's domain. Ops with a single registration
-        // (since_version 1) always match; opset-specialized ops (e.g. Softmax,
-        // registered at both 1 and 13) get the version-correct kernel.
+        if let Some(reason) = self.direct_revision_error(op, opset) {
+            return Err(EpError::KernelFailed(reason));
+        }
         let factory = self
             .context
             .registry
@@ -2039,9 +2056,9 @@ mod tests {
 
         node.op_type = "Attention".into();
         node.set_domain("");
-        node.version = Some(25);
+        node.version = Some(29);
         node.attributes.clear();
-        let claim = ep.supports_op(&node, 25, &shapes, &[DataType::Float32; 3], &[]);
+        let claim = ep.supports_op(&node, 29, &shapes, &[DataType::Float32; 3], &[]);
         assert!(
             matches!(
                 claim,
@@ -2257,7 +2274,7 @@ mod tests {
                 .get_kernel(
                     &Node::new(nxrt_ir::NodeId(0), "MatMul", vec![], vec![]),
                     &[vec![1, 2], vec![2, 1]],
-                    13,
+                    29,
                 )
                 .unwrap();
             kernel.execute(&inputs, &mut outputs).unwrap();
@@ -2378,21 +2395,21 @@ mod tests {
         for op_type in ["ReduceLogSum", "ReduceLogSumExp"] {
             let node = Node::new(NodeId(0), op_type, vec![], vec![]);
             assert!(
-                ep.supports_op(&node, 27, &[], &[DataType::Int64], &[])
+                !ep.supports_op(&node, 27, &[], &[DataType::Int64], &[])
                     .is_supported(),
-                "{op_type} opset 27 must preserve the legacy integer admission contract"
+                "{op_type} opset 27 requires graph conversion"
             );
 
-            let current = ep.supports_op(&node, 28, &[], &[DataType::Int64], &[]);
+            let current = ep.supports_op(&node, 29, &[], &[DataType::Int64], &[]);
             assert!(
                 !current.is_supported(),
-                "{op_type} opset 28 must reject Int64"
+                "{op_type} opset 29 must reject Int64"
             );
             let current_reason = current
                 .reason()
                 .expect("opset-28 rejection must explain the boundary");
             assert!(
-                current_reason.contains("does not accept Int64 data at opset 28"),
+                current_reason.contains("does not accept Int64 data at opset 29"),
                 "{current_reason}"
             );
             assert!(
@@ -2400,9 +2417,9 @@ mod tests {
                 "{current_reason}"
             );
             assert!(
-                ep.supports_op(&node, 28, &[], &[DataType::Float64], &[])
+                ep.supports_op(&node, 29, &[], &[DataType::Float64], &[])
                     .is_supported(),
-                "{op_type} opset 28 accepts Float64"
+                "{op_type} opset 29 accepts Float64"
             );
         }
     }
@@ -2961,7 +2978,7 @@ mod tests {
     #[test]
     fn graph_view_capabilities_follow_the_cpu_kernel_registry() {
         let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(String::new(), 29);
         let input = graph.create_value(DataType::Float32, static_shape([2]));
         let add_out = graph.create_value(DataType::Float32, static_shape([2]));
         let custom_out = graph.create_value(DataType::Float32, static_shape([2]));
@@ -2995,14 +3012,14 @@ mod tests {
         assert_eq!(claims[0].node_ids, vec![add]);
         assert_eq!(claims[1].node_ids, vec![relu]);
         let registry = ep.registry().unwrap();
-        assert!(registry.supports("Add", "", 17));
-        assert!(!registry.supports("UnregisteredCustom", "", 17));
-        assert!(registry.supports("Relu", "", 17));
+        assert!(registry.supports("Add", "", 29));
+        assert!(!registry.supports("UnregisteredCustom", "", 29));
+        assert!(registry.supports("Relu", "", 29));
         assert!(!claims.iter().any(|claim| claim.node_ids.contains(&custom)));
     }
 
     #[test]
-    fn gemm_29_claim_is_strict_without_changing_legacy_widening() {
+    fn gemm_direct_calls_require_current_revision_and_matching_types() {
         let ep = CpuExecutionProvider::new().unwrap();
         let node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
         let shapes = [static_shape([2, 3]), static_shape([3, 4])];
@@ -3010,7 +3027,7 @@ mod tests {
         let homogeneous = [DataType::Float64, DataType::Float64];
         let unsupported = [DataType::Float32, DataType::Int32];
         assert!(
-            ep.supports_op(&node, 28, &shapes, &mixed, &[])
+            !ep.supports_op(&node, 28, &shapes, &mixed, &[])
                 .is_supported()
         );
         assert!(
@@ -3022,7 +3039,7 @@ mod tests {
                 .is_supported()
         );
         assert!(
-            !ep.supports_op(&node, 28, &shapes, &unsupported, &[])
+            !ep.supports_op(&node, 29, &shapes, &unsupported, &[])
                 .is_supported()
         );
     }
@@ -3192,23 +3209,14 @@ mod tests {
                 .registry
                 .earliest_since_version(op, "")
                 .unwrap_or_else(|| panic!("no standard-domain registration for {op}"));
-            // Keep testing opset 18 for the original fixtures, but do not
-            // construct newer operators using an opset that predates them.
-            let opset = 18.max(since);
-            if since > 18 {
-                assert!(
-                    matches!(
-                        ep.get_kernel(&node, &shapes, since - 1),
-                        Err(EpError::NoEpForOp { .. })
-                    ),
-                    "{op} unexpectedly dispatched before opset {since}"
-                );
-            }
+            let opset = nxrt_ir::TARGET_ONNX_OPSET;
+            assert_eq!(since, opset);
+            assert!(ep.get_kernel(&node, &shapes, since - 1).is_err());
             ep.get_kernel(&node, &shapes, opset)
                 .unwrap_or_else(|err| panic!("cannot construct {op} at opset {opset}: {err}"));
         }
         let bad = Node::new(nxrt_ir::NodeId(99), "UnknownOp", vec![], vec![]);
-        assert!(ep.get_kernel(&bad, &[], 17).is_err());
+        assert!(ep.get_kernel(&bad, &[], 29).is_err());
     }
 
     /// Every attribute a kernel factory rejects must also be rejected by
@@ -3498,7 +3506,7 @@ mod tests {
         let node = Node::new(NodeId(0), "Conv", vec![], vec![]);
         for rank in [2, 6] {
             let shapes = vec![nxrt_ir::static_shape(vec![2; rank]); 2];
-            let claim = ep.supports_op(&node, 18, &shapes, &[DataType::Float32; 2], &[]);
+            let claim = ep.supports_op(&node, 29, &shapes, &[DataType::Float32; 2], &[]);
             let reason = claim
                 .reason()
                 .expect("unsupported ranks must fail during claim");
@@ -3508,7 +3516,7 @@ mod tests {
             );
             let concrete = vec![vec![2; rank]; 2];
             let error = ep
-                .get_kernel(&node, &concrete, 18)
+                .get_kernel(&node, &concrete, 29)
                 .err()
                 .expect("factory must reject the same rank")
                 .to_string();
@@ -3516,13 +3524,13 @@ mod tests {
         }
         // The current claim metadata cannot distinguish absent rank from a
         // scalar Shape. Concrete construction still knows and rejects rank 0.
-        assert!(ep.get_kernel(&node, &[vec![], vec![]], 18).is_err());
+        assert!(ep.get_kernel(&node, &[vec![], vec![]], 29).is_err());
         let mismatched = [
             nxrt_ir::static_shape([1, 2, 9]),
             nxrt_ir::static_shape([4, 2, 3, 3]),
         ];
         assert!(
-            !ep.supports_op(&node, 18, &mismatched, &[DataType::Float32; 2], &[])
+            !ep.supports_op(&node, 29, &mismatched, &[DataType::Float32; 2], &[])
                 .is_supported()
         );
         for shapes in [
@@ -3541,7 +3549,7 @@ mod tests {
             vec![],
         ] {
             assert!(
-                ep.supports_op(&node, 18, &shapes, &[DataType::Float32; 2], &[])
+                ep.supports_op(&node, 29, &shapes, &[DataType::Float32; 2], &[])
                     .is_supported(),
                 "{shapes:?}"
             );
@@ -3552,10 +3560,10 @@ mod tests {
     fn supports_op_reflects_selected_operator_groups() {
         let ep = CpuExecutionProvider::new().unwrap();
         let mm = Node::new(nxrt_ir::NodeId(0), "MatMul", vec![], vec![]);
-        assert!(ep.supports_op(&mm, 17, &[], &[], &[]).is_supported());
+        assert!(ep.supports_op(&mm, 29, &[], &[], &[]).is_supported());
         let conv = Node::new(nxrt_ir::NodeId(1), "Conv", vec![], vec![]);
         assert_eq!(
-            ep.supports_op(&conv, 17, &[], &[], &[]).is_supported(),
+            ep.supports_op(&conv, 29, &[], &[], &[]).is_supported(),
             cfg!(feature = "ops-cnn")
         );
     }
@@ -3575,11 +3583,29 @@ mod tests {
         ] {
             let rejected = ep.supports_op(&node, since - 1, &shapes, &[dtype], &[]);
             let reason = rejected.reason().expect("older opset must be declined");
-            assert!(reason.contains(&format!("use opset {since}")), "{reason}");
+            assert!(reason.contains("requires opset 29"), "{reason}");
             assert!(
-                ep.supports_op(&node, since, &shapes, &[dtype], &[])
+                ep.supports_op(&node, 29, &shapes, &[dtype], &[])
                     .is_supported()
             );
+        }
+    }
+
+    #[test]
+    fn standard_domain_aliases_reject_conflicting_direct_revisions() {
+        let ep = CpuExecutionProvider::new().unwrap();
+        for domain in ["", "ai.onnx"] {
+            let mut op = Node::new(nxrt_ir::NodeId(0), "Relu", vec![], vec![]);
+            op.set_domain(domain);
+            for rev in [1, 28, 30] {
+                assert!(!ep.supports_op(&op, rev, &[], &[], &[]).is_supported());
+                assert!(ep.get_kernel(&op, &[], rev).is_err());
+                op.version = Some(rev as i64);
+                assert!(!ep.supports_op(&op, 29, &[], &[], &[]).is_supported());
+                assert!(ep.get_kernel(&op, &[], 29).is_err());
+                op.version = None;
+            }
+            assert!(ep.get_kernel(&op, &[], 29).is_ok());
         }
     }
 
@@ -3591,28 +3617,25 @@ mod tests {
         let rejected = ep.supports_op(&gelu, 19, &[], &[], &[]);
         let reason = rejected.reason().expect("opset 19 must be declined");
         assert!(
-            reason.contains("no handler for ai.onnx::Gelu at opset 19"),
+            reason.contains("ai.onnx::Gelu requires opset 29"),
             "{reason}"
         );
-        assert!(reason.contains("registers Gelu since opset 20"), "{reason}");
+        assert!(reason.contains("graph preparation"), "{reason}");
 
-        assert!(ep.supports_op(&gelu, 20, &[], &[], &[]).is_supported());
+        assert!(ep.supports_op(&gelu, 29, &[], &[], &[]).is_supported());
     }
 
     #[test]
-    fn activation_bf16_claims_start_at_opset_22() {
+    fn activation_bf16_claims_use_current_revision() {
         let ep = CpuExecutionProvider::new().unwrap();
         for op_type in ["Elu", "HardSigmoid", "Selu", "Softplus", "Softsign"] {
             let node = Node::new(nxrt_ir::NodeId(0), op_type, vec![], vec![]);
             let rejected = ep.supports_op(&node, 21, &[], &[DataType::BFloat16], &[]);
             let reason = rejected.reason().expect("opset 21 BF16 must be declined");
+            assert!(reason.contains("requires opset 29"), "{reason}");
+            assert!(reason.contains("graph preparation"), "{reason}");
             assert!(
-                reason.contains("does not admit BF16 at opset 21"),
-                "{reason}"
-            );
-            assert!(reason.contains("opset 22"), "{reason}");
-            assert!(
-                ep.supports_op(&node, 22, &[], &[DataType::BFloat16], &[])
+                ep.supports_op(&node, 29, &[], &[DataType::BFloat16], &[])
                     .is_supported(),
                 "{op_type}"
             );
@@ -3626,17 +3649,17 @@ mod tests {
             let mut node = Node::new(NodeId(0), "STFT", vec![], vec![]);
             node.set_domain(domain);
             let unsupported =
-                ep.supports_op(&node, 17, &[], &[DataType::Float64, DataType::Int64], &[]);
+                ep.supports_op(&node, 29, &[], &[DataType::Float64, DataType::Int64], &[]);
             let reason = unsupported
                 .reason()
                 .expect("STFT f64 is not implemented by the f32 kernel");
             assert!(reason.contains("STFT signal must"), "{domain}: {reason}");
             assert!(
-                ep.supports_op(&node, 17, &[], &[DataType::Float32, DataType::Int64], &[])
+                ep.supports_op(&node, 29, &[], &[DataType::Float32, DataType::Int64], &[])
                     .is_supported()
             );
             node.op_type = "TensorScatter".into();
-            let unsupported = ep.supports_op(&node, 24, &[], &[DataType::Bool; 2], &[]);
+            let unsupported = ep.supports_op(&node, 29, &[], &[DataType::Bool; 2], &[]);
             let reason = unsupported
                 .reason()
                 .expect("TensorScatter cannot dispatch BOOL arithmetic");
@@ -3645,7 +3668,7 @@ mod tests {
                 "{domain}: {reason}"
             );
             assert!(
-                ep.supports_op(&node, 24, &[], &[DataType::Int32; 2], &[])
+                ep.supports_op(&node, 29, &[], &[DataType::Int32; 2], &[])
                     .is_supported()
             );
             node.op_type = "Einsum".into();
@@ -3655,11 +3678,11 @@ mod tests {
             );
             let shapes = [nxrt_ir::static_shape([2, 3]), nxrt_ir::static_shape([3, 4])];
             assert!(
-                ep.supports_op(&node, 12, &shapes, &[DataType::BFloat16; 2], &[])
+                ep.supports_op(&node, 29, &shapes, &[DataType::BFloat16; 2], &[])
                     .is_supported()
             );
             assert!(
-                ep.supports_op(&node, 12, &shapes, &[DataType::Float32; 2], &[])
+                ep.supports_op(&node, 29, &shapes, &[DataType::Float32; 2], &[])
                     .is_supported()
             );
         }
@@ -3701,26 +3724,26 @@ mod tests {
             node.set_domain(domain);
             let old = ep.supports_op(&node, 19, &shapes, &[DataType::BFloat16; 3], &[]);
             let reason = old.reason().expect("BF16 entered DeformConv at opset 22");
-            assert!(reason.contains("bfloat16 requires opset 22+"), "{reason}");
+            assert!(reason.contains("requires opset 29"), "{reason}");
             assert!(
-                ep.supports_op(&node, 22, &shapes, &[DataType::BFloat16; 3], &[])
+                ep.supports_op(&node, 29, &shapes, &[DataType::BFloat16; 3], &[])
                     .is_supported()
             );
             assert!(
-                ep.supports_op(&node, 19, &vec![vec![]; 3], &[DataType::Float32; 3], &[])
+                ep.supports_op(&node, 29, &vec![vec![]; 3], &[DataType::Float32; 3], &[])
                     .is_supported()
             );
         }
         let partial = [vec![], nxrt_ir::static_shape([1, 1]), vec![]];
         assert!(
-            !ep.supports_op(&node, 19, &partial, &[DataType::Float32; 3], &[])
+            !ep.supports_op(&node, 29, &partial, &[DataType::Float32; 3], &[])
                 .is_supported()
         );
         node.push_input(Some(nxrt_ir::ValueId(4)));
         node.push_input(Some(nxrt_ir::ValueId(5)));
         node.push_input(Some(nxrt_ir::ValueId(6)));
         assert!(
-            !ep.supports_op(&node, 19, &[], &[DataType::Float32; 6], &[])
+            !ep.supports_op(&node, 29, &[], &[DataType::Float32; 6], &[])
                 .is_supported()
         );
     }
@@ -3733,7 +3756,7 @@ mod tests {
             assert!(
                 ep.supports_op(
                     &stft,
-                    17,
+                    29,
                     &[],
                     &[dtype, DataType::Int64, DataType::Undefined, DataType::Int64],
                     &[],
@@ -3745,7 +3768,7 @@ mod tests {
 
         let rejected = ep.supports_op(
             &stft,
-            17,
+            29,
             &[],
             &[
                 DataType::Float64,
@@ -3779,7 +3802,7 @@ mod tests {
             DataType::Uint8,
         ];
         assert!(
-            ep.supports_op(&node, 10, &[], &valid, &[]).is_supported(),
+            ep.supports_op(&node, 29, &[], &valid, &[]).is_supported(),
             "valid QLinearMatMul types should be claimed"
         );
         assert!(ort.supports_op(&node, 21, &[], &valid, &[]).is_supported());
@@ -3798,10 +3821,7 @@ mod tests {
             }
             assert!(!ep.supports_op(&node, 9, &[], &types, &[]).is_supported());
             for opset in [10, 21] {
-                assert!(
-                    ep.supports_op(&node, opset, &[], &types, &[])
-                        .is_supported()
-                );
+                assert!(ep.supports_op(&node, 29, &[], &types, &[]).is_supported());
                 let legacy = ort.supports_op(&node, opset, &[], &types, &[]);
                 let reason = legacy.reason().unwrap();
                 assert!(
@@ -3810,7 +3830,7 @@ mod tests {
                 );
             }
             types[6] = DataType::Float32;
-            let mixed = ep.supports_op(&node, 21, &[], &types, &[]);
+            let mixed = ep.supports_op(&node, 29, &[], &types, &[]);
             let reason = mixed.reason().unwrap();
             assert!(
                 reason.contains("y_scale dtype to match a_scale"),
@@ -3820,7 +3840,7 @@ mod tests {
 
         let mut invalid = valid;
         invalid[0] = DataType::Float32;
-        let rejected = ep.supports_op(&node, 10, &[], &invalid, &[]);
+        let rejected = ep.supports_op(&node, 29, &[], &invalid, &[]);
         assert!(!rejected.is_supported());
         let reason = rejected.reason().unwrap();
         assert!(reason.contains("A must have Int8 or Uint8"), "{reason}");
@@ -3836,7 +3856,7 @@ mod tests {
             static_shape([]),
         ];
         assert!(
-            ep.supports_op(&node, 10, &valid_shapes, &valid, &[])
+            ep.supports_op(&node, 29, &valid_shapes, &valid, &[])
                 .is_supported(),
             "valid N-D per-row/per-column quantization should be claimed"
         );
@@ -3851,14 +3871,14 @@ mod tests {
             static_shape([1]),
         ];
         assert!(
-            ep.supports_op(&node, 10, &valid_2d_shapes, &valid, &[])
+            ep.supports_op(&node, 29, &valid_2d_shapes, &valid, &[])
                 .is_supported(),
             "valid 2-D per-row/per-column quantization should be claimed"
         );
 
         let mut mismatched_pair = valid_shapes.clone();
         mismatched_pair[2] = static_shape([]);
-        let rejected = ep.supports_op(&node, 10, &mismatched_pair, &valid, &[]);
+        let rejected = ep.supports_op(&node, 29, &mismatched_pair, &valid, &[]);
         assert!(!rejected.is_supported());
         assert!(
             rejected.reason().unwrap().contains("shapes must match"),
@@ -3869,7 +3889,7 @@ mod tests {
         let mut invalid_nd_vector = valid_shapes;
         invalid_nd_vector[1] = static_shape([3]);
         invalid_nd_vector[2] = static_shape([3]);
-        let rejected = ep.supports_op(&node, 10, &invalid_nd_vector, &valid, &[]);
+        let rejected = ep.supports_op(&node, 29, &invalid_nd_vector, &valid, &[]);
         assert!(!rejected.is_supported());
         assert!(
             rejected.reason().unwrap().contains("invalid a"),
@@ -3898,7 +3918,7 @@ mod tests {
             DataType::Uint64,
         ] {
             assert!(
-                ep.supports_op(&node, 18, &[], &[dtype, DataType::Int64, dtype], &[])
+                ep.supports_op(&node, 29, &[], &[dtype, DataType::Int64, dtype], &[])
                     .is_supported(),
                 "{dtype:?} should be claimed"
             );
@@ -3910,7 +3930,7 @@ mod tests {
             DataType::Complex64,
             DataType::Complex128,
         ] {
-            let rejected = ep.supports_op(&node, 18, &[], &[dtype, DataType::Int64, dtype], &[]);
+            let rejected = ep.supports_op(&node, 29, &[], &[dtype, DataType::Int64, dtype], &[]);
             assert!(!rejected.is_supported(), "{dtype:?} must not be claimed");
             assert!(
                 rejected.reason().unwrap().contains("not implemented"),

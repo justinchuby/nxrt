@@ -15,8 +15,8 @@ use super::check_arity;
 use super::layernorm::simd_row;
 use crate::dispatch_float;
 use crate::dtype::{
-    NumericElem, output_direct_write_eligible, slice_byte_range, to_dense,
-    to_dense_f32_widen, validate_host_output, write_dense, write_dense_f32_narrow,
+    NumericElem, output_direct_write_eligible, slice_byte_range, to_dense, to_dense_f32_widen,
+    validate_host_output, write_dense, write_dense_f32_narrow,
 };
 use nxrt_ep_ops::arithmetic::ComputeDomain;
 
@@ -595,9 +595,16 @@ impl Kernel for GroupNormKernel {
             DataType::Float32 if stash == DataType::Float32 => {
                 group_norm_f32_domain(inputs, outputs, self.num_groups, self.epsilon, self.affine)
             }
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float64 => group_norm_staged(
-                inputs, outputs, self.num_groups, self.epsilon, self.affine, stash,
-            ),
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float64 => {
+                group_norm_staged(
+                    inputs,
+                    outputs,
+                    self.num_groups,
+                    self.epsilon,
+                    self.affine,
+                    stash,
+                )
+            }
             dtype => Err(EpError::KernelFailed(format!(
                 "GroupNormalization requires Float16, BFloat16, Float32, or Float64 input, got {dtype:?}"
             ))),
@@ -799,7 +806,10 @@ fn group_norm_staged(
             parameter::<f64>("GroupNormalization", input)
         } else {
             Ok(to_dense_f32_widen("GroupNormalization", input)?
-                .iter().copied().map(f64::from).collect())
+                .iter()
+                .copied()
+                .map(f64::from)
+                .collect())
         }
     };
     let scale = load(&inputs[1])?;
@@ -818,7 +828,8 @@ fn group_norm_staged(
     let mut narrow = Vec::new();
     let round_output = group_rounding(dtype);
     let round_stash = group_rounding(stash);
-    for (flat_group, (slice, dst)) in x.chunks_exact(group_size)
+    for (flat_group, (slice, dst)) in x
+        .chunks_exact(group_size)
         .zip(y.chunks_exact_mut(group_size))
         .enumerate()
     {
@@ -835,10 +846,14 @@ fn group_norm_staged(
         } else if stash == DataType::Float64 {
             let count = group_size as f64;
             let mean = slice.iter().copied().fold(0.0, ComputeDomain::c_add) / count;
-            let variance = slice.iter().map(|&x| {
-                let centered = x - mean;
-                centered * centered
-            }).fold(0.0, ComputeDomain::c_add) / count;
+            let variance = slice
+                .iter()
+                .map(|&x| {
+                    let centered = x - mean;
+                    centered * centered
+                })
+                .fold(0.0, ComputeDomain::c_add)
+                / count;
             let inv_std = 1.0 / (variance + f64::from(epsilon)).sqrt();
             for (dst, &x) in dst.iter_mut().zip(slice) {
                 *dst = (x - mean) * inv_std;
@@ -922,8 +937,7 @@ unsafe fn prelu_scalar_slope_scalar(x: &[f32], slope: f32, dst: *mut f32) {
     for (i, &val) in x.iter().enumerate() {
         // SAFETY: `i < x.len()` and caller guarantees `dst` covers `x.len()` writable f32s.
         unsafe {
-            dst.add(i)
-                .write(if val >= 0.0 { val } else { val * slope });
+            dst.add(i).write(if val >= 0.0 { val } else { val * slope });
         }
     }
 }
@@ -1276,7 +1290,7 @@ mod tests {
         let attrs = &[("epsilon", Attribute::Float(0.0))];
         let reference = run_norm(
             "BatchNormalization",
-            15,
+            29,
             shapes,
             &[1, 2, 2],
             attrs,
@@ -1285,7 +1299,7 @@ mod tests {
         );
         let bf16 = run_norm(
             "BatchNormalization",
-            15,
+            29,
             shapes,
             &[1, 2, 2],
             attrs,
@@ -1302,7 +1316,7 @@ mod tests {
         let attrs = &[("epsilon", Attribute::Float(0.0))];
         let reference = run_norm(
             "InstanceNormalization",
-            6,
+            29,
             shapes,
             &[1, 2, 2],
             attrs,
@@ -1311,7 +1325,7 @@ mod tests {
         );
         let bf16 = run_norm(
             "InstanceNormalization",
-            6,
+            29,
             shapes,
             &[1, 2, 2],
             attrs,
@@ -1323,15 +1337,19 @@ mod tests {
 
     #[test]
     fn group_normalization_bf16_matches_widened_f32_reference() {
-        let shapes: &[&[usize]] = &[&[1, 4, 1], &[2], &[2]];
-        let inputs: &[&[f32]] = &[&[1.0, 3.0, 10.0, 14.0], &[2.0, 0.5], &[1.0, -1.0]];
+        let shapes: &[&[usize]] = &[&[1, 4, 1], &[4], &[4]];
+        let inputs: &[&[f32]] = &[
+            &[1.0, 3.0, 10.0, 14.0],
+            &[2.0, 2.0, 0.5, 0.5],
+            &[1.0, 1.0, -1.0, -1.0],
+        ];
         let attrs = &[
             ("num_groups", Attribute::Int(2)),
             ("epsilon", Attribute::Float(0.0)),
         ];
         let reference = run_norm(
             "GroupNormalization",
-            18,
+            29,
             shapes,
             &[1, 4, 1],
             attrs,
@@ -1340,7 +1358,7 @@ mod tests {
         );
         let bf16 = run_norm(
             "GroupNormalization",
-            18,
+            29,
             shapes,
             &[1, 4, 1],
             attrs,
@@ -1356,7 +1374,7 @@ mod tests {
         let inputs: &[&[f32]] = &[&[-1.0, 2.0, -3.0, 4.0, -1.0, 2.0, -3.0, 4.0], &[0.1, 0.5]];
         let reference = run_norm(
             "PRelu",
-            16,
+            29,
             shapes,
             &[1, 2, 2, 2],
             &[],
@@ -1365,7 +1383,7 @@ mod tests {
         );
         let bf16 = run_norm(
             "PRelu",
-            16,
+            29,
             shapes,
             &[1, 2, 2, 2],
             &[],
@@ -1393,7 +1411,7 @@ mod tests {
         let mut y = Owned::zeros_f32(&[1, 2, 2]);
         CpuExecutionProvider::new()
             .unwrap()
-            .get_kernel(model.graph.node(node), &[], 15)
+            .get_kernel(model.graph.node(node), &[], 29)
             .unwrap()
             .execute_prepared(
                 &[
@@ -1427,7 +1445,7 @@ mod tests {
         let mut y = Owned::zeros(DataType::Float64, &[1, 1, 1]);
         CpuExecutionProvider::new()
             .unwrap()
-            .get_kernel(model.graph.node(node), &[], 15)
+            .get_kernel(model.graph.node(node), &[], 29)
             .unwrap()
             .execute_prepared(
                 &[
@@ -1459,7 +1477,7 @@ mod tests {
         let mut y = Owned::zeros_f32(&[1, 2, 2]);
         CpuExecutionProvider::new()
             .unwrap()
-            .get_kernel(model.graph.node(node), &[], 6)
+            .get_kernel(model.graph.node(node), &[], 29)
             .unwrap()
             .execute_prepared(&[x.view(), scale.view(), bias.view()], &mut [y.view_mut()])
             .unwrap();
@@ -1483,7 +1501,7 @@ mod tests {
         let scale = Owned::f32(&[2], &[2.0, 0.5]);
         let bias = Owned::f32(&[2], &[1.0, -1.0]);
         let mut y = Owned::zeros_f32(&[1, 4, 1]);
-        CpuExecutionProvider::new()
+        CpuExecutionProvider::for_ort_plugin()
             .unwrap()
             .get_kernel(model.graph.node(node), &[], 18)
             .unwrap()
@@ -1513,11 +1531,22 @@ mod tests {
     #[test]
     fn group_normalization_claim_rejects_invalid_stash_at_21() {
         let mut node = Node::new(NodeId(0), "GroupNormalization", vec![], vec![]);
-        node.attributes.insert("num_groups".into(), Attribute::Int(2));
-        node.attributes.insert("stash_type".into(), Attribute::Int(6));
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        node.attributes
+            .insert("stash_type".into(), Attribute::Int(6));
         let factory = GroupNormFactory { since_version: 21 };
-        assert!(factory.unsupported_reason(&node, 21, &[], &[]).unwrap().contains("stash_type=6 is invalid"));
-        assert!(GroupNormFactory { since_version: 18 }.unsupported_reason(&node, 18, &[], &[]).is_none());
+        assert!(
+            factory
+                .unsupported_reason(&node, 21, &[], &[])
+                .unwrap()
+                .contains("stash_type=6 is invalid")
+        );
+        assert!(
+            GroupNormFactory { since_version: 18 }
+                .unsupported_reason(&node, 18, &[], &[])
+                .is_none()
+        );
     }
 
     #[test]
@@ -1539,7 +1568,7 @@ mod tests {
         let mut y = Owned::zeros_f32(&[1, 4, 1]);
         CpuExecutionProvider::new()
             .unwrap()
-            .get_kernel(model.graph.node(node), &[], 21)
+            .get_kernel(model.graph.node(node), &[], 29)
             .unwrap()
             .execute_prepared(&[x.view(), scale.view(), bias.view()], &mut [y.view_mut()])
             .unwrap();
@@ -1556,7 +1585,7 @@ mod tests {
             &[("training_mode", Attribute::Int(1))],
         );
         let ep = CpuExecutionProvider::new().unwrap();
-        let err = match ep.get_kernel(graph.node(node), &[], 15) {
+        let err = match ep.get_kernel(graph.node(node), &[], 29) {
             Ok(_) => panic!("training BatchNormalization must be rejected"),
             Err(err) => err,
         };
@@ -1571,7 +1600,7 @@ mod tests {
         let mut y = Owned::zeros_f32(&[1, 1, 2]);
         let mut extra = Owned::zeros_f32(&[1]);
         let err = ep
-            .get_kernel(graph.node(node), &[], 15)
+            .get_kernel(graph.node(node), &[], 29)
             .unwrap()
             .execute_prepared(
                 &[
@@ -1602,7 +1631,7 @@ mod tests {
         let mut y = Owned::zeros_f32(&[1, 2, 2, 2]);
         CpuExecutionProvider::new()
             .unwrap()
-            .get_kernel(model.graph.node(node), &[], 16)
+            .get_kernel(model.graph.node(node), &[], 29)
             .unwrap()
             .execute_prepared(&[x.view(), slope.view()], &mut [y.view_mut()])
             .unwrap();
@@ -1618,7 +1647,7 @@ mod tests {
         let mut y = Owned::zeros_f32(&[2, 2]);
         CpuExecutionProvider::new()
             .unwrap()
-            .get_kernel(model.graph.node(node), &[], 16)
+            .get_kernel(model.graph.node(node), &[], 29)
             .unwrap()
             .execute_prepared(&[x.view(), slope.view()], &mut [y.view_mut()])
             .unwrap();
@@ -1634,7 +1663,7 @@ mod tests {
         let mut y = Owned::zeros(DataType::Float64, &[1]);
         CpuExecutionProvider::new()
             .unwrap()
-            .get_kernel(model.graph.node(node), &[], 16)
+            .get_kernel(model.graph.node(node), &[], 29)
             .unwrap()
             .execute_prepared(&[x.view(), slope.view()], &mut [y.view_mut()])
             .unwrap();
@@ -1655,7 +1684,7 @@ mod tests {
         let s4 = [1.0f32, 2.0, -0.5, 0.75];
         let b4 = [0.1f32, -0.2, 0.3, -0.4];
 
-        for (opset, scale, bias) in [(18u64, &s2[..], &b2[..]), (21u64, &s4[..], &b4[..])] {
+        for (opset, scale, bias) in [(18u64, &s2[..], &b2[..]), (29u64, &s4[..], &b4[..])] {
             let (graph, node) = model_node(
                 "GroupNormalization",
                 opset,
@@ -1666,7 +1695,12 @@ mod tests {
                     ("epsilon", Attribute::Float(1e-5)),
                 ],
             );
-            let kernel = CpuExecutionProvider::new()
+            let provider = if opset == 18 {
+                CpuExecutionProvider::for_ort_plugin()
+            } else {
+                CpuExecutionProvider::new()
+            };
+            let kernel = provider
                 .unwrap()
                 .get_kernel(graph.node(node), &[], opset)
                 .unwrap();
@@ -1741,7 +1775,7 @@ mod tests {
             );
             let kernel = CpuExecutionProvider::new()
                 .unwrap()
-                .get_kernel(graph.node(node), &[], 6)
+                .get_kernel(graph.node(node), &[], 29)
                 .unwrap();
             let s_shape = [4usize];
             let s_strides = [1i64];
@@ -1851,7 +1885,7 @@ mod tests {
         // GroupNormalization (opset 21, num_groups = 8, per-channel affine).
         let gn_got = run_norm(
             "GroupNormalization",
-            21,
+            29,
             &[&shape, &[c], &[c]],
             &shape,
             &[
@@ -1892,7 +1926,7 @@ mod tests {
         // InstanceNormalization.
         let in_got = run_norm(
             "InstanceNormalization",
-            6,
+            29,
             &[&shape, &[c], &[c]],
             &shape,
             &[("epsilon", Attribute::Float(eps))],
@@ -1924,7 +1958,7 @@ mod tests {
         // PRelu per-channel `[c, 1, 1]`.
         let prelu_got = run_norm(
             "PRelu",
-            16,
+            29,
             &[&shape, &[c, 1, 1]],
             &shape,
             &[],
@@ -1963,7 +1997,7 @@ mod tests {
         let bias = [0.0f32];
         let got = run_norm(
             "InstanceNormalization",
-            6,
+            29,
             &[&[1, 1, 16], &[1], &[1]],
             &[1, 1, 16],
             &[("epsilon", Attribute::Float(0.0))],

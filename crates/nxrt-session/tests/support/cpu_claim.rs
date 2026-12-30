@@ -1,15 +1,22 @@
-//! Exercise the native CPU admission gate at each authored revision. A CPU
-//! session converts to the provider's own opset before claiming, so a session
-//! cannot observe how the provider treats an older revision.
+//! CPU sessions convert before dispatch. Check the current-only Native
+//! boundary and use the versioned ORT registry for source schema probes.
 use nxrt_ir::Graph;
 
-/// The first decline reason the CPU provider gives a node of `graph` at its
-/// authored opset, or `None` when it claims every node.
+/// Return the first source-revision decline from the external CPU bridge.
 pub fn first_decline(graph: &Graph) -> Option<String> {
-    let cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
+    let native = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
+    let bridge = nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
     graph.nodes().values().find_map(|node| {
         let opset = graph.effective_opset(node).expect("declared opset import");
-        nxrt_ep_api::capability::node_capability_at_opset(graph, node, opset, &cpu)
+        if node.is_default_domain() && opset != nxrt_ir::TARGET_ONNX_OPSET {
+            let claim =
+                nxrt_ep_api::capability::node_capability_at_opset(graph, node, opset, &native);
+            assert!(
+                !claim.is_supported(),
+                "Native must require graph conversion"
+            );
+        }
+        nxrt_ep_api::capability::node_capability_at_opset(graph, node, opset, &bridge)
             .reason()
             .map(str::to_owned)
     })

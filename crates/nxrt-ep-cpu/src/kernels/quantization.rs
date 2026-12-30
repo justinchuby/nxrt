@@ -65,7 +65,12 @@ struct QuantizeLinearFactory {
 
 pub(crate) fn register_linear_quantization(registry: &mut nxrt_ep_api::OpRegistry, native: bool) {
     use nxrt_ep_api::{OpKey, WorkspacePlanning};
-    for version in [10, 13, 19, 21, 23, 25] {
+    let revisions: &[u64] = if native {
+        &[nxrt_ir::TARGET_ONNX_OPSET]
+    } else {
+        &[10, 13, 19, 21, 23, 25]
+    };
+    for &version in revisions {
         let int16_revision = native.then_some(version);
         registry.register(
             OpKey::new("QuantizeLinear", "", version),
@@ -1253,12 +1258,7 @@ mod tests {
                 dtype == DataType::Uint8
             );
             let zp = Owned::zeros(dtype, &[]);
-            for (provider, opset, accepts_int16) in [
-                (&plugin, 21, false),
-                (&native, 10, true),
-                (&native, 19, true),
-                (&native, 21, true),
-            ] {
+            for (provider, opset, accepts_int16) in [(&plugin, 21, false), (&native, 29, true)] {
                 let accepted = dtype == DataType::Uint8 || accepts_int16;
                 let mut codes = Owned::zeros(dtype, &[2]);
                 let result = provider.get_kernel(&q, &[], opset).unwrap().execute(
@@ -1297,25 +1297,34 @@ mod tests {
         let mut values = Owned::zeros_f32(&[2, 2]);
         let q = Node::new(nxrt_ir::NodeId(0), "QuantizeLinear", vec![], vec![]);
         let dq = Node::new(nxrt_ir::NodeId(1), "DequantizeLinear", vec![], vec![]);
-        let result = provider.get_kernel(&q, &[], 10).unwrap().execute(
+        let q = provider.get_kernel(&q, &[], 29).unwrap();
+        let dq = provider.get_kernel(&dq, &[], 29).unwrap();
+        q.execute(
             &[x.view(), scale.view(), zp.view()],
             &mut [codes.view_mut()],
-        );
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("requires a scalar scale")
-        );
-        let result = provider.get_kernel(&dq, &[], 10).unwrap().execute(
+        )
+        .unwrap();
+        dq.execute(
             &[codes.view(), scale.view(), zp.view()],
             &mut [values.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(values.bytes, x.bytes);
+        let scale = Owned::f32(&[3], &[0.5; 3]);
+        let zp = Owned::zeros(DataType::Int16, &[3]);
+        assert!(
+            q.execute(
+                &[x.view(), scale.view(), zp.view()],
+                &mut [codes.view_mut()]
+            )
+            .is_err()
         );
         assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("requires a scalar scale")
+            dq.execute(
+                &[codes.view(), scale.view(), zp.view()],
+                &mut [values.view_mut()]
+            )
+            .is_err()
         );
     }
 

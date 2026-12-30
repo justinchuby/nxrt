@@ -705,7 +705,7 @@ mod tests {
         let mut yh = Owned::zeros_f32(&[1, 3, 4]);
         let k = CpuExecutionProvider::new()
             .unwrap()
-            .get_kernel(&node(), &[], 19)
+            .get_kernel(&node(), &[], 29)
             .unwrap();
         k.execute(
             &[x.view(), w.view(), r.view()],
@@ -743,7 +743,7 @@ mod tests {
         let mut yh = Owned::zeros_f32(&[2, 1, 1]);
         let k = CpuExecutionProvider::new()
             .unwrap()
-            .get_kernel(&node, &[], 22)
+            .get_kernel(&node, &[], 29)
             .unwrap();
         k.execute(
             &[x.view(), w.view(), r.view()],
@@ -754,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn rnn_bf16_recurrence_accepts_rnn14() {
+    fn rnn_bf16_recurrence_requires_current_revision() {
         let ep = CpuExecutionProvider::new().unwrap();
         let mut node = node();
         node.attributes.insert(
@@ -772,7 +772,7 @@ mod tests {
                 .is_supported()
         );
         assert!(
-            ep.supports_op(&node, 19, &shapes, &types, &[])
+            ep.supports_op(&node, 29, &shapes, &types, &[])
                 .is_supported()
         );
         let x = Owned::bf16(&[2, 1, 1], &[1., 2.]);
@@ -780,7 +780,7 @@ mod tests {
         let r = Owned::bf16(&[1, 1, 1], &[0.5]);
         let mut yh = Owned::zeros(DataType::BFloat16, &[1, 1, 1]);
         let mut unused = Owned::zeros(DataType::BFloat16, &[2, 1, 1, 1]);
-        ep.get_kernel(&node, &[], 19)
+        ep.get_kernel(&node, &[], 29)
             .unwrap()
             .execute(
                 &[x.view(), w.view(), r.view()],
@@ -798,7 +798,7 @@ mod tests {
             static_shape([1, 1, 1]),
             static_shape([1, 1, 1]),
         ];
-        let claim = ep.supports_op(&node(), 19, &shapes, &[DataType::Int32; 3], &[]);
+        let claim = ep.supports_op(&node(), 29, &shapes, &[DataType::Int32; 3], &[]);
         assert!(claim.reason().unwrap().contains("X must be Float16"));
     }
 
@@ -815,14 +815,14 @@ mod tests {
         ];
         let types = [DataType::BFloat16; 3];
         assert!(
-            ep.supports_op(&node, 22, &shapes, &types, &[])
+            ep.supports_op(&node, 29, &shapes, &types, &[])
                 .is_supported()
         );
         let x = Owned::bf16(&[0, 2, 1], &[]);
         let w = Owned::bf16(&[1, 1, 1], &[1.]);
         let mut yh = Owned::bf16(&[1, 2, 1], &[10., 20.]);
         let mut unused = Owned::zeros(DataType::BFloat16, &[0, 1, 2, 1]);
-        let k = ep.get_kernel(&node, &[], 22).unwrap();
+        let k = ep.get_kernel(&node, &[], 29).unwrap();
         k.execute(
             &[x.view(), w.view(), w.view()],
             &mut [unused.view_mut().mark_absent(), yh.view_mut()],
@@ -903,7 +903,7 @@ mod tests {
             let mut node = recurrent_node("GRU", 2, 3);
             node.attributes
                 .insert("linear_before_reset".into(), Attribute::Int(lbr));
-            let k = ep.get_kernel(&node, &[], 22).unwrap();
+            let k = ep.get_kernel(&node, &[], 29).unwrap();
             let mut y = Owned::f32(&[3, 1, 2, 3], &[f32::NAN; 18]);
             let mut yh = Owned::f32(&[1, 2, 3], &[f32::NAN; 6]);
             k.execute(
@@ -937,7 +937,7 @@ mod tests {
             node_bf
                 .attributes
                 .insert("layout".into(), Attribute::Int(1));
-            let k_bf = ep.get_kernel(&node_bf, &[], 22).unwrap();
+            let k_bf = ep.get_kernel(&node_bf, &[], 29).unwrap();
             let mut y_bf = Owned::f32(&[2, 3, 1, 3], &[f32::NAN; 18]);
             let mut yh_bf = Owned::f32(&[2, 1, 3], &[f32::NAN; 6]);
             k_bf.execute(
@@ -987,7 +987,7 @@ mod tests {
         ]);
         let mut y = Owned::f32(&[3, 2, 2, 3], &[f32::NAN; 36]);
         let mut yh = Owned::f32(&[2, 2, 3], &[f32::NAN; 12]);
-        ep.get_kernel(&node, &[], 14)
+        ep.get_kernel(&node, &[], 29)
             .unwrap()
             .execute(
                 &[x.view(), w.view(), r.view(), b.view(), seq_lens.view()],
@@ -1021,7 +1021,7 @@ mod tests {
         let b_rev = Owned::f32(&[1, 18], &b1);
         let mut y_rev = Owned::f32(&[3, 1, 2, 3], &[f32::NAN; 18]);
         let mut yh_rev = Owned::f32(&[1, 2, 3], &[f32::NAN; 6]);
-        ep.get_kernel(&rev_node, &[], 22)
+        ep.get_kernel(&rev_node, &[], 29)
             .unwrap()
             .execute(
                 &[
@@ -1055,7 +1055,7 @@ mod tests {
         let p = Owned::f32(&[1, 9], &[0.1, -0.2, 0.3, 0.2, 0.1, -0.1, -0.3, 0.2, 0.1]);
 
         let node = recurrent_node("LSTM", 3, 3);
-        let k = ep.get_kernel(&node, &[], 22).unwrap();
+        let k = ep.get_kernel(&node, &[], 29).unwrap();
         let mut y = Owned::f32(&[3, 1, 2, 3], &[f32::NAN; 18]);
         let mut yh = Owned::f32(&[1, 2, 3], &[f32::NAN; 6]);
         let mut yc = Owned::f32(&[1, 2, 3], &[f32::NAN; 6]);
@@ -1101,7 +1101,7 @@ mod tests {
         let mut yh_if = Owned::f32(&[1, 2, 3], &[f32::NAN; 6]);
         let mut yc_if = Owned::f32(&[1, 2, 3], &[f32::NAN; 6]);
         let mut absent_y = Owned::zeros_f32(&[3, 1, 2, 3]);
-        ep.get_kernel(&if_node, &[], 14)
+        ep.get_kernel(&if_node, &[], 29)
             .unwrap()
             .execute(
                 &[
@@ -1166,7 +1166,7 @@ mod tests {
             DataType::BFloat16,
         ] {
             assert!(
-                ep.supports_op(&bi_node, 22, &shapes, &[dtype; 3], &[])
+                ep.supports_op(&bi_node, 29, &shapes, &[dtype; 3], &[])
                     .is_supported(),
                 "LSTM should support {dtype:?}"
             );
@@ -1177,7 +1177,7 @@ mod tests {
         let mut y_bf16 = Owned::zeros(DataType::BFloat16, &[2, 3, 2, 2]);
         let mut yh_bf16 = Owned::zeros(DataType::BFloat16, &[2, 2, 2]);
         let mut yc_bf16 = Owned::zeros(DataType::BFloat16, &[2, 2, 2]);
-        ep.get_kernel(&bi_node, &[], 22)
+        ep.get_kernel(&bi_node, &[], 29)
             .unwrap()
             .execute(
                 &[x_bf16.view(), w_bf16.view(), r_bf16.view()],
@@ -1222,7 +1222,7 @@ mod tests {
                     .map(|i| ((i % 7) as f32 - 3.0) * 0.03)
                     .collect();
                 let node = recurrent_node(op, outputs, h as i64);
-                let k = ep.get_kernel(&node, &[], 22).unwrap();
+                let k = ep.get_kernel(&node, &[], 29).unwrap();
 
                 let x = Owned::f32(&[t, b, inp], &x_f32);
                 let w = Owned::f32(&[1, gates * h, inp], &w_f32);
@@ -1307,11 +1307,11 @@ mod tests {
                 static_shape([1, gates * 3, 3]),
             ];
             assert!(
-                ep.supports_op(&node, 22, &shapes, &[DataType::Float32; 3], &[])
+                ep.supports_op(&node, 29, &shapes, &[DataType::Float32; 3], &[])
                     .is_supported(),
                 "{op} should accept omitted hidden_size at opset 22"
             );
-            let k = ep.get_kernel(&node, &[], 22).unwrap();
+            let k = ep.get_kernel(&node, &[], 29).unwrap();
             let w = Owned::f32(&[1, gates * 3, 2], &vec![0.1; gates * 6]);
             let r = Owned::f32(&[1, gates * 3, 3], &vec![0.05; gates * 9]);
             let mut y = Owned::f32(&[2, 1, 1, 3], &[f32::NAN; 6]);
@@ -1358,7 +1358,7 @@ mod tests {
         //   Y_c must preserve unclipped c_new (~3.655293), whereas Y_h uses clipped c_new (1.0).
         let mut node = recurrent_node("LSTM", 3, 1);
         node.attributes.insert("clip".into(), Attribute::Float(1.0));
-        let k = ep.get_kernel(&node, &[], 22).unwrap();
+        let k = ep.get_kernel(&node, &[], 29).unwrap();
         let x = Owned::f32(&[1, 1, 1], &[0.0]);
         let w = Owned::zeros_f32(&[1, 4, 1]);
         let r = Owned::zeros_f32(&[1, 4, 1]);
@@ -1397,7 +1397,7 @@ mod tests {
     fn lstm_omitted_peepholes_preserve_infinite_cell_state_without_nan() {
         let ep = CpuExecutionProvider::new().unwrap();
         let node = recurrent_node("LSTM", 1, 1);
-        let k = ep.get_kernel(&node, &[], 22).unwrap();
+        let k = ep.get_kernel(&node, &[], 29).unwrap();
         let x = Owned::f32(&[1, 1, 1], &[0.0]);
         let w = Owned::zeros_f32(&[1, 4, 1]);
         let r = Owned::zeros_f32(&[1, 4, 1]);
@@ -1434,7 +1434,7 @@ mod tests {
             let mut node = recurrent_node("RNN", 2, 2);
             node.attributes
                 .insert("layout".into(), Attribute::Int(layout));
-            let k = ep.get_kernel(&node, &[], 22).unwrap();
+            let k = ep.get_kernel(&node, &[], 29).unwrap();
             // 2048 timesteps padded with NaN past sequence_lens=[1, 2]; if padding
             // were projected and consumed, results would be NaN or huge-scratch.
             let time = 2048;

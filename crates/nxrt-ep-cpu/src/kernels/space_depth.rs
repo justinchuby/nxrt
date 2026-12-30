@@ -457,10 +457,10 @@ mod tests {
                 cpu.supports_op(&node, opset, &[static_shape(dims)], &[dtype], &[])
                     .is_supported()
             };
-            assert!(claims(first, valid, DataType::Int64), "{op}");
+            assert!(claims(29, valid, DataType::Int64), "{op}");
             assert!(!claims(first - 1, valid, DataType::Int64), "{op}");
-            assert!(!claims(first, invalid, DataType::Int64), "{op}");
-            assert!(!claims(first, valid, DataType::String), "{op}");
+            assert!(!claims(29, invalid, DataType::Int64), "{op}");
+            assert!(!claims(29, valid, DataType::String), "{op}");
         }
     }
 
@@ -514,7 +514,7 @@ mod tests {
         };
         assert!(!claims(12));
         assert!(claims(28));
-        let kernel = plugin.get_kernel(&node, &[vec![1, 2, 2, 2]], 28).unwrap();
+        let kernel = plugin.get_kernel(&node, &[vec![1, 2, 2, 2]], 29).unwrap();
         let input = Owned::f32(&[1, 2, 2, 2], &[0., 1., 2., 3., 4., 5., 6., 7.]);
         let mut output = Owned::zeros_f32(&[1, 8, 1, 1]);
         kernel

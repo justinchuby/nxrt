@@ -914,7 +914,7 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
         };
         for nodes in [1usize, 2] {
             let mut graph = Graph::new();
-            graph.set_opset_import(String::new(), 24);
+            graph.set_opset_import(String::new(), 29);
             let a = graph.create_named_value("a", activation_dtype, vec![]);
             graph.mark_value_shape_unknown(a);
             graph.add_input(a);
@@ -3888,7 +3888,7 @@ fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
                 &[DataType::Float32],
                 &[false],
                 &[None],
-                17,
+                29,
                 facts,
                 artifacts,
                 ep.as_ref(),

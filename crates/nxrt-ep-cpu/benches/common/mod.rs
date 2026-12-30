@@ -358,7 +358,6 @@ pub fn make_kernel(
     op_type: &str,
     attributes: impl IntoIterator<Item = (&'static str, Attribute)>,
     input_shapes: &[Vec<usize>],
-    opset: u64,
 ) -> Box<dyn Kernel> {
     let mut node = Node::new(NodeId(0), op_type, vec![], vec![]);
     for (name, value) in attributes {
@@ -366,7 +365,7 @@ pub fn make_kernel(
     }
     CpuExecutionProvider::new()
         .unwrap()
-        .get_kernel(&node, input_shapes, opset)
+        .get_kernel(&node, input_shapes, 29)
         .unwrap()
 }
 

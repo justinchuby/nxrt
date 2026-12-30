@@ -388,7 +388,7 @@ fn assigned_whole_region_cannot_reopen_placement_after_a_factory_miss() {
             matches!(&error, SessionError::KernelCreationFailed(failure)
             if failure.provider == "accel_ep" && failure.op_type == "Relu"
                 && failure.node.contains("graph/node#")
-                && matches!(failure.source, nxrt_ep_api::EpError::NoEpForOp { opset: 17, .. })),
+                && matches!(failure.source, nxrt_ep_api::EpError::NoEpForOp { opset: 29, .. })),
             "{device:?}: {error}"
         );
     }

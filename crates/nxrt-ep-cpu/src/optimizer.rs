@@ -255,7 +255,10 @@ impl OptimizationPass for CpuSiluFusion {
                 let mut fused = mul.clone();
                 fused.op_type = "Swish".to_string();
                 fused.set_domain("");
-                fused.version = Some(24);
+                // Do not reintroduce Swish's first schema revision into
+                // an already converted Native graph.
+                fused.version = (graph.opset_import("") != Some(nxrt_ir::TARGET_ONNX_OPSET))
+                    .then_some(nxrt_ir::TARGET_ONNX_OPSET as i64);
                 fused.set_inputs(vec![Some(x)]);
                 fused.attributes.clear();
                 graph.replace_node(mul_id, fused);
@@ -1587,7 +1590,7 @@ mod tests {
 
     #[test]
     fn cpu_silu_fusion_prefers_standard_swish_when_opset_allows() {
-        let (mut graph, x) = silu_decomposition_graph(24, false);
+        let (mut graph, x) = silu_decomposition_graph(29, false);
 
         CpuSiluFusion.run(&mut graph, &PassContext::new()).unwrap();
 
@@ -1595,7 +1598,7 @@ mod tests {
         let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "Swish");
         assert!(fused.domain().is_empty());
-        assert_eq!(fused.version, Some(24));
+        assert_eq!(fused.version, None);
         assert_eq!(fused.inputs(), vec![Some(x)]);
         assert!(!graph.opset_imports().contains_key(MICROSOFT_DOMAIN));
     }
@@ -1610,7 +1613,7 @@ mod tests {
         let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "Swish");
         assert!(fused.domain().is_empty());
-        assert_eq!(fused.version, Some(24));
+        assert_eq!(fused.version, Some(29));
         assert_eq!(fused.inputs(), vec![Some(x)]);
         assert_eq!(graph.opset_imports()[""], 21);
     }

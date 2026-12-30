@@ -201,6 +201,7 @@ fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_
         vec![Some(scales)],
         vec![observed],
     ));
+    graph.set_opset_import("", 29);
     graph.add_output(observed);
     let mut reference = crate::session_build::build(
         graph.clone(),
@@ -295,7 +296,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
     let mut graph = Graph::new();
     graph.ir_version = flat.ir_version;
     graph.set_opset_imports(flat.opset_imports().clone());
-    graph.set_opset_import(String::new(), 18);
+    graph.set_opset_import(String::new(), 29);
     graph.set_opset_import("com.microsoft", 1);
     let condition = graph.create_named_value("condition", DataType::Bool, vec![]);
     let x = graph.create_named_value("X", DataType::Float32, static_shape([4, 16]));
@@ -344,7 +345,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
         );
         let mut identity = Node::new(NodeId(0), "Identity", vec![Some(scales)], vec![scale_echo]);
         identity.name = "nested_scale_echo".into();
-        identity.version = Some(13); // effective node revision overrides parent standard 18
+        identity.version = Some(29);
         body.insert_node(identity);
         let result = if negative {
             let result =
@@ -446,7 +447,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
         for compiled in &child.compiled {
             let child_exec = &compiled.exec;
             assert!(Arc::ptr_eq(child_exec.weights(), &weights));
-            assert_eq!(child_exec.graph.opset_imports()[""], 18);
+            assert_eq!(child_exec.graph.opset_imports()[""], 29);
             assert_eq!(child_exec.graph.opset_imports()["com.microsoft"], 1);
             assert_eq!(
                 child_exec.graph.initializers().len(),
@@ -512,12 +513,12 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
             .iter()
             .any(|(name, op, version, _)| name == "nested_scale_echo"
                 && op == "Identity"
-                && *version == 13)
+                && *version == 29)
     );
     assert!(
         !queries
             .iter()
-            .any(|(name, _, version, _)| name == "nested_scale_echo" && *version != 13)
+            .any(|(name, _, version, _)| name == "nested_scale_echo" && *version != 29)
     );
     assert!(
         queries
@@ -529,7 +530,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
 #[test]
 fn claimed_graph_preserves_host_mapping_without_pager_or_leaf_fallback() {
     let mut graph = Graph::new();
-    graph.set_opset_import("", 18);
+    graph.set_opset_import("", 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
     let w = graph.create_named_value("w", DataType::Float32, static_shape([2, 2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
@@ -3847,7 +3848,7 @@ fn initializer_shared_with_resident_consumer_uses_one_device_copy() {
 #[test]
 fn coverage_collector_surfaces_ep_decline_reason() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let input = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(1)]);
     let output = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(1)]);
     graph.insert_node(Node::new(
@@ -3873,7 +3874,7 @@ fn coverage_collector_surfaces_ep_decline_reason() {
     assert!(
         issues[0]
             .reason
-            .contains("no handler for ai.onnx::NotRegistered at opset 17"),
+            .contains("no handler for ai.onnx::NotRegistered at opset 29"),
         "{}",
         issues[0].reason
     );
@@ -3887,7 +3888,7 @@ fn coverage_collector_surfaces_ep_decline_reason() {
 #[test]
 fn coverage_walk_keeps_unclaimed_branch_declines_in_their_own_scopes() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let cond = graph.create_named_value("cond", DataType::Bool, vec![]);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
     graph.add_input(cond);
@@ -3935,7 +3936,7 @@ fn coverage_walk_keeps_unclaimed_branch_declines_in_their_own_scopes() {
     let mut actual = Vec::new();
     for issue in report.declines {
         actual.push(issue.node);
-        assert!(issue.reason.contains("opset 17"), "{}", issue.reason);
+        assert!(issue.reason.contains("opset 29"), "{}", issue.reason);
     }
     scopes.sort();
     actual.sort();
@@ -4182,7 +4183,7 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
             constant_inputs: &[bool],
             constants: &[Option<KernelConstantInput<'_>>],
         ) -> nxrt_ep_api::Result<Option<Arc<dyn std::any::Any + Send + Sync>>> {
-            assert_eq!(opset, 17);
+            assert_eq!(opset, 29);
             assert_eq!(constant_inputs, [false, true]);
             let value = f32::from_le_bytes(
                 constants[1].as_ref().unwrap().bytes[..4]
@@ -4240,7 +4241,7 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                 continue;
             }
             let mut graph = Graph::new();
-            graph.set_opset_import(String::new(), 17);
+            graph.set_opset_import(String::new(), 29);
             let shape = if symbolic {
                 let batch = graph.create_symbol(None);
                 vec![Dim::Symbolic(batch), Dim::Static(2)]

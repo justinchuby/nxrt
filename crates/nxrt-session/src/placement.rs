@@ -2943,7 +2943,38 @@ impl PlacementPlanner {
                 };
                 let (planned, legalized) = placement_source(graph, providers, limits, structural)?;
                 hard.validate_source(&planned)?;
-                (planned, legalized)
+                // After closed offers have declined, one independent provider
+                // may be the only possible owner. Let it prepare its private
+                // graph before probing individual kernels. Never expose a
+                // provider rewrite to competitors or retarget authored pins.
+                let mut leaves = providers.iter().filter(|slot| {
+                    hard.allows_provider(slot.ep) && slot.provider.independent_regions().is_some()
+                });
+                if let Some(owner) = leaves.next()
+                    && leaves.next().is_none()
+                    && providers.iter().all(|slot| {
+                        slot.ep == owner.ep || compile_only_host_compiler(slot.provider.as_ref())
+                    })
+                    && let Some(candidate) = owner.provider.lower_closed_region(&planned)?
+                    && candidate.inputs() == planned.inputs()
+                    && candidate.outputs() == planned.outputs()
+                    && candidate.topological_order()? == planned.topological_order()?
+                    && planned.nodes().iter().all(|(id, original)| {
+                        let lowered = candidate.node(id);
+                        original.op_type == lowered.op_type
+                            && original.domain() == lowered.domain()
+                            && original.outputs() == lowered.outputs()
+                            && lowered.inputs().starts_with(original.inputs())
+                            && lowered.inputs()[original.inputs().len()..]
+                                .iter()
+                                .flatten()
+                                .all(|value| candidate.initializers().contains_key(value))
+                    })
+                {
+                    (std::borrow::Cow::Owned(candidate), true)
+                } else {
+                    (planned, legalized)
+                }
             }
         };
         let shapes = if declared_cover.is_some() {

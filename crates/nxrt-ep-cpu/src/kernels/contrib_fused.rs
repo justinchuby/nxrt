@@ -607,7 +607,7 @@ mod tests {
         let scale = Owned::f32(&[4], &[1., 2., 0.5, 1.5]);
         let mut standard = Owned::zeros_f32(&[2, 4]);
         let mut contrib = Owned::zeros_f32(&[2, 4]);
-        simplified_layer_norm_kernel("", 21)
+        simplified_layer_norm_kernel("", 29)
             .execute_prepared(&[x.view(), scale.view()], &mut [standard.view_mut()])
             .unwrap();
         simplified_layer_norm_kernel("com.microsoft", 1)

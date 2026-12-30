@@ -408,7 +408,7 @@ impl ExecutionProvider for PatternGraphEp {
 fn if_graph() -> Graph {
     let mut graph = Graph::new();
     graph.ir_version = Some(11);
-    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import(String::new(), 29);
     let n = graph.create_symbol(Some("n".into()));
     let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Symbolic(n)]);
     let condition = graph.create_named_value("condition", DataType::Bool, vec![]);
@@ -864,7 +864,7 @@ impl Kernel for AccumulatingKernel {
 
 fn accumulating_graph(is_loop: bool, iterations: usize) -> Graph {
     let mut body = Graph::new();
-    body.set_opset_import(String::new(), 24);
+    body.set_opset_import(String::new(), 29);
     let state = body.create_named_value("state", DataType::Float32, static_shape([2]));
     let captured = body.create_named_value("captured", DataType::Float32, static_shape([2]));
     let next = body.create_named_value("next", DataType::Float32, static_shape([2]));
@@ -899,7 +899,7 @@ fn accumulating_graph(is_loop: bool, iterations: usize) -> Graph {
     }
     let mut graph = Graph::new();
     graph.ir_version = Some(11);
-    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import(String::new(), 29);
     let initial = graph.create_named_value("initial", DataType::Float32, static_shape([2]));
     let delta = graph.create_named_value("delta", DataType::Float32, static_shape([2]));
     let captured = graph.create_named_value("captured", DataType::Float32, static_shape([2]));
@@ -1406,7 +1406,7 @@ impl Kernel for RowsBoundaryKernel {
 fn data_dependent_claim_boundaries_change_rows_and_recover_in_one_session() {
     use nxrt_ir::{Dim, SymbolId};
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 18);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Symbolic(SymbolId(0))]);
     let unique = graph.create_named_value(
         "unique",

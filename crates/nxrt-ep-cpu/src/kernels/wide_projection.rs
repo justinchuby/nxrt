@@ -637,7 +637,7 @@ mod tests {
                 .get_kernel(
                     &node,
                     &[a.shape.clone(), b.shape.clone(), bias.shape.clone()],
-                    if nd { 29 } else { 17 },
+                    29,
                 )
                 .unwrap();
             kernel.set_constant_inputs(&[false, true, true]);
@@ -753,7 +753,7 @@ mod tests {
         let mut node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
         node.attributes.insert("beta".into(), Attribute::Float(0.0));
         let kernel = provider
-            .get_kernel(&node, &[vec![1, 1], vec![1, 2], vec![1, 2]], 17)
+            .get_kernel(&node, &[vec![1, 1], vec![1, 2], vec![1, 2]], 29)
             .unwrap();
         let a = Owned::f64(&[1, 1], &[3.0]);
         let b = Owned::f64(&[1, 2], &[2.0, 4.0]);
@@ -806,7 +806,7 @@ mod tests {
                 node.set_domain("com.microsoft");
             }
             let kernel = provider
-                .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 17)
+                .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 29)
                 .unwrap();
             let a = Owned::f64(&[1, 2], &[1e-200, 2e-200]);
             let b = Owned::f64(&[2, 1], &[1e200, 3e200]);
@@ -839,20 +839,20 @@ mod tests {
         let bias = Owned::f64(&[4], &[0.0; 4]);
         let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
         let multiply = provider
-            .get_kernel(&node, &[vec![1, 1], vec![1, 4]], 17)
+            .get_kernel(&node, &[vec![1, 1], vec![1, 4]], 29)
             .unwrap();
         let add = provider
             .get_kernel(
                 &Node::new(NodeId(1), "Add", vec![], vec![]),
                 &[vec![1, 4], vec![4]],
-                17,
+                29,
             )
             .unwrap();
         let relu = provider
             .get_kernel(
                 &Node::new(NodeId(2), "Relu", vec![], vec![]),
                 &[vec![1, 4]],
-                17,
+                29,
             )
             .unwrap();
         let mut raw = Owned::zeros(DataType::Float64, &[1, 4]);
@@ -868,7 +868,7 @@ mod tests {
         let mut node = Node::new(NodeId(3), "FusedGemm", vec![], vec![]);
         node.set_domain("com.microsoft");
         let fused = provider
-            .get_kernel(&node, &[vec![1, 1], vec![1, 4], vec![4]], 17)
+            .get_kernel(&node, &[vec![1, 1], vec![1, 4], vec![4]], 29)
             .unwrap();
         let mut output = Owned::zeros(DataType::Float64, &[1, 4]);
         fused

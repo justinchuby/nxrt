@@ -1697,6 +1697,9 @@ fn unpinned_host_placement_keeps_required_provider_preparation_for_ineligible_ca
         .insert("axes".into(), Attribute::Ints(vec![0]));
     graph.insert_node(expand);
     let mut primary = AcceleratorEp::new(vec!["Unsqueeze"]);
+    // This source-version provider can handle the original axes attribute.
+    primary.inner = CpuExecutionProvider::for_ort_plugin().unwrap();
+    primary.inner.initialize(&EpConfig::default()).unwrap();
     primary.device = DeviceId::cpu();
     primary.host_model_paths = Some(ModelPathLog::default());
     primary.host_root_probes = Some(Arc::new(AtomicUsize::new(0)));
@@ -1816,7 +1819,7 @@ fn exclusive_host_placement_preserves_export_and_reports_selected_compile_failur
                     SessionError::RegionBuild {
                         provider, region, source: nxrt_ep_api::EpError::KernelFailed(message),
                     } if provider == "accel_ep"
-                        && region.contains("ai.onnx::Relu@17")
+                        && region.contains("ai.onnx::Relu@29")
                         && message == "recorded model source path"
                 ),
                 "{error}"

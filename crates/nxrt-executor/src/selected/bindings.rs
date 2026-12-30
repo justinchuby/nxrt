@@ -2561,7 +2561,12 @@ mod planned_workspace_node_tests {
             ("", "If", WorkspacePlanning::None),
         ] {
             let mut graph = Graph::new();
-            graph.set_opset_import(domain, 24);
+            let version = if domain == nxrt_ir::RUNTIME_DOMAIN {
+                24
+            } else {
+                29
+            };
+            graph.set_opset_import(domain, version);
             let mut node = Node::new(NodeId(0), op_type, Vec::new(), Vec::new());
             node.set_domain(domain);
             if op_type == "Add" {
@@ -2576,7 +2581,7 @@ mod planned_workspace_node_tests {
             let registry = nxrt_ep_cpu::kernels::build_cpu_registry().unwrap();
             assert_eq!(
                 registry
-                    .workspace_planning(op_type, domain, 24)
+                    .workspace_planning(op_type, domain, version)
                     .unwrap_or(WorkspacePlanning::None),
                 expected
             );
@@ -2831,7 +2836,7 @@ mod workspace_symbol_dependency_tests {
 
     fn workspace_graph() -> Graph {
         let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(String::new(), 29);
         let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
         let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));
         graph.add_input(input);

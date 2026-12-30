@@ -296,7 +296,7 @@ fn strict_cuda_declines_text_before_partition_execution() {
 #[test]
 fn equal_string_strict_cuda_declines_and_hetero_transfers_only_bool() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 19);
+    graph.set_opset_import(String::new(), 29);
     let lhs = graph.create_named_value("lhs", DataType::String, static_shape([2, 1]));
     let rhs = graph.create_named_value("rhs", DataType::String, static_shape([3]));
     graph.add_input(lhs);

@@ -294,7 +294,7 @@ mod tests {
             .collect::<Vec<_>>();
         let dense = Owned::f64(&shape, &values);
         let strided = Owned::f64(&[260], &physical).with_view(&shape, &[130, 2]);
-        for (opset, op) in [21, 29]
+        for (opset, op) in [29]
             .into_iter()
             .flat_map(|opset| ["Softmax", "LogSoftmax"].map(|op| (opset, op)))
         {
@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn native_f64_softmax_parallel_legacy_rows() {
+    fn native_f64_softmax_parallel_innermost_rows() {
         rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
@@ -347,9 +347,9 @@ mod tests {
                 let input = Owned::f64(&shape, &values);
                 for op in ["Softmax", "LogSoftmax"] {
                     let mut node = Node::new(NodeId(0), op, vec![], vec![]);
-                    node.attributes.insert("axis".into(), Attribute::Int(1));
+                    node.attributes.insert("axis".into(), Attribute::Int(2));
                     let kernel = registry
-                        .lookup(op, "", 12)
+                        .lookup(op, "", 29)
                         .unwrap()
                         .create(&node, &[])
                         .unwrap();
@@ -389,7 +389,7 @@ mod tests {
             );
             let node = Node::new(NodeId(0), op, vec![], vec![]);
             let kernel = registry
-                .lookup(op, "", 21)
+                .lookup(op, "", 29)
                 .unwrap()
                 .create(&node, &[])
                 .unwrap();
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn native_f64_softmax_handles_zero_sized_extents() {
         let registry = crate::kernels::build_cpu_registry().unwrap();
-        for (opset, op) in [12, 21, 29]
+        for (opset, op) in [29]
             .into_iter()
             .flat_map(|opset| ["Softmax", "LogSoftmax"].map(|op| (opset, op)))
         {

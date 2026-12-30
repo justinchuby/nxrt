@@ -138,12 +138,15 @@ fn kernel_cache_reuses_same_op_and_shape() {
 
 #[test]
 fn explicit_opset_is_accepted() {
-    // A per-call opset override must still dispatch (priority: explicit > default).
     let ctx = EagerContext::new().unwrap();
     let a = Tensor::from_f32(&[2], &[1.0, 2.0]).unwrap();
     let b = Tensor::from_f32(&[2], &[3.0, 4.0]).unwrap();
+    assert!(
+        ctx.dispatch("Add", "", &[&a, &b], &HashMap::new(), Some(17))
+            .is_err()
+    );
     let out = ctx
-        .dispatch("Add", "", &[&a, &b], &HashMap::new(), Some(17))
+        .dispatch("Add", "", &[&a, &b], &HashMap::new(), Some(29))
         .unwrap();
     assert_close(&out[0].to_vec_f32(), &[4.0, 6.0], 1e-6);
 }

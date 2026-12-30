@@ -20,7 +20,7 @@ pub(super) fn independent_offer<'g>(
 
 pub(super) fn private_if_with_calls() -> Graph {
     let mut graph = fixed_private_if_graph();
-    graph.set_opset_import("", 17);
+    graph.set_opset_import("", 29);
     graph.set_opset_import("custom.domain", 1);
     let owner = graph.topological_order().unwrap()[1];
     for (name, negate) in [("then_branch", false), ("else_branch", true)] {
