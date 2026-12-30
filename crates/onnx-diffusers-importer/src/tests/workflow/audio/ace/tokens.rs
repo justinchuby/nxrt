@@ -94,11 +94,13 @@ fn ace_tokens_match_reference_embeddings_in_one_workflow() -> Result<()> {
             "lyric_hidden_states",
             Tensor::from_slice_f32(&values(72)[6..18], &[1, 2, 6])?,
         );
-    let actual = full
-        .run_pipeline_outputs(ids)?
-        .aggregate("audio")
-        .unwrap()
-        .to_vec_f32()?;
+    let outputs = full.run_pipeline_outputs(ids)?;
+    let actual = outputs.aggregate("audio").unwrap().to_vec_f32()?;
+    let wav = full.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
+    // The miniature conditioned checkpoint declares a 1 Hz sample rate.
+    assert_eq!((wav.channels, wav.sample_rate_hz), (2, 1));
+    assert_eq!(&wav.bytes[..4], b"RIFF");
+    assert_eq!(wav.bytes.len(), 44 + actual.len() * 2);
     let expected = supplied
         .run_pipeline_outputs(features)?
         .aggregate("audio")
@@ -110,10 +112,19 @@ fn ace_tokens_match_reference_embeddings_in_one_workflow() -> Result<()> {
         assert!((x - y).abs() < 2e-5, "{x} vs {y}");
     }
     let calls = full.component_invocations();
-    for key in ["text_encoder", "condition_encoder", "vae"] {
+    for key in [
+        "text_encoder",
+        "condition_encoder",
+        "sampling_grid",
+        "layout",
+        "vae",
+        "normalize",
+    ] {
         assert_eq!(calls[key], 1);
     }
-    assert_eq!(calls["transformer"], 3);
+    for key in ["prepare", "transformer", "solver"] {
+        assert_eq!(calls[key], 3, "{key}");
+    }
     // Expose the intermediate tensors only in a second diagnostic package.
     let model = build(true)?;
     let mut trace = checked_package(&model)?;
