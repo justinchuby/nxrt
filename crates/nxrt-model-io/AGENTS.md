@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Inspect bounded workflow metadata before asset loading. Preserve archive identity and recheck directory declarations during selection.
 - Collect portable workflow files and publish archives without overwriting existing paths. Delegate ZIP layout to onnx-model-package.
 - Publish independent copies of external weight files by default. Omit checkpoint files when the caller requests binding by name.
 - Publish single-graph models and finished Mobius assemblies through one portable package writer. Deduplicate original backing files across components and project the manifest and workflow to the selected graph format.

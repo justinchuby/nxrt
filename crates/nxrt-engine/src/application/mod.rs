@@ -1,6 +1,8 @@
 //! Bind logical inputs to a package and execute its admitted workflow.
 //! Package-owned transforms can reuse their request-local staging buffers
 //! between invocations. The workflow retains its own Loop and Carry semantics.
+mod discovery;
+pub use discovery::{Availability, Descriptor, InspectedModel, Selection};
 mod grid;
 pub mod transport;
 use crate::{
@@ -45,17 +47,14 @@ impl ApplicationSession {
             .preprocessing
             .as_ref()
             .and_then(|p| p.application.clone());
+        Self::bind(engine, program)
+    }
+
+    fn bind(engine: Engine, program: Option<ApplicationProgram>) -> Result<Self> {
         let workflow = engine
             .package_workflow()
             .context("expected a package with a workflow")?;
-        let io = match &program {
-            Some(p) => {
-                p.validate_workflow(workflow).map_err(anyhow::Error::msg)?;
-                p.io()
-            }
-            None => ApplicationIo::workflow(workflow),
-        }
-        .map_err(anyhow::Error::msg)?;
+        let io = interface(workflow, program.as_ref())?;
         Ok(Self {
             engine,
             io,
@@ -111,6 +110,20 @@ impl ApplicationSession {
             }
         }
     }
+}
+
+fn interface(
+    workflow: &nxrt_metadata::WorkflowSpec,
+    program: Option<&ApplicationProgram>,
+) -> Result<ApplicationIo> {
+    match program {
+        Some(p) => {
+            p.validate_workflow(workflow).map_err(anyhow::Error::msg)?;
+            p.io()
+        }
+        None => ApplicationIo::workflow(workflow),
+    }
+    .map_err(anyhow::Error::msg)
 }
 
 fn request() -> PipelineGenerateRequest {
