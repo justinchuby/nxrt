@@ -330,3 +330,139 @@ fn video_caption_seed_uses_checkpoint_grid_and_explicit_clip_length() -> Result<
     assert_eq!(first, render(42)?);
     Ok(())
 }
+
+fn wan_weights(t: &mut TensorWriter<'_>, last: usize) {
+    filter(t, "post_quant_conv", 2, 2, 1);
+    filter(t, "decoder.conv_in", 2, 8, 3);
+    let a = "decoder.mid_block.attentions.0";
+    t(&format!("{a}.norm.gamma"), &[8, 1, 1]);
+    for (name, out) in [("to_qkv", 24), ("proj", 8)] {
+        t(&format!("{a}.{name}.weight"), &[out, 8, 1, 1]);
+        t(&format!("{a}.{name}.bias"), &[out]);
+    }
+    for (prefix, i, o) in [
+        ("mid_block", 8, 8),
+        ("up_blocks.0", 8, 8),
+        ("up_blocks.1", 4, 8),
+        ("up_blocks.2", 4, 4),
+    ] {
+        for j in 0..2 {
+            let n = format!("decoder.{prefix}.resnets.{j}");
+            let input = if j == 0 { i } else { o };
+            if input != o {
+                filter(t, &format!("{n}.conv_shortcut"), input, o, 1);
+            }
+            for (l, c) in [(1, input), (2, o)] {
+                t(&format!("{n}.norm{l}.gamma"), &[c, 1, 1, 1]);
+                filter(t, &format!("{n}.conv{l}"), c, o, 3);
+            }
+        }
+    }
+    for i in 0..2 {
+        let n = format!("decoder.up_blocks.{i}.upsamplers.0");
+        t(&format!("{n}.time_conv.weight"), &[16, 8, 3, 1, 1]);
+        t(
+            &format!("{n}.time_conv.bias"),
+            &[if i == 0 { 16 } else { last }],
+        );
+        t(&format!("{n}.resample.1.weight"), &[4, 8, 3, 3]);
+        t(&format!("{n}.resample.1.bias"), &[4]);
+    }
+    t("decoder.norm_out.gamma", &[4, 1, 1, 1]);
+    filter(t, "decoder.conv_out", 4, 3, 3);
+}
+
+#[test]
+fn wan_causal_decoder_matches_bypassed_first_frame_and_learned_phases() -> Result<()> {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("vae");
+    write(
+        &dir,
+        "config.json",
+        json!({"_class_name":"AutoencoderKLWan","base_dim":4,"z_dim":2,"dim_mult":[1,2,2],"num_res_blocks":1,"temperal_downsample":[true,true],"attn_scales":[],"dropout":0.0,"latents_mean":[0.,0.],"latents_std":[1.,1.]}),
+    );
+    let save = |last| {
+        named_weights(
+            &dir.join("diffusion_pytorch_model.safetensors"),
+            "F32",
+            |k, n| {
+                let mut a = distinct_weights(k, n);
+                for v in &mut a {
+                    if k.ends_with(".gamma") {
+                        *v += 1.;
+                    }
+                    if k.ends_with(".weight") {
+                        *v *= 0.25;
+                    }
+                }
+                a
+            },
+            |t| wan_weights(t, last),
+        )
+    };
+    save(16);
+    let import = |t| {
+        import_wan_decoder(
+            &dir,
+            [t, 2, 3],
+            Limits::default(),
+            WeightLimits::default(),
+            nxrt_mobius::builder::Limits {
+                max_nodes: 10000,
+                max_inline_bytes: 1000000,
+            },
+            Arc::new(Admission),
+        )
+    };
+    // Diffusers 0.44.0 AutoencoderKLWan.decode in FP32, pixel (3,4).
+    for (t, expected) in [
+        (1, &[-0.3031275f32][..]),
+        (
+            2,
+            &[-0.3031243, -0.30560613, -0.2619203, -0.3260537, -0.2958491][..],
+        ),
+        (
+            3,
+            &[
+                -0.30312747,
+                -0.3056031,
+                -0.26192737,
+                -0.326053,
+                -0.29585016,
+                -0.3180656,
+                -0.2967241,
+                -0.3142668,
+                -0.30282378,
+            ][..],
+        ),
+    ] {
+        let output = tempdir()?;
+        let mut engine = package(output.path(), import(t)?.into_video_decoder()?)?;
+        let req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input(
+                    "latent",
+                    Tensor::from_slice_f32(&data(12 * t), &[1, 2, t as i64, 2, 3])?,
+                );
+        let result = engine.run_pipeline_outputs(req)?;
+        let y = result.aggregate("video").unwrap();
+        assert_eq!(y.shape(), &[1, 3, expected.len() as i64, 8, 12]);
+        let pixels = y.to_vec_f32()?;
+        for (i, v) in expected.iter().enumerate() {
+            let actual = pixels[(expected.len() + i) * 96 + 40];
+            assert!(
+                (actual - v).abs() < 2e-5,
+                "frame {i} of {t} latents: {actual} vs {v}"
+            );
+        }
+    }
+    save(15);
+    assert!(
+        import(1)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("time_conv.bias")
+    );
+    Ok(())
+}

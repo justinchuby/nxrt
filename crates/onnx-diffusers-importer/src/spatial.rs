@@ -114,6 +114,27 @@ impl<'a, C: SourceProfile> Bindings<'a, C> {
         Ok(Parameter::new(t.clone()))
     }
 
+    pub fn conv(
+        &self,
+        n: &str,
+        input: usize,
+        out: usize,
+        k: usize,
+        stride: usize,
+    ) -> Result<SpatialProjection> {
+        let weight = format!("{n}.weight");
+        let bias = format!("{n}.bias");
+        self.parameter(weight.clone(), &[out, input, k, k])?;
+        self.parameter(bias.clone(), &[out])?;
+        Ok(SpatialProjection {
+            weight,
+            bias,
+            stride,
+            padding: k / 2,
+            groups: 1,
+        })
+    }
+
     pub fn linear(&self, n: &str, input: usize, out: usize, bias: bool) -> Result<Linear> {
         let w = self.parameter(format!("{n}.weight"), &[out, input])?;
         let b = bias
@@ -145,27 +166,6 @@ impl<C: SpatialProfile> Bindings<'_, C> {
             },
         ))
     }
-    pub fn conv(
-        &self,
-        n: &str,
-        input: usize,
-        out: usize,
-        k: usize,
-        stride: usize,
-    ) -> Result<SpatialProjection> {
-        let weight = format!("{n}.weight");
-        let bias = format!("{n}.bias");
-        self.parameter(weight.clone(), &[out, input, k, k])?;
-        self.parameter(bias.clone(), &[out])?;
-        Ok(SpatialProjection {
-            weight,
-            bias,
-            stride,
-            padding: k / 2,
-            groups: 1,
-        })
-    }
-
     pub fn norm(&self, n: &str, epsilon: f32) -> GroupNorm {
         GroupNorm {
             scale: format!("{n}.weight"),
