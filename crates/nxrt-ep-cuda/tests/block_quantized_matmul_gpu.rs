@@ -619,6 +619,11 @@ fn block_quantized_integer_arithmetic_matches_cpu_bit_for_bit() {
             for value in &mut activations[..k.min(256)] {
                 *value = 0.0;
             }
+            if arithmetic == "q8_0" {
+                // Adjacent blocks straddle the f16 zero/subnormal boundary.
+                activations[256] = 127. * 2.0_f32.powi(-25);
+                activations[288] = 127. * 2.0_f32.powi(-24);
+            }
             let mut inputs = vec![
                 HostTensor::f32(&[m, k], &activations),
                 HostTensor::u8(&packed_shape, &packed),

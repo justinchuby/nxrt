@@ -13,7 +13,7 @@
 // Violations are reported by OR-ing `status_override` into `status` when it
 // is nonzero (captured / sync-deferred runs latch one runtime bit), otherwise
 // a precise code: 1 non-finite activation, 2 activation scale not
-// representable as finite nonzero f16, 4 non-finite weight scale.
+// representable as finite f16, 4 non-finite weight scale.
 
 #define Q8K_QK 256
 #define Q8_0_QK 32
@@ -413,15 +413,18 @@ extern "C" __global__ void q8_0_quantize_f32(
     }
     const float scale = __fdiv_rn(maximum, 127.0f);
     const float stored = q8_round_f16(scale);
-    if (lane == 0 && (!isfinite(stored) || (maximum != 0.0f && stored == 0.0f))) {
+    if (lane == 0 && !isfinite(stored)) {
         q8_report(status, status_override, Q8_UNREPRESENTABLE_SCALE);
     }
     int code = 0;
-    if (maximum != 0.0f) {
+    if (scale != 0.0f) {
         // Codes use the original f32 scale's reciprocal, rounded half away
         // from zero, as ggml's reference quantizer does.
         const float inverse = __fdiv_rn(1.0f, scale);
-        code = (int)fminf(fmaxf(roundf(__fmul_rn(v, inverse)), -127.0f), 127.0f);
+        // As on CPU, f16 underflow gives the block zero dot weight.
+        if (isfinite(inverse)) {
+            code = (int)fminf(fmaxf(roundf(__fmul_rn(v, inverse)), -127.0f), 127.0f);
+        }
     }
     const unsigned long long block_index = row * (unsigned long long)blocks + block;
     codes[block_index * Q8_0_QK + lane] = (signed char)code;

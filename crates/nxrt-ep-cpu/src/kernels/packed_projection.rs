@@ -443,18 +443,25 @@ pub(super) fn quantize_activation_block(
     }
     let scale = maximum / 127.;
     let stored = half::f16::from_f32(scale);
-    if !stored.is_finite() || (maximum != 0. && stored == half::f16::ZERO) {
+    // ggml quantize_row_q8_0_ref uses the f32 scale for codes. Rounding
+    // the stored scale to zero simply removes this block from the dot.
+    if !stored.is_finite() {
         return Err(error(format!(
-            "q8_0 projection activation grouped row {row} block {block} scale {scale} cannot be stored as finite nonzero f16; select activation_arithmetic='float32' with block_layout_version=1"
+            "q8_0 projection activation grouped row {row} block {block} scale {scale} cannot be stored as finite f16; select activation_arithmetic='float32' with block_layout_version=1"
         )));
     }
     target[..2].copy_from_slice(&stored.to_le_bytes());
     target[2..].fill(0);
-    if maximum != 0. {
+    if scale != 0. {
         // ggml's reference quantizer rounds the FLOAT product with a
         // reciprocal computed once per block. A division per lane can
         // move values across a rounding boundary.
         let inverse = scale.recip();
+        // At the bottom of the f32 range even the reciprocal can overflow.
+        // The stored scale is already zero. Keep zero codes on every ISA.
+        if !inverse.is_finite() {
+            return Ok(());
+        }
         #[cfg(target_arch = "x86_64")]
         if values.len() == QK && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified above; `values.len() == 32` and `target[2..].len() == 32`.
