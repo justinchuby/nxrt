@@ -69,6 +69,10 @@ Miri, and wheel and release packaging, including vendored notice staging.
 
 ## Tests
 
+On macOS and Linux, Python binding tests embed the shared CPython library
+reported by `python3` on `PATH`. Install the matching Python development
+package if the library is missing. This applies only to the test executables.
+
 Run ONNX Runtime (ORT) tests with Cargo, e.g. `cargo test -p nxrt-ort`.
 Bazel omits the ORT packages' tests, ORT-only integration suites and
 `bench-ort` binary tests. Mixed suites keep their native cases and skip

@@ -1,6 +1,4 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
 use nxrt_ir::{DataType, Graph, Node, ValueId, WeightRef};
@@ -49,19 +47,128 @@ fn env_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// Keep the external opset-21 ingress and serialization path without invoking
+// a Python environment to build the same six small models at test time.
 fn model_bytes(scenario: &str) -> Vec<u8> {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/projection_fusion_model.py");
-    let output = Command::new("python3")
-        .arg(script)
-        .arg(scenario)
-        .output()
-        .expect("run ONNX IR projection model builder");
-    assert!(
-        output.status.success(),
-        "model builder failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output.stdout
+    use nxrt_ir::{Attribute, NodeId, TensorData, static_shape};
+
+    fn initializer(
+        g: &mut Graph,
+        name: &str,
+        dtype: DataType,
+        dims: &[usize],
+        data: Vec<u8>,
+    ) -> ValueId {
+        let id = g.create_named_value(name, dtype, static_shape(dims.iter().copied()));
+        g.set_initializer(
+            id,
+            WeightRef::Inline(TensorData::from_raw(dtype, dims.to_vec(), data).into()),
+        );
+        id
+    }
+
+    fn op(g: &mut Graph, name: &str, kind: &str, inputs: &[ValueId]) -> ValueId {
+        let out = g.create_named_value(name, DataType::Float32, static_shape([1, 2]));
+        let mut node = Node::new(
+            NodeId(0),
+            kind,
+            inputs.iter().copied().map(Some).collect(),
+            vec![out],
+        );
+        if matches!(kind, "MatMulNBits" | "Silu") {
+            node.set_domain("com.microsoft");
+        }
+        if kind == "MatMulNBits" {
+            for (key, value) in [
+                ("K", 32),
+                ("N", 2),
+                ("bits", 4),
+                ("block_size", 32),
+                ("accuracy_level", 4),
+            ] {
+                node.attributes.insert(key.into(), Attribute::Int(value));
+            }
+        }
+        g.insert_node(node);
+        out
+    }
+
+    let mut g = Graph::new();
+    g.set_opset_import("", 21);
+    g.set_opset_import("com.microsoft", 1);
+    let x = g.create_named_value("X", DataType::Float32, static_shape([1, 32]));
+    g.add_input(x);
+    let floats = |values: [f32; 2]| {
+        values
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let mut projection = |name: &str, offset: u8, scales| {
+        // Two rows of 32 consecutive 4-bit codes, low nibble first.
+        let code = |i: u8| (3 * i + offset) & 15;
+        let packed = (0..64)
+            .step_by(2)
+            .map(|i| code(i) | (code(i + 1) << 4))
+            .collect();
+        let weights = initializer(
+            &mut g,
+            &format!("{name}_B"),
+            DataType::Uint8,
+            &[2, 1, 16],
+            packed,
+        );
+        let scale = initializer(
+            &mut g,
+            &format!("{name}_scales"),
+            DataType::Float32,
+            &[2, 1],
+            floats(scales),
+        );
+        let mut inputs = vec![x, weights, scale];
+        if scenario == "zero_point" {
+            inputs.push(initializer(
+                &mut g,
+                &format!("{name}_zp"),
+                DataType::Uint8,
+                &[2, 1],
+                vec![0x88; 2],
+            ));
+        }
+        op(&mut g, &format!("{name}_raw"), "MatMulNBits", &inputs)
+    };
+    let gate = projection("gate", 1, [0.25, 0.125]);
+    let up = projection("up", 5, [0.5, 0.375]);
+    let input = if scenario == "bias" {
+        let bias = initializer(
+            &mut g,
+            "gate_bias",
+            DataType::Float32,
+            &[2],
+            floats([0.1, -0.2]),
+        );
+        op(&mut g, "gate_biased", "Add", &[gate, bias])
+    } else {
+        gate
+    };
+    let activation = if scenario == "decomposed" {
+        let sigmoid = op(&mut g, "gate_sigmoid", "Sigmoid", &[input]);
+        op(&mut g, "gate_activated", "Mul", &[input, sigmoid])
+    } else {
+        op(&mut g, "gate_activated", "Silu", &[input])
+    };
+    let output = op(&mut g, "Y", "Mul", &[activation, up]);
+    g.add_output(output);
+    match scenario {
+        "escape" => g.add_output(gate),
+        "extra_consumer" => {
+            let copy = op(&mut g, "gate_external_consumer", "Identity", &[gate]);
+            g.add_output(copy);
+        }
+        "valid" | "bias" | "zero_point" | "decomposed" => (),
+        _ => panic!("unknown projection fixture {scenario}"),
+    }
+    nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap()
 }
 
 fn build(bytes: &[u8], enabled: bool) -> InferenceSession {

@@ -125,7 +125,10 @@ mod tests {
     fn compiled_state_inventory_requires_an_opted_in_factory_and_every_entry() {
         let mut ep = ExportedEp::new(Box::new(CpuExecutionProvider::new().unwrap()));
         let entry = |ep: &ExportedEp, node: &Node, shapes: &[Vec<usize>]| CompiledKernelEntry {
-            kernel: ep.ep.with(|ep| ep.get_kernel(node, shapes, 13)).unwrap(),
+            kernel: ep
+                .ep
+                .with(|ep| ep.get_kernel(node, shapes, nxrt_ir::TARGET_ONNX_OPSET))
+                .unwrap(),
             num_inputs: shapes.len(),
             num_outputs: 1,
             output_dtypes: vec![DataType::Float32],

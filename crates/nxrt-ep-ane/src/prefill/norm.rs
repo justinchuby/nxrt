@@ -232,7 +232,11 @@ impl Norm {
         );
         rms.attributes
             .insert("epsilon".into(), Attribute::Float(epsilon));
-        let kernel = host.get_kernel(&rms, &[vec![rows, width], vec![width]], 23)?;
+        let kernel = host.get_kernel(
+            &rms,
+            &[vec![rows, width], vec![width]],
+            nxrt_ir::TARGET_ONNX_OPSET,
+        )?;
         Ok(Self {
             kernel,
             kind,

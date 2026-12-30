@@ -28,3 +28,29 @@ def _manifest_dirs_impl(ctx):
     ctx.file("BUILD.bazel", "exports_files(glob([\"**/*.env\"]))\n")
 
 manifest_dirs = repository_rule(implementation = _manifest_dirs_impl, local = True)
+
+# An extension resolves Python symbols in its importing process. A Rust test
+# executable embeds CPython and needs the interpreter library at link time.
+def _python_embed_impl(ctx):
+    python = ctx.which("python3")
+    if not python:
+        fail("Python binding tests require python3 on PATH")
+    result = ctx.execute([python, "-I", "-c", """
+from pathlib import Path
+import sysconfig
+cfg = sysconfig.get_config_vars()
+root = cfg.get("PYTHONFRAMEWORKPREFIX") or cfg["LIBDIR"]
+print(Path(root) / cfg["LDLIBRARY"])
+"""])
+    if result.return_code or not ctx.path(result.stdout.strip()).exists:
+        fail("Python binding tests require a shared CPython development library: " + result.stderr + result.stdout)
+    lib = "libpython.dylib" if ctx.os.name == "mac os x" else "libpython.so"
+    ctx.symlink(result.stdout.strip(), lib)
+    ctx.file("BUILD.bazel", 'exports_files(["{}"])\n'.format(lib))
+
+python_embed = repository_rule(
+    implementation = _python_embed_impl,
+    local = True,
+    configure = True,
+    environ = ["PATH"],
+)

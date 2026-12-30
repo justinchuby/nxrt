@@ -107,7 +107,8 @@ fn ort_mod_keeps_one_unbounded_legacy_entry() {
         .map(|key| (key.since_version, native.explicit_end_version(key)))
         .collect();
     native_ranges.sort_unstable();
-    assert_eq!(native_ranges, [(10, 27), (28, u64::MAX)]);
+    let target = nxrt_ir::TARGET_ONNX_OPSET;
+    assert_eq!(native_ranges, [(target, target)]);
     assert_eq!(
         (entry.domain, entry.since_version, entry.end_version),
         ("", 10, i32::MAX)

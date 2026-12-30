@@ -93,8 +93,14 @@ pub(crate) fn goldens(cuda: Option<&CudaExecutionProvider>) {
     }
 }
 
-pub(crate) fn claims(ep: &dyn ExecutionProvider) {
-    for (opset, supported) in [(9, false), (13, false), (28, false), (29, true), (30, true)] {
+pub(crate) fn claims(ep: &dyn ExecutionProvider, max_opset: u64) {
+    for (opset, supported) in [
+        (9, false),
+        (13, false),
+        (28, false),
+        (29, true),
+        (30, max_opset >= 30),
+    ] {
         let (graph, id) = build_graph(
             OP,
             "",
