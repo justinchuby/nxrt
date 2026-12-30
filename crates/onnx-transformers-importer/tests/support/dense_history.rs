@@ -645,3 +645,186 @@ fn moved_decoder_package_matches_explicit_segments() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn split_decoders_share_slots_across_rejected_suffixes() -> anyhow::Result<()> {
+    use nxrt_model_io::{WeightExport, write_external_graph};
+    use nxrt_session::state::{SlotBinding, StateSlots};
+    let model = fixture();
+    let dir = tempfile::tempdir()?;
+    let tensors = hf_tensors(&model, !model.rotary_split_half, "F32");
+    write_checkpoint(dir.path(), &config(), &tensors, true);
+    let owner = KvOwner::dense(16.try_into()?);
+    let load = |name: &str, rows: LogitsRows<'_>| -> anyhow::Result<InvocationSession> {
+        let mut imported = import_dense_with_history_checkpoint(
+            dir.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+            None,
+            DenseHistoryOptions {
+                logits_rows: rows,
+                ..Default::default()
+            },
+        )?;
+        let graph = &mut imported.graph;
+        for id in graph
+            .inputs()
+            .iter()
+            .chain(graph.outputs())
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            let port = graph.value(id).name.as_deref().unwrap();
+            if port.starts_with("past.") || port.starts_with("present.") {
+                let external = format!("{name}_{port}");
+                graph.value_mut(id).set_name(Some(external));
+            }
+        }
+        quality::assert_clean(graph);
+        let path = dir.path().join(format!("{name}.onnx"));
+        write_external_graph(
+            &path,
+            &nxrt_loader::Model::new(graph).with_weights(&imported.weights),
+            WeightExport::External,
+        )?;
+        let (graph, weights) = nxrt_loader::load_model_with_weights(&path, &Default::default())?;
+        Ok(InvocationSession::new(
+            graph,
+            weights,
+            ExecutionProviderOrder::new(cpu_allocator()),
+            &[
+                (&format!("{name}_past.0"), owner.clone()),
+                (&format!("{name}_past.1"), owner.clone()),
+            ],
+        )?)
+    };
+    let prompt = load("prompt", LogitsRows::Shared("tail"))?;
+    let step = load("step", LogitsRows::All)?;
+    let empty = |i: usize| -> anyhow::Result<StateValue> {
+        Ok(prompt.empty_with(
+            &format!("prompt_past.{i}"),
+            KvHistory {
+                batch: 1,
+                heads: model.kv_heads,
+                length: 0,
+                key_width: model.head_dims[i],
+                value_width: model.head_dims[i],
+            },
+        )?)
+    };
+    let head = StateSlots::start(&[("a", empty(0)?), ("b", empty(1)?)])?;
+    let bind = |session: InvocationSession, name: &str| -> anyhow::Result<_> {
+        Ok(session.bind_slots(&[
+            SlotBinding {
+                slot: "a",
+                input: &format!("{name}_past.0"),
+                successor: Some(&format!("{name}_present.0")),
+            },
+            SlotBinding {
+                slot: "b",
+                input: &format!("{name}_past.1"),
+                successor: Some(&format!("{name}_present.1")),
+            },
+        ])?)
+    };
+    let mut prompt = bind(prompt, "prompt")?;
+    let mut step = bind(step, "step")?;
+    let t = |x: &[i64]| Tensor::from_i64(&[1, x.len()], x);
+    let first = prompt.run(
+        head.reserve(&head.version()?)?,
+        &[
+            ("input_ids", &t(&[1])?),
+            ("position_ids", &t(&[0])?),
+            ("tail", &Tensor::from_i64(&[1], &[0])?),
+        ],
+    )?;
+    let positions = [0, 1, 2, 3, 4, 5, 6];
+    let reference = |ids: &[usize]| {
+        model.reference_positions(
+            ids,
+            &positions[..ids.len()],
+            1.,
+            DataType::Float32.to_onnx(),
+        )
+    };
+    near(
+        &first.outputs["logits"].as_tensor().unwrap().to_vec_f32(),
+        &reference(&[1])["logits"],
+        "prompt",
+    );
+    let check_history = |slots: &StateSlots, ids: &[usize]| -> anyhow::Result<()> {
+        let expected = reference(ids);
+        for (i, slot) in ["a", "b"].iter().enumerate() {
+            let [k, v] = slots.get(slot)?.export()?;
+            let mut keys = k.to_vec_f32();
+            if !model.rotary_split_half {
+                adjacent_keys(&mut keys);
+            }
+            near(&keys, &expected[&format!("present.{i}.key")], "split key");
+            near(
+                &v.to_vec_f32(),
+                &expected[&format!("present.{i}.value")],
+                "split value",
+            );
+        }
+        Ok(())
+    };
+    // Exercise both sides of a four-row bucket. The fifth row uses a
+    // legal dynamic shape. Never promote trailing padding or rejected rows.
+    for (physical, valid, accepted) in [
+        (4, 0, 0),
+        (4, 3, 0),
+        (4, 3, 1),
+        (4, 3, 2),
+        (4, 3, 3),
+        (4, 4, 4),
+        (5, 5, 5),
+    ] {
+        let branch = first.state.fork();
+        let base = branch.version()?;
+        let candidate = step
+            .stage_append_chunk(
+                branch.reserve(&base)?,
+                &[
+                    ("input_ids", &t(&[3, 2, 5, 6, 2][..physical])?),
+                    ("position_ids", &t(&positions[1..=physical])?),
+                ],
+            )?
+            .limit_valid_rows(valid)?;
+        let proposal = &[1, 3, 2, 5, 6, 2][..=physical];
+        near(
+            &candidate.inspect()?["logits"]
+                .as_tensor()
+                .unwrap()
+                .to_vec_f32(),
+            &reference(proposal)["logits"][model.vocab..],
+            "verification",
+        );
+        if let Some(count) = NonZeroUsize::new(accepted) {
+            candidate.publish(count)?;
+        } else {
+            drop(candidate);
+            assert_eq!(branch.version()?, base);
+        }
+        let cut = branch.pin()?;
+        check_history(cut.get(), &proposal[..=accepted])?;
+        let next = prompt.run(
+            branch.reserve(&branch.version()?)?,
+            &[
+                ("input_ids", &t(&[4])?),
+                ("position_ids", &t(&[positions[accepted + 1]])?),
+                ("tail", &Tensor::from_i64(&[1], &[0])?),
+            ],
+        )?;
+        let mut committed = proposal[..accepted + 1].to_vec();
+        committed.push(4);
+        let expected = reference(&committed);
+        near(
+            &next.outputs["logits"].as_tensor().unwrap().to_vec_f32(),
+            &expected["logits"][(accepted + 1) * model.vocab..],
+            "after rejection",
+        );
+        check_history(next.state.get(), &committed)?;
+    }
+    Ok(())
+}

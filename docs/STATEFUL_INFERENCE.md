@@ -1439,6 +1439,49 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_output=all
 ```
 
+### Keep trailing padding out of committed state
+
+A four-row execution bucket can contain three real rows, of which the
+verifier accepts two. Bind that first limit immediately after staging,
+before handing the decision to another caller. Both direct and managed
+append chunks support it.
+
+```rust,ignore
+let base = head.version()?;
+let chunk = writer.stage_append_chunk(head.reserve(&base)?, &feeds)?
+    .limit_valid_rows(3)?;
+assert_eq!(chunk.rows().get(), 4); // physical rows
+assert_eq!(chunk.valid_rows(), 3); // maximum legal cut
+let accepted = decide(chunk.inspect()?, chunk.valid_rows())?;
+if let Some(n) = std::num::NonZeroUsize::new(accepted) {
+    chunk.publish(n)?;
+} else {
+    drop(chunk); // no new version
+}
+```
+
+The bound starts at the physical width. Narrowing it to zero is legal.
+Widening the bound or selecting more than the valid count aborts the
+writer. Accepting all three real rows still trims the fourth row.
+Inspection exposes physical outputs for private decisions. The caller
+must prove which outputs are valid and map them to logical rows.
+
+Use this only for a **shared leading prefix** of synchronized appends
+whose state is independent of later rows. All staged rows still need
+capacity and legal inputs. A key mask cannot establish this bound.
+For unequal lengths, group compatible lanes or run separate calls.
+Use a shorter legal invocation for updates without an exact prefix cut.
+
+The [split ONNX example](../crates/onnx-transformers-importer/tests/support/dense_history.rs)
+binds `prompt_past.0` and `step_past.0` to the same logical slot with
+one owner. It runs a one-token prompt, verifies a chunk in the other
+session and returns to the first session after accepting a prefix.
+It checks every layer against full replay before and after the next token.
+
+```sh
+bazelisk test //:onnx-transformers-importer-test-llama_native --test_arg=split_decoders
+```
+
 ## Run a workflow
 
 When the package owns the loop, it supplies slot bindings and groups.
