@@ -47,6 +47,7 @@ pub(super) struct NativeStateBinding {
     pub update: StateUpdate,
     pub sequence_axis: Option<usize>,
     pub exact_cpu_update: Option<ExactCpuUpdate>,
+    pub(super) indexed_attention: bool,
     pub(super) single_slot_alias: bool,
     pub(super) multi_slot_alias: Option<MultiSlotAlias>,
     pub(super) verify_state: VerifyState,
@@ -935,6 +936,11 @@ impl NativeStateBindings {
                 update,
                 sequence_axis,
                 exact_cpu_update,
+                indexed_attention: fixed_kv.is_some()
+                    && declared.is_some_and(|(group, _)| {
+                        nxrt_metadata::named_state_kv_layout(&group.layout)
+                            == Some(nxrt_metadata::KvCacheLayout::head_major_bnsh())
+                    }),
                 single_slot_alias,
                 multi_slot_alias,
                 verify_state,
@@ -970,6 +976,15 @@ impl NativeStateBindings {
     pub fn get(&self, name: &str) -> Option<&NativeStateBinding> {
         self.ports.get(name)
     }
+    pub(super) fn only_fixed_attention(&self, capacity: usize) -> bool {
+        !self.ports.is_empty()
+            && self.ports.values().all(|binding| {
+                binding.indexed_attention
+                    && binding.is_zero_seed()
+                    && matches!(binding.seed_shape.as_slice(), [1, _, rows, _] if *rows == capacity)
+            })
+    }
+
     pub fn replacements(&self) -> impl Iterator<Item = &String> {
         self.ports
             .iter()

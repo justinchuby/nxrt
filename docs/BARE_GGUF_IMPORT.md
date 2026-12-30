@@ -14,6 +14,14 @@ require complete typed implementations. Unsupported source semantics
 fail with their actual field. The former bounded graph recipes remain regression
 oracles, rather than the production architecture expansion mechanism.
 
+On Apple Silicon, `--drift-metal` automatically selects fixed KV for
+single-sequence token decoders with compatible indexed causal attention.
+Set `--ctx-size` to bound the reservation. Without a limit the graph uses
+the source context. Explicit `--fixed-attention` requires a context limit
+and rejects incompatible topologies. Automatic selection leaves other
+topologies on their existing import paths. A configured draft sidecar can
+request ordered block inputs on either cache layout.
+
 The loader resolves the native device from session options and explicit
 overrides before admitting the source, then retains that choice for worker
 reuse. Direct import supports CPU, built-in CUDA in `native-cuda` builds,

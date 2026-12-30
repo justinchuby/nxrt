@@ -1903,7 +1903,8 @@ impl NativeDecodeSession {
     /// saved version. Other recurrent records keep their snapshot contract.
     fn share_fixed_kv_snapshot(&self, name: &str) -> bool {
         self.state_bindings.get(name).is_some_and(|binding| {
-            binding.single_slot_alias
+            (self.fixed_prefix_identity.is_some() && binding.indexed_attention)
+                || binding.single_slot_alias
                 || matches!(
                     binding.verify_state,
                     state_bindings::VerifyState::CompactKv(..)
@@ -2643,11 +2644,25 @@ impl NativeDecodeSession {
         self.has_verify_trajectories()
     }
 
+    // Only the prepared, prefix-equivalent causal builder guarantees contiguous
+    // writes and no reader of the rejected suffix. A replacement ABI alone
+    // provides neither guarantee.
+    fn can_trim_verified_kv(&self) -> bool {
+        self.fixed_prefix_identity.is_some()
+            && self.target_verification == nxrt_metadata::TargetVerification::PrefixEquivalent
+            && self.compressed_state.is_empty()
+            && self.cpu_kv.is_none()
+            && self.cuda.is_none()
+            && self
+                .fixed_attention_context
+                .is_some_and(|capacity| self.state_bindings.only_fixed_attention(capacity))
+    }
+
     pub(crate) fn supports_dflash2_target(&self) -> bool {
         self.has_hidden_tap_output()
             && self.target_verification == nxrt_metadata::TargetVerification::PrefixEquivalent
             && (self.has_verify_trajectories()
-                || (!self.has_recurrent_state()
+                || ((!self.has_recurrent_state() || self.can_trim_verified_kv())
                     && !self.has_resident_plan()
                     && self.compact_gqa.is_empty()
                     && self.prefix_window.is_none()))
@@ -2659,6 +2674,46 @@ impl NativeDecodeSession {
 
     pub(crate) fn verify_trace_commits(&self) -> u64 {
         self.verify_trace_commits
+    }
+
+    /// Called only with the actual prefix of the just-verified token batch.
+    /// Public rollback may supply different tokens and must replay them.
+    pub(crate) fn commit_verified_prefix(
+        &mut self,
+        snapshot: &RecurrentStateSnapshot,
+        base_len: usize,
+        accepted_tokens: &[TokenId],
+    ) -> anyhow::Result<()> {
+        if snapshot.len == base_len
+            && base_len <= self.current_len
+            && self.can_trim_verified_kv()
+            && self.past.has_exclusive_entries()
+            && !self.past.is_empty()
+            && self
+                .past
+                .values()
+                .all(|owner| Arc::strong_count(owner) == 1 && Arc::weak_count(owner) == 0)
+            && accepted_tokens.len() <= self.current_len - base_len
+        {
+            self.ensure_partial_snapshot_context(snapshot.conditioning_identity)?;
+            self.past.require_host_completion()?;
+            let keep = base_len + accepted_tokens.len();
+            let owners: Vec<_> = self
+                .past
+                .iter()
+                .map(|(name, owner)| (name.clone(), Arc::as_ptr(owner) as usize))
+                .collect();
+            // Validate every owner before the first write. Never publish a
+            // shorter logical length if a required clear fails.
+            let entries = self.past.exclusive_entries().context(
+                "fixed verification lost exclusive Host state before trimming the rejected suffix",
+            )?;
+            Self::zero_in_place_kv_tail(entries, &owners, keep, self.current_len, None)?;
+            self.current_len = keep;
+            self.kv_dirty_rows = keep;
+            return Ok(());
+        }
+        self.commit_recurrent_state_to_accepted(snapshot, base_len, accepted_tokens)
     }
 
     /// Commit the recurrent/conv state to exactly `accepted_tokens.len()` tokens

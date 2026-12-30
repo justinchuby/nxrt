@@ -761,7 +761,11 @@ impl PreparedModel {
                         || imported.kv_storage == config.gguf_import.kv_storage_plan())
                         && imported.packed_activation_arithmetic
                             == config.gguf_import.packed_activation_arithmetic
-                        && imported.fixed_attention == config.gguf_import.fixed_attention
+                        && imported.fixed_request
+                            == (
+                                config.gguf_import.fixed_attention,
+                                config.gguf_import.prefer_fixed_attention
+                            )
                         && imported
                             .windowed_image
                             .as_ref()
@@ -1186,7 +1190,8 @@ pub(crate) struct PreparedImport {
     pub(super) windowed_image: Option<crate::multimodal::windowed_image::WindowedImageWorker>,
     pub(super) windowed_audio: Option<crate::multimodal::windowed_audio::WindowedAudioWorker>,
     pub(super) projected_media: Option<crate::multimodal::projected_media::ProjectedMediaWorker>,
-    fixed_attention: bool,
+    pub(super) fixed_attention: bool,
+    fixed_request: (bool, bool),
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
     kv_storage: super::KvStoragePlan,
     packed_activation_arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
@@ -1595,13 +1600,20 @@ impl PreparedImport {
             gguf::resolve(&group, options, decoder_config)
         }
         .context("resolve original GGUF semantic roles once")?;
-        if policy.fixed_attention {
+        let fixed_request = (policy.fixed_attention, policy.prefer_fixed_attention);
+        let fixed_attention = policy.fixed_attention
+            || (policy.prefer_fixed_attention
+                && sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
+                && config.mmproj.is_none()
+                && config.native_decode_batch.unwrap_or(1) == 1
+                && module.supports_indexed_causal_decode());
+        if fixed_attention {
             ensure!(
                 sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
                     && !module.is_non_causal_encoder()
                     && module.decision_config().is_none()
                     && config.mmproj.is_none()
-                    && config.context_limit.is_some()
+                    && (config.context_limit.is_some() || !policy.fixed_attention)
                     && config.native_decode_batch.unwrap_or(1) == 1,
                 "fixed attention needs an explicit context limit and a single token-only decoder without a companion. Disable fixed attention or supply a supported input"
             );
@@ -1715,7 +1727,8 @@ impl PreparedImport {
                 planning,
                 mapping,
                 identity,
-                fixed_attention: policy.fixed_attention,
+                fixed_attention,
+                fixed_request,
                 residuals: Vec::new(),
                 kv_storage,
                 packed_activation_arithmetic: policy.packed_activation_arithmetic,
@@ -1799,7 +1812,8 @@ impl PreparedImport {
                 planning,
                 mapping,
                 identity,
-                fixed_attention: policy.fixed_attention,
+                fixed_attention,
+                fixed_request,
                 residuals: Vec::new(),
                 kv_storage,
                 packed_activation_arithmetic: policy.packed_activation_arithmetic,
@@ -1834,8 +1848,8 @@ impl PreparedImport {
                 || std::env::var_os("NXRT_EXPORT_VERIFY_TRACES").is_some());
         use onnx_gguf_importer::speculative;
         let mut union_taps: Vec<usize> = Vec::new();
-        if !policy.fixed_attention
-            && let Some(trunk_layers) = module.speculative_trunk_layers(valid_tokens.is_some())
+        if let Some(trunk_layers) =
+            module.speculative_trunk_layers(valid_tokens.is_some() && !fixed_attention)
         {
             let want_taps = config.speculative_pool.needs_layer_taps()
                 || matches!(
@@ -1878,8 +1892,8 @@ impl PreparedImport {
             max_nodes: options.max_nodes,
             max_inline_bytes: options.max_inline_bytes,
         };
-        let (mut product, residuals) = if policy.fixed_attention {
-            module.build_fixed_attention_with_residuals(limits, logits_indices)
+        let (mut product, residuals) = if fixed_attention {
+            module.build_fixed_with_taps(limits, logits_indices, hidden_tap_layers)
         } else {
             module
                 .build_with_history_and_hybrid_extras(
@@ -2080,7 +2094,8 @@ impl PreparedImport {
             mapping,
             identity,
             residuals,
-            fixed_attention: policy.fixed_attention,
+            fixed_attention,
+            fixed_request,
             kv_storage,
             packed_activation_arithmetic: policy.packed_activation_arithmetic,
             source_context,
