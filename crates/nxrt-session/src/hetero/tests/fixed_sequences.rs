@@ -617,6 +617,13 @@ fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
     assert_eq!(report.entries.len(), 1);
     assert_eq!(report.entries[0].node_id, None);
     assert!(report.entries[0].reason.contains("execution_lane"));
+    assert!(matches!(
+        session.cpu_worker_plan(),
+        Err(SessionError::UnsupportedCpuWorkerPlan { .. })
+    ));
+    let main = session.bound_program(crate::ProgramTarget::Main).unwrap();
+    assert_eq!(main.captured_segment_count(), 0);
+    assert!(main.capture_segmentation().is_empty());
     assert_eq!(session.captured_graph_segment_count(), 0);
     assert!(session.capture_segmentation().is_empty());
     assert!(session.replay_device_graph(&mut bound).is_err());

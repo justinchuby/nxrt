@@ -235,6 +235,34 @@ fn traffic_observation_keeps_bound_execution_on_the_session_plan() {
     observer.finish().unwrap();
 }
 
+#[test]
+fn activation_estimates_are_local_to_each_native_region() {
+    let slots = [cpu_slot(0), cpu_slot(1)];
+    let graph = build_chain(&["Relu", "Neg"]);
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let mut routed = plan_assigned(std::borrow::Cow::Borrowed(&graph), false, &slots, |id| {
+        Some(EpId(id.0))
+    })
+    .unwrap()
+    .into_session(&graph, &weights(), &slots, &Default::default())
+    .unwrap();
+    assert!(!routed.enable_activation_memory_plan());
+    assert_eq!(routed.enable_region_activation_memory_plans(), 2);
+    assert!(
+        routed
+            .region_activation_memory_plan_stats()
+            .all(|(_, stats)| stats.is_none())
+    );
+    routed.run(&[("x", &input)]).unwrap();
+    let stats = routed
+        .region_activation_memory_plan_stats()
+        .collect::<Vec<_>>();
+    assert_eq!(stats.len(), 2);
+    assert_ne!(stats[0].0, stats[1].0);
+    assert!(stats.iter().all(|(_, s)| s.is_some()));
+    assert!(routed.activation_memory_plan_stats().is_none());
+}
+
 fn softmax_chain(providers: &[ProviderPlacement]) -> (Graph, Vec<Partition>) {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 29);
