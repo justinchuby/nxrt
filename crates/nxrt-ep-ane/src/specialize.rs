@@ -526,7 +526,7 @@ impl Compiler<'_> {
                 }
                 return Ok(self.b.reverse(&x, &[axis as i64])?);
             }
-            if !g.is_constant_initializer(id) {
+            if !g.is_constant_initializer(id) && projection::widened_weight(g, id).is_none() {
                 let x = self.value(id)?;
                 return movement::gather_runs(g, &self.b, n, x);
             }

@@ -11463,3 +11463,53 @@ fn native_volume_normalization_repeats_only_time() {
         }
     }
 }
+
+fn widened_matrix_gather(dtype: DataType, last: i64) -> (Graph, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 2, 4]));
+    g.add_input(x);
+    let values = (0..12)
+        .map(|v| half_bits(dtype, v as f32))
+        .collect::<Vec<_>>();
+    let table = weight(&mut g, dtype, &[3, 4], &values);
+    let wide = op(
+        &mut g,
+        "Cast",
+        &[table],
+        &[3, 4],
+        &[("to", Attribute::Int(DataType::Float32.to_onnx().into()))],
+    );
+    let ids = weight(&mut g, DataType::Int64, &[2, 2], &[-1, 0, 0, last]);
+    let bias = op(&mut g, "Gather", &[wide, ids], &[2, 2, 4], &[]);
+    let y = op(&mut g, "Add", &[x, bias], &[2, 2, 4], &[]);
+    g.add_output(y);
+    (g, table)
+}
+
+#[test]
+fn widened_matrix_gather_requires_immutable_weights_and_valid_rows() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let (mut g, table) = widened_matrix_gather(dtype, 1);
+        plan(&g).unwrap();
+        g.add_input(table);
+        assert!(plan(&g).is_err());
+        for invalid in [-4, 3] {
+            assert!(plan(&widened_matrix_gather(dtype, invalid).0).is_err());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_widened_matrix_gather_preserves_bias_rows() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let y = run_native(widened_matrix_gather(dtype, 1).0, &[&[1.; 16]]);
+        assert_eq!(
+            y[0],
+            [
+                9., 10., 11., 12., 1., 2., 3., 4., 1., 2., 3., 4., 5., 6., 7., 8.
+            ]
+        );
+    }
+}

@@ -775,6 +775,8 @@ pub(super) fn runs(g: &Source, b: &Builder, id: ValueId, x: Tensor, a: usize) ->
 // filter view. No expanded checkpoint or runtime Gather is needed.
 pub(super) fn gather(g: &Source, b: &Builder, n: &Node, target: &[usize]) -> Result<Tensor> {
     let data = input(n, 0)?;
+    // Exact widening commutes with selection, including matrix indices.
+    let data = projection::widened_weight(g, data).unwrap_or(data);
     let source = dims(g, data)?;
     let id = input(n, 1)?;
     let index_shape = dims(g, id)?;
