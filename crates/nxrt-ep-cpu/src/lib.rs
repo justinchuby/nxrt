@@ -47,6 +47,9 @@
 // dimensions often exceed Clippy's generic argument-count threshold.
 #![allow(clippy::too_many_arguments)]
 
+#[cfg(feature = "fusion-ablation")]
+pub mod fusion;
+
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod amx;
 pub mod backend;

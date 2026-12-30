@@ -1,215 +1,153 @@
-//! Test-only registry. A rule is distinct from its group and from the EP
-//! that elects to run it. The CI inventory checks the actual pass names.
+//! Optional, instance-local diagnostics. Providers own their private rules.
 use nxrt_ir::Graph;
 use nxrt_ir::graph_rewrite::{
     ClosedReplacement, DeviceClosedReplacement, FusionBoundary, OptimizationPass, PassContext,
     Result,
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
-macro_rules! registry {
-    ($($id:ident, $ep:literal, $name:literal, $group:literal $(, $family:ident)?;)*) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum Fusion { $($id,)* }
-        impl Fusion {
-            pub const RULES: &'static [Self] = &[$(Self::$id,)*];
-            pub fn descriptor(self) -> (&'static str,&'static str,&'static str) {
-                match self { $(Self::$id => ($ep,$name,$group),)* }
-            }
-            pub fn family(self) -> Self {
-                match self { $($(Self::$id => Self::$family,)?)* _ => self }
-            }
-            pub fn named(name:&str) -> Option<Self> {
-                match name { $($name => Some(Self::$id),)* _ => None }
-            }
-        }
-    };
-}
+type Text = Cow<'static, str>;
 
-registry! {
-    SpecializeGgufFunctions, "shared", "specialize_gguf_functions", "required";
-    PackedSwiGlu, "shared", "PackedSwiGlu", "packed";
-    PackedSibling, "shared", "PackedSibling", "packed";
-    PackedShortConv, "shared", "PackedShortConv", "packed";
-    PackedEpilogue, "shared", "PackedEpilogue", "packed";
-    LinearAttention, "shared", "LinearAttention", "standard";
-    Attention, "shared", "Attention", "standard";
-    RotaryEmbedding, "shared", "RotaryEmbedding", "standard";
-    LayerNormalization, "shared", "LayerNormalization", "standard";
-    RmsNormalization, "shared", "RmsNormalization", "standard";
-    Gelu, "shared", "Gelu", "standard";
-    Activation, "shared", "Activation", "standard";
-    Gate, "shared", "Gate", "standard";
-    Projection, "shared", "Projection", "standard";
-    AffineMatMul, "shared", "AffineMatMulFusion", "packed";
-    PackedGather, "shared", "DequantizePackedGatherFusion", "packed";
-    PackedGrouped, "shared", "QuantizedGroupedFusion", "packed";
-    PackedMatMul, "shared", "PackedMatMulFusion", "packed";
-    ParallelPacked, "shared", "ParallelPackedMatMulFusion", "packed";
-    PackedBias, "shared", "PackedBiasEpilogue", "packed";
-    PackedGroupedSwiGlu, "shared", "PackedGroupedSwiGluFusion", "packed";
-    AffineGather, "shared", "AffineGatherFusion", "portable";
-    GroupedMatMulTranspose, "shared", "GroupedMatMulTransposeFusion", "portable";
-    RoutedMoe, "shared", "RoutedMoeFusion", "portable";
-    SoftmaxFirstMoe, "shared", "SoftmaxFirstMoeFusion", "portable";
-    RankHistogramLookup, "shared", "RankHistogramLookup", "portable";
-    ChannelBias, "shared", "ChannelBiasFusion", "portable", Projection;
-    LinearAttentionReadout, "shared", "LinearAttentionReadoutFusion", "portable", LinearAttention;
-    StreamAttention, "shared", "StreamAttentionFusion", "portable", LinearAttention;
-    CpuAttentionLogNormalizerFusion, "cpu", "CpuAttentionLogNormalizerFusion", "private";
-    CpuSiluFusion, "cpu", "CpuSiluFusion", "private", Activation;
-    CpuProjectionFusion, "cpu", "CpuProjectionFusion", "private", Projection;
-    CpuMatMulNBitsBiasFusion, "cpu", "CpuMatMulNBitsBiasFusion", "private";
-    CpuConvBatchNormActivationFusion, "cpu", "CpuConvBatchNormActivationFusion", "private";
-    CpuSiblingProjectionMerge, "cpu", "CpuSiblingProjectionMerge", "private";
-    CpuBlockQuantizedBiasFusion, "cpu", "CpuBlockQuantizedBiasFusion", "private", PackedBias;
-    CpuBlockQuantizedShortConvFusion, "cpu", "CpuBlockQuantizedShortConvFusion", "private", PackedShortConv;
-    CpuBlockQuantizedSwiGluFusion, "cpu", "CpuBlockQuantizedSwiGluFusion", "private", PackedSwiGlu;
-    CpuBlockQuantizedSiblingFusion, "cpu", "CpuBlockQuantizedSiblingFusion", "private", PackedSibling;
-    CpuBlockQuantizedEpilogueFusion, "cpu", "CpuBlockQuantizedEpilogueFusion", "private", PackedEpilogue;
-    CpuStorageAttentionFusion, "cpu", "CpuStorageAttentionFusion", "private";
-    CudaFixedPairRecordedAttention, "cuda", "CudaFixedPairRecordedAttention", "required";
-    CudaStorageAttentionFusion, "cuda", "CudaStorageAttentionFusion", "private";
-    CudaGgufPackedArithmetic, "cuda", "CudaGgufPackedArithmetic", "required";
-    CudaHalfWeightMatMulFusion, "cuda", "CudaHalfWeightMatMulFusion", "private", PackedMatMul;
-    CudaSiluFusion, "cuda", "CudaSiluFusion", "private", Activation;
-    CudaRsqrtFusion, "cuda", "CudaRsqrtFusion", "private";
-    CudaL2NormalizeFusion, "cuda", "CudaL2NormalizeFusion", "private";
-    CudaLinearAttentionGatingFusion, "cuda", "CudaLinearAttentionGatingFusion", "private";
-    CudaDropNormalizationCasts, "cuda", "CudaDropNormalizationCasts", "cleanup";
-    CudaSkipRmsNormFusion, "cuda", "CudaSkipRmsNormFusion", "private";
-    CudaFp32ResidualRmsFusion, "cuda", "CudaFp32ResidualRmsFusion", "private";
-    CudaFoldConstantTranspose, "cuda", "CudaFoldConstantTranspose", "cleanup";
-    CudaFoldConstantCast, "cuda", "CudaFoldConstantCast", "cleanup";
-    CudaDropIdentityCast, "cuda", "CudaDropIdentityCast", "cleanup";
-    CudaMatMulNBitsBiasFusion, "cuda", "CudaMatMulNBitsBiasFusion", "private";
-    CudaSkipRmsNormMatMulFusion, "cuda", "CudaSkipRmsNormMatMulFusion", "private";
-    CudaSwiGluFusion, "cuda", "CudaSwiGluFusion", "private", Gate;
-    CudaGateUpSwiGluFusion, "cuda", "CudaGateUpSwiGluFusion", "private";
-    CudaQkvProjectionFusion, "cuda", "CudaQkvProjectionFusion", "private";
-    CudaOnDeviceConstantSelect, "cuda", "CudaOnDeviceConstantSelect", "cleanup";
-    CudaFusedGemmFusion, "cuda", "CudaFusedGemmFusion", "private";
-    CudaBiasGeluFusion, "cuda", "CudaBiasGeluFusion", "private", Gelu;
-    DriftComputePrefix, "drift", "DriftComputePrefix", "private";
-    ShareIndexExpressions, "drift", "ShareIndexExpressions", "cleanup";
-    StreamWriteback, "drift", "StreamWriteback", "private";
-    StreamMix, "drift", "StreamMix", "private";
-    StreamProjectionSlices, "drift", "StreamProjectionSlices", "private";
-    TransposeMatMulFusion, "drift", "TransposeMatMulFusion", "private";
-    IndexVisibility, "drift", "IndexVisibility", "private";
-    DriftIndexedAttention, "drift", "DriftIndexedAttention", "private", Attention;
-    MLDriftFuseSigmoidMul, "drift", "MLDriftFuseSigmoidMul", "private", Activation;
-    DriftGroupNormSwish, "drift", "DriftGroupNormSwish", "private", Activation;
-    MLDriftFuseCastViews, "drift", "MLDriftFuseCastViews", "private";
-    MLDriftFuseCompareSelect, "drift", "MLDriftFuseCompareSelect", "private";
-    MLDriftFuseRegions, "drift", "MLDriftFuseRegions", "private";
-    HalfConvFusion, "drift", "HalfConvFusion", "private";
-    AneFuseActivatedProjectionPair, "ane", "FuseActivatedProjectionPair", "private";
-    AneFusePackedProjectionBoundaries, "ane", "FusePackedProjectionBoundaries", "private";
-    AmdgpuFuseGraphMaskedF16CacheAttention, "amdgpu", "amdgpu-fuse-graph-masked-f16-cache-attention", "private";
-    AmdgpuFuseF16CacheAttention, "amdgpu", "amdgpu-fuse-f16-cache-attention", "private";
-    AmdgpuFuseRecurrentRegion, "amdgpu", "amdgpu-fuse-recurrent-region", "private";
-    AmdgpuFusePairedRecurrentQ8, "amdgpu", "amdgpu-fuse-paired-recurrent-q8", "private";
-    AmdgpuFuseResidualRms, "amdgpu", "amdgpu-fuse-residual-rms", "private";
-    AmdgpuFuseRotaryPhase, "amdgpu", "amdgpu-fuse-rotary-phase", "private";
-    AmdgpuFuseSwishMul, "amdgpu", "amdgpu-fuse-swish-mul", "private";
-    QnnCompile, "qnn", "qnn_graph_compile", "required";
-    QnnQdqMatMul, "qnn", "QnnQdqMatMul", "compiler";
-    QnnQdqSplit, "qnn", "QnnQdqSplit", "compiler";
-    QnnQdqResidual, "qnn", "QnnQdqResidual", "family";
-    QnnQdqActivationMatMul, "qnn", "QnnQdqActivationMatMul", "compiler", QnnQdqMatMul;
-    QnnQdqBinary, "qnn", "QnnQdqBinary", "compiler", QnnQdqResidual;
-    QnnQdqBias, "qnn", "QnnQdqBias", "compiler", QnnQdqResidual;
-    QnnQdqConcat, "qnn", "QnnQdqConcat", "compiler", QnnQdqResidual;
-    QnnQdqReshape, "qnn", "QnnQdqReshape", "compiler", QnnQdqResidual;
-    QnnQdqUnary, "qnn", "QnnQdqUnary", "compiler", QnnQdqResidual;
-
-    MlxPackedMatMul, "mlx", "MlxPackedMatMul", "compiler";
-    MlxPackedGather, "mlx", "MlxPackedGather", "compiler";
-    MlxPackedGrouped, "mlx", "MlxPackedGrouped", "compiler";
-    DriftGatedCasts, "drift", "DriftGatedCasts", "compiler";
-    DriftPackedBias, "drift", "DriftPackedBias", "compiler", PackedBias;
-    DriftPackedSwiGlu, "drift", "DriftPackedSwiGlu", "compiler", PackedSwiGlu;
-    DriftParallelPacked, "drift", "DriftParallelPacked", "compiler", ParallelPacked;
-    DriftGatedRms, "drift", "DriftGatedRms", "compiler";
-    DriftRecurrentGates, "drift", "DriftRecurrentGates", "compiler";
-    DriftQ8SplitGate, "drift", "DriftQ8SplitGate", "compiler";
-    DriftQ8ScalarGate, "drift", "DriftQ8ScalarGate", "compiler";
-    DriftQ8VectorGate, "drift", "DriftQ8VectorGate", "compiler";
-    DriftFlatStreamRms, "drift", "DriftFlatStreamRms", "compiler";
-    DriftValidWherePair, "drift", "DriftValidWherePair", "compiler";
-
-    DriftConvValidGather, "drift", "DriftConvValidGather", "compiler";
-
-    MlxQdq, "mlx", "MlxQdq", "compiler";
-    MlxLut4, "mlx", "MlxLut4", "compiler";
-    MlxPackedConv, "mlx", "MlxPackedConv", "compiler";
-    DriftSnake, "drift", "DriftSnake", "compiler";
-    DriftChannelsLastFilter, "drift", "DriftChannelsLastFilter", "compiler";
-    DriftPackedRhsMatMul, "drift", "DriftPackedRhsMatMul", "compiler";
-    DriftL2Square, "drift", "DriftL2Square", "compiler";
-    DriftDirectMatMul, "drift", "DriftDirectMatMul", "compiler";
-    DriftConvNorm, "drift", "DriftConvNorm", "compiler";
-    DriftPermutedGate, "drift", "DriftPermutedGate", "compiler";
-    DriftRouter, "drift", "DriftRouter", "compiler";
-    DriftStreamTail, "drift", "DriftStreamTail", "compiler";
-    DriftWritebackGate, "drift", "DriftWritebackGate", "compiler";
-    DriftRotaryLayout, "drift", "DriftRotaryLayout", "compiler";
-    DriftQ8HalfPair, "drift", "DriftQ8HalfPair", "compiler";
-    DriftLaGatedRms, "drift", "DriftLaGatedRms", "compiler";
-    DriftConvLa, "drift", "DriftConvLa", "compiler";
-    DriftQkv, "drift", "DriftQkv", "compiler";
-    DriftSwiGluRouter, "drift", "DriftSwiGluRouter", "compiler";
-    DriftRotaryRms, "drift", "DriftRotaryRms", "compiler";
-    DriftGroupedSharedDown, "drift", "DriftGroupedSharedDown", "compiler";
-    DriftRouterGrouped, "drift", "DriftRouterGrouped", "compiler";
-    DriftTokenMajorConv, "drift", "DriftTokenMajorConv", "compiler";
-    DriftWritebackRms, "drift", "DriftWritebackRms", "compiler";
-    DriftConditionedNgramGate, "drift", "DriftConditionedNgramGate", "compiler";
-    DriftResidualAddRms, "drift", "DriftResidualAddRms", "compiler";
-    DriftNgramHash, "drift", "DriftNgramHash", "compiler";
-    DriftScatterPair, "drift", "DriftScatterPair", "compiler";
-    DriftTensorScatterPair, "drift", "DriftTensorScatterPair", "compiler";
-    DriftSparseIndices, "drift", "DriftSparseIndices", "compiler";
-    DriftFlatPair, "drift", "DriftFlatPair", "compiler";
-    DriftOrderedMatMuls, "drift", "DriftOrderedMatMuls", "compiler";
-    DriftVisibilityBound, "drift", "DriftVisibilityBound", "compiler";
-    DriftConvInputPrefix, "drift", "DriftConvInputPrefix", "compiler";
-    DriftRecurrentView, "drift", "DriftRecurrentView", "compiler";
-    DriftProjectionView, "drift", "DriftProjectionView", "compiler";
-    DriftScatterExpand, "drift", "DriftScatterExpand", "compiler";
-    DriftConvChannelParts, "drift", "DriftConvChannelParts", "compiler";
-    DriftResizeConv, "drift", "DriftResizeConv", "compiler";
-    DriftGroupSwish, "drift", "DriftGroupSwish", "compiler";
-    PackedGroupedArithmeticStamp, "shared", "PackedGroupedArithmeticStamp", "required";
-    StandardBlockQuantizedQdqLowering, "shared", "StandardBlockQuantizedQdqLowering", "required";
-    SoftmaxFirstMoeExpansion, "shared", "SoftmaxFirstMoeExpansion", "required";
-    ConvFilterFolding, "shared", "ConvFilterFolding", "cleanup";
-    CompactExpand, "shared", "CompactExpand", "cleanup";
-    ShareExpressions, "shared", "ShareExpressions", "cleanup";
-    MicrosoftDomainLowering, "shared", "MicrosoftDomainLowering", "cleanup";
-    ConstantFolding, "shared", "ConstantFolding", "cleanup";
-    DeadNodeElimination, "shared", "DeadNodeElimination", "cleanup";
-    SimplifyViews, "shared", "SimplifyViews", "cleanup";
-    OpAttention, "shared", "OpFusion.Attention", "portable", Attention;
-    OpLayerNorm, "shared", "OpFusion.LayerNorm", "portable", LayerNormalization;
-    OpGelu, "shared", "OpFusion.Gelu", "portable", Gelu;
-    OpMatMulBias, "shared", "OpFusion.MatMul+Bias", "portable", Projection;
-    OpMatMulBiasRelu, "shared", "OpFusion.MatMul+Bias+Relu", "portable", Projection;
-    QnnHtpVendorOptimizer, "qnn", "QnnHtpVendorOptimizer", "opaque";
-    MlxCompiler, "mlx", "MlxCompiler", "opaque";
-    AneCompiler, "ane", "AneCompiler", "opaque";
-    MigraphxCompiler, "amdgpu", "MigraphxCompiler", "opaque";
-    ForeignPlugin, "plugin", "ForeignPlugin", "opaque";
+/// Built-ins borrow static strings. A dynamic provider's descriptors own
+/// their strings so unloading the plugin cannot invalidate a report.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Fusion {
+    owner: Text,
+    name: Text,
+    group: Text,
+    parent: Option<(Text, Text)>,
 }
 
 impl Fusion {
-    pub fn optional(self) -> bool {
-        !matches!(self.descriptor().2, "required" | "opaque" | "cleanup")
+    pub const fn new(
+        owner: &'static str,
+        name: &'static str,
+        group: &'static str,
+        parent: Option<(&'static str, &'static str)>,
+    ) -> Self {
+        Self {
+            owner: Cow::Borrowed(owner),
+            name: Cow::Borrowed(name),
+            group: Cow::Borrowed(group),
+            parent: match parent {
+                Some((o, n)) => Some((Cow::Borrowed(o), Cow::Borrowed(n))),
+                None => None,
+            },
+        }
     }
+    pub fn owned(
+        owner: String,
+        name: String,
+        group: String,
+        parent: Option<(String, String)>,
+    ) -> Self {
+        Self {
+            owner: owner.into(),
+            name: name.into(),
+            group: group.into(),
+            parent: parent.map(|(o, n)| (o.into(), n.into())),
+        }
+    }
+    pub fn descriptor(&self) -> (&str, &str, &str) {
+        (&self.owner, &self.name, &self.group)
+    }
+    pub fn key(&self) -> (&str, &str) {
+        (&self.owner, &self.name)
+    }
+    pub fn family(&self) -> (&str, &str) {
+        self.parent.as_ref().map_or(self.key(), |(o, n)| (o, n))
+    }
+    pub fn optional(&self) -> bool {
+        matches!(
+            self.group.as_ref(),
+            "private" | "compiler" | "family" | "standard" | "packed" | "portable"
+        )
+    }
+    pub fn named(name: &str) -> Option<Self> {
+        Self::RULES.iter().find(|r| r.name == name).cloned()
+    }
+}
+
+/// A provider declares its own namespace and whether it runs shared passes.
+/// This generates both the selectors and the discoverable inventory.
+#[macro_export]
+macro_rules! fusion_rules {
+    ($rules:ident, $owner:literal, $shared:literal; $($id:ident,$name:literal,$group:literal $(,($parent:literal,$family:literal))?;)*)=>{
+        pub struct $rules;
+        #[allow(non_upper_case_globals)]
+        impl $rules {
+            $(pub const $id:$crate::ablation::Fusion=$crate::ablation::Fusion::new($owner,$name,$group,$crate::fusion_rules!(@parent $( $parent,$family )?));)*
+            pub const RULES:&'static [$crate::ablation::Fusion]=&[$(Self::$id,)*];
+            pub fn catalog()->Vec<$crate::ablation::Fusion>{
+                let mut entries=Self::RULES.to_vec();
+                if $shared{ entries.extend_from_slice($crate::ablation::Fusion::RULES); }
+                entries
+            }
+        }
+    };
+    (@parent)=>{None};
+    (@parent $owner:literal,$name:literal)=>{Some(($owner,$name))};
+}
+
+macro_rules! portable_rules {
+    ($($id:ident,$name:literal,$group:literal $(,($parent:literal,$family:literal))?;)*)=>{
+        #[allow(non_upper_case_globals)]
+        impl Fusion {
+            $(pub const $id:Self=Self::new("shared",$name,$group,crate::fusion_rules!(@parent $( $parent,$family )?));)*
+            pub const RULES:&'static [Self]=&[$(Self::$id,)*];
+        }
+    }
+}
+
+portable_rules! {
+    SpecializeGgufFunctions, "specialize_gguf_functions", "required";
+    PackedSwiGlu, "PackedSwiGlu", "family";
+    PackedSibling, "PackedSibling", "family";
+    PackedShortConv, "PackedShortConv", "family";
+    PackedEpilogue, "PackedEpilogue", "family";
+    LinearAttention, "LinearAttention", "standard";
+    Attention, "Attention", "standard";
+    RotaryEmbedding, "RotaryEmbedding", "standard";
+    LayerNormalization, "LayerNormalization", "standard";
+    RmsNormalization, "RmsNormalization", "standard";
+    Gelu, "Gelu", "standard";
+    Activation, "Activation", "standard";
+    Gate, "Gate", "standard";
+    Projection, "Projection", "standard";
+    AffineMatMul, "AffineMatMulFusion", "packed";
+    PackedGather, "DequantizePackedGatherFusion", "packed";
+    PackedGrouped, "QuantizedGroupedFusion", "packed";
+    PackedMatMul, "PackedMatMulFusion", "packed";
+    ParallelPacked, "ParallelPackedMatMulFusion", "packed";
+    PackedBias, "PackedBiasEpilogue", "packed";
+    PackedGroupedSwiGlu, "PackedGroupedSwiGluFusion", "packed";
+    AffineGather, "AffineGatherFusion", "portable";
+    GroupedMatMulTranspose, "GroupedMatMulTransposeFusion", "portable";
+    RoutedMoe, "RoutedMoeFusion", "portable";
+    SoftmaxFirstMoe, "SoftmaxFirstMoeFusion", "portable";
+    RankHistogramLookup, "RankHistogramLookup", "portable";
+    ChannelBias, "ChannelBiasFusion", "portable", ("shared", "Projection");
+    LinearAttentionReadout, "LinearAttentionReadoutFusion", "portable", ("shared", "LinearAttention");
+    StreamAttention, "StreamAttentionFusion", "portable", ("shared", "LinearAttention");
+    PackedGroupedArithmeticStamp, "PackedGroupedArithmeticStamp", "required";
+    StandardBlockQuantizedQdqLowering, "StandardBlockQuantizedQdqLowering", "required";
+    SoftmaxFirstMoeExpansion, "SoftmaxFirstMoeExpansion", "required";
+    ConvFilterFolding, "ConvFilterFolding", "cleanup";
+    CompactExpand, "CompactExpand", "cleanup";
+    ShareExpressions, "ShareExpressions", "cleanup";
+    MicrosoftDomainLowering, "MicrosoftDomainLowering", "cleanup";
+    ConstantFolding, "ConstantFolding", "cleanup";
+    DeadNodeElimination, "DeadNodeElimination", "cleanup";
+    SimplifyViews, "SimplifyViews", "cleanup";
+    OpAttention, "OpFusion.Attention", "portable", ("shared", "Attention");
+    OpLayerNorm, "OpFusion.LayerNorm", "portable", ("shared", "LayerNormalization");
+    OpGelu, "OpFusion.Gelu", "portable", ("shared", "Gelu");
+    OpMatMulBias, "OpFusion.MatMul+Bias", "portable", ("shared", "Projection");
+    OpMatMulBiasRelu, "OpFusion.MatMul+Bias+Relu", "portable", ("shared", "Projection");
 }
 
 /// Discovery proposals can be rejected later. A changed pass invocation is
@@ -222,12 +160,18 @@ pub struct Counts {
     pub skipped: usize,
 }
 
-type Report = BTreeMap<Fusion, Counts>;
+#[derive(Default, Debug)]
+struct Report {
+    counts: BTreeMap<Fusion, Counts>,
+    partitions: Vec<Vec<String>>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Ablation {
     all: bool,
     disabled: BTreeSet<Fusion>,
+    families: BTreeSet<Fusion>,
+    registered: &'static [Fusion],
     report: Option<Arc<Mutex<Report>>>,
 }
 
@@ -235,18 +179,24 @@ impl Ablation {
     pub const ALL: Self = Self {
         all: true,
         disabled: BTreeSet::new(),
+        families: BTreeSet::new(),
+        registered: &[],
         report: None,
     };
     pub fn without(mut self, rules: impl IntoIterator<Item = Fusion>) -> Self {
-        for parent in rules {
-            self.disabled.extend(
-                Fusion::RULES
-                    .iter()
-                    .copied()
-                    .filter(|r| *r == parent || r.family() == parent),
-            );
-        }
+        self.families.extend(rules);
         self
+    }
+    pub fn with_registry(mut self, registered: &'static [Fusion]) -> Self {
+        self.registered = registered;
+        self
+    }
+    fn lookup(&self, name: &str) -> Option<Fusion> {
+        self.registered
+            .iter()
+            .find(|r| r.name == name)
+            .cloned()
+            .or_else(|| Fusion::named(name))
     }
     /// Disable only the requested sites. Family alternatives remain eligible.
     pub fn without_exact(mut self, rules: impl IntoIterator<Item = Fusion>) -> Self {
@@ -265,19 +215,38 @@ impl Ablation {
     pub fn snapshot(&self) -> BTreeMap<Fusion, Counts> {
         self.report
             .as_ref()
-            .map(|r| r.lock().unwrap().clone())
+            .map(|r| r.lock().unwrap().counts.clone())
+            .unwrap_or_default()
+    }
+    /// Record only the committed plan. Tentative rewrites are not evidence.
+    pub fn compiled_partition(&self, ops: impl Iterator<Item = String>) {
+        if let Some(report) = &self.report {
+            let ops = ops.collect();
+            report.lock().unwrap().partitions.push(ops);
+        }
+    }
+    pub fn partitions(&self) -> Vec<Vec<String>> {
+        self.report
+            .as_ref()
+            .map(|r| r.lock().unwrap().partitions.clone())
             .unwrap_or_default()
     }
     fn record(&self, rule: Fusion, update: impl FnOnce(&mut Counts)) {
         if let Some(report) = &self.report {
-            update(report.lock().unwrap().entry(rule).or_default());
+            update(report.lock().unwrap().counts.entry(rule).or_default());
         }
     }
-    pub fn allows(&self, rule: Fusion) -> bool {
-        !rule.optional() || (!self.all && !self.disabled.contains(&rule))
+    pub fn allows(&self, rule: &Fusion) -> bool {
+        !rule.optional()
+            || (!self.all
+                && !self.disabled.contains(rule)
+                && !self
+                    .families
+                    .iter()
+                    .any(|r| r.key() == rule.key() || r.key() == rule.family()))
     }
     pub fn enter(&self, rule: Fusion) -> bool {
-        let enabled = self.allows(rule);
+        let enabled = self.allows(&rule);
         self.record(rule, |c| {
             if enabled {
                 c.attempts += 1
@@ -292,24 +261,28 @@ impl Ablation {
     }
     /// Used by compilers that recognize a candidate before selecting a kernel.
     pub fn select(&self, rule: Fusion) -> bool {
-        self.record(rule, |c| c.proposals += 1);
-        if !self.enter(rule) {
+        self.record(rule.clone(), |c| c.proposals += 1);
+        if !self.enter(rule.clone()) {
             return false;
         }
         self.changed(rule);
         true
     }
     pub fn register(&self, passes: &mut Vec<Box<dyn OptimizationPass>>) {
-        if !self.all && self.disabled.is_empty() && self.report.is_none() {
+        if !self.all
+            && self.disabled.is_empty()
+            && self.families.is_empty()
+            && self.report.is_none()
+        {
             return;
         }
         *passes = std::mem::take(passes)
             .into_iter()
             .filter_map(|pass| {
-                let Some(rule) = Fusion::named(pass.name()) else {
+                let Some(rule) = self.lookup(pass.name()) else {
                     return Some(pass);
                 };
-                if !self.allows(rule) {
+                if !self.allows(&rule) {
                     self.record(rule, |c| c.skipped += 1);
                     return None;
                 }
@@ -330,10 +303,10 @@ impl Ablation {
         graph: &mut Graph,
         ctx: &PassContext,
     ) -> Result<()> {
-        let Some(rule) = Fusion::named(pass.name()) else {
+        let Some(rule) = self.lookup(pass.name()) else {
             return pass.run(graph, ctx);
         };
-        if !self.enter(rule) {
+        if !self.enter(rule.clone()) {
             return Ok(());
         }
         if self.report.is_none() {
@@ -376,12 +349,14 @@ impl OptimizationPass for Observed {
     }
     fn closed_replacements(&self, g: &Graph) -> Result<Vec<ClosedReplacement>> {
         let r = self.pass.closed_replacements(g)?;
-        self.policy.record(self.rule, |c| c.proposals += r.len());
+        self.policy
+            .record(self.rule.clone(), |c| c.proposals += r.len());
         Ok(r)
     }
     fn closed_device_replacements(&self, g: &Graph) -> Result<Vec<DeviceClosedReplacement>> {
         let r = self.pass.closed_device_replacements(g)?;
-        self.policy.record(self.rule, |c| c.proposals += r.len());
+        self.policy
+            .record(self.rule.clone(), |c| c.proposals += r.len());
         Ok(r)
     }
     fn uses_owned_reshape_facts(&self) -> bool {
@@ -413,23 +388,40 @@ pub fn builtin_patterns() -> impl Iterator<Item = Box<dyn OptimizationPass>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    crate::fusion_rules! {
+        Example,"example",true;
+        ProjectionChild,"Child","private",("shared","Projection");
+    }
+    #[test]
+    fn family_control_works_without_an_observer() {
+        let mut passes: Vec<_> = builtin_patterns().take(1).collect();
+        let rule = Fusion::named(passes[0].name()).unwrap();
+        Ablation::default().without([rule]).register(&mut passes);
+        assert!(passes.is_empty());
+    }
+
     #[test]
     fn registration_is_total_and_scoped() {
-        for &r in Fusion::RULES {
-            assert_eq!(Fusion::named(r.descriptor().1), Some(r));
+        for r in Fusion::RULES {
+            assert_eq!(Fusion::named(r.descriptor().1), Some(r.clone()));
             assert_eq!(Ablation::ALL.allows(r), !r.optional());
-            assert_eq!(r.family().family(), r.family());
+            assert!(
+                Fusion::RULES
+                    .iter()
+                    .any(|p| p.key() == r.family() && p.family() == p.key())
+            );
         }
+        assert!(Example::catalog().contains(&Example::ProjectionChild));
         let single = Ablation::default().without_exact([Fusion::Projection]);
-        assert!(!single.allows(Fusion::Projection));
-        assert!(single.allows(Fusion::CpuProjectionFusion));
+        assert!(!single.allows(&Fusion::Projection));
+        assert!(single.allows(&Example::ProjectionChild));
         for p in builtin_patterns() {
             assert!(Fusion::named(p.name()).is_some(), "{}", p.name())
         }
         let policy = Ablation::default().without([Fusion::Projection]).observed();
-        assert!(!policy.clone().select(Fusion::CpuProjectionFusion));
-        assert_eq!(policy.snapshot()[&Fusion::CpuProjectionFusion].skipped, 1);
-        assert!(Ablation::default().allows(Fusion::CpuProjectionFusion));
+        assert!(!policy.clone().select(Example::ProjectionChild));
+        assert_eq!(policy.snapshot()[&Example::ProjectionChild].skipped, 1);
+        assert!(Ablation::default().allows(&Example::ProjectionChild));
         assert!(policy.observed().snapshot().is_empty());
     }
 }

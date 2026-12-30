@@ -25,4 +25,4 @@ Compare fresh sessions on identical graphs and inputs. Require plan or
 compiler evidence and output parity before timing. Report unverified arms
 without speedups. Use `--verify-only` in CI and the default `tq run` queue for
 local timings. The [current CLI guide](../../docs/architecture/EP_GRAPH_PREPARATION.md#measuring-fusion-on-identical-graphs)
-describes the existing catalog-based build.
+describes provider discovery and the optional V1 plugin protocol.

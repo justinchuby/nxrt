@@ -1,6 +1,9 @@
 //! Synchronous, host-bound Apple Neural Engine graph plugin.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+#[cfg(feature = "fusion-ablation")]
+pub mod fusion;
+
 use nxrt_ep_api::{
     DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch, Result,
     TensorMut, TensorView, tensor::host,

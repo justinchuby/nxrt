@@ -34,6 +34,9 @@
 
 #![deny(clippy::mem_forget)]
 
+#[cfg(feature = "fusion-ablation")]
+pub mod fusion;
+
 pub mod config;
 pub mod error;
 pub mod ffi;
