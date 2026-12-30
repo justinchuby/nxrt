@@ -1159,7 +1159,7 @@ fn routed_map_inputs_validate_before_dispatch_and_preserve_output_order() {
         }
     }
     let mut graph = Graph::new();
-    graph.set_opset_import("", 17);
+    graph.set_opset_import("", 29);
     graph.set_opset_import("ai.onnx.ml", 5);
     let map = graph.create_named_value("map", DataType::Undefined, vec![]);
     graph
