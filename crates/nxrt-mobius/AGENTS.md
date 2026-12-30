@@ -53,3 +53,9 @@ BERT and Llama helpers, and GGUF fixtures call the shared checker before Native
 execution. For a new operator idiom, add a failing example and a nearby case
 that must stay legal in `tests/native_layers/main.rs`. Dynamic shape identities
 require the same source value or a proof covering all runtime extents.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Prefer the highest-level standard ONNX spelling that preserves source
+semantics. Test that authored and decomposed graphs reach the intended compound
+EP fusion. Keep provider-specific patterns out of builders.

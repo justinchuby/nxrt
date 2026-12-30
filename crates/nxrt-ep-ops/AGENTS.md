@@ -21,3 +21,9 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Dependency boundary
 - Only `onnx-passes` pulls in `onnx-std`, `nxrt-loader` and `nxrt-optimizer`. Keep the base operator contracts usable without this tooling.
 - Shared EP-helper layer; peer providers reuse contracts and portable references here without depending on each other.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Compose caller-selected portable passes through `onnx-passes`. Keep the basic
+folding path intact. Let the provider defer rewrites and validate its private
+candidate. Put shared mathematical patterns in `nxrt-optimizer`.

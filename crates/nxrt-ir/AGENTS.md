@@ -20,3 +20,9 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Graph foundation; zero production workspace dependencies (`[dev-dependencies]` may use conformance crates). Must remain pure, fast to compile, and completely free of EP, session, loader, or GenAI concepts.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Keep generic matching, use and capture analysis, boundary proofs and graph
+mutation here. Put reusable ONNX fusion patterns and their rewrite decisions in
+`nxrt-optimizer`. Keep rule catalogs and observers outside the IR.

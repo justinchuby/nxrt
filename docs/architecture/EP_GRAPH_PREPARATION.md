@@ -497,6 +497,11 @@ separately. Hardware-specific kernels require their respective device suites.
 
 ## Measuring fusion on identical graphs
 
+This section describes the current implementation. The
+[fusion target architecture](FUSION.md) tracks the migration from the central
+test catalog to provider-local registration and optional discovery. Today
+`--list` reads the compiled catalog and cannot prove device availability.
+
 Use the opt-in Cargo feature `fusion-ablation` in Rust tests. A control
 clones the source graph and passes an `Ablation` to a fresh provider. The
 candidate passes the default policy to the same provider factory. Keep

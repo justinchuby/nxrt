@@ -19,3 +19,10 @@ The caller owns version selection, publication and cross-plan transfers.
 
 - Within its admission scope, the EP may select, rewrite, fuse, lower, or compile graph regions in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep ANE-specific optimizations out of the generic runtime.
 - Where applicable, the EP chooses physical KV layout and storage and schedules updates internally. Preserve observable ONNX semantics and declared state, device, and ABI contracts: physical capacity must not change logical KV extents or token visibility under masking.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Declare private rules locally and expose them only in diagnostic builds.
+Register ANE projection and boundary rules independently of host passes.
+Preserve static admission, shape specialization and the host fallback when an
+ANE proposal is declined.

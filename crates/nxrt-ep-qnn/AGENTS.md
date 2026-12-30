@@ -13,3 +13,10 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Concrete EP (reference boundary); production dependencies flow downward to `ep-api`, `ep-ops`, `ir`, `optimizer`, `cost-model`, `memory-api`, and `qnn-sys`. Must not add production dependencies on `nxrt-session`, other EPs, or `onnx-genai-*` (`[dev-dependencies]` may use them for integration tests).
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Declare private rules locally and expose them only in diagnostic builds.
+Register both weight and activation QDQ paths, including matches anchored at
+the trailing quantizer. Validate the candidate before claiming producers. Keep
+vendor compiler internals opaque.

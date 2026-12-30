@@ -16,3 +16,10 @@ Follow the repository [`RULES.md`](../../RULES.md).
 
 ## Dependency boundary
 - Depends downward on `nxrt-ep-api`, `nxrt-ep-ops`, `nxrt-ir`, and shared memory contracts. No production dependencies on peer EPs, `nxrt-session`, `nxrt-engine`, or application crates.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Declare private rules locally and expose them only in diagnostic builds. Reuse
+shared recognition for standard activations and gated products. Keep HIP
+layout, cache, replay and kernel admission local. Distinguish provider
+selections from opaque vendor compiler decisions.
