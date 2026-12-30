@@ -192,8 +192,9 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
                 }
             },
         );
-        let build = || {
+        let at_size = |latent_size| {
             JointClip {
+                latent_size,
                 model,
                 batch: 1,
                 frames: 2,
@@ -207,7 +208,29 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
                 Arc::new(Admission),
             )
         };
-        let graph = build()?;
+        let build = || at_size(None);
+        assert!(at_size(Some([0, 4])).is_err());
+        assert!(at_size(Some([3, 4])).is_err());
+        if temporal {
+            assert!(at_size(Some([6, 6])).is_err());
+        }
+        // Use a different training aspect ratio for the same reference
+        // output. A centered rotary crop instead of a prefix changes it.
+        let graph = if easy || face {
+            build()?
+        } else {
+            let mut larger = cfg.clone();
+            // The original 2B config predates the learned-position flag.
+            larger
+                .as_object_mut()
+                .unwrap()
+                .remove("use_learned_positional_embeddings");
+            larger["sample_height"] = json!(8);
+            write(&dir, "config.json", larger);
+            let resized = at_size(Some([4, 6]))?;
+            write(&dir, "config.json", cfg.clone());
+            resized
+        };
         crate::tests::quality::assert_clean(&graph.graph);
         let count = |op: &str| {
             graph
