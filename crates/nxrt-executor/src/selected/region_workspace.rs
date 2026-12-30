@@ -244,6 +244,19 @@ impl RegionWorkspaces {
         })
     }
 
+    /// Check the full set before changing kernel state across regions.
+    pub fn validate_owners(&self, regions: &[Executor]) -> Result<()> {
+        if self.assignments.len() != regions.len() {
+            return Err(RuntimeError::Internal(
+                "workspace count differs from Native regions. Rebuild placement".into(),
+            ));
+        }
+        for i in 0..regions.len() {
+            self.check(regions, i)?;
+        }
+        Ok(())
+    }
+
     /// Loan the entire lane, including the pressure-reclaimable idle cell.
     /// The region still performs its ordinary completion and release protocol.
     pub fn activate<'a>(
