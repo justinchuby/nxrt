@@ -9,7 +9,7 @@
       "outputs": {
         "output": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 1000]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"mobilenet": {"implementation": {"kind": "onnx", "artifact": "mobilenetv2-12.onnx"}}},
+      "components": {"mobilenet": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",

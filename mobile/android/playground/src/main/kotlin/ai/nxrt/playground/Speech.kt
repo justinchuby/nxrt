@@ -1,7 +1,6 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
-import ai.nxrt.Session
 import ai.nxrt.Tensor
 import android.content.Context
 import android.media.AudioFormat
@@ -93,11 +92,11 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
     val model = pin.open(root)
     val ready = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
-    val features = withFeatures(host) { Catalog.nemoFeatures.run(it, mapOf("pcm" to signal)) }
+    val features = withFeatures(host) { it.run(mapOf("pcm" to signal), listOf("audio_signal", "length")) }
     val prepared = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
-    val logits = Session.open(model.absolutePath, maxLoadBytes = 30_000_000, admission = host).use {
-        Catalog.nemo.run(it, features).getValue("logprobs")
+    val logits = Stage.open("nemo", model.absolutePath, maxLoadBytes = 30_000_000, admission = host).use {
+        it.run(features, listOf("logprobs")).getValue("logprobs")
     }
     val recognized = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
@@ -107,13 +106,13 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
         recognized - prepared, end - recognized))
 }
 
-internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, asset: String = Catalog.nemoFeatures.artifact, block: (Session) -> T): T {
+internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, stage: String = "nemoFeatures", asset: String = "nemo_features.onnx.textproto", block: (Stage) -> T): T {
     val graph = File.createTempFile("features", ".onnx.textproto", cacheDir)
     return try {
         assets.open(asset).use { input ->
             graph.outputStream().use { input.copyTo(it) }
         }
-        Session.open(graph.absolutePath, maxLoadBytes = 30_000_000, admission = host).use(block)
+        Stage.open(stage, graph.absolutePath, maxLoadBytes = 30_000_000, admission = host).use(block)
     } finally {
         graph.delete()
     }

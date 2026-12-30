@@ -23,6 +23,8 @@ class MobileArchive(unittest.TestCase):
                 nm.return_value += "_oge_run\n"
                 with self.assertRaisesRegex(SystemExit, "unexpected .*oge_run"):
                     check(archive, headers, False, "nm")
+                (headers / "nxrt_workflow.h").write_text("void nxrt_workflow_run(void);")
+                nm.return_value += "_nxrt_workflow_run\n"
                 (headers / "onnx_genai.h").write_text("void oge_run(void);")
                 check(archive, headers, True, "nm")
                 nm.return_value += "_oge_run\n"

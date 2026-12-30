@@ -63,10 +63,10 @@ enum Speech {
                   shape: [1, file.length])
   }
 
-  static func run(_ path: URL, admission: HostAdmission, inputs: [String: Tensor], stage: CatalogCall) async throws -> [String: Tensor] {
-    let session = try await Session.load(path, maxLoadBytes: 30_000_000, admission: admission)
+  static func run(_ path: URL, admission: HostAdmission, inputs: [String: Tensor], stage: String, outputs: [String]) async throws -> [String: Tensor] {
+    let session = try await Stage.load(stage, path, maxLoadBytes: 30_000_000, admission: admission)
     do {
-      let result = try await stage.run(session, inputs)
+      let result = try await session.run(inputs, outputs: outputs)
       await session.close()
       return result
     } catch {
@@ -81,11 +81,11 @@ enum Speech {
     let path = try pin.open(in: root)
     let ready = ContinuousClock.now
     try Task.checkCancellation()
-    let features = try await run(resource(Catalog.nemoFeatures.artifact),
-                                 admission: admission, inputs: ["pcm": samples], stage: Catalog.nemoFeatures)
+    let features = try await run(resource("nemo_features.onnx.textproto"),
+                                 admission: admission, inputs: ["pcm": samples], stage: "nemoFeatures", outputs: ["audio_signal", "length"])
     let prepared = ContinuousClock.now
     try Task.checkCancellation()
-    let result = try await run(path, admission: admission, inputs: features, stage: Catalog.nemo)
+    let result = try await run(path, admission: admission, inputs: features, stage: "nemo", outputs: ["logprobs"])
     let recognized = ContinuousClock.now
     try Task.checkCancellation()
     let decoded = try decode(result, tokens: tokens())

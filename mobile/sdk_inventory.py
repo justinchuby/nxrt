@@ -104,6 +104,8 @@ def android(root, version):
                 }
                 if "hub" in features:
                     wrappers.add("HubSelection")
+                if "genai" in features:
+                    wrappers.add("Workflow")
                 with zipfile.ZipFile(root / (base + "-sources.jar")) as sources:
                     for wrapper in wrappers:
                         jar.getinfo(f"ai/nxrt/{wrapper}.class")
@@ -126,6 +128,7 @@ def android(root, version):
                 ("hub", "HubNative"),
                 ("text", "TextNative"),
                 ("genai", "GenerationNative"),
+                ("genai", "WorkflowNative"),
             ):
                 if feature in features:
                     expected.append(binding)
@@ -207,7 +210,7 @@ def apple(root, version, genai):
     embedded = "sdk/apple/Artifacts/"
     headers = {"nxrt.h", "nxrt_hub.h", "nxrt_text.h", "module.modulemap"}
     if genai:
-        headers.add("onnx_genai.h")
+        headers.update({"onnx_genai.h", "nxrt_workflow.h"})
     slices = {}
     shared_headers = {}
     with (

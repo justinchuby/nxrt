@@ -25,7 +25,7 @@ during transfer and again during verified publication, checks the old
 install and resumes with a reduced space budget. No network is needed.
 The script detaches and removes the image on exit.
 
-Playground uses the optional NXRTGenAI product for packaged text generation.
+Playground uses the optional NXRTGenAI product for [named tensor workflows](../README.md#run-a-workflow) and packaged text generation.
 Omit `--genai` when building the base SDK alone. The script assembles three slices in `Artifacts/CNXRT.xcframework`.
 Build them before opening the local package. Rebuild after Rust or header changes.
 For a physical device, select your signing team and a unique bundle identifier in Xcode.

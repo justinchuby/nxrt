@@ -11,7 +11,7 @@
       "outputs": {
         "logits": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 3]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"mnli": {"implementation": {"kind": "onnx", "artifact": "onnx/model_quantized.onnx"}}},
+      "components": {"mnli": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",

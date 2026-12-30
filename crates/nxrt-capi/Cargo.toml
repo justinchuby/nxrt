@@ -12,11 +12,13 @@ categories = ["science", "api-bindings"]
 crate-type = ["lib"]
 
 [features]
+workflow = ["dep:nxrt-engine"]
 package = ["nxrt-loader/package"]
 text = ["dep:tokenizers"]
 hub = ["dep:nxrt-hub"]
 
 [dependencies]
+nxrt-engine = { workspace = true, optional = true }
 tokenizers = { workspace = true, optional = true }
 nxrt-hub = { workspace = true, optional = true }
 nxrt-session = { workspace = true }

@@ -131,6 +131,15 @@ enum ScopeStorage {
     },
 }
 impl ProcessorAllocationScope {
+    pub(crate) fn tensor_allocator(&self) -> anyhow::Result<nxrt_session::HostTensorAllocator> {
+        match &self.inner.storage {
+            ScopeStorage::Host { allocator, .. } => Ok(allocator.clone()),
+            ScopeStorage::ExternalHost => {
+                anyhow::bail!("host tensor calls require a Native component")
+            }
+        }
+    }
+
     pub(crate) fn funds_host_tensor(&self, tensor: &nxrt_session::Tensor) -> anyhow::Result<bool> {
         let Some(manager) = self.inner.manager.as_ref() else {
             return Ok(false);

@@ -9,6 +9,14 @@ import XCTest
 
 final class DownloadTests: XCTestCase {
   @MainActor
+  func testBundledWorkflow() async throws {
+    let photo = try await Photo.load(nil)
+    let input = try await photo.normalized(admission: HostAdmission(limit: 1))
+    XCTAssertEqual(input.shape, [1, 3, 224, 224])
+    XCTAssertTrue(try input.floats().allSatisfy(\.isFinite))
+  }
+
+  @MainActor
   func testRemovalDrainsReaders() async throws {
     let fm = FileManager.default
     let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)

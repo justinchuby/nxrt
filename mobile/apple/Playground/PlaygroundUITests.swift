@@ -525,7 +525,7 @@ extension PlaygroundUITests {
     app.buttons["Inspect model"].tap()
     let capacity = app.staticTexts["storyCapacity"]
     XCTAssertTrue(capacity.waitForExistence(timeout: 10))
-    XCTAssertTrue(capacity.label.contains("95 rows · 389120 B"), capacity.label)
+    XCTAssertTrue(capacity.label.contains("Story limit · 95 rows"), capacity.label)
     if !sample.isHittable { app.swipeUp() }
     sample.tap()
     let story = app.staticTexts["story"]
@@ -538,8 +538,7 @@ extension PlaygroundUITests {
     if !stats.exists { app.swipeUp() }
     XCTAssertTrue(stats.waitForExistence(timeout: 5))
     XCTAssertTrue(stats.label.contains("Prefill run"))
-    XCTAssertTrue(stats.label.contains("KV estimate · 35 rows · 143360 B"), stats.label)
-    XCTAssertTrue(stats.label.contains("Returned KV · 143360 B"), stats.label)
+    XCTAssertTrue(stats.label.contains("Retained KV · 35 rows · 143360 B"), stats.label)
     XCTAssertTrue(stats.label.contains("Token gap median"))
     if !app.buttons["Delete from Models"].isHittable { app.swipeUp() }
     app.buttons["Delete from Models"].tap()

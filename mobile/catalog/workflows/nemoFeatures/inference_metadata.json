@@ -10,7 +10,7 @@
         "audio_signal": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 80, "frames"]}, "role": "tensor", "stage": "pre_adapter"},
         "length": {"family": {"kind": "materialized"}, "contract": {"dtype": "int64", "shape": [1]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"nemoFeatures": {"implementation": {"kind": "onnx", "artifact": "nemo_features.onnx.textproto"}}},
+      "components": {"nemoFeatures": {"implementation": {"kind": "onnx", "artifact": "model.onnx.textproto"}}},
       "steps": [
         {
           "kind": "invoke",

@@ -1013,10 +1013,8 @@ struct Models: View {
         .id(entry.id)
     }
     if let stories = Stories.pins, entry.source == stories.model.url {
-      if let declaration {
-        Text(Stories.cacheEstimate(declaration.signature, from: 0, to: Stories.maxRows))
-          .font(.footnote).accessibilityIdentifier("storyCapacity")
-      }
+      Text("Story limit · \(Stories.maxRows) rows")
+        .font(.footnote).accessibilityIdentifier("storyCapacity")
       StoryLab(stories: stories, root: entry.id, admission: admission, start: { useModel(entry, $0) }, prompt: $storyPrompt)
     }
     Section("On this device") {

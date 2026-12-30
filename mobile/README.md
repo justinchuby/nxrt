@@ -17,6 +17,42 @@ history explicitly. The [native guide](native/README.md#explicit-state)
 covers shared owners, immutable versions and retries. The Playground
 tensor editor still handles ordinary tensor graphs only.
 
+## Run a workflow
+
+The optional GenAI distribution exposes `Workflow` in Swift and Kotlin.
+The Rust engine loads a directory containing inference metadata and local
+artifacts, or a managed `.nxrtpackage`. Application code uses logical input
+and output names. The same API works after graph ports are renamed in metadata.
+
+```swift
+import NXRTGenAI
+let model = try await Workflow.load(directory)
+do {
+  let outputs = try await model.run(["image": image], outputs: ["scores"])
+  await model.close()
+  return outputs["scores"]
+} catch {
+  await model.close()
+  throw error
+}
+```
+
+```kotlin
+import ai.nxrt.Workflow
+val scores = Workflow.open(directory.absolutePath).use { model ->
+    model.run(mapOf("image" to image), listOf("scores")).getValue("scores")
+}
+```
+
+Keep the directory immutable until close. Kotlin calls must stay on one
+worker thread. Swift serializes calls on a private worker. Ordinary directories
+use the native interpreter, including graphs with private random operators.
+Selecting an entrypoint or supplying a positive slot capacity requests managed
+execution. Archives use the managed loader too. Use `reset()` between independent
+sequences and after an execution error. The optional `feedback` setting for
+[explicit tensor caches](catalog/README.md#what-controls-execution) defaults
+to off. Use the generation API for packaged text generation.
+
 ## Platform coverage
 
 Use the [Swift](apple/README.md) or [Kotlin](android/README.md) guide to
@@ -35,7 +71,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | Workstream | Reproduce locally | Merged changes | Remaining checks |
 | --- | --- | --- | --- |
 | [Packaging #6382](https://github.com/justinchuby/nxrt/issues/6382) | SwiftPM XCFramework and Maven AAR. Check [module inventories](#offline-sdk-inventory) and [independent consumers](#standalone-sdk-startup). | [#6574](https://github.com/justinchuby/nxrt/pull/6574) · [#6576](https://github.com/justinchuby/nxrt/pull/6576) · [#6652](https://github.com/justinchuby/nxrt/pull/6652) | Verify published artifacts from clean apps and measure release builds on physical devices. |
-| [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Run [cross-format KV handoff](#cross-format-kv-handoff) and [generation cancellation](#playground-resource-policy) with independent consumers. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend declared workflows beyond packaged text and default graphs. Verify long-running cancellation and close under device pressure. |
+| [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Run [cross-format KV handoff](#cross-format-kv-handoff) and [generation cancellation](#playground-resource-policy) with independent consumers. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Qualify [named tensor workflows](#run-a-workflow) across target devices. Verify long-running cancellation and close under device pressure. |
 | [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Check [Hub pins and sidecars](#search-and-browse), [interrupted transfers](#test-interruption-during-a-live-download), offline reopen and failed updates. | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6666](https://github.com/justinchuby/nxrt/pull/6666) · [#6669](https://github.com/justinchuby/nxrt/pull/6669) | Verify [HubAccess](#authenticated-hub-access) with real gated accounts and server-side revocation. On phones test process loss and space reclamation after the last lease. |
 | [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Extend [dense KV growth](#compare-context-lengths) to provider-reported opaque state, shared backing and transfer overlap. Extend [local comparison history](#local-comparison-history) to accelerators with reliable driver and option identities. Calibrate peak estimates on devices. |
 | [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) for generic inputs, TinyStories, live camera and [streaming speech](#streaming-speech-checks). | [#6634](https://github.com/justinchuby/nxrt/pull/6634) · [#6671](https://github.com/justinchuby/nxrt/pull/6671) · [#6675](https://github.com/justinchuby/nxrt/pull/6675) · [#6676](https://github.com/justinchuby/nxrt/pull/6676) · [#6679](https://github.com/justinchuby/nxrt/pull/6679) | Verify VoiceOver and TalkBack navigation across all screens after [automated checks](#device-ui-checks). Qualify real camera and microphone capture and permission flows on hardware. |
@@ -1478,15 +1514,10 @@ A decrease gives a negative delta. If either total is unknown, the delta
 is unavailable. The SDK makes no assumptions about axis order, layer count,
 weight precision or the physical layout of opaque state.
 
-In Playground, **Inspect model** on [TinyStories](catalog/tiny.json) shows
-the largest logical KV payload for the demo. The first forward consumes up
-to 64 prompt tokens and predicts one token. Up to 31 more forwards yield
-95 cached rows. The pinned graph uses 16 Float32 feeds with 16 heads and
-four values per head, or 4,096 bytes per row at batch one. Its quantized
-weights do not determine cache precision. After generation compare the
-estimated payload at the final processed length with the bytes of the
-returned KV tensors. Neither includes logits, workspace or overlapping
-old and new buffers. The report cannot certify that a device has enough RAM.
+Playground shows the [TinyStories](catalog/tiny.json) limit of 95 cached
+rows from the prompt and generation budgets. After generation, Rust reports
+the actual retained feedback payload. This excludes logits, workspace and
+overlapping old and new buffers.
 
 ## Choose execution placement
 

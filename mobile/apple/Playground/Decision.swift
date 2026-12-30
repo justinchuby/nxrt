@@ -50,11 +50,11 @@ struct Decision: Sendable {
     }
     try Task.checkCancellation()
     var rows: [[Double]] = []
-    let session = try await Session.load(model.open(in: root), maxLoadBytes: 32_000_000, admission: admission)
+    let session = try await Stage.load("mnli", model.open(in: root), maxLoadBytes: 32_000_000, admission: admission)
     do {
       for pair in pairs {
         try Task.checkCancellation()
-        let outputs = try await Catalog.mnli.run(session, pair)
+        let outputs = try await session.run(pair, outputs: ["logits"])
         guard let output = outputs["logits"], output.shape == [1, 3], let row = try? output.floats(),
               row.count == 3, row.allSatisfy(\.isFinite) else {
           throw LabError("Expected three finite MobileBERT logits. Reinstall the catalog model.")

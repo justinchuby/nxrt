@@ -13,24 +13,29 @@ and stop IDs. Both apps consume the same declarations. Changes to a physical
 port name belong in the corresponding Invoke step.
 
 ```text
-signed workflow → validate_metadata → catalog_bindings.py → Swift / Kotlin bindings
-verified local graph + application tensors → CatalogCall → Session → checked emissions
+verified local ONNX + bundled inference_metadata.json
+    → Workflow (Swift / Kotlin) → nxrt_workflow.h → Rust Engine.run_pipeline
+    → named application tensors
 ```
 
-This is a build-time subset for pinned examples. Each stage accepts application
-tensors, invokes one ONNX component and emits materialized results. The app can
-request a subset of those results. Within a call each symbolic dimension has
-one value. Across calls, the same logical input and output key identifies
-feedback in these examples. Fixed state starts with zeros and variable history
-starts empty. Never infer a cache pair from graph spelling or output order.
-The catalog compiler rejects other programs. It does not load arbitrary
-downloaded metadata. Use the managed workflow SDK for packaged generation.
+The GenAI distribution includes the optional workflow ABI. Each Playground
+stage assembles a private directory with the signed document and a verified
+graph under `model.onnx` or `model.onnx.textproto`. External data keeps the
+filename referenced by the graph. Hard links avoid copying weights where
+available. Closing the stage releases the worker and removes the directory.
 
-The examples still own prompt construction, sampling loops, media handling
-and presentation. In particular the community Nano Q4 graphs have tensor
-caches. They are distinct from the opaque-state checkpoint importer.
-The generic Lab intentionally allows direct input and output selection for
-an arbitrary ONNX graph.
+Rust interprets Invoke and Emit, binds ports and runs the selected workflow.
+Swift and Kotlin supply logical names and request the outputs they consume.
+They do not parse workflow JSON. Change a graph port in one document and
+rebuild the app to ship the resource.
+
+TinyStories, Starling encoder and Nano decoder explicitly enable tensor
+feedback. A matching application input and logical output identifies a carry.
+Fixed dimensions start with zeros, symbolic history starts empty. Only the
+requested results cross the ABI. Reset starts a fresh utterance. Ordinary
+workflows default to no implicit feedback. The apps still own interaction,
+media capture, token selection, prompt construction and rendering.
+The generic Lab intentionally offers direct ONNX tensor inspection.
 
 | Demo | Declared stages |
 | --- | --- |
@@ -38,20 +43,17 @@ an arbitrary ONNX graph.
 | Tickets, speech synthesis, story completion | mnli, mms, tiny |
 | Speech recognition | nemoFeatures → nemo, nanoFeatures → nanoEncoder → nanoDecoder, starlingFeatures → starlingEncoder + starlingDecoder → starlingJoiner |
 
-Run these from the repository root after editing a declaration. Omit
-`--check` to regenerate both targets.
+Validate the documents from the repository root after editing a declaration.
 
 ```sh
 cargo run --locked -p nxrt-metadata --bin validate_metadata -- --metadata-only mobile/catalog/workflows/*
-python3 mobile/catalog_bindings.py --check
-python3 mobile/test_catalog_bindings.py
 ```
 
 For offline host qualification, populate a directory per stage with the pinned
-graph at its declared relative path, including external data. Put bundled
+graph directly inside it, including any sibling external data. Put bundled
 preprocessing graphs in their stage directories too. Run
 `NXRT_CATALOG_ROOT=/absolute/path swift test --filter CatalogTests` from
-`mobile/apple` with the SDK staged. This exercises real graphs on synthetic
+`mobile/apple` with the GenAI SDK staged. This exercises real graphs on synthetic
 inputs and checks second-call feedback. It does not measure output quality.
 
 Both apps bundle the following unmodified files for the MobileNetV2 example.
@@ -158,7 +160,7 @@ ends the run with an error.
 
 [Starling.swift](../apple/Playground/Starling.swift) and
 [Starling.kt](../android/playground/src/main/kotlin/ai/nxrt/playground/Starling.kt)
-keep four NXRT sessions open per stream. At 16 kHz the [feature graph](starling_features.py)
+keep four workflow handles open per stream. At 16 kHz the [feature graph](starling_features.py)
 reads 7,440 samples and advances 5,120 per step. The 320 ms hop is not an
 end-to-end latency claim. The encoder carries 116 cache tensors between calls.
 The greedy transducer reuses the decoder prediction until a token is emitted.
@@ -214,17 +216,17 @@ the five reference words in order. See [credits and licenses](Speech-Credits.txt
 
 The [pinned TinyStories revision](https://huggingface.co/onnx-community/TinyStories-1M-ONNX/tree/b873615e9ceb8f2cdb6c14a90641c99052fa4a7f)
 has no license specified in its card metadata. Review the terms before use.
-The apps bundle only the two descriptors. An explicit download stages the
+The apps bundle two download descriptors and a workflow document. An explicit download stages the
 quantized ONNX graph and tokenizer together. Both files must pass size and
 SHA-256 checks before publication and are rechecked before each generation.
 
-This recipe uses the model's explicit past/present tensor ports. Start with
-empty key and value tensors, feed the full prompt once, then pass the previous
-outputs and only the newest token. Greedy decoding stops at EOS (50256) or
+Rust initializes empty past/present tensor feedback. The app sends the full
+prompt once and then only the newest token with its mask and position. Greedy decoding stops at EOS (50256) or
 32 new tokens. Prompts are limited to 1024 UTF-8 bytes and 64 tokens.
 The session and cache live for one request. The UI tests expect “Once upon a
-time” to continue with “, there was a little girl”. This small CPU example
-copies tensor state through the SDK on each step and makes no zero-copy claim.
+time” to continue with “, there was a little girl”. Rust keeps the feedback tensors between calls.
+Only logits and small scalar diagnostics return to the app. Internal copies
+still depend on the execution provider.
 
 ## Foreground segmentation
 

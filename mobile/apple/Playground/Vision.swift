@@ -78,18 +78,18 @@ struct Photo: Transferable {
     return photo
   }
 
-  static func normalizer(_ admission: HostAdmission) async throws -> Session {
-    guard let graph = Bundle.main.url(forResource: Catalog.normalize.artifact, withExtension: nil) else {
+  static func normalizer(_ admission: HostAdmission) async throws -> Stage {
+    guard let graph = Bundle.main.url(forResource: "mobilenet_input.onnx.textproto", withExtension: nil) else {
       throw LabError("Missing MobileNet preprocessing graph. Reinstall Playground.")
     }
-    return try await Session.load(graph, admission: admission)
+    return try await Stage.load("normalize", graph, admission: admission)
   }
 
   func normalized(admission: HostAdmission) async throws -> Tensor {
     let prepare = try await Self.normalizer(admission)
     let inputs: [String: Tensor]
     do {
-      inputs = try await Catalog.normalize.run(prepare, ["rgb": rgb])
+      inputs = try await prepare.run(["rgb": rgb], outputs: ["input"])
     } catch {
       await prepare.close()
       throw error
@@ -108,7 +108,7 @@ struct Photo: Transferable {
     let labels = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
     let prepare = try await normalizer(admission)
     do {
-      let model = try await Session.load(pin.open(in: root), maxLoadBytes: 16_000_000, admission: admission)
+      let model = try await Stage.load("mobilenet", pin.open(in: root), maxLoadBytes: 16_000_000, admission: admission)
       do {
         try await run(Classifier(prepare: prepare, model: model, labels: labels))
       } catch {
@@ -125,15 +125,15 @@ struct Photo: Transferable {
 }
 
 struct Classifier: Sendable {
-  let prepare: Session
-  let model: Session
+  let prepare: Stage
+  let model: Stage
   let labels: [Substring]
 
   func classify(_ photo: Photo) async throws -> Photo.Prediction {
     try Task.checkCancellation()
-    let inputs = try await Catalog.normalize.run(prepare, ["rgb": photo.rgb])
+    let inputs = try await prepare.run(["rgb": photo.rgb], outputs: ["input"])
     try Task.checkCancellation()
-    let output = try await Catalog.mobilenet.run(model, inputs)
+    let output = try await model.run(inputs, outputs: ["output"])
     guard let scores = try output["output"]?.floats(), scores.count == 1000, labels.count == scores.count,
           scores.allSatisfy(\.isFinite), let best = scores.max() else { throw PhotoError.scores }
     let weights = scores.map { exp(Double($0) - Double(best)) }
@@ -292,10 +292,10 @@ private struct SegmentPhoto: Transferable {
         input[c * count + i] = (Float(pixels[3 * i + c]) / peak - mean[c]) / std[c]
       }
     }
-    let model = try await Session.load(pin.open(in: root), maxLoadBytes: 5_000_000, admission: admission)
+    let model = try await Stage.load("u2netp", pin.open(in: root), maxLoadBytes: 5_000_000, admission: admission)
     let outputs: [String: Tensor]
     do {
-      outputs = try await Catalog.u2netp.run(model, ["image": Tensor(input, shape: [1, 3, 320, 320])])
+      outputs = try await model.run(["image": Tensor(input, shape: [1, 3, 320, 320])], outputs: ["mask"])
     } catch {
       await model.close()
       throw error
@@ -414,10 +414,10 @@ struct KolamLab: View {
       return Double(state) / 2147483647
     }
     let z = (0..<100).map { _ in Float(sqrt(-2 * log(uniform())) * cos(2 * Double.pi * uniform())) }
-    let model = try await Session.load(pin.open(in: root), maxLoadBytes: 3_000_000, admission: admission)
+    let model = try await Stage.load("kolam", pin.open(in: root), maxLoadBytes: 3_000_000, admission: admission)
     let outputs: [String: Tensor]
     do {
-      outputs = try await Catalog.kolam.run(model, ["noise": Tensor(z, shape: [1, 100])])
+      outputs = try await model.run(["noise": Tensor(z, shape: [1, 100])], outputs: ["picture"])
     } catch {
       await model.close()
       throw error

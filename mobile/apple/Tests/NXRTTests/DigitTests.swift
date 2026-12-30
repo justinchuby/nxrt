@@ -25,6 +25,7 @@ private func descriptor() throws -> DigitModel {
   #expect(throws: (any Error).self) { try model.checkLocal(in: dir) }
 }
 
+#if NXRT_WORKFLOW
 @Test(.enabled(if: ProcessInfo.processInfo.environment["NXRT_MNIST_MODEL"] != nil))
 func classifyStroke() async throws {
   let path = try #require(ProcessInfo.processInfo.environment["NXRT_MNIST_MODEL"])
@@ -66,10 +67,11 @@ func classifyStroke() async throws {
     for x in 13...15 { pixels[28 * y + x] = 1 }
   }
   let offline = try descriptor()
-  #expect(try await offline.classify(pixels, in: dir) == 1)
+  #expect(try await offline.classify(pixels, in: dir, metadataRoot: workflowDocuments) == 1)
   try FileManager.default.removeItem(at: offline.file(in: dir))
   #expect(throws: (any Error).self) { try offline.checkLocal(in: dir) }
 }
+#endif
 
 @Test func diskEstimateUsesCurrentGrant() throws {
   let pin = try descriptor().artifact

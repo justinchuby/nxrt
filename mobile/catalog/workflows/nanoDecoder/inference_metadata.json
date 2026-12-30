@@ -43,7 +43,7 @@
         "cache14": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 8, "present_encoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
         "cache15": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 8, "present_encoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"nanoDecoder": {"implementation": {"kind": "onnx", "artifact": "onnx/decoder_model_merged_q4.onnx"}}},
+      "components": {"nanoDecoder": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",

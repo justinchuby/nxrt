@@ -10,7 +10,7 @@
       "outputs": {
         "logit": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16000]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"starlingJoiner": {"implementation": {"kind": "onnx", "artifact": "joiner-epoch-75-avg-11-chunk-16-left-128.int8.onnx"}}},
+      "components": {"starlingJoiner": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",

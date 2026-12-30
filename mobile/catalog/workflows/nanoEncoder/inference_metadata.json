@@ -11,7 +11,7 @@
         "word_timestamp_logits": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": ["LogSoftmaxword_timestamp_logits_dim_0", "encoder_sequence_length", 14965]}, "role": "tensor", "stage": "pre_adapter"},
         "word_boundary_logits": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": ["Transposeword_boundary_logits_dim_0", "frames", 2]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"nanoEncoder": {"implementation": {"kind": "onnx", "artifact": "onnx/encoder_model_q4.onnx"}}},
+      "components": {"nanoEncoder": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",

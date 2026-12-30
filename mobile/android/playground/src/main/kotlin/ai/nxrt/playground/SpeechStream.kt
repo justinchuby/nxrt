@@ -2,7 +2,6 @@ package ai.nxrt.playground
 
 import ai.nxrt.HostAdmission
 import ai.nxrt.HubArtifact
-import ai.nxrt.Session
 import ai.nxrt.Tensor
 import android.Manifest
 import android.content.Context
@@ -90,13 +89,13 @@ private suspend fun Context.sampleStream(finish: Deferred<Unit>): Flow<SpeechWin
 internal suspend fun Context.streamSpeech(pin: HubArtifact, root: File, host: HostAdmission, sample: Boolean,
                                           finish: Deferred<Unit>, ready: () -> Unit,
                                           update: (String, Int, Boolean) -> Unit) {
-    // Kotlin Session requires open, run and close on the same worker.
+    // Kotlin Stage requires open, run and close on the same worker.
     Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
         withContext(worker) {
             val path = pin.open(root)
             val tokens = speechTokens()
             withFeatures(host) { features ->
-                Session.open(path.absolutePath, maxLoadBytes = 30_000_000, admission = host).use { recognizer ->
+                Stage.open("nemo", path.absolutePath, maxLoadBytes = 30_000_000, admission = host).use { recognizer ->
                     ensureActive()
                     val source = if (sample) {
                         val audio = sampleStream(finish)
@@ -107,9 +106,9 @@ internal suspend fun Context.streamSpeech(pin: HubArtifact, root: File, host: Ho
                         ensureActive()
                         val count = window.samples.size
                         val pcm = Tensor.floats(longArrayOf(1, count.toLong()), window.samples)
-                        val inputs = Catalog.nemoFeatures.run(features, mapOf("pcm" to pcm))
+                        val inputs = features.run(mapOf("pcm" to pcm), listOf("audio_signal", "length"))
                         ensureActive()
-                        val logits = Catalog.nemo.run(recognizer, inputs).getValue("logprobs")
+                        val logits = recognizer.run(inputs, listOf("logprobs")).getValue("logprobs")
                         val text = decodeSpeech(logits, tokens)
                         withContext(Dispatchers.Main.immediate) { update(text, count, window.final) }
                     }

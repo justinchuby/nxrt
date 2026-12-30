@@ -34,12 +34,13 @@ public struct DigitModel: Decodable, Sendable {
     _ = try artifact.open(in: directory)
   }
 
-  public func classify(_ pixels: [Float], in directory: URL, admission: HostAdmission? = nil) async throws -> Int {
+  #if NXRT_WORKFLOW
+  public func classify(_ pixels: [Float], in directory: URL, admission: HostAdmission? = nil, metadataRoot: URL? = nil) async throws -> Int {
     try checkLocal(in: directory)
-    let session = try await Session.load(file(in: directory), admission: admission)
+    let session = try await Stage.load("mnist", file(in: directory), admission: admission, metadataRoot: metadataRoot)
     let result: [String: Tensor]
     do {
-      result = try await Catalog.mnist.run(session, ["image": Tensor(pixels, shape: [1, 1, 28, 28])])
+      result = try await session.run(["image": Tensor(pixels, shape: [1, 1, 28, 28])], outputs: ["scores"])
     } catch {
       await session.close()
       throw error
@@ -55,6 +56,7 @@ public struct DigitModel: Decodable, Sendable {
     }
     return best
   }
+  #endif
 }
 
 private struct Failure: LocalizedError {

@@ -9,7 +9,7 @@
       "outputs": {
         "x": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 45, 80]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"starlingFeatures": {"implementation": {"kind": "onnx", "artifact": "starling_features.onnx.textproto"}}},
+      "components": {"starlingFeatures": {"implementation": {"kind": "onnx", "artifact": "model.onnx.textproto"}}},
       "steps": [
         {
           "kind": "invoke",

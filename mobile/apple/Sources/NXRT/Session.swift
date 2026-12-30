@@ -234,7 +234,7 @@ package final class Worker: @unchecked Sendable {
     }
   }
 
-  func perform<T: Sendable>(_ operation: @escaping @Sendable (OpaquePointer) throws -> T) async throws -> T {
+  package func perform<T: Sendable>(_ operation: @escaping @Sendable (OpaquePointer) throws -> T) async throws -> T {
     try Task.checkCancellation()
     let result = try await withCheckedThrowingContinuation {
       (reply: CheckedContinuation<T, Error>) in

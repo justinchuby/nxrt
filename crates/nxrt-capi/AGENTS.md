@@ -12,7 +12,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - GenAI product policies (tokenization, chat templates, KV scheduling, HTTP serving), operator kernel implementations, or the ORT `OrtGetApiBase` C vtable.
 
 ## Dependency boundary
-- Runtime surface; production dependencies flow downward to `nxrt-session`, `nxrt-loader`, `nxrt-ir`, and optional `nxrt-hub` and `tokenizers`. Must not depend on `onnx-genai-*`.
+- Runtime surface; production dependencies flow downward to `nxrt-session`, `nxrt-loader`, `nxrt-ir`, and optional `nxrt-engine` (workflow handles), `nxrt-hub` and `tokenizers`. Must not depend on `onnx-genai-*`.
 
 ## Generated C ABI
 - Edit the Rust exports and their safety docs. Run `python3 scripts/generate_capi.py` and commit all generated headers. Never maintain signatures by hand. See [Native SDK](../../mobile/native/README.md) for setup and binary verification.

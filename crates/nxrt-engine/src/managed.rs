@@ -22,13 +22,13 @@ use std::{
     num::NonZeroUsize,
     sync::Arc,
 };
-pub(crate) use workflow::{ManagedBackend, ManagedFork};
 pub use workflow::{
-    ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
+    HostWorkflow, ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     ManagedWorkerFactory, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,
     ProvisionalTensor, SlotScope, WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff,
     WorkflowMoveError, WorkflowPlacement, WorkflowSlotPin,
 };
+pub(crate) use workflow::{ManagedBackend, ManagedFork};
 
 /// Logical payloads for one source group of opaque slots. Each slot counts
 /// once even if two values alias storage. No tensor carries or retained outputs.

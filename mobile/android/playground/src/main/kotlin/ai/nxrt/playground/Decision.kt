@@ -2,7 +2,6 @@ package ai.nxrt.playground
 
 import ai.nxrt.HostAdmission
 import ai.nxrt.HubArtifact
-import ai.nxrt.Session
 import ai.nxrt.Tensor
 import ai.nxrt.Tokenizer
 import android.content.Context
@@ -50,10 +49,10 @@ internal class Decision(context: Context) {
                         "token_type_ids" to ids(LongArray(first.size) + LongArray(second.size) { 1L }))
                 }
                 ensureActive()
-                val rows = Session.open(model.open(root).absolutePath, maxLoadBytes = 32_000_000, admission = host).use { session ->
+                val rows = Stage.open("mnli", model.open(root).absolutePath, maxLoadBytes = 32_000_000, admission = host).use { session ->
                     pairs.map { inputs ->
                         ensureActive()
-                        val output = Catalog.mnli.run(session, inputs).getValue("logits")
+                        val output = session.run(inputs, listOf("logits")).getValue("logits")
                         val row = output.toFloatArray()
                         require(output.shape.contentEquals(longArrayOf(1, 3)) && row.size == 3 && row.all { it.isFinite() }) {
                             "Expected three finite MobileBERT logits. Reinstall the catalog model."

@@ -46,10 +46,10 @@ struct Synthesis: Sendable {
       "attention_mask": Tensor(int64: Array(repeating: 1, count: ids.count), shape: shape),
     ]
     try Task.checkCancellation()
-    let session = try await Session.load(model.open(in: root), maxLoadBytes: 128_000_000, admission: admission)
+    let session = try await Stage.load("mms", model.open(in: root), maxLoadBytes: 128_000_000, admission: admission)
     let outputs: [String: Tensor]
     do {
-      outputs = try await Catalog.mms.run(session, inputs)
+      outputs = try await session.run(inputs, outputs: ["waveform"])
     } catch {
       await session.close()
       throw error

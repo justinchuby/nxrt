@@ -22,7 +22,7 @@ while (( $# )); do
     shift
 done
 if [[ $features == genai ]]; then
-    cp crates/nxrt-genai-capi/include/onnx_genai.h "$work/Headers/"
+    cp crates/nxrt-capi/include/nxrt_workflow.h crates/nxrt-genai-capi/include/onnx_genai.h "$work/Headers/"
 fi
 {
     echo "module CNXRT {"

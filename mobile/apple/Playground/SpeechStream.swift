@@ -193,10 +193,10 @@ enum SpeechStream {
                   ready: @escaping Ready, update: @escaping Update) async throws {
     let path = try pin.open(in: root)
     let tokens = try Speech.tokens()
-    let features = try await Session.load(Speech.resource(Catalog.nemoFeatures.artifact),
+    let features = try await Stage.load("nemoFeatures", Speech.resource("nemo_features.onnx.textproto"),
                                           maxLoadBytes: 30_000_000, admission: admission)
     do {
-      let recognizer = try await Session.load(path, maxLoadBytes: 30_000_000, admission: admission)
+      let recognizer = try await Stage.load("nemo", path, maxLoadBytes: 30_000_000, admission: admission)
       do {
         try await withThrowingTaskGroup(of: Void.self) { group in
           let (windows, writer) = Windows.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -207,9 +207,9 @@ enum SpeechStream {
           for try await window in windows {
             try Task.checkCancellation()
             let signal = try window.waveform()
-            let inputs = try await Catalog.nemoFeatures.run(features, ["pcm": signal])
+            let inputs = try await features.run(["pcm": signal], outputs: ["audio_signal", "length"])
             try Task.checkCancellation()
-            let result = try await Catalog.nemo.run(recognizer, inputs)
+            let result = try await recognizer.run(inputs, outputs: ["logprobs"])
             let text = try Speech.decode(result, tokens: tokens)
             try Task.checkCancellation()
             await update(text, Int(signal.shape[1]), window.final)

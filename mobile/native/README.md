@@ -189,7 +189,7 @@ last API call using that handle. Releasing a reference leaves the limit intact.
 
 `nxrt-mobile-capi` links the selected ABI owners into one static library.
 The `sdk` feature selects package reading, Hub and Text. The `genai` feature
-adds the engine and its generated `onnx_genai.h` exports. Build systems check
+adds the engine, `onnx_genai.h` and the [named tensor workflow ABI](../../crates/nxrt-capi/include/nxrt_workflow.h). Build systems check
 the selected headers against the per-architecture archive before packaging.
 Archive byte counts include unused object code. Measure installed app size
 after linking and dead stripping.
