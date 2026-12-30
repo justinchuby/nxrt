@@ -272,12 +272,61 @@ Neither it nor the row selection shortens an append. For different append
 lengths, group compatible lanes or invoke separately. Keep the original
 state until the call succeeds and you choose to adopt the successors.
 
-This is the explicit graph API. The packaged decoder workflow currently
-binds a shared rank-one index input. The [two-lane example](../crates/onnx-transformers-importer/tests/support/dense_history.rs)
+The generation workflow binds a shared rank-one index input. A
+[packaged tensor workflow](#start-a-packaged-decoder-with-a-symbolic-batch)
+can also bind per-lane indices. The [two-lane example](../crates/onnx-transformers-importer/tests/support/dense_history.rs)
 builds a local checkpoint and checks each layer against full-prefix replay.
 
 ```sh
 bazelisk test //:onnx-transformers-importer-test-llama_native --test_arg=selected_logits_preserve_every_append
+```
+
+## Start a packaged decoder with a symbolic batch
+
+Use one ONNX component and a tensor workflow for callers that supply token
+segments directly. Declare a `KVCache` slot per layer with initializer
+`required`. Bind its input to `past.i` and its successor to `present.i`.
+Group the slots so the next call sees one committed history. The same
+`invoke` step handles a prompt, a token or another chunk.
+
+When batch is the only unresolved KV dimension, supply it at request
+start. The runtime checks the shared requirements of every consumer.
+No K/V tensors, physical layout or history lengths belong in the request.
+
+```rust,ignore
+use nxrt_engine::managed::ManagedWorkflow;
+use nxrt_model_io::Value;
+
+let mut program = ManagedWorkflow::open_package(path, None, options)?;
+let batch = 2.try_into()?;
+let mut state = program.start(&[
+    ("kv0", program.empty_kv("kv0", batch)?),
+    ("kv1", program.empty_kv("kv1", batch)?),
+])?;
+let inputs = [
+    ("ids".into(), Value::from_slice_i64(&[1, 3, 2, 4, 2, 6], &[2, 3])?),
+    ("positions".into(), Value::from_slice_i64(&[0, 1, 2, 0, 1, 2], &[2, 3])?),
+    ("rows".into(), Value::from_slice_i64(&[2, 1], &[2, 1])?),
+].into();
+let output = program.run_tensors(&mut state, inputs)?;
+let scores = &output["scores"]; // [2, 1, vocab]
+```
+
+Reuse the state for subsequent segments at the same batch size. Start
+a new state for a different batch. A fixed graph batch must match.
+For a fully known empty geometry, the workflow can declare `empty`
+and call `start(&[])`. If a consumer requires populated rows or other KV
+dimensions remain unknown, supply [initial K/V tensors](#run-a-workflow)
+to a required slot instead.
+
+The [complete fixture](../crates/onnx-transformers-importer/tests/support/dense_history.rs)
+builds a two-shard checkpoint, adds the workflow to the export only,
+and writes a single `.nxrtpackage` with `WeightExport::External`.
+It removes the source before opening the archive and compares both
+batch sizes against metadata-free calls.
+
+```sh
+bazelisk test //:onnx-transformers-importer-test-llama_native --test_arg=moved_decoder_package
 ```
 
 ## Read only keys or only values

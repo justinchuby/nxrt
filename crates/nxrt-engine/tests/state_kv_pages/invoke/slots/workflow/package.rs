@@ -1070,6 +1070,10 @@ fn required_initial_history_is_checked_before_the_first_turn() -> anyhow::Result
             Tensor::from_f32(&[1, 1, 1, 2], &[3., 4.])?,
         ])
     };
+    assert!(program.empty_kv("right", 1.try_into()?).is_err());
+    assert!(program.empty_kv("left", 2.try_into()?).is_err());
+    let empty = program.empty_kv("left", 1.try_into()?)?;
+    assert_eq!(empty.history()?.length, 0);
     assert!(program.initial_kv("right", pair()?).is_err());
     let mut invalid = pair()?;
     invalid[1] = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 3])?;

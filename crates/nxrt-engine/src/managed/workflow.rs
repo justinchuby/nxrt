@@ -993,6 +993,29 @@ impl ManagedWorkflow {
         self.graphs.park_fixed_feedback()
     }
 
+    /// Create a zero-length value for a required KV slot at the requested batch.
+    /// All other dimensions must follow from the consumers. Pass the result to
+    /// [Self::start] alongside any other required initial values.
+    pub fn empty_kv(&self, slot: &str, batch: NonZeroUsize) -> Result<StateValue> {
+        let input = self.required_input(slot)?;
+        let mut requirements = input.kv_requirements().with_context(|| {
+            format!("slot {slot:?} must be a KVCache to initialize with empty_kv")
+        })?;
+        if let Some(expected) = requirements.batch {
+            ensure!(
+                batch.get() == expected,
+                "slot {slot:?} requires batch {expected}, got {batch}. Supply the declared batch size"
+            );
+        }
+        requirements.batch = Some(batch.get());
+        let history = requirements.empty_history().with_context(|| format!(
+            "cannot initialize slot {slot:?} at batch {batch} from {requirements:?}. Supply a compatible K/V pair via initial_kv"
+        ))?;
+        input.empty_with(history).with_context(|| format!(
+            "cannot create empty KV for slot {slot:?} at batch {batch}. Check the configured KV owner"
+        ))
+    }
+
     /// Import a caller-provided history under the shared requirements of
     /// all graphs using this slot. No execution or publication occurs.
     pub fn initial_kv(&self, slot: &str, pair: [Tensor; 2]) -> Result<StateValue> {
