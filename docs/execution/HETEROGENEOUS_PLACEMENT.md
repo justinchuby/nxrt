@@ -1196,10 +1196,14 @@ whole-graph preparation and its existing fallback rules. Accepted compilation
 failures are not retried on another provider. A Native control-flow owner passes its placement
 policy to each body. A direct child can borrow the parent workspace only
 from the same provider instance. A split body retains its region schedule
-and independent workspaces in the shape cache. Every Native region must
-certify that it has no mutable semantic state. A mixed body still prevents
-portable capture or restore of the parent. Private compiled Host bodies
-stay with their original compiler.
+and independent workspaces in the shape cache. Stateless bodies require a
+complete empty inventory on every region. For a stateful body, each extracted
+region maps its prepared nodes back to the original operations and ordered
+results before kernel creation. A mutable node must keep its provider
+instance and state codec. All cached shapes borrow the same logical state,
+so capture and restore use the parent path even after eviction. Missing
+or ambiguous mappings and changes of state owner fail before execution.
+Private compiled Host bodies stay with their original compiler.
 
 Even with mixed placement disabled, a complete compiled Host cover can
 contain multiple regions from one provider. The session keeps their original

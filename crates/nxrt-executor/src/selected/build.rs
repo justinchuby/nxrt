@@ -816,6 +816,12 @@ pub(super) fn fixed_host_boundary(graph: &Graph, provider: &dyn ExecutionProvide
 /// only during preparation so a flat program needs no child compiler.
 pub enum RegionBoundary<'a> {
     CallerProvided,
+    /// Caller-bound ports with an existing logical child state owner.
+    ChildRegion {
+        scope: &'a NodeStateScope,
+        members: &'a [NodeId],
+        source: &'a dyn Fn(NodeId, &Graph) -> Result<NodeId>,
+    },
     KernelOwned {
         admission: RegionAdmission,
         ordered_probe: bool,
@@ -1035,7 +1041,7 @@ impl Executor {
             .map_err(SelectedBuildFailure::Build)?;
         Self::build_transaction(
             ep,
-            matches!(&boundary, RegionBoundary::CallerProvided),
+            !matches!(&boundary, RegionBoundary::KernelOwned { .. }),
             |ep, artifacts| {
                 provider_graph::prepare(
                     graph,

@@ -8,6 +8,10 @@ pub(super) struct BuiltRegion {
 }
 
 impl NativeRegionBuild {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "A child lends its state scope only for the duration of region preparation"
+    )]
     pub(super) fn compile(
         &self,
         graph: &Graph,
@@ -15,6 +19,7 @@ impl NativeRegionBuild {
         partition: &Partition,
         provider: &Arc<dyn ExecutionProvider>,
         offer: Option<&SourceRegionClaim>,
+        child: Option<&nxrt_executor::NodeStateScope>,
         host_preparation: &mut Option<nxrt_ir::graph_rewrite::PassContext>,
     ) -> Result<ControlFlow<SessionError, BuiltRegion>> {
         let extraction = match offer {
@@ -47,6 +52,16 @@ impl NativeRegionBuild {
             .or_else(|| self.fallback.clone());
         let native_body = extraction.leaf.is_some();
         let leaf = extraction.leaf.unwrap_or_else(|| provider.clone());
+        use crate::executor::RegionBoundary;
+        let source = |local, prepared: &Graph| partition.state_source(graph, local, prepared);
+        let boundary = match child {
+            Some(scope) => RegionBoundary::ChildRegion {
+                scope,
+                members: &partition.nodes,
+                source: &source,
+            },
+            None => RegionBoundary::CallerProvided,
+        };
         let executor = match crate::session_build::build_region(
             extraction.graph,
             Arc::clone(weights),
@@ -61,6 +76,7 @@ impl NativeRegionBuild {
                 shared_weights: self.shared_weights.clone(),
                 model_path: self.model_path.clone(),
             },
+            boundary,
         ) {
             Ok(executor) => executor,
             // Only an extracted caller-bound port can decline. Do not infer
@@ -153,6 +169,10 @@ pub(crate) struct RegionPlanBuilder<'a> {
 /// Compiled Device calls have already bound their initializer grants.
 pub(super) enum RegionBindings<'a> {
     Assigned,
+    Child {
+        scope: &'a nxrt_executor::NodeStateScope,
+        provisional: bool,
+    },
     Candidate {
         extracted_fallback: Option<&'a Arc<dyn ExecutionProvider>>,
     },
@@ -185,6 +205,37 @@ impl RegionPlanBuilder<'_> {
             source,
             RegionBindings::Candidate { extracted_fallback },
         )
+    }
+
+    pub(crate) fn bind_child(
+        self,
+        plan: HeterogeneousPlan,
+        graph: &Arc<Graph>,
+        scope: &nxrt_executor::NodeStateScope,
+        provisional: bool,
+    ) -> Result<Option<SessionPlan>> {
+        if !scope.child_needs_state_projection(|node| plan.node_placement.contains_key(&node))? {
+            let result = if provisional {
+                self.try_candidate(plan, graph, None)?
+            } else {
+                Some(self.build(plan, graph)?)
+            };
+            if let Some(session) = &result {
+                session.require_stateless_regions()?;
+            }
+            return Ok(result);
+        }
+        if plan
+            .legalized_graph
+            .as_ref()
+            .is_some_and(|source| !Arc::ptr_eq(source, graph))
+            || plan.partitions.iter().any(|part| !part.is_extracted())
+        {
+            return Err(SessionError::UnsupportedExecutionState {
+                reason: "mutable child state needs an unchanged source graph and extracted regions. Keep the body on its original provider".into(),
+            });
+        }
+        self.bind_native(plan, graph, RegionBindings::Child { scope, provisional })
     }
 
     fn bind_native<'g>(
@@ -224,13 +275,16 @@ impl RegionPlanBuilder<'_> {
             limits,
             shared_weights,
         } = self;
-        let provisional = matches!(bindings, RegionBindings::Candidate { .. });
+        let (child, provisional) = match &bindings {
+            RegionBindings::Child { scope, provisional } => (Some(*scope), *provisional),
+            _ => (None, matches!(bindings, RegionBindings::Candidate { .. })),
+        };
         let (extracted_fallback, device_kernels, device_scratch_bytes) = match bindings {
             RegionBindings::CompiledDevice {
                 kernels,
                 scratch_bytes,
             } => (None, kernels, scratch_bytes),
-            RegionBindings::Assigned => (None, Vec::new(), 0),
+            RegionBindings::Assigned | RegionBindings::Child { .. } => (None, Vec::new(), 0),
             RegionBindings::Candidate { extracted_fallback } => (extracted_fallback, Vec::new(), 0),
         };
         if plan
@@ -368,6 +422,7 @@ impl RegionPlanBuilder<'_> {
                 partition,
                 provider,
                 offer,
+                child,
                 &mut host_preparation,
             )? {
                 ControlFlow::Continue(region) => Ok(Some(region)),

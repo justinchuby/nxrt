@@ -800,12 +800,7 @@ pub(super) fn build_prepared(
             host_fallback,
             no_declared_fallback,
         )? {
-            ControlFlow::Break(exec) => {
-                if let Some(scope) = &environment.selected.node_state_scope {
-                    scope.mark_mixed_placement()?;
-                }
-                return Ok(exec);
-            }
+            ControlFlow::Break(exec) => return Ok(exec),
             ControlFlow::Continue(split) => split,
         }
     };
@@ -1453,6 +1448,10 @@ fn try_build(
         limits,
         shared_weights: environment.selected.shared_weights.clone(),
     };
+    if let Some(scope) = &environment.selected.node_state_scope {
+        let session = builder.bind_child(plan, graph, scope, !managed_strings)?;
+        return Ok(session.map_or_else(|| Continue(settled()), Break));
+    }
     if managed_strings {
         return builder.build(plan, graph).map(Break);
     }

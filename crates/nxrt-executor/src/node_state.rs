@@ -111,7 +111,6 @@ pub struct NodeStateScope {
     imports: HashMap<String, u64>,
     registry: Arc<NodeRunStateRegistry>,
     children: BTreeMap<(NodeId, GraphAttribute), Arc<NodeStateScope>>,
-    mixed_placement: Mutex<bool>,
 }
 
 /// Collect only actual codecs. Do not allocate a path, ID set, import
@@ -298,7 +297,6 @@ impl NodeStateScope {
             imports,
             registry,
             children,
-            mixed_placement: Mutex::new(false),
         })
     }
     pub fn registry(&self) -> &Arc<NodeRunStateRegistry> {
@@ -353,27 +351,86 @@ impl NodeStateScope {
             ),
         })
     }
-    pub fn mark_mixed_placement(&self) -> Result<()> {
-        *self.mixed_placement.lock().map_err(|_| {
-            RuntimeError::Internal(
-                "logical mixed-provider selection is poisoned; reload this session".into(),
-            )
-        })? = true;
-        Ok(())
-    }
-    pub(crate) fn ensure_inventory(&self, require_empty: bool) -> Result<()> {
-        if *self.mixed_placement.lock().map_err(|_| {
-            RuntimeError::Internal(
-                "logical mixed-provider selection is poisoned; reload this session".into(),
-            )
-        })? {
+    /// Check source coverage before compiling any regions. An empty inventory
+    /// needs no remapped registry, only a stateless check on the result.
+    pub fn child_needs_state_projection(&self, selected: impl Fn(NodeId) -> bool) -> Result<bool> {
+        self.ensure_inventory(false)?;
+        let states = self.registry.admitted()?;
+        if let Some(missing) = states.keys().find(|&&node| !selected(node)) {
             return Err(RuntimeError::UnsupportedExecutionState {
                 reason: format!(
-                    "logical graph scope {:?} executed across multiple providers; supply complete provider-state transfer participants before portable capture or restore",
-                    self.path
+                    "child placement omitted mutable node #{}. Preserve source state during selection",
+                    missing.0
                 ),
             });
         }
+        Ok(!states.is_empty())
+    }
+
+    /// Bind a prepared, extracted child region before creating any kernels.
+    /// A local ID is meaningful only after the session proves its provenance.
+    pub(crate) fn project_region(
+        &self,
+        graph: &Graph,
+        provider: &Arc<dyn ExecutionProvider>,
+        members: &[NodeId],
+        source: &dyn Fn(NodeId, &Graph) -> Result<NodeId>,
+    ) -> Result<Arc<Self>> {
+        let refusal = |reason: String| RuntimeError::UnsupportedExecutionState { reason };
+        if !graph.subgraphs().is_empty() || !self.children.is_empty() {
+            return Err(refusal("a nested body cannot be flattened into a state projection. Keep its control-flow owner intact".into()));
+        }
+        let logical = self.registry.admitted()?;
+        let mut local = Inventory::query(graph, graph.opset_imports(), provider.as_ref());
+        if let Some((node, error)) = local.failure {
+            return Err(RuntimeError::NodeExecutionStateInventory {
+                node: NodeExecutionStatePath {
+                    graphs: self.path.clone(),
+                    node,
+                },
+                source: Arc::new(error),
+            });
+        }
+        let mut remaining = members
+            .iter()
+            .filter_map(|id| logical.get(id).map(|state| (*id, state)))
+            .collect::<BTreeMap<_, _>>();
+        for (&id, codec) in &mut local.states {
+            let original = source(id, graph)?;
+            let Some(state) = remaining.remove(&original) else {
+                return Err(refusal(format!(
+                    "region node #{} has no unique logical state at #{}. Preserve mutable node identities during placement",
+                    id.0, original.0
+                )));
+            };
+            if !Arc::ptr_eq(&self.provider, provider)
+                || state.schema != codec.portable_schema()
+                || state.schema != state.codec.portable_schema()
+                || codec.as_any().type_id() != state.codec.as_any().type_id()
+            {
+                return Err(refusal(format!(
+                    "logical node #{} changed provider or state codec during extraction. Keep the original state owner",
+                    original.0
+                )));
+            }
+            *codec = state.codec.clone();
+        }
+        if let Some((node, _)) = remaining.first_key_value() {
+            return Err(refusal(format!(
+                "logical state for node #{} disappeared during region preparation. Preserve every mutable node",
+                node.0
+            )));
+        }
+        Ok(Self::build(
+            graph,
+            graph.opset_imports(),
+            provider.clone(),
+            Arc::from([]),
+            local,
+        ))
+    }
+
+    pub(crate) fn ensure_inventory(&self, require_empty: bool) -> Result<()> {
         if let Some(selected) = self
             .execution_provider
             .lock()

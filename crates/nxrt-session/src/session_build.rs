@@ -869,6 +869,7 @@ pub(super) fn build_region(
     preparation: crate::PreparationOptions,
     log_growing_symbols: bool,
     environment: BuildEnvironment,
+    boundary: RegionBoundary<'_>,
 ) -> nxrt_executor::RuntimeResult<Executor> {
     prepare_for_placement(&mut graph, environment.fallback_ep.as_ref())?;
     let options = selected_options(
@@ -878,14 +879,7 @@ pub(super) fn build_region(
         &weights,
         &environment,
     );
-    Executor::build_selected(
-        graph,
-        weights,
-        ep,
-        environment,
-        options,
-        RegionBoundary::CallerProvided,
-    )
+    Executor::build_selected(graph, weights, ep, environment, options, boundary)
 }
 
 fn selected_options(

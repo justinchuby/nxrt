@@ -1942,12 +1942,7 @@ fn assert_split_body(plan: &SessionPlan, builds: u64, runs: u64) {
     let stats = plan.control_flow_stats();
     assert_eq!(stats.subgraph_builds, builds);
     assert_eq!(stats.subgraph_runs, runs);
-    assert!(
-        plan.require_stateless_regions()
-            .unwrap_err()
-            .to_string()
-            .contains("executed across multiple providers")
-    );
+    plan.require_stateless_regions().unwrap();
 }
 
 fn split_body_plan(graph: Graph, ops: Vec<&'static str>) -> SessionPlan {
@@ -2064,4 +2059,104 @@ fn routed_loop_child_forwards_condition_and_rebinds_carried_input() {
         );
     }
     assert_split_body(&plan, 1, 3);
+}
+
+#[test]
+fn routed_child_random_state_survives_eviction_and_restore() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let rows = graph.intern_symbol("rows");
+    let [x, y] =
+        ["x", "y"].map(|name| graph.create_named_value(name, DataType::Float32, vec![rows.into()]));
+    let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
+    graph.set_inputs(vec![x, cond]);
+    graph.add_output(y);
+    let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![y]));
+    for (name, op) in [
+        ("then_branch", "RandomUniformLike"),
+        ("else_branch", "Identity"),
+    ] {
+        let mut body = Graph::new();
+        body.set_opset_import("", 29);
+        let rows = body.intern_symbol("rows");
+        let [x, mid, out] = ["x", "mid", "out"]
+            .map(|name| body.create_named_value(name, DataType::Float32, vec![rows.into()]));
+        body.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![mid]));
+        let mut node = Node::new(NodeId(0), op, vec![Some(mid)], vec![out]);
+        if op == "RandomUniformLike" {
+            node.attributes.insert("seed".into(), Attribute::Float(42.));
+        }
+        body.insert_node(node);
+        body.add_output(out);
+        graph.set_subgraph(owner, name, body);
+    }
+    let mut plan = split_body_plan(graph.clone(), vec!["If", "RandomUniformLike"]);
+    let mut reference = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let run = |plan: &mut SessionPlan, n| {
+        let x = Tensor::from_f32(&[n], &vec![1.; n]).unwrap();
+        plan.run(&[("x", &x), ("cond", &condition)])
+            .unwrap()
+            .remove(0)
+    };
+    let save = |plan: &mut SessionPlan| {
+        let mut payload = Vec::new();
+        plan.visit_node_execution_states(&mut |path, state| {
+            assert_eq!(path.node, NodeId(1));
+            assert!(path.to_string().contains("then_branch"));
+            assert!(payload.is_empty());
+            payload.resize(state.portable_len(), 0);
+            state.write_portable(&mut payload)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!payload.is_empty());
+        payload
+    };
+    let initial = save(&mut plan);
+    let first = run(&mut plan, 2);
+    assert_eq!(first.as_bytes(), run(&mut reference.exec, 2).as_bytes());
+    let checkpoint = save(&mut plan);
+    assert_ne!(initial, checkpoint);
+    plan.visit_initial_node_execution_states(&mut |_, state| {
+        let mut payload = vec![0; state.portable_len()];
+        state.write_portable(&mut payload)?;
+        assert_eq!(payload, initial);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(save(&mut plan), checkpoint);
+    let mut expected = Vec::new();
+    for n in [3, 4, 5, 6, 2] {
+        let value = run(&mut plan, n);
+        assert_eq!(value.as_bytes(), run(&mut reference.exec, n).as_bytes());
+        expected.push(value);
+    }
+    assert_eq!(plan.control_flow_stats().subgraph_builds, 6);
+    plan.visit_node_execution_states(&mut |_, state| {
+        state.restore_portable(&checkpoint)?;
+        Ok(())
+    })
+    .unwrap();
+    for value in expected {
+        assert_eq!(run(&mut plan, value.shape[0]).as_bytes(), value.as_bytes());
+    }
+
+    // Moving the stream itself to the fallback provider needs a transfer contract.
+    let mut invalid = split_body_plan(graph, vec!["If", "Relu"]);
+    let before = save(&mut invalid);
+    for _ in 0..2 {
+        let x = Tensor::from_f32(&[2], &[1.; 2]).unwrap();
+        let error = invalid
+            .run(&[("x", &x), ("cond", &condition)])
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("changed provider or state codec"),
+            "{error}"
+        );
+        assert_eq!(save(&mut invalid), before);
+    }
 }
