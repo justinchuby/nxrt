@@ -98,6 +98,7 @@ use nxrt_loader::{
     bind_graph_keyed_weights,
 };
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+pub use nxrt_mobius::models::dense::{DenseHistoryOptions, LogitsRows};
 use nxrt_mobius::{
     builder::{Limits, Parameter},
     component::{ComponentArtifact, LinearWeights, TensorBinding},
@@ -677,6 +678,7 @@ pub struct ImportedDenseHistory {
 }
 
 /// Import an append-order decoder with opaque past.i and present.i.
+/// Use [DenseHistoryOptions] to request logits rows and optional full hidden states.
 /// Name an optional INT64 [batch,total_tokens] padding feed to restrict
 /// visible keys across the entire history. Omit it for unpadded calls.
 /// The graph carries per-layer causal bounds, windows and chronological key bias. For other attention
@@ -686,14 +688,14 @@ pub fn import_dense_with_history_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
     resolvers: Option<&ArchitectureResolvers>,
-    attention_mask_input: Option<&str>,
+    ports: DenseHistoryOptions<'_>,
 ) -> Result<ImportedDenseHistory> {
     let (bytes, resolve, source, task) =
         open_decoder(directory, admission.clone(), options, resolvers)?;
     let module = dense_module(resolve.dense(&bytes, &source)?, options.graph_limits)?;
     let max_sequence_length = task.effective_context(module.source_context());
     let graph = dense::CausalLMTask { options: task }
-        .build_with_history(&module, options.graph_limits, attention_mask_input)
+        .build_with_history(&module, options.graph_limits, ports)
         .context("build the native dense decoder from config.json and SafeTensors")?;
     let (component, weights) = bind_component(
         "decoder",
