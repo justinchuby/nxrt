@@ -1268,16 +1268,18 @@ Text encoding, sampling and video file encoding are outside this component.
 
 ### CogVideoX and EasyAnimate predictions
 
-Import with `JointClip { model, batch, frames, text_tokens }.import(...)`.
-Use the latent frame count and the spatial dimensions from the source
-configuration. Supply `encoder_hidden_states` [batch, text tokens, text
-width], one `timestep` per clip and `sample`. Read `noise_pred` in the
+Import with `JointClip { model, batch, frames, text_tokens, latent_size }.import(...)`.
+Use the latent frame count. Set `latent_size` to `None` for checkpoint geometry
+or `Some([height, width])` for a patch-aligned latent grid at import time.
+This keeps the training grid intact for rotary coordinates. Supply
+`encoder_hidden_states` [batch, text tokens, text width], one `timestep` per clip and `sample`. Read `noise_pred` in the
 same axis order after packaging with `into_transformer()`.
 
 * `JointVideoModel::CogVideoX` uses [batch, frames, channels, height,
   width]. Fixed sinusoidal positions require the configured maximum caption
-  length. Rotary checkpoints use the native patch grid. Temporal patch
-  strides must divide the clip length. Supply one `ofs` value per clip if
+  length. Spatial rotary patches use a centered crop of the training grid.
+  Temporal rotary patches use a prefix and cannot exceed the training
+  extent. Temporal patch strides must divide the clip length. Supply one `ofs` value per clip if
   the checkpoint has an offset embedding. Learned positions are excluded.
 * `JointVideoModel::EasyAnimate` uses [batch, channels, frames, height,
   width] with a single projected text encoder. The graph computes the
