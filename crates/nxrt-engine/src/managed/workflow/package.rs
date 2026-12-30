@@ -543,6 +543,19 @@ impl PackagePlan {
 }
 
 impl PreparedWorkflowPackage {
+    pub(crate) fn from_inspection(
+        package: nxrt_model_io::InspectedPackage,
+        entry: Option<&str>,
+        config: crate::EngineConfig,
+    ) -> Result<Self> {
+        let (assets, source) = package.select(entry)?;
+        Ok(Self {
+            assets,
+            source,
+            config,
+        })
+    }
+
     /// Resolve an exact additional workflow key or discover the default.
     /// Only implicit discovery can return None for a different source kind.
     pub fn discover(

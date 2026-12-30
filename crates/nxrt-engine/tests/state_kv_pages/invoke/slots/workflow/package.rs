@@ -168,6 +168,11 @@ fn application_runs_opaque_loop_from_directory_and_archive() -> anyhow::Result<(
     };
     for path in [&archive, &root] {
         let mut app = ApplicationSession::open(path, Default::default())?;
+        let mut inspected =
+            nxrt_engine::application::InspectedModel::inspect(path, Default::default())?
+                .resolve(None, None)?
+                .prepare()?;
+        assert_eq!(run(&mut inspected)?, [5.75, 8., 5.75, 8.]);
         // Zero query averages the two biased rows [5,7] and [6.5,9].
         for _ in 0..2 {
             assert_eq!(run(&mut app)?, [5.75, 8., 5.75, 8.]);
@@ -2057,5 +2062,91 @@ fn specialized_handoff_refuses_stale_stages_and_preserves_both_slots() -> anyhow
     assert_eq!(a.export()?[0].to_vec_f32(), before);
     drop((actual, base, head, writer));
     assert_eq!(pages.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn sdk_inspection_prepares_one_pinned_program_and_rejects_stale_metadata() -> anyhow::Result<()> {
+    use nxrt_engine::application::{Availability, InspectedModel};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("loop");
+    let mut doc = with_consumer(&root)?;
+    doc["model"] = json!({"max_sequence_length": 2});
+    save(&root, &doc)?;
+    let archive = tmp.path().join("pinned.nxrtpackage");
+    pack(&root, &archive)?;
+    let inspect = |path: &Path| InspectedModel::inspect(path, Default::default());
+    let pinned = inspect(&archive)?;
+    let directory = inspect(&root)?;
+    assert_eq!(
+        serde_json::to_value(pinned.descriptors())?,
+        serde_json::to_value(directory.descriptors())?
+    );
+    assert_eq!(pinned.descriptors().len(), 2);
+    assert!(
+        matches!(&pinned.descriptors()[0].availability, Availability::NeedsPreparation{io} if io.inputs.contains_key("increment"))
+    );
+    let err = inspect(&root)?.resolve(Some("next"), None).err().unwrap();
+    assert!(err.to_string().contains("requires supplied state"));
+    let err = inspect(&root)?
+        .resolve(None, Some(("nxrt.tensor", 2)))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("available entries"));
+    let selection = pinned.resolve(None, Some(("nxrt.tensor", 1)))?;
+    assert_eq!(selection.descriptor().entry, None);
+    fs::rename(&archive, tmp.path().join("old.nxrtpackage"))?;
+    fs::write(&archive, b"replacement")?;
+    assert!(selection.prepare()?.io().outputs.contains_key("average"));
+    doc["model"]["max_sequence_length"] = json!(3);
+    save(&root, &doc)?;
+    let err = directory.resolve(None, None)?.prepare().err().unwrap();
+    assert!(format!("{err:#}").contains("changed after inspection"));
+    fs::remove_file(root.join("sum.onnx"))?;
+    let selection = inspect(&root)?.resolve(None, None)?;
+    let err = selection.prepare().err().unwrap();
+    assert!(format!("{err:#}").contains("sum.onnx"));
+    Ok(())
+}
+
+#[test]
+fn sdk_inspection_requires_an_unambiguous_compatible_program() -> anyhow::Result<()> {
+    use nxrt_engine::application::InspectedModel;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("multi");
+    let mut doc = write_package(&root)?;
+    doc["model"] = json!({"max_sequence_length":2});
+    let mut additional = doc["pipeline"]["workflow"].clone();
+    additional.as_object_mut().unwrap().remove("components");
+    doc["pipeline"]["additional_workflows"] = json!({"first":additional,"second":additional});
+    save(&root, &doc)?;
+    let inspect = || InspectedModel::inspect(&root, Default::default());
+    assert_eq!(inspect()?.resolve(None, None)?.descriptor().entry, None);
+    let selected = inspect()?.resolve(Some("second"), None)?;
+    assert_eq!(selected.descriptor().entry.as_deref(), Some("second"));
+    assert!(selected.prepare()?.io().outputs.contains_key("average"));
+    for name in ["left", "right"] {
+        doc["pipeline"]["workflow"]["slot_groups"]["history"]["binding"]["slots"][name]["initializer"] =
+            json!("required");
+    }
+    save(&root, &doc)?;
+    let error = inspect()?.resolve(None, None).err().unwrap().to_string();
+    assert!(
+        error.contains("ambiguous") && error.contains("first") && error.contains("second"),
+        "{error}"
+    );
+    doc["pipeline"]["additional_workflows"]
+        .as_object_mut()
+        .unwrap()
+        .remove("first");
+    save(&root, &doc)?;
+    assert_eq!(
+        inspect()?
+            .resolve(None, None)?
+            .descriptor()
+            .entry
+            .as_deref(),
+        Some("second")
+    );
     Ok(())
 }
