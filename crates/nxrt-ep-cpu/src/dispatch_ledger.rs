@@ -514,13 +514,19 @@ mod tests {
                 {
                     if crate::kernels::simd_activations::vector_path_available() {
                         Isa::Avx2Fma
+                    } else if !cfg!(miri) {
+                        Isa::SseBaseline
                     } else {
                         Isa::Scalar
                     }
                 }
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 {
-                    Isa::Scalar
+                    if cfg!(all(target_arch = "x86", target_feature = "sse2", not(miri))) {
+                        Isa::SseBaseline
+                    } else {
+                        Isa::Scalar
+                    }
                 }
             };
             assert!(

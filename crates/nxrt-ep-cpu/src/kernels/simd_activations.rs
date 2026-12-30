@@ -17,7 +17,7 @@
 //! with no branches and no libm call.
 //!
 //! This module reproduces those approximations in safe-ish Rust over
-//! architecture intrinsics (AVX2, plus NEON for Erf and exact GELU), without
+//! architecture intrinsics (AVX2+FMA, SSE2 or NEON), without
 //! linking an external math-kernel library.
 //!
 //! # Numerical contract
@@ -81,7 +81,7 @@
 //! # ISA dependence
 //!
 //! Dispatch is by runtime feature detection and only ever *adds* a path:
-//! without an applicable AVX2+FMA or NEON path the exact scalar closure is used.
+//! baseline SSE2 and NEON use four lanes when wider vectors are unavailable.
 //! As with ORT, this means results can differ by
 //! ~1e-7 relative between an AVX2 host and a non-AVX2 host. Tests therefore
 //! assert an error bound against an `f64` reference rather than bit equality.
@@ -1205,7 +1205,31 @@ pub(crate) fn swish_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
     }
     run_chunked(input, output, |src, dst| {
         let _fp = crate::task_runtime::StandardFpModeGuard::enter();
-        eval(src, dst);
+        #[cfg(all(
+            not(miri),
+            any(
+                target_arch = "x86_64",
+                all(target_arch = "x86", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_feature = "neon")
+            )
+        ))]
+        // SAFETY: the target guarantees SSE2 or NEON. Unlike QuickGelu,
+        // ONNX Swish preserves x * sigmoid(alpha*x) even at negative infinity.
+        unsafe {
+            four::quick_gelu::<false>(src, dst, alpha)
+        }
+        #[cfg(not(all(
+            not(miri),
+            any(
+                target_arch = "x86_64",
+                all(target_arch = "x86", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_feature = "neon")
+            )
+        )))]
+        {
+            check_scalar_tail(src.len());
+            eval(src, dst);
+        }
     });
 }
 
@@ -1254,9 +1278,16 @@ where
     run_on_task_runtime(input, output, chunk, &body);
 }
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
-#[path = "simd_activations_neon.rs"]
-mod neon_erf;
+#[cfg(all(
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    ),
+    not(miri)
+))]
+#[path = "simd_activations_four.rs"]
+mod four;
 
 // ---------------------------------------------------------------------------
 // MLAS constants
@@ -1264,8 +1295,17 @@ mod neon_erf;
 
 /// `MlasTanhConstants`, `onnxruntime/core/mlas/lib/tanh.cpp`.
 ///
-/// Shared by the x86 AVX2 and ARM64 NEON implementations.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+/// Shared by the x86 SIMD and ARM64 NEON implementations.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(
+        any(
+            target_arch = "aarch64",
+            all(target_arch = "x86", target_feature = "sse2")
+        ),
+        not(miri)
+    )
+))]
 mod tanh_c {
     pub(super) const LOWER: f32 = -9.0;
     pub(super) const UPPER: f32 = 9.0;
@@ -1284,8 +1324,17 @@ mod tanh_c {
 
 /// `MlasLogisticConstants`, `onnxruntime/core/mlas/lib/logistic.cpp`.
 ///
-/// Shared by the x86 AVX2 and ARM64 NEON implementations.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+/// Shared by the x86 SIMD and ARM64 NEON implementations.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(
+        any(
+            target_arch = "aarch64",
+            all(target_arch = "x86", target_feature = "sse2")
+        ),
+        not(miri)
+    )
+))]
 mod logistic_c {
     pub(super) const LOWER: f32 = -18.0;
     pub(super) const UPPER: f32 = 18.0;
@@ -1306,7 +1355,7 @@ mod logistic_c {
 ///
 /// MLAS took the algorithm and coefficients from the "efficient faithfully
 /// rounded implementation of erff" reference cited at the top of that file.
-/// Shared by the x86 AVX2 and ARM64 NEON implementations.
+/// Shared by the x86 SIMD and ARM64 NEON implementations.
 ///
 /// The two polynomials split at `|x| = 0.921875`:
 ///
@@ -1316,7 +1365,16 @@ mod logistic_c {
 ///   `|x|` (again with the leading `1` folded into `BIG_P6_MINUS_ONE`), and
 ///   `exp` evaluated by the standard range-reduce/`2^k` scheme whose constants
 ///   follow.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(
+        any(
+            target_arch = "aarch64",
+            all(target_arch = "x86", target_feature = "sse2")
+        ),
+        not(miri)
+    )
+))]
 mod erf_c {
     /// `erf` is within half an ulp of `±1` past this, so MLAS clamps `|x|` here
     /// and lets the big-branch polynomial return exactly `1`.
@@ -1362,7 +1420,16 @@ mod erf_c {
 /// These are the same coefficients Eigen's `plog` carries, which is what ORT's
 /// CPU `Log` ultimately evaluates, so matching them is what buys us parity
 /// rather than merely accuracy. Shared by the x86 AVX2 and ARM64 NEON kernels.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(
+        any(
+            target_arch = "aarch64",
+            all(target_arch = "x86", target_feature = "sse2")
+        ),
+        not(miri)
+    )
+))]
 mod log_c {
     /// `sqrt(0.5)`. The mantissa is folded into `[sqrt(0.5), sqrt(2))` around
     /// this point so the polynomial argument `f = m - 1` stays small and
@@ -1397,7 +1464,16 @@ mod log_c {
 /// MLAS uses a separately refined polynomial plus XNNPACK's two-piece exponent
 /// reconstruction, which extends the representable output range down to
 /// `-103.972` (subnormal results) and up to `88.776` (overflow to `+Inf`).
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(
+        any(
+            target_arch = "aarch64",
+            all(target_arch = "x86", target_feature = "sse2")
+        ),
+        not(miri)
+    )
+))]
 mod exp_c {
     /// Below this every result is `0`; `-Inf` clamps here.
     pub(super) const LOWER_RANGE: f32 = -103.9720840454;
@@ -1430,7 +1506,16 @@ mod exp_c {
 /// Constants for 4-part Cody-Waite `pi/2` range reduction and Cephes minimax
 /// `sin`/`cos` polynomials on `[-pi/4, pi/4]` (max error `<= 2 ULP` for all
 /// `|x| <= 8192.0`, including multiples of `pi/2`).
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(
+        any(
+            target_arch = "aarch64",
+            all(target_arch = "x86", target_feature = "sse2")
+        ),
+        not(miri)
+    )
+))]
 pub(super) mod trig_c {
     pub(super) const RANGE_LIMIT: f32 = 8192.0;
     pub(super) const FRAC_2_PI: f32 = std::f32::consts::FRAC_2_PI;
@@ -1457,7 +1542,16 @@ const GELU_C: f32 = 0.044715;
 /// `1/√2`, the inner scale of exact GELU, rounded to `f32`. ORT's
 /// `Gelu(approximate="none")` CPU kernel scales by `M_SQRT1_2` in `float`
 /// before calling `MlasComputeErf`, so this matches its evaluation order.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(
+        any(
+            target_arch = "aarch64",
+            all(target_arch = "x86", target_feature = "sse2")
+        ),
+        not(miri)
+    )
+))]
 const FRAC_1_SQRT_2_F32: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 // ---------------------------------------------------------------------------
@@ -1474,6 +1568,10 @@ const FRAC_1_SQRT_2_F32: f32 = std::f32::consts::FRAC_1_SQRT_2;
 pub(crate) fn vector_path_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
+        #[cfg(all(test, not(miri)))]
+        if FORCE_BASELINE.get() {
+            return false;
+        }
         crate::isa::avx2_fma()
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1507,18 +1605,45 @@ fn run_serial(input: &[f32], output: &mut [f32], body: impl FnOnce(&[f32], &mut 
 ))]
 mod exact;
 
+#[cfg(all(
+    test,
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "x86", target_feature = "sse2")
+    )
+))]
+thread_local! {
+    #[cfg(any(target_arch="x86_64",target_arch="aarch64"))]
+    static FORCE_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BASELINE_LANES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The portable build and interpreter deliberately allow whole scalar
+/// slices. In ordinary builds only a partial baseline vector may remain.
+#[inline]
+fn check_scalar_tail(remaining: usize) {
+    if !cfg!(any(feature = "scalar-fallback", miri)) {
+        assert!(
+            remaining < 4,
+            "activation missed SIMD for {remaining} lanes. Check the baseline dispatch or enable nxrt-ep-cpu/scalar-fallback for portable builds."
+        );
+    }
+}
+
 /// Select the ISA once per slice. Only exact kernels may switch to scalar
 /// arithmetic for short inputs. The scalar scheduler is independent of this
 /// decision. Bias kernels must split at row boundaries on every ISA.
 macro_rules! dispatch {
-    (@observe $i:ident, $o:ident, $scalar:path, $avx:path, $neon:path) => {
-        dispatch!(@flat true, 1, $i, $o, $scalar, $avx, $neon; run_chunked())
+    (@observe $i:ident, $o:ident, $scalar:path, $avx:path, $four:path) => {
+        dispatch!(@flat true, 1, $i, $o, $scalar, $avx, $four; run_chunked())
     };
-    ($i:ident, $o:ident, $scalar:path, $avx:path, $neon:path) => {
-        dispatch!($i, $o, $scalar, $avx, $neon; run_chunked())
+    ($i:ident, $o:ident, $scalar:path, $avx:path, $four:path) => {
+        dispatch!($i, $o, $scalar, $avx, $four; run_chunked())
     };
-    ($i:ident, $o:ident, $scalar:path, $avx:path, $neon:path; $scheduler:ident $args:tt) => {
-        dispatch!(@flat false, 1, $i, $o, $scalar, $avx, $neon; $scheduler $args)
+    ($i:ident, $o:ident, $scalar:path, $avx:path, $four:path; $scheduler:ident $args:tt) => {
+        dispatch!(@flat false, 1, $i, $o, $scalar, $avx, $four; $scheduler $args)
     };
     (@exact $i:ident, $o:ident, $scalar:expr, $avx:path, $base:expr) => {
         dispatch!(@exact $i, $o, $scalar, $avx, $base; run_chunked())
@@ -1537,13 +1662,17 @@ macro_rules! dispatch {
                 all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"),
             ))))]
             let n = 0;
+            #[cfg(all(test,not(miri),any(target_arch="x86_64",target_arch="aarch64")))]
+            BASELINE_LANES.with(|count| count.set(count.get() + n));
+            check_scalar_tail(input.len() - n);
             for (y, &x) in output[n..].iter_mut().zip(&input[n..]) {
                 *y = scalar(x $(, $arg)*);
             }
         });
     }};
-    (@flat $observe:literal, $min:expr, $i:ident, $o:ident, $scalar:expr, $avx:path $(, $neon:path)?; $scheduler:ident($($arg:ident),*)) => {{
-        dispatch!(@select $observe, $min, $i, $o, $avx $(, $neon)?; ($($arg),*));
+    (@flat $observe:literal, $min:expr, $i:ident, $o:ident, $scalar:expr, $avx:path $(, $four:path)?; $scheduler:ident($($arg:ident),*)) => {{
+        dispatch!(@select $observe, $min, $i, $o, $avx $(, $four)?; ($($arg),*));
+        check_scalar_tail($i.len());
         let scalar = $scalar;
         $scheduler($i, $o, |input, output| {
             for (y, &x) in output.iter_mut().zip(input) {
@@ -1551,10 +1680,11 @@ macro_rules! dispatch {
             }
         });
     }};
-    (@rows $i:ident, $o:ident, $bias:ident, $width:ident, $scalar:path, $avx:path, $neon:path) => {{
+    (@rows $i:ident, $o:ident, $bias:ident, $width:ident, $scalar:path, $avx:path, $four:path) => {{
         debug_assert_eq!($bias.len(), $width);
         debug_assert_ne!($width, 0);
-        dispatch!(@select false, 1, $i, $o, $avx, $neon; [$bias, $width]);
+        dispatch!(@select false, 1, $i, $o, $avx, $four; [$bias, $width]);
+        check_scalar_tail($width.min($i.len()));
         run_chunked_rows($i, $o, $width, |input, output| {
             for (xs, ys) in input.chunks($width).zip(output.chunks_mut($width)) {
                 for ((y, &x), &b) in ys.iter_mut().zip(xs).zip($bias) {
@@ -1563,7 +1693,7 @@ macro_rules! dispatch {
             }
         });
     }};
-    (@select $observe:literal, $min:expr, $i:ident, $o:ident, $avx:path $(, $neon:path)?; $layout:tt) => {{
+    (@select $observe:literal, $min:expr, $i:ident, $o:ident, $avx:path $(, $four:path)?; $layout:tt) => {{
         use crate::dispatch_ledger::Isa;
         debug_assert_eq!($i.len(), $o.len());
         $(
@@ -1572,7 +1702,7 @@ macro_rules! dispatch {
                 if $observe {
                     record_activation($i.len(), Isa::Neon);
                 }
-                dispatch!(@run $i, $o, $neon, $layout);
+                dispatch!(@run $i, $o, $four, $layout);
                 return;
             }
         )?
@@ -1584,6 +1714,14 @@ macro_rules! dispatch {
             dispatch!(@run $i, $o, $avx, $layout);
             return;
         }
+        $(
+            #[cfg(all(any(target_arch="x86_64",all(target_arch="x86",target_feature="sse2")),not(miri)))]
+            if $i.len() >= $min {
+                if $observe { record_activation($i.len(), Isa::SseBaseline); }
+                dispatch!(@run $i, $o, $four, $layout);
+                return;
+            }
+        )?
         if $observe {
             record_activation($i.len(), Isa::Scalar);
         }
@@ -1600,7 +1738,7 @@ macro_rules! dispatch {
 
 /// `y = tanh(x)`.
 pub(crate) fn tanh_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, tanh_scalar, tanh_avx2, neon_erf::tanh);
+    dispatch!(input, output, tanh_scalar, tanh_avx2, four::tanh);
 }
 
 /// `y = √x`.
@@ -1613,13 +1751,7 @@ pub(crate) fn sqrt_f32_slice(input: &[f32], output: &mut [f32]) {
 
 /// `y = 1 / (1 + e^-x)`.
 pub(crate) fn sigmoid_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(
-        input,
-        output,
-        sigmoid_scalar,
-        sigmoid_avx2,
-        neon_erf::sigmoid
-    );
+    dispatch!(input, output, sigmoid_scalar, sigmoid_avx2, four::sigmoid);
 }
 
 /// `y = e^x`.
@@ -1637,7 +1769,7 @@ pub(crate) fn sigmoid_f32_slice(input: &[f32], output: &mut [f32]) {
 /// `88.7762626647950` overflow to `+Inf`, and arguments below
 /// `-103.9720840454` flush to `+0` through the subnormal range.
 pub(crate) fn exp_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, f32::exp, exp_avx2, neon_erf::exp);
+    dispatch!(input, output, f32::exp, exp_avx2, four::exp);
 }
 
 /// `y = erf(x)`, the Gauss error function.
@@ -1652,7 +1784,7 @@ pub(crate) fn exp_f32_slice(input: &[f32], output: &mut [f32]) {
 /// agree bit-for-bit over 4M+ probed points — which is the point of porting
 /// MLAS's coefficients rather than inventing a polynomial.
 pub(crate) fn erf_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(@observe input, output, erf_scalar, erf_avx2, neon_erf::erf);
+    dispatch!(@observe input, output, erf_scalar, erf_avx2, four::erf);
 }
 
 /// `y = 0.5·x·(1 + erf(x/√2))`, the exact (`approximate="none"`) GELU.
@@ -1666,7 +1798,7 @@ pub(crate) fn erf_gelu_f32_slice(input: &[f32], output: &mut [f32]) {
         output,
         erf_gelu_scalar,
         erf_gelu_avx2,
-        neon_erf::gelu
+        four::gelu
     );
 }
 
@@ -1678,7 +1810,7 @@ pub(crate) fn tanh_gelu_f32_slice(input: &[f32], output: &mut [f32]) {
         output,
         tanh_gelu_scalar,
         tanh_gelu_avx2,
-        neon_erf::tanh_gelu
+        four::tanh_gelu
     );
 }
 
@@ -1687,12 +1819,12 @@ pub(crate) fn tanh_gelu_f32_slice(input: &[f32], output: &mut [f32]) {
 /// Vectorised rather than left to `f32::ln`: `Log` was the last unary op in
 /// this module still taking a `libm` call per element.
 pub(crate) fn log_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, log_scalar, log_avx2, neon_erf::log);
+    dispatch!(input, output, log_scalar, log_avx2, four::log);
 }
 
 /// `y = x·tanh(softplus(x))`, `Mish`.
 pub(crate) fn mish_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, mish_scalar, mish_avx2, neon_erf::mish);
+    dispatch!(input, output, mish_scalar, mish_avx2, four::mish);
 }
 
 /// `y = ln(1 + e^x)`, numerically stable `Softplus`.
@@ -1702,20 +1834,20 @@ pub(crate) fn softplus_f32_slice(input: &[f32], output: &mut [f32]) {
         output,
         softplus_scalar,
         softplus_avx2,
-        neon_erf::softplus
+        four::softplus
     );
 }
 
 /// `y = sin(x)` with 4-part Cody-Waite reduction on `|x| <= 8192` and exact
 /// scalar repair beyond it.
 pub(crate) fn sin_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, f32::sin, sin_avx2, neon_erf::sin);
+    dispatch!(input, output, f32::sin, sin_avx2, four::sin);
 }
 
 /// `y = cos(x)` with 4-part Cody-Waite reduction on `|x| <= 8192` and exact
 /// scalar repair beyond it.
 pub(crate) fn cos_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, f32::cos, cos_avx2, neon_erf::cos);
+    dispatch!(input, output, f32::cos, cos_avx2, four::cos);
 }
 
 /// `y = LeakyRelu(x, alpha)`.
@@ -1739,12 +1871,12 @@ pub(crate) fn thresholded_relu_f32_slice(input: &[f32], output: &mut [f32], alph
 
 /// `y = Selu(x, alpha, gamma)`.
 pub(crate) fn selu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32, gamma: f32) {
-    dispatch!(input, output, selu_scalar, selu_avx2, neon_erf::selu; run_serial(alpha, gamma));
+    dispatch!(input, output, selu_scalar, selu_avx2, four::selu; run_serial(alpha, gamma));
 }
 
 /// `y = Elu(x, alpha)`.
 pub(crate) fn elu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
-    dispatch!(input, output, elu_scalar, elu_avx2, neon_erf::elu; run_serial(alpha));
+    dispatch!(input, output, elu_scalar, elu_avx2, four::elu; run_serial(alpha));
 }
 
 /// `y = max(0,x) + min(0, alpha·(exp(x/alpha) − 1))`, `Celu`.
@@ -1753,12 +1885,12 @@ pub(crate) fn elu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
 /// otherwise be infinite.
 pub(crate) fn celu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
     debug_assert!(alpha != 0.0);
-    dispatch!(input, output, celu_scalar, celu_avx2, neon_erf::celu; run_chunked(alpha));
+    dispatch!(input, output, celu_scalar, celu_avx2, four::celu; run_chunked(alpha));
 }
 
 /// `y = x·sigmoid(alpha·x)`, the `QuickGelu` / Swish form.
 pub(crate) fn quick_gelu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
-    dispatch!(input, output, quick_gelu_scalar, quick_gelu_avx2, neon_erf::quick_gelu; run_chunked(alpha));
+    dispatch!(input, output, quick_gelu_scalar, quick_gelu_avx2, four::quick_gelu::<true>; run_chunked(alpha));
 }
 
 /// `tanh_gelu(x[i] + bias[i % width])` for every element, without ever
@@ -1782,7 +1914,7 @@ pub(crate) fn tanh_gelu_bias_f32_slice(
     width: usize,
     output: &mut [f32],
 ) {
-    dispatch!(@rows input, output, bias, width, tanh_gelu_scalar, tanh_gelu_bias_avx2, neon_erf::tanh_gelu_bias);
+    dispatch!(@rows input, output, bias, width, tanh_gelu_scalar, tanh_gelu_bias_avx2, four::tanh_gelu_bias);
 }
 
 /// `erf_gelu(x[i] + bias[i % width])`, the `BiasGelu` contrib op.
@@ -1796,7 +1928,7 @@ pub(crate) fn erf_gelu_bias_f32_slice(
     width: usize,
     output: &mut [f32],
 ) {
-    dispatch!(@rows input, output, bias, width, erf_gelu_scalar, erf_gelu_bias_avx2, neon_erf::gelu_bias);
+    dispatch!(@rows input, output, bias, width, erf_gelu_scalar, erf_gelu_bias_avx2, four::gelu_bias);
 }
 
 // ---------------------------------------------------------------------------
@@ -3181,6 +3313,117 @@ unsafe fn celu_avx2(input: &[f32], output: &mut [f32], alpha: f32) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_feature = "neon")
+        )
+    ))]
+    #[test]
+    fn baseline_dispatch_covers_every_activation_including_partial_rows() {
+        // A fresh thread keeps this override local even on AVX2 CI hosts.
+        std::thread::spawn(|| {
+            FORCE_BASELINE.set(true);
+            type Kernel = fn(&[f32], &mut [f32]);
+            let full: &[Kernel] = &[
+                tanh_f32_slice,
+                sigmoid_f32_slice,
+                exp_f32_slice,
+                erf_f32_slice,
+                erf_gelu_f32_slice,
+                tanh_gelu_f32_slice,
+                log_f32_slice,
+                mish_f32_slice,
+                softplus_f32_slice,
+                sin_f32_slice,
+                cos_f32_slice,
+                |x, y| selu_f32_slice(x, y, 1.67, 1.05),
+                |x, y| elu_f32_slice(x, y, 0.5),
+                |x, y| celu_f32_slice(x, y, -2.),
+                |x, y| quick_gelu_f32_slice(x, y, 1.7),
+                |x, y| swish_f32_slice(x, y, -0.5),
+                |x, y| erf_gelu_bias_f32_slice(x, &[0.25; 7], 7, y),
+                |x, y| tanh_gelu_bias_f32_slice(x, &[0.25; 7], 7, y),
+            ];
+            let exact: &[Kernel] = &[
+                sqrt_f32_slice,
+                neg_f32_slice,
+                abs_f32_slice,
+                reciprocal_f32_slice,
+                floor_f32_slice,
+                ceil_f32_slice,
+                round_ties_even_f32_slice,
+                sign_f32_slice,
+                softsign_f32_slice,
+                |x, y| leaky_relu_f32_slice(x, y, 0.25),
+                |x, y| hard_sigmoid_f32_slice(x, y, 0.2, 0.5),
+                |x, y| thresholded_relu_f32_slice(x, y, 1.0),
+            ];
+            for (padded, ops) in [(true, full), (false, exact)] {
+                for (id, kernel) in ops.iter().enumerate() {
+                    for n in [1, 3, 4, 17, 66, 67] {
+                        BASELINE_LANES.set(0);
+                        let mut dst = [-123.0; 69];
+                        kernel(&[0.5; 67][..n], &mut dst[1..=n]);
+                        assert_eq!(
+                            BASELINE_LANES.get(),
+                            if padded { n } else { n / 4 * 4 },
+                            "padded={padded} op={id} n={n}"
+                        );
+                        assert_eq!((dst[0], dst[n + 1]), (-123., -123.));
+                        assert!(dst[1..=n].iter().all(|v| v.is_finite() && *v != -123.));
+                    }
+                }
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn swish_preserves_unpinned_limits_and_negative_tail() {
+        let x = [
+            f32::NEG_INFINITY,
+            -2e38,
+            -0.,
+            0.,
+            0.25,
+            2.,
+            f32::INFINITY,
+            f32::NAN,
+            -4.,
+        ];
+        let mut y = [0.; 9];
+        for a in [-1., 0., 1e-37, 1.] {
+            swish_f32_slice(&x, &mut y, a);
+            for (&v, &out) in x.iter().zip(&y) {
+                let z = f64::from(a * v);
+                let expected = v * (1. / (1. + (-z).exp())) as f32;
+                if expected.is_nan() {
+                    assert!(out.is_nan());
+                } else if expected == 0. || !expected.is_finite() {
+                    assert_eq!(out.to_bits(), expected.to_bits());
+                } else {
+                    assert!(
+                        (out - expected).abs() <= expected.abs() * 2e-6,
+                        "{a} {v} {out} {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(miri, feature = "scalar-fallback")))]
+    #[test]
+    #[should_panic(expected = "activation missed SIMD")]
+    fn reject_whole_scalar_vector() {
+        for tail in 0..4 {
+            super::check_scalar_tail(tail);
+        }
+        super::check_scalar_tail(4);
+    }
+
     use super::*;
 
     // ---- f64 references, rounded once to f32 --------------------------------
@@ -3737,12 +3980,12 @@ mod tests {
             true
         } else {
             log_f32_slice(&x, &mut o);
-            false
+            !cfg!(miri)
         };
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         let simd_exercised = if std::arch::is_aarch64_feature_detected!("neon") {
             // SAFETY: guarded by the runtime NEON detection above.
-            unsafe { neon_erf::log(&x, &mut o) };
+            unsafe { four::log(&x, &mut o) };
             true
         } else {
             log_f32_slice(&x, &mut o);
@@ -3751,7 +3994,7 @@ mod tests {
         #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
         let simd_exercised = {
             log_f32_slice(&x, &mut o);
-            false
+            cfg!(all(target_arch = "x86", target_feature = "sse2", not(miri)))
         };
 
         let (checked, worst) = check_log_sweep(&x, &o);
@@ -3763,14 +4006,14 @@ mod tests {
                 "SIMD sweep unexpectedly matched scalar at every sample"
             );
         } else {
-            // Non-x86 targets currently dispatch Log to the exact scalar
+            // Portable targets dispatch Log to the exact scalar
             // implementation, so zero error is expected rather than evidence
             // that the sweep accepted no samples.
             assert_eq!(worst, 0.0);
         }
     }
 
-    /// ARM currently takes `log_scalar`, but keep the shared sweep suitable
+    /// Keep the shared sweep suitable
     /// for a four-lane NEON implementation and verify that independently on
     /// hosts where the ARM dispatch cannot be executed.
     #[test]
@@ -4747,7 +4990,16 @@ mod tests {
     // Force the scalar control explicitly. Even after narrowing to f16, a
     // one-element tail must use the same approximation as the full slice.
     #[test]
-    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            any(
+                target_arch = "aarch64",
+                all(target_arch = "x86", target_feature = "sse2")
+            ),
+            not(miri)
+        )
+    ))]
     fn a_short_tail_does_not_fall_off_the_vector_path() {
         #[cfg(target_arch = "x86_64")]
         if !vector_path_available() {
