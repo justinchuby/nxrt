@@ -988,6 +988,19 @@ remain external.
 
 ### Wan 2.1 sampling from text or precomputed UMT5 states
 
+The CLI accepts the latent frame count alongside the latent height and width.
+For a temporal compression ratio of four, three latent frames decode to
+nine RGB frames. The package fixes the clip dimensions at import. The
+playback rate affects only the MP4 container.
+
+```sh
+nxrt import ./wan-1.3b --package-dir ./wan-clip --latent-frames 3 --latent-height 12 --latent-width 16 --steps 20 --guidance-scale 5
+nxrt generate ./wan-clip "A red kite above the ocean." --seed 42 --output kite.mp4 --fps 8
+```
+
+Omit the guidance option at import for a single positive row. Use
+`--frames` for motion pipelines that take a decoded frame count.
+
 For prompts, call `import_text_video(root, latent_frames, admission, options)`
 with the local UMT5 encoder and fast tokenizer in the snapshot. Set
 `options.config_limits.max_config_bytes = 32 << 20` for the 16 MiB Wan
@@ -1354,7 +1367,7 @@ call `import_text_video(root, latent_frames, admission, options)` with an odd
 latent frame count. Specify both latent dimensions or leave both unset to
 use the training grid. Set the output pixel budget for the whole clip.
 
-For example, use three latent frames, height 12 and width 16 with
+For example, use `--latent-frames 3 --latent-height 12 --latent-width 16` with
 CogVideoX-2B. Pass a text prompt and a scalar UINT64 `seed` in one request.
 Read `video` as FP32 [9, 3, 96, 128] in [0, 1]. For CFG set
 `guidance_scale` at import and optionally provide a negative prompt.
