@@ -19287,10 +19287,19 @@ fn metal_bool_feed_updates_an_odd_byte_view() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_coalesced_prefill_preserves_kv_heads_and_partial_stripes() -> anyhow::Result<()> {
+    check_coalesced_prefill(1026, 1030, 132, 156)?;
+    // Complete query tiles, a partial last key tile and grouped KV heads.
+    for width in (64..=128).step_by(8) {
+        check_coalesced_prefill(1024, 1030, width, width)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn check_coalesced_prefill(n: usize, m: usize, d: usize, v: usize) -> anyhow::Result<()> {
     use nxrt_ir::static_shape;
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let (n, m, d, v) = (1026, 1030, 132, 156);
     let [q, k, value, y] = [[1, 4, n, d], [1, 2, m, d], [1, 2, m, v], [1, 4, n, v]]
         .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
     g.set_inputs(vec![q, k, value]);

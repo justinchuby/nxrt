@@ -2070,8 +2070,7 @@ pub(crate) fn score_softmax_value_prefill(
     } else {
         1
     };
-    let layout = dense_prefill_layout(rows, kv_heads, keys, depth, vd);
-    if let Some([k, v]) = layout
+    if rows == 2
         && depth == vd
         && builder.supports_tensor_ops()?
         && let Some((source, tiles)) = crate::drift::graph::dense_float_source(
@@ -2079,6 +2078,9 @@ pub(crate) fn score_softmax_value_prefill(
             builder.max_workgroup_bytes()?,
         )
     {
+        // dense_float_source bounds both head-token products and requires
+        // complete vectors. Preserve the logical order when reshaping V.
+        let kv = [1, kv_heads * keys, depth / 4, 4];
         // Scale during the conversion to contiguous rows to retain the
         // overflow protection of the SIMD dot product.
         let pack = |builder: &mut crate::drift::builder::Builder,
@@ -2111,8 +2113,8 @@ MAIN_FUNCTION($0) {{
         };
         let q = [1, heads * queries, depth / 4, 4];
         let query = pack(builder, &query, q)?;
-        let key = pack(builder, &key, k)?;
-        let value = builder.reshape(&value, v)?;
+        let key = pack(builder, &key, kv)?;
+        let value = builder.reshape(&value, kv)?;
         // SAFETY: grouped heads are validated by AttentionSpec. Each group owns
         // 32 complete output rows, with the final key tile slid in bounds.
         let mut out = unsafe {
@@ -2126,6 +2128,7 @@ MAIN_FUNCTION($0) {{
         }?;
         return builder.reshape(&out.remove(0), [1, heads, queries, vd]);
     }
+    let layout = dense_prefill_layout(rows, kv_heads, keys, depth, vd);
     let (key, value) = if let Some([k, v]) = layout {
         (builder.reshape(&key, k)?, builder.reshape(&value, v)?)
     } else {

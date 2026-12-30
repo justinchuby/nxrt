@@ -145,10 +145,13 @@ pub(crate) fn dense_float_source(
     [heads, kv_heads, queries, keys, width]: [i32; 5],
     bytes: u32,
 ) -> Option<(String, u32)> {
+    // Medium rows fit in the existing 32x128 score slab after the PV
+    // barrier. Each lane stores pairs from one quarter of a row.
+    let shared = (64..=128).contains(&width) && width % 8 == 0;
     if queries % 32 != 0
         || queries < 1024
         || keys < 1024
-        || width != 512
+        || (!shared && width != 512)
         || bytes < LONG_TILE_BYTES
         || heads <= 0
         || kv_heads <= 0
@@ -215,7 +218,7 @@ fn tiled_source(
         score
     };
     let tile = groups * 8;
-    let direct = elem == "float";
+    let direct = elem == "float" && width == 512;
     let reuse = !direct && cooperative && (reuse_scores(width) || long);
     let columns = if reuse { width.max(stride) } else { stride };
     let tiles = 1 + (queries - 1) / tile;
@@ -998,6 +1001,15 @@ mod tests {
     #[test]
     fn float_tiles_require_complete_rows_and_bounded_offsets() {
         let shape = [4, 2, 1024, 1025, 512];
+        for width in 56..=136 {
+            let mut candidate = shape;
+            candidate[4] = width;
+            assert_eq!(
+                dense_float_source(candidate, LONG_TILE_BYTES).is_some(),
+                (64..=128).contains(&width) && width % 8 == 0,
+                "width={width}"
+            );
+        }
         assert!(dense_float_source(shape, LONG_TILE_BYTES).is_some());
         assert!(dense_float_source(shape, LONG_TILE_BYTES - 1).is_none());
         for (axis, value) in [
