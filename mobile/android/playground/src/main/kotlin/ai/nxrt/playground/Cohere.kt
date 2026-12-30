@@ -45,34 +45,28 @@ internal class CaptionSegment {
 
 private class Cohere(private val front: Session, private val encoder: Session,
                      private val decoder: Session, private val tokenizer: Tokenizer, private val alignment: Tokenizer) {
-    private val names = decoder.signature().outputs.map { it.name }
-    private val cache = names.filter { it.startsWith("present.") }
-        .associateWith { it.replaceFirst("present.", "past_key_values.") }
-
     suspend fun recognize(audio: FloatArray, start: Long?): Pair<String, List<String>> {
         val input = Tensor.floats(longArrayOf(1, audio.size.toLong()), audio)
-        val features = front.run(mapOf("pcm" to input), listOf("input_features"))
+        val features = Catalog.nanoFeatures.run(front, mapOf("pcm" to input))
         val outputs = if (start == null) listOf("last_hidden_state")
             else listOf("last_hidden_state", "word_timestamp_logits", "word_boundary_logits")
-        val encoded = encoder.run(features, outputs)
+        val encoded = Catalog.nanoEncoder.run(encoder, features, outputs.toSet())
         val hidden = encoded.getValue("last_hidden_state")
-        val feeds = mutableMapOf("encoder_hidden_states" to hidden)
-        for (key in cache.values) {
-            feeds[key] = Tensor.floats(longArrayOf(1, if (".encoder." in key) 8 else 4, 0, 128), FloatArray(0))
-        }
+        val feeds = Catalog.nanoDecoder.initialState()
+        feeds["encoder_hidden_states"] = hidden
         // Auto language, verbatim transcription prompt from processor_config.json.
         var ids = longArrayOf(13764, 7, 4, 5, 221, 21)
         val generated = mutableListOf<Long>()
         repeat(192) {
             currentCoroutineContext().ensureActive()
             feeds["input_ids"] = Tensor.longs(longArrayOf(1, ids.size.toLong()), ids)
-            val out = decoder.run(feeds, names)
+            val out = Catalog.nanoDecoder.run(decoder, feeds)
             val scores = out.getValue("logits").toFloatArray()
-            val offset = scores.size - 16384
+            val offset = scores.size - Catalog.nanoDecoderVocabulary
             require(offset >= 0) { "Unexpected Nano vocabulary. Reinstall the model." }
             val id = ((offset until scores.size).maxBy { scores[it] } - offset).toLong()
             if (id == 1L) return "" to emptyList()
-            if (id == 3L) {
+            if (id in Catalog.nanoDecoderStops) {
                 val phrase = tokenizer.decode(generated.toLongArray(), skipSpecialTokens = true).trim()
                 if (start == null || phrase.isBlank()) return phrase to emptyList()
                 return phrase to NanoAlignment.timeline(phrase, tokenizer, alignment,
@@ -81,7 +75,7 @@ private class Cohere(private val front: Session, private val encoder: Session,
             }
             generated.add(id)
             ids = longArrayOf(id)
-            for ((name, key) in cache) feeds[key] = out.getValue(name)
+            for (key in Catalog.nanoDecoder.carries) feeds[key] = out.getValue(key)
         }
         error("Nano reached its token limit. Try shorter phrases.")
     }
@@ -121,7 +115,7 @@ internal suspend fun Context.cohereCaptions(selection: HubSelection, root: File,
                     target.toString()
                 }
                 fun open(i: Int) = Session.open(paths[i], maxLoadBytes = 600_000_000, admission = host)
-                withFeatures(host, "cohere_features.onnx.textproto") { front ->
+                withFeatures(host, Catalog.nanoFeatures.artifact) { front ->
                     Tokenizer(files[5].readBytes()).use { alignment ->
                     open(0).use { encoder -> open(2).use { decoder -> Tokenizer(files[4].readBytes()).use { tokenizer ->
                         val model = Cohere(front, encoder, decoder, tokenizer, alignment)

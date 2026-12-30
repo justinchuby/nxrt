@@ -1,3 +1,4 @@
+import PlaygroundKit
 import AVFoundation
 import NXRT
 import NXRTHub
@@ -192,7 +193,7 @@ enum SpeechStream {
                   ready: @escaping Ready, update: @escaping Update) async throws {
     let path = try pin.open(in: root)
     let tokens = try Speech.tokens()
-    let features = try await Session.load(Speech.resource("nemo_features.onnx.textproto"),
+    let features = try await Session.load(Speech.resource(Catalog.nemoFeatures.artifact),
                                           maxLoadBytes: 30_000_000, admission: admission)
     do {
       let recognizer = try await Session.load(path, maxLoadBytes: 30_000_000, admission: admission)
@@ -206,9 +207,9 @@ enum SpeechStream {
           for try await window in windows {
             try Task.checkCancellation()
             let signal = try window.waveform()
-            let inputs = try await features.run(["pcm": signal], outputs: ["audio_signal", "length"])
+            let inputs = try await Catalog.nemoFeatures.run(features, ["pcm": signal])
             try Task.checkCancellation()
-            let result = try await recognizer.run(inputs, outputs: ["logprobs"])
+            let result = try await Catalog.nemo.run(recognizer, inputs)
             let text = try Speech.decode(result, tokens: tokens)
             try Task.checkCancellation()
             await update(text, Int(signal.shape[1]), window.final)
