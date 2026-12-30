@@ -10,6 +10,9 @@ Mobius investigation note:
   checkpoint. Mobius currently builds multimodal packages from HuggingFace
   checkpoints rather than exposing a no-download toy VLM template, so this script
   hand-constructs the minimal ONNX pair needed to exercise pipeline mechanics.
+
+The v2 graph fixture exposes tensor calls. The caller implements any
+iteration, selection and media processing described above.
 """
 
 from __future__ import annotations
@@ -17,6 +20,11 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 import onnx
@@ -290,12 +298,6 @@ def write_tokenizer(path: Path) -> None:
     path.write_text(json.dumps(tokenizer, indent=2) + "\n")
 
 
-def write_metadata(path: Path) -> None:
-    path.write_text(
-        """pipeline:\n  models:\n    encoder:\n      filename: encoder.onnx.textproto\n      type: encoder\n    decoder:\n      filename: decoder.onnx.textproto\n      type: decoder\n      tokenizer: tokenizer.json\n  dataflow:\n    - from: encoder.image_features\n      to: decoder.image_features\n      dtype: fp32\n      device_transfer: false\n  strategy:\n    kind: composite\n    stages:\n      - name: encode_image\n        strategy:\n          kind: single_pass\n          model: encoder\n      - name: decode_text\n        strategy:\n          kind: autoregressive\n          decoder: decoder\n          max_tokens: 4\n"""
-    )
-
-
 def _textproto_bytes(path) -> bytes:
     """Load a .onnx.textproto fixture and return serialized binary ModelProto bytes."""
     return ir.to_proto(ir.load(str(path), format="textproto")).SerializeToString()
@@ -330,7 +332,12 @@ def main() -> None:
     build_encoder(output_dir / "encoder.onnx.textproto")
     build_decoder(output_dir / "decoder.onnx.textproto")
     write_tokenizer(output_dir / "tokenizer.json")
-    write_metadata(output_dir / "inference_metadata.yaml")
+    write_stages(
+        output_dir, "encoder", "decoder",
+        links=[
+            ("decoder", {"image_features": "image_features"}),
+        ],
+    )
     if not args.no_validate:
         validate_with_ort(output_dir)
 

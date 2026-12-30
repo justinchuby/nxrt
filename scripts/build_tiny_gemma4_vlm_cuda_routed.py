@@ -16,12 +16,20 @@ resident) with token parity vs the native CPU path.
 
 Usage:
     python scripts/build_tiny_gemma4_vlm_cuda_routed.py [out_dir] [--no-validate]
+
+The v2 graph fixture exposes tensor calls. The caller implements any
+iteration, selection and media processing described above.
 """
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 from onnxscript import ir
@@ -280,69 +288,6 @@ def build_decoder_routed(path: Path) -> None:
     )
 
 
-METADATA = """\
-# Routed-port CUDA tiny Gemma4-style VLM fixture (Inc3b). Extends
-# tiny-gemma4-vlm-cuda with a generic routed decoder port `router_state` fed by a
-# dataflow edge from the every_step embedding component, proving the native CUDA
-# decoder binds arbitrary routed ports on-device. Built by
-# build_tiny_gemma4_vlm_cuda_routed.py.
-pipeline:
-  models:
-    vision_encoder:
-      filename: vision_encoder.onnx.textproto
-      type: vision_encoder
-    embedding:
-      filename: embedding.onnx.textproto
-      type: encoder
-      io:
-        token_input: input_ids
-    decoder:
-      filename: decoder.onnx.textproto
-      type: decoder
-      tokenizer: tokenizer.json
-      io:
-        sequence_source: inputs_embeds
-        inputs_embeds_input: inputs_embeds
-        attention_mask_input: attention_mask
-        position_ids_input: position_ids
-        logits_output: logits
-        kv_inputs:
-          - past_key_values.0.key
-          - past_key_values.0.value
-        kv_outputs:
-          - present.0.key
-          - present.0.value
-  dataflow:
-    - from: vision_encoder.image_features
-      to: embedding.image_features
-      dtype: fp32
-      device_transfer: false
-    - from: embedding.inputs_embeds
-      to: decoder.inputs_embeds
-      dtype: fp32
-      device_transfer: false
-    - from: embedding.router_state
-      to: decoder.router_state
-      dtype: fp32
-      device_transfer: false
-  phases:
-    embedding:
-      run_on: every_step
-  strategy:
-    kind: composite
-    stages:
-      - name: encode_vision
-        strategy:
-          kind: single_pass
-          model: vision_encoder
-      - name: decode
-        strategy:
-          kind: autoregressive
-          decoder: decoder
-          max_tokens: 4
-"""
-
-
 def validate_with_ort(output_dir: Path, prompt: list[int], max_new_tokens: int) -> list[int]:
     """ORT reference decode (supplies mask + position + the routed port)."""
     import onnxruntime as ort
@@ -403,7 +348,13 @@ def main() -> None:
     build_embedding_routed(out_dir / "embedding.onnx.textproto")
     build_decoder_routed(out_dir / "decoder.onnx.textproto")
     write_tokenizer(out_dir / "tokenizer.json")
-    (out_dir / "inference_metadata.yaml").write_text(METADATA)
+    write_stages(
+        out_dir, "vision_encoder", "embedding", "decoder",
+        links=[
+            ("embedding", {"image_features": "image_features"}),
+            ("decoder", {"inputs_embeds": "inputs_embeds", "router_state": "router_state"}),
+        ],
+    )
 
     prompt = [3, 7]
     max_new_tokens = 4

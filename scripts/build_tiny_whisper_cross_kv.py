@@ -19,6 +19,9 @@ quality. Regenerate with:
 
     python scripts/build_tiny_whisper_cross_kv.py \
       --output tests/fixtures/tiny-whisper-cross-kv
+
+The v2 graph fixture exposes tensor calls. The caller implements any
+iteration, selection and media processing described above.
 """
 
 from __future__ import annotations
@@ -28,6 +31,11 @@ import json
 import shutil
 import wave
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 from onnxscript import ir
@@ -307,45 +315,6 @@ def build_decoder(path: Path) -> None:
     )
 
 
-def write_metadata(path: Path) -> None:
-    path.write_text(
-        """schema_version: v1
-pipeline:
-  models:
-    encoder:
-      filename: encoder.onnx.textproto
-      type: encoder
-      io:
-        audio_features_input: audio_features
-    decoder:
-      filename: decoder.onnx.textproto
-      type: decoder
-      tokenizer: tokenizer.json
-      io:
-        token_input: input_ids
-        logits_output: logits
-        kv_inputs: [past_key_self_0, past_value_self_0]
-        kv_outputs: [present_key_self_0, present_value_self_0]
-        kv_update: append
-        cross_kv_inputs: [past_key_cross_0, past_value_cross_0]
-        cross_kv_outputs: [present_key_cross_0, present_value_cross_0]
-  dataflow: []
-  strategy:
-    kind: composite
-    stages:
-      - name: encode_audio
-        strategy:
-          kind: single_pass
-          model: encoder
-      - name: decode_transcript
-        strategy:
-          kind: autoregressive
-          decoder: decoder
-          max_tokens: 4
-"""
-    )
-
-
 def write_wav(path: Path) -> None:
     sample_rate = 16_000
     duration = 0.08
@@ -369,7 +338,12 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     build_encoder(args.output / "encoder.onnx.textproto")
     build_decoder(args.output / "decoder.onnx.textproto")
-    write_metadata(args.output / "inference_metadata.yaml")
+    write_stages(
+        args.output, "encoder", "decoder",
+        links=[
+            ("decoder", {"past_key_cross_0": "present_key_cross_0", "past_value_cross_0": "present_value_cross_0"}),
+        ],
+    )
     write_wav(args.output / "tiny.wav")
     # Reuse the deterministic tiny-whisper tokenizer.
     tokenizer_src = Path("tests/fixtures/tiny-whisper/tokenizer.json")

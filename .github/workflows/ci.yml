@@ -415,6 +415,10 @@ jobs:
           cargo run --locked -p nxrt-metadata --bin validate_metadata -- --metadata-only mobile/catalog/workflows/*
           python3 mobile/catalog_bindings.py --check
           python3 mobile/test_catalog_bindings.py
+      - name: Regenerate and validate v2 graph fixtures
+        shell: bash
+        run: |
+          NXRT_VALIDATE_METADATA="${CARGO_TARGET_DIR:-target}/debug/validate_metadata" python3 scripts/test_tiny_graph_workflows.py
       - name: Run native CPU and opaque state C consumers
         run: mobile/native/smoke.sh
       # `profile_native` is the tool every decode benchmark in docs/benchmarks
