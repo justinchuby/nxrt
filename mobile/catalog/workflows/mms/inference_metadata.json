@@ -10,7 +10,7 @@
       "outputs": {
         "waveform": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, "n_samples"]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"mms": {"implementation": {"kind": "onnx", "artifact": "onnx/model.onnx"}}},
+      "components": {"mms": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",

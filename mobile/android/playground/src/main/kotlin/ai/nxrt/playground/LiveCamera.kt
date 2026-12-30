@@ -1,7 +1,6 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HostAdmission
-import ai.nxrt.Session
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -71,16 +70,16 @@ internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: File, host
             withContext(worker) {
                 val labels = assets.open("synset.txt").bufferedReader().use { it.readLines() }
                 withNormalizer(host) { normalizer ->
-                    Session.open(model.absolutePath, maxLoadBytes = 16_000_000, admission = host).use { classifier ->
+                    Stage.open("mobilenet", model.absolutePath, maxLoadBytes = 16_000_000, admission = host).use { classifier ->
                         while (true) {
                             val bitmap = withTimeoutOrNull(10000) {
                                 val frame = frames.receive()
                                 try { frame.cropFrame() } finally { frame.close() }
                             } ?: error("Camera timed out. Try again or choose a photo.")
                             ensureActive()
-                            val input = Catalog.normalize.run(normalizer, mapOf("rgb" to bitmap.input()))
+                            val input = normalizer.run(mapOf("rgb" to bitmap.input()), listOf("input"))
                             ensureActive()
-                            val scores = Catalog.mobilenet.run(classifier, input).getValue("output").toFloatArray()
+                            val scores = classifier.run(input, listOf("output")).getValue("output").toFloatArray()
                             val prediction = predictScores(scores, labels)
                             withContext(Dispatchers.Main.immediate) { show(bitmap, prediction) }
                             delay(250)

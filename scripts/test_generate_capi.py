@@ -30,6 +30,8 @@ class NativeHeaders(unittest.TestCase):
                 for path, old, new in [
                     ("../nxrt-genai-capi/src/lib.rs", b"logits_len: usize", b"logits_len: u32"),
                     ("../nxrt-genai-capi/include/onnx_genai.h", b"oge_engine_load(", b"oge_wrong("),
+                    ("src/workflow.rs", b"capacity: usize", b"capacity: u32"),
+                    ("include/nxrt_workflow.h", b"nxrt_run_workflow(", b"nxrt_run_wrong("),
                     ("src/text.rs", b"ids: *const i64", b"ids: *const i32"),
                     ("include/nxrt_text.h", b"nxrt_tokenizer_encode(", b"nxrt_tokenizer_wrong("),
                     ("src/hub.rs", b"max_bytes: u64", b"max_bytes: u32"),
@@ -54,12 +56,15 @@ class NativeHeaders(unittest.TestCase):
     def test_export_check_reports_both_directions(self):
         headers = {
             "nxrt.h": "void nxrt_run(void); /* nxrt_ignored() */",
+            "nxrt_workflow.h": "void nxrt_run_workflow(void);",
             "nxrt_text.h": "void nxrt_tokenizer_create(void);",
             "nxrt_hub.h": "void nxrt_hub_open(void);",
         }
 
         def exports(features):
             names = {"nxrt_run"}
+            if "workflow" in features:
+                names.add("nxrt_run_workflow")
             if "text" in features:
                 names.add("nxrt_tokenizer_create")
             if "hub" in features:
@@ -75,6 +80,7 @@ class NativeHeaders(unittest.TestCase):
     def test_genai_checks_its_own_binary_and_namespace(self):
         headers = {
             "nxrt.h": "void nxrt_run(void);",
+            "nxrt_workflow.h": "void nxrt_run_workflow(void);",
             "nxrt_text.h": "void nxrt_encode(void);",
             "nxrt_hub.h": "void nxrt_open(void);",
             "onnx_genai.h": "void oge_engine_free(void); /* oge_ignored() */",
@@ -85,6 +91,8 @@ class NativeHeaders(unittest.TestCase):
                 self.assertEqual((features, prefix), ("", "oge_"))
                 return {"oge_extra"}
             names = {"nxrt_run"}
+            if "workflow" in features:
+                names.add("nxrt_run_workflow")
             if "text" in features:
                 names.add("nxrt_encode")
             if "hub" in features:

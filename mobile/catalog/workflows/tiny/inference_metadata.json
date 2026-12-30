@@ -44,7 +44,7 @@
         "cache14": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
         "cache15": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"tiny": {"implementation": {"kind": "onnx", "artifact": "onnx/model_quantized.onnx"}}},
+      "components": {"tiny": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",

@@ -3,26 +3,39 @@ import NXRT
 @testable import PlaygroundKit
 import Testing
 
-@Test func declaredFeedbackUsesLogicalNames() throws {
-  let call = Catalog.nanoDecoder
-  let initial = try call.initialState()
-  #expect(initial.count == 16)
-  #expect(initial["cache0"]?.shape == [1, 4, 0, 128])
-  #expect(initial["cache2"]?.shape == [1, 8, 0, 128])
-  #expect(call.inputPorts["cache2"] == "past_key_values.0.encoder.key")
-  #expect(call.outputPorts["cache2"] == "present.0.encoder.key")
-  #expect(try Catalog.starlingEncoder.initialState().count == 116)
-  #expect(try Catalog.tiny.initialState()["cache0"]?.shape == [1, 16, 0, 4])
-}
+#if NXRT_WORKFLOW
+import NXRTGenAI
 
-@Test func declaredDimensionsMustAgree() throws {
-  let binding = Binding("pixels", "input", 1, [1, -1, -1])
-  var symbols: [Int64: Int64] = [:]
-  _ = try binding.checked(Tensor([0, 0, 0, 0], shape: [1, 2, 2]), &symbols)
-  #expect(throws: (any Error).self) {
-    try binding.checked(Tensor([0, 0], shape: [1, 2, 1]), &symbols)
-  }
-  #expect(throws: (any Error).self) { try binding.checked(nil, &symbols) }
+let workflowDocuments = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+  .appendingPathComponent("../../../catalog/workflows")
+
+@Test func workflowUsesLogicalNames() async throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let graph = workflowDocuments.appendingPathComponent("../../native/relu.onnx.textproto").standardizedFileURL
+  try FileManager.default.copyItem(at: graph, to: root.appendingPathComponent("model.onnx.textproto"))
+  let document = """
+    {"schema_version":"v2","pipeline":{"workflow":{
+      "publication_mode":"commit_only",
+      "inputs":{"signal":{"source":{"kind":"application","name":"pixels"},"role":{"kind":"opaque"},
+        "contract":{"dtype":"float32","shape":[1,4]}}},
+      "outputs":{"scores":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},
+        "contract":{"dtype":"float32","shape":[1,4]}}},
+      "components":{"activation":{"implementation":{"kind":"onnx","artifact":"model.onnx.textproto"}}},
+      "steps":[{"kind":"invoke","component":"activation","inputs":{"X":"signal"},"outputs":{"Y":"result"}},
+               {"kind":"emit","output":"scores","value":"result","mode":"replace"}]
+    }}}
+    """
+  try Data(document.utf8).write(to: root.appendingPathComponent("inference_metadata.json"))
+  let model = try await Workflow.load(root)
+  let input = Tensor([-1, 2, 0, 3], shape: [1, 4])
+  await #expect(throws: (any Error).self) { try await model.run(["X": input], outputs: ["scores"]) }
+  await #expect(throws: (any Error).self) { try await model.run(["pixels": input], outputs: ["Y"]) }
+  let outputs = try await model.run(["pixels": input], outputs: ["scores"])
+  #expect(try outputs["scores"]?.floats() == [0, 2, 0, 3])
+  await model.close()
+  await #expect(throws: (any Error).self) { try await model.reset() }
 }
 
 // Optional host qualification against the pinned files, never a network test.
@@ -30,12 +43,20 @@ import Testing
 func runCatalogStages() async throws {
   let path = try #require(ProcessInfo.processInfo.environment["NXRT_CATALOG_ROOT"])
   let root = URL(fileURLWithPath: path)
-  func run(_ name: String, _ call: CatalogCall, _ inputs: [String: Tensor]) async throws -> [String: Tensor] {
-    let url = root.appendingPathComponent(name).appendingPathComponent(call.artifact)
-    let session = try await Session.load(url)
+  func open(_ name: String, feedback: Bool = false) async throws -> Stage {
+    let folder = root.appendingPathComponent(name)
+    let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+    let graph = try #require(files.first { ["onnx", "textproto"].contains($0.pathExtension) })
+    return try await Stage.load(name, graph, feedback: feedback,
+                                externalData: files.first { $0.lastPathComponent.hasSuffix("_data") }.map { ($0, $0.lastPathComponent) },
+                                metadataRoot: workflowDocuments)
+  }
+  func run(_ name: String, _ outputs: [String], _ inputs: [String: Tensor]) async throws -> [String: Tensor] {
+    let session = try await open(name)
     do {
-      let result = try await call.run(session, inputs)
+      let result = try await session.run(inputs, outputs: outputs)
       await session.close()
+      #expect(Set(result.keys) == Set(outputs))
       return result
     } catch {
       await session.close()
@@ -46,45 +67,56 @@ func runCatalogStages() async throws {
     Tensor([Float](repeating: 0, count: Int(shape.reduce(1, *))), shape: shape)
   }
   let rgb = Tensor(dataType: 2, shape: [1, 224, 224, 3], bytes: Data(count: 224 * 224 * 3))
-  let image = try await run("normalize", Catalog.normalize, ["rgb": rgb])
-  _ = try await run("mobilenet", Catalog.mobilenet, image)
-  _ = try await run("mnist", Catalog.mnist, ["image": zeros([1, 1, 28, 28])])
-  _ = try await run("u2netp", Catalog.u2netp, ["image": zeros([1, 3, 320, 320])])
-  _ = try await run("kolam", Catalog.kolam, ["noise": zeros([1, 100])])
+  let image = try await run("normalize", ["input"], ["rgb": rgb])
+  _ = try await run("mobilenet", ["output"], image)
+  _ = try await run("mnist", ["scores"], ["image": zeros([1, 1, 28, 28])])
+  _ = try await run("u2netp", ["mask"], ["image": zeros([1, 3, 320, 320])])
+  _ = try await run("kolam", ["picture"], ["noise": zeros([1, 100])])
   let ids = try Tensor(int64: [1, 2, 3], shape: [1, 3])
   var text = try ["input_ids": ids, "attention_mask": Tensor(int64: [1, 1, 1], shape: [1, 3])]
-  _ = try await run("mms", Catalog.mms, text)
+  _ = try await run("mms", ["waveform"], text)
   text["token_type_ids"] = try Tensor(int64: [0, 0, 1], shape: [1, 3])
-  _ = try await run("mnli", Catalog.mnli, text)
+  _ = try await run("mnli", ["logits"], text)
   text["token_type_ids"] = nil
   text["position_ids"] = try Tensor(int64: [0, 1, 2], shape: [1, 3])
-  let past = try await run("tiny", Catalog.tiny, text.merging(Catalog.tiny.initialState()) { a, _ in a })
+  let tiny = try await open("tiny", feedback: true)
+  #expect(try await tiny.workflow.info(token: 50256).stop)
+  #expect(try await tiny.workflow.info().vocabulary == 50257)
+  let original = text
+  let first = try await tiny.run(text, outputs: ["logits"])
+  #expect(try await tiny.workflow.info().feedbackBytes == 3 * 4096)
   text["attention_mask"] = try Tensor(int64: Array(repeating: 1, count: 6), shape: [1, 6])
   text["position_ids"] = try Tensor(int64: [3, 4, 5], shape: [1, 3])
-  for key in Catalog.tiny.carries { text[key] = past[key] }
-  _ = try await run("tiny", Catalog.tiny, text)
+  _ = try await tiny.run(text, outputs: ["logits"])
+  #expect(try await tiny.workflow.info().feedbackBytes == 6 * 4096)
+  try await tiny.workflow.reset()
+  #expect(try await tiny.workflow.info().feedbackBytes == 0)
+  let replay = try await tiny.run(original, outputs: ["logits"])
+  #expect(first["logits"]?.bytes == replay["logits"]?.bytes)
+  await tiny.close()
   let pcm = ["pcm": zeros([1, 16000])]
-  let audio = try await run("nemoFeatures", Catalog.nemoFeatures, pcm)
-  _ = try await run("nemo", Catalog.nemo, audio)
-  let block = try await run("starlingFeatures", Catalog.starlingFeatures, ["pcm": zeros([7440])])
-  var state = try Catalog.starlingEncoder.initialState()
+  let audio = try await run("nemoFeatures", ["audio_signal", "length"], pcm)
+  _ = try await run("nemo", ["logprobs"], audio)
+  let block = try await run("starlingFeatures", ["x"], ["pcm": zeros([7440])])
+  let encoder = try await open("starlingEncoder", feedback: true)
   for _ in 0..<2 {
-    state["x"] = block["x"]
-    state = try await run("starlingEncoder", Catalog.starlingEncoder, state)
-    state["encoder_out"] = nil
+    _ = try await encoder.run(block, outputs: ["encoder_out"])
   }
-  var prediction = try await run("starlingDecoder", Catalog.starlingDecoder,
+  await encoder.close()
+  var prediction = try await run("starlingDecoder", ["decoder_out"],
                                  ["y": Tensor(int64: [-1, 0], shape: [1, 2])])
   prediction["encoder_out"] = zeros([1, 512])
-  _ = try await run("starlingJoiner", Catalog.starlingJoiner, prediction)
-  let features = try await run("nanoFeatures", Catalog.nanoFeatures, pcm)
-  let encoded = try await run("nanoEncoder", Catalog.nanoEncoder, features)
-  var decoder = try Catalog.nanoDecoder.initialState()
+  _ = try await run("starlingJoiner", ["logit"], prediction)
+  let features = try await run("nanoFeatures", ["input_features"], pcm)
+  let encoded = try await run("nanoEncoder", ["last_hidden_state", "word_timestamp_logits", "word_boundary_logits"], features)
+  let nano = try await open("nanoDecoder", feedback: true)
+  var decoder: [String: Tensor] = [:]
   decoder["encoder_hidden_states"] = encoded["last_hidden_state"]
   decoder["input_ids"] = ids
   for _ in 0..<2 {
-    let result = try await run("nanoDecoder", Catalog.nanoDecoder, decoder)
-    for key in Catalog.nanoDecoder.carries { decoder[key] = result[key] }
+    _ = try await nano.run(decoder, outputs: ["logits"])
     decoder["input_ids"] = try Tensor(int64: [1], shape: [1, 1])
   }
+  await nano.close()
 }
+#endif

@@ -708,6 +708,9 @@ fn tensor_request(inputs: pipeline::PipelineTensors) -> PipelineGenerateRequest 
     request
 }
 
+mod host;
+pub use host::HostWorkflow;
+
 impl ManagedWorkflow {
     /// Bind every invoked graph. Tensor-only sessions must be free of hidden
     /// semantic state. Explicit tensor carries stay with the interpreter.

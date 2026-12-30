@@ -9,7 +9,7 @@
       "outputs": {
         "mask": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 1, 320, 320]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"u2netp": {"implementation": {"kind": "onnx", "artifact": "u2netp.onnx"}}},
+      "components": {"u2netp": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",

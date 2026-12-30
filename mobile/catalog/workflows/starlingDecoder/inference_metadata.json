@@ -9,7 +9,7 @@
       "outputs": {
         "decoder_out": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 512]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"starlingDecoder": {"implementation": {"kind": "onnx", "artifact": "decoder-epoch-75-avg-11-chunk-16-left-128.onnx"}}},
+      "components": {"starlingDecoder": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",

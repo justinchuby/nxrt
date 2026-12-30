@@ -1,7 +1,6 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
-import ai.nxrt.Session
 import ai.nxrt.Tensor
 import java.io.File
 import kotlinx.coroutines.currentCoroutineContext
@@ -29,9 +28,9 @@ internal class DigitModel(entry: JSONObject, private val directory: File) {
 
     fun classify(pixels: FloatArray, host: ai.nxrt.HostAdmission? = null): Int {
         checkLocal()
-        return Session.open(file.absolutePath, admission = host).use { session ->
+        return Stage.open("mnist", file.absolutePath, admission = host).use { session ->
             val image = Tensor.floats(longArrayOf(1, 1, 28, 28), pixels)
-            val logits = Catalog.mnist.run(session, mapOf("image" to image)).getValue("scores")
+            val logits = session.run(mapOf("image" to image), listOf("scores")).getValue("scores")
             val scores = logits.toFloatArray()
             check(logits.shape.contentEquals(longArrayOf(1, 10)) && scores.size == 10 && scores.all { it.isFinite() }) {
                 "Expected ten finite digit scores from the catalog classifier. Check the installed model."

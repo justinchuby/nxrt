@@ -9,7 +9,7 @@
       "outputs": {
         "input_features": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, "frames", 128]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"nanoFeatures": {"implementation": {"kind": "onnx", "artifact": "cohere_features.onnx.textproto"}}},
+      "components": {"nanoFeatures": {"implementation": {"kind": "onnx", "artifact": "model.onnx.textproto"}}},
       "steps": [
         {
           "kind": "invoke",

@@ -789,7 +789,7 @@ internal fun Models(lifecycle: Lifecycle) {
             }
             if (slot.source == stories.model.url.toString()) {
                 key(slot.root) {
-                    declaration?.let { Text(stories.cacheEstimate(it.signature, 0, Stories.maxRows)) }
+                    Text("Story limit · ${Stories.maxRows} rows")
                     StoryLab(stories, slot.root, lifecycle, idle, storyPrompt, { storyPrompt = it }) { useModel(slot, it) }
                 }
             }

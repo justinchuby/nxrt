@@ -1,7 +1,6 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
-import ai.nxrt.Session
 import ai.nxrt.Tensor
 import android.content.Context
 import android.graphics.*
@@ -103,26 +102,26 @@ internal fun Bitmap.input(): Tensor {
 
 internal data class Prediction(val labels: String, val subject: String)
 
-internal inline fun <T> Context.withNormalizer(host: ai.nxrt.HostAdmission, block: (Session) -> T): T {
+internal inline fun <T> Context.withNormalizer(host: ai.nxrt.HostAdmission, block: (Stage) -> T): T {
     val graph = File.createTempFile("mobilenet_input", ".onnx.textproto", cacheDir)
     return try {
-        assets.open(Catalog.normalize.artifact).use { src -> graph.outputStream().use { src.copyTo(it) } }
-        Session.open(graph.absolutePath, admission = host).use(block)
+        assets.open("mobilenet_input.onnx.textproto").use { src -> graph.outputStream().use { src.copyTo(it) } }
+        Stage.open("normalize", graph.absolutePath, admission = host).use(block)
     } finally {
         graph.delete()
     }
 }
 
 internal suspend fun Context.normalized(bitmap: Bitmap, host: ai.nxrt.HostAdmission): Tensor {
-    val inputs = withNormalizer(host) { Catalog.normalize.run(it, mapOf("rgb" to bitmap.input())) }
+    val inputs = withNormalizer(host) { it.run(mapOf("rgb" to bitmap.input()), listOf("input")) }
     currentCoroutineContext().ensureActive()
     return inputs.getValue("input")
 }
 
 private suspend fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.HostAdmission): Prediction {
     val inputs = mapOf("input" to normalized(bitmap, host))
-    val scores = Session.open(model.absolutePath, maxLoadBytes = 16_000_000, admission = host).use {
-        Catalog.mobilenet.run(it, inputs).getValue("output").toFloatArray()
+    val scores = Stage.open("mobilenet", model.absolutePath, maxLoadBytes = 16_000_000, admission = host).use {
+        it.run(inputs, listOf("output")).getValue("output").toFloatArray()
     }
     val labels = assets.open("synset.txt").bufferedReader().use { it.readLines() }
     return predictScores(scores, labels)
@@ -241,8 +240,8 @@ private suspend fun segment(photo: Bitmap, model: File, host: ai.nxrt.HostAdmiss
     }
     currentCoroutineContext().ensureActive()
     val tensor = Tensor.floats(longArrayOf(1, 3, 320, 320), input)
-    val output = Session.open(model.absolutePath, maxLoadBytes = 5_000_000, admission = host).use {
-        Catalog.u2netp.run(it, mapOf("image" to tensor)).getValue("mask")
+    val output = Stage.open("u2netp", model.absolutePath, maxLoadBytes = 5_000_000, admission = host).use {
+        it.run(mapOf("image" to tensor), listOf("mask")).getValue("mask")
     }
     currentCoroutineContext().ensureActive()
     val scores = output.toFloatArray()
@@ -313,8 +312,8 @@ private fun kolamInput(seed: Int): Tensor {
 private data class Pattern(val image: Bitmap, val summary: String)
 
 private suspend fun generatePattern(seed: Int, model: File, host: ai.nxrt.HostAdmission): Pattern {
-    val output = Session.open(model.absolutePath, maxLoadBytes = 3_000_000, admission = host).use {
-        Catalog.kolam.run(it, mapOf("noise" to kolamInput(seed))).getValue("picture")
+    val output = Stage.open("kolam", model.absolutePath, maxLoadBytes = 3_000_000, admission = host).use {
+        it.run(mapOf("noise" to kolamInput(seed)), listOf("picture")).getValue("picture")
     }
     currentCoroutineContext().ensureActive()
     val values = output.toFloatArray()

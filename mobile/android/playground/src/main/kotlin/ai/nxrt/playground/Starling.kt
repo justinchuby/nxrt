@@ -2,7 +2,6 @@ package ai.nxrt.playground
 
 import ai.nxrt.HostAdmission
 import ai.nxrt.HubSelection
-import ai.nxrt.Session
 import ai.nxrt.Tensor
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -79,27 +78,25 @@ internal class CaptionWindows {
     }
 }
 
-private class Starling(private val features: Session, private val encoder: Session,
-                       private val decoder: Session, private val joiner: Session, private val tokens: List<String>) {
-    private val state = Catalog.starlingEncoder.initialState()
+private class Starling(private val features: Stage, private val encoder: Stage,
+                       private val decoder: Stage, private val joiner: Stage, private val tokens: List<String>) {
     private var last = 0L
     private fun decode(previous: Long, current: Long) =
-        Catalog.starlingDecoder.run(decoder, mapOf("y" to Tensor.longs(longArrayOf(1, 2), longArrayOf(previous, current)))).getValue("decoder_out")
+        decoder.run(mapOf("y" to Tensor.longs(longArrayOf(1, 2), longArrayOf(previous, current))), listOf("decoder_out")).getValue("decoder_out")
     private var prediction = decode(-1, 0)
     private var blanks = 0
     private var text = ""
 
     suspend fun step(block: FloatArray): String {
         currentCoroutineContext().ensureActive()
-        val x = Catalog.starlingFeatures.run(features, mapOf("pcm" to Tensor.floats(longArrayOf(7440), block)))
-        val result = Catalog.starlingEncoder.run(encoder, state + x)
-        for (key in state.keys) state[key] = result.getValue(key)
+        val x = features.run(mapOf("pcm" to Tensor.floats(longArrayOf(7440), block)), listOf("x"))
+        val result = encoder.run(x, listOf("encoder_out"))
         val frames = result.getValue("encoder_out").toFloatArray()
         require(frames.size == 8 * 512) { "Unexpected Starling encoder width. Reinstall the model." }
         for (i in frames.indices step 512) {
             currentCoroutineContext().ensureActive()
             val frame = Tensor.floats(longArrayOf(1, 512), frames.copyOfRange(i, i + 512))
-            val scores = Catalog.starlingJoiner.run(joiner, mapOf("encoder_out" to frame, "decoder_out" to prediction)).getValue("logit").toFloatArray()
+            val scores = joiner.run(mapOf("encoder_out" to frame, "decoder_out" to prediction), listOf("logit")).getValue("logit").toFloatArray()
             require(scores.size == tokens.size) { "Starling vocabulary mismatch. Reinstall the model." }
             var best = 0
             for (j in scores.indices) if (scores[j] > scores[best]) best = j
@@ -152,10 +149,10 @@ private suspend fun Context.captions(selection: HubSelection, root: File, host: 
     Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
         withContext(worker) {
             val files = selection.open(root)
-            fun open(i: Int) = Session.open(files[i].absolutePath, maxLoadBytes = selection.files[i].bytes, admission = host)
+            fun open(i: Int) = Stage.open(listOf("starlingEncoder", "starlingDecoder", "starlingJoiner")[i], files[i].absolutePath, maxLoadBytes = selection.files[i].bytes, admission = host, feedback = i == 0)
             // Exclude the 16 trailing disambiguation symbols from the joiner vocabulary.
             val tokens = files[3].readLines().take(16000).map { it.substringBeforeLast(' ') }
-            withFeatures(host, Catalog.starlingFeatures.artifact) { features ->
+            withFeatures(host, "starlingFeatures", "starling_features.onnx.textproto") { features ->
                 open(0).use { encoder -> open(1).use { decoder -> open(2).use { joiner ->
                     val model = Starling(features, encoder, decoder, joiner, tokens)
                     val windows = CaptionWindows()

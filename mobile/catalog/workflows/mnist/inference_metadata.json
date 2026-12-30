@@ -9,7 +9,7 @@
       "outputs": {
         "scores": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 10]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"mnist": {"implementation": {"kind": "onnx", "artifact": "mnist-12.onnx"}}},
+      "components": {"mnist": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",

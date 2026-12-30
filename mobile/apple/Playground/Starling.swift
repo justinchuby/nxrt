@@ -67,9 +67,8 @@ struct CaptionTiming: Sendable {
 private struct Starling {
   typealias Update = @MainActor @Sendable (String, String) -> Void
   private var timing = CaptionTiming()
-  let front, encoder, decoder, joiner: Session
+  let front, encoder, decoder, joiner: Stage
   let tokens: [String]
-  var state: [String: Tensor] = [:]
   var prediction: Tensor?
   var last: Int64 = 0
   var blanks = 0
@@ -77,16 +76,15 @@ private struct Starling {
   private var pcm = [Float](repeating: 0, count: 120)
   private var first = true
 
-  init(_ sessions: [Session], tokens: [String]) async throws {
+  init(_ sessions: [Stage], tokens: [String]) async throws {
     (front, encoder, decoder, joiner) = (sessions[0], sessions[1], sessions[2], sessions[3])
     self.tokens = tokens
-    state = try Catalog.starlingEncoder.initialState()
     prediction = try await decode(-1, 0)
   }
 
   private func decode(_ previous: Int64, _ current: Int64) async throws -> Tensor {
     let y = try Tensor(int64: [previous, current], shape: [1, 2])
-    guard let d = try await Catalog.starlingDecoder.run(decoder, ["y": y])["decoder_out"] else {
+    guard let d = try await decoder.run(["y": y], outputs: ["decoder_out"])["decoder_out"] else {
       throw LabError("Missing Starling prediction. Reinstall the model.")
     }
     return d
@@ -106,9 +104,8 @@ private struct Starling {
       pcm.removeFirst(CaptionTiming.hopSamples)
       let start = ContinuousClock.now
       let input = Tensor(window, shape: [7440])
-      let x = try await Catalog.starlingFeatures.run(front, ["pcm": input])
-      let result = try await Catalog.starlingEncoder.run(encoder, state.merging(x) { _, new in new })
-      for key in state.keys { state[key] = result[key] }
+      let x = try await front.run(["pcm": input], outputs: ["x"])
+      let result = try await encoder.run(x, outputs: ["encoder_out"])
       guard let frames = try result["encoder_out"]?.floats(), frames.count == 8 * 512 else {
         throw LabError("Unexpected Starling encoder width. Reinstall the model.")
       }
@@ -116,7 +113,7 @@ private struct Starling {
         try Task.checkCancellation()
         let frame = Tensor(Array(frames[i..<i+512]), shape: [1, 512])
         guard let prediction else { throw LabError("Missing Starling decoder state. Start again.") }
-        let output = try await Catalog.starlingJoiner.run(joiner, ["encoder_out": frame, "decoder_out": prediction])
+        let output = try await joiner.run(["encoder_out": frame, "decoder_out": prediction], outputs: ["logit"])
         guard let scores = try output["logit"]?.floats(), scores.count == tokens.count,
               let best = scores.indices.max(by: { scores[$0] < scores[$1] }) else {
           throw LabError("Starling vocabulary mismatch. Reinstall the model.")
@@ -147,12 +144,12 @@ private struct Starling {
     let audio: [Float]? = sample ? try files.dropFirst(4).flatMap {
       try Speech.waveform($0, maxFrames: 240000).floats() + [Float](repeating: 0, count: 32000)
     } : nil
-    var sessions: [Session] = []
+    var sessions: [Stage] = []
     do {
-      let feature = try Speech.resource(Catalog.starlingFeatures.artifact)
-      for url in [feature] + files.prefix(3) {
+      let feature = try Speech.resource("starling_features.onnx.textproto")
+      for (name, url) in zip(["starlingFeatures", "starlingEncoder", "starlingDecoder", "starlingJoiner"], [feature] + files.prefix(3)) {
         try Task.checkCancellation()
-        sessions.append(try await Session.load(url, maxLoadBytes: 300_000_000, admission: admission))
+        sessions.append(try await Stage.load(name, url, maxLoadBytes: 300_000_000, admission: admission, feedback: name == "starlingEncoder"))
       }
       var model = try await Starling(sessions, tokens: tokens)
       try await SpeechStream.input(audio, ready: ready) { blocks, rate in

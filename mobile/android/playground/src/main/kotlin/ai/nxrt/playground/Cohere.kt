@@ -2,12 +2,10 @@ package ai.nxrt.playground
 
 import ai.nxrt.HostAdmission
 import ai.nxrt.HubSelection
-import ai.nxrt.Session
 import ai.nxrt.Tensor
 import ai.nxrt.Tokenizer
 import android.content.Context
 import java.io.File
-import java.nio.file.Files
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.exp
@@ -43,16 +41,19 @@ internal class CaptionSegment {
     }
 }
 
-private class Cohere(private val front: Session, private val encoder: Session,
-                     private val decoder: Session, private val tokenizer: Tokenizer, private val alignment: Tokenizer) {
+private class Cohere(private val front: Stage, private val encoder: Stage,
+                     private val decoder: Stage, private val tokenizer: Tokenizer, private val alignment: Tokenizer) {
     suspend fun recognize(audio: FloatArray, start: Long?): Pair<String, List<String>> {
         val input = Tensor.floats(longArrayOf(1, audio.size.toLong()), audio)
-        val features = Catalog.nanoFeatures.run(front, mapOf("pcm" to input))
+        val features = front.run(mapOf("pcm" to input), listOf("input_features"))
         val outputs = if (start == null) listOf("last_hidden_state")
             else listOf("last_hidden_state", "word_timestamp_logits", "word_boundary_logits")
-        val encoded = Catalog.nanoEncoder.run(encoder, features, outputs.toSet())
+        val encoded = encoder.run(features, outputs)
         val hidden = encoded.getValue("last_hidden_state")
-        val feeds = Catalog.nanoDecoder.initialState()
+        decoder.workflow.reset()
+        val vocab = decoder.workflow.info().vocabulary
+        require(vocab > 0)
+        val feeds = mutableMapOf<String, Tensor>()
         feeds["encoder_hidden_states"] = hidden
         // Auto language, verbatim transcription prompt from processor_config.json.
         var ids = longArrayOf(13764, 7, 4, 5, 221, 21)
@@ -60,13 +61,13 @@ private class Cohere(private val front: Session, private val encoder: Session,
         repeat(192) {
             currentCoroutineContext().ensureActive()
             feeds["input_ids"] = Tensor.longs(longArrayOf(1, ids.size.toLong()), ids)
-            val out = Catalog.nanoDecoder.run(decoder, feeds)
+            val out = decoder.run(feeds, listOf("logits"))
             val scores = out.getValue("logits").toFloatArray()
-            val offset = scores.size - Catalog.nanoDecoderVocabulary
+            val offset = scores.size - vocab
             require(offset >= 0) { "Unexpected Nano vocabulary. Reinstall the model." }
             val id = ((offset until scores.size).maxBy { scores[it] } - offset).toLong()
             if (id == 1L) return "" to emptyList()
-            if (id in Catalog.nanoDecoderStops) {
+            if (decoder.workflow.info(id).stop) {
                 val phrase = tokenizer.decode(generated.toLongArray(), skipSpecialTokens = true).trim()
                 if (start == null || phrase.isBlank()) return phrase to emptyList()
                 return phrase to NanoAlignment.timeline(phrase, tokenizer, alignment,
@@ -75,7 +76,6 @@ private class Cohere(private val front: Session, private val encoder: Session,
             }
             generated.add(id)
             ids = longArrayOf(id)
-            for (key in Catalog.nanoDecoder.carries) feeds[key] = out.getValue(key)
         }
         error("Nano reached its token limit. Try shorter phrases.")
     }
@@ -101,68 +101,55 @@ internal suspend fun Context.cohereCaptions(selection: HubSelection, root: File,
         withContext(worker) {
             val files = selection.open(root)
             val audio = if (sample) samples() else null
-            val dir = Files.createTempDirectory(cacheDir.toPath(), "cohere")
-            try {
-                // Some Android filesystems deny hard links between app directories.
-                val paths = selection.files.take(4).mapIndexed { i, pin ->
-                    currentCoroutineContext().ensureActive()
-                    val target = dir.resolve(pin.filename)
-                    try {
-                        Files.createLink(target, files[i].toPath())
-                    } catch (_: java.io.IOException) {
-                        Files.copy(files[i].toPath(), target)
+            fun open(i: Int) = Stage.open(
+                if (i == 0) "nanoEncoder" else "nanoDecoder", files[i].absolutePath,
+                maxLoadBytes = 600_000_000, admission = host, feedback = i == 2,
+                externalData = files[i + 1] to selection.files[i + 1].filename)
+            withFeatures(host, "nanoFeatures", "cohere_features.onnx.textproto") { front ->
+                Tokenizer(files[5].readBytes()).use { alignment ->
+                open(0).use { encoder -> open(2).use { decoder -> Tokenizer(files[4].readBytes()).use { tokenizer ->
+                    val model = Cohere(front, encoder, decoder, tokenizer, alignment)
+                    var stamps = emptyList<String>()
+                    val segment = CaptionSegment()
+                    var committed = ""
+                    var compute = Duration.ZERO
+                    var samples = 0L
+                    suspend fun emit(event: CaptionSegment.Event?) {
+                        if (event == null) return
+                        currentCoroutineContext().ensureActive()
+                        val start = TimeSource.Monotonic.markNow()
+                        val (phrase, lines) = model.recognize(event.audio, if (event.final) samples - event.consumed else null)
+                        if (lines.isNotEmpty()) {
+                            stamps = (stamps + lines).takeLast(128)
+                            withContext(Dispatchers.Main.immediate) { timeline(stamps.joinToString("\n")) }
+                        }
+                        compute += start.elapsedNow()
+                        val value = listOf(committed, phrase).filter { it.isNotEmpty() }.joinToString("\n").takeLast(1600)
+                        if (event.final) committed = value
+                        val ratio = "%.3f".format(compute / (samples / 16000.0).seconds)
+                        val summary = (if (event.final) "Final" else "Draft") + " · Compute RTF " + ratio
+                        withContext(Dispatchers.Main.immediate) { update(value, summary) }
                     }
-                    target.toString()
-                }
-                fun open(i: Int) = Session.open(paths[i], maxLoadBytes = 600_000_000, admission = host)
-                withFeatures(host, Catalog.nanoFeatures.artifact) { front ->
-                    Tokenizer(files[5].readBytes()).use { alignment ->
-                    open(0).use { encoder -> open(2).use { decoder -> Tokenizer(files[4].readBytes()).use { tokenizer ->
-                        val model = Cohere(front, encoder, decoder, tokenizer, alignment)
-                        var stamps = emptyList<String>()
-                        val segment = CaptionSegment()
-                        var committed = ""
-                        var compute = Duration.ZERO
-                        var samples = 0L
-                        suspend fun emit(event: CaptionSegment.Event?) {
-                            if (event == null) return
-                            currentCoroutineContext().ensureActive()
-                            val start = TimeSource.Monotonic.markNow()
-                            val (phrase, lines) = model.recognize(event.audio, if (event.final) samples - event.consumed else null)
-                            if (lines.isNotEmpty()) {
-                                stamps = (stamps + lines).takeLast(128)
-                                withContext(Dispatchers.Main.immediate) { timeline(stamps.joinToString("\n")) }
-                            }
-                            compute += start.elapsedNow()
-                            val value = listOf(committed, phrase).filter { it.isNotEmpty() }.joinToString("\n").takeLast(1600)
-                            if (event.final) committed = value
-                            val ratio = "%.3f".format(compute / (samples / 16000.0).seconds)
-                            val summary = (if (event.final) "Final" else "Draft") + " · Compute RTF " + ratio
-                            withContext(Dispatchers.Main.immediate) { update(value, summary) }
-                        }
-                        suspend fun push(frame: FloatArray) {
-                            samples += frame.size
-                            emit(segment.push(frame))
-                        }
-                        if (audio == null) {
-                            microphone(stop, ready, ::captureBlocks).captionQueue(80).collect { push(it) }
-                        } else {
-                            withContext(Dispatchers.Main.immediate) { ready() }
-                            val clock = TimeSource.Monotonic.markNow()
-                            val pcm = audio.reduce { a, b -> a + b }
-                            for (i in pcm.indices step 1600) {
-                                if (stop.isCompleted) break
-                                val end = minOf(i + 1600, pcm.size)
-                                delay(end / 16L - clock.elapsedNow().inWholeMilliseconds)
-                                push(pcm.copyOfRange(i, end))
-                            }
-                        }
-                        emit(segment.finish())
-                    } } }
+                    suspend fun push(frame: FloatArray) {
+                        samples += frame.size
+                        emit(segment.push(frame))
                     }
+                    if (audio == null) {
+                        microphone(stop, ready, ::captureBlocks).captionQueue(80).collect { push(it) }
+                    } else {
+                        withContext(Dispatchers.Main.immediate) { ready() }
+                        val clock = TimeSource.Monotonic.markNow()
+                        val pcm = audio.reduce { a, b -> a + b }
+                        for (i in pcm.indices step 1600) {
+                            if (stop.isCompleted) break
+                            val end = minOf(i + 1600, pcm.size)
+                            delay(end / 16L - clock.elapsedNow().inWholeMilliseconds)
+                            push(pcm.copyOfRange(i, end))
+                        }
+                    }
+                    emit(segment.finish())
+                } } }
                 }
-            } finally {
-                dir.toFile().deleteRecursively()
             }
         }
     }

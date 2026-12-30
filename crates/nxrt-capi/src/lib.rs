@@ -44,6 +44,8 @@ pub mod ports;
 pub mod state;
 #[cfg(feature = "text")]
 pub mod text;
+#[cfg(feature = "workflow")]
+pub mod workflow;
 
 use nxrt_session::{InferenceSession, SessionBuilder, SessionError, Tensor};
 

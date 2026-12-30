@@ -33,6 +33,10 @@ let package = Package(
 if FileManager.default.fileExists(
   atPath: Context.packageDirectory + "/Artifacts/CNXRT.xcframework/macos-arm64/Headers/onnx_genai.h"
 ) {
+  for target in package.targets where ["PlaygroundKit", "NXRTTests"].contains(target.name) {
+    target.dependencies.append("NXRTGenAI")
+    target.swiftSettings = [.define("NXRT_WORKFLOW")]
+  }
   package.products.append(.library(name: "NXRTGenAI", targets: ["NXRTGenAI"]))
   package.targets.append(.target(name: "NXRTGenAI", dependencies: ["NXRT", "CNXRT"]))
   package.targets.append(.testTarget(name: "NXRTGenAITests", dependencies: ["NXRTGenAI", "NXRT"]))

@@ -80,8 +80,8 @@ def generate():
             raw = re.sub(rf"\b{rust}\b", c, raw)
     # cbindgen emits a guard per cfg item. Keep optional declarations in their
     # own header so consumers can include nxrt.h first, including Swift modules.
-    core, hub, text = [], [], []
-    groups = {"#if defined(NXRT_HUB)": hub, "#if defined(NXRT_TEXT)": text}
+    core, hub, text, workflow = [], [], [], []
+    groups = {"#if defined(NXRT_WORKFLOW)": workflow, "#if defined(NXRT_HUB)": hub, "#if defined(NXRT_TEXT)": text}
     target = core
     for line in raw.splitlines():
         if line in groups and target is core:
@@ -93,7 +93,7 @@ def generate():
             sys.exit(f"Unexpected cbindgen directive {line!r}. Map new feature gates explicitly.")
         elif line or (target and target[-1]):
             target.append(line)
-    if target is not core or not all([core, hub, text]):
+    if target is not core or not all([core, hub, text, workflow]):
         sys.exit("Incomplete C ABI output. Check the feature mappings in cbindgen.toml.")
     genai = subprocess.check_output(
         ["cbindgen", "--config", str(CRATE / "cbindgen.toml"), "src/lib.rs"], cwd=GENAI, text=True
@@ -101,6 +101,7 @@ def generate():
     return {
         "onnx_genai.h": header("ONNX_GENAI_H", "#include <stddef.h>\n#include <stdint.h>",
                                genai, GENAI.name),
+        "nxrt_workflow.h": header("NXRT_WORKFLOW_H", '#include "nxrt.h"', "\n".join(workflow)),
         "nxrt.h": header("NXRT_CAPI_H", CORE, "\n".join(core)),
         "nxrt_text.h": header("NXRT_TEXT_H", TEXT, "\n".join(text)),
         "nxrt_hub.h": header("NXRT_HUB_H", HUB, "\n".join(hub)),
@@ -140,6 +141,7 @@ def check_exports(headers):
     # The archive reader adds no ABI symbols. Check both the lean package
     # configuration and the combined static library used by both mobile SDKs.
     for features, extra in [
+        ("workflow", declarations(headers["nxrt_workflow.h"])),
         ("", set()), ("package", set()), ("hub", hub), ("text", text),
         ("hub,text", hub | text), ("package,hub,text", hub | text),
     ]:

@@ -2668,6 +2668,7 @@ dependencies = [
 name = "nxrt-capi"
 version = "0.1.0-dev.9"
 dependencies = [
+ "nxrt-engine",
  "nxrt-ep-api",
  "nxrt-hub",
  "nxrt-ir",

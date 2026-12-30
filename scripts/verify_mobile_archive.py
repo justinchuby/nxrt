@@ -14,9 +14,10 @@ def check(archive, headers, genai, nm):
     for name in ["nxrt.h", "nxrt_hub.h", "nxrt_text.h"]:
         expected.update(declarations((headers / name).read_text()))
     generation = headers / "onnx_genai.h"
-    if genai != generation.exists():
+    if genai != generation.exists() or genai != (headers / "nxrt_workflow.h").exists():
         raise SystemExit(f"{archive}: GenAI header disagrees with selected SDK features")
     if genai:
+        expected.update(declarations((headers / "nxrt_workflow.h").read_text()))
         expected.update(declarations(generation.read_text(), "oge_"))
     # Inspect native symbols only. Apple nm can be older than rustc's embedded LLVM.
     # In an archive, -j also prints object member labels terminated by a colon.

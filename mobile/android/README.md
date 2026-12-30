@@ -85,7 +85,7 @@ error details, thread ownership, double close and a refused run after close.
 
 ## Playground
 
-Playground selects the GenAI variant for packaged text generation. Apps that
+Playground selects the GenAI variant for [named tensor workflows](../README.md#run-a-workflow) and packaged text generation. Apps that
 only need tensor inference can still use the core AAR.
 
 With the same prerequisites, attach an ARM64 Android device and run

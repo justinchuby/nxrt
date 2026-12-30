@@ -19,6 +19,18 @@ import org.junit.Test
 class PlaygroundTest {
     @get:Rule val ui = createAndroidComposeRule<PlaygroundActivity>()
 
+    @Test fun bundledWorkflow() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        ai.nxrt.HostAdmission(1).use { host ->
+            context.withNormalizer(host) { model ->
+                val rgb = ai.nxrt.Tensor(2, longArrayOf(1, 224, 224, 3), ByteArray(224 * 224 * 3))
+                val pixels = model.run(mapOf("rgb" to rgb), listOf("input")).getValue("input")
+                check(pixels.shape.contentEquals(longArrayOf(1, 3, 224, 224)))
+                check(pixels.toFloatArray().all { it.isFinite() })
+            }
+        }
+    }
+
     private fun waitForText(text: String, timeout: Long = 10000, substring: Boolean = false) {
         ui.waitUntil(timeout) { ui.onAllNodesWithText(text, substring = substring).fetchSemanticsNodes().isNotEmpty() }
     }
@@ -314,7 +326,7 @@ class PlaygroundTest {
         waitForText("Generate story", 90000)
         ui.onNodeWithText("Inspect model").performScrollTo().performClick()
         ui.waitUntil(10000) {
-            ui.onAllNodesWithText("95 rows · 389120 B", substring = true).fetchSemanticsNodes().isNotEmpty()
+            ui.onAllNodesWithText("Story limit · 95 rows", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         ui.onNodeWithText("Generate story").performScrollTo().performClick()
         ui.waitUntil(45000) {
@@ -325,8 +337,7 @@ class PlaygroundTest {
             ui.onAllNodesWithText("Prefill run", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         ui.onNodeWithText("Token gap median", substring = true).assertExists()
-        ui.onNodeWithText("KV estimate · 35 rows · 143360 B", substring = true).assertExists()
-        ui.onNodeWithText("Returned KV · 143360 B", substring = true).assertExists()
+        ui.onNodeWithText("Retained KV · 35 rows · 143360 B", substring = true).assertExists()
         removeExample("Download TinyStories")
     }
 

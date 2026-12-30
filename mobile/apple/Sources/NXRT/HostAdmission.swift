@@ -4,7 +4,7 @@ import CNXRT
 /// Updates can run on any thread. No native call is interrupted by a decrease.
 public final class HostAdmission: @unchecked Sendable {
   // The opaque handle is immutable and Rust synchronizes the shared counters.
-  let handle: OpaquePointer
+  package let handle: OpaquePointer
 
   public struct Snapshot: Sendable, Equatable {
     public let limit: UInt32

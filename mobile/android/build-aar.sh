@@ -26,7 +26,7 @@ trap 'rm -rf "$headers"' EXIT
 cp crates/nxrt-capi/include/nxrt{,_text,_hub}.h "$headers/"
 python3 scripts/verify_mobile_archive.py target/aarch64-linux-android/release/libnxrt_capi.a \
     "$headers" --features sdk --nm "$tools/llvm-nm"
-cp crates/nxrt-genai-capi/include/onnx_genai.h "$headers/"
+cp crates/nxrt-capi/include/nxrt_workflow.h crates/nxrt-genai-capi/include/onnx_genai.h "$headers/"
 python3 scripts/verify_mobile_archive.py target/aarch64-linux-android/release/libnxrt_mobile_capi.a \
     "$headers" --features genai --nm "$tools/llvm-nm"
 gradle -p mobile/android :assembleRelease "$@"

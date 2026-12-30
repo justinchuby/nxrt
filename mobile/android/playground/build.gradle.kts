@@ -37,6 +37,7 @@ android {
     androidResources { noCompress += "wav" }
     sourceSets["androidTest"].assets.srcDir("../../native/tests")
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("fixture"))
+    sourceSets["main"].resources.srcDir("../../catalog/workflows")
 }
 
 // Bundle only these three trusted native libraries, never an arbitrary download tree.
@@ -96,7 +97,7 @@ dependencies {
 }
 
 tasks.withType<Test>().configureEach {
-    if (System.getenv("NXRT_MNIST_MODEL") != null) {
+    if (System.getenv("NXRT_MNIST_MODEL") != null || System.getenv("NXRT_CATALOG_ROOT") != null) {
         outputs.upToDateWhen { false }
         jvmArgs("-Xcheck:jni", "-Djava.library.path=" + file("../../../target/debug").absolutePath)
     }

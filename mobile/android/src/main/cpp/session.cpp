@@ -171,14 +171,15 @@ jobjectArray copyOutputs(JNIEnv *env, const Outputs &result) {
     return array;
 }
 
-jobjectArray run(JNIEnv *env, NxrtSession *session, jobjectArray names, jobjectArray tensors,
-                 jobjectArray outputs) {
+template <typename Handle, typename Run>
+jobjectArray run(JNIEnv *env, Handle *session, jobjectArray names, jobjectArray tensors,
+                 jobjectArray outputs, Run invoke) {
     const Names input(env, names), output(env, outputs);
     auto owned = readTensors(env, input, tensors);
     std::vector<const NxrtValue *> inputs;
     for (auto &value : owned) inputs.push_back(value.get());
     Outputs result(output.pointers.size());
-    check(env, nxrt_run(session, input.pointers.data(), inputs.data(), inputs.size(),
+    check(env, invoke(session, input.pointers.data(), inputs.data(), inputs.size(),
                         output.pointers.data(), result.values.size(), result.values.data()));
 
     return copyOutputs(env, result);
@@ -266,7 +267,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_Native_open(JNIEnv *env, jobject
 extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_Native_run(
     JNIEnv *env, jobject, jlong ptr, jobjectArray names, jobjectArray tensors, jobjectArray outputs) {
     return guarded<jobjectArray>(env, [&] {
-        return run(env, reinterpret_cast<NxrtSession *>(ptr), names, tensors, outputs);
+        return run(env, reinterpret_cast<NxrtSession *>(ptr), names, tensors, outputs, nxrt_run);
     });
 }
 
@@ -714,6 +715,56 @@ Java_ai_nxrt_TextNative_release(JNIEnv *, jobject, jlong handle) {
 
 #ifdef NXRT_GENAI
 #include <onnx_genai.h>
+#include <nxrt_workflow.h>
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_WorkflowNative_open(
+    JNIEnv *env, jobject, jbyteArray path, jbyteArray entry, jint capacity,
+    jboolean feedback, jlong limit, jlong host) {
+    return guarded<jlong>(env, [&] {
+        NxrtSessionOptions *raw = nullptr;
+        check(env, nxrt_create_session_options(&raw));
+        std::unique_ptr<NxrtSessionOptions, decltype(&nxrt_release_session_options)>
+            options(raw, nxrt_release_session_options);
+        if (host) check(env, nxrt_set_session_admission(raw, reinterpret_cast<NxrtAdmission *>(host)));
+        if (limit) check(env, nxrt_limit_model_load_bytes(raw, static_cast<size_t>(limit)));
+        NxrtWorkflow *workflow = nullptr;
+        check(env, nxrt_create_workflow(utf8(env, path).c_str(), entry ? utf8(env, entry).c_str() : nullptr,
+                                        capacity, feedback, raw, &workflow));
+        return reinterpret_cast<jlong>(workflow);
+    });
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_WorkflowNative_run(
+    JNIEnv *env, jobject, jlong ptr, jobjectArray names, jobjectArray tensors, jobjectArray outputs) {
+    return guarded<jobjectArray>(env, [&] {
+        return run(env, reinterpret_cast<NxrtWorkflow *>(ptr), names, tensors, outputs, nxrt_run_workflow);
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_WorkflowNative_reset(JNIEnv *env, jobject, jlong ptr) {
+    guarded<int>(env, [&] {
+        check(env, nxrt_reset_workflow(reinterpret_cast<NxrtWorkflow *>(ptr)));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL Java_ai_nxrt_WorkflowNative_info(JNIEnv *env, jobject, jlong ptr, jlong token) {
+    return guarded<jlongArray>(env, [&] {
+        size_t vocab, bytes;
+        int32_t stop;
+        check(env, nxrt_workflow_info(reinterpret_cast<NxrtWorkflow *>(ptr), token, &vocab, &stop, &bytes));
+        const jlong fields[] = {arraySize(vocab), stop, static_cast<jlong>(bytes)};
+        auto result = required(env->NewLongArray(3));
+        env->SetLongArrayRegion(result, 0, 3, fields);
+        checked(env);
+        return result;
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_WorkflowNative_close(JNIEnv *, jobject, jlong ptr) {
+    nxrt_release_workflow(reinterpret_cast<NxrtWorkflow *>(ptr));
+}
+
 
 namespace {
 void generationFailure(JNIEnv *env) {

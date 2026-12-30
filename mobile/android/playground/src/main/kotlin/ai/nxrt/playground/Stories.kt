@@ -1,9 +1,6 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
-import ai.nxrt.ModelSignature
-import ai.nxrt.inputPayloadChange
-import ai.nxrt.Session
 import ai.nxrt.Tensor
 import ai.nxrt.Tokenizer
 import android.content.Context
@@ -30,30 +27,6 @@ internal class Stories(context: Context) {
     val model = context.pin("tiny.json")
     val tokenizer = context.pin("tiny_tokenizer.json")
 
-    // Only this pinned demo knows which tensor inputs carry KV and their axes.
-    fun cacheEstimate(signature: ModelSignature, from: Int, to: Int): String {
-        val unknown = "KV payload estimate unavailable"
-        val names = Catalog.tiny.carries.map { Catalog.tiny.inputPorts.getValue(it) }.toSet()
-        val cache = signature.inputs.filter { it.name in names }
-        if (cache.isEmpty()) return unknown
-        val begin = mutableMapOf<Long, Long>()
-        val end = mutableMapOf<Long, Long>()
-        for (port in cache) {
-            val shape = port.shape ?: return unknown
-            if (shape.size != 4 || shape[2] >= 0 || shape[2] == shape[0] || (shape[0] != 1L && shape[0] >= 0)) return unknown
-            if (shape[0] < 0) {
-                begin[shape[0]] = 1
-                end[shape[0]] = 1
-            }
-            begin[shape[2]] = from.toLong()
-            end[shape[2]] = to.toLong()
-        }
-        val change = signature.inputPayloadChange(cache.map { it.name }.toSet(), begin, end)
-        val bytes = change.after.inputBytes ?: return unknown
-        val growth = change.deltaBytes ?: return unknown
-        return "KV estimate · $to rows · $bytes B (+$growth B since $from rows) · excludes workspace"
-    }
-
     private fun ids(values: LongArray) = Tensor.longs(longArrayOf(1, values.size.toLong()), values)
 
     // Keep every native call, including close, on the same worker.
@@ -67,39 +40,35 @@ internal class Stories(context: Context) {
             Tokenizer(tokenizer.open(root).readBytes()).use { codec ->
                 var next = codec.encode(prompt)
                 require(next.size in 1..promptLimit) { "Enter 1–64 prompt tokens." }
-                val promptRows = next.size
                 val sequence = next.toMutableList()
                 ensureActive()
-                Session.open(path.absolutePath, maxLoadBytes = 16_000_000, admission = host).use { session ->
-                    val ports = session.signature()
-                    var past: Map<String, Tensor> = Catalog.tiny.initialState()
+                Stage.open("tiny", path.absolutePath, maxLoadBytes = 16_000_000, admission = host, feedback = true).use { session ->
+                    val vocab = session.workflow.info().vocabulary
+                    require(vocab > 0) { "Missing decoder vocabulary." }
                     var offset = 0
                     var previous = codec.decode(sequence.toLongArray(), skipSpecialTokens = true)
                     for (step in 0 until generationLimit) {
                         ensureActive()
-                        val inputs = mutableMapOf(
+                        val inputs = mapOf(
                             "input_ids" to ids(next),
                             "position_ids" to ids(LongArray(next.size) { (offset + it).toLong() }),
                             "attention_mask" to ids(LongArray(offset + next.size) { 1L }),
                         )
-                        for (key in Catalog.tiny.carries) inputs[key] = past.getValue(key)
                         val runStart = elapsedRealtimeNanos()
-                        past = Catalog.tiny.run(session, inputs)
+                        val result = session.run(inputs, listOf("logits"))
                         if (step == 0) {
                             val seconds = (elapsedRealtimeNanos() - runStart) / 1e9
                             if (seconds > 0) timing.prefillRate = next.size / seconds
                         }
                         ensureActive()
-                        val logits = past.getValue("logits").toFloatArray()
-                        val vocab = Catalog.tinyVocabulary
+                        val logits = result.getValue("logits").toFloatArray()
                         check(logits.size == vocab * next.size)
                         val id = (0 until vocab).maxBy { logits[logits.size - vocab + it].also { check(it.isFinite()) } }
-                        if (id.toLong() in Catalog.tinyStops || step == generationLimit - 1) {
-                            val bytes = Catalog.tiny.carries.map { past.getValue(it) }.sumOf { it.data.size.toLong() }
-                            timing.cacheSummary = cacheEstimate(ports, promptRows, offset + next.size) +
-                                "\nReturned KV · $bytes B"
+                        val info = session.workflow.info(id.toLong())
+                        if (info.stop || step == generationLimit - 1) {
+                            timing.cacheSummary = "Retained KV · ${offset + next.size} rows · ${info.feedbackBytes} B"
                         }
-                        if (id.toLong() in Catalog.tinyStops) {
+                        if (info.stop) {
                             timing.record((elapsedRealtimeNanos() - start) / 1e9, false)
                             break
                         }

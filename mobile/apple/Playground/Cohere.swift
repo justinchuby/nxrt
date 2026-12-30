@@ -26,15 +26,18 @@ struct CaptionSegment {
 }
 
 struct Cohere {
-  let front, encoder, decoder: Session
+  let front, encoder, decoder: Stage
   let tokenizer, alignment: Tokenizer
 
   private func recognize(_ audio: [Float], start: Int?) async throws -> (String, [String]) {
     let input = Tensor(audio, shape: [1, Int64(audio.count)])
-    let features = try await Catalog.nanoFeatures.run(front, ["pcm": input])
+    let features = try await front.run(["pcm": input], outputs: ["input_features"])
     let outputs = ["last_hidden_state"] + (start == nil ? [] : ["word_timestamp_logits", "word_boundary_logits"])
-    let hidden = try await Catalog.nanoEncoder.run(encoder, features, selecting: Set(outputs))
-    var feeds = try Catalog.nanoDecoder.initialState()
+    let hidden = try await encoder.run(features, outputs: outputs)
+    try await decoder.workflow.reset()
+    let vocab = try await decoder.workflow.info().vocabulary
+    guard vocab > 0 else { throw LabError("Missing decoder vocabulary.") }
+    var feeds: [String: Tensor] = [:]
     feeds["encoder_hidden_states"] = hidden["last_hidden_state"]
     // Auto language, verbatim transcription prompt from processor_config.json.
     var ids: [Int64] = [13764, 7, 4, 5, 221, 21]
@@ -42,15 +45,15 @@ struct Cohere {
     for _ in 0..<192 {
       try Task.checkCancellation()
       feeds["input_ids"] = try Tensor(int64: ids, shape: [1, Int64(ids.count)])
-      let out = try await Catalog.nanoDecoder.run(decoder, feeds)
-      guard let scores = try out["logits"]?.floats().suffix(Catalog.nanoDecoderVocabulary),
-            scores.count == Catalog.nanoDecoderVocabulary,
+      let out = try await decoder.run(feeds, outputs: ["logits"])
+      guard let scores = try out["logits"]?.floats().suffix(vocab),
+            scores.count == vocab,
             let index = scores.indices.max(by: { scores[$0] < scores[$1] }) else {
         throw LabError("Unexpected Nano vocabulary. Reinstall the model.")
       }
       let id = Int64(index - scores.startIndex)
       if id == 1 { return ("", []) }
-      if Catalog.nanoDecoderStops.contains(id) {
+      if try await decoder.workflow.info(token: id).stop {
         let phrase = try tokenizer.decode(generated, skipSpecialTokens: true).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let start, !phrase.isEmpty, let ctc = hidden["word_timestamp_logits"],
               let edges = hidden["word_boundary_logits"] else { return (phrase, []) }
@@ -60,7 +63,6 @@ struct Cohere {
       }
       generated.append(id)
       ids = [id]
-      for key in Catalog.nanoDecoder.carries { feeds[key] = out[key] }
     }
     throw LabError("Nano reached its token limit. Try shorter phrases.")
   }
@@ -80,20 +82,15 @@ struct Cohere {
         audio += try Speech.waveform(file, maxFrames: 240000).floats() + [Float](repeating: 0, count: 32000)
       }
     }
-    // Restore relative ONNX external-data paths without copying the weights.
-    let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let models = [Catalog.nanoEncoder, Catalog.nanoDecoder].map { dir.appendingPathComponent(URL(fileURLWithPath: $0.artifact).lastPathComponent) }
-    for (i, url) in models.enumerated() {
-      try FileManager.default.linkItem(at: files[2*i], to: url)
-      try FileManager.default.linkItem(at: files[2*i+1], to: dir.appendingPathComponent(url.lastPathComponent + "_data"))
-    }
-    var sessions: [Session] = []
+    var sessions: [Stage] = []
     do {
-      for url in [try Speech.resource(Catalog.nanoFeatures.artifact)] + models {
+      let front = try Speech.resource("cohere_features.onnx.textproto")
+      sessions.append(try await Stage.load("nanoFeatures", front, admission: admission))
+      for (name, index) in [("nanoEncoder", 0), ("nanoDecoder", 2)] {
         try Task.checkCancellation()
-        sessions.append(try await Session.load(url, maxLoadBytes: 600_000_000, admission: admission))
+        let data = (files[index + 1], selection.files[index + 1].url.lastPathComponent)
+        sessions.append(try await Stage.load(name, files[index], maxLoadBytes: 600_000_000,
+                                             admission: admission, feedback: index == 2, externalData: data))
       }
       let model = try Cohere(front: sessions[0], encoder: sessions[1], decoder: sessions[2],
                              tokenizer: Tokenizer(json: Data(contentsOf: files[4])),

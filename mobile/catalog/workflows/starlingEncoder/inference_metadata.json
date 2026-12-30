@@ -241,7 +241,7 @@
         "cache114": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, "Slicenew_embed_states_dim_1", "Slicenew_embed_states_dim_2", "Slicenew_embed_states_dim_3"]}, "role": "tensor", "stage": "pre_adapter"},
         "cache115": {"family": {"kind": "materialized"}, "contract": {"dtype": "int64", "shape": [1]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"starlingEncoder": {"implementation": {"kind": "onnx", "artifact": "encoder-epoch-75-avg-11-chunk-16-left-128.int8.onnx"}}},
+      "components": {"starlingEncoder": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",

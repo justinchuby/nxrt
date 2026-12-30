@@ -10,7 +10,7 @@
       "outputs": {
         "logprobs": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": ["LogSoftmaxlogprobs_dim_0", "LogSoftmaxlogprobs_dim_1", 1025]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"nemo": {"implementation": {"kind": "onnx", "artifact": "model.int8.onnx"}}},
+      "components": {"nemo": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
       "steps": [
         {
           "kind": "invoke",
