@@ -45,6 +45,7 @@ mod half_layout;
 mod half_projection;
 mod half_rms;
 mod math29;
+mod overlap;
 pub(crate) mod prefix;
 mod row_layer;
 mod snake;
@@ -14851,6 +14852,14 @@ MAIN_FUNCTION($0) {{
             }?;
             return Ok(res[0].clone());
         }
+        if batch == 1
+            && dw == 1
+            && subgroup
+            && let Some(result) =
+                overlap::project(builder, &x_4d, w, bias, [ic, iw, oc, ow, kw], [sw, pl, pr])?
+        {
+            return Ok(result);
+        }
         // For long signals reuse the batched patch path. Each tile owns
         // whole output channels, so overlap only needs a local reduction.
         if batch == 1
@@ -20327,54 +20336,8 @@ fn metal_transpose_patch_input_preserves_channel_and_spatial_order() -> anyhow::
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_long_temporal_transpose_keeps_tail_bias_and_overlap() -> anyhow::Result<()> {
-    use nxrt_ir::{Attribute, static_shape};
-    // 32 complete channels fill the patch budget. The final channel must
-    // use its own bias and filter even for the overlapping boundary taps.
-    let (ic, oc, n, k) = (64usize, 33usize, 15625usize, 32usize);
-    let mut g = Graph::new();
-    g.set_opset_import("", 29);
-    let [x, w, y] = [[1, ic, n], [ic, oc, k], [1, oc, 3 * n]]
-        .map(|s| g.create_value(DataType::Float32, static_shape(s)));
-    let b = g.create_value(DataType::Float32, static_shape([oc]));
-    g.set_inputs(vec![x, w, b]);
-    g.set_outputs(vec![y]);
-    let mut conv = Node::new(
-        NodeId(0),
-        "ConvTranspose",
-        vec![Some(x), Some(w), Some(b)],
-        vec![y],
-    );
-    conv.attributes
-        .insert("pads".into(), Attribute::Ints(vec![14, 15]));
-    conv.attributes
-        .insert("strides".into(), Attribute::Ints(vec![3]));
-    g.insert_node(conv);
-    let mut input = vec![0.; ic * n];
-    let weights = (0..ic * oc * k)
-        .map(|j| (j % 13) as f32 - 6.)
-        .collect::<Vec<_>>();
-    let bias = (0..oc).map(|c| c as f32).collect::<Vec<_>>();
-    let mut expected = bias
-        .iter()
-        .flat_map(|&v| std::iter::repeat_n(v, 3 * n))
-        .collect::<Vec<_>>();
-    for (channel, pos, v) in [(0, 0, 2.), (ic - 1, 1, -3.), (17, n - 1, 4.)] {
-        input[channel * n + pos] = v;
-        for c in 0..oc {
-            for tap in 0..k {
-                let t = 3 * pos + tap;
-                if (14..14 + 3 * n).contains(&t) {
-                    expected[c * 3 * n + t - 14] += v * weights[(channel * oc + c) * k + tap];
-                }
-            }
-        }
-    }
-    let actual = run_static_metal(&g, &[&input, &weights, &bias])?;
-    assert_eq!(actual.len(), expected.len());
-    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
-        assert_eq!(*a, b, "sample {i}");
-    }
-    Ok(())
+    // One full patch matrix and a final channel with its own bias.
+    overlap::check_projection([33, 15625, 32], [3, 14, 15], true)
 }
 
 #[test]
