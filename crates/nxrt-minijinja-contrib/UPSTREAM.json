@@ -30,8 +30,14 @@
     "Cargo.toml": "UPSTREAM-Cargo.toml",
     "Cargo.toml.orig": "UPSTREAM-Cargo.source.toml"
   },
-  "modified_files": [],
-  "patched_file_sha256": {},
+  "modified_files": [
+    "src/filters/datetime.rs",
+    "tests/datetime.rs"
+  ],
+  "patched_file_sha256": {
+    "src/filters/datetime.rs": "f40a0cabcda0674f2773bc510af185f767be50345365dc68351bf13a0efaa219",
+    "tests/datetime.rs": "69685080211f208b80d2ab88ba982f2b9d792a0733382e4ff29df6ae50959a95"
+  },
   "maintained_package": {
     "name": "nxrt-minijinja-contrib",
     "version": "0.1.0-dev.9",
@@ -42,8 +48,8 @@
     "packaging_build_script": "build.rs"
   },
   "maintained_file_sha256": {
-    "Cargo.toml": "5b504514d7308a96c795f676661eb196a90643fefbc7b4e3f8615962e881eef5",
-    "NXRT-PATCHES.md": "55b37c86316a541d23d7e0d190aa800ea324a44edce779224b0db31e4705079f",
+    "Cargo.toml": "b2929f276964068ffb1cf080d89976df91fa4daca3cd8bf07531a5e5999cb730",
+    "NXRT-PATCHES.md": "9c3a8f5240b01f7a7f65276d06b3d5ecce8dfe58ea73f7b67c9164776159c06b",
     "build.rs": "9f2b28a143da44721dee17411a5b07f9315b29970ca0b015fed24f663fbaa380",
     "verify_distribution.py": "be2654b6594f6cf8473d7969d52c47af9d73c621df0ac539e72b78e156b18c18",
     "upstream/minijinja-contrib-3.1.0.crate": "64b62a39daf92d02b89f7888ab57f08d15d22dab862e5c95353253f91e9344f0"
