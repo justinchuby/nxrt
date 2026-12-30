@@ -162,8 +162,38 @@ class PlaygroundTest {
         ui.onNodeWithContentDescription("Y1 = 10.0, Y2 = 0.0, Y3 = 2.0, Y4 = 3.0").performScrollTo().assertIsDisplayed()
     }
 
+    @Test fun exploreBeforeDownloading() {
+        ui.onNodeWithContentDescription("Handwriting area").assertDoesNotExist()
+        for (scene in Scene.entries) {
+            ui.onNode(hasText(scene.title) and hasClickAction()).assertExists()
+        }
+        tap("Recognize digits")
+        waitForText("Use sample 1")
+        ui.onNodeWithContentDescription("Handwriting area").assertExists()
+        ui.onNodeWithText("Use sample 1").performScrollTo().performClick()
+        ui.onNodeWithContentDescription("Handwriting area").assert(
+            SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Drawing present"))
+        ui.onNodeWithText("Clear").performScrollTo().performClick()
+        ui.onNodeWithContentDescription("Handwriting area").assert(
+            SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Empty"))
+        ui.onNodeWithText("‹ Back").performClick()
+        tap("Live captions")
+        waitForText("Set model limit to 1024 MiB")
+        ui.onNodeWithText("Download MMS voice").assertDoesNotExist()
+        val download = ui.onNodeWithText("Download Nano")
+        if (ui.onAllNodesWithText("Download Nano").fetchSemanticsNodes().isNotEmpty()) {
+            download.assertIsNotEnabled()
+            tap("Set model limit to 1024 MiB")
+            download.assertIsEnabled()
+        }
+        ui.onNodeWithText("‹ Back").performClick()
+        ui.onNodeWithText("Models").performClick()
+        waitForText("Model limit · 64 MiB")
+    }
+
     @Test fun downloadAndRecognize() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        tap("Recognize digits")
         val download = "Download from Hugging Face"
         ui.waitUntil(10000) {
             ui.onAllNodesWithText(download).fetchSemanticsNodes().isNotEmpty() ||

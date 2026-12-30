@@ -1,21 +1,28 @@
 package ai.nxrt.playground
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlinx.coroutines.*
@@ -31,7 +38,7 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
     var model by remember { mutableStateOf<DigitModel?>(null) }
     var ready by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
-    var prediction by remember { mutableStateOf<Int?>(null) }
+    var prediction by remember { mutableStateOf<DigitResult?>(null) }
     var task by remember { mutableStateOf<Job?>(null) }
 
     StopWork(lifecycle) { task?.cancel() }
@@ -62,21 +69,22 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
         }
     }
 
-    Column(
-        Modifier.verticalScroll(rememberScrollState()).padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        Text("Handwritten digits", style = MaterialTheme.typography.headlineMedium)
+    val colors = MaterialTheme.colorScheme
+    val drawn = pixels.contains(1f)
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp).widthIn(max = 440.dp).fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Draw a single digit from 0 to 9 in the center.", color = colors.onSurfaceVariant)
         model?.let { entry ->
-            Text(if (ready) "Installed · Runs offline" else "Hugging Face · ${entry.bytes} bytes")
-            Text("${entry.repository} · ${entry.license} · ${entry.revision.take(8)}")
-            Text("Draw one digit in the middle. Leave a little space around it.")
-            Canvas(Modifier.widthIn(max = 420.dp).fillMaxWidth().aspectRatio(1f)
-                .background(Color.Black).semantics {
+            Surface(
+                modifier = Modifier.align(Alignment.CenterHorizontally).widthIn(max = 352.dp)
+                    .fillMaxWidth().aspectRatio(1f),
+                shape = RoundedCornerShape(24.dp),
+                border = BorderStroke(1.dp, colors.outlineVariant)
+            ) {
+                Canvas(Modifier.fillMaxSize().semantics {
                     contentDescription = "Handwriting area"
-                    stateDescription = if (pixels.contains(1f)) "Drawing present" else "Empty"
-                }
-                .pointerInput(task) {
+                    stateDescription = if (drawn) "Drawing present" else "Empty"
+                }.pointerInput(task) {
                     if (task != null) return@pointerInput
                     detectDragGestures { change, delta ->
                         change.consume()
@@ -93,45 +101,66 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
                         }
                     }
                 }) {
-                val step = size.width / 28
-                pixels.forEachIndexed { i, v ->
-                    if (v > 0) drawRect(Color.White, Offset(i % 28 * step, i / 28 * step),
-                        Size(step + 0.5f, step + 0.5f))
+                    val step = size.width / 28
+                    pixels.forEachIndexed { i, v ->
+                        val origin = Offset(i % 28 * step, i / 28 * step)
+                        if (v > 0) drawRect(colors.onSurface, origin, Size(step + 0.5f, step + 0.5f))
+                        else drawCircle(colors.onSurfaceVariant.copy(alpha = 0.22f), 0.85.dp.toPx(),
+                            origin + Offset(step / 2, step / 2))
+                    }
+                    if (!drawn) {
+                        val path = Path().apply {
+                            moveTo(step * 10, step * 15)
+                            cubicTo(step * 17, step * 8, step * 16, step * 11, step * 13, step * 15)
+                            cubicTo(step * 10, step * 19, step * 17, step * 12, step * 16, step * 15)
+                            quadraticTo(step * 15, step * 17, step * 18, step * 15)
+                        }
+                        drawPath(path, colors.primary.copy(alpha = 0.45f),
+                            style = Stroke(3.dp.toPx(), cap = StrokeCap.Round))
+                    }
                 }
             }
-            if (ready) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 TextButton(onClick = {
                     for (row in 4..23) for (col in 13..15) pixels[row * 28 + col] = 1f
                     prediction = null
                     message = null
-                }, enabled = task == null && !pixels.contains(1f)) { Text("Use sample 1") }
-                prediction?.let {
-                    Text("Prediction  $it", Modifier.semantics {
-                        liveRegion = LiveRegionMode.Polite
-                        heading()
-                    }, style = MaterialTheme.typography.headlineMedium)
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedButton(onClick = { pixels.fill(0f); prediction = null }, enabled = task == null) {
-                        Text("Clear")
-                    }
+                }, enabled = task == null && !drawn) { Text("Use sample 1") }
+                TextButton(onClick = { pixels.fill(0f); prediction = null; message = null },
+                    enabled = task == null && drawn) { Text("Clear") }
+            }
+            prediction?.let { ResultCard(it) }
+            task?.let { job ->
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                TextButton(onClick = { job.cancel() }) { Text("Cancel") }
+            } ?: run {
+                if (ready) {
                     Button(onClick = {
                         val values = pixels.toFloatArray()
                         start { prediction = withContext(Dispatchers.IO) { entry.classify(values, host) } }
-                    }, enabled = task == null && pixels.contains(1f)) { Text("Recognize") }
-                }
-            } else if (task == null) {
-                Text("Download once. Your drawing stays on this device.")
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedButton(onClick = { pixels.fill(0f) }) { Text("Clear") }
+                    }, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp), enabled = drawn) {
+                        Text("Recognize")
+                    }
+                } else {
                     Button(onClick = {
                         start {
                             withContext(Dispatchers.IO) { entry.download() }
                             ready = true
                         }
-                    }) { Text("Download from Hugging Face") }
+                    }, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {
+                        Text("Download from Hugging Face", textAlign = TextAlign.Center)
+                    }
                 }
             }
+            message?.let {
+                Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = colors.error)
+            }
+            Text(if (ready) "Installed · Runs offline" else
+                "One download · ${android.text.format.Formatter.formatShortFileSize(context, entry.bytes.toLong())} · Drawings stay on device",
+                style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            HorizontalDivider()
+            Text("${entry.repository} · ${entry.license} · ${entry.revision.take(8)}",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             if (task == null && entry.file.exists()) {
                 TextButton(onClick = {
                     start {
@@ -142,15 +171,42 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
                         prediction = null
                         pixels.fill(0f)
                     }
-                }) { Text("Delete model") }
+                }) { Text("Delete model", color = colors.error) }
             }
+        } ?: run {
+            if (task != null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            message?.let { Text(it, color = colors.error) }
         }
-        task?.let { job ->
-            LinearProgressIndicator()
-            TextButton(onClick = { job.cancel() }) { Text("Cancel") }
-        }
-        message?.let {
-            Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
+    }
+}
+
+@Composable
+private fun ResultCard(result: DigitResult) {
+    val colors = MaterialTheme.colorScheme
+    val peak = result.scores.maxOf { abs(it) }.coerceAtLeast(Float.MIN_VALUE)
+    Surface(shape = RoundedCornerShape(20.dp), color = colors.primaryContainer) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Prediction  ${result.winner}", Modifier.semantics {
+                liveRegion = LiveRegionMode.Polite
+                heading()
+            }, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("Top model scores", style = MaterialTheme.typography.labelMedium)
+            for (index in result.scores.indices.sortedByDescending { result.scores[it] }.take(3)) {
+                val score = result.scores[index]
+                Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(index.toString(), fontWeight = FontWeight.Bold)
+                    Canvas(Modifier.weight(1f).height(16.dp)) {
+                        val x = center.x * (1 + score / peak)
+                        drawLine(colors.onPrimaryContainer.copy(alpha = 0.15f), Offset(0f, center.y),
+                            Offset(size.width, center.y), 6.dp.toPx(), StrokeCap.Round)
+                        drawLine(colors.primary, center, Offset(x, center.y), 6.dp.toPx(), StrokeCap.Round)
+                        drawLine(colors.onPrimaryContainer, Offset(center.x, 0f), Offset(center.x, size.height), 1.dp.toPx())
+                    }
+                    Text("%.2f".format(score), Modifier.widthIn(min = 54.dp), textAlign = TextAlign.End)
+                }
+            }
         }
     }
 }

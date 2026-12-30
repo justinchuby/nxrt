@@ -136,6 +136,7 @@ if [[ "${2:-}" == --playground ]]; then
         -only-testing:DriftTests/DriftTests/testInFlightPressure \
         -only-testing:DriftTests/DownloadTests \
         -only-testing:DriftTests/TensorEditorTests \
+        -only-testing:PlaygroundUITests/PlaygroundUITests/testExploreScenarios \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testBundledGraph \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testLargeTensorControls \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testMemoryWarning \
@@ -148,7 +149,7 @@ if [[ "${2:-}" == --playground ]]; then
         testHostConditionsCoverBothSessions testUnavailablePlanIsDistinctFromZero testResumeOffline testFailedUpdatePreservesInstalledRevision
         testStorageCandidates testSharedDownload testDeletionDrainsWriter
         testPackageDirectoryHints testMixedFeeds testImageInput testContextGrowth
-        testBundledGraph testLargeTensorControls testMemoryWarning testStateLab testMediaInputs testPackagedGraph
+        testExploreScenarios testBundledGraph testLargeTensorControls testMemoryWarning testStateLab testMediaInputs testPackagedGraph
     )
     for name in "${required[@]}"; do
         grep -Eq "Test Case .* $name\\]' passed" "$work/tests.log" || {

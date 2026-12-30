@@ -393,6 +393,7 @@ private enum DeviceChoice: String, CaseIterable {
 
 struct Models: View {
   let admission: HostAdmission
+  var scenario: Scenario? = nil
   @State private var choice = DeviceChoice.automatic
   @State private var modelLimit = Downloads.limit
   private var graphLimit: Int { Int(min(modelLimit, Downloads.graphCeiling)) }
@@ -433,46 +434,31 @@ struct Models: View {
   @State private var result: String?
 
   var body: some View {
-    NavigationStack {
+    Group {
       Form {
+        if let scenario {
+          let current = selected.flatMap { item in
+            Scenario.allCases.first { $0.source == item.source }
+          } ?? scenario
+          Section {
+            Label(current.rawValue, systemImage: current.symbol)
+              .font(.title2.bold()).foregroundStyle(PlaygroundStyle.ink)
+            Text(current.description).foregroundStyle(.secondary)
+          }
+        }
         Section {
-          Picker("Model limit", selection: $modelLimit) {
-            ForEach([64, 256, 1024, 4096], id: \.self) { size in
-              Text(String(size) + " MiB").tag(UInt64(size) * 1_048_576)
+          if scenario == nil {
+            storageControls
+          } else if selected == nil {
+            DisclosureGroup("Storage · \(modelLimit / 1_048_576) MiB model limit") {
+              storageControls
             }
           }
-          .accessibilityIdentifier("modelLimit")
-          .disabled(job != nil)
-          .onChange(of: modelLimit) { _ in
-            weights = nil
-            declaration = nil
-            media = nil
-            packageCheck = nil
-            report = nil
-            result = nil
-            message = nil
-          }
-          if modelLimit > Downloads.limit {
-            Text("Applies to new installs and tensor graph loading. Binary graphs up to 2 GiB. Larger models may exhaust memory.").font(.caption)
-          }
-          Menu {
-            Button("No limit") { changeQuota(nil) }
-            ForEach([64, 128, 256, 512, 1024], id: \.self) { size in
-              Button("\(size) MiB") { changeQuota(UInt64(size) * 1_048_576) }
-            }
-          } label: {
-            let used = budget.map { String(format: "%.2f MiB", Double($0.charged) / 1_048_576) } ?? "unknown"
-            let cap = budget.map { current in
-              current.limit.map { "\($0 / 1_048_576) MiB" } ?? "No limit"
-            } ?? "unknown"
-            Text("Library quota · \(used) / \(cap)")
-          }.disabled(job != nil || entries == nil)
-          Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
           if let message { Text(message).foregroundStyle(.red).textSelection(.enabled) }
           if job != nil && transfer == nil && !capturing && speechControl == nil { Button("Cancel") { job?.cancel() } }
         }
         Group {
-          if !pending.isEmpty {
+          if !pending.isEmpty && scenario == nil {
             Section("Unfinished downloads") {
               ForEach(pending) { item in
                 if let selection = item.selection, let pin = selection.files.first {
@@ -493,10 +479,18 @@ struct Models: View {
             }
           }
           if entries != nil {
-            if selected != nil {
+            if selected != nil && scenario == nil {
               Section { Button("Add model") { select(nil) } }
             }
-            if let selected { library(selected) } else { sources }
+            if let selected {
+              library(selected)
+            } else if let scenario {
+              if scenario.source == nil {
+                Text("This model is unavailable in this build.")
+              } else {
+                catalog
+              }
+            } else { sources }
           }
         }.disabled(job != nil)
       }
@@ -551,9 +545,12 @@ struct Models: View {
       // A long search list can leave the confirmation above the viewport.
       .id(plan != nil)
       .id(selected?.id)
-      .navigationTitle("Models")
+      .scrollContentBackground(.hidden)
+      .background(PlaygroundStyle.paper.ignoresSafeArea())
+      .navigationTitle(scenario == nil ? "Models" : "Explore")
+      .navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        if let entries, !entries.isEmpty {
+        if scenario == nil, let entries, !entries.isEmpty {
           ToolbarItem(placement: .navigationBarTrailing) {
             Button("Library (\(entries.count))") { showingLibrary = true }.disabled(job != nil)
           }
@@ -593,12 +590,62 @@ struct Models: View {
         if phase == .active && entries != nil { await updateBudget() }
       }
       .task {
-        guard entries == nil else { return }
+        guard job == nil else { return }
         do {
-          try await refresh()
+          if entries == nil {
+            try await refresh()
+          } else {
+            // A scenario and the Models tab share the same on-disk store.
+            let items = try await Library.entries()
+            entries = items
+            pending = try await Downloads.shared.list()
+            if let selected, !items.contains(where: { $0.id == selected.id }) {
+              select(nil)
+            }
+            if selected == nil, let url = scenario?.source {
+              select(items.first { $0.source == url })
+            }
+          }
           await updateBudget()
         } catch { message = error.localizedDescription }
       }
+    }
+  }
+
+  @ViewBuilder private var storageControls: some View {
+    Picker("Model limit", selection: $modelLimit) {
+      ForEach([64, 256, 1024, 4096], id: \.self) { size in
+        Text(String(size) + " MiB").tag(UInt64(size) * 1_048_576)
+      }
+    }
+    .accessibilityIdentifier("modelLimit")
+    .disabled(job != nil)
+    .onChange(of: modelLimit) { _ in
+      weights = nil
+      declaration = nil
+      media = nil
+      packageCheck = nil
+      report = nil
+      result = nil
+      message = nil
+    }
+    if modelLimit > Downloads.limit {
+      Text("Applies to new installs and tensor graph loading. Binary graphs up to 2 GiB. Larger models may exhaust memory.").font(.caption)
+    }
+    Menu {
+      Button("No limit") { changeQuota(nil) }
+      ForEach([64, 128, 256, 512, 1024], id: \.self) { size in
+        Button("\(size) MiB") { changeQuota(UInt64(size) * 1_048_576) }
+      }
+    } label: {
+      let used = budget.map { String(format: "%.2f MiB", Double($0.charged) / 1_048_576) } ?? "unknown"
+      let cap = budget.map { current in
+        current.limit.map { "\($0 / 1_048_576) MiB" } ?? "No limit"
+      } ?? "unknown"
+      Text("Library quota · \(used) / \(cap)")
+    }.disabled(job != nil || entries == nil)
+    if scenario == nil {
+      Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
     }
   }
 
@@ -772,94 +819,7 @@ struct Models: View {
         }
       }
     }
-    if let pin = PhotoLab.pin {
-      Section("Photo classification") {
-        Text("onnxmodelzoo/mobilenetv2-12 · 14 MB · Apache-2.0")
-        Button("Download MobileNetV2") {
-          start {
-            try await download(pin)
-          }
-        }
-      }
-    }
-    if let pin = KolamLab.pin {
-      Section("Image generation") {
-        Text("ai-journey-india/kolam-kala-dcgan · 2.2 MB · MIT")
-        Button("Download Kolam Kala") { start { try await download(pin) } }
-      }
-    }
-    if let pin = SegmentLab.pin {
-      Section("Foreground segmentation") {
-        Text("nfa04/u2netp-onnx · 4.6 MB · Apache-2.0")
-        Button("Download U²-Net") { start { try await download(pin) } }
-      }
-    }
-    if let pin = SpeechLab.pin {
-      Section("English transcription") {
-        Text("branchkit/nemo-ctc-en-conformer-small-onnx · 27 MB · CC BY 4.0")
-        Button("Download NeMo") {
-          start {
-            try await download(pin)
-          }
-        }
-      }
-    }
-    if let nano = CaptionLab.nano {
-      Section("Continuous multilingual captions") {
-        Text("Cohere Transcribe 2 Nano · Q4 · 548 MB · 14 languages · Apache 2.0")
-        Link("Review Nano model", destination: URL(string: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX")!)
-        if modelLimit < nano.bytes {
-          Text("Choose 1024 MiB or higher under Model limit.").font(.footnote)
-        }
-        Button("Download Nano") {
-          start { try await download(nano.files[0], companions: Array(nano.files.dropFirst())) }
-        }.disabled(modelLimit < nano.bytes)
-      }
-    }
-    if let starling = CaptionLab.pins {
-      Section("Streaming with encoder cache") {
-        Text("PengChengStarling · 340 MB · 8 languages · License unspecified")
-        Link("Review Starling model and samples", destination: URL(string: "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10")!)
-        if modelLimit < starling.bytes {
-          Text("Choose 1024 MiB or higher under Model limit.").font(.footnote)
-        }
-        Button("Download Starling") {
-          start { try await download(starling.files[0], companions: Array(starling.files.dropFirst())) }
-        }.disabled(modelLimit < starling.bytes)
-      }
-    }
-    if let voice = Synthesis.pins {
-      Section("Text to speech · English") {
-        Text("Xenova/mms-tts-eng · 115 MB · Base model CC BY-NC 4.0 · Noncommercial use only")
-        Link("Review MMS voice license", destination: URL(string: "https://huggingface.co/facebook/mms-tts-eng")!)
-        if modelLimit < voice.model.bytes + voice.vocab.bytes {
-          Text("Choose 256 MiB or higher under Model limit to download this voice.").font(.footnote)
-        }
-        Button("Download MMS voice") {
-          start { try await download(voice.model, companions: [voice.vocab]) }
-        }.disabled(modelLimit < voice.model.bytes + voice.vocab.bytes)
-      }
-    }
-    if let decision = Decision.pins {
-      Section("Decision · English") {
-        Text("Xenova/mobilebert-uncased-mnli · 28 MB including tokenizer · License unspecified")
-        Link("Review MobileBERT model card", destination: URL(string: "https://huggingface.co/Xenova/mobilebert-uncased-mnli")!)
-        Button("Download MobileBERT") {
-          start { try await download(decision.model, companions: [decision.tokenizer]) }
-        }
-      }
-    }
-    if let stories = Stories.pins {
-      Section("Story completion") {
-        Text("onnx-community/TinyStories-1M-ONNX · 16 MB including tokenizer · License unspecified")
-        Link("Review model card", destination: URL(string: "https://huggingface.co/onnx-community/TinyStories-1M-ONNX")!)
-        Button("Download TinyStories") {
-          start {
-            try await download(stories.model, companions: [stories.tokenizer])
-          }
-        }
-      }
-    }
+    catalog
     Section {
       Button("Choose local ONNX or package") { picker = true }
       ForEach(Library.mediaGraphs, id: \.name) { graph in
@@ -880,6 +840,103 @@ struct Models: View {
         start {
           let root = try await Library.install(bundled: Library.package)
           try await refresh(preferred: root)
+        }
+      }
+    }
+  }
+
+  private func raiseLimit(_ size: UInt64) -> some View {
+    Button("Set model limit to \(size) MiB") { modelLimit = size * 1_048_576 }
+      .accessibilityIdentifier("raiseModelLimit")
+      .disabled(job != nil)
+  }
+
+  @ViewBuilder private var catalog: some View {
+    if scenario == nil || scenario == .classify, let pin = PhotoLab.pin {
+      Section("Photo classification") {
+        Text("onnxmodelzoo/mobilenetv2-12 · 14 MB · Apache-2.0")
+        Button("Download MobileNetV2") {
+          start {
+            try await download(pin)
+          }
+        }
+      }
+    }
+    if scenario == nil || scenario == .art, let pin = KolamLab.pin {
+      Section("Image generation") {
+        Text("ai-journey-india/kolam-kala-dcgan · 2.2 MB · MIT")
+        Button("Download Kolam Kala") { start { try await download(pin) } }
+      }
+    }
+    if scenario == nil || scenario == .segment, let pin = SegmentLab.pin {
+      Section("Foreground segmentation") {
+        Text("nfa04/u2netp-onnx · 4.6 MB · Apache-2.0")
+        Button("Download U²-Net") { start { try await download(pin) } }
+      }
+    }
+    if scenario == nil || scenario == .audio, let pin = SpeechLab.pin {
+      Section("English transcription") {
+        Text("branchkit/nemo-ctc-en-conformer-small-onnx · 27 MB · CC BY 4.0")
+        Button("Download NeMo") {
+          start {
+            try await download(pin)
+          }
+        }
+      }
+    }
+    if scenario == nil || scenario == .captions, let nano = CaptionLab.nano {
+      Section("Continuous multilingual captions") {
+        Text("Cohere Transcribe 2 Nano · Q4 · 548 MB · 14 languages · Apache 2.0")
+        Link("Review Nano model", destination: URL(string: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX")!)
+        if modelLimit < nano.bytes {
+          raiseLimit(1024)
+        }
+        Button("Download Nano") {
+          start { try await download(nano.files[0], companions: Array(nano.files.dropFirst())) }
+        }.disabled(modelLimit < nano.bytes)
+      }
+    }
+    if scenario == nil, let starling = CaptionLab.pins {
+      Section("Streaming with encoder cache") {
+        Text("PengChengStarling · 340 MB · 8 languages · License unspecified")
+        Link("Review Starling model and samples", destination: URL(string: "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10")!)
+        if modelLimit < starling.bytes {
+          raiseLimit(1024)
+        }
+        Button("Download Starling") {
+          start { try await download(starling.files[0], companions: Array(starling.files.dropFirst())) }
+        }.disabled(modelLimit < starling.bytes)
+      }
+    }
+    if scenario == nil || scenario == .voice, let voice = Synthesis.pins {
+      Section("Text to speech · English") {
+        Text("Xenova/mms-tts-eng · 115 MB · Base model CC BY-NC 4.0 · Noncommercial use only")
+        Link("Review MMS voice license", destination: URL(string: "https://huggingface.co/facebook/mms-tts-eng")!)
+        if modelLimit < voice.model.bytes + voice.vocab.bytes {
+          raiseLimit(256)
+        }
+        Button("Download MMS voice") {
+          start { try await download(voice.model, companions: [voice.vocab]) }
+        }.disabled(modelLimit < voice.model.bytes + voice.vocab.bytes)
+      }
+    }
+    if scenario == nil || scenario == .decision, let decision = Decision.pins {
+      Section("Decision · English") {
+        Text("Xenova/mobilebert-uncased-mnli · 28 MB including tokenizer · License unspecified")
+        Link("Review MobileBERT model card", destination: URL(string: "https://huggingface.co/Xenova/mobilebert-uncased-mnli")!)
+        Button("Download MobileBERT") {
+          start { try await download(decision.model, companions: [decision.tokenizer]) }
+        }
+      }
+    }
+    if scenario == nil || scenario == .story, let stories = Stories.pins {
+      Section("Story completion") {
+        Text("onnx-community/TinyStories-1M-ONNX · 16 MB including tokenizer · License unspecified")
+        Link("Review model card", destination: URL(string: "https://huggingface.co/onnx-community/TinyStories-1M-ONNX")!)
+        Button("Download TinyStories") {
+          start {
+            try await download(stories.model, companions: [stories.tokenizer])
+          }
         }
       }
     }
@@ -929,7 +986,11 @@ struct Models: View {
     let items = try await Library.entries()
     pending = try await Downloads.shared.list()
     entries = items
-    select(items.first { $0.id == preferred } ?? items.first)
+    if let scenario {
+      select(scenario.source.flatMap { url in items.first { $0.source == url } })
+    } else {
+      select(items.first { $0.id == preferred } ?? items.first)
+    }
   }
 
   @ViewBuilder private func dependencies(_ entry: Entry, _ count: Int) -> some View {
@@ -994,7 +1055,7 @@ struct Models: View {
   @ViewBuilder private func library(_ entry: Entry) -> some View {
     if let captions = [CaptionLab.nano, CaptionLab.pins].compactMap({ $0 }).first(where: { entry.source == $0.files[0].url }) {
       if modelLimit < captions.bytes {
-        Text("Choose 1024 MiB or higher to run captions.")
+        raiseLimit(1024)
       } else {
         CaptionLab(selection: captions, root: entry.id, admission: admission,
                     start: { useModel(entry, $0) }, control: $speechControl).id(entry.id)
@@ -1002,7 +1063,7 @@ struct Models: View {
     }
     if let voice = Synthesis.pins, entry.source == voice.model.url {
       if modelLimit < voice.model.bytes {
-        Text("Choose 256 MiB or higher under Model limit to load the installed voice.")
+        raiseLimit(256)
       } else {
         SynthesisLab(voice: voice, root: entry.id, admission: admission, start: { useModel(entry, $0) })
           .id(entry.id)
@@ -1017,15 +1078,17 @@ struct Models: View {
         .font(.footnote).accessibilityIdentifier("storyCapacity")
       StoryLab(stories: stories, root: entry.id, admission: admission, start: { useModel(entry, $0) }, prompt: $storyPrompt)
     }
-    Section("On this device") {
-      Text(entry.label)
-      if let url = entry.source { Text(url.absoluteString).font(.caption).textSelection(.enabled) }
-      if entry.assembled && declaration == nil { Text("External weights installed") }
-      Button("Inspect model") { useModel(entry) { try await inspect(entry, .source) } }
-      Button("Delete from Models", role: .destructive) {
-        start {
-          try await entry.delete()
-          try await refresh()
+    if scenario == nil {
+      Section("On this device") {
+        Text(entry.label)
+        if let url = entry.source { Text(url.absoluteString).font(.caption).textSelection(.enabled) }
+        if entry.assembled && declaration == nil { Text("External weights installed") }
+        Button("Inspect model") { useModel(entry) { try await inspect(entry, .source) } }
+        Button("Delete from Models", role: .destructive) {
+          start {
+            try await entry.delete()
+            try await refresh()
+          }
         }
       }
     }

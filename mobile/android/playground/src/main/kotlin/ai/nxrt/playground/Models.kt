@@ -420,8 +420,67 @@ private class Measurement(val requestedPlacement: String, val cpuReference: CpuR
     }
 }
 
+private val modelLimitsMiB = listOf(64, 256, 1024, 4096)
+
+private class Demo(
+    val scene: Scene?,
+    val name: String,
+    val description: String,
+    val files: List<HubArtifact>,
+    val linkLabel: String? = null,
+    val link: String? = null
+) {
+    val source = files.first().url.toString()
+    val bytes = files.sumOf { it.bytes }
+    val requiredMiB = modelLimitsMiB.first { bytes <= it * 1048576L }
+}
+
 @Composable
-internal fun Models(lifecycle: Lifecycle) {
+private fun DemoCard(
+    demo: Demo, modelLimit: Long, idle: Boolean, installed: Boolean = false,
+    raiseLimit: (() -> Unit)? = null, onClick: () -> Unit
+) {
+    val links = androidx.compose.ui.platform.LocalUriHandler.current
+    val size = android.text.format.Formatter.formatShortFileSize(LocalContext.current, demo.bytes)
+    val fits = modelLimit >= demo.bytes
+    Surface(shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TaskMark(demo.scene ?: Scene.Transcribe)
+                Column(Modifier.weight(1f)) {
+                    val title = if (raiseLimit != null) demo.name else demo.scene?.title ?: "Streaming with encoder cache"
+                    Text(title, style = MaterialTheme.typography.titleMedium)
+                    Text(size, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                }
+            }
+            Text(demo.description, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (demo.link != null && demo.linkLabel != null) {
+                TextButton({ links.openUri(demo.link) }) { Text(demo.linkLabel) }
+            }
+            if (!fits && !installed) {
+                if (raiseLimit == null) Text("Choose ${demo.requiredMiB} MiB or higher under Model limit.")
+                else LimitPrompt(demo, modelLimit, idle, raiseLimit)
+            }
+            Button(onClick, enabled = idle && (fits || installed), modifier = Modifier.fillMaxWidth()) {
+                Text(if (installed) "Open ${demo.name}" else "Download ${demo.name}")
+            }
+        }
+    }
+}
+
+@Composable
+private fun LimitPrompt(demo: Demo, modelLimit: Long, idle: Boolean, raiseLimit: () -> Unit) {
+    Text("This model exceeds the ${modelLimit / 1048576} MiB limit. Larger models may exhaust memory.",
+        style = MaterialTheme.typography.bodyMedium)
+    OutlinedButton(raiseLimit, Modifier.fillMaxWidth(), enabled = idle) {
+        Text("Set model limit to ${demo.requiredMiB} MiB")
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
     val host = LocalAdmission.current
     val activity = LocalContext.current
     val context = activity.applicationContext
@@ -448,6 +507,26 @@ internal fun Models(lifecycle: Lifecycle) {
     val vision = remember {
         HubArtifact(context.assets.open("mobilenet.json").bufferedReader().use { it.readText() }, 16_000_000)
     }
+    // Both entry points use the same pins, companion files, and installation path.
+    val demos = remember {
+        listOf(
+            Demo(Scene.Captions, "Nano", "Cohere Transcribe 2 Nano · Q4 · 14 languages · Apache 2.0",
+                nano.files, "Review Nano model", "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX"),
+            Demo(Scene.Art, "Kolam Kala", "ai-journey-india/kolam-kala-dcgan · MIT", listOf(kolam)),
+            Demo(Scene.Voice, "MMS voice", "Xenova/mms-tts-eng · Base model CC BY-NC 4.0 · Noncommercial use only",
+                listOf(voice.model, voice.vocab), "Review MMS voice license", "https://huggingface.co/facebook/mms-tts-eng"),
+            Demo(Scene.Segment, "U²-Net", "nfa04/u2netp-onnx · Apache-2.0", listOf(segment)),
+            Demo(Scene.Photo, "MobileNetV2", "onnxmodelzoo/mobilenetv2-12 · Apache-2.0", listOf(vision)),
+            Demo(Scene.Story, "TinyStories", "onnx-community/TinyStories-1M-ONNX · License unspecified",
+                listOf(stories.model, stories.tokenizer), "Review model card", "https://huggingface.co/onnx-community/TinyStories-1M-ONNX"),
+            Demo(Scene.Decision, "MobileBERT", "Xenova/mobilebert-uncased-mnli · License unspecified",
+                listOf(decision.model, decision.tokenizer), "Review MobileBERT model card", "https://huggingface.co/Xenova/mobilebert-uncased-mnli"),
+            Demo(Scene.Transcribe, "NeMo", "branchkit/nemo-ctc-en-conformer-small-onnx · CC BY 4.0", listOf(speech)),
+            Demo(null, "Starling", "PengChengStarling · 8 languages · License unspecified", starling.files,
+                "Review Starling model and samples", "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10")
+        )
+    }
+    val requested = scene?.let { task -> demos.single { it.scene == task } }
     val library = remember { Library(context) }
     val scope = rememberCoroutineScope()
     var source by remember { mutableStateOf(Source.Link) }
@@ -524,7 +603,8 @@ internal fun Models(lifecycle: Lifecycle) {
         val items = withContext(Dispatchers.IO) { library.entries() }
         pending = withContext(Dispatchers.IO) { library.downloads.list() }
         entries = items
-        select(items.find { it.root == preferred } ?: items.firstOrNull())
+        select(if (requested != null) items.find { it.source == requested.source }
+            else items.find { it.root == preferred } ?: items.firstOrNull())
     }
 
     LaunchedEffect(library) {
@@ -693,56 +773,70 @@ internal fun Models(lifecycle: Lifecycle) {
         Modifier.verticalScroll(scroll).padding(vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("Models", style = MaterialTheme.typography.headlineMedium)
-        var limitMenu by remember { mutableStateOf(false) }
-        Box {
-            TextButton({ limitMenu = true }, enabled = idle) { Text("Model limit · ${modelLimit / 1048576} MiB") }
-            DropdownMenu(expanded = limitMenu, onDismissRequest = { limitMenu = false }) {
-                for (size in listOf(64, 256, 1024, 4096)) {
-                    DropdownMenuItem(text = { Text("$size MiB") }, onClick = {
-                        limitMenu = false
-                        modelLimit = size * 1048576L
-                        weights = null
-                        declaration = null
-                        media = null
-                        packageCheck = null
-                        report = null
-                        result = null
-                        message = null
-                    })
+        if (requested == null) PlaygroundHeading("Models")
+        else if (entries == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+        else if (selectedEntry == null) {
+            Text(checkNotNull(scene).subtitle, style = MaterialTheme.typography.titleLarge)
+            Text("Download the model once from Hugging Face. Inputs stay on this device.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (requested == null) {
+            var limitMenu by remember { mutableStateOf(false) }
+            Box {
+                TextButton({ limitMenu = true }, enabled = idle) { Text("Model limit · ${modelLimit / 1048576} MiB") }
+                DropdownMenu(expanded = limitMenu, onDismissRequest = { limitMenu = false }) {
+                    for (size in modelLimitsMiB) {
+                        DropdownMenuItem(text = { Text("$size MiB") }, onClick = {
+                            limitMenu = false
+                            modelLimit = size * 1048576L
+                            weights = null
+                            declaration = null
+                            media = null
+                            packageCheck = null
+                            report = null
+                            result = null
+                            message = null
+                        })
+                    }
                 }
             }
-        }
-        if (modelLimit > limit) {
-            Text("Applies to new installs and tensor graph loading. Binary graphs up to 2 GiB. Larger models may exhaust memory.",
-                style = MaterialTheme.typography.bodySmall)
-        }
-        var quotaMenu by remember { mutableStateOf(false) }
-        Box {
-            val used = budget?.let { "%.2f MiB".format(it.charged / 1048576.0) } ?: "unknown"
-            val cap = budget?.let { current -> current.limit?.let { "${it / 1048576} MiB" } ?: "No limit" } ?: "unknown"
-            TextButton({ quotaMenu = true }, enabled = idle && entries != null) {
-                Text("Library quota · $used / $cap")
+            if (modelLimit > limit) {
+                Text("Applies to new installs and tensor graph loading. Binary graphs up to 2 GiB. Larger models may exhaust memory.",
+                    style = MaterialTheme.typography.bodySmall)
             }
-            DropdownMenu(expanded = quotaMenu, onDismissRequest = { quotaMenu = false }) {
-                for (size in listOf(null, 64, 128, 256, 512, 1024)) {
-                    DropdownMenuItem(text = { Text(size?.let { "$it MiB" } ?: "No limit") }, onClick = {
-                        quotaMenu = false
-                        start {
-                            withContext(Dispatchers.IO) {
-                                ModelStore.setLimit(context.noBackupFilesDir, size?.times(1048576L))
+            var quotaMenu by remember { mutableStateOf(false) }
+            Box {
+                val used = budget?.let { "%.2f MiB".format(it.charged / 1048576.0) } ?: "unknown"
+                val cap = budget?.let { current -> current.limit?.let { "${it / 1048576} MiB" } ?: "No limit" } ?: "unknown"
+                TextButton({ quotaMenu = true }, enabled = idle && entries != null) {
+                    Text("Library quota · $used / $cap")
+                }
+                DropdownMenu(expanded = quotaMenu, onDismissRequest = { quotaMenu = false }) {
+                    for (size in listOf(null, 64, 128, 256, 512, 1024)) {
+                        DropdownMenuItem(text = { Text(size?.let { "$it MiB" } ?: "No limit") }, onClick = {
+                            quotaMenu = false
+                            start {
+                                withContext(Dispatchers.IO) {
+                                    ModelStore.setLimit(context.noBackupFilesDir, size?.times(1048576L))
+                                }
                             }
-                        }
-                    })
+                        })
+                    }
                 }
             }
+            Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.")
         message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (!idle && transfer == null) TextButton({ job?.cancel() }) { Text("Cancel") }
         val items = entries ?: return@Column
-        if (pending.isNotEmpty()) Text("Unfinished downloads", style = MaterialTheme.typography.titleMedium)
-        for (item in pending) {
+        val unfinished = pending.filter { requested == null || it.files.firstOrNull()?.url?.toString() == requested.source }
+        if (requested != null && (unfinished.isNotEmpty() || selectedEntry != null) && requested.bytes > modelLimit) {
+            LimitPrompt(requested, modelLimit, idle) { modelLimit = requested.requiredMiB * 1048576L }
+            if (selectedEntry != null) return@Column
+        }
+        if (unfinished.isNotEmpty()) Text("Unfinished downloads", style = MaterialTheme.typography.titleMedium)
+        for (item in unfinished) {
             val pin = item.files.firstOrNull()
             if (pin != null && item.selection != null) {
                 Text(pin.url.toString(), style = MaterialTheme.typography.bodySmall)
@@ -751,7 +845,7 @@ internal fun Models(lifecycle: Lifecycle) {
                 Text("Resume rechecks cached bytes before transferring each file.", style = MaterialTheme.typography.bodySmall)
                 Button({
                     start { refresh(library.install(pin, null, companions = item.files.drop(1), budget = modelLimit)) }
-                }, enabled = idle) { Text("Resume download") }
+                }, enabled = idle && item.selection.bytes <= modelLimit) { Text("Resume download") }
             } else {
                 Text("Unreadable download plan")
             }
@@ -760,7 +854,7 @@ internal fun Models(lifecycle: Lifecycle) {
             }, enabled = idle) { Text("Discard download") }
         }
         val slot = selectedEntry
-        if (items.isNotEmpty()) {
+        if (requested == null && items.isNotEmpty()) {
             var expanded by remember { mutableStateOf(false) }
             Box {
                 OutlinedButton({ expanded = true }, enabled = idle) { Text("Library (${items.size})") }
@@ -793,6 +887,31 @@ internal fun Models(lifecycle: Lifecycle) {
                     StoryLab(stories, slot.root, lifecycle, idle, storyPrompt, { storyPrompt = it }) { useModel(slot, it) }
                 }
             }
+            val openStory: ((String) -> Unit)? = items.find { requested == null && it.source == stories.model.url.toString() }?.let { destination ->
+                { text ->
+                    select(destination)
+                    storyPrompt = text
+                }
+            }
+            if (slot.source == speech.url.toString()) {
+                val openTicket: ((String) -> Unit)? = items.find { requested == null && it.source == decision.model.url.toString() }?.let { destination ->
+                    { text ->
+                        select(destination)
+                        ticket = text
+                    }
+                }
+                key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, openStory, openTicket) { useModel(slot, it) } }
+            }
+            if (slot.source == kolam.url.toString()) {
+                key(slot.root) { KolamLab(kolam, slot.root, idle) { useModel(slot, it) } }
+            }
+            if (slot.source == segment.url.toString()) {
+                key(slot.root) { SegmentLab(segment, slot.root, lifecycle, idle) { useModel(slot, it) } }
+            }
+            if (slot.source == vision.url.toString()) {
+                key(slot.root) { PhotoLab(vision, slot.root, lifecycle, idle, openStory, { useModel(slot, it) }) }
+            }
+            if (requested != null) return@Column
             Text(slot.label)
             slot.source?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             Button({ inspect(slot, Inspection.Source) }, enabled = idle) { Text("Inspect model") }
@@ -812,30 +931,6 @@ internal fun Models(lifecycle: Lifecycle) {
                 if (available) {
                     key(slot.root) { PackageGeneration(slot, lifecycle, idle, { useModel(slot, it) }) { job?.cancel() } }
                 }
-            }
-            val openStory: ((String) -> Unit)? = items.find { it.source == stories.model.url.toString() }?.let { destination ->
-                { text ->
-                    select(destination)
-                    storyPrompt = text
-                }
-            }
-            if (slot.source == speech.url.toString()) {
-                val openTicket: ((String) -> Unit)? = items.find { it.source == decision.model.url.toString() }?.let { destination ->
-                    { text ->
-                        select(destination)
-                        ticket = text
-                    }
-                }
-                key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, openStory, openTicket) { useModel(slot, it) } }
-            }
-            if (slot.source == kolam.url.toString()) {
-                key(slot.root) { KolamLab(kolam, slot.root, idle) { useModel(slot, it) } }
-            }
-            if (slot.source == segment.url.toString()) {
-                key(slot.root) { SegmentLab(segment, slot.root, lifecycle, idle) { useModel(slot, it) } }
-            }
-            if (slot.source == vision.url.toString()) {
-                key(slot.root) { PhotoLab(vision, slot.root, lifecycle, idle, openStory, { useModel(slot, it) }) }
             }
             val external = declaration?.externalInitializerTensors ?: 0L
             declaration?.let {
@@ -947,14 +1042,16 @@ internal fun Models(lifecycle: Lifecycle) {
                     }) { Text("Share diagnostics") }
                 }
             }
-        } else {
-            OutlinedButton({ start { refresh(library.install(null, null, bundled = example)) } }, enabled = idle) {
-                Text("Add bundled ReLU")
+        } else if (requested != null) {
+            if (unfinished.isEmpty()) DemoCard(requested, modelLimit, idle,
+                raiseLimit = { modelLimit = requested.requiredMiB * 1048576L }) {
+                start { refresh(library.install(requested.files.first(), null, companions = requested.files.drop(1), budget = modelLimit)) }
             }
+        } else {
             val selected = plan
             Text("Hugging Face", style = MaterialTheme.typography.titleMedium)
             if (selected == null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Source.entries.forEach { item ->
                         FilterChip(source == item, { source = item }, { Text(item.title) }, enabled = idle)
                     }
@@ -1015,64 +1112,19 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
                 TextButton({ plan = null }, enabled = idle) { Text("Change file") }
             }
-            Text("Photo classification", style = MaterialTheme.typography.titleMedium)
-            Text("onnxmodelzoo/mobilenetv2-12 · 14 MB · Apache-2.0")
-            Button({ start { refresh(library.install(vision, null)) } }, enabled = idle) { Text("Download MobileNetV2") }
-            Text("Image generation", style = MaterialTheme.typography.titleMedium)
-            Text("ai-journey-india/kolam-kala-dcgan · 2.2 MB · MIT")
-            Button({ start { refresh(library.install(kolam, null)) } }, enabled = idle) { Text("Download Kolam Kala") }
-            Text("Foreground segmentation", style = MaterialTheme.typography.titleMedium)
-            Text("nfa04/u2netp-onnx · 4.6 MB · Apache-2.0")
-            Button({ start { refresh(library.install(segment, null)) } }, enabled = idle) { Text("Download U²-Net") }
-            Text("English transcription", style = MaterialTheme.typography.titleMedium)
-            Text("branchkit/nemo-ctc-en-conformer-small-onnx · 27 MB · CC BY 4.0")
-            Button({ start { refresh(library.install(speech, null)) } }, enabled = idle) { Text("Download NeMo") }
-            Text("Story completion", style = MaterialTheme.typography.titleMedium)
-            Text("onnx-community/TinyStories-1M-ONNX · 16 MB including tokenizer · License unspecified")
-            val links = androidx.compose.ui.platform.LocalUriHandler.current
-            TextButton({ links.openUri("https://huggingface.co/onnx-community/TinyStories-1M-ONNX") }) {
-                Text("Review model card")
-            }
-            Button({
-                start { refresh(library.install(stories.model, null, companions = listOf(stories.tokenizer))) }
-            }, enabled = idle) { Text("Download TinyStories") }
-            Text("Continuous multilingual captions", style = MaterialTheme.typography.titleMedium)
-            Text("Cohere Transcribe 2 Nano · Q4 · 548 MB · 14 languages · Apache 2.0")
-            TextButton({ links.openUri("https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX") }) {
-                Text("Review Nano model")
-            }
-            if (modelLimit < nano.bytes) Text("Choose 1024 MiB or higher under Model limit.")
-            Button({
-                start { refresh(library.install(nano.files.first(), null, companions = nano.files.drop(1), budget = modelLimit)) }
-            }, enabled = idle && modelLimit >= nano.bytes) { Text("Download Nano") }
-            Text("Streaming with encoder cache", style = MaterialTheme.typography.titleMedium)
-            Text("PengChengStarling · 340 MB · 8 languages · License unspecified")
-            TextButton({ links.openUri("https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10") }) {
-                Text("Review Starling model and samples")
-            }
-            if (modelLimit < starling.bytes) Text("Choose 1024 MiB or higher under Model limit.")
-            Button({
-                start { refresh(library.install(starling.files.first(), null, companions = starling.files.drop(1), budget = modelLimit)) }
-            }, enabled = idle && modelLimit >= starling.bytes) { Text("Download Starling") }
-            Text("Text to speech · English", style = MaterialTheme.typography.titleMedium)
-            Text("Xenova/mms-tts-eng · 115 MB · Base model CC BY-NC 4.0 · Noncommercial use only")
-            TextButton({ links.openUri("https://huggingface.co/facebook/mms-tts-eng") }) {
-                Text("Review MMS voice license")
-            }
-            val fitsVoice = modelLimit >= voice.model.bytes + voice.vocab.bytes
-            if (!fitsVoice) Text("Choose 256 MiB or higher under Model limit to download this voice.")
-            Button({
-                start { refresh(library.install(voice.model, null, companions = listOf(voice.vocab), budget = modelLimit)) }
-            }, enabled = idle && fitsVoice) { Text("Download MMS voice") }
-            Text("Decision · English", style = MaterialTheme.typography.titleMedium)
-            Text("Xenova/mobilebert-uncased-mnli · 28 MB including tokenizer · License unspecified")
-            TextButton({ links.openUri("https://huggingface.co/Xenova/mobilebert-uncased-mnli") }) {
-                Text("Review MobileBERT model card")
-            }
-            Button({
-                start { refresh(library.install(decision.model, null, companions = listOf(decision.tokenizer), budget = modelLimit)) }
-            }, enabled = idle) { Text("Download MobileBERT") }
             OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX or package") }
+            Text("Ready to try", style = MaterialTheme.typography.titleLarge)
+            demos.forEach { demo ->
+                val saved = items.find { it.source == demo.source }
+                DemoCard(demo, modelLimit, idle, installed = saved != null) {
+                    if (saved != null) select(saved)
+                    else start { refresh(library.install(demo.files.first(), null, companions = demo.files.drop(1), budget = modelLimit)) }
+                }
+            }
+            Text("Bundled examples", style = MaterialTheme.typography.titleLarge)
+            OutlinedButton({ start { refresh(library.install(null, null, bundled = example)) } }, enabled = idle) {
+                Text("Add bundled ReLU")
+            }
             mediaGraphs.forEach { (graph, title) ->
                 OutlinedButton({ start { refresh(library.install(null, null, bundled = graph)) } }, enabled = idle) {
                     Text(title)

@@ -5,6 +5,8 @@ import ai.nxrt.ModelStore
 import ai.nxrt.GenerationEvent
 import ai.nxrt.GenerationModel
 import ai.nxrt.NxrtException
+import ai.nxrt.Tensor
+import ai.nxrt.Workflow
 import android.content.Context
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
@@ -20,7 +22,8 @@ fun checkVariant(context: Context) {
     checkHub(context)
     checkText(context)
     val dir = File(context.cacheDir, "generation")
-    val files = listOf("chat.nxrtpackage", "generation.nxrtpackage", "tiny-llm/inference_metadata.yaml",
+    val files = listOf("workflow/inference_metadata.json", "workflow/model.onnx.textproto",
+        "chat.nxrtpackage", "generation.nxrtpackage", "tiny-llm/inference_metadata.yaml",
         "tiny-llm/model.onnx.textproto", "tiny-llm/tokenizer.json")
     try {
         files.forEach { name ->
@@ -28,6 +31,19 @@ fun checkVariant(context: Context) {
             file.parentFile!!.mkdirs()
             context.assets.open(name).use { input -> file.outputStream().use { input.copyTo(it) } }
         }
+        // Own the Workflow on this worker for its full lifetime.
+        val workflow = Workflow.open(File(dir, "workflow").absolutePath)
+        workflow.use {
+            val input = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f))
+            val names = listOf("scores")
+            check(runCatching { it.run(mapOf("X" to input), names) }.exceptionOrNull() is NxrtException)
+            for (pass in 0..1) {
+                if (pass == 1) it.reset()
+                val scores = it.run(mapOf("pixels" to input), names).getValue("scores").toFloatArray()
+                check(scores.contentEquals(floatArrayOf(0f, 0f, 2f, 3f)))
+            }
+        }
+        check(runCatching { workflow.reset() }.exceptionOrNull() is IllegalStateException)
         runBlocking {
             val library = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "library").toFile()
             try {
