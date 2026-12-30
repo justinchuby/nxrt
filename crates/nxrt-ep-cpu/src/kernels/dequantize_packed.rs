@@ -231,6 +231,12 @@ pub(super) fn projection_format(format: Format) -> Option<BlockFormat> {
     })
 }
 
+#[cfg(not(feature = "scalar-fallback"))]
+const _: () = assert!(
+    nxrt_quantization::Reconstruction::VECTORIZED,
+    "packed CPU decoding needs SIMD; use nxrt-ep-cpu/scalar-fallback on portable targets"
+);
+
 pub(super) fn decoder(format: Format) -> fn(&[u8], &mut [f32]) {
     if let Some(projection) = projection_format(format) {
         return projection.decoder();
@@ -253,6 +259,8 @@ pub(super) fn decoder(format: Format) -> fn(&[u8], &mut [f32]) {
         _ => unreachable!("legacy block format was resolved above"),
     }
 }
+
+mod byte_planes;
 
 fn fp16(data: &[u8], offset: usize) -> f32 {
     half::f16::from_le_bytes([data[offset], data[offset + 1]]).to_f32()
@@ -280,22 +288,45 @@ fn decode_lanes<const FORMAT: u8>(b: &[u8], values: &mut [f32]) {
             } else {
                 f32::from_le_bytes([b[0], b[1], b[2], b[3]])
             };
-            for (y, &q) in values.iter_mut().zip(&b[4..]) {
-                *y = d * f32::from(q as i8);
+            for (dst, q) in values
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(b[4..].as_chunks::<8>().0)
+            {
+                nxrt_quantization::Reconstruction::Scale(d).write(q.map(|x| x as i8), dst);
             }
         }
         34 => {
             let d = fp16(b, 52);
             ternary_planes::<32>(&b[..32], &mut values[..160], d);
             ternary_planes::<16>(&b[32..48], &mut values[160..240], d);
-            ternary_planes::<4>(&b[48..52], &mut values[240..], d);
+            // The last four bytes encode only four planes. Pair adjacent
+            // planes so the final 16 values still use two full vectors.
+            for (dst, factors) in values[240..]
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip([[1, 3], [9, 27]])
+            {
+                nxrt_quantization::Reconstruction::Scale(d).write(
+                    std::array::from_fn(|i| trit(b[48 + i % 4], factors[i / 4])),
+                    dst,
+                );
+            }
         }
         35 => {
             let d = fp16(b, 64);
             for (src, group) in b[..64].chunks_exact(32).zip(values.chunks_exact_mut(128)) {
                 for (i, plane) in group.chunks_exact_mut(32).enumerate() {
-                    for (y, &x) in plane.iter_mut().zip(src) {
-                        *y = d * f32::from(((x >> (2 * i)) & 3) as i8 - 1);
+                    for (q, dst) in src
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .zip(plane.as_chunks_mut::<8>().0)
+                    {
+                        nxrt_quantization::Reconstruction::Scale(d)
+                            .write(q.map(|x| ((x >> (2 * i)) & 3) as i8 - 1), dst);
                     }
                 }
             }
@@ -331,18 +362,26 @@ fn decode_lanes<const FORMAT: u8>(b: &[u8], values: &mut [f32]) {
         }
         41 => {
             let d = fp16(b, 0).to_bits();
-            for (group, &bits) in values.chunks_exact_mut(8).zip(&b[2..]) {
-                for (i, v) in group.iter_mut().enumerate() {
-                    *v = f32::from_bits(d ^ (u32::from((!bits >> i) & 1) << 31));
-                }
+            for (group, &bits) in values.as_chunks_mut::<8>().0.iter_mut().zip(&b[2..]) {
+                byte_planes::signs(bits, d, group);
             }
         }
         42 => {
             let d = fp16(b, 0);
-            for (group, &bits) in values.chunks_exact_mut(4).zip(&b[2..]) {
-                for (i, v) in group.iter_mut().enumerate() {
-                    *v = d * f32::from(((bits >> (2 * i)) & 3) as i8 - 1);
-                }
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            byte_planes::neon::q2(&b[2..], d, values);
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            for (dst, q) in values
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(b[2..].as_chunks::<2>().0)
+            {
+                let bits = u16::from_le_bytes(*q);
+                nxrt_quantization::Reconstruction::Scale(d).write(
+                    std::array::from_fn(|i| ((bits >> (2 * i)) & 3) as i8 - 1),
+                    dst,
+                );
             }
         }
         43 => values[0] = E4M3[usize::from(b[0])],
@@ -351,20 +390,51 @@ fn decode_lanes<const FORMAT: u8>(b: &[u8], values: &mut [f32]) {
 }
 
 #[inline]
+fn trit(x: u8, factor: u8) -> i8 {
+    ((u16::from(x.wrapping_mul(factor)) * 3) >> 8) as i8 - 1
+}
+
+#[inline]
 fn ternary_planes<const N: usize>(src: &[u8], out: &mut [f32], d: f32) {
+    const {
+        assert!(N.is_multiple_of(8));
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    byte_planes::neon::ternary(src, d, out);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     for (plane, factor) in out.chunks_exact_mut(N).zip([1, 3, 9, 27, 81]) {
-        for (y, &x) in plane.iter_mut().zip(&src[..N]) {
-            *y = d * f32::from(((u16::from(x.wrapping_mul(factor)) * 3) >> 8) as i8 - 1);
+        for (dst, q) in plane
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<8>().0)
+        {
+            nxrt_quantization::Reconstruction::Scale(d).write(q.map(|x| trit(x, factor)), dst);
         }
     }
 }
 
 #[inline]
-fn decode_nibbles<const N: usize>(src: &[u8], out: &mut [f32], d: f32, table: &[i8; 16]) {
+pub(super) fn decode_nibbles<const N: usize>(
+    src: &[u8],
+    out: &mut [f32],
+    d: f32,
+    table: &[i8; 16],
+) {
     let (lo, hi) = out[..2 * N].split_at_mut(N);
-    for (i, &x) in src[..N].iter().enumerate() {
-        lo[i] = d * f32::from(table[usize::from(x & 15)]);
-        hi[i] = d * f32::from(table[usize::from(x >> 4)]);
+    const {
+        assert!(N.is_multiple_of(8));
+    }
+    let op = nxrt_quantization::Reconstruction::Scale(d);
+    for ((q, l), h) in src[..N]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(lo.as_chunks_mut::<8>().0)
+        .zip(hi.as_chunks_mut::<8>().0)
+    {
+        op.write(q.map(|x| table[usize::from(x & 15)]), l);
+        op.write(q.map(|x| table[usize::from(x >> 4)]), h);
     }
 }
 
@@ -393,6 +463,17 @@ impl RowDecoder {
         let mut block = [0.; 256];
         let element = self.dtype.byte_size();
         if self.width == 1 {
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            let (packed, output) = if self.dtype == DataType::BFloat16 {
+                let n = byte_planes::neon::fp8_bf16(packed, output);
+                (&packed[n..], &mut output[2 * n..])
+            } else {
+                (packed, output)
+            };
             for (src, dst) in packed.chunks(256).zip(output.chunks_mut(256 * element)) {
                 let values = &mut block[..src.len()];
                 decode_fp8(src, values);
@@ -412,8 +493,12 @@ impl RowDecoder {
 }
 
 pub(super) fn decode_fp8(src: &[u8], values: &mut [f32]) {
+    let done = byte_planes::fp8(src, values);
+    if done == src.len() {
+        return;
+    }
     let lut = &*E4M3;
-    for (y, &x) in values.iter_mut().zip(src) {
+    for (y, &x) in values[done..].iter_mut().zip(&src[done..]) {
         *y = lut[usize::from(x)];
     }
 }

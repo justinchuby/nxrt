@@ -13,8 +13,13 @@ pub fn dequantize_q8_0_block(
     output: &mut [f32; Q8_0_BLOCK_ELEMENTS],
 ) {
     let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
-    for (value, &quant) in output.iter_mut().zip(&block[2..]) {
-        *value = scale * f32::from(quant as i8);
+    for (q, dst) in block[2..]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(output.as_chunks_mut::<8>().0)
+    {
+        crate::Reconstruction::Scale(scale).write(q.map(|x| x as i8), dst);
     }
 }
 
