@@ -25,7 +25,7 @@ pub fn import_conditioned_video(
     assemble(root, Captions::States(frames), admission, o)
 }
 
-/// Package a single raw-prompt CogVideoX clip with a fixed latent frame count.
+/// Package a single raw-prompt CogVideoX or Wan 2.1 clip with a fixed latent frame count.
 pub fn import_text_video(
     root: &Path,
     frames: usize,
@@ -157,54 +157,14 @@ pub(super) fn assemble(
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
     }
     let joint = dim("text_embed_dim")?;
-    let assets = match captions {
-        Captions::States(_) => {
-            wf = wf.application_input(
-                "encoder_hidden_states",
-                "encoder_hidden_states",
-                contract("float32", &[batch, tokens, joint])?,
-            );
-            None
-        }
-        Captions::Prompt(_) => {
-            ensure!(
-                tokens <= MAX_TEXT_TOKENS / batch,
-                "video caption batch exceeds token budget"
-            );
-            let tower = CaptionSource {
-                encoder: (root.join("text_encoder"), encoder_class),
-                tokenizer: (root.join("tokenizer"), tokenizer_class),
-                input: "input_ids",
-                asset: "tokenizer.json",
-                length: CaptionLength::Fixed(tokens),
-                mode: tokenizer::TokenizerMode::T5,
-            }
-            .load(&o, admission.clone(), joint)?;
-            let ids = contract("int64", &[batch, tokens])?;
-            // CogVideoX calls T5 without a mask. Padding participates in attention.
-            wf = wf
-                .application_input(tower.tokenizer.input, tower.tokenizer.input, ids.clone())
-                .literal_input(
-                    "mask",
-                    ids,
-                    LiteralValue::Elements(vec![ScalarValue::Integer(1); batch * tokens]),
-                )
-                .step(invoke(
-                    "t5",
-                    [
-                        ("input_ids", tower.tokenizer.input),
-                        ("attention_mask", "mask"),
-                    ],
-                    [(tower.output.as_str(), "encoder_hidden_states")],
-                ));
-            stages.push(tower.stage);
-            Some(PromptAssets {
-                copies: 1,
-                guided: batch == 2,
-                files: vec![tower.tokenizer],
-            })
-        }
-    };
+    let (wf, assets) = VideoCaption {
+        root,
+        encoder_class,
+        tokenizer_class,
+        dimensions: [batch, tokens, joint],
+        mask_padding: false,
+    }
+    .attach(captions, wf, &mut stages, &o, admission.clone())?;
     let transformer = JointClip {
         model: JointVideoModel::CogVideoX,
         batch,
@@ -311,4 +271,127 @@ fn finish_video(
         .step(invoke("pixels", [("x", "ordered")], [("y", "rgb")]))
         .emit("video", "rgb", WorkflowEmitMode::Replace);
     finish_image(model, MetadataBuilder::new().workflow(wf.build()?), assets)
+}
+
+struct VideoCaption<'a> {
+    root: &'a Path,
+    encoder_class: String,
+    tokenizer_class: String,
+    dimensions: [usize; 3],
+    mask_padding: bool,
+}
+impl VideoCaption<'_> {
+    fn attach(
+        self,
+        captions: Captions,
+        mut wf: WorkflowBuilder,
+        stages: &mut Vec<Stage>,
+        o: &TokenPipelineOptions,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<(WorkflowBuilder, Option<PromptAssets>)> {
+        let Self {
+            root,
+            encoder_class,
+            tokenizer_class,
+            dimensions,
+            mask_padding,
+        } = self;
+        let [batch, tokens, joint] = dimensions;
+        if matches!(captions, Captions::States(_)) {
+            return Ok((
+                wf.application_input(
+                    "encoder_hidden_states",
+                    "encoder_hidden_states",
+                    contract("float32", &dimensions)?,
+                ),
+                None,
+            ));
+        }
+        ensure!(
+            tokens <= MAX_TEXT_TOKENS / batch,
+            "video caption batch exceeds token budget"
+        );
+        let tower = CaptionSource {
+            encoder: (root.join("text_encoder"), encoder_class),
+            tokenizer: (root.join("tokenizer"), tokenizer_class),
+            input: "input_ids",
+            asset: "tokenizer.json",
+            length: CaptionLength::Fixed(tokens),
+            mode: tokenizer::TokenizerMode::T5,
+        }
+        .load(o, admission, joint)?;
+        let ids = contract("int64", &[batch, tokens])?;
+        let input = tower.tokenizer.input;
+        wf = wf.application_input(input, input, ids.clone());
+        let (selected, output) = if mask_padding {
+            stages.push(Stage::policy(
+                "padding",
+                nxrt_mobius::models::diffusion::policy::caption_text(
+                    o.graph_limits,
+                    tokens,
+                    tokenizer::T5_EOS,
+                    true,
+                )?,
+            ));
+            wf = wf
+                .literal_input(
+                    "length",
+                    contract("int64", &[])?,
+                    LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(tokens)?)),
+                )
+                .step(invoke(
+                    "padding",
+                    [("input_ids", input), ("length", "length")],
+                    [("tokens", "caption_ids"), ("mask", "mask")],
+                ));
+            ("caption_ids", "caption")
+        } else {
+            // CogVideoX calls T5 without a mask. Padding participates in attention.
+            wf = wf.literal_input(
+                "mask",
+                ids,
+                LiteralValue::Elements(vec![ScalarValue::Integer(1); batch * tokens]),
+            );
+            (input, "encoder_hidden_states")
+        };
+        wf = wf.step(invoke(
+            "t5",
+            [("input_ids", selected), ("attention_mask", "mask")],
+            [(tower.output.as_str(), output)],
+        ));
+        stages.push(tower.stage);
+        if mask_padding {
+            // Wan cross attention sees a fixed context with zero vectors after EOS.
+            let mut g = GraphBuilder::new(o.graph_limits);
+            let caption = g.input(
+                "caption",
+                DataType::Float32,
+                dimensions.map(Into::into).to_vec(),
+            )?;
+            let mask = g.input("mask", DataType::Int64, vec![batch.into(), tokens.into()])?;
+            let mut op = g.ops();
+            let mask = op.cast(&mask, DataType::Float32)?;
+            let mask = op.onnx(
+                "Unsqueeze",
+                &[(&mask).into(), nxrt_mobius::builder::Input::Ints(&[-1])],
+                &[],
+            )?;
+            let hidden = op.mul(&mask, &caption)?;
+            g.output("hidden", &hidden)?;
+            stages.push(Stage::policy("mask_caption", g.finish()?));
+            wf = wf.step(invoke(
+                "mask_caption",
+                [("caption", output), ("mask", "mask")],
+                [("hidden", "encoder_hidden_states")],
+            ));
+        }
+        Ok((
+            wf,
+            Some(PromptAssets {
+                copies: 1,
+                guided: batch == 2,
+                files: vec![tower.tokenizer],
+            }),
+        ))
+    }
 }

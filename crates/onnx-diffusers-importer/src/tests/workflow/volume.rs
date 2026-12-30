@@ -468,10 +468,15 @@ fn save_wan(dir: &std::path::Path, last: usize) {
         |t| wan_weights(t, last),
     )
 }
-#[test]
-fn wan_sampling_replays_with_request_local_history() -> Result<()> {
-    let tmp =
-        super::video::with_output(VideoDenoiser::Wan { extent: [2, 2, 4] }, 1, false, None, 2);
+fn wan_fixture(text: usize) -> TempDir {
+    let tmp = super::video::with_output(
+        VideoDenoiser::Wan { extent: [2, 2, 4] },
+        1,
+        false,
+        None,
+        2,
+        text,
+    );
     let root = tmp.path();
     write(
         root,
@@ -485,13 +490,21 @@ fn wan_sampling_replays_with_request_local_history() -> Result<()> {
         json!({"_class_name":"AutoencoderKLWan","base_dim":4,"z_dim":2,"dim_mult":[1,2,2],"num_res_blocks":1,"temperal_downsample":[true,true],"attn_scales":[],"dropout":0.0,"latents_mean":[0.2,-0.1],"latents_std":[1.5,0.7]}),
     );
     save_wan(&dir, 16);
-    let scheduler = |order| {
-        write(
-            root,
-            "scheduler/scheduler_config.json",
-            json!({"_class_name":"UniPCMultistepScheduler","num_train_timesteps":1000,"flow_shift":3.0,"use_flow_sigmas":true,"prediction_type":"flow_prediction","solver_type":"bh2","solver_order":order,"predict_x0":true,"lower_order_final":true,"final_sigmas_type":"zero"}),
-        )
-    };
+    wan_scheduler(root, 2);
+    tmp
+}
+fn wan_scheduler(root: &std::path::Path, order: usize) {
+    write(
+        root,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":"UniPCMultistepScheduler","num_train_timesteps":1000,"flow_shift":3.0,"use_flow_sigmas":true,"prediction_type":"flow_prediction","solver_type":"bh2","solver_order":order,"predict_x0":true,"lower_order_final":true,"final_sigmas_type":"zero"}),
+    )
+}
+
+#[test]
+fn wan_sampling_replays_with_request_local_history() -> Result<()> {
+    let tmp = wan_fixture(10);
+    let root = tmp.path();
     let import = |budget| {
         let mut o = media_options(NoiseInput::Supplied, 1, 4);
         o.t5_tokens = std::num::NonZeroUsize::new(3);
@@ -501,9 +514,9 @@ fn wan_sampling_replays_with_request_local_history() -> Result<()> {
         o.max_output_pixels = budget;
         import_conditioned_video(root, 2, Arc::new(Admission), o)
     };
-    scheduler(1);
+    wan_scheduler(root, 1);
     assert!(import(640).is_err());
-    scheduler(2);
+    wan_scheduler(root, 2);
     assert!(import(639).is_err());
     let mut engine = package(root, import(640)?)?;
     let render = |engine: &mut Engine, steps: i64| -> Result<Vec<f32>> {
@@ -553,5 +566,67 @@ fn wan_sampling_replays_with_request_local_history() -> Result<()> {
     }
     assert_ne!(first, render(&mut engine, 1)?);
     assert_eq!(first, render(&mut engine, 3)?);
+    Ok(())
+}
+
+#[test]
+fn wan_prompt_encodes_once_and_masks_padding_before_sampling() -> Result<()> {
+    let tmp = wan_fixture(32);
+    let root = tmp.path();
+    let flow = flow_text_snapshot()?;
+    for folder in ["tokenizer", "text_encoder"] {
+        fs::rename(flow.path().join(format!("{folder}_2")), root.join(folder))?;
+    }
+    let file = "text_encoder/config.json";
+    let mut cfg: serde_json::Value = read_json(&root.join(file), Limits::default())?;
+    let tokenizer = "tokenizer/tokenizer_config.json";
+    let mut config: serde_json::Value = read_json(&root.join(tokenizer), Limits::default())?;
+    config["model_max_length"] = serde_json::from_str("1000000000000000019884624838656")?;
+    write(root, tokenizer, config);
+    cfg["scalable_attention"] = json!(true);
+    cfg["model_type"] = json!("umt5");
+    cfg["architectures"] = json!(["UMT5EncoderModel"]);
+    cfg["feed_forward_proj"] = json!("relu");
+    write(root, file, cfg);
+    let mut o = media_options(NoiseInput::Supplied, 1, 2);
+    o.t5_tokens = std::num::NonZeroUsize::new(3);
+    o.latent_height = Some(2);
+    o.latent_width = Some(4);
+    o.max_output_pixels = 640;
+    o.guidance_scale = Some(3.);
+    let mut engine = package(root, import_text_video(root, 2, Arc::new(Admission), o)?)?;
+    let mut run = |text: &str| -> Result<_> {
+        let req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(text.into())))
+                .with_negative_prompt("b")
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(&distinct_weights("noise", 32), &[1, 2, 2, 2, 4])?,
+                );
+        let result = engine.run_pipeline_outputs(req)?;
+        let video = result.aggregate("video").unwrap();
+        assert_eq!(video.shape(), &[5, 3, 8, 16]);
+        let calls = engine.component_invocations();
+        for key in ["padding", "t5", "mask_caption", "vae"] {
+            assert_eq!(calls[key], 1);
+        }
+        assert_eq!(calls["transformer"], 2);
+        Ok(video.to_vec_f32()?)
+    };
+    let first = run("a")?;
+    // Transformers UMT5 on [[4,1,0],[3,1,0]] with masked keys and zeroed
+    // padding followed by Diffusers Wan, CFG 3 and two UniPC steps.
+    for (frame, expected) in [0.34846115, 0.34714705, 0.36906302, 0.3369856, 0.3520676]
+        .into_iter()
+        .enumerate()
+    {
+        let actual = first[(frame * 3 + 1) * 128 + 3 * 16 + 4];
+        assert!(
+            (actual - expected).abs() < 2e-5,
+            "{frame}: {actual} vs {expected}"
+        );
+    }
+    assert_ne!(first, run("b")?);
+    assert_eq!(first, run("a")?);
     Ok(())
 }

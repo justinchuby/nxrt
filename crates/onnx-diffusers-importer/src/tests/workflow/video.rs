@@ -9,7 +9,7 @@ fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
     checkpoint(model, depth, image, None)
 }
 fn checkpoint(model: VideoDenoiser, depth: usize, image: bool, gain: Option<usize>) -> TempDir {
-    with_output(model, depth, image, gain, 1)
+    with_output(model, depth, image, gain, 1, 10)
 }
 pub(super) fn with_output(
     model: VideoDenoiser,
@@ -17,6 +17,7 @@ pub(super) fn with_output(
     image: bool,
     gain: Option<usize>,
     channels: usize,
+    text: usize,
 ) -> TempDir {
     let animate = matches!(model, VideoDenoiser::WanAnimate { .. });
     let helios = matches!(model, VideoDenoiser::Helios { .. });
@@ -46,7 +47,7 @@ pub(super) fn with_output(
         "WanTransformer3DModel"
     };
     let mut cfg = json!({"_class_name":name,"patch_size":[t,2,2],"num_attention_heads":2,"attention_head_dim":8,
- "in_channels":2,"out_channels":channels,"text_dim":10,"freq_dim":8,"ffn_dim":24,"num_layers":depth,
+ "in_channels":2,"out_channels":channels,"text_dim":text,"freq_dim":8,"ffn_dim":24,"num_layers":depth,
  "cross_attn_norm":!sky,"qk_norm":"rms_norm_across_heads","eps":1e-6,"image_dim":null,
  "added_kv_proj_dim":null,"rope_max_seq_len":16,"pos_embed_seq_len":null});
     if animate {
@@ -202,7 +203,7 @@ pub(super) fn with_output(
             }
             pair("proj_out", &[4 * t * channels, 16]);
             pair("condition_embedder.time_proj", &[96, 16]);
-            for (k, width) in [("time", 8), ("text", 10)] {
+            for (k, width) in [("time", 8), ("text", text)] {
                 pair(
                     &format!("condition_embedder.{k}_embedder.linear_1"),
                     &[16, width],

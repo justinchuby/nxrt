@@ -154,19 +154,19 @@ pub(super) fn assemble(
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
-    let Captions::States(frames) = captions else {
-        bail!("Wan requires precomputed UMT5 states; use import_conditioned_video")
+    let (Captions::States(frames) | Captions::Prompt(Some(frames))) = captions else {
+        bail!("use import_text_video to specify the Wan latent frame count")
     };
     let (Some(height), Some(width)) = (o.latent_height, o.latent_width) else {
         bail!("specify both latent height and width")
     };
-    recipe::declared_class(
+    let encoder_class = recipe::declared_class(
         "text_encoder",
         index.text_encoder,
         "transformers",
         &["UMT5EncoderModel"],
     )?;
-    recipe::declared_class(
+    let tokenizer_class = recipe::declared_class(
         "tokenizer",
         index.tokenizer,
         "transformers",
@@ -225,17 +225,11 @@ pub(super) fn assemble(
     };
     let dims = [1, channels, frames, height, width];
     let (wf, draw) = noise::choice(WorkflowBuilder::new(), limits, &dims)?;
-    let mut wf = step_control(wf, o.steps)?
-        .step(invoke(
-            "sampling_grid",
-            [("steps", "steps")],
-            [("rows", "schedule"), ("evaluations", "count")],
-        ))
-        .application_input(
-            "encoder_hidden_states",
-            "encoder_hidden_states",
-            contract("float32", &[batch, tokens, joint])?,
-        );
+    let mut wf = step_control(wf, o.steps)?.step(invoke(
+        "sampling_grid",
+        [("steps", "steps")],
+        [("rows", "schedule"), ("evaluations", "count")],
+    ));
     let f = DataType::Float32;
     let mut stages = vec![
         draw,
@@ -249,6 +243,14 @@ pub(super) fn assemble(
         wf = guidance_control(wf, scale)?;
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
     }
+    let (wf, assets) = VideoCaption {
+        root,
+        encoder_class,
+        tokenizer_class,
+        dimensions: [batch, tokens, joint],
+        mask_padding: true,
+    }
+    .attach(captions, wf, &mut stages, &o, admission.clone())?;
     let primary = Stage::learned(
         "transformer",
         VideoDenoiser::Wan { extent }.import(
@@ -271,6 +273,6 @@ pub(super) fn assemble(
         image,
         f,
         limits,
-        None,
+        assets,
     )
 }

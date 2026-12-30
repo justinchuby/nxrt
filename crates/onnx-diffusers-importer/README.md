@@ -929,7 +929,15 @@ with one for valid positions. For `use_latent_condition`, also provide
 and zeros at padded frames. Text encoding, integration and audio decoding
 remain external.
 
-### Wan 2.1 sampling with precomputed UMT5 states
+### Wan 2.1 sampling from text or precomputed UMT5 states
+
+For prompts, call `import_text_video(root, latent_frames, admission, options)`
+with the local UMT5 encoder and fast tokenizer in the snapshot. Set
+`options.config_limits.max_config_bytes = 32 << 20` for the 16 MiB Wan
+tokenizer JSON. Supply clean prompt text and, for guidance, a negative
+prompt. The workflow tokenizes and encodes both rows once, masks padding
+during attention and clears hidden states after EOS before sampling.
+The caller owns any HTML cleanup or text repair before tokenization.
 
 Use `import_conditioned_video(root, latent_frames, admission, options)` on
 a single-transformer WanPipeline snapshot. Set batch to one, latent height
@@ -937,7 +945,7 @@ and width explicitly and noise to `NoiseInput::Supplied`. Provide FP32
 `encoder_hidden_states` with shape [rows, tokens, text_dim] and either
 `seed` or FP32 `noise` in NCTHW order. Tokens default to 512 and can be
 fixed at import with `t5_tokens`. Use one row without guidance or negative
-then positive rows with guidance. Text encoding is external.
+then positive rows with guidance. This second entry point skips text encoding.
 
 One metadata request runs the shifted flow UniPC BH2 loop, reverses the
 per-channel latent normalization and decodes RGB `video` in TCHW order in

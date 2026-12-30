@@ -162,6 +162,7 @@ fn build_encoder(
 #[serde(deny_unknown_fields)]
 struct T5Config {
     model_type: String,
+    scalable_attention: Option<bool>,
     architectures: Option<Vec<String>>,
     d_model: usize,
     d_kv: usize,
@@ -257,6 +258,14 @@ fn prepare_family(
 ) -> Result<PreparedEncoderDecoder> {
     let config: T5Config = serde_json::from_slice(bytes)
         .context("read T5 config.json; supply the original data-only T5 encoder-decoder config")?;
+    // UMT5 checkpoints with scalable attention bind a separate relative
+    // position bias table for every encoder layer.
+    if let Some(enabled) = config.scalable_attention {
+        ensure!(
+            matches!(family, Family::Encoder) && config.model_type == "umt5" && enabled,
+            "expected scalable_attention=true on a standalone UMT5 encoder"
+        );
+    }
     let (class, default_ffn, scale_decoder_outputs) = match family {
         Family::Encoder => {
             ensure!(
