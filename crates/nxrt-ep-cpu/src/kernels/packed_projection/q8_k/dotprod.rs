@@ -5,15 +5,25 @@ use super::{
 use nxrt_quantization::q8_k::SUMS_OFFSET;
 use std::arch::aarch64::*;
 
-mod q4;
+mod k_blocks;
 
 type RowDot = fn(&[u8], &[u8]) -> f32;
 
 pub(super) fn for_format(format: KFormat) -> Option<(RowDot, TileDot)> {
     let kernels: (RowDot, TileDot) = match format {
         KFormat::Q2K => (row_dot, tile_dot),
-        KFormat::Q4K => (q4::row_dot, q4::tile_dot),
-        _ => return None,
+        KFormat::Q4K => (
+            k_blocks::row_dot::<{ super::Q4_K_BYTES }>,
+            k_blocks::tile_dot::<{ super::Q4_K_BYTES }>,
+        ),
+        KFormat::Q5K => (
+            k_blocks::row_dot::<{ super::Q5_K_BYTES }>,
+            k_blocks::tile_dot::<{ super::Q5_K_BYTES }>,
+        ),
+        KFormat::Q6K => (
+            k_blocks::row_dot::<{ super::Q6_K_BYTES }>,
+            k_blocks::tile_dot::<{ super::Q6_K_BYTES }>,
+        ),
     };
     std::arch::is_aarch64_feature_detected!("dotprod").then_some(kernels)
 }

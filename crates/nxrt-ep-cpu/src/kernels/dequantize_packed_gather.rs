@@ -12,7 +12,9 @@ use nxrt_ep_api::{
 use nxrt_ir::dequantize_packed::Metadata;
 use nxrt_ir::{DataType, DeviceType, Node, dequantize_packed_gather};
 
-use super::dequantize_packed::{decoder, packed_output_overlaps, write_values};
+use super::dequantize_packed::{RowDecoder, packed_output_overlaps};
+#[cfg(test)]
+use super::dequantize_packed::{decoder, write_values};
 use crate::strided::validate_host_storage;
 
 pub(super) struct Factory;
@@ -290,8 +292,7 @@ impl Kernel for PackedGatherKernel {
                 layout.lanes * element_bytes,
             )
         };
-        let decode = decoder(self.metadata.format());
-        let mut block = [0.0f32; 256];
+        let decoder = RowDecoder::new(&self.metadata);
         for (output_row, &source_row) in selected.iter().enumerate() {
             let source_start = source_row
                 .checked_mul(packed_row_bytes)
@@ -301,14 +302,7 @@ impl Kernel for PackedGatherKernel {
                 .ok_or_else(|| invalid("output row offset overflows host indexing"))?;
             let row = &source[source_start..source_start + packed_row_bytes];
             let output = &mut destination[output_start..output_start + output_row_bytes];
-            for (packed_block, decoded_block) in row
-                .chunks_exact(block_bytes)
-                .zip(output.chunks_exact_mut(block_width * element_bytes))
-            {
-                let values = &mut block[..block_width];
-                decode(packed_block, values);
-                write_values(self.metadata.dtype(), values, decoded_block);
-            }
+            decoder.decode(row, output);
         }
         // All source reads have finished. Publish through raw copying, so even
         // exact or shifted input/output aliases never create overlapping slices.

@@ -1,4 +1,4 @@
-//! Governed persistent `rows8` repacking and AVX-512/AVX2/scalar kernels for
+//! Governed persistent `rows8` repacking and SDOT/AVX-512/AVX2/portable kernels for
 //! explicit `activation_arithmetic='q8_k'` on `Q6_K` weights.
 //!
 //! Interleaves 8 output rows per 256-element super-block into `1696` bytes
@@ -969,6 +969,10 @@ fn q6_k_rows8_avx2_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
 }
 
 fn select_kernels() -> Rows8Kernels {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if let Some(kernels) = super::rows8_dotprod::select_q6() {
+        return kernels;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::isa::avx512_vnni() {

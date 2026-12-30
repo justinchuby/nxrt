@@ -187,25 +187,38 @@ fn decode_validated(format: Format, b: &[u8], values: &mut [f32]) {
         Format::Q6K => return decode_q6_k_block(b, values),
         _ => {}
     }
-    let affine = matches!(format, Format::Q4_1 | Format::Q5_1);
-    let five = matches!(format, Format::Q5_0 | Format::Q5_1);
-    let h = if affine { 4 } else { 2 };
+    match format {
+        Format::Q4_0 => decode_nibbles::<false, false>(b, values),
+        Format::Q4_1 => decode_nibbles::<false, true>(b, values),
+        Format::Q5_0 => decode_nibbles::<true, false>(b, values),
+        Format::Q5_1 => decode_nibbles::<true, true>(b, values),
+        _ => unreachable!("validated GGUF block codec"),
+    }
+}
+
+#[inline]
+fn decode_nibbles<const FIVE: bool, const AFFINE: bool>(b: &[u8], values: &mut [f32]) {
+    let h = if AFFINE { 4 } else { 2 };
     let d = f16_le_to_f32([b[0], b[1]]);
-    for (j, value) in values.iter_mut().enumerate() {
-        // Preserve the original CPU plane order, high-bit placement and
-        // multiplication/addition order rather than re-quantizing inputs.
-        let low = b[h + if five { 4 } else { 0 } + j % 16];
-        let q = i32::from((low >> (4 * (j / 16))) & 15)
-            + if five {
-                16 * i32::from((b[h + j / 8] >> (j % 8)) & 1)
+    let m = if AFFINE {
+        f16_le_to_f32([b[2], b[3]])
+    } else {
+        0.
+    };
+    let quants = &b[h + if FIVE { 4 } else { 0 }..];
+    // Each high-bit byte covers eight consecutive output lanes.
+    for (group, out) in values.chunks_exact_mut(8).enumerate() {
+        let high = if FIVE { b[h + group] } else { 0 };
+        let shift = 4 * (group / 2);
+        let low = &quants[8 * (group % 2)..][..8];
+        for (i, (y, &x)) in out.iter_mut().zip(low).enumerate() {
+            let q = (((x >> shift) & 15) | (((high >> i) & 1) << 4)) as i8;
+            *y = if AFFINE {
+                d * f32::from(q) + m
             } else {
-                0
+                d * f32::from(q - if FIVE { 16 } else { 8 })
             };
-        *value = if affine {
-            d * q as f32 + f16_le_to_f32([b[2], b[3]])
-        } else {
-            d * (q - if five { 16 } else { 8 }) as f32
-        };
+        }
     }
 }
 
@@ -217,16 +230,13 @@ fn decode_q2_k_block(block: &[u8], output: &mut [f32]) {
     let d = half::f16::from_le_bytes([block[80], block[81]]).to_f32();
     let dmin = half::f16::from_le_bytes([block[82], block[83]]).to_f32();
 
-    for half in 0..2 {
-        for lane in 0..32 {
-            let quant = quants[half * 32 + lane];
-            let scale_base = 8 * half + lane / 16;
-            for quarter in 0..4 {
-                let scale = scales[scale_base + 2 * quarter];
-                output[128 * half + 32 * quarter + lane] =
-                    d * f32::from(scale & 0x0f) * f32::from((quant >> (2 * quarter)) & 3)
-                        - dmin * f32::from(scale >> 4);
-            }
+    for (group, out) in output.chunks_exact_mut(16).enumerate() {
+        let scale = d * f32::from(scales[group] & 15);
+        let bias = dmin * f32::from(scales[group] >> 4);
+        let shift = 2 * ((group / 2) % 4);
+        let start = 32 * (group / 8) + 16 * (group % 2);
+        for (y, &q) in out.iter_mut().zip(&quants[start..][..16]) {
+            *y = scale * f32::from((q >> shift) & 3) - bias;
         }
     }
 }
@@ -252,16 +262,16 @@ fn decode_q3_k_block(block: &[u8], output: &mut [f32]) {
     let scales = &block[96..108];
     let d = half::f16::from_le_bytes([block[108], block[109]]).to_f32();
 
-    for half in 0..2 {
-        for quarter in 0..4 {
-            for lane in 0..32 {
-                let scale_index = 8 * half + 2 * quarter + lane / 16;
-                let low = ((quants[32 * half + lane] >> (2 * quarter)) & 3) as i8;
-                let high = high_mask[lane] & (1 << (4 * half + quarter)) != 0;
-                let quant = if high { low } else { low - 4 };
-                output[128 * half + 32 * quarter + lane] =
-                    d * f32::from(q3_k_scale(scales, scale_index)) * f32::from(quant);
-            }
+    for (group, out) in output.chunks_exact_mut(16).enumerate() {
+        let scale = d * f32::from(q3_k_scale(scales, group));
+        let shift = 2 * ((group / 2) % 4);
+        let lane = 16 * (group % 2);
+        let start = 32 * (group / 8) + lane;
+        let low = &quants[start..][..16];
+        let high = &high_mask[lane..][..16];
+        for ((y, &q), &h) in out.iter_mut().zip(low).zip(high) {
+            let correction = ((!h >> (group / 2)) & 1) << 2;
+            *y = scale * f32::from(((q >> shift) & 3) as i8 - correction as i8);
         }
     }
 }

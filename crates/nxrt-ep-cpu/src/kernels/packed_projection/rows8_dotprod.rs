@@ -51,7 +51,7 @@ unsafe fn project<const FIVE: bool, const M: usize>(
             for pair in 0..4 {
                 let mut dots = [[[zero; 2]; 2]; M];
                 for t in 0..8 {
-                    for half in 0..2 {
+                    for half in [0, 1] {
                         let q = vld1q_u8(
                             w.as_ptr()
                                 .add(ROWS8_QUANTS + (pair * 8 + t) * 32 + half * 16),
@@ -85,7 +85,7 @@ unsafe fn project<const FIVE: bool, const M: usize>(
                         }
                     }
                 }
-                for part in 0..2 {
+                for part in [0, 1] {
                     let sub = pair * 2 + part;
                     let expand = |offset: usize| {
                         let v = vmovl_u8(vld1_u8(w.as_ptr().add(offset + sub * 8)));
@@ -98,14 +98,14 @@ unsafe fn project<const FIVE: bool, const M: usize>(
                     let mn = expand(ROWS8_MINS);
                     for r in 0..M {
                         let sum = activation_sum(a[r], sub * 2) + activation_sum(a[r], sub * 2 + 1);
-                        for h in 0..2 {
+                        for h in [0, 1] {
                             scaled[r][h] = vmlaq_s32(scaled[r][h], sc[h], dots[r][part][h]);
                             mins[r][h] = vmlaq_n_s32(mins[r][h], mn[h], sum);
                         }
                     }
                 }
             }
-            for h in 0..2 {
+            for h in [0, 1] {
                 let d = vreinterpretq_f32_u8(vld1q_u8(w.as_ptr().add(h * 16)));
                 let dm = vreinterpretq_f32_u8(vld1q_u8(w.as_ptr().add(32 + h * 16)));
                 for r in 0..M {
@@ -167,4 +167,96 @@ fn rows8_dotprod_matches_scalar_for_decode_and_four_row_tiles() {
     }
     check::<false>(Q4_K_ROWS8_BYTES, q4_k_rows8_scalar);
     check::<true>(Q5_K_ROWS8_BYTES, q5_k_rows8_scalar);
+}
+
+pub(super) fn select_q6() -> Option<Rows8Kernels> {
+    if !std::arch::is_aarch64_feature_detected!("dotprod") {
+        return None;
+    }
+    Some(Rows8Kernels {
+        // SAFETY: both entries require the dotprod feature checked above.
+        rows8: |w, a| unsafe { project_q6::<1>(w, [a])[0] },
+        rows16: None,
+        // SAFETY: same runtime gate as rows8.
+        gemm4: Some(|w, a| unsafe { project_q6::<4>(w, a) }),
+        gemm8: None,
+    })
+}
+
+/// The high plane supplies two bits for each of four 32-value groups.
+#[inline]
+#[target_feature(enable = "neon")]
+pub(super) fn q6_digits(l0: uint8x16_t, l1: uint8x16_t, hi: uint8x16_t) -> [int8x16_t; 4] {
+    let low = vdupq_n_u8(15);
+    let high = vdupq_n_u8(48);
+    [
+        (vandq_u8(l0, low), vshlq_n_u8::<4>(hi)),
+        (vandq_u8(l1, low), vshlq_n_u8::<2>(hi)),
+        (vshrq_n_u8::<4>(l0), hi),
+        (vshrq_n_u8::<4>(l1), vshrq_n_u8::<2>(hi)),
+    ]
+    .map(|(lo, hi)| vreinterpretq_s8_u8(vorrq_u8(lo, vandq_u8(hi, high))))
+}
+
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn project_q6<const M: usize>(weights: &[u8], input: [&[u8]; M]) -> [[f32; 8]; M] {
+    use super::q6_k_rows8::{Q6_K_ROWS8_BYTES, QH_OFFSET, QL_OFFSET};
+    let rows = input.map(activation_blocks);
+    let mut out = [[vdupq_n_f32(0.); 2]; M];
+    let zero = vdupq_n_s32(0);
+    // SAFETY: each complete group contains 32 scale bytes, 16 sets of
+    // eight signed scales and 32/16 vectors of 32 bytes in QL/QH.
+    // The largest code read is bytes 252..256 of a checked Q8_K block.
+    unsafe {
+        for (b, w) in weights.chunks_exact(Q6_K_ROWS8_BYTES).enumerate() {
+            let a = rows.map(|r| &r[b]);
+            let codes = a.map(|row| Q8KBlock::from_array(row).codes());
+            for h in [0, 1] {
+                let mut scaled = [zero; M];
+                for half in [0, 1] {
+                    for g in 0..2 {
+                        let mut dots = [[zero; 4]; M];
+                        for t in 4 * g..4 * g + 4 {
+                            let off = 32 * t + 16 * h;
+                            let ql = w.as_ptr().add(QL_OFFSET + half * 512 + off);
+                            let l0 = vld1q_u8(ql);
+                            let l1 = vld1q_u8(ql.add(256));
+                            let hi = vld1q_u8(w.as_ptr().add(QH_OFFSET + half * 256 + off));
+                            for (p, q) in q6_digits(l0, l1, hi).into_iter().enumerate() {
+                                for r in 0..M {
+                                    let ptr = codes[r].as_ptr().add(128 * half + 32 * p + 4 * t);
+                                    let x = vreinterpretq_s8_s32(vdupq_n_s32(
+                                        ptr.cast::<i32>().read_unaligned(),
+                                    ));
+                                    dots[r][p] = vdotq_s32(dots[r][p], q, x);
+                                }
+                            }
+                        }
+                        for p in [0, 1, 2, 3] {
+                            let sub = 8 * half + 2 * p + g;
+                            let sc = vmovl_s8(vld1_s8(w.as_ptr().add(32 + 8 * sub).cast()));
+                            let sc = if h == 0 {
+                                vmovl_s16(vget_low_s16(sc))
+                            } else {
+                                vmovl_high_s16(sc)
+                            };
+                            for r in 0..M {
+                                let offset = vdupq_n_s32(activation_sum(a[r], sub) << 5);
+                                scaled[r] = vmlaq_s32(scaled[r], sc, vsubq_s32(dots[r][p], offset));
+                            }
+                        }
+                    }
+                }
+                let d = vreinterpretq_f32_u8(vld1q_u8(w.as_ptr().add(16 * h)));
+                for r in 0..M {
+                    let prod = vmulq_f32(
+                        vmulq_n_f32(d, activation_scale(a[r])),
+                        vcvtq_f32_s32(scaled[r]),
+                    );
+                    out[r][h] = vaddq_f32(out[r][h], prod);
+                }
+            }
+        }
+        out.map(|row| std::mem::transmute::<[float32x4_t; 2], [f32; 8]>(row))
+    }
 }
