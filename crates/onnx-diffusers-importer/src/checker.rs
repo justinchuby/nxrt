@@ -112,13 +112,16 @@ impl Inventory {
             usize::try_from(self.components[&Role::SafetyChecker].dimension("projection_dim")?)?;
         let inspected = self.inspect_weights(Role::SafetyChecker, None, options.weight_limits)?;
         let bind = Bindings::new(&processor, &inspected)?;
+        // Legacy torch_dtype may describe training. An explicit storage
+        // declaration must agree with the homogeneous SafeTensors header.
         ensure!(
-            bind.dtype == F,
-            "expected explicitly declared FP32 checker weights"
+            config["dtype"].is_null() || bind.dtype == F,
+            "checker storage conflicts with explicit dtype"
         );
         let weights = inspected.admit(admission)?;
-        let tower =
-            onnx_transformers_importer::bind_nested_clip_vision(vision, F, d, &weights, &HEAD)?;
+        let tower = onnx_transformers_importer::bind_nested_clip_vision(
+            vision, bind.dtype, d, &weights, &HEAD,
+        )?;
         let mut graph = GraphBuilder::new(options.graph_limits);
         let shape = if let Some(image) = image {
             image.into_iter().map(Into::into).collect()

@@ -1,6 +1,10 @@
 use super::*;
 
 pub(super) fn install(path: &Path, special: f32, ordinary: f32) -> Result<()> {
+    install_storage(path, special, ordinary, "F32")
+}
+
+fn install_storage(path: &Path, special: f32, ordinary: f32, dtype: &str) -> Result<()> {
     let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
     index["safety_checker"] = json!(["stable_diffusion", "StableDiffusionSafetyChecker"]);
     index["feature_extractor"] = json!(["transformers", "CLIPImageProcessor"]);
@@ -16,65 +20,60 @@ pub(super) fn install(path: &Path, special: f32, ordinary: f32) -> Result<()> {
         "safety_checker/config.json",
         json!({"architectures":["StableDiffusionSafetyChecker"],"model_type":"clip","torch_dtype":"float32","projection_dim":4,"vision_config_dict":{"patch_size":2},"vision_config":{"model_type":"clip_vision_model","image_size":4,"patch_size":2,"num_channels":3,"hidden_size":8,"intermediate_size":16,"num_attention_heads":2,"num_hidden_layers":1,"hidden_act":"quick_gelu","layer_norm_eps":1e-5}}),
     );
-    let mut header = serde_json::Map::new();
-    let mut bytes = Vec::new();
-    let mut add = |name: &str, shape: &[usize], fill: Option<f32>| {
-        let start = bytes.len();
-        let n = shape.iter().product();
-        let values = fill.map_or_else(|| data(n), |v| vec![v; n]);
-        bytes.extend(values.into_iter().flat_map(f32::to_le_bytes));
-        header.insert(
-            name.to_string(),
-            json!({"dtype":"F32","shape":shape,"data_offsets":[start,bytes.len()]}),
-        );
-    };
-    for (key, n, t) in [
-        ("special_care_embeds", 3, special),
-        ("concept_embeds", 17, ordinary),
-    ] {
-        // Zero vectors give known cosine scores, isolating rounding and the special-care adjustment.
-        add(key, &[n, 4], Some(0.));
-        add(&format!("{key}_weights"), &[n], Some(t));
-    }
-    add("visual_projection.weight", &[4, 8], None);
-    let mut tower =
-        |name: &str, dims: &[usize]| add(&format!("vision_model.vision_model.{name}"), dims, None);
-    tower("embeddings.class_embedding", &[8]);
-    tower("embeddings.position_embedding.weight", &[5, 8]);
-    tower("embeddings.patch_embedding.weight", &[8, 3, 2, 2]);
-    for (stem, shape) in [
-        ("pre_layrnorm", &[8][..]),
-        ("post_layernorm", &[8]),
-        ("encoder.layers.0.layer_norm1", &[8]),
-        ("encoder.layers.0.layer_norm2", &[8]),
-        ("encoder.layers.0.self_attn.q_proj", &[8, 8]),
-        ("encoder.layers.0.self_attn.k_proj", &[8, 8]),
-        ("encoder.layers.0.self_attn.v_proj", &[8, 8]),
-        ("encoder.layers.0.self_attn.out_proj", &[8, 8]),
-        ("encoder.layers.0.mlp.fc1", &[16, 8]),
-        ("encoder.layers.0.mlp.fc2", &[8, 16]),
-    ] {
-        tower(&format!("{stem}.weight"), shape);
-        tower(&format!("{stem}.bias"), &shape[..1]);
-    }
-    let header = serde_json::to_vec(&header)?;
-    fs::write(
-        path.join("safety_checker/model.safetensors"),
-        [(header.len() as u64).to_le_bytes().to_vec(), header, bytes].concat(),
-    )?;
+    named_weights(
+        &path.join("safety_checker/model.safetensors"),
+        dtype,
+        |name, n| match name {
+            "special_care_embeds" | "concept_embeds" => vec![0.; n],
+            "special_care_embeds_weights" => vec![special; n],
+            "concept_embeds_weights" => vec![ordinary; n],
+            _ => data(n),
+        },
+        |add| {
+            // Zero vectors isolate rounding and the special-care adjustment.
+            for (key, n) in [("special_care_embeds", 3), ("concept_embeds", 17)] {
+                add(key, &[n, 4]);
+                add(&format!("{key}_weights"), &[n]);
+            }
+            add("visual_projection.weight", &[4, 8]);
+            let mut tower = |name: &str, dims: &[usize]| {
+                add(&format!("vision_model.vision_model.{name}"), dims)
+            };
+            tower("embeddings.class_embedding", &[8]);
+            tower("embeddings.position_embedding.weight", &[5, 8]);
+            tower("embeddings.patch_embedding.weight", &[8, 3, 2, 2]);
+            for (stem, shape) in [
+                ("pre_layrnorm", &[8][..]),
+                ("post_layernorm", &[8]),
+                ("encoder.layers.0.layer_norm1", &[8]),
+                ("encoder.layers.0.layer_norm2", &[8]),
+                ("encoder.layers.0.self_attn.q_proj", &[8, 8]),
+                ("encoder.layers.0.self_attn.k_proj", &[8, 8]),
+                ("encoder.layers.0.self_attn.v_proj", &[8, 8]),
+                ("encoder.layers.0.self_attn.out_proj", &[8, 8]),
+                ("encoder.layers.0.mlp.fc1", &[16, 8]),
+                ("encoder.layers.0.mlp.fc2", &[8, 16]),
+            ] {
+                tower(&format!("{stem}.weight"), shape);
+                tower(&format!("{stem}.bias"), &shape[..1]);
+            }
+        },
+    );
     Ok(())
 }
 
 #[test]
 fn declared_checker_filters_before_rgb_publication() -> Result<()> {
-    for (special, threshold, flag) in [
-        (-0.0004, 0.005, false),
-        (-0.0006, 0.005, true),
-        (1., -0.1, true),
+    for (dtype, special, threshold, flag) in [
+        ("F32", -0.0004, 0.005, false),
+        ("F32", -0.0006, 0.005, true),
+        ("F32", 1., -0.1, true),
+        ("F16", -0.0006, 0.005, true),
+        ("BF16", -0.0004, 0.005, false),
     ] {
         let root = snapshot(false);
         let path = root.path();
-        install(path, special, threshold)?;
+        install_storage(path, special, threshold, dtype)?;
         let options = || {
             let mut options = media_options(NoiseInput::Supplied, 1, 2);
             options.max_output_pixels = 180;
