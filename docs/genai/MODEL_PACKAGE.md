@@ -480,6 +480,41 @@ entire group, including other factories. Every worker still has private
 sessions. See [reuse KV across a worker reload](WORKFLOW_CHECKPOINTS.md#reuse-kv-across-a-worker-reload)
 for a Rust example with two slots and a bounded restore.
 
+#### Writing a single-file workflow
+
+Choose one of these paths. Direct import streams external files into the archive
+without staging a second copy of the workflow directory.
+
+```sh
+nxrt import ./checkpoint --package assistant.nxrtpackage
+nxrt import ./checkpoint --package-dir ./expanded
+nxrt pack ./expanded -o repacked.nxrtpackage
+```
+
+Use a dedicated input directory. `pack` includes **every regular file** under
+the workflow root in sorted order, including nested assets. Remove unrelated
+files and secrets first. Links and special files are rejected. For the
+single portable model wrapper from `--package-dir`, the workflow root is
+`portable/`. Its contents go at the ZIP root alongside inference metadata.
+For multiple variants select one self-contained workflow directory explicitly.
+Packing checks storage structure. It does not execute graphs or resolve missing
+external dependencies. Both commands require a fresh destination and publish
+only after checking the finished archive index.
+
+The writer uses ZIP STORE, ZIP64 when needed, and the local Data Stream
+Alignment extra field (`0xA11E`). Each member's **payload** starts at a
+multiple of 4096 bytes. Individual tensors inside a member retain their own
+offsets. A copy renamed to `.zip` can be extracted with standard ZIP tools.
+Use `nxrt pack` to rebuild it so compression or lost alignment cannot break
+direct access.
+
+The loader can borrow external weight bytes from a read-only file mapping.
+On a 16 KiB host a member at 12 KiB maps from offset zero with a 12 KiB
+view offset. The mapping stays alive with the weights. Keep the underlying
+file immutable while in use. CRC verification can still read the entire
+member. Graph decoding, provider-specific packing and device uploads can
+allocate or copy separately.
+
 #### Inspecting, running and serving the root workflow
 
 For managed text generation, point the CLI or server at the self-contained

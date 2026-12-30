@@ -23,15 +23,18 @@ pub struct ImportArgs {
     #[arg(
         short,
         long,
-        required_unless_present = "package_dir",
+        required_unless_present_any = ["package_dir", "package"],
         conflicts_with = "package_dir"
     )]
     output: Option<PathBuf>,
     /// Create a new package with manifest, graph(s) and inference metadata.
     #[arg(long, conflicts_with = "metadata_out")]
     package_dir: Option<PathBuf>,
+    /// Write an aligned .nxrtpackage archive directly, without staging a directory.
+    #[arg(long, conflicts_with_all = ["output", "package_dir", "metadata_out"])]
+    package: Option<PathBuf>,
     /// Package graph representation (binary by default, textproto or json).
-    #[arg(long, requires = "package_dir", conflicts_with = "output", value_parser = model_format)]
+    #[arg(long, conflicts_with = "output", value_parser = model_format)]
     model_format: Option<ModelFormat>,
     /// Omit GGUF or SafeTensors weights. Keep inline constants and supply weights by name at load time.
     #[arg(long)]
@@ -100,6 +103,7 @@ impl ImportArgs {
             archive,
             output,
             package_dir,
+            package,
             model_format,
             exclude_weights,
             diffusion,
@@ -108,6 +112,16 @@ impl ImportArgs {
             no_optimize,
             always_metadata,
         } = self;
+        if package
+            .as_deref()
+            .is_some_and(|p| !nxrt_model_io::PipelineAssets::is_archive_path(p))
+            || package_dir
+                .as_deref()
+                .is_some_and(nxrt_model_io::PipelineAssets::is_archive_path)
+        {
+            return Err("use --package FILE.nxrtpackage for an archive or --package-dir DIR for a directory".into());
+        }
+        let package_dir = package.or(package_dir);
         let mode = if exclude_weights {
             WeightExport::ByName
         } else {
@@ -124,7 +138,7 @@ impl ImportArgs {
                 .try_exists()
                 .map_err(|e| format!("check model_index.json under {}: {e}", archive.display()))?;
         if is_pipeline {
-            let dir = package_dir.ok_or("Diffusers pipelines contain multiple graphs, use --package-dir instead of --output")?;
+            let dir = package_dir.ok_or("Diffusers pipelines contain multiple graphs, use --package or --package-dir instead of --output")?;
             diffusion
                 .export(
                     &archive,
@@ -211,7 +225,7 @@ impl ImportArgs {
             println!("Wrote ONNX package to {}", dir.display());
             return Ok(());
         }
-        let output = output.ok_or("specify --output or --package-dir")?;
+        let output = output.ok_or("specify --output, --package or --package-dir")?;
         imported.write_onnx(&output).map_err(|e| e.to_string())?;
         println!("Wrote ONNX model to {}", output.display());
         if let Some(meta_path) = metadata_out
@@ -283,8 +297,9 @@ fn checkpoint(
                 (single.graph, single.weights, single.metadata)
             }
             onnx_transformers_importer::CheckpointExport::Assembly(model) => {
-                let dir =
-                    package.context("multi-component Transformers models require --package-dir")?;
+                let dir = package.context(
+                    "multi-component Transformers models require --package or --package-dir",
+                )?;
                 nxrt_model_io::WorkflowPackage::from_assembly(&model)?.write(
                     &dir,
                     ModelFormat::for_path(std::path::Path::new(name)),
@@ -311,7 +326,7 @@ fn checkpoint(
         write_model_package(&dir, &model, mode)?;
         println!("Wrote ONNX package to {}", dir.display());
     } else {
-        let path = output.context("choose --output or --package-dir")?;
+        let path = output.context("choose --output, --package or --package-dir")?;
         nxrt_model_io::write_external_graph(&path, &model, mode)?;
         println!("Wrote ONNX model to {}", path.display());
         if let Some(sidecar) = sidecar {
