@@ -420,13 +420,20 @@ fn mixed_host_views_rebind_without_enabling_capture() {
     assert!(executor.heterogeneous_placement_report().is_some());
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let view = crate::HostTensorRef::new(DataType::Float32, &[4], input.as_bytes()).unwrap();
-    let first = executor.run_host_inputs(&[("x", view)]).unwrap();
-    let scoped = executor.run_scoped_host_inputs(&[("x", view)]).unwrap();
+    let first = executor
+        .run_inputs(RegionInputs::Host(&[("x", view)]), None)
+        .unwrap();
+    let scoped = executor
+        .run_inputs(RegionInputs::ScopedHost(&[("x", view)]), None)
+        .unwrap();
     assert_byte_identical(&scoped, &first);
     let next = {
         let changed = Tensor::from_f32(&[4], &[7., -5., 3., 0.]).unwrap();
         executor
-            .run_scoped_host_inputs(&[("x", changed.borrow_host().unwrap())])
+            .run_inputs(
+                RegionInputs::ScopedHost(&[("x", changed.borrow_host().unwrap())]),
+                None,
+            )
             .unwrap()
     };
     assert_eq!(first[0].to_vec_f32(), [-0., -2., -0., -4.]);

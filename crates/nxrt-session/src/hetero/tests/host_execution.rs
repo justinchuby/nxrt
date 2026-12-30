@@ -43,10 +43,13 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
             .iter()
             .map(|&(name, tensor)| (name, tensor.borrow_host().unwrap()))
             .collect::<Vec<_>>();
-        let error = executor.run_host_inputs(&views).unwrap_err().to_string();
+        let error = executor
+            .run_inputs(RegionInputs::Host(&views), None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(reason), "{error}");
         let error = executor
-            .run_scoped_host_inputs(&views)
+            .run_inputs(RegionInputs::ScopedHost(&views), None)
             .unwrap_err()
             .to_string();
         assert!(error.contains(reason), "{error}");
@@ -67,8 +70,15 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
                 (feeds[0].0, feeds[0].1.borrow_host().unwrap()),
                 (feeds[1].0, view),
             ];
-            assert_byte_identical(&executor.run_host_inputs(&views).unwrap(), &expected);
-            let outputs = executor.run_scoped_host_inputs(&views).unwrap();
+            assert_byte_identical(
+                &executor
+                    .run_inputs(RegionInputs::Host(&views), None)
+                    .unwrap(),
+                &expected,
+            );
+            let outputs = executor
+                .run_inputs(RegionInputs::ScopedHost(&views), None)
+                .unwrap();
             padded.fill(0);
             outputs
         };
@@ -160,7 +170,9 @@ fn repeated_string_results_match_across_whole_and_mixed_plans() {
         let feeds = [("x", &x), ("text", &strings)];
         for outputs in [
             whole.run_outputs(&feeds).unwrap(),
-            mixed.run_outputs(&feeds).unwrap(),
+            mixed
+                .run_input_values(RegionInputs::Tensors(&feeds))
+                .unwrap(),
             mixed.run_outputs_with_maps(&feeds, &[]).unwrap(),
         ] {
             assert_eq!(outputs[3].as_tensor().unwrap().to_vec_f32(), [-value; 4]);
