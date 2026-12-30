@@ -306,6 +306,9 @@ impl KFormat {
         }
         #[cfg(target_arch = "x86_64")]
         {
+            if let Some((row, _)) = ssse3::for_format(self) {
+                return row;
+            }
             if crate::isa::avx512_vnni() {
                 return match self {
                     Self::Q2K => q2_k_row_scalar,
@@ -342,6 +345,9 @@ impl KFormat {
         }
         #[cfg(target_arch = "x86_64")]
         {
+            if let Some((_, tile)) = ssse3::for_format(self) {
+                return tile;
+            }
             if crate::isa::avx512_vnni() {
                 return match self {
                     Self::Q4K => q4_k_tile_avx512_dispatch,
@@ -624,6 +630,8 @@ pub(super) fn q6_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod ssse3;
 
 #[cfg(target_arch = "x86_64")]
 mod avx_vnni;

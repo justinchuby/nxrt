@@ -914,3 +914,32 @@ fn avx_vnni_q4_k_rows8_rows16_and_gemm4_match_scalar_bit_for_bit() {
         );
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn ssse3_affine_dots_keep_extreme_codes_and_partial_blocks_exact() {
+    if !std::arch::is_x86_feature_detected!("ssse3") {
+        return;
+    }
+    for format in [KFormat::Q2K, KFormat::Q5K] {
+        let (row, tile) = ssse3::for_format(format).unwrap();
+        let mut a = quantized(&[1.; 3 * QK_K]);
+        for (i, block) in a.chunks_exact_mut(ACTIVATION_BYTES).enumerate() {
+            block[CODES_OFFSET..SUMS_OFFSET].fill([128, 127, 255][i]);
+        }
+        a.push(1);
+        let mut w = weight_blocks(format, 3, 123);
+        let block = w.len() / 3;
+        w[block..2 * block].fill(0xff);
+        let offset = if matches!(format, KFormat::Q2K) {
+            80
+        } else {
+            0
+        };
+        w[block + offset..block + offset + 4].copy_from_slice(&[0, 60, 0, 56]);
+        let inputs = [&w[..], &w[..block + 1], &w[block..], &w[..block - 1]];
+        let expected = inputs.map(|x| format.scalar_row_dot()(x, &a).to_bits());
+        assert_eq!(inputs.map(|x| row(x, &a).to_bits()), expected);
+        assert_eq!(tile(inputs, &a).map(f32::to_bits), expected);
+    }
+}
