@@ -2220,14 +2220,16 @@ impl PreparedDeviceReplayTurn<'_> {
 
     /// Atomically publish one logical prefix for a sequence of fixed append
     /// writers. A failed, empty or mismatched writer rolls back the whole set.
-    pub fn commit_fixed_appends(turns: Vec<Self>) -> Result<()> {
-        if turns.is_empty() {
+    /// Drain the proofs on both success and error, retaining only capacity.
+    pub fn commit_fixed_appends(mut turns: impl std::borrow::BorrowMut<Vec<Self>>) -> Result<()> {
+        let turns = turns.borrow_mut().drain(..);
+        if turns.as_slice().is_empty() {
             return Err(kernel_error(
                 "cannot commit an empty append group. Supply a completed turn for each fixed writer",
             ));
         }
         let mut prefix = None;
-        for turn in &turns {
+        for turn in turns.as_slice() {
             let next = turn.progress.successor(turn.plan)?.span()?.end;
             if !matches!(
                 turn.plan.mode,

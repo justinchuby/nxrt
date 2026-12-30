@@ -1967,6 +1967,26 @@ suffix. Retry at the previous committed length to overwrite them.
 Zero starts a new request. Unconfirmed completion quarantines the affected
 writer and prevents reuse of the group.
 
+A single append writer keeps its turn on the stack. With multiple writers,
+the lane reuses the turn vector across calls. Each call discards all position
+proofs, including on preparation, dispatch or commit failure.
+
+### Live boundary payload
+
+Call `InferenceSession::enable_region_activation_memory_plans` before a
+diagnostic run. On a routed plan, `region_boundary_memory_stats()` reports
+the largest live payload sampled after a batch completes and before its last
+uses retire. A failed dispatch preserves the previous successful sample.
+For example, a 16-byte producer, its separate transfer destination and a
+16-byte result occupy three slots at that point, for 48 bytes total.
+
+Each live slot contributes its logical payload, even when two slots alias.
+Moved readbacks contribute only at the destination. A sample with private
+ports, unknown string payloads or overflow sets `complete` to false.
+External bindings, provider workspaces and allocator capacity are outside
+this measurement. The result cannot be added to per-region activation peaks
+or used to infer process RSS.
+
 ### Region inputs and transfers
 
 Once the regions are ordered, preparation resolves each input to the

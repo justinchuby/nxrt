@@ -6673,7 +6673,10 @@ mod tests {
                 for row in 0..second_rows {
                     provisional(&mut turns[1], row).unwrap();
                 }
-                let result = PreparedDeviceReplayTurn::commit_fixed_appends(turns);
+                let storage = turns.as_ptr();
+                let result = PreparedDeviceReplayTurn::commit_fixed_appends(&mut turns);
+                assert!(turns.is_empty());
+                assert_eq!(storage, turns.as_ptr());
                 assert_eq!(result.is_ok(), second_rows == 1, "{result:?}");
             }
             step(&mut group[0], &[1, 2], &[2, 3], &[20, 30], 0.).unwrap();

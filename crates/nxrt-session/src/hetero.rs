@@ -79,6 +79,7 @@ mod program;
 mod fixed_append;
 mod host_bindings;
 mod residents;
+pub use residents::RegionBoundaryMemoryStats;
 mod shared;
 mod storage;
 mod transfers;

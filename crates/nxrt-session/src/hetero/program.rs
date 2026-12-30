@@ -156,6 +156,7 @@ pub(crate) struct RegionRouting {
     pub(super) persistent_aliases: HashSet<(ValueId, ValueId)>,
     // Only port identities and empty binding capacity survive a call.
     pub(super) scratch_bindings: HostBindings<'static>,
+    pub(crate) boundary_memory: Option<Box<residents::BoundaryTracker>>,
     pub(super) scratch_values: residents::ResidentScratch,
     // The session-facing owner can differ from every private compiler.
     pub(crate) host_output_allocator: crate::HostTensorAllocator,
@@ -289,6 +290,7 @@ impl RegionRouting {
             }),
             persistent_aliases: Default::default(),
             scratch_bindings: Default::default(),
+            boundary_memory: None,
             scratch_values: Default::default(),
             host_output_allocator,
             program,
