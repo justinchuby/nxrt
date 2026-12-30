@@ -23,12 +23,9 @@ impl OptimizationPass for Fusion {
 
 fn replacements(g: &Graph) -> Vec<(Vec<NodeId>, Node)> {
     let mut groups = Vec::new();
-    let captures = LazyLock::new(|| {
-        g.captured_inputs_by_node()
-            .into_values()
-            .flatten()
-            .collect::<std::collections::HashSet<_>>()
-    });
+    use nxrt_optimizer::selection::{Candidate, Selection};
+    let mut reservations = None;
+    let mut skipped = std::collections::HashSet::new();
     for (id, node) in g.nodes().iter() {
         if !node.is_default_domain()
             || node.op_type != "Attention"
@@ -64,11 +61,29 @@ fn replacements(g: &Graph) -> Vec<(Vec<NodeId>, Node)> {
             || [*y, *scores, z]
                 .iter()
                 .any(|&v| g.value(v).tensor_dtype() != Some(DataType::Float32))
-            || captures.contains(scores)
+            || [*key, *value].into_iter().flatten().any(|v| g.has_uses(v))
+        {
+            continue;
+        }
+        // The anchor retains Y and replaces the private score port. Prove
+        // that no other reader (including nested captures) needs that port.
+        if reservations.is_none() {
+            let Ok(order) = g.topological_order() else {
+                return Vec::new();
+            };
+            reservations = Some(Selection::new(g, &order));
+        }
+        let selection = reservations.as_mut().expect("initialized above");
+        if !selection.private_edge(*scores)
             || [*key, *value]
                 .into_iter()
                 .flatten()
-                .any(|v| g.has_uses(v) || g.value(v).is_graph_output() || captures.contains(&v))
+                .any(|v| selection.exposed(v))
+            || !selection.commit(
+                Candidate::new(id, [reduce]).publish([z]),
+                &mut skipped,
+                || true,
+            )
         {
             continue;
         }

@@ -30,3 +30,6 @@ Declare private rules locally and expose them only in diagnostic builds. Reuse
 the optimizer's `LocalSwish` and shared alpha reader. Preserve narrow
 intermediate stores, public and captured values, packed projection matches
 and epilogues. Test both authored and decomposed activation paths.
+
+Use optimizer Selection for multi-output contractions such as Attention with
+a log normalizer. Prove graph visibility and scheduling before replacement.

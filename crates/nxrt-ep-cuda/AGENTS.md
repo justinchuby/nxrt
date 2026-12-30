@@ -27,3 +27,7 @@ Declare private rules locally and expose them only in diagnostic builds. Share
 activation recognition. Preserve the observable intermediate rounding of
 decomposed FP16 and BF16 Sigmoid and Mul. Check both standalone and plugin
 lowering and downstream SwiGLU matches before retiring a private rule.
+
+Use optimizer selection's visibility snapshot when rewriting only ordinary
+edges. Recheck live uses before pruning producers. Rebuild the snapshot if
+a pass changes graph outputs or nested captures.

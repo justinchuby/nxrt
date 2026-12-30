@@ -29,9 +29,10 @@ pub(crate) struct FusedWeight {
 #[derive(Clone, Copy)]
 pub(crate) struct GpuLazyRegion(());
 
+use nxrt_optimizer::selection::ChainSelection;
+
 struct LazyPackedChain {
-    producers: Vec<usize>,
-    consumer: usize,
+    selection: ChainSelection,
     expanded: Vec<String>,
 }
 
@@ -67,8 +68,7 @@ impl LazyPackedProducers {
                 continue;
             }
             let (root, mut value) = pattern.deferred_weight(node);
-            let mut next = (consumer, 1);
-            let mut path = Vec::new();
+            let mut selection = ChainSelection::new(consumer, 1);
             let mut expanded = Vec::new();
             for _ in 0..=nodes.len() {
                 let Some(&index) = producers.get(value) else {
@@ -79,19 +79,20 @@ impl LazyPackedProducers {
                     || !producer.subgraphs.is_empty()
                     || !producer.tensors.is_empty()
                     || producer.outputs.len() != 1
-                    || producer.outputs[0].external
-                    || uses.get(value).is_none_or(|uses| uses.as_slice() != [next])
-                    || nested_desc_captures_name(nodes, value)
+                    || !selection.extend(
+                        index,
+                        0,
+                        uses.get(value).map(Vec::as_slice).unwrap_or_default(),
+                        || producer.outputs[0].external || nested_desc_captures_name(nodes, value),
+                    )
                 {
                     break;
                 }
-                path.push(index);
                 expanded.push(value.to_string());
                 if value == root {
                     if gpu_lazy_decode(producer) {
                         chains.push(LazyPackedChain {
-                            producers: path,
-                            consumer,
+                            selection,
                             expanded,
                         });
                     }
@@ -102,7 +103,6 @@ impl LazyPackedProducers {
                 if producer.op_type != "Transpose" || producer.inputs.len() != 1 {
                     break;
                 }
-                next = (index, 0);
                 value = &producer.inputs[0].name;
             }
         }
@@ -111,7 +111,7 @@ impl LazyPackedProducers {
     pub(crate) fn mask(&self, len: usize) -> Vec<bool> {
         let mut mask = vec![false; len];
         for chain in &self.chains {
-            for &index in &chain.producers {
+            for &index in chain.selection.producers() {
                 mask[index] = true;
             }
         }
@@ -119,24 +119,29 @@ impl LazyPackedProducers {
     }
     pub(crate) fn retain_same_span(&mut self, spans: &[Option<usize>]) -> bool {
         let before = self.chains.len();
-        self.chains.retain(|chain| {
-            spans[chain.consumer].is_some()
-                && chain
-                    .producers
-                    .iter()
-                    .all(|&index| spans[index] == spans[chain.consumer])
-        });
+        self.chains
+            .retain(|chain| chain.selection.in_one_region(spans));
         self.chains.len() != before
     }
     pub(crate) fn requirement(&self, range: std::ops::Range<usize>) -> Option<GpuLazyRegion> {
         self.chains
             .iter()
-            .any(|chain| chain.producers.iter().any(|index| range.contains(index)))
+            .any(|chain| {
+                chain
+                    .selection
+                    .producers()
+                    .iter()
+                    .any(|index| range.contains(index))
+            })
             .then_some(GpuLazyRegion(()))
     }
     pub(crate) fn allows_outputs(&self, range: std::ops::Range<usize>, outputs: &[String]) -> bool {
         !self.chains.iter().any(|chain| {
-            chain.producers.iter().any(|index| range.contains(index))
+            chain
+                .selection
+                .producers()
+                .iter()
+                .any(|index| range.contains(index))
                 && chain.expanded.iter().any(|name| outputs.contains(name))
         })
     }

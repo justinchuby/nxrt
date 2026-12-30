@@ -36,10 +36,15 @@ terminal emission or the final callback of a validated candidate. Stage
 observations until compilation succeeds. A declined kernel cannot contribute
 a changed count. Test the rejected path as well as the winning dispatch.
 
-Keep [graph compilation](../../docs/architecture/DRIFT_MLX_PLAN.md) staged.
+Keep [graph compilation](../../docs/architecture/FUSION.md#drift-and-mlx-verification) staged.
 Build the typed LoweringPlan on the prepared revision before allocating ports.
 Reuse the selection schedule and device limits in planning. Keep late layout
 checks in the ordered Emitter handlers. A handler returning true must have
 handled the node or proved that its owner will publish its result. Put
 temporary tensor handles in emission scratch, never in the discovery plan.
 Keep specialization and resident ownership in graph/execution.rs.
+
+Resolve competing candidates in discovery. Freeze ordered typed steps before
+binding. Keep operation-specific emission beside its rule family and reserve
+late contractions through optimizer Selection. Preserve fallbacks when a
+larger proposal is disabled. Check plan parity and actual emitted dispatches.

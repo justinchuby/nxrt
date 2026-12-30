@@ -19,10 +19,14 @@ Register regional and packed selections before installing certificates.
 Preserve grouped-weight certification when a rule is disabled. Decline unsafe
 expansion. Keep diagnostics opt-in and isolate reports across plugin instances.
 
-Follow the [provider comparison plan](../../docs/architecture/DRIFT_MLX_PLAN.md).
+Follow the [provider verification procedure](../../docs/architecture/FUSION.md#drift-and-mlx-verification).
 Stage candidate and fallback reports separately. Publish a plan's first
 successful Compute only after the operation scope returns. Discard receipts
 from failed attempts before retry. Count applied region ranges and actual
 handler dispatches. A packed certificate or a cached closure alone cannot
 establish a kernel hit. Preserve independent region templates and keep
 diagnostic state out of ordinary builds.
+
+Use optimizer selection proofs for deferred packed edges. Preserve the exact
+input slot, capture and external-output checks and require a common compiled
+span before suppressing any producer.

@@ -31,4 +31,4 @@ describes provider discovery and the optional V1 plugin protocol.
 Read each dynamic plugin's V1 report once, after the corresponding successful
 qualification run and before timed samples. Preserve plugin instance identity
 until then. Treat opaque or indistinguishable paths as unverified. See the
-[Drift and MLX verification plan](../../docs/architecture/DRIFT_MLX_PLAN.md).
+[Drift and MLX verification procedure](../../docs/architecture/FUSION.md#drift-and-mlx-verification).

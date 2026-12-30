@@ -1,11 +1,12 @@
 //! Schedule a closed region at one existing dispatch. Keep the graph borrowed
 //! so neither a stale node ID nor a partially rewritten graph can be admitted.
-use super::{Graph, HashMap, NodeId, ValueId};
+use nxrt_ir::{Graph, NodeId, ValueId};
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 /// Non-anchor values are private unless the kernel explicitly publishes
 /// them (for example paired K and V writes). The anchor retains its ports.
-pub(super) struct Candidate {
+pub struct Candidate {
     anchor: NodeId,
     consumed: Vec<NodeId>,
     published: Vec<ValueId>,
@@ -13,7 +14,7 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
-    pub(super) fn new(anchor: NodeId, nodes: impl IntoIterator<Item = NodeId>) -> Self {
+    pub fn new(anchor: NodeId, nodes: impl IntoIterator<Item = NodeId>) -> Self {
         Self {
             anchor,
             // Some matchers describe the entire replacement including its
@@ -23,20 +24,94 @@ impl Candidate {
             bypassed: Vec::new(),
         }
     }
-    /// The gather matcher proves the kernel reads a graph input and adds
-    /// constant offsets internally. The original Add may still serve other
-    /// readers. Only this particular input edge disappears.
-    pub(super) fn inline_offsets(mut self, gather: NodeId, add: NodeId) -> Self {
-        self.bypassed.push((gather, add));
+    /// The caller must prove that the replacement reconstructs this
+    /// dependency internally. Other uses of the producer stay live.
+    pub fn bypass_producer(mut self, reader: NodeId, producer: NodeId) -> Self {
+        self.bypassed.push((reader, producer));
         self
     }
-    pub(super) fn publish(mut self, values: impl IntoIterator<Item = ValueId>) -> Self {
+    pub fn publish(mut self, values: impl IntoIterator<Item = ValueId>) -> Self {
         self.published.extend(values);
         self
     }
 }
 
-pub(super) struct Selection<'a> {
+/// A producer can be deferred into one specific input slot only when
+/// that edge is its sole reader. Check lexical visibility lazily, since
+/// named provider graphs can require a nested scope walk.
+fn private_input<R: PartialEq>(uses: &[R], reader: R, exposed: impl FnOnce() -> bool) -> bool {
+    uses == [reader] && !exposed()
+}
+
+/// Backward selection for providers with an already ordered, slotted graph.
+/// A chain has one external reader. The provider proves the producer's
+/// operator semantics and supplies all readers, including duplicate slots.
+pub struct ChainSelection {
+    anchor: usize,
+    next: (usize, usize),
+    members: Vec<usize>,
+}
+
+impl ChainSelection {
+    pub fn new(consumer: usize, input: usize) -> Self {
+        Self {
+            anchor: consumer,
+            next: (consumer, input),
+            members: Vec::new(),
+        }
+    }
+
+    /// Extend only along an exclusive edge in this schedule. Failure leaves
+    /// the previous chain intact. The next edge enters the given input slot.
+    pub fn extend(
+        &mut self,
+        producer: usize,
+        input: usize,
+        readers: &[(usize, usize)],
+        exposed: impl FnOnce() -> bool,
+    ) -> bool {
+        if producer >= self.next.0 || !private_input(readers, self.next, exposed) {
+            return false;
+        }
+        self.members.push(producer);
+        self.next = (producer, input);
+        true
+    }
+
+    pub fn producers(&self) -> &[usize] {
+        &self.members
+    }
+
+    /// Recheck the partition after scheduling. An eager or missing span
+    /// cannot license removing a producer from the caller's execution.
+    pub fn in_one_region(&self, spans: &[Option<usize>]) -> bool {
+        let Some(Some(region)) = spans.get(self.anchor) else {
+            return false;
+        };
+        !self.members.is_empty()
+            && self
+                .members
+                .iter()
+                .all(|&i| spans.get(i) == Some(&Some(*region)))
+    }
+}
+
+fn boundary(graph: &Graph, captures: impl IntoIterator<Item = ValueId>) -> HashSet<ValueId> {
+    graph.outputs().iter().copied().chain(captures).collect()
+}
+
+/// Snapshot the outputs and lexical captures for passes which only rewire
+/// ordinary readers. Rebuild after changing either boundary. Query ordinary
+/// uses on the live graph before removing any producer.
+pub fn exposed_values(graph: &Graph) -> HashSet<ValueId> {
+    boundary(
+        graph,
+        graph.captured_inputs_by_node().into_values().flatten(),
+    )
+}
+
+/// Reservations for a single immutable graph in caller-supplied topological order.
+pub struct Selection<'a> {
     graph: &'a Graph,
     positions: std::rc::Rc<HashMap<NodeId, usize>>,
     exposed: HashSet<ValueId>,
@@ -48,7 +123,7 @@ pub(super) struct Selection<'a> {
 }
 
 impl<'a> Selection<'a> {
-    pub(super) fn new(graph: &'a Graph, order: &[NodeId]) -> Self {
+    pub fn new(graph: &'a Graph, order: &[NodeId]) -> Self {
         // Lexical captures do not appear in the ordinary input-slot use
         // index. A published result must still precede every enclosing reader.
         let mut captures = HashMap::<_, Vec<_>>::new();
@@ -67,12 +142,7 @@ impl<'a> Selection<'a> {
                     .map(|(i, n)| (n, i))
                     .collect(),
             ),
-            exposed: graph
-                .outputs()
-                .iter()
-                .copied()
-                .chain(captures.keys().copied())
-                .collect(),
+            exposed: boundary(graph, captures.keys().copied()),
             captures,
             regions: HashMap::new(),
             owner: HashMap::new(),
@@ -81,14 +151,22 @@ impl<'a> Selection<'a> {
 
     // A single immutable index serves both ownership checks and independent
     // matchers while mutable reservations are in progress.
-    pub(super) fn schedule(&self) -> std::rc::Rc<HashMap<NodeId, usize>> {
+    pub fn schedule(&self) -> std::rc::Rc<HashMap<NodeId, usize>> {
         self.positions.clone()
+    }
+
+    /// Graph outputs and lexical captures remain observable even without
+    /// ordinary dataflow users on this graph revision.
+    pub fn exposed(&self, value: ValueId) -> bool {
+        self.exposed.contains(&value)
     }
 
     // A redirected value must be private to its one ordinary consumer.
     // Graph outputs and lexical readers can observe the pre-redirect value.
-    pub(super) fn private_edge(&self, value: ValueId) -> bool {
-        !self.exposed.contains(&value) && self.graph.uses(value).len() == 1
+    pub fn private_edge(&self, value: ValueId) -> bool {
+        let uses = self.graph.uses(value);
+        uses.first()
+            .is_some_and(|&reader| private_input(&uses, reader, || self.exposed.contains(&value)))
     }
 
     // Reject a contraction if it hides a live value or crosses a producer
@@ -154,7 +232,7 @@ impl<'a> Selection<'a> {
 
     /// A split is bypassed by two distinct readers. Neither reader is
     /// moved, so the source must precede both in the contracted schedule.
-    pub(super) fn redirect(
+    pub fn redirect(
         &self,
         split: NodeId,
         readers: [NodeId; 2],
@@ -190,7 +268,7 @@ impl<'a> Selection<'a> {
     }
 
     /// Remove shared scaffolding only after its last live consumer is gone.
-    pub(super) fn prune(&self, id: NodeId, skipped: &mut HashSet<NodeId>) {
+    pub fn prune(&self, id: NodeId, skipped: &mut HashSet<NodeId>) {
         if !self.regions.contains_key(&id)
             && self.graph.node(id).output_values().all(|v| {
                 !self.exposed.contains(&v)
@@ -206,7 +284,7 @@ impl<'a> Selection<'a> {
     }
 
     /// Policy and legality are both decided before changing ownership.
-    pub(super) fn commit(
+    pub fn commit(
         &mut self,
         region: Candidate,
         skipped: &mut HashSet<NodeId>,
@@ -217,7 +295,7 @@ impl<'a> Selection<'a> {
 
     /// Only an explicit compound match may absorb a previous anchor.
     /// Preserve all its skipped producers in the new dependency proof.
-    pub(super) fn upgrade(
+    pub fn upgrade(
         &mut self,
         mut region: Candidate,
         skipped: &mut HashSet<NodeId>,
@@ -259,7 +337,7 @@ impl<'a> Selection<'a> {
 
 /// Two proposals can compete for one of the same smaller plans. Consume
 /// neither until both are available and the compound lowering is enabled.
-pub(super) fn combine<A, B>(
+pub fn combine<A, B>(
     left: &mut HashMap<NodeId, A>,
     a: NodeId,
     right: &mut HashMap<NodeId, B>,
@@ -279,6 +357,23 @@ pub(super) fn combine<A, B>(
 mod tests {
     use super::*;
     use nxrt_ir::{DataType, Node, static_shape};
+    #[test]
+    fn deferred_chain_preserves_slot_order_visibility_and_partition() {
+        let mut chain = ChainSelection::new(4, 1);
+        assert!(!chain.extend(4, 0, &[(4, 1)], || false));
+        assert!(!chain.extend(2, 0, &[(4, 0)], || false));
+        assert!(!chain.extend(2, 0, &[(4, 1), (4, 0)], || false));
+        assert!(!chain.extend(2, 0, &[(4, 1)], || true));
+        assert!(chain.extend(2, 0, &[(4, 1)], || false));
+        assert!(!chain.extend(3, 0, &[(2, 0)], || false));
+        assert!(chain.extend(0, 0, &[(2, 0)], || false));
+        assert_eq!(chain.producers(), &[2, 0]);
+        assert!(!chain.in_one_region(&[Some(1); 4]));
+        assert!(!chain.in_one_region(&[None; 5]));
+        assert!(!chain.in_one_region(&[None, None, Some(1), None, Some(1)]));
+        assert!(chain.in_one_region(&[Some(1), None, Some(1), None, Some(1)]));
+    }
+
     #[test]
     fn competing_upgrades_do_not_drop_the_losing_fallback() {
         let [a, b, c] = [NodeId(0), NodeId(1), NodeId(2)];

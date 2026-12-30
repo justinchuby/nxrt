@@ -636,12 +636,9 @@ impl OptimizationPass for CudaHalfWeightMatMulFusion {
             return Ok(());
         }
         let op = crate::kernels::half_weight_matmul::OP;
-        // Subgraph captures are not ordinary uses; keep captured producers.
-        let captured: std::collections::HashSet<ValueId> = graph
-            .captured_inputs_by_node()
-            .into_values()
-            .flatten()
-            .collect();
+        // Replacement only rewires ordinary edges. Check those live after
+        // each replacement, keeping output and capture visibility fixed.
+        let exposed = nxrt_optimizer::selection::exposed_values(graph);
         for (id, plan) in plans {
             let mut replacement = Node::new(
                 NodeId(0),
@@ -656,8 +653,7 @@ impl OptimizationPass for CudaHalfWeightMatMulFusion {
             for (node, value) in plan.chain.into_iter().rev().flatten() {
                 if graph.try_node(node).is_some()
                     && !graph.has_uses(value)
-                    && !captured.contains(&value)
-                    && !graph.outputs().contains(&value)
+                    && !exposed.contains(&value)
                 {
                     graph.remove_node(node);
                 }
@@ -2078,11 +2074,7 @@ impl OptimizationPass for CudaFp32ResidualRmsFusion {
         {
             return Ok(());
         }
-        let captured = graph
-            .captured_inputs_by_node()
-            .into_values()
-            .flatten()
-            .collect::<std::collections::HashSet<_>>();
+        let exposed = nxrt_optimizer::selection::exposed_values(graph);
         let changed = SKIP_RMSNORM.rewrite(
             graph,
             |graph, matched| {
@@ -2110,9 +2102,7 @@ impl OptimizationPass for CudaFp32ResidualRmsFusion {
                         .keys()
                         .all(|key| matches!(key.as_str(), "stash_type" | "epsilon" | "axis"))
                     || !matches!(rms.attr("stash_type"), None | Some(Attribute::Int(1)))
-                    || [*sum, *y]
-                        .into_iter()
-                        .any(|id| graph.outputs().contains(&id) || captured.contains(&id))
+                    || [*sum, *y].into_iter().any(|id| exposed.contains(&id))
                 {
                     return Ok(None);
                 }
