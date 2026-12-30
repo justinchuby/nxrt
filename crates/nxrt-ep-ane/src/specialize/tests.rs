@@ -11325,3 +11325,141 @@ fn native_volume_convolution_preserves_taps_and_frame_edges() {
         assert_eq!(actual[0], expected, "frames={t} kt={k} spatial={s}");
     }
 }
+
+fn volume_sampling_graph(frames: usize, indices: &[i64]) -> Graph {
+    let mut g = volume_conv_graph(frames, 1, 1);
+    let x = g.outputs()[0];
+    let len = indices.len();
+    let ids = weight(&mut g, DataType::Int64, &[len], indices);
+    let y = op(
+        &mut g,
+        "Gather",
+        &[x, ids],
+        &[1, 3, len, 3, 4],
+        &[("axis", Attribute::Int(2))],
+    );
+    let scales = weight(&mut g, DataType::Float32, &[2], &[2f32, 2.]);
+    let out = g.create_value(DataType::Float32, static_shape([1, 3, len, 6, 8]));
+    let mut resize = Node::new(
+        NodeId(0),
+        "Resize",
+        vec![Some(y), None, Some(scales)],
+        vec![out],
+    );
+    resize
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![3, 4]));
+    resize.attributes.insert(
+        "coordinate_transformation_mode".into(),
+        Attribute::String(b"asymmetric".to_vec()),
+    );
+    resize
+        .attributes
+        .insert("nearest_mode".into(), Attribute::String(b"floor".to_vec()));
+    g.insert_node(resize);
+    g.set_outputs(vec![out]);
+    g
+}
+
+#[test]
+fn volume_sampling_requires_exact_indices_and_spatial_axes() {
+    let mut ids: Vec<_> = (0..33).map(|i| (i + 1) / 2).collect();
+    let mut g = volume_sampling_graph(17, &ids);
+    build(&g).unwrap();
+    let resize = g.value(g.outputs()[0]).producer().unwrap();
+    g.node_mut(resize)
+        .attributes_mut()
+        .insert("axes".into(), Attribute::Ints(vec![2, 4]));
+    assert!(build(&g).is_err());
+    ids[30] = 17;
+    assert!(build(&volume_sampling_graph(17, &ids)).is_err());
+    assert!(build(&volume_sampling_graph(3, &[0, 2, 1, 0])).is_ok());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_sampling_preserves_temporal_and_spatial_order() {
+    for (frames, indices) in [
+        (3, vec![0, 2, 1, 0]),
+        (17, (0..33).map(|i| (i + 1) / 2).collect()),
+        (18, (0..36).map(|i| i / 2).collect()),
+    ] {
+        let data: Vec<_> = (0..2 * frames * 12).map(|i| i as f32).collect();
+        let result = run_native(volume_sampling_graph(frames, &indices), &[&data]);
+        let mut expected = Vec::new();
+        for c in 0..3 {
+            for &t in &indices {
+                for row in 0..6 {
+                    for col in 0..8 {
+                        let plane = (c % 2) * frames + t as usize;
+                        expected.push(data[plane * 12 + (row / 2) * 4 + col / 2] + c as f32);
+                    }
+                }
+            }
+        }
+        assert_eq!(result[0], expected);
+    }
+}
+
+fn singleton_volume() -> Graph {
+    let mut g = volume_conv_graph(3, 3, 3);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 1, 3, 4]));
+    g.set_inputs(vec![x]);
+    let widths = weight(
+        &mut g,
+        DataType::Int64,
+        &[10],
+        &[0i64, 0, 2, 0, 0, 0, 0, 0, 0, 0],
+    );
+    let padded = op(
+        &mut g,
+        "Pad",
+        &[x, widths],
+        &[1, 2, 3, 3, 4],
+        &[("mode", Attribute::String(b"edge".to_vec()))],
+    );
+    let y = g.outputs()[0];
+    g.replace_input(g.value(y).producer().unwrap(), 0, Some(padded));
+    let scale = weight(&mut g, DataType::Float32, &[3], &[1f32; 3]);
+    let bias = weight(&mut g, DataType::Float32, &[3], &[0f32; 3]);
+    let normalized = op(
+        &mut g,
+        "GroupNormalization",
+        &[y, scale, bias],
+        &[1, 3, 1, 3, 4],
+        &[("num_groups", Attribute::Int(3))],
+    );
+    g.set_outputs(vec![normalized]);
+    g
+}
+
+#[test]
+fn volume_normalization_requires_opt_in() {
+    let g = singleton_volume();
+    assert!(build(&g).is_err());
+    GroupNorm::Half.plan(&g).unwrap();
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_normalization_repeats_only_time() {
+    let data: Vec<_> = (1..=24).map(|i| i as f32).collect();
+    let result = run_native_policy(singleton_volume(), &[&data], None, GroupNorm::Half);
+    let repeated: Vec<_> = data
+        .chunks_exact(12)
+        .flat_map(|plane| plane.repeat(3))
+        .collect();
+    let reference = run_native(volume_conv_graph(3, 3, 3), &[&repeated]);
+    assert_eq!(result[0].len(), 36);
+    for (plane, actual) in reference[0]
+        .chunks_exact(12)
+        .zip(result[0].chunks_exact(12))
+    {
+        let mean = plane.iter().sum::<f32>() / 12.;
+        let variance = plane.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / 12.;
+        for (&v, &y) in plane.iter().zip(actual) {
+            let expected = (v - mean) / (variance + 1e-5).sqrt();
+            assert!((y - expected).abs() < 0.01, "{y} vs {expected}");
+        }
+    }
+}

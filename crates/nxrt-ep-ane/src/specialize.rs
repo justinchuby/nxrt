@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 mod experts;
 mod mask;
+mod volume;
 #[derive(Clone)]
 pub(super) enum Transform {
     Fourier(Fourier),
@@ -560,9 +561,6 @@ impl Compiler<'_> {
         let target = dims(g, out)?;
         let param = |i| ints(g, input(n, i)?);
         let op = n.op_type.as_str();
-        if op == "Conv" && target.len() == 5 {
-            return vision::volume_conv(g, b, n, &x, out);
-        }
         if op == "Pad" && target.len() == 5 {
             return movement::video_pad(g, b, n, &x);
         }
@@ -1032,48 +1030,51 @@ impl Compiler<'_> {
                     Ok(t)
                 }
             }
-            _ => {
-                let args = n
-                    .input_values()
-                    .map(|v| self.value(v))
-                    .collect::<Result<Vec<_>>>()?;
-                if op == "Attention"
-                    && args.len() == 4
-                    && n.input_values()
-                        .take(3)
-                        .all(|v| g.value(v).dtype() == DataType::Float32)
-                {
-                    return Ok(lower::op_with_mask(
-                        &self.b,
-                        n,
-                        g.effective_opset(n).unwrap_or(0),
-                        &args[..3],
-                        true,
-                        match g.value(input(n, 3)?).dtype() {
-                            DataType::Bool => lower::Mask::Boolean(&args[3]),
-                            DataType::Float32 => lower::Mask::Additive(&args[3]),
-                            _ => return Err("expected Bool or FP32 attention mask".into()),
-                        },
-                        self.policy,
-                    )?);
-                }
-                let version = g.effective_opset(n).unwrap_or(0);
-                if let Some(adjusted) = self.range.adjust(g, n) {
-                    // Only opt-in reduced statistics replace a wider stash.
-                    // Explicit half statistics follow the ordinary lowering.
-                    return Ok(lower::group_norm(&self.b, &adjusted, version, &args, true)?);
-                }
-                Ok(lower::op_with_mask(
-                    &self.b,
-                    n,
-                    version,
-                    &args,
-                    true,
-                    lower::Mask::None,
-                    self.policy,
-                )?)
-            }
+            _ => self.standard_node(n),
         }
+    }
+    fn standard_node(&mut self, n: &Node) -> Result<Tensor> {
+        let g = self.g;
+        let op = n.op_type.as_str();
+        let args = n
+            .input_values()
+            .map(|v| self.value(v))
+            .collect::<Result<Vec<_>>>()?;
+        if op == "Attention"
+            && args.len() == 4
+            && n.input_values()
+                .take(3)
+                .all(|v| g.value(v).dtype() == DataType::Float32)
+        {
+            return Ok(lower::op_with_mask(
+                &self.b,
+                n,
+                g.effective_opset(n).unwrap_or(0),
+                &args[..3],
+                true,
+                match g.value(input(n, 3)?).dtype() {
+                    DataType::Bool => lower::Mask::Boolean(&args[3]),
+                    DataType::Float32 => lower::Mask::Additive(&args[3]),
+                    _ => return Err("expected Bool or FP32 attention mask".into()),
+                },
+                self.policy,
+            )?);
+        }
+        let version = g.effective_opset(n).unwrap_or(0);
+        if let Some(adjusted) = self.range.adjust(g, n) {
+            // Only opt-in reduced statistics replace a wider stash.
+            // Explicit half statistics follow the ordinary lowering.
+            return Ok(lower::group_norm(&self.b, &adjusted, version, &args, true)?);
+        }
+        Ok(lower::op_with_mask(
+            &self.b,
+            n,
+            version,
+            &args,
+            true,
+            lower::Mask::None,
+            self.policy,
+        )?)
     }
 }
 
@@ -1758,6 +1759,7 @@ fn build_source(g: &Source, policy: Normalization) -> Result<lower::Plan> {
             live.extend(n.input_values());
         }
     }
+    let volumes = volume::layouts(g, &live);
     let mut c = Compiler {
         policy,
         range: range::RangePlan::new(g, policy.group, &regions),
@@ -1800,6 +1802,7 @@ fn build_source(g: &Source, policy: Normalization) -> Result<lower::Plan> {
             );
         }
         let t = match dims(g, id)?[..] {
+            _ if volumes.contains_key(&id) => c.b.placeholder(volumes[&id], Float32)?,
             [1, n] if n > 16384 && n % 128 == 0 => {
                 c.b.placeholder([1, 1, n / 128, 128], Float32)?
             }
@@ -1962,6 +1965,8 @@ fn build_source(g: &Source, policy: Normalization) -> Result<lower::Plan> {
             .map_err(|e| format!("checking {id:?} {} time layout: {e}", n.op_type))?;
         let t = if let Some(r) = regions.remove(&out) {
             c.region(r, out)
+        } else if let Some(&shape) = volumes.get(&out) {
+            c.volume(n, out, shape)
         } else if n.op_type == "Range" && routes.contains_key(&out) {
             routing::range(g, n, out).and_then(|r| embed(&c.b, &[r.len()], r.into_iter()))
         } else if n.op_type == "ConstantOfShape" {
@@ -1974,7 +1979,9 @@ fn build_source(g: &Source, policy: Normalization) -> Result<lower::Plan> {
             c.node(n, out)
         }
         .map_err(|e| format!("lowering {id:?} {}: {e}", n.op_type))?;
-        let shape = if c.filters.contains_key(&out) {
+        let shape = if let Some(v) = volumes.get(&out) {
+            v.to_vec()
+        } else if c.filters.contains_key(&out) {
             lower::constant_shape(g, out, dims(g, out)?)
         } else {
             surface_shape(g, out, dims(g, out)?)
@@ -2027,7 +2034,9 @@ fn build_source(g: &Source, policy: Normalization) -> Result<lower::Plan> {
         .map(|&id| {
             let &t = c.values.get(&id).ok_or("expected computed output")?;
             if g.value(id).producer().is_none()
-                || (t.shape() != surface_shape(g, id, dims(g, id)?) && !tiled.contains_key(&id))
+                || (t.shape() != surface_shape(g, id, dims(g, id)?)
+                    && !volumes.get(&id).is_some_and(|v| v == t.shape())
+                    && !tiled.contains_key(&id))
             {
                 return Err("cannot expose a tiled output".into());
             }
