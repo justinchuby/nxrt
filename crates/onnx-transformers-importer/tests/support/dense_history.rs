@@ -442,20 +442,30 @@ fn selected_logits_preserve_every_append_across_segment_sizes() -> anyhow::Resul
                         "full segment",
                     );
                 }
-                for (i, state) in past.iter().enumerate() {
-                    assert_eq!(state.history()?.length, end);
-                    for (field, tensor) in ["key", "value"].into_iter().zip(state.export()?) {
-                        let reference = &expected[&format!("present.{i}.{field}")];
-                        let width = reference.len();
-                        let mut values =
-                            tensor.to_vec_f32()[lane * width..(lane + 1) * width].to_vec();
-                        if field == "key" && !model.rotary_split_half {
-                            adjacent_keys(&mut values);
-                        }
-                        near(&values, reference, field);
-                    }
-                }
+                check_lane_history(&model, &past, lane, end, &expected)?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn check_lane_history(
+    model: &oracle::Fixture,
+    past: &[StateValue],
+    lane: usize,
+    end: usize,
+    expected: &BTreeMap<String, Vec<f32>>,
+) -> anyhow::Result<()> {
+    for (i, state) in past.iter().enumerate() {
+        assert_eq!(state.history()?.length, end);
+        for (field, tensor) in ["key", "value"].into_iter().zip(state.export()?) {
+            let reference = &expected[&format!("present.{i}.{field}")];
+            let width = reference.len();
+            let mut values = tensor.to_vec_f32()[lane * width..(lane + 1) * width].to_vec();
+            if field == "key" && !model.rotary_split_half {
+                adjacent_keys(&mut values);
+            }
+            near(&values, reference, field);
         }
     }
     Ok(())
@@ -826,5 +836,182 @@ fn split_decoders_share_slots_across_rejected_suffixes() -> anyhow::Result<()> {
         );
         check_history(next.state.get(), &committed)?;
     }
+    Ok(())
+}
+
+#[test]
+fn one_source_routes_mixed_segments_by_shape_and_preserves_history() -> anyhow::Result<()> {
+    use nxrt_session::{SessionResources, SharedWeightGroup, apply_dimension_overrides};
+    let model = fixture();
+    let dir = tempfile::tempdir()?;
+    write_checkpoint(
+        dir.path(),
+        &config(),
+        &hf_tensors(&model, !model.rotary_split_half, "F32"),
+        true,
+    );
+    let imported = import_dense_with_history_checkpoint(
+        dir.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        None,
+        DenseHistoryOptions {
+            logits_rows: LogitsRows::PerLane("rows"),
+            ..Default::default()
+        },
+    )?;
+    quality::assert_clean(&imported.graph);
+    let owner = KvOwner::dense(16.try_into()?);
+    let group = SharedWeightGroup::new("one-source");
+    let resources = SessionResources::from(ExecutionProviderOrder::new(cpu_allocator()))
+        .weight_sharing_group(&group);
+    let prepare = |bindings: &[(String, usize, usize)]| -> anyhow::Result<InvocationSession> {
+        let mut graph = imported.graph.clone();
+        apply_dimension_overrides(&mut graph, bindings)?;
+        Ok(InvocationSession::new(
+            graph,
+            imported.weights.clone(),
+            resources.clone(),
+            &[("past.0", owner.clone()), ("past.1", owner.clone())],
+        )?)
+    };
+    let fixed = |batch, width| {
+        prepare(&[
+            ("input_ids".into(), 0, batch),
+            ("input_ids".into(), 1, width),
+            ("rows".into(), 1, 1),
+        ])
+    };
+    assert!(prepare(&[("input_ids".into(), 1, 1), ("position_ids".into(), 1, 4)]).is_err());
+    let mut plans = [fixed(2, 4)?, fixed(2, 1)?, fixed(1, 1)?, prepare(&[])?];
+    assert!(group.stats().deduplicated_hits > 0);
+    let dynamic = &plans[3];
+    for invalid in ["rows", "past.0", "input_ids", "unknown"] {
+        let shapes: [(&str, &[usize]); 3] = [
+            ("input_ids", &[2, 4]),
+            ("position_ids", &[2, 4]),
+            (invalid, &[1, 1]),
+        ];
+        assert!(dynamic.check_tensor_shapes(&shapes).is_err());
+    }
+    assert!(
+        dynamic
+            .check_tensor_shapes(&[("input_ids", &[2, 4]), ("position_ids", &[2, 4])])
+            .is_err()
+    );
+    assert!(
+        dynamic
+            .check_tensor_shapes(&[
+                ("input_ids", &[2, 4]),
+                ("position_ids", &[2, 4]),
+                ("rows", &[2])
+            ])
+            .is_err()
+    );
+    let requests: [(&[i64], &[i64]); 4] = [
+        (&[1, 3, 2, 5], &[3]),
+        (&[2, 4, 1], &[2, 0]),
+        (&[5, 3, 1, 6], &[1]),
+        (&[4], &[0]),
+    ];
+    // Group only equal work and output counts. The caller owns this choice.
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (tokens, rows) in requests {
+        groups
+            .entry((tokens.len(), rows.len()))
+            .or_default()
+            .push((tokens, rows));
+    }
+    for ((width, count), lanes) in groups {
+        let batch = lanes.len();
+        let mut past = empty_history(&plans[3], &model, batch)?;
+        let mut baseline = past.clone();
+        for follow in [false, true] {
+            let (s, l) = if follow { (1, 1) } else { (width, count) };
+            let shapes: [(&str, &[usize]); 3] = [
+                ("input_ids", &[batch, s]),
+                ("position_ids", &[batch, s]),
+                ("rows", &[batch, l]),
+            ];
+            let selected = plans
+                .iter()
+                .position(|plan| plan.check_tensor_shapes(&shapes).is_ok())
+                .unwrap();
+            assert_eq!(
+                selected,
+                match (batch, s, l) {
+                    (2, 4, 1) => 0,
+                    (2, 1, 1) => 1,
+                    (1, 1, 1) => 2,
+                    _ => 3,
+                }
+            );
+            let mut ids = Vec::new();
+            let mut rows = Vec::new();
+            for &(tokens, indices) in &lanes {
+                ids.extend_from_slice(if follow { &[6] } else { tokens });
+                rows.extend_from_slice(if follow { &[0] } else { indices });
+            }
+            let start = if follow { width } else { 0 };
+            let positions = (start as i64..(start + s) as i64)
+                .collect::<Vec<_>>()
+                .repeat(batch);
+            let feeds = [
+                ("input_ids", &Tensor::from_i64(&[batch, s], &ids)?),
+                ("position_ids", &Tensor::from_i64(&[batch, s], &positions)?),
+                ("rows", &Tensor::from_i64(&[batch, l], &rows)?),
+            ];
+            let invoke =
+                |session: &mut InvocationSession, state: &[StateValue; 2]| -> anyhow::Result<_> {
+                    Ok(session.invoke(&feeds, &[("past.0", &state[0]), ("past.1", &state[1])])?)
+                };
+            if follow && batch == 2 {
+                assert!(invoke(&mut plans[0], &past).is_err());
+            }
+            let actual = invoke(&mut plans[selected], &past)?;
+            let expected = invoke(&mut plans[3], &baseline)?;
+            let logits = actual.tensor("logits")?;
+            assert_eq!(logits.shape, [batch, l, model.vocab]);
+            let logits = logits.to_vec_f32();
+            near(
+                &logits,
+                &expected.tensor("logits")?.to_vec_f32(),
+                "dynamic logits",
+            );
+            for (i, (a, b)) in past.iter_mut().zip(&mut baseline).enumerate() {
+                *a = actual.state(&format!("present.{i}"))?.clone();
+                *b = expected.state(&format!("present.{i}"))?.clone();
+                assert_eq!(a.history()?.length, start + s);
+                for (x, y) in a.export()?.iter().zip(b.export()?) {
+                    assert_eq!(x.shape, y.shape);
+                    near(&x.to_vec_f32(), &y.to_vec_f32(), "dynamic KV");
+                }
+            }
+            for (lane, &(tokens, indices)) in lanes.iter().enumerate() {
+                let mut prefix = tokens.iter().map(|&i| i as usize).collect::<Vec<_>>();
+                if follow {
+                    prefix.push(6);
+                }
+                let oracle = model.reference_positions(
+                    &prefix,
+                    &(0..prefix.len() as i64).collect::<Vec<_>>(),
+                    1.,
+                    DataType::Float32.to_onnx(),
+                );
+                check_lane_history(&model, &past, lane, prefix.len(), &oracle)?;
+                for (j, &row) in (if follow { &[0][..] } else { indices }).iter().enumerate() {
+                    let offset = (lane * l + j) * model.vocab;
+                    let base = (start + row as usize) * model.vocab;
+                    near(
+                        &logits[offset..offset + model.vocab],
+                        &oracle["logits"][base..base + model.vocab],
+                        "independent logits",
+                    );
+                }
+            }
+        }
+    }
+    drop(plans);
+    assert_eq!(group.stats().active_sessions, 0);
     Ok(())
 }
