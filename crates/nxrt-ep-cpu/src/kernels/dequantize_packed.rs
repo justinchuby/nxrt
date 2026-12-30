@@ -288,6 +288,10 @@ fn decode_lanes<const FORMAT: u8>(b: &[u8], values: &mut [f32]) {
             } else {
                 f32::from_le_bytes([b[0], b[1], b[2], b[3]])
             };
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            if FORMAT == 9 {
+                return byte_planes::neon::q8(&b[4..4 + values.len()], d, values);
+            }
             for (dst, q) in values
                 .as_chunks_mut::<8>()
                 .0

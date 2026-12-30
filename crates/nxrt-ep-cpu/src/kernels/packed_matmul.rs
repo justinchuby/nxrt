@@ -122,13 +122,16 @@ impl PackedMatMul {
         } else {
             Rows::new(OP, "X", &inputs[0])?.scratch_len()
         };
-        let scratch = scratch
-            .checked_mul(if self.rounding.is_some() && rows >= 4 {
-                4
-            } else {
-                1
-            })
-            .ok_or_else(|| invalid("activation tile overflows; reduce input width"))?;
+        // Gather one activation row at a time into a shared [K,4] tile.
+        // A dense borrowed FP32 row needs no additional gather scratch.
+        let scratch = if self.rounding.is_some() && rows >= 4 {
+            self.depth
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(scratch))
+                .ok_or_else(|| invalid("activation tile overflows; reduce input width"))?
+        } else {
+            scratch
+        };
         TypedWorkspace::new(OP, [("Y staging", elements), ("activation tile", scratch)])
     }
 }
@@ -193,16 +196,15 @@ impl Kernel for PackedMatMul {
                 let stride = rows.scratch_len();
                 let mut start = 0;
                 if self.rounding.is_some() && rows_count >= 4 {
+                    let (gather, storage) = scratch.split_at_mut(stride);
+                    let tile = storage.as_chunks_mut::<4>().0;
                     for out in staged.chunks_exact_mut(4 * self.width) {
-                        let (a, rest) = scratch.split_at_mut(stride);
-                        let (b, rest) = rest.split_at_mut(stride);
-                        let (c, d) = rest.split_at_mut(stride);
-                        let tile = [
-                            rows.get(start, a)?,
-                            rows.get(start + 1, b)?,
-                            rows.get(start + 2, c)?,
-                            rows.get(start + 3, d)?,
-                        ];
+                        for lane in 0..4 {
+                            let src = rows.get(start + lane, gather)?;
+                            for (dst, &value) in tile.iter_mut().zip(src) {
+                                dst[lane] = value;
+                            }
+                        }
                         bank.project_four(tile, out)?;
                         start += 4;
                     }
@@ -1174,13 +1176,15 @@ mod tests {
                 let w = unpack(&weights);
                 for widen in [true, false] {
                     let compute = if widen { DataType::Float32 } else { dtype };
-                    let a: Vec<_> = (0..5 * depth).map(|i| (i % 7 + 1) as f32 / 8.).collect();
+                    // Two consecutive interleaved tiles plus a single-row tail.
+                    const M: usize = 9;
+                    let a: Vec<_> = (0..M * depth).map(|i| (i % 7 + 1) as f32 / 8.).collect();
                     let x = match compute {
-                        DataType::Float16 => Owned::f16(&[5, depth], &a),
-                        DataType::BFloat16 => Owned::bf16(&[5, depth], &a),
-                        _ => Owned::f32(&[5, depth], &a),
+                        DataType::Float16 => Owned::f16(&[M, depth], &a),
+                        DataType::BFloat16 => Owned::bf16(&[M, depth], &a),
+                        _ => Owned::f32(&[M, depth], &a),
                     };
-                    let mut y = Owned::zeros(compute, &[5, 7]);
+                    let mut y = Owned::zeros(compute, &[M, 7]);
                     kernel
                         .execute_prepared(&[x.view(), packed.view()], &mut [y.view_mut()])
                         .unwrap();

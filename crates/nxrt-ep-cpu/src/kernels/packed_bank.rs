@@ -17,6 +17,70 @@ pub(super) use neon::{FactoredQ4kBatch, Split21Q4kBatch};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) const E2M1_DOUBLED: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
+/// Each lane is an independent token. Do not contract to FMA or reduce
+/// across K, since both would change the final narrow rounding.
+#[inline]
+fn accumulate_four<const N: usize>(sums: &mut [[f32; 4]; N], x: &[[f32; 4]], w: &[[f32; 256]; N]) {
+    assert!(x.len() <= 256);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    // SAFETY: NEON is enabled and each activation and sum spans four floats.
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut acc = sums.map(|v| vld1q_f32(v.as_ptr()));
+        for (k, row) in x.iter().enumerate() {
+            let v = vld1q_f32(row.as_ptr());
+            for i in 0..N {
+                acc[i] = vaddq_f32(acc[i], vmulq_n_f32(v, w[i][k]));
+            }
+        }
+        for (out, v) in sums.iter_mut().zip(acc) {
+            vst1q_f32(out.as_mut_ptr(), v);
+        }
+    }
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    // SAFETY: SSE2 is enabled and each unaligned access spans four floats.
+    unsafe {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+        let mut acc = sums.map(|v| _mm_loadu_ps(v.as_ptr()));
+        for (k, row) in x.iter().enumerate() {
+            let v = _mm_loadu_ps(row.as_ptr());
+            for i in 0..N {
+                acc[i] = _mm_add_ps(acc[i], _mm_mul_ps(v, _mm_set1_ps(w[i][k])));
+            }
+        }
+        for (out, v) in sums.iter_mut().zip(acc) {
+            _mm_storeu_ps(out.as_mut_ptr(), v);
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        )
+    )))]
+    {
+        #[cfg(not(feature = "scalar-fallback"))]
+        compile_error!(
+            "packed four-row projection requires NEON or SSE2. Enable nxrt-ep-cpu/scalar-fallback on portable targets."
+        );
+        #[cfg(feature = "scalar-fallback")]
+        for (k, row) in x.iter().enumerate() {
+            for (column, weights) in sums.iter_mut().zip(w) {
+                for (sum, &a) in column.iter_mut().zip(row) {
+                    *sum += a * weights[k];
+                }
+            }
+        }
+    }
+}
+
 /// Half-scale `2^(exponent - 128)` for normal, overflow-free MXFP4 blocks
 /// (`exponent in 2..=252`, where `12 * 2^(exponent - 128) <= 1.5 * 2^127 < f32::MAX`).
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
@@ -186,33 +250,50 @@ impl Bank<'_> {
         &scratch[..self.width]
     }
 
-    /// Reuse a single rounded weight block across four tokens. The four
-    /// independent sums preserve sequential K order, including block edges.
-    pub(super) fn project_four(&self, input: [&[f32]; 4], output: &mut [f32]) -> Result<()> {
+    /// Reuse each activation vector across independent column accumulators.
+    /// Keep sequential K order, including block boundaries.
+    #[inline]
+    fn project_tile<const N: usize>(
+        &self,
+        first: usize,
+        input: &[[f32; 4]],
+        scratch: &mut [[f32; 256]; N],
+    ) -> [[f32; 4]; N] {
+        let mut sums = [[0.; 4]; N];
+        for (block, x) in input.chunks_exact(self.width).enumerate() {
+            for (i, w) in scratch.iter_mut().enumerate() {
+                self.decode_block(first + i, block, w);
+            }
+            accumulate_four(&mut sums, x, scratch);
+        }
+        sums
+    }
+
+    pub(super) fn project_four(&self, input: &[[f32; 4]], output: &mut [f32]) -> Result<()> {
         let columns = output.len() / 4;
         super::packed_projection::dispatch_row_major_columns(
             output,
             4,
             columns,
             &|first, count, dst| {
-                let mut scratch = [0.; 256];
-                for col in first..first + count {
-                    let mut sums = [0.0f32; 4];
-                    for block in 0..self.depth / self.width {
-                        let w = self.decode_block(col, block, &mut scratch);
-                        let begin = block * self.width;
-                        let x = input.map(|row| &row[begin..begin + self.width]);
-                        for (k, &v) in w.iter().enumerate() {
-                            for r in 0..4 {
-                                sums[r] += x[r][k] * v;
-                            }
-                        }
-                    }
+                let store = |col: usize, sums: [f32; 4]| {
                     for (r, sum) in sums.into_iter().enumerate() {
                         // SAFETY: the dispatcher assigns this shard exclusive
                         // columns of all four complete rows and joins before return.
                         unsafe { dst.add(r * columns + col).write(sum) };
                     }
+                };
+                let mut scratch = [[0.; 256]; 4];
+                let full = first + count / 4 * 4;
+                for col in (first..full).step_by(4) {
+                    let sums = self.project_tile(col, input, &mut scratch);
+                    for (i, v) in sums.into_iter().enumerate() {
+                        store(col + i, v);
+                    }
+                }
+                for col in full..first + count {
+                    let [v] = self.project_tile(col, input, std::array::from_mut(&mut scratch[0]));
+                    store(col, v);
                 }
                 Ok(())
             },
@@ -460,6 +541,11 @@ mod tests {
                         .build()
                         .unwrap();
                     let mut output = vec![f32::NAN; row_count];
+                    let mut four = vec![f32::NAN; 4 * row_count];
+                    let tile = input.map(|x| [x; 4]);
+                    pool.install(|| bank.project_four(&tile, &mut four))
+                        .unwrap();
+                    assert!(four.iter().all(|&x| x == want));
                     pool.install(|| bank.project(0, &input, &mut output));
                     assert!(
                         output.iter().all(|v| v.to_bits() == f32::to_bits(want)),
