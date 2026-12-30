@@ -221,6 +221,9 @@ impl RegionRouting {
         residents: &mut RegionValues,
         mut workspace: Option<&mut DeviceWorkspace>,
     ) -> Result<()> {
+        if let Some(tracker) = &mut self.boundary_memory {
+            residents.sample(&self.program.layouts, batch, tracker);
+        }
         // Retire only after the entire submission has completed.
         for (index, part) in self
             .program
@@ -267,9 +270,17 @@ impl RegionRouting {
 
         // Return only empty storage to this context. On unwind the entire
         // invocation drops locally, leaving a fresh table for the next run.
+        if let Some(tracker) = &mut self.boundary_memory {
+            tracker.current = None;
+        }
         let mut residents = self.scratch_values.take(self.program.resident_count);
         let result =
             self.execute_regions(native, inputs, lane, publication, append, &mut residents);
+        if result.is_ok()
+            && let Some(tracker) = &mut self.boundary_memory
+        {
+            tracker.last = tracker.current.take();
+        }
         self.scratch_values.park(residents);
         result
     }

@@ -17,6 +17,8 @@ pub struct FixedAppendLane<'a> {
     bindings: HostBindings<'static>,
     routes: Vec<Route>,
     replays: Vec<PreparedDeviceReplay>,
+    // Always empty between calls. No writer or position proof survives.
+    scratch: Vec<PreparedDeviceReplayTurn<'static>>,
 }
 
 struct Route {
@@ -195,6 +197,11 @@ impl<'a> SessionExecutionLane<'a> {
             execution,
             bindings,
             routes,
+            scratch: if replays.len() > 1 {
+                Vec::with_capacity(replays.len())
+            } else {
+                Vec::new()
+            },
             replays,
         })
     }
@@ -252,29 +259,40 @@ impl FixedAppendLane<'_> {
     /// order. The new prefix becomes visible only after every region and
     /// output conversion succeeds. Retry errors at the last committed position.
     pub fn run(&mut self, inputs: RegionInputs<'_>) -> Result<crate::DeviceBindingOutputs> {
-        // Preserve the inline single-writer path. Larger groups pass their
-        // existing allocation to the batch commit after output conversion.
-        let mut turns: smallvec::SmallVec<_, 1> = self
-            .replays
-            .iter_mut()
-            .map(PreparedDeviceReplay::begin_turn)
-            .collect::<std::result::Result<_, _>>()?;
-        let binding = Submission {
-            routes: &self.routes,
-            turns: &mut turns,
-            next: 0,
+        let mut dispatch = |turns: &mut [PreparedDeviceReplayTurn<'_>]| {
+            let binding = Submission {
+                routes: &self.routes,
+                turns,
+                next: 0,
+            };
+            self.execution.dispatch_bindings(
+                self.native,
+                inputs,
+                &mut self.bindings,
+                DeviceSubmission::Append(binding),
+            )
         };
-        let outputs = self.execution.dispatch_bindings(
-            self.native,
-            inputs,
-            &mut self.bindings,
-            DeviceSubmission::Append(binding),
-        )?;
-        match turns.into_inner() {
-            Ok([turn]) => turn.commit()?,
-            Err(group) => PreparedDeviceReplayTurn::commit_fixed_appends(group.into_vec())?,
+        if let [writer] = self.replays.as_mut_slice() {
+            let mut turn = writer.begin_turn()?;
+            let outputs = dispatch(std::slice::from_mut(&mut turn))?;
+            turn.commit()?;
+            return Ok(outputs);
         }
-        Ok(outputs)
+
+        let mut turns = std::mem::take(&mut self.scratch);
+        let writers = self.replays.iter_mut();
+        let result = (|| {
+            for writer in writers {
+                turns.push(writer.begin_turn()?);
+            }
+            let outputs = dispatch(&mut turns)?;
+            PreparedDeviceReplayTurn::commit_fixed_appends(&mut turns)?;
+            Ok(outputs)
+        })();
+        // Also drop a partial group if preparation or dispatch failed.
+        turns.clear();
+        self.scratch = turns.into_iter().map(|_| unreachable!()).collect();
+        result
     }
 }
 
@@ -561,9 +579,12 @@ mod tests {
                 assert_eq!(lane.execution.last_transfer_count(), 3);
                 Ok::<_, SessionError>(y[0])
             };
+            let storage = lane.scratch.as_ptr();
+            assert!(lane.scratch.capacity() >= 2);
             // Flush adds one to each Y. Neg between the two writers cancels
             // those increments, leaving twice the difference of the prefix sums.
             assert_eq!(step(&mut lane, 0, 0, 1, 4, 0).unwrap(), 6.);
+            assert_eq!(lane.scratch.as_ptr(), storage);
             let addresses = positions();
             assert!(!addresses.contains(&0));
             assert_eq!(addresses[0] == addresses[1], shared);
@@ -574,7 +595,11 @@ mod tests {
             } else {
                 assert!(step(&mut lane, 1, 2, 21, 25, 0).is_err());
             }
+            assert!(lane.scratch.is_empty());
+            assert_eq!(lane.scratch.as_ptr(), storage);
             let error = step(&mut lane, 1, 1, 22, 99, 0).unwrap_err();
+            assert!(lane.scratch.is_empty());
+            assert_eq!(lane.scratch.as_ptr(), storage);
             assert!(
                 error.to_string().contains("failed after private append"),
                 "{error}"

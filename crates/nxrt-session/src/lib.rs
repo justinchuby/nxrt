@@ -3400,14 +3400,25 @@ impl InferenceSession {
 
     /// Measure each Native region on subsequent eager runs. Returns the
     /// number of participating regions. Opaque Device calls are excluded.
+    /// Also sample live boundary slots on routed plans, even with no Native regions.
     /// Use a separate session for latency measurements.
     pub fn enable_region_activation_memory_plans(&mut self) -> usize {
+        if let Some((routing, _)) = self.exec.routed_mut() {
+            routing.boundary_memory.get_or_insert_with(Default::default);
+        }
         let regions = self.exec.native_regions_mut();
         let count = regions.len();
         for region in regions {
             region.enable_activation_memory_plan();
         }
         count
+    }
+
+    /// Last successful routed execution measured after enabling region plans.
+    /// Excludes external bindings and provider internals. Never add this peak
+    /// to local activation peaks, which may overlap or occur at different times.
+    pub fn region_boundary_memory_stats(&self) -> Option<hetero::RegionBoundaryMemoryStats> {
+        self.exec.routing()?.boundary_memory.as_ref()?.last
     }
 
     /// Last local estimate per Native executor. A region without a measured
