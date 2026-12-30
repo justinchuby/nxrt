@@ -41,12 +41,13 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-import onnx
 from onnxscript import ir
 
 if __package__:
+    from .tiny_onnx import save_model, textproto_bytes
     from .tiny_tts_tokenizer import write_tokenizer
 else:
+    from tiny_onnx import save_model, textproto_bytes
     from tiny_tts_tokenizer import write_tokenizer
 
 VOCAB = 16
@@ -87,11 +88,6 @@ def constant(name: str, array: np.ndarray) -> ir.Node:
         name,
         attributes=[ir.AttrTensor("value", ir.Tensor(array, name=f"{name}_value"))],
     )
-
-
-def save_model(model: ir.Model, path: Path) -> None:
-    ir.save(model, path, format="textproto")
-    onnx.checker.check_model(ir.to_proto(model))
 
 
 def build_talker(path: Path) -> None:
@@ -511,22 +507,17 @@ def _expected_codes() -> np.ndarray:
     return codes
 
 
-def _textproto_bytes(path) -> bytes:
-    """Load a .onnx.textproto fixture and return serialized binary ModelProto bytes."""
-    return ir.to_proto(ir.load(str(path), format="textproto")).SerializeToString()
-
-
 def validate_with_ort(output_dir: Path) -> None:
     import onnxruntime as ort
 
     talker = ort.InferenceSession(
-        _textproto_bytes(output_dir / "talker.onnx.textproto"), providers=["CPUExecutionProvider"]
+        textproto_bytes(output_dir / "talker.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
     code_predictor = ort.InferenceSession(
-        _textproto_bytes(output_dir / "code_predictor.onnx.textproto"), providers=["CPUExecutionProvider"]
+        textproto_bytes(output_dir / "code_predictor.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
     vocoder = ort.InferenceSession(
-        _textproto_bytes(output_dir / "vocoder.onnx.textproto"), providers=["CPUExecutionProvider"]
+        textproto_bytes(output_dir / "vocoder.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
 
     talker_past_key = np.zeros((1, 1, 0, HEAD_DIM), dtype=np.float32)

@@ -49,7 +49,6 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-from onnxscript import ir
 
 # Reuse every closed-form constant + shared builder from the base fixtures so
 # the token stream stays in lockstep; only the decoder graph differs here.
@@ -63,10 +62,10 @@ from build_tiny_gemma4_vlm import (  # type: ignore
     constant,
     initializer,
     node,
-    save_model,
     tensor_value,
     write_tokenizer,
 )
+from onnxscript import ir
 
 # GroupQueryAttention geometry: query hidden = num_heads * head_dim = HIDDEN(4);
 # kv hidden = kv_num_heads * head_dim = 2. Matches tiny-native-scalar-gqa.

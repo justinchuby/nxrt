@@ -30,8 +30,12 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-import onnx
 from onnxscript import ir
+
+if __package__:
+    from .tiny_onnx import save_model
+else:
+    from tiny_onnx import save_model
 
 WAVEFORM_LEN = 16
 CODES_LEN = WAVEFORM_LEN // 2
@@ -58,11 +62,6 @@ def constant(name: str, array: np.ndarray) -> ir.Node:
         name,
         attributes=[ir.AttrTensor("value", ir.Tensor(array, name=f"{name}_value"))],
     )
-
-
-def save_model(model: ir.Model, path: Path) -> None:
-    ir.save(model, path, format="textproto")
-    onnx.checker.check_model(ir.to_proto(model))
 
 
 def build_encoder(path: Path) -> None:

@@ -30,8 +30,12 @@ import json
 from pathlib import Path
 
 import numpy as np
-import onnx
 import onnx_ir as ir
+
+if __package__:
+    from .tiny_onnx import save_model
+else:
+    from tiny_onnx import save_model
 
 CLIP_CONTEXT_LENGTH = 77
 CLIP_END_OF_TEXT_ID = 49407
@@ -64,11 +68,6 @@ def node(
         outputs=[ir.Value(name=output)],
         name=name,
     )
-
-
-def save_model(model: ir.Model, path: Path) -> None:
-    ir.save(model, path, format="textproto")
-    onnx.checker.check_model(ir.to_proto(model))
 
 
 def typed(value: ir.Value, dtype: ir.DataType, shape: list[int]) -> ir.Value:

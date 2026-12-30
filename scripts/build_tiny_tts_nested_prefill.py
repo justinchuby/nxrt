@@ -47,12 +47,13 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-import onnx
 from onnxscript import ir
 
 if __package__:
+    from .tiny_onnx import save_model, textproto_bytes
     from .tiny_tts_tokenizer import write_tokenizer
 else:
+    from tiny_onnx import save_model, textproto_bytes
     from tiny_tts_tokenizer import write_tokenizer
 
 VOCAB = 64
@@ -95,11 +96,6 @@ def constant(name: str, array: np.ndarray) -> ir.Node:
         name,
         attributes=[ir.AttrTensor("value", ir.Tensor(array, name=f"{name}_value"))],
     )
-
-
-def save_model(model: ir.Model, path: Path) -> None:
-    ir.save(model, path, format="textproto")
-    onnx.checker.check_model(ir.to_proto(model))
 
 
 def build_prefill_embedder(path: Path) -> None:
@@ -688,33 +684,29 @@ def _expected_pool_codes(prompt_ids: list[int]) -> np.ndarray:
     return codes
 
 
-def _textproto_bytes(path) -> bytes:
-    return ir.to_proto(ir.load(str(path), format="textproto")).SerializeToString()
-
-
 def validate_with_ort(output_dir: Path) -> None:
     import onnxruntime as ort
 
     prompt_ids = [8]
 
     prefill_embedder = ort.InferenceSession(
-        _textproto_bytes(output_dir / "talker_prefill_embedder.onnx.textproto"),
+        textproto_bytes(output_dir / "talker_prefill_embedder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     step_embedder = ort.InferenceSession(
-        _textproto_bytes(output_dir / "talker_step_embedder.onnx.textproto"),
+        textproto_bytes(output_dir / "talker_step_embedder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     talker = ort.InferenceSession(
-        _textproto_bytes(output_dir / "talker.onnx.textproto"),
+        textproto_bytes(output_dir / "talker.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     code_predictor = ort.InferenceSession(
-        _textproto_bytes(output_dir / "code_predictor.onnx.textproto"),
+        textproto_bytes(output_dir / "code_predictor.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     vocoder = ort.InferenceSession(
-        _textproto_bytes(output_dir / "vocoder.onnx.textproto"),
+        textproto_bytes(output_dir / "vocoder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
 

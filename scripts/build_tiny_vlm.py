@@ -19,8 +19,12 @@ import json
 from pathlib import Path
 
 import numpy as np
-import onnx
 from onnxscript import ir
+
+if __package__:
+    from .tiny_onnx import save_model, textproto_bytes
+else:
+    from tiny_onnx import save_model, textproto_bytes
 
 
 def tensor_value(name: str, dtype: ir.DataType, shape: list[int | str]) -> ir.Value:
@@ -65,11 +69,6 @@ def constant_node(name: str, output: str, value: np.ndarray) -> ir.Node:
         name=name,
         attributes=[ir.AttrTensor("value", ir.Tensor(value, name=f"{name}_value"))],
     )
-
-
-def save_model(model: ir.Model, path: Path) -> None:
-    ir.save(model, path, format="textproto")
-    onnx.checker.check_model(ir.to_proto(model))
 
 
 def build_encoder(path: Path) -> None:
@@ -296,16 +295,11 @@ def write_metadata(path: Path) -> None:
     )
 
 
-def _textproto_bytes(path) -> bytes:
-    """Load a .onnx.textproto fixture and return serialized binary ModelProto bytes."""
-    return ir.to_proto(ir.load(str(path), format="textproto")).SerializeToString()
-
-
 def validate_with_ort(output_dir: Path) -> None:
     import onnxruntime as ort
 
-    encoder = ort.InferenceSession(_textproto_bytes(output_dir / "encoder.onnx.textproto"), providers=["CPUExecutionProvider"])
-    decoder = ort.InferenceSession(_textproto_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"])
+    encoder = ort.InferenceSession(textproto_bytes(output_dir / "encoder.onnx.textproto"), providers=["CPUExecutionProvider"])
+    decoder = ort.InferenceSession(textproto_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"])
     pixels = np.arange(12, dtype=np.float32).reshape(1, 3, 2, 2) / 12.0
     features = encoder.run(None, {"pixel_values": pixels})[0]
     logits = decoder.run(None, {"input_ids": np.array([[2, 3]], dtype=np.int64), "image_features": features})[0]
