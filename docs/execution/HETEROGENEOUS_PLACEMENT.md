@@ -1915,6 +1915,12 @@ uploads even if their values match. The lane rejects other shared Device
 inputs, uncovered writers and unknown or mutable Native state. It never
 duplicates a planned upload or inserts an extra Host bridge.
 
+For both whole and mixed graphs, the compiled writer identifies its one
+Host output. Replay reserves that destination inline and returns its slot
+and owned readback after the fence. The session routes it directly to the
+next consumer without building a per-writer list of private output slots.
+The caller still receives every graph output in its original order.
+
 Only after all regions, fences and output conversions succeed does the
 lane publish a common prefix. A failed step can leave bytes in the private
 suffix. Retry at the previous committed length to overwrite them.

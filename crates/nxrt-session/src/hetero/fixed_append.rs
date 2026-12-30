@@ -23,8 +23,6 @@ struct Route {
     region: usize,
     positions_from: Option<usize>,
     past: [ValueId; 2],
-    output: ValueId,
-    slot: usize,
 }
 
 fn rejected(reason: impl std::fmt::Display) -> SessionError {
@@ -124,7 +122,7 @@ impl<'a> SessionExecutionLane<'a> {
                     "region {region} requires static state shapes"
                 )));
             }
-            let inputs: Vec<_> = part.input_feeds.iter().map(|f| f.value).collect();
+            let inputs = &part.input_feeds;
             let outputs = execution.program.plan.partitions[region].outputs.as_slice();
             let writer = call.invocation.kernel();
 
@@ -135,13 +133,18 @@ impl<'a> SessionExecutionLane<'a> {
                     outputs.len()
                 )));
             }
-            let slot = |values: &[ValueId], id| {
-                values.iter().position(|&v| v == id).ok_or_else(|| {
-                    rejected(format!("region {region} lacks compiled state port {id:?}"))
-                })
-            };
             let [key, value] = [0, 1].map(|i| -> Result<_> {
-                Ok((slot(&inputs, past[i])?, slot(outputs, present[i])?))
+                let missing =
+                    |id| rejected(format!("region {region} lacks compiled state port {id:?}"));
+                let input = inputs
+                    .iter()
+                    .position(|feed| feed.value == past[i])
+                    .ok_or_else(|| missing(past[i]))?;
+                let output = outputs
+                    .iter()
+                    .position(|&id| id == present[i])
+                    .ok_or_else(|| missing(present[i]))?;
+                Ok((input, output))
             });
             let pairs = [key?, value?];
             let slot = outputs
@@ -152,10 +155,8 @@ impl<'a> SessionExecutionLane<'a> {
                 region,
                 positions_from: shared.as_ref().map(|(index, _)| *index),
                 past,
-                output: outputs[slot],
-                slot,
             };
-            let capacity = match graph.value(route.output).shape() {
+            let capacity = match graph.value(outputs[slot]).shape() {
                 [_, _, Dim::Symbolic(rows), _] => HashMap::from([(*rows, maximum_rows)]),
                 [_, _, Dim::Static(rows), _] if *rows == maximum_rows => HashMap::new(),
                 shape => {
@@ -233,16 +234,7 @@ impl Submission<'_, '_> {
                 *payload = Some(read(feed)?);
             }
         }
-        let mut outputs = remaining[0].run_in(&payloads, extents, owner, source)?;
-        Ok((
-            route.slot,
-            outputs[route.slot].take().ok_or_else(|| {
-                SessionError::Internal(format!(
-                    "fixed writer {region} omitted public output {}. Check the compiled writer",
-                    route.slot
-                ))
-            })?,
-        ))
+        Ok(remaining[0].run_single_in(&payloads, extents, owner, source)?)
     }
 }
 
