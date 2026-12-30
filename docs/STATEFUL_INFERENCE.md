@@ -22,6 +22,7 @@ It takes one command and creates its own model.
 | Read a large history | Start with |
 | --- | --- |
 | A graph that needs only the logical length or element count | [Query history length without reading the rows](#query-history-length-without-reading-the-rows) |
+| Several sessions derived from one graph | [Choose a session by tensor shape](#choose-a-session-by-tensor-shape) before materializing feeds |
 | A decoder that needs only some logits | [Select logits before projection](#select-logits-before-projection) and keep the full KV append |
 | A custom reader that uses one KV field | [Read only keys or only values](#read-only-keys-or-only-values) with a smaller Host staging budget |
 | Several Attention nodes reading the same keys and values | [Share one history across query head counts](#share-one-history-across-query-head-counts) and pass one padding mask |
@@ -279,6 +280,67 @@ builds a local checkpoint and checks each layer against full-prefix replay.
 
 ```sh
 bazelisk test //:onnx-transformers-importer-test-llama_native --test_arg=selected_logits_preserve_every_append
+```
+
+## Choose a session by tensor shape
+
+Build a bounded set of specializations from one immutable source. Keep
+the symbolic session for legal shapes that have no specialization.
+For example, this graph accepts per-lane logits indices. The
+`input_ids` and `position_ids` ports share batch and segment symbols.
+The `rows` input shares the batch symbol and has a separate output count.
+
+```rust,ignore
+use nxrt_session::{SessionResources, SharedWeightGroup, apply_dimension_overrides};
+use nxrt_session::state::InvocationSession;
+
+let group = SharedWeightGroup::new("decoder");
+let resources = SessionResources::from(providers).weight_sharing_group(&group);
+let mut graph = source.graph.clone();
+apply_dimension_overrides(&mut graph, &[
+    ("input_ids".into(), 0, 2),
+    ("input_ids".into(), 1, 4),
+    ("rows".into(), 1, 1),
+])?;
+let owners = [("past.0", owner.clone()), ("past.1", owner)];
+let fixed = InvocationSession::new(
+    graph, source.weights.clone(), resources.clone(), &owners,
+)?;
+let dynamic = InvocationSession::new(
+    source.graph, source.weights, resources, &owners,
+)?;
+let mut sessions = [fixed, dynamic];
+let shapes: [(&str, &[usize]); 3] = [
+    ("input_ids", &[batch, segment]),
+    ("position_ids", &[batch, segment]),
+    ("rows", &[batch, requested]),
+];
+let session = sessions.iter_mut()
+    .find(|plan| plan.check_tensor_shapes(&shapes).is_ok())
+    .ok_or_else(|| anyhow::anyhow!("no matching tensor signature for {shapes:?}"))?;
+let result = session.invoke(&feeds, &states)?;
+```
+
+This example assumes the same source, owner bindings, device and input
+types across sessions. The caller chooses the preference order.
+`check_tensor_shapes` checks names, declared ranks, fixed extents and
+shared symbols across ordinary tensor inputs. It accepts any shape for
+an undeclared rank. Pass each tensor input exactly once and omit opaque
+ports. Inspect the returned error to diagnose a mismatch. Invocation
+still checks the real inputs and state. Never retry a failed execution
+on another plan just because the shape matched.
+
+For independent requests, group only compatible work. With empty KV and
+one precision, the [CPU example](../crates/onnx-transformers-importer/tests/support/dense_history.rs)
+groups by segment length and requested row count. Two four-token
+requests with one row each run together, then move to a two-lane
+single-token specialization. A three-token request for two rows uses
+the dynamic session. For populated histories, also check compatible
+state geometry, ownership and capacity. Keep incompatible requests
+separate. Preserve the original lane mapping when returning results.
+
+```sh
+bazelisk test //:onnx-transformers-importer-test-llama_native --test_arg=one_source_routes
 ```
 
 ## Start a packaged decoder with a symbolic batch
