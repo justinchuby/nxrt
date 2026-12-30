@@ -1892,7 +1892,16 @@ impl Executor {
     pub fn snapshot_block_quantized_moe_traffic(
         &self,
     ) -> Result<nxrt_ep_api::BlockQuantizedMoeTraffic> {
-        self.cache.snapshot_block_quantized_moe_traffic()
+        Self::snapshot_region_traffic(std::iter::once(self))
+    }
+
+    /// Sum each region's distinct kernels and compute a single byte-weighted hit rate.
+    pub fn snapshot_region_traffic<'a>(
+        regions: impl Iterator<Item = &'a Self>,
+    ) -> Result<nxrt_ep_api::BlockQuantizedMoeTraffic> {
+        super::kernel_cache::KernelCache::snapshot_block_quantized_moe_traffic(
+            regions.map(|region| &region.cache),
+        )
     }
 
     #[cfg(all(test, feature = "gpu-tests"))]

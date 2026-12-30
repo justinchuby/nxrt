@@ -255,23 +255,6 @@ impl SessionPlan {
         self.single().ok_or_else(error)
     }
 
-    fn persistent_error(operation: &str) -> SessionError {
-        SessionError::HeterogeneousExecutionUnsupported {
-            placement_summary: format!(
-                "{operation} requires one direct executor. Use per-region bindings for a routed plan"
-            ),
-        }
-    }
-
-    pub(crate) fn require_persistent(&self, operation: &str) -> Result<&Executor> {
-        self.require_selected(|| Self::persistent_error(operation))
-    }
-
-    pub(crate) fn require_persistent_mut(&mut self, operation: &str) -> Result<&mut Executor> {
-        self.single_mut()
-            .ok_or_else(|| Self::persistent_error(operation))
-    }
-
     pub(crate) fn graph(&self) -> &nxrt_ir::Graph {
         self.routes
             .as_ref()
@@ -436,11 +419,16 @@ impl SessionPlan {
 
     pub(crate) fn run_identity<T>(
         &mut self,
-        operation: &str,
         bind: impl FnOnce(&mut Executor) -> Result<T>,
     ) -> Result<T> {
-        self.require_persistent(operation)?;
+        debug_assert!(self.routes.is_none());
         self.native.run_identity(bind)
+    }
+
+    pub(crate) fn prepare_traffic_observation(&mut self) -> Result<()> {
+        self.prepare_context()?;
+        self.native.workspaces.validate_owners(&self.native)?;
+        Ok(())
     }
 
     pub(crate) fn run_inputs(
