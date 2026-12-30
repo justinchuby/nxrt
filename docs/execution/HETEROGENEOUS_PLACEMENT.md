@@ -1193,8 +1193,13 @@ outside this slice.
 
 When a numeric graph or boundary cannot split safely, the automatic path keeps
 whole-graph preparation and its existing fallback rules. Accepted compilation
-failures are not retried on another provider. Control-flow child executors do
-not split by default.
+failures are not retried on another provider. A Native control-flow owner passes its placement
+policy to each body. A direct child can borrow the parent workspace only
+from the same provider instance. A split body retains its region schedule
+and independent workspaces in the shape cache. Every Native region must
+certify that it has no mutable semantic state. A mixed body still prevents
+portable capture or restore of the parent. Private compiled Host bodies
+stay with their original compiler.
 
 Even with mixed placement disabled, a complete compiled Host cover can
 contain multiple regions from one provider. The session keeps their original

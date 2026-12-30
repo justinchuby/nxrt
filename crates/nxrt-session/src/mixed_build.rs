@@ -582,14 +582,6 @@ impl SplitSearch {
     }
 }
 
-pub(super) fn compile_child(
-    request: ChildBuildRequest,
-    policy: crate::SessionRuntimePolicy,
-) -> Result<Executor> {
-    build_child(request, policy, hetero_placement_env_enabled(false))
-        .and_then(SessionPlan::into_control_flow_child)
-}
-
 pub(super) fn build_child(
     ChildBuildRequest {
         mut graph,

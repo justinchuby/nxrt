@@ -49,14 +49,14 @@ fn assert_children_returned_owners(executor: &Executor) -> usize {
         .flat_map(|child| &child.compiled)
     {
         count += 1;
-        assert!(child.exec.workspaces.active().unwrap().persistent.is_none());
-        assert!(child.exec.workspaces.active().unwrap().step.is_none());
-        assert!(child.exec.parent_workspace_policy.is_none());
+        assert!(child.direct().workspaces.active().unwrap().persistent.is_none());
+        assert!(child.direct().workspaces.active().unwrap().step.is_none());
+        assert!(child.direct().parent_workspace_policy.is_none());
         assert!(matches!(
-            child.exec.workspaces.reuse,
+            child.direct().workspaces.reuse,
             WorkspaceReuse::Uninitialized
         ));
-        count += assert_children_returned_owners(&child.exec);
+        count += assert_children_returned_owners(child.direct());
     }
     count
 }

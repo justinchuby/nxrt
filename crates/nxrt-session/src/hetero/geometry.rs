@@ -296,7 +296,7 @@ pub(super) fn validate_tensor_program_boundary(
             placement_summary: format!(
                 "the graph contains {} control-flow subgraph body/bodies; the first execution \
                  slice supports only tensor-only acyclic graphs without If/Loop/Scan. Keep \
-                 the graph on a single provider until child heterogeneous executors are implemented",
+                 the control-flow owner intact and select regions inside its body",
                 graph.subgraphs().len()
             ),
         });

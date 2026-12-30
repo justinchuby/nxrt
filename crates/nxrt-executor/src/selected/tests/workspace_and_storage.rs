@@ -4170,15 +4170,15 @@ assert!(Arc::ptr_eq(&child.context, executor.child_context.as_ref().unwrap()));
         for child in executor.subgraph_execs.values() {
             for plan in &child.compiled {
                 let (id, weight) = plan
-                    .exec
+                    .direct()
                     .graph
                     .initializers()
                     .iter()
-                    .find(|(id, _)| plan.exec.graph.value(**id).name.as_deref() == Some("bank"))
+                    .find(|(id, _)| plan.direct().graph.value(**id).name.as_deref() == Some("bank"))
                     .unwrap();
-                assert_eq!(plan.exec.weights().bytes(weight).unwrap().as_ptr(), source);
-                assert!(plan.exec.buffers[id].is_borrowed());
-                assert_eq!(plan.exec.buffers[id].as_ptr() as *const u8, source);
+                assert_eq!(plan.direct().weights().bytes(weight).unwrap().as_ptr(), source);
+                assert!(plan.direct().buffers[id].is_borrowed());
+                assert_eq!(plan.direct().buffers[id].as_ptr() as *const u8, source);
             }
         }
     }
@@ -4306,15 +4306,15 @@ assert!(Arc::ptr_eq(&child.context, executor.child_context.as_ref().unwrap()));
             assert_eq!(child.stats().runs, run * 3, "{op} executes every iteration");
             for plan in &child.compiled {
                 let (id, weight) = plan
-                    .exec
+                    .direct()
                     .graph
                     .initializers()
                     .iter()
-                    .find(|(id, _)| plan.exec.graph.value(**id).name.as_deref() == Some("bank"))
+                    .find(|(id, _)| plan.direct().graph.value(**id).name.as_deref() == Some("bank"))
                     .unwrap();
-                assert_eq!(plan.exec.weights().bytes(weight).unwrap().as_ptr(), source);
-                assert!(plan.exec.buffers[id].is_borrowed());
-                assert_eq!(plan.exec.buffers[id].as_ptr() as *const u8, source);
+                assert_eq!(plan.direct().weights().bytes(weight).unwrap().as_ptr(), source);
+                assert!(plan.direct().buffers[id].is_borrowed());
+                assert_eq!(plan.direct().buffers[id].as_ptr() as *const u8, source);
             }
         }
     }
@@ -4440,7 +4440,7 @@ fn nested_kernel_unwind_restores_parent_and_child_input_loans() {
         1,
         "must reach the actual child executor"
     );
-    let nested = &child.compiled[0].exec;
+    let nested = child.compiled[0].direct();
     assert!(nested.parked_input_buffers.is_empty());
     assert!(!nested.buffers[&nested.input_ports.index["input"]].is_borrowed());
     assert!(nested.parent_workspace_policy.is_none());

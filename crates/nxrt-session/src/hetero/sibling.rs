@@ -138,7 +138,7 @@ fn rebuild(
         graph,
         crate::PreparationOptions::Fixed.pass_context(selected.weights()),
         policy.log_growing_symbols,
-        &|| crate::session_build::child_compiler(policy),
+        &|| crate::session_build::child_compiler(policy, false),
     )?)
 }
 

@@ -3923,9 +3923,7 @@ impl InferenceSession {
     /// never capture -- a prompt-phase vision encoder is the motivating case,
     /// where holding all 2545 intermediates at once cost ~20x the live set.
     pub fn set_release_dead_values(&mut self, enabled: bool) {
-        for region in self.exec.native_regions_mut() {
-            region.set_release_dead_values(enabled);
-        }
+        self.exec.set_release_dead_values(enabled);
     }
 
     pub fn set_weight_residency_budget(&self, budget_bytes: u64) -> Result<Option<u64>> {

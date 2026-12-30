@@ -786,7 +786,7 @@ fn fixed_host_child_compiler(tensor_only_children: bool) -> ChildCompiler {
             )
             .map_err(|reason| RuntimeError::UnsupportedModel { reason })?;
         }
-        Ok(child)
+        Ok(ChildProgram::Direct(child))
     })
 }
 
@@ -1073,6 +1073,16 @@ impl Executor {
             model_path: None,
             shared_weights: self.graph.shared_weights().cloned(),
         };
+        // A new lane inherits the selected compiler and its placement policy.
+        let sibling_compiler = || {
+            if self.adopted_host_program {
+                fixed_host_child_compiler(false)
+            } else if let Some(context) = &self.child_context {
+                context.compiler.clone()
+            } else {
+                child_compiler()
+            }
+        };
         let mut sibling = Self::build_selected(
             graph,
             self.weights().clone(),
@@ -1090,13 +1100,7 @@ impl Executor {
                 RegionBoundary::KernelOwned {
                     admission: RegionAdmission::Direct,
                     ordered_probe: false,
-                    // A new mutable lane does not revoke the private compiler's
-                    // ownership of the original Host root and its lexical scopes.
-                    child_compiler: if self.adopted_host_program {
-                        &|| fixed_host_child_compiler(false)
-                    } else {
-                        child_compiler
-                    },
+                    child_compiler: &sibling_compiler,
                 }
             },
         )?;

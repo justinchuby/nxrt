@@ -320,9 +320,9 @@ fn nested_control_flow_borrows_both_lifetimes_without_child_idle_registration() 
             .values()
             .flat_map(|child| &child.compiled)
         {
-            assert!(child.exec.workspaces.active().unwrap().is_empty());
+            assert!(child.direct().workspaces.active().unwrap().is_empty());
             assert!(matches!(
-                child.exec.workspaces.reuse,
+                child.direct().workspaces.reuse,
                 WorkspaceReuse::Uninitialized
             ));
         }

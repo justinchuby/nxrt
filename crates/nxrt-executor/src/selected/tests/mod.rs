@@ -3072,7 +3072,7 @@ fn session_child_hook_retains_capture_diagnostic_policy() {
     assert_eq!(children.len(), 2);
     for child in children.values() {
         assert_eq!(child.stats().builds, 1);
-        assert!(child.compiled[0].exec.log_growing_symbols);
+        assert!(child.compiled[0].direct().log_growing_symbols);
     }
 }
 
