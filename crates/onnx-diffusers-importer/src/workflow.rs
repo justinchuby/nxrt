@@ -528,13 +528,9 @@ fn assemble(
         grid.edit_steps(o.steps, strength)?;
     }
 
-    let prepare_graph = |cfg| {
-        if motion.is_some() && (dynamic || i.pipeline == Pipeline::StableDiffusionXLPipeline) {
-            shape.prepare_clip(limits, cfg, f)
-        } else {
-            shape.prepare(limits, cfg, f)
-        }
-    };
+    let step = grid.step(shape);
+    let shared = motion.is_some() && (dynamic || i.pipeline == Pipeline::StableDiffusionXLPipeline);
+    let prepare_graph = |cfg| step.prepare(limits, cfg, f, shared);
     let prep = Stage::policy("prepare", prepare_graph(guided)?);
     let mut initial = None;
     let mut frame_limit = None;
@@ -679,7 +675,7 @@ fn assemble(
         prep,
         denoiser,
         vae,
-        Stage::policy("solver", shape.solver(limits, f)?),
+        Stage::policy("solver", step.solver(limits, f)?),
         transform(
             "normalize",
             limits,

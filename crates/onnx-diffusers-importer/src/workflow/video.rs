@@ -152,9 +152,10 @@ pub(super) fn assemble(
     };
     let dims = [1, frames, channels, height, width];
     let f = DataType::Float32;
+    let step = grid.step(shape);
     let mut stages = vec![
-        Stage::policy("prepare", shape.prepare(limits, batch == 2, f)?),
-        Stage::policy("solver", shape.solver(limits, f)?),
+        Stage::policy("prepare", step.prepare(limits, batch == 2, f, false)?),
+        Stage::policy("solver", step.solver(limits, f)?),
     ];
     let (wf, draw) = noise::choice(WorkflowBuilder::new(), limits, &dims)?;
     stages.push(draw);

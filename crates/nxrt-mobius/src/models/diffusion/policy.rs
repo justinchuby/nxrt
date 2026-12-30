@@ -264,7 +264,7 @@ impl LatentShape {
 
     /// Scale and optionally duplicate the batch. A training timestep can be fractional.
     pub fn prepare(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
-        self.prepare_rows(limits, guided, dtype, false)
+        self.prepare_rows(limits, guided, dtype, false, false)
     }
 
     /// Prepare an unscaled flow state. The grid stores normalized time,
@@ -288,7 +288,7 @@ impl LatentShape {
 
     /// Keep one timestep per physical frame, shared by both guidance branches.
     pub fn prepare_clip(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
-        self.prepare_rows(limits, guided, dtype, true)
+        self.prepare_rows(limits, guided, dtype, true, false)
     }
 
     fn prepare_rows(
@@ -297,12 +297,13 @@ impl LatentShape {
         guided: bool,
         dtype: DataType,
         shared: bool,
+        unit_input: bool,
     ) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let dims = self.dims(&mut g, guided)?;
         let state = g.input("state", F, dims)?;
         let row = schedule_row(&mut g, 4)?;
-        prepare_inputs(&mut g, &state, &row, guided, dtype, shared)?;
+        prepare_inputs(&mut g, &state, &row, guided, dtype, shared, unit_input)?;
         g.finish()
     }
 
@@ -330,15 +331,28 @@ impl LatentShape {
 
     /// onnx-genai.solver-step@1. For an unguided call use the prediction dtype.
     pub fn solver(self, limits: Limits, estimate_type: DataType) -> Result<Graph> {
+        self.solver_rows(limits, estimate_type, false)
+    }
+
+    fn solver_rows(
+        self,
+        limits: Limits,
+        estimate_type: DataType,
+        unit_state: bool,
+    ) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let shape = self.dims(&mut g, false)?;
         let x = g.input("state", F, shape.clone())?;
         let dx = g.input("estimate", check_dtype(estimate_type)?, shape)?;
         let row = schedule_row(&mut g, 4)?;
         let mut op = g.ops();
-        let a = column(&mut op, &row, 2)?;
+        let state = if unit_state {
+            x
+        } else {
+            let a = column(&mut op, &row, 2)?;
+            op.mul(&x, &a)?
+        };
         let b = column(&mut op, &row, 3)?;
-        let state = op.mul(&x, &a)?;
         let estimate = op.cast(&dx, F)?;
         let update = op.mul(&estimate, &b)?;
         let next = op.add(&state, &update)?;
@@ -981,11 +995,16 @@ fn prepare_inputs(
     guided: bool,
     dtype: DataType,
     shared: bool,
+    unit_input: bool,
 ) -> Result<()> {
     let mut op = g.ops();
     let t = column(&mut op, row, 0)?;
-    let scale = column(&mut op, row, 1)?;
-    let scaled = op.mul(state, &scale)?;
+    let scaled = if unit_input {
+        state.clone()
+    } else {
+        let scale = column(&mut op, row, 1)?;
+        op.mul(state, &scale)?
+    };
     let sample = op.cast(&scaled, check_dtype(dtype)?)?;
     prepare_batch(g, state, sample, t, guided, shared)
 }
@@ -1214,6 +1233,111 @@ mod tests {
                 .unwrap();
             assert_eq!(outputs[0].shape, [batch]);
             assert_eq!(outputs[0].to_vec_f32(), vec![scale; batch]);
+        }
+    }
+
+    #[test]
+    fn grid_specialization_preserves_rows_and_removes_only_unit_gains() {
+        use schedule::{FlowShift, Grid, Prediction, Solver, Spacing};
+        let shape = LatentShape::Spatial {
+            batch: 1,
+            channels: 1,
+            height: 1,
+            width: 2,
+        };
+        let discrete = |solver| Grid::Discrete {
+            alpha: vec![0.99, 0.9, 0.7, 0.4, 0.2, 0.1],
+            spacing: Spacing::Leading { offset: 0 },
+            solver,
+        };
+        let count = |g: &Graph, op: &str| g.nodes().values().filter(|n| n.op_type == op).count();
+        let steps = Tensor::from_i64(&[], &[3]).unwrap();
+        let state = Tensor::from_f32(&[1, 1, 1, 2], &[0.81, -0.43]).unwrap();
+        let estimate = Tensor::from_f32(&[1, 1, 1, 2], &[-0.21, 0.68]).unwrap();
+        for (grid, input_muls, solver_muls) in [
+            (
+                Grid::Flow {
+                    shift: FlowShift::Fixed(2.),
+                },
+                0,
+                1,
+            ),
+            (
+                Grid::FlowLinspace {
+                    shift: 3.,
+                    training_steps: 1000,
+                    time_scale: 1000.,
+                },
+                0,
+                1,
+            ),
+            (
+                discrete(Solver::Ddim {
+                    prediction: Prediction::Velocity,
+                    terminal_one: true,
+                }),
+                0,
+                2,
+            ),
+            (
+                discrete(Solver::Pndm {
+                    terminal_one: false,
+                }),
+                0,
+                2,
+            ),
+            (
+                discrete(Solver::Euler {
+                    prediction: Prediction::Epsilon,
+                }),
+                1,
+                1,
+            ),
+            (
+                discrete(Solver::Euler {
+                    prediction: Prediction::Velocity,
+                }),
+                1,
+                2,
+            ),
+        ] {
+            let step = grid.step(shape);
+            let prep = step.prepare(LIMITS, true, F, true).unwrap();
+            let solve = step.solver(LIMITS, F).unwrap();
+            assert_eq!(count(&prep, "Mul"), input_muls);
+            assert_eq!(count(&solve, "Mul"), solver_muls);
+            let half = step
+                .prepare(LIMITS, false, DataType::Float16, false)
+                .unwrap();
+            assert_eq!(count(&half, "Cast"), 1);
+            assert_eq!(count(&half, "Mul"), input_muls);
+            let mut prep = session(prep);
+            let mut solve = session(solve);
+            let mut generic = session(shape.prepare_clip(LIMITS, true, F).unwrap());
+            let mut reference = session(shape.solver(LIMITS, F).unwrap());
+            let limits = Limits {
+                max_nodes: 256,
+                max_inline_bytes: 4096,
+            };
+            let rows = session(grid.build(limits, None).unwrap())
+                .run(&[("steps", &steps)])
+                .unwrap()
+                .remove(0);
+            for i in 0..rows.shape[0] {
+                let index = Tensor::from_i64(&[], &[i as i64]).unwrap();
+                let feeds = [("state", &state), ("step", &index), ("schedule", &rows)];
+                let actual = prep.run(&feeds).unwrap();
+                let expected = generic.run(&feeds).unwrap();
+                for j in 0..2 {
+                    assert_eq!(actual[j].shape, expected[j].shape);
+                    assert_eq!(actual[j].to_vec_f32(), expected[j].to_vec_f32());
+                }
+                let args = [feeds[0], feeds[1], feeds[2], ("estimate", &estimate)];
+                assert_eq!(
+                    solve.run(&args).unwrap()[0].to_vec_f32(),
+                    reference.run(&args).unwrap()[0].to_vec_f32()
+                );
+            }
         }
     }
 

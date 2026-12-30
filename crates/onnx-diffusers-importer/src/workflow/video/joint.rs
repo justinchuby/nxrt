@@ -136,12 +136,13 @@ pub(super) fn assemble(
         .onnx("Mul", &[(&scale).into(), time_scale.into()], &[])?;
     let embedded = g.ops().reshape_to(&embedded, &[1])?;
     g.output("guidance", &embedded)?;
+    let step = grid.step(shape);
     let mut stages = vec![
         draw,
         Stage::policy("sampling_grid", grid.build(limits, None)?),
         Stage::policy("distill", g.finish()?),
         Stage::policy("prepare", shape.prepare_flow(limits, time_scale)?),
-        Stage::policy("solver", shape.solver(limits, f)?),
+        Stage::policy("solver", step.solver(limits, f)?),
     ];
     let primary = Stage::learned(
         "transformer",

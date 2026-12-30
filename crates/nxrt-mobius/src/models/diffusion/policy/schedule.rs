@@ -309,7 +309,50 @@ pub enum EditStrength {
     Request { default: f64 },
 }
 
+/// Coefficients fixed by the grid for every row, including edit subranges.
+#[derive(Clone, Copy)]
+pub struct Step {
+    shape: LatentShape,
+    unit_input: bool,
+    unit_state: bool,
+}
+
+impl Step {
+    /// Prepare either one timestep per sample or one shared across guidance branches.
+    pub fn prepare(
+        self,
+        limits: Limits,
+        guided: bool,
+        dtype: DataType,
+        shared: bool,
+    ) -> Result<Graph> {
+        self.shape
+            .prepare_rows(limits, guided, dtype, shared, self.unit_input)
+    }
+
+    /// Apply the first-order update using the grid's state gain.
+    pub fn solver(self, limits: Limits, dtype: DataType) -> Result<Graph> {
+        self.shape.solver_rows(limits, dtype, self.unit_state)
+    }
+}
+
 impl Grid {
+    /// Specialize only exact unit columns. All other gains stay request-dependent.
+    pub fn step(&self, shape: LatentShape) -> Step {
+        let (unit_input, unit_state) = match self {
+            Self::Flow { .. } | Self::FlowLinspace { .. } => (true, true),
+            Self::Discrete { solver, .. } => match solver {
+                Solver::Euler { prediction } => (false, *prediction == Prediction::Epsilon),
+                Solver::Ddim { .. } | Solver::Pndm { .. } => (true, false),
+            },
+        };
+        Step {
+            shape,
+            unit_input,
+            unit_state,
+        }
+    }
+
     /// Flow matching truncates the skipped prefix. Discrete schedules truncate
     /// the retained suffix. Keep the subtraction order at floating-point ties.
     pub fn edit_steps(&self, steps: usize, strength: f64) -> Result<usize> {

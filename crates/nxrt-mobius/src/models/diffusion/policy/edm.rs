@@ -129,7 +129,7 @@ pub fn coordinate(shape: [usize; 3], limits: Limits, guided: bool) -> Result<Gra
     let mut g = GraphBuilder::new(limits);
     let row = schedule_row(&mut g, WIDTH)?;
     let state = g.input("state", F, shape.into_iter().map(Into::into).collect())?;
-    prepare_inputs(&mut g, &state, &row, guided, F, false)?;
+    prepare_inputs(&mut g, &state, &row, guided, F, false, false)?;
     g.output("row", &row)?;
     g.finish()
 }
