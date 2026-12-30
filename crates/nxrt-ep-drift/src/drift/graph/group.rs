@@ -91,7 +91,7 @@ pub(super) fn lower(
             let fused = fused.filter(|_| {
                 builder
                     .ablation()
-                    .select(nxrt_optimizer::ablation::Fusion::DriftGroupSwish)
+                    .select(crate::fusion::Rules::DriftGroupSwish)
             });
             let value = emit(
                 builder,

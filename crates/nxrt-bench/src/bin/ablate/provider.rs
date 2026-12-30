@@ -9,12 +9,44 @@ fn cpu(policy: Ablation) -> Result<Arc<dyn ExecutionProvider>> {
 }
 
 impl Args {
-    pub(super) fn provider(&self, policy: Ablation) -> Result<Arc<dyn ExecutionProvider>> {
+    pub(super) fn provider(
+        &self,
+        policy: Ablation,
+        catalog: &Catalog,
+        id: u64,
+    ) -> Result<Arc<dyn ExecutionProvider>> {
         let library = || {
             self.library
                 .as_deref()
                 .context("this EP needs --library pointing to its trusted local backend")
         };
+        if catalog.dynamic() {
+            use nxrt_ep_api::abi::{
+                NativePluginSpec, PluginPlacement, PluginSessionOptions,
+                extensions::FUSION_OPTIONS_V1,
+            };
+            let disabled: Vec<_> = catalog
+                .rules
+                .iter()
+                .filter(|r| !policy.allows(r))
+                .map(Fusion::key)
+                .collect();
+            let request = json!({"id":id,"disabled":disabled}).to_string();
+            let options =
+                PluginSessionOptions::default().with_entry(FUSION_OPTIONS_V1, &request)?;
+            let spec = NativePluginSpec::host(
+                library()?.to_owned(),
+                None,
+                self.ep.clone(),
+                self.ep.clone(),
+                options,
+                PluginPlacement::Exclusive,
+            )?;
+            return Ok(Arc::new(nxrt_session::PluginExecutionProvider::new(
+                spec,
+                cpu(Ablation::default())?,
+            )?));
+        }
         match self.ep.as_str() {
             "cpu" => cpu(policy),
             #[cfg(feature = "ablate-cuda")]
@@ -58,82 +90,9 @@ impl Args {
                 ep.initialize(&Default::default())?;
                 Ok(Arc::new(ep))
             }
-            "mlx" => {
-                use nxrt_ep_api::abi::{NativePluginSpec, PluginPlacement, PluginSessionOptions};
-                let disabled = Fusion::RULES
-                    .iter()
-                    .filter(|r| matches!(r.descriptor().0, "mlx" | "shared") && !policy.allows(**r))
-                    .map(|r| r.descriptor().1)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let options = PluginSessionOptions::default().with_entry(
-                    "ep.mlx.ablation",
-                    if disabled.is_empty() {
-                        "none"
-                    } else {
-                        &disabled
-                    },
-                )?;
-                let spec = NativePluginSpec::host(
-                    library()?.to_owned(),
-                    None,
-                    "mlx",
-                    "mlx",
-                    options,
-                    PluginPlacement::Exclusive,
-                )?;
-                Ok(Arc::new(nxrt_session::PluginExecutionProvider::new(
-                    spec,
-                    cpu(Ablation::default())?,
-                )?))
-            }
             ep => {
-                bail!("EP {ep} unavailable in this build. Enable ablate-{ep} on a supported host")
+                bail!("EP {ep} unavailable, check its build feature or supply --plugin --library")
             }
         }
-    }
-}
-
-impl Args {
-    // A plugin built without diagnostics must never produce a fictitious A/B.
-    pub(super) fn plugin_counts(&self, policy: &Ablation) -> Result<()> {
-        if self.ep != "mlx" {
-            return Ok(());
-        }
-        // SAFETY: the operator has explicitly loaded this trusted library for
-        // the live session. The symbol and its CString arguments stay in scope.
-        unsafe {
-            let lib =
-                libloading::Library::new(self.library.as_ref().context("missing --library")?)?;
-            let query = lib
-                .get::<unsafe extern "C" fn(*const std::ffi::c_char, u32) -> usize>(
-                    b"nxrt_mlx_ablation_v1",
-                )
-                .context("rebuild nxrt-ep-mlx with fusion-ablation")?;
-            for &r in Fusion::RULES
-                .iter()
-                .filter(|r| matches!(r.descriptor().0, "mlx" | "shared") && r.optional())
-            {
-                let name = std::ffi::CString::new(r.descriptor().1)?;
-                let get = |field| -> Result<usize> {
-                    let n = query(name.as_ptr(), field);
-                    ensure!(
-                        n != usize::MAX,
-                        "missing MLX compilation receipt for {name:?}"
-                    );
-                    Ok(n)
-                };
-                policy.import_counts(
-                    r,
-                    nxrt_optimizer::ablation::Counts {
-                        attempts: get(0)?,
-                        proposals: get(1)?,
-                        changed: get(2)?,
-                        skipped: get(3)?,
-                    },
-                );
-            }
-        }
-        Ok(())
     }
 }

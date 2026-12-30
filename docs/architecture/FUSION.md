@@ -1,7 +1,7 @@
 # Fusion target architecture
 
 **Status — design target.** This document defines ownership and acceptance
-criteria. It introduces no API or Cargo feature. For working commands and
+criteria. The table tracks implementation progress. For working commands and
 current behavior, see [EP graph preparation](EP_GRAPH_PREPARATION.md#measuring-fusion-on-identical-graphs).
 
 **Share the tools and the registration protocol. Keep each private rule
@@ -12,11 +12,11 @@ compiler or decline all of these tools.
 
 | Concern | Current implementation | Target |
 | --- | --- | --- |
-| Private rule identity | The test-only [optimizer catalog](../../crates/nxrt-optimizer/src/ablation.rs) includes concrete EP names and looks up passes by name | Each EP declares its rules next to their implementations |
+| Private rule identity | Local provider catalogs and a [shared descriptor macro](../../crates/nxrt-optimizer/src/ablation.rs) | Each EP declares its rules next to their implementations |
 | Shared math | Some EPs share recognition but repeat rewrites | One portable proof and rewrite for each equivalent standard expression |
 | Compiler fusion | Some selections directly mutate per-pattern maps during compilation | Typed matches, explicit conflicts and validated plans before emission |
-| Discovery | The benchmark can list compiled catalog entries without loading the provider | A diagnostics-enabled provider advertises its own rules and controls |
-| Verification | The [inventory check](../../scripts/check_fusion_registry.py) scans source and exercises a CPU fixture | Validate local registrations, optional discovery and actual execution decisions |
+| Discovery | Enabled adapters and a versioned plugin callback with session-scoped reports | A diagnostics-enabled provider advertises its own rules and controls |
+| Verification | The [inventory check](../../scripts/check_fusion_registry.py) checks local descriptors, external C discovery and CPU parity | Validate local registrations, optional discovery and actual execution decisions |
 
 ## Ownership and data flow
 

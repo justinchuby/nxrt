@@ -3203,7 +3203,7 @@ fn compile_graph(
             if device
                 .api()
                 .ablation
-                .enter(nxrt_optimizer::ablation::Fusion::DriftGatedCasts)
+                .enter(crate::fusion::Rules::DriftGatedCasts)
             {
                 let before = candidate.num_nodes();
                 math29::fuse_gated_casts(&mut candidate);
@@ -3211,7 +3211,7 @@ fn compile_graph(
                     device
                         .api()
                         .ablation
-                        .changed(nxrt_optimizer::ablation::Fusion::DriftGatedCasts)
+                        .changed(crate::fusion::Rules::DriftGatedCasts)
                 }
             }
             #[cfg(not(feature = "fusion-ablation"))]
@@ -3366,10 +3366,7 @@ fn compile_graph(
         ($id:ident) => {{
             #[cfg(feature = "fusion-ablation")]
             {
-                device
-                    .api()
-                    .ablation
-                    .select(nxrt_optimizer::ablation::Fusion::$id)
+                device.api().ablation.select(crate::fusion::Rules::$id)
             }
             #[cfg(not(feature = "fusion-ablation"))]
             {
@@ -8609,7 +8606,7 @@ fn bind_packed_bias(
         #[cfg(feature = "fusion-ablation")]
         if !builder
             .ablation()
-            .select(nxrt_optimizer::ablation::Fusion::DriftPackedBias)
+            .select(crate::fusion::Rules::DriftPackedBias)
         {
             continue;
         }

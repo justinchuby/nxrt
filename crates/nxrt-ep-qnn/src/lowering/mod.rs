@@ -905,7 +905,7 @@ pub(crate) fn lower_graph_candidates_in_order(
                         if !runtime
                             .config()
                             .ablation
-                            .select(nxrt_optimizer::ablation::Fusion::QnnQdqMatMul)
+                            .select(crate::fusion::Rules::QnnQdqMatMul)
                         {
                             continue;
                         }
@@ -948,7 +948,7 @@ pub(crate) fn lower_graph_candidates_in_order(
                     && !runtime
                         .config()
                         .ablation
-                        .select(nxrt_optimizer::ablation::Fusion::QnnQdqSplit)
+                        .select(crate::fusion::Rules::QnnQdqSplit)
                 {
                     continue;
                 }

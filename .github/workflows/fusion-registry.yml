@@ -7,6 +7,7 @@ on:
       - 'crates/nxrt-bench/**'
       - 'crates/nxrt-session/**'
       - 'scripts/check_fusion_registry.py'
+      - 'scripts/fusion_probe.c'
       - '.github/workflows/fusion-registry.yml'
   workflow_dispatch:
 
@@ -32,6 +33,8 @@ jobs:
         run: python3 scripts/check_fusion_registry.py
       - name: Check registry invariants and session isolation
         run: |
+          cargo test --locked -p nxrt-ep-api --lib abi::extensions
+          cargo test --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench ablate
           cargo test --locked -p nxrt-optimizer --features fusion-ablation --lib
           cargo test --locked -p nxrt-ep-qnn --features fusion-ablation --lib ablation_declines_qdq
           cargo test --locked -p nxrt-session --features fusion-ablation --test packed_fusion_perf

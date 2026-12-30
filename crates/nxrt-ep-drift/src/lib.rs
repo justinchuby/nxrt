@@ -1,5 +1,8 @@
 //! ORT-style plugin callbacks backed by a bundled or explicitly selected ML Drift library.
 
+#[cfg(feature = "fusion-ablation")]
+pub mod fusion;
+
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -3356,7 +3359,7 @@ pub unsafe fn open_provider_with_ablation(
     policy: nxrt_optimizer::ablation::Ablation,
 ) -> Result<Box<dyn ExecutionProvider>> {
     let mut backend = matching_backend(path, Some(expected_backend.as_bytes()))?;
-    backend.primitive_api.ablation = policy;
+    backend.primitive_api.ablation = policy.with_registry(crate::fusion::Rules::RULES);
     Ok(Box::new(DriftProvider::with_native_compiler(backend)?))
 }
 
