@@ -263,7 +263,8 @@ fn surface_shape(g: &Graph, id: ValueId, logical: Vec<usize>) -> Vec<usize> {
                 })
         };
         let dense = match g.node(producer).op_type.as_str() {
-            "Pad" => private_view("Reshape"),
+            "Pad" => private_view("Reshape") || private_view("Conv"),
+            "Conv" => rank_five,
             "Reshape" => private_view("Conv") || (!rank_five && terminal(g, id)),
             "Slice" => rank_five && terminal(g, id),
             _ => false,
@@ -559,6 +560,9 @@ impl Compiler<'_> {
         let target = dims(g, out)?;
         let param = |i| ints(g, input(n, i)?);
         let op = n.op_type.as_str();
+        if op == "Conv" && target.len() == 5 {
+            return vision::volume_conv(g, b, n, &x, out);
+        }
         if op == "Pad" && target.len() == 5 {
             return movement::video_pad(g, b, n, &x);
         }
@@ -1815,11 +1819,9 @@ fn build_source(g: &Source, policy: Normalization) -> Result<lower::Plan> {
                         slot == 0
                             && (op.op_type == "Reshape"
                                 || (shape.len() == 5
-                                    && (op.op_type == "Pad"
-                                        || (matches!(
-                                            op.op_type.as_str(),
-                                            "Transpose" | "Conv" | "Cast"
-                                        ) && op.output_values().all(|v| !live.contains(&v))))))
+                                    && (matches!(op.op_type.as_str(), "Pad" | "Conv")
+                                        || (matches!(op.op_type.as_str(), "Transpose" | "Cast")
+                                            && op.output_values().all(|v| !live.contains(&v))))))
                     }) =>
             {
                 c.b.placeholder(
