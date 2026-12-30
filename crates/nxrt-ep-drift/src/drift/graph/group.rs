@@ -33,6 +33,18 @@ fn swish(graph: &Graph, mid: ValueId) -> Option<Activation> {
     .then_some(Activation { id, output, alpha })
 }
 
+// Only spatial dimensions participate in this fold. Keep the final
+// width so an aligned row can still use the spatial statistics shader.
+pub(super) fn spatial_shape(shape: &[usize]) -> Option<Vec<usize>> {
+    let result = match shape {
+        &[n, c, t, h, w] => vec![n, c, t.checked_mul(h)?, w],
+        [_, _, _] | [_, _, _, _] => shape.to_vec(),
+        _ => return None,
+    };
+    crate::bhwc(&result)?;
+    Some(result)
+}
+
 pub(super) fn lower(
     graph: &Graph,
     node: &Node,
@@ -50,7 +62,7 @@ pub(super) fn lower(
     };
     let version = graph.effective_opset(node).unwrap_or(0);
     let first = logical_shape(graph, *input)?;
-    let rank = first.len();
+
     let channels = first[1];
     if logical_shape(graph, *output)? != first
         || logical_shape(graph, *gain)? != [channels]
@@ -61,6 +73,15 @@ pub(super) fn lower(
             "channel normalization requires matching output and per-channel scale and bias",
         ));
     }
+    let first = spatial_shape(&first)
+        .ok_or_else(|| unsupported(node, "spatial normalization extent exceeds GPU limits"))?;
+    let original = x.shape();
+    let view = builder.reshape(
+        x,
+        crate::bhwc(&first).ok_or_else(|| unsupported(node, "invalid normalization layout"))?,
+    )?;
+    let x = &view;
+    let rank = first.len();
     // The wire format right-aligns logical axes. Keep N and C,
     // reducing every axis after C (including the last lane).
     let channel_axis = 4 - rank + 1;
@@ -102,7 +123,7 @@ pub(super) fn lower(
                 bias,
                 fused.as_ref().map(|a| a.alpha),
             )?;
-            return Ok((value, fused));
+            return Ok((builder.reshape(&value, original)?, fused));
         }
         let (centered, std, _) =
             centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
@@ -115,7 +136,8 @@ pub(super) fn lower(
     let scale = builder.reshape(scale, affine)?;
     let bias = builder.reshape(bias, affine)?;
     let scaled = builder.binary(Binary::Mul, &normed, &scale)?;
-    Ok((builder.binary(Binary::Add, &scaled, &bias)?, None))
+    let affine = builder.binary(Binary::Add, &scaled, &bias)?;
+    Ok((builder.reshape(&affine, original)?, None))
 }
 
 // Match RegionProgram::normalize_rows, including rounding the inverse
@@ -329,6 +351,10 @@ fn metal_spatial_group_matches_unfused_rounding() -> anyhow::Result<()> {
             };
             let reference = run(&[batch, 4, h * w])?;
             let y = run(&[batch, 4, h, w])?;
+            if h % 2 == 0 {
+                assert_eq!(run(&[batch, 4, 2, h / 2, w])?, y);
+            }
+            assert_eq!(run(&[batch, 4, 1, h, w])?, y);
             for (i, (actual, expected)) in y.iter().zip(reference).enumerate() {
                 assert!(actual.is_finite());
                 assert_eq!(

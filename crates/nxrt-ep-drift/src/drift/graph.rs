@@ -382,8 +382,11 @@ fn graph_channel_norm(graph: &Graph, node: &Node, version: u64) -> Option<f32> {
     let spec = crate::layer_normalization::Spec::channel(node, graph, version)?;
     let x = graph.value(node.inputs()[0]?);
     let shape = x.tensor_shape()?;
-    if x.dtype() != DataType::Float32 || !(3..=4).contains(&shape.len()) {
+    if x.dtype() != DataType::Float32 || !(3..=5).contains(&shape.len()) {
         return None;
+    }
+    if shape.len() == 5 {
+        group::spatial_shape(&logical_shape(graph, node.inputs()[0]?).ok()?)?;
     }
     Some(spec.epsilon_value())
 }
@@ -13704,7 +13707,7 @@ fn constant_f32_vec(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<f32>>
 fn resize_axes(node: &Node, version: u64, rank: usize) -> Option<Vec<usize>> {
     match node.attr("axes") {
         None => Some((0..rank).collect()),
-        Some(attr) if version >= 18 && rank <= 4 => {
+        Some(attr) if version >= 18 => {
             let axes = attr.as_ints()?;
             if axes.is_empty() {
                 return None;
@@ -13822,6 +13825,24 @@ fn is_graph_resize(graph: &Graph, node: &Node) -> bool {
             .is_some_and(|v| v != 0)
     {
         return false;
+    }
+    if node.attr("axes").is_some()
+        && graph
+            .value(*x_id)
+            .tensor_shape()
+            .is_some_and(|s| s.len() > 4)
+    {
+        let (Ok(input), Ok(output)) = (logical_shape(graph, *x_id), logical_shape(graph, *y_id))
+        else {
+            return false;
+        };
+        // Compact singleton axes only when they need no coordinate mapping.
+        if input.len() != output.len()
+            || retained_axes(&output).len() > 4
+            || input.iter().zip(&output).any(|(&x, &y)| y == 1 && x != 1)
+        {
+            return false;
+        }
     }
     let has_scales = node.inputs().get(2).copied().flatten().is_some();
     let has_sizes = node.inputs().get(3).copied().flatten().is_some();
@@ -20956,12 +20977,12 @@ fn metal_doubled_resize_checks_halos_and_fallback() -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-fn grouped_resize_graph() -> Graph {
+fn grouped_resize_graph(input: &[usize], output: &[usize]) -> Graph {
     use nxrt_ir::{Attribute, TensorData, static_shape};
-    let mut g = group_graph(DataType::Float32, &[2, 4, 1, 3], 1e-5);
+    let mut g = group_graph(DataType::Float32, input, 1e-5);
     let y = g.outputs()[0];
-    let z = g.create_value(DataType::Float32, static_shape([2, 4, 1, 3]));
-    let out = g.create_value(DataType::Float32, static_shape([2, 4, 2, 9]));
+    let z = g.create_value(DataType::Float32, static_shape(input.iter().copied()));
+    let out = g.create_value(DataType::Float32, static_shape(output.iter().copied()));
     let sizes = g.create_value(DataType::Int64, static_shape([2]));
     g.set_initializer(
         sizes,
@@ -20981,9 +21002,10 @@ fn grouped_resize_graph() -> Graph {
         vec![Some(z), None, None, Some(sizes)],
         vec![out],
     );
-    resize
-        .attributes
-        .insert("axes".into(), Attribute::Ints(vec![-1, 2]));
+    resize.attributes.insert(
+        "axes".into(),
+        Attribute::Ints(vec![-1, input.len() as i64 - 2]),
+    );
     g.insert_node(resize);
     g.set_outputs(vec![out]);
     g
@@ -21089,7 +21111,19 @@ fn metal_linear_resize_graph_interpolates_both_axes() -> anyhow::Result<()> {
 #[test]
 fn grouped_resize_checks_precision_and_axis_order() {
     use nxrt_ir::Attribute;
-    let mut g = grouped_resize_graph();
+    let mut g = grouped_resize_graph(&[2, 4, 1, 3], &[2, 4, 2, 9]);
+    assert!(admits_source(&grouped_resize_graph(
+        &[2, 4, 1, 1, 3],
+        &[2, 4, 1, 2, 9]
+    )));
+    assert!(!admits_source(&grouped_resize_graph(
+        &[2, 4, 2, 1, 3],
+        &[2, 4, 2, 2, 9]
+    )));
+    assert!(!admits_source(&grouped_resize_graph(
+        &[1, 4, 2, 1, 3],
+        &[1, 4, 1, 2, 9]
+    )));
     assert!(admits_source(&g));
     let resize = g.value(g.outputs()[0]).producer().unwrap();
     assert_eq!(resize_axes(g.node(resize), 29, 4), Some(vec![3, 2]));
@@ -21098,7 +21132,7 @@ fn grouped_resize_checks_precision_and_axis_order() {
         .attributes_mut()
         .insert("axes".into(), Attribute::Ints(vec![2, -2]));
     assert!(!admits_source(&g));
-    let mut g = grouped_resize_graph();
+    let mut g = grouped_resize_graph(&[2, 4, 1, 3], &[2, 4, 2, 9]);
     let norm = g
         .nodes()
         .values()
@@ -21120,7 +21154,15 @@ fn metal_grouped_resize_preserves_batches_and_affine_channels() -> anyhow::Resul
     let data = (0..24).map(|i| i as f32 - 12.).collect::<Vec<_>>();
     let gain = [1., -0.5, 2., 0.25];
     let bias = [0., 1., -1., 0.25];
-    let out = run_static_metal(&grouped_resize_graph(), &[&data, &gain, &bias])?;
+    let out = run_static_metal(
+        &grouped_resize_graph(&[2, 4, 1, 3], &[2, 4, 2, 9]),
+        &[&data, &gain, &bias],
+    )?;
+    let clip = run_static_metal(
+        &grouped_resize_graph(&[2, 4, 1, 1, 3], &[2, 4, 1, 2, 9]),
+        &[&data, &gain, &bias],
+    )?;
+    assert_eq!(clip, out);
     assert_eq!(out.len(), 144);
     for (i, &actual) in out.iter().enumerate() {
         let channel = i / 18 % 4;
@@ -21137,7 +21179,7 @@ fn metal_grouped_resize_preserves_batches_and_affine_channels() -> anyhow::Resul
 
 #[test]
 fn grouped_channel_layouts_are_admitted() {
-    for shape in [&[2, 4, 8][..], &[2, 4, 2, 4]] {
+    for shape in [&[2, 4, 8][..], &[2, 4, 2, 4], &[2, 4, 2, 2, 2]] {
         assert!(admits_source(&group_graph(DataType::Float32, shape, 0.25)));
     }
 }
@@ -21159,7 +21201,7 @@ fn metal_group_affine_uses_centered_statistics_per_batch_and_group() -> anyhow::
             expected.extend([normalized * gain[channel] + bias[channel]; 8]);
         }
     }
-    for shape in [&[2, 4, 8][..], &[2, 4, 2, 4]] {
+    for shape in [&[2, 4, 8][..], &[2, 4, 2, 4], &[2, 4, 2, 2, 2]] {
         let actual = run_static_metal(
             &group_graph(DataType::Float32, shape, 0.25),
             &[&data, &gain, &bias],
