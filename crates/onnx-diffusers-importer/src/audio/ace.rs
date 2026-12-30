@@ -105,12 +105,14 @@ pub(crate) fn velocity(
     );
     let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
     let b = Bindings::new(&c, &inspected)?;
-    let norm = |name: &str, n| -> Result<_> {
-        Ok(RmsNorm::new(
-            b.parameter(format!("{name}.weight"), &[n])?,
-            c.rms_norm_eps,
-            b.dtype,
-        )?)
+    let shared = LayerBindings {
+        b: &b,
+        d,
+        ff,
+        head,
+        kv_heads,
+        eps: c.rms_norm_eps,
+        bias: c.attention_bias,
     };
     let branch = |name: &str| -> Result<_> {
         Ok(TimeBranch {
@@ -131,38 +133,15 @@ pub(crate) fn velocity(
     let blocks = (0..c.num_hidden_layers)
         .map(|i| {
             let n = format!("layers.{i}");
-            let attention = |key: &str| -> Result<_> {
-                let prefix = format!("{n}.{key}");
-                let linear = |suffix: &str, out| {
-                    b.linear(&format!("{prefix}.{suffix}"), d, out, c.attention_bias)
-                };
-                Ok(GroupedAttention {
-                    projection: PromptAttention {
-                        query: linear("to_q", d)?,
-                        key: linear("to_k", kv_heads * head)?,
-                        value: linear("to_v", kv_heads * head)?,
-                        output: linear("to_out.0", d)?,
-                    },
-                    norms: [
-                        norm(&format!("{prefix}.norm_q"), head)?,
-                        norm(&format!("{prefix}.norm_k"), head)?,
-                    ],
-                })
-            };
-            let up = |key: &str| b.linear(&format!("{n}.mlp.{key}_proj"), d, ff, false);
             Ok(DualTimeBlock {
                 norms: [
-                    norm(&format!("{n}.self_attn_norm"), d)?,
-                    norm(&format!("{n}.cross_attn_norm"), d)?,
-                    norm(&format!("{n}.mlp_norm"), d)?,
+                    shared.norm(&format!("{n}.self_attn_norm"), d)?,
+                    shared.norm(&format!("{n}.cross_attn_norm"), d)?,
+                    shared.norm(&format!("{n}.mlp_norm"), d)?,
                 ],
-                attention: attention("self_attn")?,
-                cross: attention("cross_attn")?,
-                mlp: GatedMlp::new(
-                    ProjectionPair::separate(up("gate")?, up("up")?)?,
-                    b.linear(&format!("{n}.mlp.down_proj"), ff, d, false)?,
-                    Activation::Silu,
-                )?,
+                attention: shared.attention(&format!("{n}.self_attn"))?,
+                cross: shared.attention(&format!("{n}.cross_attn"))?,
+                mlp: shared.mlp(&n)?,
                 modulation: b.parameter(format!("{n}.scale_shift_table"), &[1, 6, d])?,
                 windowed: c.layer_types.as_ref().map_or(i % 2 == 0, |layers| {
                     matches!(layers[i], Layer::SlidingAttention)
@@ -202,3 +181,56 @@ pub(crate) fn velocity(
     let turbo = c.is_turbo == Some(true) || c.model_version.as_deref() == Some("turbo");
     Ok((b.finish(graph, inspected, admission)?, turbo))
 }
+
+struct LayerBindings<'a, 'b, C> {
+    b: &'a Bindings<'b, C>,
+    d: usize,
+    ff: usize,
+    head: usize,
+    kv_heads: usize,
+    eps: f32,
+    bias: bool,
+}
+impl<C: SourceProfile> LayerBindings<'_, '_, C> {
+    fn norm(&self, name: &str, n: usize) -> Result<RmsNorm> {
+        Ok(RmsNorm::new(
+            self.b.parameter(format!("{name}.weight"), &[n])?,
+            self.eps,
+            self.b.dtype,
+        )?)
+    }
+    fn attention(&self, name: &str) -> Result<GroupedAttention> {
+        let linear = |key: &str, out| {
+            self.b
+                .linear(&format!("{name}.{key}"), self.d, out, self.bias)
+        };
+        let kv = self.kv_heads * self.head;
+        Ok(GroupedAttention {
+            projection: PromptAttention {
+                query: linear("to_q", self.d)?,
+                key: linear("to_k", kv)?,
+                value: linear("to_v", kv)?,
+                output: linear("to_out.0", self.d)?,
+            },
+            norms: [
+                self.norm(&format!("{name}.norm_q"), self.head)?,
+                self.norm(&format!("{name}.norm_k"), self.head)?,
+            ],
+        })
+    }
+    fn mlp(&self, name: &str) -> Result<GatedMlp> {
+        let up = |key: &str| {
+            self.b
+                .linear(&format!("{name}.mlp.{key}_proj"), self.d, self.ff, false)
+        };
+        Ok(GatedMlp::new(
+            ProjectionPair::separate(up("gate")?, up("up")?)?,
+            self.b
+                .linear(&format!("{name}.mlp.down_proj"), self.ff, self.d, false)?,
+            Activation::Silu,
+        )?)
+    }
+}
+
+mod condition;
+pub(crate) use condition::conditions;

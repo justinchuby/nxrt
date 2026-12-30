@@ -11,6 +11,31 @@ pub fn import_conditioned_ace_step(
     limits: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
 ) -> Result<ModelArtifact<WeightStore>> {
+    sample_ace(root, count, config, weights, limits, admission, false)
+}
+
+/// Build the conditioning towers and waveform workflow for a single unpadded
+/// caption and lyric sequence. Use the checkpoint silence bank for timbre.
+pub fn import_ace_step_from_embeddings(
+    root: &Path,
+    count: usize,
+    config: Limits,
+    weights: WeightLimits,
+    limits: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<ModelArtifact<WeightStore>> {
+    sample_ace(root, count, config, weights, limits, admission, true)
+}
+
+fn sample_ace(
+    root: &Path,
+    count: usize,
+    config: Limits,
+    weights: WeightLimits,
+    limits: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    embeddings: bool,
+) -> Result<ModelArtifact<WeightStore>> {
     ensure!(
         (1..=10000).contains(&count),
         "expected 1 to 10000 flow steps, got {count}"
@@ -36,8 +61,13 @@ pub fn import_conditioned_ace_step(
     );
     let transformer = Stage::learned("transformer", dit)?;
     let ports = transformer.ports()?;
-    let decoder =
-        crate::audio::oobleck::decode(&root.join("vae"), config, weights, limits, admission)?;
+    let decoder = crate::audio::oobleck::decode(
+        &root.join("vae"),
+        config,
+        weights,
+        limits,
+        admission.clone(),
+    )?;
     let width = decoder.latent_channels;
     let mut state = ports.inputs["sample"].clone();
     ensure!(
@@ -46,10 +76,58 @@ pub fn import_conditioned_ace_step(
     );
     state.shape[0] = TensorDimension::Fixed(1);
     let mut wf = WorkflowBuilder::new().application_input("initial_noise", "noise", state.clone());
-    for name in ["context_latents", "encoder_hidden_states"] {
-        let mut port = ports.inputs[name].clone();
-        port.shape[0] = TensorDimension::Fixed(1);
-        wf = wf.application_input(name, name, port);
+    let mut prefix = vec![];
+    if embeddings {
+        let hop = decoder.ratios.iter().product::<usize>();
+        let reference = decoder
+            .sample_rate
+            .checked_mul(30)
+            .context("30-second reference length overflow")?
+            .div_ceil(hop);
+        let encoder = Stage::learned(
+            "condition_encoder",
+            crate::audio::ace::conditions(
+                &root.join("condition_encoder"),
+                config,
+                weights,
+                limits,
+                admission,
+                reference,
+            )?,
+        )?;
+        let ep = encoder.ports()?;
+        for name in ["context_latents", "encoder_hidden_states"] {
+            ensure!(
+                ep.outputs[name].shape[2] == ports.inputs[name].shape[2],
+                "condition_encoder width for {name} must match the transformer"
+            );
+        }
+        ensure!(
+            ep.inputs["noise"].shape[2] == state.shape[2],
+            "timbre width must match the audio latent channels"
+        );
+        for name in ["text_hidden_states", "lyric_hidden_states"] {
+            wf = wf.application_input(name, name, ep.inputs[name].clone());
+        }
+        wf = wf.step(invoke(
+            "condition_encoder",
+            [
+                ("noise", "initial_noise"),
+                ("text_hidden_states", "text_hidden_states"),
+                ("lyric_hidden_states", "lyric_hidden_states"),
+            ],
+            [
+                ("context_latents", "context_latents"),
+                ("encoder_hidden_states", "encoder_hidden_states"),
+            ],
+        ));
+        prefix.push(encoder);
+    } else {
+        for name in ["context_latents", "encoder_hidden_states"] {
+            let mut port = ports.inputs[name].clone();
+            port.shape[0] = TensorDimension::Fixed(1);
+            wf = wf.application_input(name, name, port);
+        }
     }
     let wf = scheduled(wf, count, &grid, None, None, "sampling_grid")?;
     let shape = LatentShape::Packed {
@@ -66,14 +144,14 @@ pub fn import_conditioned_ace_step(
     let (wf, model) = register_stages(
         wf,
         transformer,
-        [
+        prefix.into_iter().chain([
             Stage::policy("sampling_grid", grid.build(limits, None)?),
             Stage::policy("prepare", shape.prepare(limits, false, f)?),
             Stage::policy("solver", shape.solver(limits, f)?),
             Stage::policy("layout", layout.finish()?),
             Stage::learned("vae", decoder.component)?,
             peak_normalization(limits, decoder.channels)?,
-        ],
+        ]),
     )?;
     let predict = invoke(
         "transformer",

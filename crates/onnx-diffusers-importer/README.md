@@ -1013,6 +1013,15 @@ waveform to a peak of −1 dBFS. Read `audio` or use `encode_audio_output`
 for WAV. Text and condition encoding remain external. Only the distilled
 Turbo profile is accepted.
 
+Use `import_ace_step_from_embeddings` to run the condition encoder once
+before sampling in the same workflow. Keep `noise` and optional `steps`.
+Replace both context and encoder inputs with `text_hidden_states` (caption
+encoder output) and `lyric_hidden_states` (lyric token embeddings). Each
+is FP32 [1, tokens, text width] with independent unpadded token counts.
+For text-to-music generation the first 30 seconds of the learned silence
+bank supply the timbre reference. The source repeats as needed to match
+the noise length. Tokenization and the text encoder remain external.
+
 ### ACE-Step latent velocity
 
 Use `import_ace_step` on the ACE-Step transformer directory and call
