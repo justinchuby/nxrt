@@ -669,6 +669,8 @@ pub struct Plan {
     /// General static-shape compiled fast-path state (see [`CompiledConfig::general`]).
     pub general: CompiledSubgraph,
     /// Cold internal array schedule; never an ORT boundary or a second executor.
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) proof: Option<Box<crate::fusion::ExecutionProof>>,
     pub(crate) regional: Option<crate::regional::Schedule>,
     /// Set if the custom Metal TopK kernel fails at evaluation time so recovery rebuilds with argsort.
     pub fast_topk_disabled: bool,
@@ -1089,6 +1091,8 @@ impl Plan {
             compiled: CompiledSubgraph::new(CompiledConfig::decode()),
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
+            #[cfg(feature = "fusion-ablation")]
+            proof: None,
             regional: None,
             fast_topk_disabled: false,
             graph_output_ctx_indices: HashSet::new(),
@@ -1577,7 +1581,11 @@ impl<'a> TranslationContext<'a> {
     /// `kernel` is the MLX kernel name (e.g. `"mlx_fast_sdpa"`). Cheap no-op when tracing is off.
     #[inline]
     pub fn mark_fast(&mut self, kernel: &'static str) {
-        if self.trace_enabled {
+        #[cfg(feature = "fusion-ablation")]
+        let observe = self.plan.proof.is_some();
+        #[cfg(not(feature = "fusion-ablation"))]
+        let observe = false;
+        if self.trace_enabled || observe {
             self.path_mark = Some(crate::trace::PathMark::Fast(kernel));
         }
     }
@@ -4251,6 +4259,22 @@ impl<'a> TranslationContext<'a> {
 
     /// Translate every node, cast+collect boundary outputs, one `mlx_eval`, copy each output back
     /// across the ORT boundary. Faithful port of `ExecuteEager`.
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) fn record_dispatch(&mut self, rule: nxrt_optimizer::ablation::Fusion) {
+        if let Some(proof) = &mut self.plan.proof
+            && let Some(crate::trace::PathMark::Fast(kernel)) = &self.path_mark
+        {
+            proof.dispatch(rule, kernel);
+        }
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) fn record_capture(&mut self, range: std::ops::Range<usize>) {
+        if let Some(proof) = &mut self.plan.proof {
+            proof.applied(range);
+        }
+    }
+
     pub fn execute(&mut self) -> Result<(), MlxError> {
         let result = self.execute_once(true);
         if result.is_err()
@@ -4279,6 +4303,10 @@ impl<'a> TranslationContext<'a> {
     }
 
     fn execute_once(&mut self, allow_regional: bool) -> Result<(), MlxError> {
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(proof) = &mut self.plan.proof {
+            proof.route("eager");
+        }
         let nodes = std::mem::take(&mut self.plan.nodes);
         // Detach the schedule while its independent templates may trace. No
         // callback reaches this ParentPlan or borrows this TranslationContext.

@@ -186,15 +186,35 @@ pub(crate) unsafe fn compile(
         for index in 0..count {
             let graph = *graphs.add(index);
             let fused_node = *fused_nodes.add(index);
+            #[cfg(feature = "fusion-ablation")]
+            let stage = options.ablation.staged();
             match plan_builder::build_plan(
                 #[cfg(feature = "fusion-ablation")]
-                &options.ablation,
+                &stage,
                 api,
                 graph,
                 fused_node,
                 host.has_immutable_source_api(),
             ) {
-                Ok(bundle) => bundles.push(bundle),
+                Ok(bundle) => {
+                    #[cfg(feature = "fusion-ablation")]
+                    let bundle = {
+                        let mut bundle = bundle;
+                        if stage.observing() {
+                            let candidate = bundle.plan.regional.is_some();
+                            if !stage.allows(&crate::fusion::Rules::MlxRegional) {
+                                bundle.plan.regional = None;
+                            }
+                            bundle.plan.proof = Some(Box::new(crate::fusion::ExecutionProof::new(
+                                &options.ablation,
+                                stage,
+                                candidate,
+                            )));
+                        }
+                        bundle
+                    };
+                    bundles.push(bundle)
+                }
                 Err(message) => {
                     options.shadow.mark_ineligible();
                     let message = CString::new(message)
@@ -530,7 +550,16 @@ unsafe fn compute_impl(
             })
         }));
         let error = match outcome {
-            Ok(Ok(())) => return ptr::null_mut(),
+            Ok(Ok(())) => {
+                #[cfg(feature = "fusion-ablation")]
+                {
+                    let mut plan = info.plan.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(proof) = plan.proof.take() {
+                        proof.commit(&plan.nodes);
+                    }
+                }
+                return ptr::null_mut();
+            }
             Ok(Err(error)) => error,
             Err(payload) => format!(
                 "MLX Compute panicked: {}",
@@ -681,7 +710,13 @@ unsafe fn compute_body(
         if let Some(write) = &plan.row_write {
             // The Native Host context retains every loan through Compute.
             match write.publish(info.ort_api, kctx, resources) {
-                Ok(true) => return ptr::null_mut(),
+                Ok(true) => {
+                    #[cfg(feature = "fusion-ablation")]
+                    if let Some(proof) = &mut plan.proof {
+                        proof.route("row-write");
+                    }
+                    return ptr::null_mut();
+                }
                 Ok(false) => {}
                 Err(error) => return ep_fail_status(api, error),
             }
@@ -709,6 +744,10 @@ unsafe fn compute_body(
                 Some(&info.shadow),
             ) {
                 Ok(true) => {
+                    #[cfg(feature = "fusion-ablation")]
+                    if let Some(proof) = &mut plan.proof {
+                        proof.route("decode");
+                    }
                     tr.record_compute_path(
                         crate::trace::ComputePath::Decode,
                         cache_state(pre_valid),
@@ -736,6 +775,10 @@ unsafe fn compute_body(
                     let key = seq_len
                         .map(|length| format!("S{length}"))
                         .unwrap_or_default();
+                    #[cfg(feature = "fusion-ablation")]
+                    if let Some(proof) = &mut plan.proof {
+                        proof.route("prefill");
+                    }
                     tr.record_compute_path(
                         crate::trace::ComputePath::Prefill,
                         cache_state(pre_valid),
@@ -773,6 +816,10 @@ unsafe fn compute_body(
                     } else {
                         String::new()
                     };
+                    #[cfg(feature = "fusion-ablation")]
+                    if let Some(proof) = &mut plan.proof {
+                        proof.route("general");
+                    }
                     tr.record_compute_path(
                         crate::trace::ComputePath::General,
                         cache_state(pre_valid),

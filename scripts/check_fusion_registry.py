@@ -61,7 +61,7 @@ def audit():
         for path in (ep / "src").rglob("*.rs"):
             text = path.read_text()
             contents.append(text)
-            if owner == "drift" and path == ep / "src/drift/graph.rs":
+            if owner == "drift" and path.name in {"graph.rs", "plan.rs", "emission.rs"}:
                 if re.search(r"\bskipped_views\s*\.\s*(?:insert|remove|extend|clear|retain)\b", text):
                     errors.append(f"{path}: only Selection may change node ownership")
                 if re.search(r"\.ablation\s*\.\s*select\s*\(", text):
@@ -115,7 +115,7 @@ def audit():
     return catalogs
 
 
-def smoke(binary, registry):
+def smoke(binary, registry, mlx_library=None):
     # Only adapters compiled into the default diagnostic binary are available.
     for ep in ("cpu", "qnn"):
         listing = subprocess.check_output([binary, "ablate", "--ep", ep, "--list"], text=True)
@@ -166,6 +166,22 @@ def smoke(binary, registry):
         if len(rows) != 2 or rows[1]["status"] != "verified" or rows[0]["plan"] == rows[1]["plan"]:
             raise SystemExit(result)
         print("Verified CPU Swish selection, fallback plan and parity")
+        if mlx_library:
+            # Importing before Compute misses lazy specialization and handler decisions.
+            mlx = [*cmd, "--ep", "mlx", "--library", mlx_library]
+            mlx[mlx.index("Activation")] = "shared/Activation"
+            result = subprocess.check_output([*mlx, "--exact"], text=True)
+            active, control = map(json.loads, result.splitlines())
+            if (control["status"] != "verified"
+                    or not all(any("path/" in item for item in row["plan"])
+                               for row in (active, control))):
+                raise SystemExit(result)
+            mlx[mlx.index("shared/Activation")] = "mlx/MlxRegional"
+            probe = subprocess.run([*mlx, "--exact"], capture_output=True, text=True)
+            inactive = json.loads(probe.stdout.splitlines()[-1])
+            if not probe.returncode or inactive["status"] != "unverified" or "speedup" in inactive:
+                raise SystemExit("A pure Swish graph cannot verify partial MLX capture")
+            print("Verified MLX execution evidence and inactive regional control")
         cmd[cmd.index("Activation")] = "CpuStorageAttentionFusion"
         negative = subprocess.run(cmd, capture_output=True, text=True, check=False)
         outcome = json.loads(negative.stdout.splitlines()[-1])
@@ -176,7 +192,10 @@ def smoke(binary, registry):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench")
+    parser.add_argument("--mlx-library", help="trusted MLX plugin built with fusion-ablation")
     args = parser.parse_args()
+    if args.mlx_library and not args.bench:
+        parser.error("--mlx-library requires --bench")
     registry = audit()
     if args.bench:
-        smoke(args.bench, registry)
+        smoke(args.bench, registry, args.mlx_library)

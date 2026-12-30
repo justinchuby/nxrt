@@ -309,12 +309,18 @@ fn cdist_op(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<(), MlxErro
 
 fn matmul_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     if super::lut4::execute(ctx, n)? {
+        #[cfg(feature = "fusion-ablation")]
+        ctx.record_dispatch(crate::fusion::Rules::MlxLut4);
         return Ok(());
     }
     if super::packed::execute(ctx, n)? {
+        #[cfg(feature = "fusion-ablation")]
+        ctx.record_dispatch(crate::fusion::packed_rule(n));
         return Ok(());
     }
     if super::qdq::execute(ctx, n)? {
+        #[cfg(feature = "fusion-ablation")]
+        ctx.record_dispatch(crate::fusion::Rules::MlxQdq);
         return Ok(());
     }
     let a = ctx.resolve(&n.inputs[0])?;
@@ -422,9 +428,13 @@ pub(super) fn grouped_matmul_op(
 ) -> Result<(), MlxError> {
     let trans_b = n.ints.get("transB").copied().unwrap_or(0) != 0;
     if super::packed::execute(ctx, n)? {
+        #[cfg(feature = "fusion-ablation")]
+        ctx.record_dispatch(crate::fusion::packed_rule(n));
         return Ok(());
     }
     if super::qdq::execute(ctx, n)? {
+        #[cfg(feature = "fusion-ablation")]
+        ctx.record_dispatch(crate::fusion::Rules::MlxQdq);
         return Ok(());
     }
     let x = ctx.resolve(&n.inputs[0])?;
@@ -601,9 +611,13 @@ fn gemm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         return integer_gemm_op(ctx, n);
     }
     if super::packed::execute(ctx, n)? {
+        #[cfg(feature = "fusion-ablation")]
+        ctx.record_dispatch(crate::fusion::packed_rule(n));
         return Ok(());
     }
     if super::qdq::execute(ctx, n)? {
+        #[cfg(feature = "fusion-ablation")]
+        ctx.record_dispatch(crate::fusion::Rules::MlxQdq);
         return Ok(());
     }
     let mut a = ctx.resolve(&n.inputs[0])?;

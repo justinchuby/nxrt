@@ -921,6 +921,12 @@ fn recognize_scoped(
     enabled: bool,
     boundaries: &std::collections::HashSet<String>,
 ) -> Result<(), MlxError> {
+    // Both the optional match and mandatory grouped proof terminate at
+    // DequantizePacked. Avoid building producer and routing indexes for
+    // ordinary dense partitions. A disabled policy still checks packed roots.
+    if !nodes.iter().any(|node| node.op_type == "DequantizePacked") {
+        return Ok(());
+    }
     let (found, required) = {
         let producers = nodes
             .iter()
@@ -946,17 +952,8 @@ fn recognize_scoped(
     let found: Vec<_> = found
         .into_iter()
         .zip(nodes.iter())
-        .map(|(w, node)| {
-            w.filter(|_| {
-                use crate::fusion::Rules as Fusion;
-                !enabled
-                    || ablation.select(match node.op_type.as_str() {
-                        "GroupedMatMul" => Fusion::MlxPackedGrouped,
-                        "Conv" => Fusion::MlxPackedConv,
-                        "Gather" => Fusion::MlxPackedGather,
-                        _ => Fusion::MlxPackedMatMul,
-                    })
-            })
+        .map(|(weight, node)| {
+            weight.filter(|_| !enabled || ablation.propose(crate::fusion::packed_rule(node)))
         })
         .collect();
     // Validate the complete plan before installing any certificates. A changed

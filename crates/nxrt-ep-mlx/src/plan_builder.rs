@@ -59,10 +59,16 @@ pub(crate) unsafe fn build_plan(
     let sidecars = unsafe { GraphSidecars::capture(api, graph, &snapshot, &context_initializers)? };
     let ctx_input_names = boundary_names(&ctx_inputs, &snapshot);
     let ctx_output_names = boundary_names(&ctx_outputs, &snapshot);
-    let lower = |api: &ort::OrtApi, graph: &OrtGraphSnapshot, bindings: &GraphSidecars| {
+    // Optimizing a partition may fail even after a successful rewrite.
+    // Retry from the original representation with a fresh report.
+    let lower = |#[cfg(feature = "fusion-ablation")]
+                 policy: &nxrt_optimizer::ablation::Ablation,
+                 api: &ort::OrtApi,
+                 graph: &OrtGraphSnapshot,
+                 bindings: &GraphSidecars| {
         build_graph(
             #[cfg(feature = "fusion-ablation")]
-            ablation,
+            policy,
             api,
             graph,
             bindings,
@@ -74,38 +80,49 @@ pub(crate) unsafe fn build_plan(
             immutable_sources,
         )
     };
+    let select = |api: &ort::OrtApi, graph: &OrtGraphSnapshot, bindings: &GraphSidecars| {
+        #[cfg(feature = "fusion-ablation")]
+        let candidate = ablation.staged();
+        if let Some(nodes) = optimize::partition(
+            #[cfg(feature = "fusion-ablation")]
+            &candidate,
+            api,
+            graph,
+            bindings,
+            |api, graph, bindings| {
+                lower(
+                    #[cfg(feature = "fusion-ablation")]
+                    &candidate,
+                    api,
+                    graph,
+                    bindings,
+                )
+            },
+        ) {
+            #[cfg(feature = "fusion-ablation")]
+            ablation.publish(candidate);
+            Ok(nodes)
+        } else {
+            lower(
+                #[cfg(feature = "fusion-ablation")]
+                ablation,
+                api,
+                graph,
+                bindings,
+            )
+        }
+    };
     let legacy = snapshot
         .nodes
         .keys()
         .any(|&id| below_current_opset(&snapshot, id));
     let nodes = if legacy {
         optimize::current(api, &snapshot, &sidecars, |api, graph, bindings, _| {
-            match optimize::partition(
-                #[cfg(feature = "fusion-ablation")]
-                ablation,
-                api,
-                graph,
-                bindings,
-                lower,
-            ) {
-                Some(nodes) => Ok(nodes),
-                None => lower(api, graph, bindings),
-            }
+            select(api, graph, bindings)
         })?
     } else {
-        match optimize::partition(
-            #[cfg(feature = "fusion-ablation")]
-            ablation,
-            api,
-            &snapshot,
-            &sidecars,
-            lower,
-        ) {
-            Some(nodes) => nodes,
-            None => lower(api, &snapshot, &sidecars)?,
-        }
+        select(api, &snapshot, &sidecars)?
     };
-
     let has_control_flow = any_control_flow(&nodes);
     let has_compile_barrier = has_compile_barrier(&nodes);
     let mut plan = Plan::new(nodes);
@@ -147,12 +164,6 @@ pub(crate) unsafe fn build_plan(
     {
         plan.regional = crate::regional::Schedule::build(&plan.nodes);
     }
-    #[cfg(feature = "fusion-ablation")]
-    ablation.compiled_partition(
-        plan.nodes
-            .iter()
-            .map(|n| format!("{}::{}", n.domain, n.op_type)),
-    );
     Ok(CompiledPlanBundle {
         plan,
         ctx_input_names,
@@ -689,9 +700,6 @@ fn build_graph(
     #[cfg(feature = "fusion-ablation")]
     if ablation.enter(crate::fusion::Rules::MlxQdq) {
         crate::ops::qdq::recognize(&mut nodes, &dtypes);
-        if nodes.iter().any(|n| n.qdq.is_some()) {
-            ablation.changed(crate::fusion::Rules::MlxQdq)
-        }
     }
     #[cfg(not(feature = "fusion-ablation"))]
     crate::ops::qdq::recognize(&mut nodes, &dtypes);
@@ -704,9 +712,6 @@ fn build_graph(
     #[cfg(feature = "fusion-ablation")]
     if ablation.enter(crate::fusion::Rules::MlxLut4) {
         crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
-        if nodes.iter().any(|n| n.lut4.is_some()) {
-            ablation.changed(crate::fusion::Rules::MlxLut4)
-        }
     }
     #[cfg(not(feature = "fusion-ablation"))]
     crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
