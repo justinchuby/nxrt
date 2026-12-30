@@ -435,6 +435,18 @@ impl<C> ManagedAppendChunk<C> {
         self.staged.rows()
     }
 
+    /// Maximum publishable prefix, which can be shorter than the physical width.
+    pub fn valid_rows(&self) -> usize {
+        self.staged.valid_rows()
+    }
+
+    /// Exclude trailing padding from every publication path. The same valid
+    /// prefix must apply to all slots and lanes. Inspection still sees all rows.
+    pub fn limit_valid_rows(mut self, valid: usize) -> Result<Self> {
+        self.staged = self.staged.limit_valid_rows(valid)?;
+        Ok(self)
+    }
+
     pub fn cancellation(&self) -> WriteCancellation {
         self.staged.cancellation()
     }
