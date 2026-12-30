@@ -213,3 +213,74 @@ fn low_precision_audio_keeps_float_request_ports() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ace_waveform_reloads_one_workflow_for_multiple_lengths_and_steps() -> Result<()> {
+    let dir = checkpoint("F32");
+    let root = dir.path();
+    let file = "transformer/config.json";
+    let mut cfg: serde_json::Value = serde_json::from_slice(&fs::read(root.join(file))?)?;
+    let scheduler = json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1,"shift":1.0,"use_dynamic_shifting":false});
+    write(root, "scheduler/scheduler_config.json", scheduler.clone());
+    oobleck(&root.join("vae"), "F32", true, 4);
+    let build = || {
+        import_conditioned_ace_step(
+            root,
+            2,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    assert!(build().is_err());
+    cfg["is_turbo"] = json!(true);
+    write(root, file, cfg);
+    let mut engine = package(root, build()?)?;
+    let mut previous = None;
+    for (n, steps) in [(8usize, None), (9, Some(3i64)), (8, Some(1)), (8, Some(2))] {
+        let mut req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(&values(n * 4), &[1, n as i64, 4])?,
+                )
+                .with_input(
+                    "context_latents",
+                    Tensor::from_slice_f32(&values(n * 8), &[1, n as i64, 8])?,
+                )
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+                );
+        if let Some(v) = steps {
+            req = req.with_input("steps", Tensor::from_slice_i64(&[v], &[])?);
+        }
+        let out = engine.run_pipeline_outputs(req)?;
+        let calls = engine.component_invocations();
+        for id in ["sampling_grid", "layout", "vae", "normalize"] {
+            assert_eq!(calls[id], 1, "{id}");
+        }
+        for id in ["prepare", "transformer", "solver"] {
+            assert_eq!(calls[id], steps.unwrap_or(2) as u64, "{id}");
+        }
+        let audio = out.aggregate("audio").unwrap();
+        assert_eq!(audio.shape(), [1, 2, (6 * n - 2) as i64]);
+        let pcm = audio.to_vec_f32()?;
+        assert!(pcm.iter().all(|x| x.is_finite()));
+        assert!((pcm.iter().copied().map(f32::abs).fold(0., f32::max) - 0.89125094).abs() < 1e-5);
+        let wav = engine.encode_audio_output(&out, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
+        assert_eq!((wav.channels, wav.sample_rate_hz), (2, 16000));
+        match steps {
+            None => previous = Some(pcm),
+            Some(1) => assert_ne!(Some(pcm), previous),
+            Some(2) => assert_eq!(Some(pcm), previous),
+            _ => {}
+        }
+    }
+    let mut invalid = scheduler;
+    invalid["shift"] = json!(3.);
+    write(root, "scheduler/scheduler_config.json", invalid);
+    assert!(build().is_err());
+    Ok(())
+}

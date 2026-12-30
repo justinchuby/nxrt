@@ -1166,7 +1166,6 @@ mod tests {
             .unwrap()
     }
     #[test]
-<<<<<<< HEAD
     fn discrete_midpoint_matches_diffusers_and_restarts_after_edit() {
         let limits = Limits {
             max_nodes: 256,
@@ -1283,7 +1282,6 @@ mod tests {
         assert_eq!(&rows[18..], &[0., 0., 0.]);
     }
 
->>>>>>> 46b5d1af1 (feat(diffusers): sample Stable Audio with cosine DPM-Solver++ SDE)
     #[test]
     fn edm_midpoint_matches_diffusers_across_requests() {
         use edm::{Schedule, Spacing};

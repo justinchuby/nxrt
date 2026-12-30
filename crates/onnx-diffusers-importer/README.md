@@ -990,6 +990,29 @@ attention at patch size one, with the checkpoint's own rotary frequencies.
 The graphs emit a single latent prediction. Prompt preparation, sampling
 and waveform decoding remain external.
 
+### ACE-Step Turbo conditioned audio
+
+Use `import_conditioned_ace_step` on the pipeline root with a default
+step count (8 for Turbo). Export the returned artifact and load the bundle
+through `Engine::from_dir`. Submit a single `PipelineGenerateRequest` with
+the following application inputs.
+
+| Name | Type and shape | Meaning |
+| --- | --- | --- |
+| `noise` | FP32 [1, frames, latent channels] | Initial noise |
+| `context_latents` | FP32 [1, frames, context channels] | Source latents followed by the chunk mask |
+| `encoder_hidden_states` | FP32 [1, tokens, encoder width] | Projected text, lyric and timbre conditions |
+| `steps` | Optional scalar INT64 | Override the number of Euler steps |
+
+The supplied frame axis determines the duration. Supply equal frame counts
+for noise and context. For the 48 kHz Turbo checkpoint, 750 frames
+produce 30 seconds. The metadata workflow constructs a normalized Euler
+grid with shift 3, feeds the same time to both transformer inputs, carries
+FP32 state, transposes the final latents for Oobleck and normalizes the
+waveform to a peak of −1 dBFS. Read `audio` or use `encode_audio_output`
+for WAV. Text and condition encoding remain external. Only the distilled
+Turbo profile is accepted.
+
 ### ACE-Step latent velocity
 
 Use `import_ace_step` on the ACE-Step transformer directory and call

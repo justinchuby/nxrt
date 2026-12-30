@@ -1,0 +1,132 @@
+//! Conditioned dual-time flow sampling and stereo synthesis.
+use super::*;
+
+/// Package unguided ACE-Step Turbo sampling from supplied noise, context
+/// and encoded conditions. The request sets the frame count and may override steps.
+pub fn import_conditioned_ace_step(
+    root: &Path,
+    count: usize,
+    config: Limits,
+    weights: WeightLimits,
+    limits: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<ModelArtifact<WeightStore>> {
+    ensure!(
+        (1..=10000).contains(&count),
+        "expected 1 to 10000 flow steps, got {count}"
+    );
+    // The Turbo pipeline shifts its explicit sigma grid by three.
+    let grid = Component::read(
+        root.join("scheduler"),
+        Role::Scheduler,
+        "FlowMatchEulerDiscreteScheduler".into(),
+        config,
+    )?
+    .explicit_flow(3.)?;
+    let (dit, turbo) = crate::audio::ace::velocity(
+        &root.join("transformer"),
+        config,
+        weights,
+        limits,
+        admission.clone(),
+    )?;
+    ensure!(
+        turbo,
+        "expected a guidance-distilled ACE-Step Turbo checkpoint, use import_ace_step for standalone velocity"
+    );
+    let transformer = Stage::learned("transformer", dit)?;
+    let ports = transformer.ports()?;
+    let decoder =
+        crate::audio::oobleck::decode(&root.join("vae"), config, weights, limits, admission)?;
+    let width = decoder.latent_channels;
+    let mut state = ports.inputs["sample"].clone();
+    ensure!(
+        state.shape[2] == TensorDimension::Fixed(width.try_into()?),
+        "ACE-Step sample width must match the VAE latent channels, check transformer and vae configs"
+    );
+    state.shape[0] = TensorDimension::Fixed(1);
+    let mut wf = WorkflowBuilder::new().application_input("initial_noise", "noise", state.clone());
+    for name in ["context_latents", "encoder_hidden_states"] {
+        let mut port = ports.inputs[name].clone();
+        port.shape[0] = TensorDimension::Fixed(1);
+        wf = wf.application_input(name, name, port);
+    }
+    let wf = scheduled(wf, count, &grid, None, None, "sampling_grid")?;
+    let shape = LatentShape::Packed {
+        batch: 1,
+        sequence: 1,
+        width,
+    };
+    let f = DataType::Float32;
+    let mut layout = GraphBuilder::new(limits);
+    let frames = layout.symbol("frames")?;
+    let x = layout.input("sample", f, vec![1usize.into(), frames, width.into()])?;
+    let y = layout.ops().transpose(&x, &[0, 2, 1])?;
+    layout.output("latent", &y)?;
+    let (wf, model) = register_stages(
+        wf,
+        transformer,
+        [
+            Stage::policy("sampling_grid", grid.build(limits, None)?),
+            Stage::policy("prepare", shape.prepare(limits, false, f)?),
+            Stage::policy("solver", shape.solver(limits, f)?),
+            Stage::policy("layout", layout.finish()?),
+            Stage::learned("vae", decoder.component)?,
+            peak_normalization(limits, decoder.channels)?,
+        ],
+    )?;
+    let predict = invoke(
+        "transformer",
+        [
+            ("sample", "sample"),
+            ("timestep", "time"),
+            ("timestep_r", "time"),
+            ("context_latents", "context_latents"),
+            ("encoder_hidden_states", "encoder_hidden_states"),
+        ],
+        [("velocity", "prediction")],
+    );
+    let mut output = contract("float32", &[1, decoder.channels, 1])?;
+    output.shape[2] = TensorDimension::Symbol("samples".into());
+    let wf = waveform_output(wf, output, decoder.sample_rate, decoder.channels)?
+        .state("state", state_cell(state, "initial_noise"))
+        .step(first_order_loop(predict, None, None)?)
+        .step(invoke(
+            "layout",
+            [("sample", "state")],
+            [("latent", "latent")],
+        ))
+        .step(invoke(
+            "vae",
+            [("latent", "latent")],
+            [("audio", "decoded")],
+        ))
+        .step(invoke(
+            "normalize",
+            [("wave", "decoded")],
+            [("audio", "pcm")],
+        ))
+        .emit("audio", "pcm", WorkflowEmitMode::Replace);
+    Ok(model
+        .metadata(MetadataBuilder::new().workflow(wf.build()?).build()?)?
+        .finish()?)
+}
+
+fn peak_normalization(limits: GraphLimits, channels: usize) -> Result<Stage> {
+    let mut g = GraphBuilder::new(limits);
+    let samples = g.symbol("samples")?;
+    let wave = g.input(
+        "wave",
+        DataType::Float32,
+        vec![1usize.into(), channels.into(), samples],
+    )?;
+    let mut op = g.ops();
+    // For one clip, peak normalization to -1 dBFS also bounds the output.
+    let magnitude = op.unary("Abs", &wave)?;
+    let peak = op.onnx("ReduceMax", &[(&magnitude).into()], &[])?;
+    let denom = op.onnx("Max", &[(&peak).into(), 1e-6f32.into()], &[])?;
+    let gain = op.onnx("Div", &[10f32.powf(-1. / 20.).into(), (&denom).into()], &[])?;
+    let y = op.mul(&wave, &gain)?;
+    g.output("audio", &y)?;
+    Ok(Stage::policy("normalize", g.finish()?))
+}

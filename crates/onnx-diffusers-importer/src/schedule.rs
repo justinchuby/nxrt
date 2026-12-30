@@ -381,10 +381,25 @@ impl Discrete {
 }
 
 impl Component {
+    // Explicit sigmas already include the shift. The scheduler must
+    // consume them unchanged and use normalized time for the transformer.
+    pub(super) fn explicit_flow(&self, shift: f64) -> Result<Grid> {
+        let cfg: Flow = serde_json::from_value(self.config.clone())
+            .context("scheduler/scheduler_config.json")?;
+        cfg.validate(1)?;
+        ensure!(
+            cfg.shift == 1. && !cfg.use_dynamic_shifting,
+            "explicit sigmas require a neutral scheduler, use shift=1 and disable dynamic shifting"
+        );
+        let shift = FlowShift::Fixed(shift);
+        shift.at(None)?;
+        Ok(Grid::Flow { shift })
+    }
+
     pub(super) fn training_flow(&self, normalized: bool) -> Result<Grid> {
         let cfg: Flow = serde_json::from_value(self.config.clone())
             .context("scheduler/scheduler_config.json")?;
-        cfg.validate()?;
+        cfg.validate(1000)?;
         ensure!(
             !cfg.use_dynamic_shifting,
             "training-endpoint flow requires a fixed shift"
@@ -403,7 +418,7 @@ impl Component {
 }
 
 impl Flow {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, training: usize) -> Result<()> {
         ensure!(
             !self.invert_sigmas
                 && self.shift_terminal.is_none()
@@ -415,14 +430,14 @@ impl Flow {
             "unsupported flow shift, sigma conversion or stochastic sampling"
         );
         ensure!(
-            self.num_train_timesteps == 1000,
-            "expected 1000 flow training timesteps"
+            self.num_train_timesteps == training,
+            "expected {training} flow training timesteps"
         );
         Ok(())
     }
 
     fn grid(&self) -> Result<Grid> {
-        self.validate()?;
+        self.validate(1000)?;
 
         let shift = if self.use_dynamic_shifting {
             let lo = self
