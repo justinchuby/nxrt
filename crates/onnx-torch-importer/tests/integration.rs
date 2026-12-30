@@ -2190,19 +2190,25 @@ fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip()
     let imported = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert_eq!(imported.graph.ir_version, None);
     assert_eq!(imported.graph.opset_imports().get(""), Some(&29));
+    // The affine Linear keeps its bias in C. The bias-free packed
+    // projection predicate would reject this valid three-input Gemm.
+    let graph = &imported.graph;
+    let gemm = graph
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Gemm")
+        .expect("expected a single affine projection");
+    assert_eq!(nxrt_ir::gemm::linear_trans_b(graph, gemm), Some(true));
+    let [Some(_), Some(weight), Some(bias)] = gemm.inputs() else {
+        panic!("expected Gemm(X, weight, bias), got {:?}", gemm.inputs());
+    };
+    assert!(graph.is_constant_initializer(*weight));
+    assert!(graph.is_constant_initializer(*bias));
     assert!(
-        imported
-            .graph
+        graph
             .nodes()
             .values()
-            .any(|node| nxrt_ir::packed_matmul::is_transposed_gemm(&imported.graph, node))
-    );
-    assert!(
-        imported
-            .graph
-            .nodes()
-            .values()
-            .all(|node| !matches!(node.op_type.as_str(), "Transpose" | "MatMul"))
+            .all(|node| !matches!(node.op_type.as_str(), "Transpose" | "MatMul" | "Add"))
     );
     assert!(imported.stateful_io.is_empty());
     assert!(imported.inference_metadata.is_none());

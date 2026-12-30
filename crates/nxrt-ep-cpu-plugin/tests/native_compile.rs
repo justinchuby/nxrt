@@ -1,4 +1,4 @@
-use nxrt_ep_api::abi::{NativePluginSpec, PluginPlacement, is_plugin_fused_node};
+use nxrt_ep_api::abi::{NativePluginSpec, PluginPlacement};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
 use nxrt_session::{InferenceSession, PluginExecutionProvider, Tensor};
@@ -39,12 +39,23 @@ fn native_cpu_plugin_executes_a_region_and_a_singleton() -> Result<(), Box<dyn s
             .model_graph(graph, Default::default())
             .execution_provider(plugin)
             .build()?;
-        assert_eq!(session.graph().num_nodes(), 1);
-        assert!(session.graph().nodes().values().all(is_plugin_fused_node));
+        // The source graph stays visible. Inspect the prepared assignment
+        // to distinguish a compiled plugin region from CPU fallback.
+        assert_eq!(session.graph().num_nodes(), ops.len());
+        assert_plugin_region(&session, ops.len());
         let input = Tensor::from_f32(&[2], &[-2., 3.])?;
         assert_eq!(session.run(&[("x", &input)])?[0].to_vec_f32(), expected);
     }
     legacy_cpu_region_uses_the_lowered_kernels(path, cpu)
+}
+
+fn assert_plugin_region(session: &InferenceSession, nodes: usize) {
+    let region = session
+        .execution_region(0)
+        .expect("expected a compiled Host region");
+    assert_eq!(region.provider, "cpu_ep");
+    assert_eq!(region.source_nodes, Some(nodes));
+    assert!(session.execution_region(1).is_none());
 }
 
 fn legacy_cpu_region_uses_the_lowered_kernels(
@@ -79,7 +90,7 @@ fn legacy_cpu_region_uses_the_lowered_kernels(
         .build()?;
     assert_eq!(session.graph().opset_import(""), Some(11));
     assert_eq!(session.graph().num_nodes(), 1);
-    assert!(session.graph().nodes().values().all(is_plugin_fused_node));
+    assert_plugin_region(&session, 1);
     assert!(
         unsafe { compiled() } - before > 1,
         "expected private Softmax decomposition"
