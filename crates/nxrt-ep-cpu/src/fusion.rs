@@ -2,7 +2,6 @@
 nxrt_optimizer::fusion_rules! {
     Rules, "cpu", true;
     CpuAttentionLogNormalizerFusion, "CpuAttentionLogNormalizerFusion", "private";
-    CpuSiluFusion, "CpuSiluFusion", "private", ("shared", "Activation");
     CpuProjectionFusion, "CpuProjectionFusion", "private", ("shared", "Projection");
     CpuMatMulNBitsBiasFusion, "CpuMatMulNBitsBiasFusion", "private";
     CpuConvBatchNormActivationFusion, "CpuConvBatchNormActivationFusion", "private";

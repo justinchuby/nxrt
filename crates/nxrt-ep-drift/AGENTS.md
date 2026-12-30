@@ -26,3 +26,9 @@ emission. Use a validated regional plan to own consumed nodes and outputs.
 Check the same policy at pass and whole-graph selection sites before consuming
 views. Keep distinct-input Sigmoid products separate from Swish and preserve
 larger packed, attention and recurrent matches.
+
+Finish private graph mutation in `drift/graph/prepare.rs` before indexing.
+Use `selection::Candidate` and `admit!` for closed regions. Include every
+non-anchor result the dispatch publishes. Discover paired state writers in
+`scatter_pairs.rs`. Upgrade competing plans atomically with `selection::combine`.
+Test the rejected path as well as the winning dispatch.

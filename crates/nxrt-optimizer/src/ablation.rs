@@ -116,6 +116,7 @@ portable_rules! {
     RmsNormalization, "RmsNormalization", "standard";
     Gelu, "Gelu", "standard";
     Activation, "Activation", "standard";
+    LocalSwish, "LocalSwish", "standard", ("shared", "Activation");
     Gate, "Gate", "standard";
     Projection, "Projection", "standard";
     AffineMatMul, "AffineMatMulFusion", "packed";

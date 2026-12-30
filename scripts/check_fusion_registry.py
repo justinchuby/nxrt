@@ -74,7 +74,7 @@ def audit():
                 continue
             if group == "compiler":
                 count += 1
-                if not re.search(rf'(?:Fusion::|Rules::|select!\(\s*){variant}\b', joined):
+                if not re.search(rf'(?:Fusion::|Rules::|(?:admit|select)!\(\s*){variant}\b', joined):
                     errors.append(f"{owner}: missing compiler selector {variant}")
             elif group not in ("opaque", "family") and (owner, name) not in private:
                 errors.append(f"{owner}: stale pass {name}")

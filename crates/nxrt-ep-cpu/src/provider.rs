@@ -2911,10 +2911,7 @@ mod tests {
                 .position(|name| name == "GroupedMatMulTransposeFusion")
                 .unwrap();
             assert!(transpose < grouped);
-            let silu = passes
-                .iter()
-                .position(|name| name == "CpuSiluFusion")
-                .unwrap();
+            let silu = passes.iter().position(|name| name == "LocalSwish").unwrap();
             assert!(grouped < silu);
             if let Some(softmax) = passes
                 .iter()

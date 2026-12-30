@@ -9,6 +9,29 @@ use std::sync::LazyLock;
 
 use crate::{OptimizerError, Result};
 
+/// Both the native optimizer and strict ORT-boundary matchers compile
+/// this expression with their own boundary policy.
+pub const SWIGLU_EXPRESSION: &str = "(x, up) => {
+        gate = Swish(x)
+        out = Mul(gate, up) | Mul(up, gate)
+        return out
+    }";
+
+/// General two-input gate. Unlike Swish the second operand may be a
+/// different value, with independent broadcast and layout constraints.
+pub static SIGMOID_MUL_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    RecognitionRule::parse(
+        "Sigmoid product",
+        "(a, b) => {
+            sig = Sigmoid(a)
+            out = Mul(sig, b) | Mul(b, sig)
+            return out
+        }",
+        "out",
+    )
+    .expect("built-in SigmoidMul pattern must compile; fix its textual definition")
+});
+
 /// Exact shared-input SiLU decomposition, in either multiplication order.
 pub static SILU_DECOMPOSITION: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(

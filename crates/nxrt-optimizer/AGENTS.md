@@ -29,7 +29,10 @@ rounding. Never infer a rule from a name suffix.
 Keep `portable_rules!` limited to shared transformations. First-party EPs
 use `fusion_rules!` in their own `src/fusion.rs` under `fusion-ablation`.
 Keep `python3 scripts/check_fusion_registry.py` passing when changing IDs,
-families or compiler selectors.
+families or compiler selectors. Run `python3 scripts/check_fusion_patterns.py`
+for declarative rules. Review procedural and generated patterns separately.
+Use the same expression with separate native and ORT boundary policies
+when both callers need the same algebra.
 
 When moving a rule, test standard and decomposed inputs. Check numerical
 and state semantics, downstream compound matches and fallback. Review the
