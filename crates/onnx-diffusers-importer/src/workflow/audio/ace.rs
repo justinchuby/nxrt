@@ -1,5 +1,6 @@
 //! Conditioned dual-time flow sampling and stereo synthesis.
 use super::*;
+use nxrt_mobius::models::diffusion::policy::geometry;
 
 /// Package unguided ACE-Step Turbo sampling from supplied noise, context
 /// and encoded conditions. The request sets the frame count and may override steps.
@@ -63,7 +64,30 @@ pub fn import_ace_step_from_tokens(
     )
 }
 
+/// Generate from unpadded caption and lyric IDs, a UINT64 seed and an
+/// INT64 sample count per channel. The maximum bounds the requested PCM.
+pub fn import_seeded_ace_step(
+    root: &Path,
+    count: usize,
+    max_samples: usize,
+    config: Limits,
+    weights: WeightLimits,
+    limits: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<ModelArtifact<WeightStore>> {
+    sample_ace(
+        root,
+        count,
+        config,
+        weights,
+        limits,
+        admission,
+        Source::SeededTokens { max_samples },
+    )
+}
+
 enum Source {
+    SeededTokens { max_samples: usize },
     Conditions,
     Embeddings,
     Tokens,
@@ -90,7 +114,7 @@ fn sample_ace(
         config,
     )?
     .explicit_flow(3.)?;
-    let (dit, turbo) = crate::audio::ace::velocity(
+    let (dit, turbo, patch) = crate::audio::ace::velocity(
         &root.join("transformer"),
         config,
         weights,
@@ -117,8 +141,25 @@ fn sample_ace(
         "ACE-Step sample width must match the VAE latent channels, check transformer and vae configs"
     );
     state.shape[0] = TensorDimension::Fixed(1);
-    let mut wf = WorkflowBuilder::new().application_input("initial_noise", "noise", state.clone());
     let mut prefix = vec![];
+    let seeded = matches!(source, Source::SeededTokens { .. });
+    let mut wf = WorkflowBuilder::new();
+    if let Source::SeededTokens { max_samples } = source {
+        prefix.push(Stage::policy(
+            "draw_noise",
+            geometry::draw_audio_latents(limits, width, patch, &decoder.ratios, max_samples)?,
+        ));
+        wf = wf
+            .application_input("seed", "seed", contract("uint64", &[])?)
+            .application_input("audio_samples", "audio_samples", contract("int64", &[])?)
+            .step(invoke(
+                "draw_noise",
+                [("seed", "seed"), ("audio_samples", "audio_samples")],
+                [("samples", "initial_noise")],
+            ));
+    } else {
+        wf = wf.application_input("initial_noise", "noise", state.clone());
+    }
     if !matches!(source, Source::Conditions) {
         let hop = decoder.ratios.iter().product::<usize>();
         let reference = decoder
@@ -148,7 +189,7 @@ fn sample_ace(
             ep.inputs["noise"].shape[2] == state.shape[2],
             "timbre width must match the audio latent channels"
         );
-        if matches!(source, Source::Tokens) {
+        if matches!(source, Source::Tokens) || seeded {
             let text = onnx_transformers_importer::import_qwen3_prompt_features(
                 &root.join("text_encoder"),
                 admission,
@@ -230,7 +271,7 @@ fn sample_ace(
             Stage::policy("solver", shape.solver(limits, f)?),
             Stage::policy("layout", layout.finish()?),
             Stage::learned("vae", decoder.component)?,
-            peak_normalization(limits, decoder.channels)?,
+            peak_normalization(limits, decoder.channels, seeded)?,
         ]),
     )?;
     let predict = invoke(
@@ -261,7 +302,8 @@ fn sample_ace(
         ))
         .step(invoke(
             "normalize",
-            [("wave", "decoded")],
+            std::iter::once(("wave", "decoded"))
+                .chain(seeded.then_some(("audio_samples", "audio_samples"))),
             [("audio", "pcm")],
         ))
         .emit("audio", "pcm", WorkflowEmitMode::Replace);
@@ -270,7 +312,7 @@ fn sample_ace(
         .finish()?)
 }
 
-fn peak_normalization(limits: GraphLimits, channels: usize) -> Result<Stage> {
+fn peak_normalization(limits: GraphLimits, channels: usize, crop: bool) -> Result<Stage> {
     let mut g = GraphBuilder::new(limits);
     let samples = g.symbol("samples")?;
     let wave = g.input(
@@ -278,6 +320,12 @@ fn peak_normalization(limits: GraphLimits, channels: usize) -> Result<Stage> {
         DataType::Float32,
         vec![1usize.into(), channels.into(), samples],
     )?;
+    let wave = if crop {
+        let end = g.input("audio_samples", DataType::Int64, vec![])?;
+        geometry::audio_prefix(&mut g.ops(), &wave, &end)?
+    } else {
+        wave
+    };
     let mut op = g.ops();
     // For one clip, peak normalization to -1 dBFS also bounds the output.
     let magnitude = op.unary("Abs", &wave)?;

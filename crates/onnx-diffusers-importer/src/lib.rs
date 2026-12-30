@@ -160,7 +160,7 @@ pub use workflow::{
     NoiseInput, TokenPipelineOptions, import_ace_step_from_embeddings, import_ace_step_from_tokens,
     import_animatediff, import_conditioned_ace_step, import_conditioned_image_flow,
     import_conditioned_patch, import_conditioned_stable_audio, import_controlnet, import_diffusers,
-    import_oobleck_decoder, import_token_pipeline, import_with_audio_limit,
+    import_oobleck_decoder, import_seeded_ace_step, import_token_pipeline, import_with_audio_limit,
 };
 mod flow;
 pub use flow::aura::import_auraflow;
