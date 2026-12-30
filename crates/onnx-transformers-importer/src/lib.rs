@@ -800,6 +800,14 @@ fn open_checkpoint_weights(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
 ) -> Result<AdmittedSafeTensors> {
+    open_checkpoint_layout(directory, admission, None)
+}
+
+fn open_checkpoint_layout(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    fallback: Option<(&str, &str)>,
+) -> Result<AdmittedSafeTensors> {
     let present = |name| match directory.join(name).symlink_metadata() {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -810,23 +818,28 @@ fn open_checkpoint_weights(
             )
         }),
     };
-    let single = present(SINGLE)?;
-    let indexed = present(INDEX)?;
+    // A malformed default layout must never silently select a variant.
+    let (single_name, index_name) = match fallback {
+        Some(names) if !present(SINGLE)? && !present(INDEX)? => names,
+        _ => (SINGLE, INDEX),
+    };
+    let single = present(single_name)?;
+    let indexed = present(index_name)?;
     ensure!(
         single != indexed,
-        "checkpoint {} must contain exactly one of {SINGLE} or {INDEX}; select a single complete SafeTensors layout",
+        "checkpoint {} must contain exactly one of {single_name} or {index_name}; select a single complete SafeTensors layout",
         directory.display()
     );
     let index = if indexed {
         Some(
             serde_json::from_slice::<ShardIndex>(&read_checkpoint_metadata(
                 directory,
-                INDEX,
+                index_name,
                 64 * 1024 * 1024,
             )?)
             .with_context(|| {
                 format!(
-                    "read {INDEX} in {}; supply a unique, complete weight_map",
+                    "read {index_name} in {}; supply a unique, complete weight_map",
                     directory.display()
                 )
             })?,
@@ -836,7 +849,7 @@ fn open_checkpoint_weights(
     };
     let layout = match &index {
         Some(index) => SafeTensorsLayout::Indexed(&index.weight_map),
-        None => SafeTensorsLayout::Single(SINGLE),
+        None => SafeTensorsLayout::Single(single_name),
     };
     AdmittedSafeTensors::open(directory, layout, 1024, admission).with_context(|| {
         format!(
