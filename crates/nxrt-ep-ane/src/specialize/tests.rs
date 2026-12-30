@@ -11247,3 +11247,86 @@ fn fp16_checkpoint_scan_matches_every_encoding_and_unaligned_tail() {
     }
     assert!(!projection::finite_fp16(&data));
 }
+
+fn reduced_gate_rows(dtype: DataType) -> (Graph, ValueId, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [1, 3, 8];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let idx = weight(&mut g, DataType::Int64, &[2], &[2i64, 0]);
+    let x = op(
+        &mut g,
+        "Cast",
+        &[x],
+        &shape,
+        &[("to", Attribute::Int(dtype.to_onnx().into()))],
+    );
+    let one = half_bits(dtype, 1.);
+    let scale = weight(&mut g, dtype, &[8], &[one; 8]);
+    let norm = op(
+        &mut g,
+        "RMSNormalization",
+        &[x, scale],
+        &shape,
+        &[("epsilon", Attribute::Float(1e-4))],
+    );
+    let cos = weight(&mut g, dtype, &[1, 3, 4], &[0u16; 12]);
+    let sin = weight(&mut g, dtype, &[1, 3, 4], &[one; 12]);
+    let rotated = op(
+        &mut g,
+        "RotaryEmbedding",
+        &[norm, cos, sin],
+        &shape,
+        &[("num_heads", Attribute::Int(1))],
+    );
+    let gate = op(&mut g, "SwiGLU", &[rotated, norm], &shape, &[]);
+    let rows = op(
+        &mut g,
+        "Gather",
+        &[gate, idx],
+        &[1, 2, 8],
+        &[("axis", Attribute::Int(1))],
+    );
+    for v in [x, norm, rotated, gate, rows] {
+        g.value_mut(v).set_dtype(dtype);
+    }
+    let y = op(
+        &mut g,
+        "Cast",
+        &[rows],
+        &[1, 2, 8],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    (g, idx, gate)
+}
+#[test]
+fn reduced_gate_rows_require_fixed_indices_and_matching_types() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let (mut g, indices, gate) = reduced_gate_rows(dtype);
+        plan(&g).unwrap();
+        let mut dynamic = g.clone();
+        dynamic.add_input(indices);
+        assert!(plan(&dynamic).is_err());
+        g.value_mut(gate).set_dtype(DataType::Float32);
+        assert!(plan(&g).is_err());
+    }
+}
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_reduced_gate_rows_match_swish_product() {
+    let x: Vec<_> = (0..24).map(|i| (i as f32 - 12.) / 8.).collect();
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let out = run_native(reduced_gate_rows(dtype).0, &[&x]);
+        assert_eq!(out[0].len(), 16);
+        for (row, y) in [&x[16..], &x[..8]].into_iter().zip(out[0].chunks_exact(8)) {
+            let rms = (row.iter().map(|v| v * v).sum::<f32>() / 8. + 1e-4).sqrt();
+            for (i, &actual) in y.iter().enumerate() {
+                let rotated = if i < 4 { -row[i + 4] } else { row[i - 4] } / rms;
+                let expected = rotated / (1. + (-rotated).exp()) * row[i] / rms;
+                assert!((expected - actual).abs() < 0.005, "{expected} vs {actual}");
+            }
+        }
+    }
+}

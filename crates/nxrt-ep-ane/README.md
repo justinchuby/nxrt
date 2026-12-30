@@ -403,6 +403,10 @@ The explicit FP16 compute path can pack immutable FP16 or BF16 projection
 parameters directly from their original bytes. Private projection chains
 can reshape and slice these tables before addition. Internal BF16 projections
 use FP16 arithmetic and range, so their rounding can differ from BF16.
+Private FP16 and BF16 activations can also flow through last-axis
+RMSNormalization, RotaryEmbedding, SwiGLU and fixed Gather selections
+on this path. Scale and phase tensors must match the activation dtype.
+Gather requires an immutable INT64 index vector for computed data.
 When a computed FP32 activation explicitly narrows to BF16 and widens
 back to FP32, the device rounds the FP16 compute value to the BF16
 significand with ties to even. The result still has FP16 range. This

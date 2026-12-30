@@ -798,12 +798,14 @@ impl Compiler<'_> {
                     .last()
                     .ok_or("RMSNormalization needs a feature axis")?;
                 let shape = dims(g, scale)?;
-                if g.value(id).dtype() != DataType::Float32
-                    || g.value(scale).dtype() != DataType::Float32
+                let dtype = g.value(id).dtype();
+                if !(dtype == DataType::Float32 || reduced(dtype))
+                    || g.value(scale).dtype() != dtype
+                    || g.value(out).dtype() != dtype
                     || x.shape() != dims(g, id)?
                     || (!shape.is_empty() && shape != [width])
                 {
-                    return Err("RMSNormalization requires FP32 activations and a scalar or last-axis scale vector".into());
+                    return Err("RMSNormalization requires floating activations and a matching scalar or last-axis scale vector".into());
                 }
                 // Only omit the multiply for an immutable, exact scalar one.
                 let identity = shape.is_empty()
@@ -1102,16 +1104,30 @@ fn reduced_binary(n: &Node) -> bool {
 
 fn reduced_activation(n: &Node, slot: u32) -> bool {
     n.op_type == "Concat"
-        || (n.op_type == "GeGLU" && slot < 2)
+        || (n.op_type == "RotaryEmbedding" && slot < 3)
+        || (matches!(n.op_type.as_str(), "GeGLU" | "SwiGLU") && slot < 2)
         || slot == 0
             && matches!(
                 n.op_type.as_str(),
-                "Conv" | "GroupNormalization" | "LayerNormalization" | "Swish"
+                "Conv" | "GroupNormalization" | "LayerNormalization" | "RMSNormalization" | "Swish"
             )
 }
 
+// A fixed row selection preserves the activation dtype. The index operand
+// stays integral and gather_runs validates bounds and the output shape.
+fn reduced_rows(g: &Graph, n: &Node) -> bool {
+    let [Some(data), Some(indices)] = *n.inputs() else {
+        return false;
+    };
+    n.op_type == "Gather"
+        && !g.is_constant_initializer(data)
+        && g.is_constant_initializer(indices)
+        && g.value(indices).dtype() == DataType::Int64
+        && dims(g, indices).is_ok_and(|d| d.len() == 1)
+}
+
 fn reduced_result(g: &Graph, n: &Node, v: ValueId) -> bool {
-    if n.op_type == "Gather" {
+    if n.op_type == "Gather" && !reduced_rows(g, n) {
         let [Some(table), Some(_)] = *n.inputs() else {
             return false;
         };
@@ -1130,7 +1146,7 @@ fn reduced_result(g: &Graph, n: &Node, v: ValueId) -> bool {
             || matches!(n.op_type.as_str(), "CausalConvWithState" | "Attention")
             || ((reduced_binary(n) || reduced_activation(n, 0))
                 && n.input_values().all(|v| g.value(v).dtype() == dtype))
-            || (reduced_view(n)
+            || ((reduced_view(n) || reduced_rows(g, n))
                 && n.input_values()
                     .next()
                     .is_some_and(|id| g.value(id).dtype() == dtype))
@@ -1158,6 +1174,7 @@ fn reduced_result(g: &Graph, n: &Node, v: ValueId) -> bool {
                 || slot == 0
                     && (matches!(next.op_type.as_str(), "Gemm" | "CausalConvWithState")
                         || reduced_view(next)
+                        || reduced_rows(g, next)
                         || n.op_type != "Cast" && next.op_type == "Cast" && casts_to_fp32(next))
         })
 }
