@@ -36,7 +36,7 @@ terminal emission or the final callback of a validated candidate. Stage
 observations until compilation succeeds. A declined kernel cannot contribute
 a changed count. Test the rejected path as well as the winning dispatch.
 
-Keep [graph compilation](../../docs/architecture/DRIFT_MLX_PLAN.md) staged.
+Keep [graph compilation](../../docs/architecture/FUSION.md#drift-and-mlx-verification) staged.
 Build the typed LoweringPlan on the prepared revision before allocating ports.
 Reuse the selection schedule and device limits in planning. Keep late layout
 checks in the ordered Emitter handlers. A handler returning true must have

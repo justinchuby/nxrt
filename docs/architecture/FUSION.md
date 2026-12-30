@@ -168,7 +168,7 @@ the selected provider. Unrelated instances retain their own defaults.
 
 ## Provider execution evidence
 
-See the [Drift and MLX comparison and verification plan](DRIFT_MLX_PLAN.md).
+See [Drift and MLX verification](#drift-and-mlx-verification).
 The benchmark imports the dynamic plugin report after the first successful
 execution of each arm. MLX can choose a different route at Compute time.
 Its diagnostics report the host-visible route, applied region ranges and
@@ -321,3 +321,70 @@ committed partition in two nonempty reports. Identical plans always fail
 verification even if a candidate counter changed. Report unverified or unsupported
 arms without a speedup. Use the [shared queue and benchmark procedure](EP_GRAPH_PREPARATION.md#comparing-plans)
 for local measurements. Scope claims to the hardware actually tested.
+
+## Drift and MLX verification
+
+### Ordered lowering plan
+
+1. Move region legality, private input proofs, ownership and transactional
+   upgrades into the optimizer. Keep kernel names, ordering and dispatch policy
+   in the providers. Exercise the same constraints on the CPU attention
+   normalizer and on MLX deferred packed chains with named, slotted inputs.
+   Reuse boundary visibility for CUDA half-weight and residual RMS rewrites.
+2. Keep tentative matches local to Drift discovery. Resolve compound matches
+   before freezing one ordered stream of typed steps. Borrow the immutable
+   prepared graph for ports. Separate binding layouts from per-step decisions.
+3. Emit by operation, preserving late layout checks and reservations. Preserve
+   a smaller plan when an upgrade loses. Propagate backend errors. Publish
+   diagnostics only after compilation and qualify MLX choices on execution.
+4. Compare release builds against the parent revision in the default tq queue. Check
+   output bytes, reported plans and both active and inactive controls. Exercise
+   the same shapes in interleaved runs with one unaffected control. Investigate
+   repeatable slowdowns before merging. Keep timing separate from tracing.
+
+### Provider contracts
+
+| Problem | Drift source | MLX source | Transfer or constraint |
+|---|---|---|---|
+| Graph preparation | drift/graph/prepare.rs | plan_builder/optimize.rs | Finish private mutation before indexing the graph. |
+| Ownership | nxrt-optimizer/src/selection.rs | plan_builder.rs and regional.rs | Reserve only closed regions. Stage diagnostics until acceptance. |
+| Compilation | drift/builder.rs | compiled.rs and regional.rs | Separate plan construction from emission. Keep opaque library decisions opaque. |
+| Packed projection, router and MoE | drift/graph/group.rs and operators/packed_matmul.rs | ops/quant.rs and plan_builder | Retain grouped certification, rounding boundaries and codec checks. A provider may reject an unsupported control. |
+| Attention and cache | drift/graph/scatter_pairs.rs and operators/attention | ops/attention.rs and ops/paged_attention.rs | Check both index origin and visible range. Never infer alias rights from shape. |
+| State lifetime | drift/graph/transfer.rs | shadow.rs and host_alias.rs | Reuse only with owner and completion evidence. An asynchronous path needs a separate lifetime proof. |
+| Shape changes | SymbolicGraph | compiled.rs | Reuse specialization only when geometry, constants and boundary contracts agree. |
+
+Paths are relative to each provider’s src directory except for shared optimizer files. Capabilities describe code paths, not comparative speed.
+
+### Regression procedure
+
+Transfer mechanisms where contracts agree. Check the two providers separately
+on the same device, build settings and inputs. Use the default tq queue, keep
+tracing separate from timing and interleave warm candidate and baseline runs.
+Check an unaffected control. Compare median changes to same-arm variation.
+Report ambiguous measurements, unavailable assets and unsupported routes.
+Cover single-token and multi-row projection, attention at short and long
+contexts, grouped experts, convolution and audio. Qualify end-to-end dense
+and Qwen4 workloads independently of operator fixtures. Require output parity
+and active execution evidence before interpreting timings. Preserve existing
+fast paths when a replacement lacks evidence.
+
+On Apple Silicon with the scoped MLX SDK and the Metal backend installed,
+build the diagnostic CLI and plugin and run the positive and negative probes.
+
+```sh
+cargo build --release --locked -p nxrt-bench -p nxrt-ep-mlx \
+  --features ablate-drift,nxrt-ep-mlx/fusion-ablation
+tq run python3 scripts/check_fusion_registry.py \
+  --bench target/release/nxrt-bench \
+  --mlx-library "$PWD/target/release/libnxrt_ep_mlx.dylib"
+tq run cargo test --locked -p nxrt-ep-mlx --features fusion-ablation \
+  --lib -- --test-threads=1
+tq run cargo test --locked -p nxrt-ep-drift --features fusion-ablation \
+  --lib metal_direct_projection_reports_only_emitted_work -- --ignored
+```
+
+Set NXRT_ML_DRIFT_BACKEND_LIBRARY to the trusted Metal backend for the
+last command. A pure Swish partition exercises the standard activation
+rewrite and the inactive regional control. A mixed boundary fixture in
+regional.rs verifies capture of the Add and Relu range on a real GPU.

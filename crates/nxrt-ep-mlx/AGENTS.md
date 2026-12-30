@@ -19,7 +19,7 @@ Register regional and packed selections before installing certificates.
 Preserve grouped-weight certification when a rule is disabled. Decline unsafe
 expansion. Keep diagnostics opt-in and isolate reports across plugin instances.
 
-Follow the [provider comparison plan](../../docs/architecture/DRIFT_MLX_PLAN.md).
+Follow the [provider verification procedure](../../docs/architecture/FUSION.md#drift-and-mlx-verification).
 Stage candidate and fallback reports separately. Publish a plan's first
 successful Compute only after the operation scope returns. Discard receipts
 from failed attempts before retry. Count applied region ranges and actual
