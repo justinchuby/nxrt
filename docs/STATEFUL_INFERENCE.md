@@ -11,6 +11,7 @@ It takes one command and creates its own model.
 | Choose a graph interface | Start with |
 | --- | --- |
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
+| Choosing one decoder plan or two | [Compare cold startup, warm generation and state transfer](benchmarks/decoder-plans.md) |
 | Standard ONNX Attention with separate K and V inputs | [Read a paged history](#read-a-paged-history-from-onnx-attention) and check which execution path ran |
 | ONNX Attention with past and present ports | [Append and reuse the result](#append-through-onnx-attention-and-reuse-the-result) even with intermediate `Identity` nodes |
 | A fixed KV bank updated by position | [Check the required rows before import](#initialize-or-restore-a-fixed-kv-bank) and share it with an append session |
