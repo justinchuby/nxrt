@@ -17,6 +17,8 @@ history explicitly. The [native guide](native/README.md#explicit-state)
 covers shared owners, immutable versions and retries. The Playground
 tensor editor still handles ordinary tensor graphs only.
 
+See the [universal SDK design](SDK_DESIGN.md) and [streaming workflow design](STREAMING_WORKFLOW.md) for planned interfaces and acceptance criteria.
+
 ## Run a workflow
 
 The optional GenAI distribution exposes `Workflow` in Swift and Kotlin.
