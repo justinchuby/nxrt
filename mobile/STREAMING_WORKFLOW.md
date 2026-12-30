@@ -1,0 +1,208 @@
+# Streaming workflows across SDKs
+
+Design proposal · companion to [the SDK design](SDK_DESIGN.md). Names in examples are proposed APIs. First ship the portable semantics in Rust. Bind them to Swift and Kotlin without requiring a mobile event loop in the engine.
+
+## Start with a microphone
+
+A recorder sends 20 ms buffers. A recognizer needs context spanning many buffers. It may revise a phrase several times before assigning word times. A slow view updates twice per second. A user stops speaking, then closes the screen. Which data must survive?
+
+These are five independent boundaries: transport packet, model window, engine transaction, display refresh and lifetime of the run. Equating any two makes a particular model's buffering choices part of every application's API. In particular, stopping capture must let the recognizer flush its tail. Closing the screen can instead cancel work. Neither action should rewind already committed text.
+
+## Four shapes, one optional execution path
+
+| Input | Output | Example | Completion |
+|---|---|---|---|
+| Once | Once | Tabular classification | Keep the direct run fast path |
+| Once | Incremental | Token generation, music, diffusion previews | Declared stopping condition or execution limit |
+| Incremental | Once | Recording → embedding | End of input, drain, one result |
+| Incremental | Incremental | Captions, sensor alarms, video masks | Independent half-close and drain, or an explicit stop |
+
+Cardinality is per port. A fixed language, a stream of PCM and a final summary can coexist. A finite run producing one final value does not advertise incremental latency. Continuous microphone capture does not imply a native streaming encoder.
+
+```text
+          fixed arguments         ordered input ports
+                 │                │       │     ↑ credit
+                 │                └───┬───┘
+                 ▼                    ▼
+            validate once      bounded ingress
+                 └──────────┬─────────┘
+                            ▼
+              Rust driver / input framing
+                  │         │       │
+                 turn 1   turn 2   ...    ← one exclusive session writer
+                  └─────────┼───────┘
+                            ▼
+             workflow interpreter + state groups
+                            │
+                 existing publications
+                            ▼
+             bounded delivery → one reader → typed projection → UI
+                            ↑
+         cancellation and wakeups bypass queue capacity
+```
+
+A **run** is the application operation. A **turn** is an engine transaction. A run may contain many turns. A **packet** is an input transport unit. A publication can precede, follow or have no one-to-one relationship to a packet. Never manufacture a commit for every packet, token or callback.
+
+## Public surface
+
+The ordinary call returns a single value. A convenience stream composes a source and a single consumer with structured concurrency. Most apps need no handles.
+
+```swift
+// Once → many. The producer finishes the fixed input automatically.
+for try await update in writer.stream(prompt) {
+    text.apply(update)
+}
+
+// Many → many. Finishing the source flushes pending speech.
+for try await caption in speech.stream(mic.frames, options: options) {
+    subtitles.apply(caption)
+}
+
+// Many → once. Only for a finite source with a declared final result.
+let vector = try await embedder.run(recording.frames)
+```
+
+```kotlin
+// One cold collection opens one run. Cancelling collection cancels that run.
+speech.stream(recorder.frames, options).collect { update ->
+    subtitles.apply(update)
+}
+```
+
+For custom sources, interactive requests and multiplexed inputs, offer a scoped duplex operation. Both children start together. Input completion closes only that input. When output ends early, stop the source and unblock pending sends. An exception in either child cancels its sibling, reconciles the active turn and joins cleanup before returning.
+
+```text
+prepared.withStream(fixed, session?, limits) { run →
+    concurrently {
+        for packet in source:
+            await run.send(port, packet)
+        await run.finish(port)
+    } and {
+        for publication in run.events:
+            reducer.apply(publication)
+    }
+    return run.outcome
+}
+```
+
+The SDK implements this orchestration for ordinary calls. A scoped stream has one reader. Fan-out is an explicit application operation with its own buffering. Breaking out of iteration must release the scope even if an iterator remains referenced. A second collector on an active session gets Busy. A one-use input cannot be replayed implicitly. Make scope exit deterministic on Swift with an async scoped helper and cancellation handler, and on Kotlin with structured coroutines and finally.
+
+### Advanced run contract
+
+| Operation | Guarantee |
+|---|---|
+| start(fixed, session?, limits) | Validate fixed inputs and selected ports. Claim the writer before consuming the source. |
+| send(port, value, timing?) | Await admission. Success accepts ownership, without promising execution or commit. Serialize sends per port. |
+| trySend(...) | Accepted, wouldBlock, closed or error. A rejected send consumes nothing. |
+| finish(port) | Idempotent ordered half-close after admitted packets. Future sends fail. Does not wait for output. |
+| next() | Next ordered publication or terminal outcome. No concurrent reads. Subsequent reads return end. |
+| cancel() | Idempotent, thread-safe request. Wake blocked producers, reader and execution worker. |
+| outcome | Immutable summary once settled. Access never drains or competes with the reader. |
+| close() | Abandon delivery, request cancellation if necessary, release queued leases, join safely. |
+
+No API should require waiting for completion while ignoring a full output queue. Provide an explicit drain or discard helper for callers that only need the outcome. A caller that abandons delivery forfeits unread events. The runtime still resolves state exactly once. A summary reports completion, cancellation or failure, reason, last committed cut if any, session reusability and diagnostic context. A typed iterator maps errors to idiomatic exceptions after reconciliation. One authoritative outcome, never two competing terminal signals.
+
+## Metadata and preparation
+
+Use existing [workflow declarations](../crates/nxrt-metadata/src/schema/ir.rs), [task and realtime contracts](../crates/nxrt-metadata/src/schema/package.rs), and registered drivers. The following is a **resolved descriptor example**, not new package JSON.
+
+```text
+entry       captions
+fixed       language: supported choice or auto
+input       audio: ordered PCM, one sample clock, contiguous offsets
+framing     windowed recognition, overlap internal to driver
+output      captions: updates keyed by segment, optional word spans
+finish      flush pending audio once, then close
+cancel      retain previous commits, discard unresolved previews
+```
+
+For each entry resolve these questions before offering streaming.
+
+- Which inputs are fixed, repeated or optional? Which can finish independently? What terminates the run? Are empty streams valid?
+- What defines the unit, ordering, shape variation, source clock and accepted gap policy? Which constraints must hold across packets?
+- Which driver assembles windows, joins inputs, handles an incomplete tail and selects safe turn boundaries? Can it produce results before EOF?
+- Which outputs are materialized, discrete events or typed revisions? What are their publication guarantees, units and supported projections? Which results can be folded losslessly?
+- Is delivery actually incremental, windowed, or end-only? What is the finest guaranteed commit boundary? Which state can survive cancellation?
+
+Do not infer incremental input from a dynamic dimension, loop, symbolic time axis, recurrent state, output events or a profile name. If only a tensor workflow is known, expose its valid finite call. Require a driver or a validated declarative binding to prove streaming semantics. Reject unsupported streaming at prepare with a field path and available alternatives. No arbitrary slicing of a one-shot graph.
+
+Start with existing declarations. When two packages using the same driver require different framing semantics absent from those declarations, add a versioned extension for the missing facts with importer and validation tests. Do not encode host queue sizes, UI refresh rates, platform threads or EP memory layout in a package. Do not turn a speech-specific realtime contract into a mandatory schema for every model.
+
+## Framing and time
+
+- Preserve FIFO within a port. Define cross-port ordering through a declared join or an atomic bundle. An image and its prompt can be one bundle. Independently clocked audio and video require a defined alignment rule, lateness bound, missing-input behavior and end policy. Reject ambiguous joins. Start with one ordered port or atomic bundles. Defer arbitrary live joins.
+- Use integer source positions and a rational timebase. Carry source origin, duration and discontinuity explicitly. For audio use half-open sample intervals. Preserve fractional phase through resampling. Overlap belongs to model context and must not advance the public clock twice. Do not infer capture time from queue arrival.
+- EOF flushes once under the driver contract. Reject invalid empty input or incomplete units explicitly. Never quietly pad, drop tails or restart a recurrent state. A discontinuity requires an admitted rule such as a new segment and reset, or a structured error.
+- For replayable sources report a consumed position only if the driver can prove what input is covered by committed state, including pending context. A transport acknowledgment is never a checkpoint. Resume requires an actual compatible checkpoint and source cursor. No automatic retry after visible effects.
+
+## Publish with the engine
+
+Reuse [WorkflowOutputPublication and TypedRevisionEnvelope](../crates/nxrt-engine/src/pipeline/output.rs) and [TurnTransactionOutcome](../crates/nxrt-engine/src/pipeline/turn_transaction.rs). The adapter adds run identity and a monotonic delivery ordinal for ordered observation. Preserve engine transaction, stream identity, sequence, revision, base and lineage. Delivery order cannot substitute for any of those. Preserve payload types and existing validation. Where a finite managed call exposes only results, add an engine publication sink at the existing publication boundary. Do not reconstruct token or revision history from final tensors.
+
+| Existing publication | Receiver action |
+|---|---|
+| Materialized | Apply declared operation and finality to its output |
+| Event | Deliver each ordered occurrence once to the attached reader |
+| Revision | Validate lineage and apply append, replace, retract or finalize |
+| TransactionCommitted | Confirm the transaction and its baseline |
+| AbortToBaseline | Restore the named admission cursors and locally retained prior content |
+
+A receiver keeps the committed value and a provisional overlay, or equivalent persistent storage. An abort carries cursors, not the previous payload. Validate stale or missing revisions before mutating the visible projection. Never infer rollback from text length. A finalize operation closes the relevant revision stream. It cannot commit a turn. Transaction resolution does not end a multi-turn run.
+
+**Never drop or coalesce raw revisions.** A later replacement may depend on the skipped base. Only after a reducer has consumed every required publication may a view sample self-contained snapshots. Keep progress telemetry separate and optional. A commit-only turn cannot show speculative tokens. For low latency use supported smaller committed turns or explicitly provisional revisions. A windowed driver can produce replaceable hypotheses from committed windows. Label this domain uncertainty separately from engine transaction status.
+
+```text
+turn A   append "good" → replace "good morning" → finalize → commit
+turn B   append "how"  → cancel wins → abort to B's baseline
+run      cancelled, last committed turn A
+view     "good morning"
+```
+
+**Irreversible consumers** such as speakers, file writers and tool calls accept only committed output by default. A TTS driver that can commit audio blocks may play them incrementally. A single atomic model invocation must buffer until commit or explicitly reject low-latency playback. Cancellation stops future playback and cannot unplay earlier sound. A device failure after commit is a delivery failure with a committed cut. Never rerun a tool or roll back engine state to conceal it.
+
+## Backpressure and cancellation
+
+```text
+                finish last required port
+   open ───────────────────────────────────► draining ──► completed
+     │                                           │
+     └───────── cancel / failure ◄────────────────┘
+                       │
+                 resolve active turn
+                       │
+              cancelled or failed
+```
+
+Bound ingress and egress independently by bytes and items. Account for queued and leased payloads. Limit individual packets, pending windows and rollback storage. Reject an oversized item immediately. A producer suspended for credit must hold no lock needed by the consumer. Releasing a lease returns credit. Offer explicit copies to clients keeping data beyond the callback. Reserve a bounded path for transaction resolution and terminal status so a full data queue cannot prevent cleanup. Control capacity must not reorder observable publications.
+
+Before an irreversible commit, reserve sufficient staging for the admitted commit unit or use a supported bounded publication strategy. A commit-only turn cannot rely on an invisible queue being drained by the app. Reject an unbounded atomic output with no bounded strategy. For provisional delivery, do not wait for UI progress inside an engine lock or mid-commit. Yield at a safe boundary or fail the turn before exceeding limits. A sink alone does not make an interpreter resumable.
+
+A microphone callback cannot block. Use a bounded capture ring and schedule sends outside the callback. Report overrun with the affected time range or stop with an actionable error. Lossy latest-frame behavior requires both an independent-frame contract and explicit host opt-in. Never apply it to PCM, stateful video, tokens or mandatory events.
+
+- Cancel before admission consumes no input. During execution request cooperative stop. A non-preemptible kernel may finish before reclamation. Do not free its buffers early.
+- If cancellation wins the turn gate, reconcile with the exact baseline. If commit wins, preserve it and stop before the next turn. If the run already completed, cancellation is a no-op. Follow the existing [generation control](../crates/nxrt-engine/src/pipeline/stream_control.rs) where applicable. Give each turn one commit authority.
+- On cancellation wake blocked sends immediately. For a reader that stays attached, drain already published data and reconciliation in order before the terminal result. If the reader detaches, discard undelivered data and restore or invalidate the local projection. Cleanup must complete even with no reader.
+- Reject requested rollback guarantees that the state owner cannot satisfy. A failed restoration invalidates the session. Reset or reopen explicitly. A cancelled run never poisons a separate session sharing weights.
+
+## Native implementation
+
+Keep the interpreter, state ownership and driver algorithms in Rust. Extend the optional workflow surface in nxrt-capi. The distribution crate only composes features. Do not reinterpret generation-only finish reasons as universal status codes.
+
+```text
+owner worker       open / drive / resolve / release existing workflow
+                       ↕ bounded bridge
+binding tasks      try_send · finish_input · try_next · release_event
+control            wait_ready(interests, epoch) · cancel · outcome
+```
+
+Use opaque handles. Only the worker touches thread-affine workflow objects. Expose explicitly thread-safe endpoints for transport and cancellation. Keep a reference through every in-flight wait. Check readiness, capture its generation and register the wait atomically or recheck after registration. Wake on credit, data, terminal status and cancellation. Never block the owner worker waiting for its own wakeup. Never poll in a busy loop. No user callback under a runtime lock.
+
+An accepted send copies or takes a retained lease before return. Would-block retains nothing. Output event release must be safe after run close. Expose typed payloads and small headers, never per-frame JSON or raw pointers without lifetime contracts. Carry asynchronous errors on the run rather than relying on another thread's last error. Generate headers and check exported symbols and ABI layouts in CI.
+
+## Implementation order and acceptance
+
+1. **Rust contract tests first.** Fake a bounded source, sink and turn executor. Cover all four shapes and mixed fixed inputs. Keep direct one-shot execution free of stream worker or queue allocation. Reject an unproven stream before opening capture.
+2. **One real input stream.** Use paired ASR with existing driver and a bounded window policy. Compare identical recording splits at 1, 17 and 100 ms, random partitions and one buffer. Require identical committed text and source offsets for deterministic framing, including silence, overlap and the final partial window. Assert first eligible caption before EOF for a long recording. Label windowed latency accurately.
+3. **Real engine publications.** Test append, replace, retract, finalize, multiple outputs, stale lineage, abort to a nonempty baseline, commit-only visibility and cancellation on both sides of commit. Compare a finite declared fold to direct execution. Test incremental generation and a committed audio sink. Never expose provisional PCM to playback.
+4. **Binding conformance.** Run the same normalized traces against Rust, Swift and Kotlin distributed consumers. Exercise a capacity-one queue in both directions, simultaneous send and receive, lost-wakeup races, early consumer exit, no reader, held leases, repeated close, oversized packet, invalid timebase and failure after commit. Assert bounded retention, no deadlock, one outcome and safe reuse or explicit invalidation.
+5. **App migration.** Replace duplicated mobile speech logic only after parity. Use a non-speech example to prove the abstraction. Measure time to first usable and first committed result separately, queue high-water marks, overrun count, cancellation to quiescence and steady memory. Keep deadlines and presentation policy outside the model.

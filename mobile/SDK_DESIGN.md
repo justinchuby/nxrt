@@ -1,0 +1,145 @@
+# One SDK for packaged inference
+
+**Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
+
+Proposal for [the mobile epic](https://github.com/justinchuby/nxrt/issues/6381). API sketches below are design targets. For shipping APIs see the [mobile guide](README.md).
+
+## What should feel easy?
+
+A user picks live captions, sees the supported languages and download size, and speaks. The app supplies microphone frames. It can change the model without knowing which tokenizer, prompt, encoder, cache or timing head the replacement uses. A developer bringing a new vibration classifier should have the same ability to run it on both platforms without waiting for a new SDK task enum.
+
+Today the [offline example](apple/Tests/NXRTTests/CatalogTests.swift) already hides graph names X and Y behind pixels and scores. But the [Swift](apple/Playground/Cohere.swift) and [Kotlin](android/playground/src/main/kotlin/ai/nxrt/playground/Cohere.kt) demos still implement model-specific decoding and alignment. Rust already has [paired speech contracts](../crates/nxrt-metadata/src/transcription/paired.rs), a [driver](../crates/nxrt-engine/src/transcription/paired.rs) and [timing projection](../crates/nxrt-engine/src/transcription/paired/timing.rs). Expose those semantics once. Verify package compatibility before replacing the demos.
+
+## Boundary
+
+```text
+App        scenario picker · permission · capture · playback · UI · consent
+                │                                      │
+Source     HF / local / enterprise → verified local package or directory
+                                                       │
+Swift / Kotlin   typed conveniences ──────── dynamic inputs and events
+                                      │
+C ABI                 descriptors · handles · values · cancellation
+                                      │
+Rust            inspect → resolve contract → prepare → run / stream
+                   ↑              ↑                       │
+          validated metadata   installed drivers    existing engine
+          or explicit bindings   + capabilities     workflow / sessions
+                                                          │
+                                               state groups · EPs
+```
+
+Keep bare graph Session and InvocationSession usable without inference metadata or a GenAI dependency. Keep ModelSource optional. Opening an installed package works offline. A programmatic caller can build the same validated contract from explicit bindings. Both paths enter the same resolver. A package can serve a CLI, a server and a phone without importing any UI assumptions.
+
+## Three views of one contract
+
+1. **Authored facts.** The importer declares graph components, application inputs, defaults, typed constraints, assets, control flow, state, publication and outputs in [inference metadata](../crates/nxrt-metadata/src/schema/ir.rs). Existing [task profiles and extensions](../crates/nxrt-metadata/src/schema/package.rs) give those facts domain meaning. A profile can bind several programs, such as an acoustic encoder and text decoder. Never infer their relationship from names.
+2. **Resolved interface.** Rust projects immutable descriptors from those facts and registered drivers. A descriptor answers what the caller can send and receive. Its logical keys need not be tensor names. A driver can expose one PCM input for a pair of tensor programs. Keep the underlying tensor interface independently discoverable when valid. Do not serialize a second copy of the workflow schema.
+3. **Availability now.** Intersect the contract with installed features, EP capabilities, resource policy and requested options. Report supported choices and structured reasons for excluded choices. Inspection can report unknown until preparation. Admission is rechecked at prepare and relevant run boundaries. An estimate reserves no memory.
+
+Discovery reads bounded metadata before allocating weights. Pin the selected package identity and entry through preparation. A remote catalog can advertise likely capabilities before download. Validate the installed package independently. Stale descriptors must trigger reinspection.
+
+### Descriptor and resolution rules
+
+| Projection | Minimum information |
+|---|---|
+| Interface | Stable entry ID, contract ID and version, underlying program references, availability with reasons |
+| Input | Application key, accepted value contract, cardinality, required/default, constraints, once or incremental delivery |
+| Option | Stable key, type, supported domain, default, when it can change, conflicts and prerequisites |
+| Output | Key, meaning and payload, units or timebase if relevant, delivery family, publication guarantee, optionality |
+| Execution | State scope, supported controls, limits and optional estimates with provenance |
+
+Match explicit entry and contract first. Otherwise use the declared compatible default or the sole compatible choice. Return candidates for ambiguity. Never choose the first map element. Reject unsupported required declarations at their declared scope. Skip unknown ignorable extensions only when the remaining interface is independently valid. An explicitly requested unsupported option fails with alternatives. For example, show “Word timestamps unavailable for this entry. Choose segment timing or disable timestamps.” Never invent timing by dividing a sentence evenly.
+
+Design for the target contract. Breaking schema changes are welcome when they improve generality or remove ambiguity. Update producers, validators, readers and fixtures together without maintaining parallel legacy paths. For each missing fact check the existing workflow, asset, task and extension contracts first. A driver owns invariant semantics such as how to interpret its timing head. Package-specific facts such as available languages must be authored. When a variable fact cannot be derived, extend the narrowest versioned contract with validator, importer and fixture together. Core schema changes require a cross-domain invariant and the repository's version gate. Never bury execution semantics in catalog JSON, Swift, Kotlin or an unvalidated options bag.
+
+Keep labels, ordering, artwork, microphone permissions, network policy, battery state and physical KV layout outside inference metadata. Store required sample rates, channel order, normalization, label assets, coordinate frames and algorithmic window rules where they affect correctness. Host chunk size is a transport choice. Explicitly label a windowed preview separately from a genuinely incremental decoder.
+
+## Developer experience
+
+Two paths share one execution. An optional typed facade checks a contract once and carries that proof. Dynamic callers can inspect and bind novel contracts. No generated model-specific classes. One-shot calls need no stream or retained state. Independent calls start fresh. Explicit sessions retain state across turns.
+
+```swift
+// Proposed Swift. The app owns the microphone and the caption view.
+let model = try await Model.open(localPackage)
+let speech = try await model.prepare(.transcription)
+let options = try speech.options(language: .auto, timestamps: .word)
+for try await update in speech.stream(microphone.frames, options: options) {
+    captions.apply(update)
+}
+```
+
+```kotlin
+// Proposed Kotlin. Cold collection creates one independent run.
+Model.open(localPackage).use { model ->
+    model.prepare(Transcription).use { speech ->
+        val options = speech.options(language = Auto, timestamps = Word)
+        speech.stream(microphone.frames, options).collect { captions.apply(it) }
+    }
+}
+```
+
+```swift
+// Same SDK, an unfamiliar model. Advanced users can select an entry explicitly.
+let manifest = try await Model.inspect(localPackage)
+let entry = try manifest.select(id: selectedID)
+let prepared = try await entry.prepare()
+let result = try await prepared.run(["pixels": .tensor(input)])
+let scores = try result.tensor("scores")
+```
+
+For a standard single-result task allow a convenience such as
+`try await model.run(.classification, image)`. It must delegate to the same resolver and driver as explicit preparation. In interactive apps prepare once and reuse. Expose structured errors with code, entry, field path, expected and actual values, recovery choices and the Rust cause. Keep raw prompts, media and credentials out of diagnostics by default.
+
+Use a small value vocabulary for tensors, scalars, UTF-8 and owned or leased byte buffers. Registered codecs give buffers precise media meaning. Structured results such as word spans have versioned field schemas and typed projections. Keep large payloads out of JSON. No platform image object crosses C. A platform adapter can wrap compatible pixels or copy once when the contract requires conversion. Rust owns model preprocessing. Make origin, strides, color space, sample rate and timebase explicit at that boundary.
+
+## Execution, state and failure
+
+See [Streaming workflows](STREAMING_WORKFLOW.md) for the duplex API, framing, delivery, transaction reconciliation, backpressure and conformance plan.
+
+```text
+Prepared model (shareable immutable assets and plan)
+    ├── independent run A → private state
+    ├── independent run B → private state
+    └── explicit session → committed state v0
+             turn 1 → previews → commit → v1
+             turn 2 → previews → cancel → v1
+             turn 3 → commit             → v2
+```
+
+- A prepared object can share immutable resources. It does not promise parallel execution on a single backend. Serialize mutable access on its owner worker. A second writer on one session gets Busy. Reset requires idle. A run retains everything it uses through completion. Close rejects new work, cancels active work and drains before release. Repeated close is safe.
+- The engine owns publication of state groups. Drivers own semantic interpretation. EPs own physical representation. Fork, checkpoint and recovery are optional capabilities of the live state. A cancelled uncommitted turn preserves the last committed state where guaranteed. If exact recovery is unavailable, reject requests requiring it up front or surface a failed session requiring explicit reset. Never silently replay external effects.
+- Preserve existing Materialized, Events and Revisions output families, emit modes and CommitOnly or ProvisionalRevisions rules. A stream transports those semantics. A final-looking preview cannot override a transaction boundary. Commit-only outputs stay invisible before commit. A driver may revise a UI hypothesis computed from separately committed windows, explicitly identifying that distinct scope.
+- Give each run ordered sequence numbers. Identify turn, output and logical item. Revision updates carry a revision ID and target. Reuse existing envelopes. A commit confirms the published cut. Abort invalidates outstanding previews for that turn. Exactly one terminal result follows all deliverable events. Cancellation racing a successful commit reports the committed cut. Never retract earlier committed turns.
+- Example for captions: replace segment 7 with “good”, replace it with “good morning”, finalize and commit segment 7, preview segment 8, then cancel. The UI keeps segment 7 and removes segment 8. Word spans use absolute input sample offsets with a declared rate and half-open ranges. Track resampling and overlap once in Rust. Chunk boundaries cannot reset the clock.
+- Accept bounded input and output queues with backpressure in both directions. Start the reader before feeding audio. Never block cancellation behind a full queue. Preserve every raw revision. Only sample self-contained display snapshots after applying the complete sequence. Never drop deltas, final results or audio silently. A non-pausable source reports a discontinuity or fails with a recoverable overrun. End of input flushes the last window. Cancel discards pending work. A consumer disappearing cancels its run and releases buffers.
+- Expose stream output only when supported. A one-shot result can be implemented by folding a finite lossless stream if the contract defines the fold. An unbounded stream has no implicit collection. Progress is optional, best effort and separate from semantic results.
+
+## Binding and deployment
+
+Use the existing workflow interpreter and managed execution paths. Reuse the paired speech driver for paired speech. Implement missing reusable streaming coordination in Rust. Keep domain-specific dependencies feature gated. The optional workflow surface can initially ship in the GenAI bundle. Base graph users should not link speech or text dependencies.
+
+The [workflow C API](../crates/nxrt-capi/src/workflow.rs) currently requires owner-thread serialization. Extend it with opaque inspected, prepared and run handles, descriptor queries, input submission, finish-input, next, cancellation and release. Keep synchronous run for one-shot uses. A bounded nonblocking pump reports readiness, would-block, end and errors distinctly. Provide wakeups without polling loops. Use an independently lifetime-safe cancellation token from any thread. Never concurrently release the owner handle. No callbacks under engine locks. Retain borrowed inputs through asynchronous completion or copy before returning. Output leases live until explicit release even after the run closes. Validate sizes, shapes and lengths before use.
+
+Swift async sequences and Kotlin Flow adapt the same pump. Propagate task cancellation and lifecycle teardown. Keep model work off the UI thread. Generate the ABI header and verify exports, layouts and bindings in CI. The mobile distribution crate only links selected features. A third-party driver registers a versioned contract, validator, projection and executor in trusted host code. Packages cannot load arbitrary native plugins or scripts.
+
+## Test the design against different workloads
+
+| Workload | What the caller sees | What belongs below the binding |
+|---|---|---|
+| Tabular risk or sensor model | Named features → score | Shape, feature order, missing-value rules, calibrated output |
+| Segmentation | Oriented image → mask in source coordinates | Transform, padding, inverse mapping and label assets |
+| Multimodal chat | Ordered message parts → text deltas | Template, media tokens, history and stop rules |
+| Paired ASR | PCM → revisable captions and optional word spans | Frontend, language prompt, window policy, decoding and alignment |
+| TTS or music | Text or controls → audio or ordered PCM chunks | Seed, codec, overlap, rate and final flush |
+| Diffusion | Prompt, seed and optional inputs → image | Scheduler, RNG state and optional progress or previews |
+| Recurrent control | Sensor frames → ordered decisions | Persistent hidden state, reset boundary and explicit discontinuity policy |
+
+These are design tests, not claims of shipping model support. A new architecture with an existing contract should require only an importer and assets. A new algorithm may require a registered driver. A new presentation should require only app changes.
+
+## Delivery gates
+
+1. **Contract discovery.** Inventory the nine Playground scenarios. For every app constant record its metadata path, invariant driver rule or host policy. Expose inspect and prepare on both platforms. Test missing features, unknown extensions, multiple entries, stale packages and a never-before-seen tensor model. Compare normalized descriptors across Rust, Swift and Kotlin.
+2. **First complete slice.** Run a packaged paired speech fixture through the existing Rust driver and both SDKs. Move prompts, token loops, segmentation and timing out of both apps. Compare text, stop reason and sample offsets against Rust with varying frame sizes, silence, tail flush and multiple languages. Exercise slow consumers, cancellation while full, reset and two isolated sessions. Delete replaced platform paths in the same migration.
+3. **Prove generality.** Migrate a one-shot classifier, segmentation and one audio output task. Verify equivalent typed and dynamic results, optional feature costs, offline reopening and failure recovery. Make a second compatible package selectable with zero binding or app code changes. Keep one standalone consumer per platform using only distributed artifacts.
+4. **Release gate.** Check ABI generation and symbol parity, packaged fixture conformance, owner-thread shutdown and leak tests. Measure first result, steady latency, memory, battery and thermal behavior on constrained physical devices before claiming production readiness. Keep per-frame allocation and transfer regressions visible.
