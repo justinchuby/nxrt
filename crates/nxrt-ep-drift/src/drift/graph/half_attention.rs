@@ -139,19 +139,19 @@ fn tile_threads(width: i32, cooperative: bool) -> Option<u32> {
 
 const LONG_TILE_BYTES: u32 = 32 * (128 + 1) * 4;
 
-// The direct FP32 store writes a full 32-row tile. Unlike the narrowing
-// path it cannot slide the last group back over previously written rows.
+// The wide direct store writes 32 rows unconditionally. The shared
+// store can slide the last tile back and suppress its overlapping prefix.
 pub(crate) fn dense_float_tiles(
     [heads, kv_heads, queries, keys, width]: [i32; 5],
     bytes: u32,
 ) -> bool {
     // Medium rows fit in the existing 32x128 score slab after the PV
     // barrier. Each lane stores pairs from one quarter of a row.
-    let shared = (64..=128).contains(&width) && width % 8 == 0;
-    if queries % 32 != 0
-        || queries < 1024
-        || keys < 1024
-        || (!shared && width != 512)
+    // Require eight query groups and two complete key windows to
+    // amortize packing. Only the shared store masks overlapping rows.
+    let shared = (64..=128).contains(&width) && width % 8 == 0 && queries >= 256 && keys >= 256;
+    let direct = width == 512 && queries % 32 == 0 && queries >= 1024 && keys >= 1024;
+    if !(direct || shared)
         || bytes < LONG_TILE_BYTES
         || heads <= 0
         || kv_heads <= 0
@@ -202,7 +202,9 @@ fn tiled_source(
     // after the final PV barrier. Short banks keep the smaller kernel.
     // The independent kernel must reduce the same key windows so
     // changing the query batch cannot change half rounding.
-    let long = width >= 40 && keys >= 512 && bytes >= LONG_TILE_BYTES;
+    // Dense FP32 always uses the cooperative 128-key product. Keep
+    // the half-precision window independent of the FP32 tuning threshold.
+    let long = elem == "float" || (width >= 40 && keys >= 512 && bytes >= LONG_TILE_BYTES);
     let groups = if cooperative { 4 } else { 1 };
     let stride = if long { 128 } else { 32 };
     let lane_keys = stride / 4;
@@ -1010,6 +1012,27 @@ mod tests {
         g.set_outputs(vec![out]);
         g.insert_node(node);
         g
+    }
+
+    #[test]
+    fn shared_float_tiles_cover_partial_groups_and_keep_direct_stores_aligned() {
+        for tail in 0..32 {
+            assert!(dense_float_tiles(
+                [4, 2, 256 + tail, 257, 64],
+                LONG_TILE_BYTES
+            ));
+            assert_eq!(
+                dense_float_tiles([4, 2, 1024 + tail, 1024, 512], LONG_TILE_BYTES),
+                tail == 0
+            );
+        }
+        for (q, k) in [(255, 1024), (1024, 255)] {
+            assert!(!dense_float_tiles([4, 2, q, k, 128], LONG_TILE_BYTES));
+        }
+        assert!(!dense_float_tiles(
+            [4, 2, 257, 257, 64],
+            LONG_TILE_BYTES - 1
+        ));
     }
 
     #[test]

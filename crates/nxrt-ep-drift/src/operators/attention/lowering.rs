@@ -2058,19 +2058,13 @@ pub(crate) fn score_softmax_value_prefill(
 
     // Adjacent dense queries visit identical K/V rows. Unroll them together
     // so each SIMD group can reuse both loads without changing reduction order.
-    let rows = if mask.is_none()
-        && !causal
-        && flat_key.is_none()
-        && flat_value.is_none()
-        && queries >= 1024
-        && queries % 2 == 0
-        && keys >= 1024
-    {
+    let dense = mask.is_none() && !causal && flat_key.is_none() && flat_value.is_none();
+    let rows = if dense && queries >= 1024 && queries % 2 == 0 && keys >= 1024 {
         2
     } else {
         1
     };
-    if rows == 2
+    if dense
         && depth == vd
         && builder.supports_tensor_ops()?
         && let Some((source, tiles)) = crate::drift::graph::dense_float_source(
@@ -2115,8 +2109,9 @@ MAIN_FUNCTION($0) {{
         let query = pack(builder, &query, q)?;
         let key = pack(builder, &key, kv)?;
         let value = builder.reshape(&value, kv)?;
-        // SAFETY: grouped heads are validated by AttentionSpec. Each group owns
-        // 32 complete output rows, with the final key tile slid in bounds.
+        // SAFETY: AttentionSpec validates grouped heads. Partial groups
+        // slide in bounds and only write rows after the preceding tile.
+        // The unguarded wide store requires a complete query tile.
         let mut out = unsafe {
             builder.shader(
                 &source,
