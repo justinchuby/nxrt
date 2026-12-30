@@ -209,6 +209,7 @@ impl BlockFormat {
                 Self::Mxfp4 => decode_mxfp4_block_neon_dispatch,
                 Self::Iq4Nl => decode_iq4_nl_block_neon_dispatch,
                 Self::Iq4Xs => decode_iq4_xs_block_neon_dispatch,
+                Self::Iq3S => decode_iq3_s_neon_dispatch,
                 _ => self.scalar_decoder(),
             };
         }
@@ -2601,6 +2602,50 @@ unsafe fn decode_nibbles_scaled_neon(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn decode_iq3_s_neon_dispatch(block: &[u8], output: &mut [f32]) {
+    // SAFETY: BlockFormat::decoder checks NEON before selecting this decoder.
+    unsafe { decode_iq3_s_neon(block, output) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_iq3_s_neon(block: &[u8], output: &mut [f32]) {
+    use std::arch::aarch64::*;
+    assert_eq!(block.len(), IQ3_S_BLOCK_BYTES);
+    assert_eq!(output.len(), IQ_SUPER_QK);
+    let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+    let bits = vcreate_u8(0x8040201008040201);
+    for group in 0..8 {
+        let nibble = (block[106 + group / 2] >> (4 * (group % 2))) & 15;
+        let delta = vdupq_n_f32(scale * f32::from(1 + 2 * nibble));
+        let high = block[66 + group];
+        for pair in 0..4 {
+            let offset = group * 8 + pair * 2;
+            let grid = |i: usize| {
+                let index = usize::from(block[2 + offset + i])
+                    | (usize::from((high >> (pair * 2 + i)) & 1) << 8);
+                u64::from(IQ3S_GRID[index])
+            };
+            let magnitudes = vcreate_u8(grid(0) | (grid(1) << 32));
+            let signs = vtst_u8(vdup_n_u8(block[74 + offset / 2]), bits);
+            // Apply signs to the small integer magnitudes before widening.
+            let signed = vmovl_s8(vreinterpret_s8_u8(vsub_u8(
+                veor_u8(magnitudes, signs),
+                signs,
+            )));
+            let lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(signed)));
+            let hi = vcvtq_f32_s32(vmovl_high_s16(signed));
+            // SAFETY: each pair fills eight consecutive lanes in the checked 256-lane output.
+            unsafe {
+                let dst = output.as_mut_ptr().add(4 * offset);
+                vst1q_f32(dst, vmulq_f32(delta, lo));
+                vst1q_f32(dst.add(4), vmulq_f32(delta, hi));
+            }
+        }
+    }
+}
+
 fn decode_iq3_s_block(block: &[u8], output: &mut [f32]) {
     debug_assert_eq!(block.len(), IQ3_S_BLOCK_BYTES);
     debug_assert_eq!(output.len(), IQ_SUPER_QK);
@@ -4683,6 +4728,23 @@ mod tests {
         // Byte 0x98 therefore gives 2.5*codebook[8] = 2.5 at y[0] and
         // 2.5*codebook[9] = 32.5 at y[16].
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn iq3_s_dispatch_matches_scalar_for_all_signs_and_grid_indices() {
+        let decode = BlockFormat::Iq3S.decoder();
+        for byte in 0..=255u8 {
+            for high in [0, 255, byte] {
+                let mut block = [byte; IQ3_S_BLOCK_BYTES];
+                block[66..74].fill(high);
+                block[..2].copy_from_slice(&[byte, [0, 128, 60, 188][usize::from(high % 4)]]);
+                let mut got = [0.; IQ_SUPER_QK];
+                let mut expected = got;
+                decode(&block, &mut got);
+                decode_iq3_s_block(&block, &mut expected);
+                assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+        }
     }
 
     #[test]

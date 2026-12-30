@@ -175,6 +175,10 @@ pub(super) fn q4_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
 }
 
 pub(super) fn rows8_dot() -> Rows8Dot {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if let Some(k) = super::rows8_dotprod::select::<false>() {
+        return k.rows8;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::isa::avx512_vnni() {
@@ -213,6 +217,10 @@ pub(super) fn q4_k_rows8_gemm_scalar(
 }
 
 pub(super) fn rows8_gemm_dot() -> Rows8GemmDot {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if let Some(k) = super::rows8_dotprod::select::<false>().and_then(|k| k.gemm4) {
+        return k;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::isa::avx512_vnni() {

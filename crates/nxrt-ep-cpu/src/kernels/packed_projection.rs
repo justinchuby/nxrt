@@ -1293,6 +1293,8 @@ mod q8_0_avx2;
 mod q8_0_rows8;
 mod q8_k;
 mod rows8_common;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod rows8_dotprod;
 
 #[cfg(test)]
 mod tests;
