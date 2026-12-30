@@ -433,12 +433,10 @@ mod selected_clock_tests {
     -> anyhow::Result<()> {
         let tokenizer = test_budget_regex_tokenizer()?;
         let ids: Vec<_> = (0..512).map(|index| index % 2).collect();
-        let original = upstream_tokenizers::Tokenizer::from_bytes(
-            tokenizer.inner().to_string(false)?.as_bytes(),
-        )
-        .map_err(anyhow::Error::from_boxed)?;
+        let original = tokenizers::from_bytes(tokenizer.inner().to_string(false)?.as_bytes())
+            .map_err(anyhow::Error::from_boxed)?;
         let expected = original
-            .decode(&ids, true)
+            .decode(&ids, &tokenizers::DecodeOptions::default())
             .map_err(anyhow::Error::from_boxed)?;
         let scope = ProcessorAllocationScope::standalone(64 * 1024 * 1024);
         {

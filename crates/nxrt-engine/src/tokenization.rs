@@ -1144,13 +1144,12 @@ mod tests {
                 "model":{"type":"BPE","vocab":{"a</w>c":0,"b":1},"merges":[]}
             }))?,
         )?;
-        let oracle =
-            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        let oracle = tokenizers::from_file(&path).map_err(anyhow::Error::from_boxed)?;
         let first = oracle
-            .decode(&[0], true)
+            .decode(&[0], &tokenizers::DecodeOptions::default())
             .map_err(anyhow::Error::from_boxed)?;
         let rejected = oracle
-            .decode(&[0, 1], true)
+            .decode(&[0, 1], &tokenizers::DecodeOptions::default())
             .map_err(anyhow::Error::from_boxed)?;
         assert_eq!(first, "ac");
         assert_eq!(rejected, "a cb");
@@ -1529,6 +1528,17 @@ impl TokenRows<Vec<u8>> {
 #[cfg(test)]
 pub(crate) mod sparse_inventory_tests {
     use super::*;
+    // Sparse decoder fixtures deliberately omit some <0xNN> entries. Tokenizers
+    // 1.x requires all 256 for BPE encoding. Disable only that encoder option
+    // in the reference, preserving the vocabulary and ByteFallback decoder.
+    pub(crate) fn sparse_decoder_reference(
+        path: &std::path::Path,
+    ) -> anyhow::Result<tokenizers::Tokenizer> {
+        let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        document["model"]["byte_fallback"] = serde_json::json!(false);
+        tokenizers::from_bytes(&serde_json::to_vec(&document)?).map_err(anyhow::Error::from_boxed)
+    }
+
     pub(crate) fn fixture(fallback: bool) -> Tokenizer {
         let decoder = if fallback {
             serde_json::json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]})

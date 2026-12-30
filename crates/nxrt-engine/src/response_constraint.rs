@@ -4365,14 +4365,29 @@ mod tests {
             let path = scratch.path().join("tokenizer.json");
             std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
             let tokenizer = Tokenizer::from_file(&path).unwrap();
-            let independent = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+            let independent = tokenizers::from_file(&path).unwrap();
             if strip {
-                assert_eq!(independent.decode(&[10, 9, 9], true).unwrap(), "\"A");
+                assert_eq!(
+                    independent
+                        .decode(&[10, 9, 9], &tokenizers::DecodeOptions::default())
+                        .unwrap(),
+                    "\"A"
+                );
                 let mut ending = vec![10];
                 ending.extend(std::iter::repeat_n(9, 1001));
-                assert_eq!(independent.decode(&ending, true).unwrap(), "\"A\"");
+                assert_eq!(
+                    independent
+                        .decode(&ending, &tokenizers::DecodeOptions::default())
+                        .unwrap(),
+                    "\"A\""
+                );
             } else {
-                assert_eq!(independent.decode(&[4, 5], true).unwrap(), "7");
+                assert_eq!(
+                    independent
+                        .decode(&[4, 5], &tokenizers::DecodeOptions::default())
+                        .unwrap(),
+                    "7"
+                );
             }
             let build = |workspace| {
                 ContentConstraint::json_schema(
@@ -4753,11 +4768,12 @@ mod tests {
         let path = root.path().join("tokenizer.json");
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let tokenizer = Tokenizer::from_file(&path).unwrap();
-        let original = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+        let original =
+            crate::tokenization::sparse_inventory_tests::sparse_decoder_reference(&path).unwrap();
         if trailing_stop > 0 {
             assert!(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || original.decode(&[], true)
+                    || original.decode(&[], &tokenizers::DecodeOptions::default())
                 ))
                 .is_err(),
                 "unmodified Strip has a real undefined empty EOS boundary"
@@ -4810,7 +4826,10 @@ mod tests {
                     continue;
                 }
                 assert_eq!(
-                    original.decode(&ids, true).unwrap() == "7",
+                    original
+                        .decode(&ids, &tokenizers::DecodeOptions::default())
+                        .unwrap()
+                        == "7",
                     expected,
                     "independent full decoder terminal oracle: distribution={distribution:?}, prefix={prefix:?}, candidate={}",
                     candidate.token_id
@@ -4883,7 +4902,7 @@ mod tests {
         let path = root.path().join("tokenizer.json");
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let tokenizer = Tokenizer::from_file(&path).unwrap();
-        let original = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+        let original = tokenizers::from_file(&path).unwrap();
         let scope = crate::ProcessorAllocationScope::standalone(256 * 1024 * 1024);
         let publication = crate::publication_decoder::PreparedPublicationDecoder::prepare(
             &tokenizer, &options, &scope, None,
@@ -4933,7 +4952,13 @@ mod tests {
             // Every rejected non-EOS candidate has an immutable non-a prefix,
             // which the independent complete decoder keeps before the match.
             assert_eq!(
-                original.decode(&[candidate.token_id, 3], true).unwrap() == "7",
+                original
+                    .decode(
+                        &[candidate.token_id, 3],
+                        &tokenizers::DecodeOptions::default()
+                    )
+                    .unwrap()
+                    == "7",
                 expected
             );
             assert_eq!(
@@ -5113,7 +5138,9 @@ mod tests {
             let path = directory.path().join("tokenizer.json");
             std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
             let tokenizer = Tokenizer::from_file(&path).unwrap();
-            let original = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+            let original =
+                crate::tokenization::sparse_inventory_tests::sparse_decoder_reference(&path)
+                    .unwrap();
             assert_eq!(
                 tokenizer.inner().get_vocab_size(true),
                 7,
@@ -5169,7 +5196,10 @@ mod tests {
                 );
                 suffixes.into_iter().any(|suffix| {
                     let ids = prefix.iter().copied().chain(suffix).collect::<Vec<_>>();
-                    original.decode(&ids, true).unwrap() == target
+                    original
+                        .decode(&ids, &tokenizers::DecodeOptions::default())
+                        .unwrap()
+                        == target
                 })
             };
             let mut positive = 0;
@@ -5224,7 +5254,10 @@ mod tests {
                 }
                 for (candidate, &actual) in candidates.iter().zip(mask.as_slice()) {
                     let expected = if candidate.is_eos {
-                        original.decode(history, true).unwrap() == target
+                        original
+                            .decode(history, &tokenizers::DecodeOptions::default())
+                            .unwrap()
+                            == target
                     } else {
                         let prefix = history
                             .iter()
@@ -5246,7 +5279,10 @@ mod tests {
                 }
                 assert_eq!(
                     constraint.can_finish(&context, &scope).unwrap(),
-                    original.decode(history, true).unwrap() == target,
+                    original
+                        .decode(history, &tokenizers::DecodeOptions::default())
+                        .unwrap()
+                        == target,
                     "real EOF, pattern={pattern:?} history={history:?}"
                 );
             }
@@ -5263,7 +5299,7 @@ mod tests {
     fn contextual_test_tokenizer(
         decoders: Value,
         long_piece: &str,
-    ) -> (tempfile::TempDir, Tokenizer, upstream_tokenizers::Tokenizer) {
+    ) -> (tempfile::TempDir, Tokenizer, tokenizers::Tokenizer) {
         let base = byte_tokenizer(true, &[(4, "a"), (5, "X"), (6, long_piece)]);
         let mut value: Value =
             serde_json::from_str(&base.inner().to_string(false).unwrap()).unwrap();
@@ -5272,7 +5308,8 @@ mod tests {
         let path = directory.path().join("tokenizer.json");
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let tokenizer = Tokenizer::from_file(&path).unwrap();
-        let original = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+        let original =
+            crate::tokenization::sparse_inventory_tests::sparse_decoder_reference(&path).unwrap();
         (directory, tokenizer, original)
     }
     #[test]
@@ -5304,7 +5341,9 @@ mod tests {
         let history = [6, 6, 6];
         for next in [4, 6] {
             let complete = history.into_iter().chain([next, 5]).collect::<Vec<_>>();
-            let expected = original.decode(&complete, true).unwrap();
+            let expected = original
+                .decode(&complete, &tokenizers::DecodeOptions::default())
+                .unwrap();
             assert_eq!(expected, "7X");
             assert_eq!(
                 plan.decode(
@@ -5365,7 +5404,12 @@ mod tests {
             );
         }
         let finished = [6, 6, 6, 6, 5];
-        assert_eq!(original.decode(&finished, true).unwrap(), "7X");
+        assert_eq!(
+            original
+                .decode(&finished, &tokenizers::DecodeOptions::default())
+                .unwrap(),
+            "7X"
+        );
         assert!(
             constraint
                 .can_finish(
@@ -5385,7 +5429,12 @@ mod tests {
             json!([{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"Regex":"a+"},"content":"7"},{"type":"WordPiece","prefix":"##","cleanup":false}]),
             &long,
         );
-        assert_eq!(original.decode(&[6, 3], true).unwrap(), "7");
+        assert_eq!(
+            original
+                .decode(&[6, 3], &tokenizers::DecodeOptions::default())
+                .unwrap(),
+            "7"
+        );
         let scope = crate::ProcessorAllocationScope::standalone(256 * 1024 * 1024);
         let options = GenerateOptions {
             max_new_tokens: 2,

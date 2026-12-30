@@ -909,11 +909,10 @@ mod tests {
             {"type":"Replace","pattern":{"Regex":"never"},"content":""}
         ]});
         std::fs::write(&path, serde_json::to_vec(&value)?)?;
-        let oracle =
-            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        let oracle = tokenizers::from_file(&path).map_err(anyhow::Error::from_boxed)?;
         assert_eq!(
             oracle
-                .decode(&[4, 4, 4], true)
+                .decode(&[4, 4, 4], &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?,
             ""
         );
@@ -1103,11 +1102,10 @@ mod tests {
             {"type":"Replace","pattern":{"String":"ab"},"content":"7"}
         ]});
         std::fs::write(&path, serde_json::to_vec(&value)?)?;
-        let independent =
-            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        let independent = tokenizers::from_file(&path).map_err(anyhow::Error::from_boxed)?;
         assert_eq!(
             independent
-                .decode(&[4, 5], true)
+                .decode(&[4, 5], &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?,
             "7"
         );

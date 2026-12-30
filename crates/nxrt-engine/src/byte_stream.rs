@@ -3457,8 +3457,7 @@ mod tests {
         check_replace_workspace("a")
     }
     #[test]
-    fn plain_fused_sparse_utf8_literal_and_empty_replace_match_independent_tokenizer()
-    -> anyhow::Result<()> {
+    fn plain_fused_sparse_utf8_literal_and_empty_replace_match_str_replace() -> anyhow::Result<()> {
         let seed = crate::tokenization::sparse_inventory_tests::fixture(false);
         for (pattern, content) in [("ab", "7"), ("", "|")] {
             let mut value = serde_json::to_value(seed.inner())?;
@@ -3472,8 +3471,7 @@ mod tests {
             let bytes = serde_json::to_vec(&value)?;
             let tokenizer =
                 Tokenizer::from_json_bytes(&bytes, "generic sparse fused UTF8 fixture")?;
-            let independent = upstream_tokenizers::Tokenizer::from_bytes(&bytes)
-                .map_err(anyhow::Error::from_boxed)?;
+
             assert!(ByteStreamContract::requests_literal_stream(&tokenizer)?);
             let contract=ByteStreamContract::resolve_output(&tokenizer,&Default::default())?
                 .context("explicit Fuse literal stream must be admitted without inventing a byte decoder")?;
@@ -3485,10 +3483,19 @@ mod tests {
             );
             assert!(matches!(contract.kinds[40], BytePieceKind::Text));
             assert!(contract.pieces.get(5).is_none());
-            for ids in [vec![4, 4], vec![1, 12], vec![4, 1, 12, 2, 40, 4]] {
-                let expected = independent
-                    .decode(&ids, true)
-                    .map_err(anyhow::Error::from_boxed)?;
+            // Tokenizers 1.x ignores empty literal patterns. Preserve the
+            // legacy UTF-8 boundary semantics independently with str::replace.
+            for (ids, fused) in [
+                (vec![4, 4], ""),
+                (vec![1, 12], "ab"),
+                (vec![4, 1, 12, 2, 40, 4], "abé😀<0xC3>"),
+            ] {
+                // Legacy Replace skips empty input, including an empty pattern.
+                let expected = if fused.is_empty() {
+                    String::new()
+                } else {
+                    fused.replace(pattern, content)
+                };
                 let mut state = contract.new_state();
                 let mut output = Vec::new();
                 for id in ids.iter().copied() {
@@ -3534,6 +3541,9 @@ mod tests {
                     .unwrap()
                     .decode(vec![text.into()])
                     .unwrap();
+                if !text.is_empty() {
+                    assert_eq!(expected, text.replace("", content));
+                }
                 for split in 0..=text.len() {
                     let mut state = contract.new_state();
                     let mut output = Vec::new();
