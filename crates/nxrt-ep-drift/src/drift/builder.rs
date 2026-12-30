@@ -163,8 +163,8 @@ pub(crate) struct Builder {
 
 impl Builder {
     #[cfg(feature = "fusion-ablation")]
-    pub(super) fn ablation(&self) -> nxrt_optimizer::ablation::Ablation {
-        self.device.api().ablation
+    pub(super) fn ablation(&self) -> &nxrt_optimizer::ablation::Ablation {
+        &self.device.api().ablation
     }
 
     pub(crate) fn supports_shader(&self) -> bool {

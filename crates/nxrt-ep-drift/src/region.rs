@@ -509,7 +509,10 @@ impl OptimizationPass for FuseCompareSelect {
     }
 }
 
-pub(super) struct FuseRegions;
+pub(super) struct FuseRegions {
+    #[cfg(feature = "fusion-ablation")]
+    pub(super) ablation: nxrt_optimizer::ablation::Ablation,
+}
 
 impl OptimizationPass for FuseRegions {
     fn name(&self) -> &str {
@@ -519,8 +522,16 @@ impl OptimizationPass for FuseRegions {
     fn run(&self, graph: &mut Graph, context: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
         // Admit and validate the composed rewrite once. CompareSelect is
         // just an intermediate representation until this pass builds its region.
-        FuseCastViews.run(graph, context)?;
-        FuseCompareSelect.run(graph, context)?;
+        #[cfg(feature = "fusion-ablation")]
+        {
+            self.ablation.run(&FuseCastViews, graph, context)?;
+            self.ablation.run(&FuseCompareSelect, graph, context)?;
+        }
+        #[cfg(not(feature = "fusion-ablation"))]
+        {
+            FuseCastViews.run(graph, context)?;
+            FuseCompareSelect.run(graph, context)?;
+        }
         let Ok(order) = graph.topological_order() else {
             return Ok(());
         };

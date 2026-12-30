@@ -104,7 +104,8 @@ impl StandardOpFusionConfig {
 
 /// Fuses decomposed standard-ONNX subgraphs into portable standard `ai.onnx`
 /// opset 17–29 operators.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(not(feature = "fusion-ablation"), derive(Copy))]
 pub struct StandardOpFusion {
     #[cfg(feature = "fusion-ablation")]
     ablation: crate::ablation::Ablation,
@@ -137,6 +138,10 @@ impl StandardOpFusion {
         self
     }
 
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) fn policy(&self) -> &crate::ablation::Ablation {
+        &self.ablation
+    }
     pub fn config(&self) -> StandardOpFusionConfig {
         self.config
     }
@@ -152,86 +157,74 @@ impl OptimizationPass for StandardOpFusion {
         let mut highest_emitted: u64 = 0;
         let mut emitted = HashSet::new();
 
-        let mut run_if_allowed =
-            |required_opset: u64,
-             graph: &mut Graph,
-             f: fn(&mut Graph, &PassContext, &mut HashSet<NodeId>) -> Result<bool>|
-             -> Result<()> {
-                if !self.config.allows_opset(initial_opset, required_opset) {
-                    return Ok(());
-                }
-                if f(graph, ctx, &mut emitted)? {
-                    highest_emitted = highest_emitted.max(required_opset);
-                }
-                Ok(())
-            };
-
-        // Run compound operators first so their inner ops are not prematurely
-        // claimed by smaller elementwise rules.
-        // Compile out the test controls and their identifiers in production.
-        macro_rules! enabled {
-            ($rule:ident) => {{
+        // Each rule reports the highest opset it actually emitted. This
+        // also detects one-for-one replacements that keep the node count.
+        macro_rules! apply {
+            ($rule:ident, $body:expr) => {{
                 #[cfg(feature = "fusion-ablation")]
-                {
-                    self.ablation.allows(crate::ablation::Fusion::$rule)
-                }
+                let enabled = self.ablation.enter(crate::ablation::Fusion::$rule);
                 #[cfg(not(feature = "fusion-ablation"))]
-                {
-                    true
+                let enabled = true;
+                if enabled {
+                    let version = $body;
+                    if version > 0 {
+                        highest_emitted = highest_emitted.max(version);
+                        #[cfg(feature = "fusion-ablation")]
+                        self.ablation.changed(crate::ablation::Fusion::$rule);
+                    }
                 }
             }};
         }
-        if enabled!(LinearAttention) {
-            run_if_allowed(
+        macro_rules! emit {
+            ($version:expr, $rewrite:expr) => {
+                if self.config.allows_opset(initial_opset, $version)
+                    && $rewrite(graph, ctx, &mut emitted)?
+                {
+                    $version
+                } else {
+                    0
+                }
+            };
+        }
+
+        // Compound operators must see their internal edges before smaller rules.
+        apply!(
+            LinearAttention,
+            emit!(
                 OPSET_LINEAR_ATTENTION,
-                graph,
-                linear_attention::fuse_linear_attention,
-            )?;
-        }
-        if enabled!(Attention) {
-            run_if_allowed(OPSET_ATTENTION, graph, fuse_attention)?;
-        }
-        if enabled!(RotaryEmbedding) {
-            run_if_allowed(OPSET_ROTARY_EMBEDDING, graph, rotary::fuse_rotary_embedding)?;
-        }
-        if enabled!(LayerNormalization) {
-            run_if_allowed(OPSET_LAYER_NORM, graph, fuse_layer_norm)?;
-        }
-        if enabled!(RmsNormalization) {
-            run_if_allowed(OPSET_RMS_NORM, graph, fuse_rms_norm)?;
-        }
-        if enabled!(Gelu) {
-            run_if_allowed(OPSET_GELU, graph, fuse_gelu)?;
-        }
-        if enabled!(Activation) {
-            run_if_allowed(OPSET_SWISH, graph, fuse_scaled_swish)?;
-            highest_emitted =
-                highest_emitted.max(fuse_activations(graph, self.config, &mut emitted));
-        }
-
-        if enabled!(Gate)
-            && self.config.allows_opset(initial_opset, 28)
-            && fuse_gate::<28>(graph, ctx, &mut emitted)?
-        {
-            highest_emitted = highest_emitted.max(28);
-        }
-        if enabled!(Gate)
-            && self.config.allows_opset(initial_opset, 29)
-            && fuse_gate::<29>(graph, ctx, &mut emitted)?
-        {
-            highest_emitted = highest_emitted.max(29);
-        }
-
-        // Keep matrix projections on the existing import whenever possible.
-        if enabled!(Projection) && self.config.allows_opset(initial_opset, 13) {
-            highest_emitted = highest_emitted.max(projection::fuse(
-                graph,
-                self.defer_matmul_bias,
-                self.config
-                    .allows_opset(initial_opset, nxrt_ir::gemm::ND_GEMM_OPSET),
-                &mut emitted,
-            )?);
-        }
+                linear_attention::fuse_linear_attention
+            )
+        );
+        apply!(Attention, emit!(OPSET_ATTENTION, fuse_attention));
+        apply!(
+            RotaryEmbedding,
+            emit!(OPSET_ROTARY_EMBEDDING, rotary::fuse_rotary_embedding)
+        );
+        apply!(LayerNormalization, emit!(OPSET_LAYER_NORM, fuse_layer_norm));
+        apply!(RmsNormalization, emit!(OPSET_RMS_NORM, fuse_rms_norm));
+        apply!(Gelu, emit!(OPSET_GELU, fuse_gelu));
+        apply!(Activation, {
+            let swish = emit!(OPSET_SWISH, fuse_scaled_swish);
+            swish.max(fuse_activations(graph, self.config, &mut emitted))
+        });
+        apply!(Gate, {
+            let first = emit!(28_u64, fuse_gate::<28>);
+            first.max(emit!(29_u64, fuse_gate::<29>))
+        });
+        apply!(
+            Projection,
+            if self.config.allows_opset(initial_opset, 13) {
+                projection::fuse(
+                    graph,
+                    self.defer_matmul_bias,
+                    self.config
+                        .allows_opset(initial_opset, nxrt_ir::gemm::ND_GEMM_OPSET),
+                    &mut emitted,
+                )?
+            } else {
+                0
+            }
+        );
 
         if highest_emitted > 0 {
             apply_default_opset_bump(graph, initial_opset, highest_emitted, &emitted);

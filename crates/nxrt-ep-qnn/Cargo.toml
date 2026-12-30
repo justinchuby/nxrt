@@ -48,3 +48,6 @@ tempfile = "3"
 
 [lints]
 workspace = true
+
+[features]
+fusion-ablation = ["nxrt-optimizer/fusion-ablation"]

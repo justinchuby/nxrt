@@ -2455,6 +2455,23 @@ mod tests {
             .is_some_and(|unit| matches!(unit.ops.as_slice(), [op] if op.qnn_op_type == "MatMul"))
     }
 
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn ablation_declines_qdq_without_claiming_its_producers() {
+        use nxrt_optimizer::ablation::{Ablation, Fusion};
+        let f = runtime_qdq_matmul_fixture(None);
+        let mut config = QnnConfig::htp();
+        let off = Ablation::default()
+            .without([Fusion::QnnQdqMatMul])
+            .observed();
+        config.ablation = off.clone();
+        let (control, _) = mock_runtime(config, false, false, false);
+        let (default, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        assert!(!is_fused_runtime_matmul(&control, &f.graph, f.quantize));
+        assert_eq!(off.snapshot()[&Fusion::QnnQdqMatMul].skipped, 1);
+        assert!(is_fused_runtime_matmul(&default, &f.graph, f.quantize));
+    }
+
     #[test]
     fn runtime_qdq_matmul_preserves_physical_rhs_in_both_layouts() {
         for perm in [None, Some(&[1, 0][..])] {

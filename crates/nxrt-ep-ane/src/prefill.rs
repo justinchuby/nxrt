@@ -469,6 +469,8 @@ impl Counters {
     }
 }
 pub struct MixedPrecisionProvider {
+    #[cfg(feature = "fusion-ablation")]
+    ablation: nxrt_optimizer::ablation::Ablation,
     host: Arc<dyn ExecutionProvider>,
     profile: Profile,
     packed: Option<PackedTarget>,
@@ -484,6 +486,12 @@ pub struct MixedPrecisionProvider {
     counters: Arc<Counters>,
 }
 impl MixedPrecisionProvider {
+    #[cfg(feature = "fusion-ablation")]
+    pub fn with_ablation(mut self, policy: nxrt_optimizer::ablation::Ablation) -> Self {
+        self.ablation = policy;
+        self
+    }
+
     /// Opt in to FP16 internal arithmetic with F32 graph boundaries.
     pub fn new(host: Arc<dyn ExecutionProvider>, profile: Profile) -> Result<Self> {
         profile.validate()?;
@@ -502,6 +510,8 @@ impl MixedPrecisionProvider {
     fn from_host(host: Arc<dyn ExecutionProvider>, profile: Profile, parallel: bool) -> Self {
         Self {
             parallel,
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             projection_budget: ProjectionBudget::Extra(0),
             host,
             profile,
@@ -2541,6 +2551,8 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 pass.set_fusion_boundary(boundary.clone());
             }
         }
+        #[cfg(feature = "fusion-ablation")]
+        let host_count = passes.len();
         passes.push(Box::new(residual::Fuse {
             profile: self.profile,
             packed: self.packed.clone(),
@@ -2551,6 +2563,12 @@ impl ExecutionProvider for MixedPrecisionProvider {
             && self.profile.min_rows.get() > 1
         {
             passes.push(Box::new(chain::Fuse(self.profile)));
+        }
+        #[cfg(feature = "fusion-ablation")]
+        {
+            let mut own = passes.split_off(host_count);
+            self.ablation.register(&mut own);
+            passes.extend(own);
         }
         passes
     }

@@ -21,6 +21,8 @@ pub struct MlxEp {
     ort_api: *const ort::OrtApi,
     ep_api: *const ort::OrtEpApi,
     name: CString,
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) ablation: nxrt_optimizer::ablation::Ablation,
     enable_compile: bool,
     memory_info: *mut ort::OrtMemoryInfo,
     quarantine: Arc<SessionQuarantine>,
@@ -60,6 +62,8 @@ impl MlxEp {
             ort_api,
             ep_api,
             name: name.to_owned(),
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             enable_compile,
             memory_info,
             quarantine: Arc::new(SessionQuarantine::new()),
@@ -160,6 +164,8 @@ unsafe extern "C" fn get_capability(
                 graph,
                 support,
                 ep.enable_compile,
+                #[cfg(feature = "fusion-ablation")]
+                &ep.ablation,
                 &ep.shadow,
             )
         })
@@ -226,6 +232,8 @@ unsafe extern "C" fn compile(
                 ep.ort_api,
                 crate::runtime::CompileOptions {
                     enable_compile: ep.enable_compile,
+                    #[cfg(feature = "fusion-ablation")]
+                    ablation: ep.ablation.clone(),
                     quarantine: Arc::clone(&ep.quarantine),
                     shadow: Arc::clone(&ep.shadow),
                     parallel_worker: ep.parallel_worker.clone(),

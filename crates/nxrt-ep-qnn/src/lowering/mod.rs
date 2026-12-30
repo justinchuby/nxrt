@@ -901,6 +901,15 @@ pub(crate) fn lower_graph_candidates_in_order(
             {
                 match fused {
                     Ok(unit) => {
+                        #[cfg(feature = "fusion-ablation")]
+                        if !runtime
+                            .config()
+                            .ablation
+                            .select(nxrt_optimizer::ablation::Fusion::QnnQdqMatMul)
+                        {
+                            continue;
+                        }
+
                         for &cid in &unit.consumed_nodes {
                             claimed_by_fusion.insert(cid);
                         }
@@ -934,6 +943,19 @@ pub(crate) fn lower_graph_candidates_in_order(
                 )
             };
             if let Some(Ok(unit)) = fused_unit {
+                #[cfg(feature = "fusion-ablation")]
+                if !runtime
+                    .config()
+                    .ablation
+                    .select(if node.op_type == "Split" {
+                        nxrt_optimizer::ablation::Fusion::QnnQdqSplit
+                    } else {
+                        nxrt_optimizer::ablation::Fusion::QnnQdqResidual
+                    })
+                {
+                    continue;
+                }
+
                 for &cid in &unit.consumed_nodes {
                     claimed_by_fusion.insert(cid);
                 }
