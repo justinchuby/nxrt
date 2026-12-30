@@ -30,3 +30,8 @@ The existing `fusion-ablation` table is a migration constraint. Move each
 provider's entries and coverage checks together. Keep
 `python3 scripts/check_fusion_registry.py` passing throughout the
 [migration](../../docs/architecture/FUSION.md#migration-and-acceptance).
+
+When moving a rule, test standard and decomposed inputs. Check numerical
+and state semantics, downstream compound matches and fallback. Review the
+[current preparation pipeline](../../docs/architecture/EP_GRAPH_PREPARATION.md)
+alongside the target architecture.

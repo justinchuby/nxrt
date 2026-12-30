@@ -27,5 +27,6 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## [Fusion target](../../docs/architecture/FUSION.md)
 
 Keep fusion diagnostics a separately discoverable, optional contract. Keep the
-base `ExecutionProvider` trait usable without it. Never require optimizer
-types, a rule list or diagnostic callbacks for execution.
+base `ExecutionProvider` trait usable without it. Third-party providers can
+use their own compiler. Ordinary execution must work without optimizer
+types, a fusion registry, observers or diagnostic callbacks.

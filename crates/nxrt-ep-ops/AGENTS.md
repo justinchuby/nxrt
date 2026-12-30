@@ -27,3 +27,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 Compose caller-selected portable passes through `onnx-passes`. Keep the basic
 folding path intact. Let the provider defer rewrites and validate its private
 candidate. Put shared mathematical patterns in `nxrt-optimizer`.
+
+First-party EPs use a common registration protocol for both graph passes
+and direct compiler selections. Each provider declares its private rules
+beside their implementation and chooses the order on its private graph.
