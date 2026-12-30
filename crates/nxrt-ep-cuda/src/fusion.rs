@@ -1,6 +1,10 @@
 //! Provider-local diagnostic descriptors for passes and direct compiler choices.
 nxrt_optimizer::fusion_rules! {
-    Rules, "cuda", true;
+    Rules, "cuda", [
+        LinearAttention, Attention, RotaryEmbedding, LayerNormalization, RmsNormalization,
+        Gelu, Activation, Gate, Projection, AffineMatMul, PackedGather, PackedGrouped,
+        AffineGather, PackedGroupedArithmeticStamp, SoftmaxFirstMoe,
+    ];
     CudaFixedPairRecordedAttention, "CudaFixedPairRecordedAttention", "required";
     CudaStorageAttentionFusion, "CudaStorageAttentionFusion", "private";
     CudaGgufPackedArithmetic, "CudaGgufPackedArithmetic", "required";

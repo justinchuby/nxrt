@@ -1656,7 +1656,14 @@ fn column_projection(graph: &Graph, node: &Node) -> Option<(ValueId, ProjectionP
 }
 
 fn pair_ordered_matmuls(
-    accept: impl Fn() -> bool,
+    mut accept: impl FnMut(
+        NodeId,
+        NodeId,
+        NodeId,
+        ValueId,
+        ValueId,
+        &mut std::collections::HashSet<NodeId>,
+    ) -> bool,
     graph: &Graph,
     order: &[NodeId],
     separate: &mut HashMap<NodeId, ValueId>,
@@ -1755,7 +1762,7 @@ fn pair_ordered_matmuls(
         {
             continue;
         }
-        if !accept() {
+        if !accept(*first, *second, *sigmoid, wide.output, *output, skipped) {
             continue;
         }
         paired.insert(
@@ -1770,7 +1777,6 @@ fn pair_ordered_matmuls(
         );
         separate.remove(first);
         separate.remove(second);
-        skipped.extend([*second, *sigmoid]);
     }
     if graph_timer().is_some() {
         eprintln!("drift-ordered-pairs count={}", paired.len());
@@ -3099,19 +3105,47 @@ fn compile_graph(
         .map_err(|errors| invalid(format!("invalid ONNX graph: {errors:?}")))?;
     let device_info = device.info()?;
     let subgroup = device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
-    let prepared = prepare::prepare(device, &device_info, subgroup, graph)?;
+    // A failed compilation cannot contribute hits or skipped controls to
+    // a successful fallback. Stage preparation and dispatches together.
+    #[cfg(feature = "fusion-ablation")]
+    let stage = Api {
+        ablation: device.api().ablation.staged(),
+        ..device.api().clone()
+    };
+    #[cfg(feature = "fusion-ablation")]
+    let api = &stage;
+    #[cfg(not(feature = "fusion-ablation"))]
+    let api = device.api();
+    let prepared = prepare::prepare(api, &device_info, subgroup, graph)?;
     let graph = prepared.as_ref();
     // Select only after matching and before consuming any producer or view.
-    macro_rules! select {
+    macro_rules! enabled {
         ($id:ident) => {{
             #[cfg(feature = "fusion-ablation")]
             {
-                device.api().ablation.select(crate::fusion::Rules::$id)
+                api.ablation.propose(crate::fusion::Rules::$id)
             }
             #[cfg(not(feature = "fusion-ablation"))]
             {
                 true
             }
+        }};
+    }
+    macro_rules! committed {
+        ($id:ident) => {{
+            #[cfg(feature = "fusion-ablation")]
+            api.ablation.changed(crate::fusion::Rules::$id);
+        }};
+    }
+    // A terminal emission can select one implementation without contracting
+    // the graph. Its observations are provisional until builder.compile.
+    macro_rules! dispatch {
+        ($id:ident) => {{
+            let accepted = enabled!($id);
+            if accepted {
+                committed!($id);
+            }
+            accepted
         }};
     }
     if graph
@@ -3276,7 +3310,15 @@ fn compile_graph(
     macro_rules! admit {
         ($id:ident, $root:expr, $members:expr $(, $outputs:expr)?) => {{
             let proposal = selection::Candidate::new($root, $members)$(.publish($outputs))?;
-            selection.commit(proposal, &mut skipped_views, || select!($id))
+            selection.commit(proposal, &mut skipped_views, || dispatch!($id))
+        }};
+    }
+    // Compound kernels can replace an already selected region only through
+    // an atomic upgrade which rechecks every participant at the new anchor.
+    macro_rules! upgrade {
+        ($id:ident, $root:expr, $members:expr $(, $outputs:expr)?) => {{
+            let proposal = selection::Candidate::new($root, $members)$(.publish($outputs))?;
+            selection.upgrade(proposal, &mut skipped_views, || dispatch!($id))
         }};
     }
     let mut snakes = HashMap::new();
@@ -3340,20 +3382,22 @@ fn compile_graph(
                 if queries > 16 && masked.is_none() {
                     continue;
                 }
-                if !select!(DriftPackedRhsMatMul) {
+                let dispatch = masked.as_ref().map_or(node.id(), |m| m.select);
+                let nodes = pattern
+                    .views
+                    .into_iter()
+                    .chain(pattern.relu.map(|v| v.0))
+                    .chain(sum.map(|v| v.0))
+                    .chain(masked.as_ref().map(|m| m.divide))
+                    .chain([node.id()]);
+                let published = masked
+                    .as_ref()
+                    .map(|m| m.output)
+                    .or_else(|| sum.map(|s| s.1))
+                    .or_else(|| pattern.relu.map(|r| r.1));
+                if !admit!(DriftPackedRhsMatMul, dispatch, nodes, published) {
                     continue;
                 }
-                skipped_views.extend(pattern.views);
-                skipped_views.extend(pattern.relu.map(|(id, _)| id));
-                if let Some((sum_id, _)) = sum {
-                    skipped_views.insert(sum_id);
-                }
-                let dispatch = if let Some(masked) = &masked {
-                    skipped_views.extend([node.id(), masked.divide]);
-                    masked.select
-                } else {
-                    node.id()
-                };
                 packed_rhs_matmuls.insert(dispatch, (pattern, sum.map(|(_, out)| out), masked));
             }
         }
@@ -3394,14 +3438,10 @@ fn compile_graph(
         }
         for transpose in graph.nodes().values() {
             if let Some((matmul, right, rows)) = direct_matmul_source(graph, transpose) {
-                if !select!(DriftDirectMatMul) {
-                    continue;
-                }
+                // This is only a source for pairing. A multi-row singleton
+                // falls back without applying or skipping a direct kernel.
                 direct_matmuls.insert(matmul, right);
-                skipped_views.insert(transpose.id());
-                if rows > 1 {
-                    prefill_transposes.push((matmul, transpose.id()));
-                }
+                prefill_transposes.push((matmul, transpose.id(), rows));
             }
         }
     }
@@ -3447,11 +3487,11 @@ fn compile_graph(
             {
                 return None;
             }
-            if !select!(DriftConvNorm) {
+            let members = [(q, q_view), (k, k_view)]
+                .into_iter()
+                .flat_map(|(n, v)| [n.reduce, n.shift, n.root, n.divide, v]);
+            if !upgrade!(DriftConvNorm, node.id(), members) {
                 return None;
-            }
-            for (norm, view) in [(q, q_view), (k, k_view)] {
-                skipped_views.extend([norm.reduce, norm.shift, norm.root, norm.divide, view]);
             }
             // Convolution may replace these values only when the L2 expression
             // consumes every use of the unnormalized tensor.
@@ -3475,16 +3515,32 @@ fn compile_graph(
         })
         .collect();
     let mut paired_matmuls = pair_ordered_matmuls(
-        || select!(DriftOrderedMatMuls),
+        |first, second, sigmoid, wide, gate, skipped| {
+            let transposes = [first, second].into_iter().filter_map(|id| {
+                let rhs = graph.node(id).inputs()[1]?;
+                graph
+                    .value(rhs)
+                    .producer()
+                    .filter(|&id| graph.node(id).op_type == "Transpose")
+            });
+            selection.commit(
+                selection::Candidate::new(first, [second, sigmoid].into_iter().chain(transposes))
+                    .publish([wide, gate]),
+                skipped,
+                || dispatch!(DriftOrderedMatMuls),
+            )
+        },
         graph,
         &order,
         &mut direct_matmuls,
         &mut skipped_views,
     )?;
     // Keep unmatched prefill projections on the native matrix path.
-    for (matmul, transpose) in prefill_transposes {
-        if direct_matmuls.remove(&matmul).is_some() {
-            skipped_views.remove(&transpose);
+    for (matmul, transpose, rows) in prefill_transposes {
+        if direct_matmuls.contains_key(&matmul)
+            && (rows != 1 || !admit!(DriftDirectMatMul, matmul, [transpose]))
+        {
+            direct_matmuls.remove(&matmul);
         }
     }
     let mut ordered_weight_layouts = HashMap::new();
@@ -3741,10 +3797,10 @@ fn compile_graph(
     let mut permuted_gates = HashMap::new();
     for node in graph.nodes().values() {
         if let Some(pattern) = permuted_sigmoid_gate(graph, &matcher, node) {
-            if !select!(DriftPermutedGate) {
+            if !admit!(DriftPermutedGate, node.id(), pattern.4.iter().copied()) {
                 continue;
             }
-            skipped_views.extend(pattern.4.iter().copied());
+
             permuted_gates.insert(node.id(), pattern);
         }
     }
@@ -3844,7 +3900,9 @@ fn compile_graph(
             };
             let swish = node.attr("swish").and_then(|v| v.as_int()) == Some(1);
             if let Some(tail) = stream_tails.get_mut(&tail_id) {
-                if !select!(DriftWritebackGate) {
+                if !selection.redirect(node.id(), [tail_id, *wb_id], &mut skipped_views, || {
+                    dispatch!(DriftWritebackGate)
+                }) {
                     continue;
                 }
                 tail.x = *src;
@@ -3853,7 +3911,6 @@ fn compile_graph(
                     *wb_id,
                     (*src, norm_channels / 4, divisor_bits, multiplier_bits),
                 );
-                skipped_views.insert(node.id());
             }
         }
         if graph_timer().is_some() {
@@ -3930,12 +3987,15 @@ fn compile_graph(
                 }
                 // The smaller permuted gate remains valid until all shape
                 // checks and policy admission of its replacement succeed.
-                if !select!(DriftGatedRms) {
+                if !upgrade!(
+                    DriftGatedRms,
+                    node.id(),
+                    slices.into_iter().chain([fusion.norm, fusion.sigmoid])
+                ) {
                     continue;
                 }
                 permuted_gates.remove(&node.id());
-                skipped_views.extend(slices);
-                skipped_views.extend([fusion.norm, fusion.sigmoid]);
+
                 gated_norms.insert(node.id(), fusion);
             }
         }
@@ -4336,14 +4396,15 @@ fn compile_graph(
                 matched_gn.push((gn_id, la_id, private_reshape));
             }
             for (gn_id, la_id, private_reshape) in matched_gn {
-                if !select!(DriftLaGatedRms) {
+                if !upgrade!(
+                    DriftLaGatedRms,
+                    la_id,
+                    private_reshape.into_iter().chain([gn_id]),
+                    [gated_norms[&gn_id].output]
+                ) {
                     continue;
                 }
                 if let Some(fusion) = gated_norms.remove(&gn_id) {
-                    skipped_views.insert(gn_id);
-                    if let Some(rid) = private_reshape {
-                        skipped_views.insert(rid);
-                    }
                     fused_la_gated_rms.insert(la_id, fusion);
                 }
             }
@@ -4566,10 +4627,10 @@ fn compile_graph(
                 ));
             }
             for (la_id, fusion, skips) in matched_conv_la {
-                if !select!(DriftConvLa) {
+                if !upgrade!(DriftConvLa, la_id, skips, [fusion.conv_present]) {
                     continue;
                 }
-                skipped_views.extend(skips);
+
                 fused_conv_la.insert(la_id, fusion);
             }
         }
@@ -4600,17 +4661,16 @@ fn compile_graph(
             }
             matched.sort_unstable_by_key(|&(a, b)| (order_pos[&a], order_pos[&b]));
             for (sg_id, kv_id) in matched {
+                let (anchor, other) = if order_pos[&sg_id] < order_pos[&kv_id] {
+                    (sg_id, kv_id)
+                } else {
+                    (kv_id, sg_id)
+                };
                 if let Some((sg, kv)) =
                     selection::combine(&mut q8_split_gates, sg_id, &mut q8_kv_pairs, kv_id, || {
-                        select!(DriftQkv)
+                        upgrade!(DriftQkv, anchor, [other], graph.node(other).output_values())
                     })
                 {
-                    let (anchor, other) = if order_pos[&sg_id] < order_pos[&kv_id] {
-                        (sg_id, kv_id)
-                    } else {
-                        (kv_id, sg_id)
-                    };
-                    skipped_views.insert(other);
                     q8_qkv_gates.insert(anchor, (sg, kv, sg_id));
                 }
             }
@@ -4677,19 +4737,25 @@ fn compile_graph(
             }
             matched.sort_unstable_by_key(|&(a, b)| (order_pos[&a], order_pos[&b]));
             for (pm_id, sw_id) in matched {
+                let (anchor, other) = if order_pos[&pm_id] < order_pos[&sw_id] {
+                    (pm_id, sw_id)
+                } else {
+                    (sw_id, pm_id)
+                };
                 if let Some((pair_ports, sw)) = selection::combine(
                     &mut paired_matmuls,
                     pm_id,
                     &mut packed_swiglu_pairs,
                     sw_id,
-                    || select!(DriftSwiGluRouter),
+                    || {
+                        upgrade!(
+                            DriftSwiGluRouter,
+                            anchor,
+                            [other],
+                            graph.node(other).output_values()
+                        )
+                    },
                 ) {
-                    let (anchor, other) = if order_pos[&pm_id] < order_pos[&sw_id] {
-                        (pm_id, sw_id)
-                    } else {
-                        (sw_id, pm_id)
-                    };
-                    skipped_views.insert(other);
                     q8_swiglu_routers.insert(anchor, (sw, pair_ports));
                 }
             }
@@ -4720,13 +4786,12 @@ fn compile_graph(
                     if a_used_before_b {
                         continue;
                     }
-                    if !select!(DriftRotaryRms) {
+                    if !upgrade!(DriftRotaryRms, b_id, [a_id], [out_a]) {
                         continue;
                     }
                     if let (Some(la), Some(lb)) =
                         (rotary_layouts.remove(&a_id), rotary_layouts.remove(&b_id))
                     {
-                        skipped_views.insert(a_id);
                         rotary_rms_pairs.insert(b_id, (la, lb));
                     }
                 }
@@ -4773,13 +4838,12 @@ fn compile_graph(
                     let Some(sh_gated) = q8_gated_projs.get(&sh_id) else {
                         continue;
                     };
-                    if graph.outputs().contains(&sh_val) || graph.uses(sh_val).len() != 1 {
+                    if sh_val != sh_gated.output || !selection.private_edge(sh_val) {
                         continue;
                     }
                     // Unwrap optional private Reshape on MoE down mixture output.
                     let pg_out = if let Some(pid) = graph.value(moe_val).producer()
-                        && !graph.outputs().contains(&moe_val)
-                        && graph.uses(moe_val).len() == 1
+                        && selection.private_edge(moe_val)
                         && graph.node(pid).is_default_domain()
                         && graph.node(pid).op_type == "Reshape"
                         && graph.node(pid).overload.is_empty()
@@ -4791,7 +4855,7 @@ fn compile_graph(
                     } else {
                         moe_val
                     };
-                    if graph.outputs().contains(&pg_out) || graph.uses(pg_out).len() != 1 {
+                    if !selection.private_edge(pg_out) {
                         continue;
                     }
                     let Some(pg_id) = graph.value(pg_out).producer() else {
@@ -4870,12 +4934,16 @@ fn compile_graph(
                 if !q8_gated_projs.contains_key(&sh_id)
                     || fused_grouped_shared_downs.contains_key(&pg_id)
                     || wb_combined_block.contains_key(&wb_id)
-                    || !select!(DriftGroupedSharedDown)
+                    || !upgrade!(
+                        DriftGroupedSharedDown,
+                        pg_id,
+                        [sh_id],
+                        [q8_gated_projs[&sh_id].output]
+                    )
                 {
                     continue;
                 }
                 if let Some(sh_gated) = q8_gated_projs.remove(&sh_id) {
-                    skipped_views.insert(sh_id);
                     fused_grouped_shared_downs.insert(pg_id, (sh_gated, sh_k));
                     wb_combined_block.insert(wb_id, moe_val);
                 }
@@ -4947,12 +5015,11 @@ fn compile_graph(
             for (topk_id, pg_id) in matched_rg {
                 if !routers.contains_key(&topk_id)
                     || fused_router_grouped.contains_key(&pg_id)
-                    || !select!(DriftRouterGrouped)
+                    || !upgrade!(DriftRouterGrouped, pg_id, [topk_id])
                 {
                     continue;
                 }
                 if let Some(router) = routers.remove(&topk_id) {
-                    skipped_views.insert(topk_id);
                     fused_router_grouped.insert(pg_id, router);
                 }
             }
@@ -4988,11 +5055,14 @@ fn compile_graph(
         let Some(pair) = match_la_valid_where_pair(graph, node, Some(&skipped_views)) else {
             continue;
         };
-        if !select!(DriftValidWherePair) {
+        if !upgrade!(
+            DriftValidWherePair,
+            node.id(),
+            [pair.decay_where, pair.beta_where]
+        ) {
             continue;
         }
-        skipped_views.insert(pair.decay_where);
-        skipped_views.insert(pair.beta_where);
+
         la_valid_tokens.insert(node.id(), (pair.vt_id, pair.decay_inner, pair.beta_inner));
         la_valid_where_consumers.insert(node.id(), (pair.decay_where, pair.beta_where));
         valid_mask_candidates.push((pair.mask_id, pair.mask_nodes));
@@ -5005,16 +5075,7 @@ fn compile_graph(
                 .all(|(cid, _)| skipped_views.contains(cid))
         {
             for nid in mask_nodes {
-                let outs_dead = graph.node(nid).output_values().all(|vid| {
-                    !graph.outputs().contains(&vid)
-                        && graph
-                            .uses(vid)
-                            .iter()
-                            .all(|(cid, _)| skipped_views.contains(cid))
-                });
-                if outs_dead {
-                    skipped_views.insert(nid);
-                }
+                selection.prune(nid, &mut skipped_views);
             }
         }
     }
@@ -5033,10 +5094,14 @@ fn compile_graph(
                 });
             if let Some(fused) = match_recurrent_gates(graph, node, &skipped_views, override_gates)
             {
-                if !select!(DriftRecurrentGates) {
+                if !upgrade!(
+                    DriftRecurrentGates,
+                    node.id(),
+                    fused.skipped.iter().copied()
+                ) {
                     continue;
                 }
-                skipped_views.extend(fused.skipped.iter().copied());
+
                 fused_recurrent_gates.insert(node.id(), fused);
             }
         }
@@ -5114,8 +5179,7 @@ fn compile_graph(
             .copied()
             .flatten()
             .and_then(|past_id| match_conv_valid_gather(graph, node, *x_id, past_id, 3))
-            .filter(|(vt_id, ..)| graph.value(*vt_id).name.as_deref() == Some("valid_tokens"))
-            .filter(|_| select!(DriftConvValidGather));
+            .filter(|(vt_id, ..)| graph.value(*vt_id).name.as_deref() == Some("valid_tokens"));
         if graph.outputs().contains(x_id) || graph.outputs().contains(y_id) {
             continue;
         }
@@ -5154,20 +5218,34 @@ fn compile_graph(
         {
             continue;
         }
-        if !select!(DriftTokenMajorConv) {
+        let extra = valid_gather
+            .map(|(_, _, concat, gather, _)| [concat, gather])
+            .into_iter()
+            .flatten();
+        let members = [in_tid, out_tid].into_iter().chain(extra);
+        let outputs = [*out_val]
+            .into_iter()
+            .chain(valid_gather.map(|(_, v, ..)| v));
+        let mut proposal = selection::Candidate::new(node.id(), members).publish(outputs);
+        if let Some((_, _, _, gather, add)) = valid_gather {
+            proposal = proposal.inline_offsets(gather, add);
+        }
+        if !selection.commit(proposal, &mut skipped_views, || {
+            enabled!(DriftTokenMajorConv)
+                && (valid_gather.is_none() || enabled!(DriftConvValidGather))
+        }) {
             continue;
         }
-        skipped_views.insert(in_tid);
-        skipped_views.insert(out_tid);
-        let valid_pair =
-            if let Some((vt_id, gather_out, concat_id, gather_id, add_id)) = valid_gather {
-                skipped_views.insert(concat_id);
-                skipped_views.insert(gather_id);
-                conv_valid_add_candidates.push(add_id);
-                Some((vt_id, gather_out))
-            } else {
-                None
-            };
+        committed!(DriftTokenMajorConv);
+        if valid_gather.is_some() {
+            committed!(DriftConvValidGather);
+        }
+        let valid_pair = if let Some((vt_id, gather_out, _, _, add_id)) = valid_gather {
+            conv_valid_add_candidates.push(add_id);
+            Some((vt_id, gather_out))
+        } else {
+            None
+        };
         token_major_convs.insert(
             node.id(),
             TokenMajorConv {
@@ -5178,16 +5256,7 @@ fn compile_graph(
         );
     }
     for add_id in conv_valid_add_candidates {
-        let outs_dead = graph.node(add_id).output_values().all(|vid| {
-            !graph.outputs().contains(&vid)
-                && graph
-                    .uses(vid)
-                    .iter()
-                    .all(|(cid, _)| skipped_views.contains(cid))
-        });
-        if outs_dead {
-            skipped_views.insert(add_id);
-        }
+        selection.prune(add_id, &mut skipped_views);
     }
 
     let mut flat_norms = HashMap::new();
@@ -5200,12 +5269,12 @@ fn compile_graph(
                 && !skipped_views.contains(&node.id())
                 && !skipped_views.contains(&fusion.norm)
             {
-                if !select!(DriftFlatStreamRms) {
+                if !admit!(
+                    DriftFlatStreamRms,
+                    node.id(),
+                    fusion.private_input_view.into_iter().chain([fusion.norm])
+                ) {
                     continue;
-                }
-                skipped_views.insert(fusion.norm);
-                if let Some(reshape) = fusion.private_input_view {
-                    skipped_views.insert(reshape);
                 }
                 flat_norms.insert(node.id(), fusion);
             }
@@ -5295,15 +5364,16 @@ fn compile_graph(
                 matched_flats.push((flat_id, wb_id, effective_scale, skip_scale_reshape));
             }
             for (flat_id, wb_id, effective_scale, skip_scale_reshape) in matched_flats {
-                if !select!(DriftWritebackRms) {
+                if !upgrade!(
+                    DriftWritebackRms,
+                    wb_id,
+                    skip_scale_reshape.into_iter().chain([flat_id]),
+                    [flat_norms[&flat_id].output]
+                ) {
                     continue;
                 }
                 if let Some(mut fusion) = flat_norms.remove(&flat_id) {
                     fusion.scale = effective_scale;
-                    skipped_views.insert(flat_id);
-                    if let Some(spid) = skip_scale_reshape {
-                        skipped_views.insert(spid);
-                    }
                     fused_wb_rms.insert(wb_id, fusion);
                 }
             }
@@ -5329,13 +5399,18 @@ fn compile_graph(
                 &order_pos,
                 &skipped_views,
             ) {
-                if !select!(DriftConditionedNgramGate) {
+                if !upgrade!(
+                    DriftConditionedNgramGate,
+                    anchor,
+                    spec.skipped.iter().copied(),
+                    [spec.raw_out, spec.norm_out]
+                ) {
                     continue;
                 }
                 for &fid in &spec.consumed_flat_norms {
                     flat_norms.remove(&fid);
                 }
-                skipped_views.extend(spec.skipped.iter().copied());
+
                 fused_ngram_gates.insert(anchor, spec);
             }
             for (anchor, spec) in super::prologue_fusion::match_residual_add_rms(
@@ -5345,11 +5420,16 @@ fn compile_graph(
                 &order_pos,
                 &skipped_views,
             ) {
-                if !select!(DriftResidualAddRms) {
+                if !upgrade!(
+                    DriftResidualAddRms,
+                    anchor,
+                    spec.skipped.iter().copied(),
+                    [spec.sum_out, spec.norm_out]
+                ) {
                     continue;
                 }
                 flat_norms.remove(&spec.flat_id);
-                skipped_views.extend(spec.skipped.iter().copied());
+
                 fused_residual_add_rms.insert(anchor, spec);
             }
         }
@@ -5524,10 +5604,36 @@ fn compile_graph(
     } else {
         0
     };
-    let mut split_gates = math29::split::find(graph, &mut skipped_views, projection_scratch);
+    let mut split_gates = math29::split::schedule(
+        graph,
+        &mut skipped_views,
+        projection_scratch,
+        &mut selection,
+        || dispatch!(DriftSplitGate),
+    );
     let mut rotary_views = BTreeSet::new();
     let mut deferred_resizes = HashMap::<NodeId, (&Node, Value)>::new();
     let affine = affine_projection::Plan::find(graph);
+    // Packed word inputs cannot fall back to plain FP32. Validate ownership
+    // here too, and decline the whole candidate on conflicting decoders.
+    for (anchor, decoded) in affine
+        .embeddings
+        .iter()
+        .map(|(&id, e)| (id, e.decoded.as_slice()))
+        .chain(
+            affine
+                .products
+                .iter()
+                .map(|(&id, p)| (id, p.decoded.as_slice())),
+        )
+    {
+        if !admit!(DriftAffineDecode, anchor, decoded.iter().copied()) {
+            return Err(unsupported(
+                graph.node(anchor),
+                "affine decoder overlaps another selected region or crosses a live use",
+            ));
+        }
+    }
     let biased_projections = if projection_scratch > 0 {
         half_projection::biased_projections(
             graph,
@@ -5535,6 +5641,8 @@ fn compile_graph(
             &mut skipped_views,
             &affine,
             projection_scratch,
+            &mut selection,
+            || dispatch!(DriftHalfBias),
         )
     } else {
         HashMap::new()
@@ -5584,7 +5692,7 @@ fn compile_graph(
                         })
                     })
             })
-            && select!(DriftVisibilityBound)
+            && dispatch!(DriftVisibilityBound)
         {
             let source = bind_value(graph, &mut builder, &mut values, *source)?;
             let (mask, limit) =
@@ -5755,6 +5863,13 @@ fn compile_graph(
             let out_k_shape = tensor(graph, kv.out_a)?.shape();
             let out_v_shape = tensor(graph, kv.out_b)?.shape();
             let ([a, b], biases) = bind_packed_bias(
+                |add, result, skipped| {
+                    selection.upgrade(
+                        selection::Candidate::new(id, [add]).publish([result]),
+                        skipped,
+                        || dispatch!(DriftPackedBias),
+                    )
+                },
                 graph,
                 &matcher,
                 &mut builder,
@@ -6280,6 +6395,13 @@ MAIN_FUNCTION($0) {{
             let out_a_shape = tensor(graph, kv.out_a)?.shape();
             let out_b_shape = tensor(graph, kv.out_b)?.shape();
             let ([a, b], biases) = bind_packed_bias(
+                |add, result, skipped| {
+                    selection.upgrade(
+                        selection::Candidate::new(id, [add]).publish([result]),
+                        skipped,
+                        || dispatch!(DriftPackedBias),
+                    )
+                },
                 graph,
                 &matcher,
                 &mut builder,
@@ -6311,6 +6433,13 @@ MAIN_FUNCTION($0) {{
             let out_q8_shape = tensor(graph, qh.out_q8)?.shape();
             let out_half_shape = tensor(graph, qh.out_half)?.shape();
             let ([a, b], biases) = bind_packed_bias(
+                |add, result, skipped| {
+                    selection.upgrade(
+                        selection::Candidate::new(id, [add]).publish([result]),
+                        skipped,
+                        || dispatch!(DriftPackedBias),
+                    )
+                },
                 graph,
                 &matcher,
                 &mut builder,
@@ -6633,9 +6762,11 @@ MAIN_FUNCTION($0) {{
         }
         if let Some((conv, view, source, full)) = conv_input_prefix(graph, node) {
             let backing = bind_value(graph, &mut builder, &mut values, source)?.storage_view()?;
-            if backing.shape() == [1, 1, 1, full] && select!(DriftConvInputPrefix) {
+            if backing.shape() == [1, 1, 1, full]
+                && upgrade!(DriftConvInputPrefix, conv, [id, view])
+            {
                 conv_prefixes.insert(conv, backing);
-                skipped_views.insert(view);
+
                 continue;
             }
         }
@@ -6713,22 +6844,22 @@ MAIN_FUNCTION($0) {{
                     .is_some_and(|words| backing.shape() == [1, 1, 1, words]);
                 if recurrent_value
                     && (flat || backing.shape() == [1, 1, heads, width])
-                    && select!(DriftRecurrentView)
+                    && admit!(DriftRecurrentView, id, [*reshape], [*flattened])
                 {
                     recurrent_value_views.insert(*flattened, ([groups, channels, width], flat));
                     values.insert(
                         *flattened,
                         builder.reshape(&backing, tensor(graph, *flattened)?.shape())?,
                     );
-                    skipped_views.insert(*reshape);
+
                     continue;
                 }
                 if packed_projection
                     && backing.shape() == [1, 1, heads, width]
-                    && select!(DriftProjectionView)
+                    && admit!(DriftProjectionView, id, [*reshape], [*flattened])
                 {
                     projection_views.insert(*flattened, (backing, [groups, channels, width]));
-                    skipped_views.insert(*reshape);
+
                     continue;
                 }
             }
@@ -6744,11 +6875,12 @@ MAIN_FUNCTION($0) {{
                 .checked_mul(channels)
                 .ok_or_else(|| invalid("scalar gate heads exceed Drift limits"))?;
             let [batch, height, width, depth] = value.storage_view()?.shape();
-            if [batch, height, width, depth] == [1, 1, rows, heads]
+            if ([batch, height, width, depth] == [1, 1, rows, heads]
                 || (batch == 1
                     && height == rows
                     && depth > 1
-                    && width.checked_mul(depth) == Some(heads))
+                    && width.checked_mul(depth) == Some(heads)))
+                && dispatch!(DriftGateTranspose)
             {
                 values.insert(
                     *output,
@@ -6759,7 +6891,7 @@ MAIN_FUNCTION($0) {{
             }
         }
         if let Some((input, expanded, elide)) = scatter_index_expand(graph, node, opset)
-            && select!(DriftScatterExpand)
+            && dispatch!(DriftScatterExpand)
         {
             broadcast_indices.insert(expanded, input);
             if elide {
@@ -6883,7 +7015,6 @@ MAIN_FUNCTION($0) {{
                     .copied()
                     .flatten()
                     .and_then(|output| conv_channel_parts(graph, output))
-                    .filter(|_| select!(DriftConvChannelParts))
             } else {
                 None
             };
@@ -6893,6 +7024,14 @@ MAIN_FUNCTION($0) {{
                         l2_normalizations.values().any(|&input| input == output)
                     })
                 })
+            });
+            let parts = parts.filter(|(transpose, slots)| {
+                let views = part_views.expect("each channel partition has a view plan");
+                let members = std::iter::once(*transpose)
+                    .chain(slots.iter().map(|s| s.0))
+                    .chain(views.iter().flatten().map(|v| v.0));
+                let outputs = slots.iter().zip(views).map(|(s, v)| v.map_or(s.1, |x| x.1));
+                upgrade!(DriftConvChannelParts, id, members, outputs)
             });
             let part_layouts = parts.zip(part_views).map(|((_, slots), views)| {
                 std::array::from_fn(|i| views[i].map_or([1, slots[i].2], |(_, _, layout)| layout))
@@ -6919,15 +7058,10 @@ MAIN_FUNCTION($0) {{
                 .map_err(|error| unsupported(node, error))?
                 .into_iter();
             let mut outputs = node.output_values();
-            if let Some(((transpose, parts), views)) = parts.zip(part_views) {
-                skipped_views.insert(transpose);
+            if let Some(((_, parts), views)) = parts.zip(part_views) {
                 outputs.next();
-                for (index, ((slice, mut value, _), view)) in
-                    parts.into_iter().zip(views).enumerate()
-                {
-                    skipped_views.insert(slice);
-                    if let Some((reshape, output, _)) = view {
-                        skipped_views.insert(reshape);
+                for (index, ((_, mut value, _), view)) in parts.into_iter().zip(views).enumerate() {
+                    if let Some((_, output, _)) = view {
                         value = output;
                     }
                     let mut result = results.next().expect("three convolution channel outputs");
@@ -8075,20 +8209,28 @@ MAIN_FUNCTION($0) {{
             && node.op_type == "Resize"
             && let [x] = inputs.as_slice()
             && let Some(consumer) = doubled_conv(graph, node, *output)
-            && select!(DriftResizeConv)
-        {
+            && selection.upgrade(
+                selection::Candidate::new(consumer, [id]),
+                &mut skipped_views,
+                || enabled!(DriftResizeConv),
+            ) {
             deferred_resizes.insert(consumer, (node, x.clone()));
             continue;
         } else if let Some((resize, _)) = resize {
-            emit_spatial_conv(
+            let mut fused = false;
+            let value = emit_spatial_conv(
                 graph,
                 &mut builder,
                 node,
                 &inputs,
                 *output,
                 subgroup,
-                Some(resize),
-            )?
+                Some((resize, &mut fused)),
+            )?;
+            if fused {
+                committed!(DriftResizeConv);
+            }
+            value
         } else if let Some((value, status)) = checked {
             failed.push(status);
             value
@@ -8096,10 +8238,16 @@ MAIN_FUNCTION($0) {{
             && node.is_default_domain()
             && let Some(eps) = graph_channel_norm(graph, node, version)
         {
-            let (result, fused) =
-                group::lower(graph, node, &mut builder, [x, scale, bias], eps, subgroup)?;
+            let (result, fused) = group::lower(
+                graph,
+                node,
+                &mut builder,
+                [x, scale, bias],
+                eps,
+                subgroup,
+                |activation| upgrade!(DriftGroupSwish, id, [activation.id], [activation.output]),
+            )?;
             if let Some(activation) = fused {
-                skipped_views.insert(activation.id);
                 destination = activation.output;
             }
             result
@@ -8156,7 +8304,14 @@ MAIN_FUNCTION($0) {{
         device_info.max_buffer_arguments,
     )?);
     let compile_started = graph_timer();
+    #[cfg(feature = "fusion-ablation")]
+    let emitted = builder.finish_plan(&outputs);
     let executable = builder.compile(&outputs)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        stage.ablation.compiled_partition(emitted.into_iter());
+        device.api().ablation.publish(stage.ablation);
+    }
     let resident_initializers = graph
         .initializers()
         .iter()
@@ -8184,6 +8339,7 @@ MAIN_FUNCTION($0) {{
 /// dispatch has two independent destinations, so bind each private channel
 /// add at the corresponding store. Never pull a later bias producer forward.
 fn bind_packed_bias(
+    mut admit: impl FnMut(NodeId, ValueId, &mut std::collections::HashSet<NodeId>) -> bool,
     graph: &Graph,
     matcher: &MatchSession<'_>,
     builder: &mut Builder,
@@ -8223,15 +8379,10 @@ fn bind_packed_bias(
         {
             continue;
         }
-        #[cfg(feature = "fusion-ablation")]
-        if !builder
-            .ablation()
-            .select(crate::fusion::Rules::DriftPackedBias)
-        {
+        if !admit(add, result, skipped) {
             continue;
         }
         *slot = Some(bind_value(graph, builder, values, bias)?);
-        skipped.insert(add);
         *output = result;
     }
     Ok((outputs, biases))
@@ -13371,7 +13522,7 @@ fn emit_spatial_conv(
     inputs: &[Value],
     output: ValueId,
     subgroup: bool,
-    resize: Option<&Node>,
+    resize: Option<(&Node, &mut bool)>,
 ) -> Result<Value> {
     let lower = |builder: &mut Builder, inputs: &[Value], doubled: bool| {
         if graph.value(output).dtype() == DataType::Float32 {
@@ -13394,8 +13545,9 @@ fn emit_spatial_conv(
         )
     };
     let mut full;
-    let inputs = if let Some(resize) = resize {
+    let inputs = if let Some((resize, fused)) = resize {
         if let Some(out) = lower(builder, inputs, true)? {
+            *fused = true;
             if graph_timer().is_some() {
                 eprintln!(
                     "drift-fused-resize-conv dtype={:?}",
@@ -17022,6 +17174,56 @@ fn metal_matrix_right_operand_preserves_dense_rows_and_tails() -> anyhow::Result
     Ok(())
 }
 
+#[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_direct_projection_reports_only_emitted_work() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    use nxrt_optimizer::ablation::Ablation;
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the built Metal backend"))?;
+    // SAFETY: the operator supplied the trusted local Drift test backend.
+    let base = unsafe { Device::open(std::path::Path::new(&path), 0)? };
+    let rule = crate::fusion::Rules::DriftDirectMatMul;
+    for rows in [1, 4] {
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 29);
+        let mut value = |shape| g.create_value(DataType::Float32, static_shape(shape));
+        let x = value([rows, 64]);
+        let w = value([32, 64]);
+        let t = value([64, 32]);
+        let y = value([rows, 32]);
+        g.add_input(x);
+        g.add_input(w);
+        g.add_output(y);
+        g.insert_node(Node::new(NodeId(0), "Transpose", vec![Some(w)], vec![t]));
+        g.insert_node(Node::new(
+            NodeId(1),
+            "MatMul",
+            vec![Some(x), Some(t)],
+            vec![y],
+        ));
+        let run = |policy: Ablation| -> anyhow::Result<_> {
+            let mut api = base.api().clone();
+            api.ablation = policy.observed();
+            let device = Device::open_device(api, 0)?;
+            let _executable = compile(&device, &g)?;
+            let report = &device.api().ablation;
+            let counts = report.snapshot().remove(&rule).unwrap_or_default();
+            Ok((counts, report.partitions()))
+        };
+        let (on, plan) = run(Ablation::default())?;
+        let (off, control) = run(Ablation::default().without_exact([rule.clone()]))?;
+        assert_eq!(plan.len(), 1);
+        assert_eq!(control.len(), 1);
+        assert_eq!(plan != control, rows == 1);
+        assert_eq!(on.changed, usize::from(rows == 1));
+        assert_eq!(off.skipped, usize::from(rows == 1));
+        assert_eq!(off.changed, 0);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn paired_projection_reuses_only_a_private_column() {
@@ -17063,7 +17265,7 @@ fn paired_projection_reuses_only_a_private_column() {
     let pairs = |g: &Graph| {
         let (id, weight, _) = direct_matmul_source(g, g.node(NodeId(2))).unwrap();
         pair_ordered_matmuls(
-            || true,
+            |_, _, _, _, _, _| true,
             g,
             &[NodeId(0), NodeId(1), NodeId(2), NodeId(3)],
             &mut HashMap::from([(id, weight)]),

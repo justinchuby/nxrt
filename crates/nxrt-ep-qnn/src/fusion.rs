@@ -1,6 +1,6 @@
 //! Provider-local diagnostic descriptors for passes and direct compiler choices.
 nxrt_optimizer::fusion_rules! {
-    Rules, "qnn", false;
+    Rules, "qnn", [];
     QnnCompile, "qnn_graph_compile", "required";
     QnnQdqMatMul, "QnnQdqMatMul", "compiler";
     QnnQdqSplit, "QnnQdqSplit", "compiler";

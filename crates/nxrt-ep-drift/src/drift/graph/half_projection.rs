@@ -83,6 +83,8 @@ pub(super) fn biased_projections(
     skipped: &mut std::collections::HashSet<NodeId>,
     affine: &affine_projection::Plan,
     scratch: usize,
+    selection: &mut selection::Selection<'_>,
+    admit: impl Fn() -> bool,
 ) -> HashMap<NodeId, Biased> {
     let mut found = HashMap::new();
     // Reserve longer chains first. A shared or exported bias result can
@@ -136,9 +138,13 @@ pub(super) fn biased_projections(
                 {
                     return Ok(true);
                 }
-                skipped.insert(product);
-                if residual {
-                    skipped.insert(shifted);
+                let members = [product].into_iter().chain(residual.then_some(shifted));
+                if !selection.commit(
+                    selection::Candidate::new(add.id(), members),
+                    skipped,
+                    &admit,
+                ) {
+                    return Ok(true);
                 }
                 found.insert(
                     add.id(),
@@ -614,6 +620,8 @@ mod tests {
                 &mut skipped,
                 &Default::default(),
                 16384,
+                &mut selection::Selection::new(g, &g.topological_order().unwrap()),
+                || true,
             );
             (found.len(), skipped.len())
         };

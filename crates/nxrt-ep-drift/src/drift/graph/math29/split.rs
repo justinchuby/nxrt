@@ -22,10 +22,22 @@ struct Product {
     tile: usize,
 }
 
+#[cfg(test)]
 pub(in super::super) fn find(
     g: &Graph,
     skip: &mut HashSet<NodeId>,
     scratch: usize,
+) -> HashMap<NodeId, Gate> {
+    let order = g.topological_order().unwrap();
+    let mut selection = super::super::selection::Selection::new(g, &order);
+    schedule(g, skip, scratch, &mut selection, || true)
+}
+pub(in super::super) fn schedule(
+    g: &Graph,
+    skip: &mut HashSet<NodeId>,
+    scratch: usize,
+    selection: &mut super::super::selection::Selection<'_>,
+    admit: impl Fn() -> bool,
 ) -> HashMap<NodeId, Gate> {
     let mut result = HashMap::new();
     let mut captured = None;
@@ -39,8 +51,13 @@ pub(in super::super) fn find(
                 .flatten()
                 .collect::<HashSet<_>>()
         });
-        if let Some((gate, private)) = recognize(g, node, captures, skip, scratch) {
-            skip.extend(private);
+        if let Some((gate, private)) = recognize(g, node, captures, skip, scratch)
+            && selection.commit(
+                super::super::selection::Candidate::new(node.id(), private),
+                skip,
+                &admit,
+            )
+        {
             result.insert(node.id(), gate);
         }
     }

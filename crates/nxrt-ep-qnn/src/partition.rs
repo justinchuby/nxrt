@@ -897,7 +897,7 @@ pub fn compile_partition(
     }
 
     // SAFETY: `graph_handle` was created in `shared_context` and just finalized cleanly.
-    unsafe {
+    let kernel = unsafe {
         shared_context.record_finalized_graph(
             graph_name.clone(),
             graph_handle,
@@ -911,7 +911,17 @@ pub fn compile_partition(
             io_inputs,
             io_outputs,
         )
-    }
+    }?;
+    // Only the ordered, finalized QNN operations are compiler evidence.
+    // Candidate lowering and graph names vary independently of execution.
+    #[cfg(feature = "fusion-ablation")]
+    runtime.config().ablation.compiled_partition(
+        partition
+            .units
+            .iter()
+            .flat_map(|unit| unit.ops.iter().map(|op| op.qnn_op_type.to_string())),
+    );
+    Ok(kernel)
 }
 
 #[cfg(test)]

@@ -131,10 +131,12 @@ A smaller graph alone cannot establish a performance improvement.
 | CastLike with known types | [Type resolution](../../crates/nxrt-optimizer/src/expression.rs) | Drift admits the source version and cast attributes before specializing. |
 | Packed GEMM, L2 and state updates | Shared structural facts where the same algebra applies | Storage layout, intermediate rounding, private epsilon markers, update ranges and synchronization belong to the provider. |
 
-Run `python3 scripts/check_fusion_patterns.py` alongside the registration
-audit. It compares literal pattern strings across crates after normalizing
-whitespace, local value names and simple commutative Add and Mul operands.
-Review generated strings and procedural matchers manually. For example,
+Run `uv run scripts/check_fusion_patterns.py` alongside the registration
+audit. The gate parses Rust source, extracts literal expressions and format
+templates and fingerprints procedural matchers. It normalizes local bindings
+and simple commutative Add and Mul expressions while retaining attribute names,
+string values and domains. It cannot prove semantic equivalence across
+different algorithms or predict arbitrary runtime-generated graphs. For example,
 two private weight formats can share a gate expression while requiring
 different layout checks. The Drift flat projection test follows both input
 orders through local Swish and standard SwiGLU into the compound matcher.
@@ -143,7 +145,9 @@ orders through local Swish and standard SwiGLU into the compound matcher.
 
 Each first-party rule declares its stable local ID, human-readable name,
 optional family, role and supported controls beside its implementation.
-Qualify local IDs by provider namespace. A shared semantic family can span
+Qualify local IDs by provider namespace. List the shared passes that the EP
+can actually invoke in its registration header. A parent needed only for
+family selection has the `family` role and no standalone exact arm. A shared semantic family can span
 providers without listing its members in the optimizer. Keep display names
 independent of identity. Reject duplicate qualified IDs and ambiguous
 selectors with an actionable diagnostic.
@@ -176,6 +180,19 @@ can own the pair only when no reader needs the earlier result before then.
 QKV and router upgrades check both smaller plans before removing either.
 Specialized layout decisions and emission still live in the
 [whole-graph compiler](../../crates/nxrt-ep-drift/src/drift/graph.rs).
+Closed matches, compound upgrades and terminal lowering choices share the
+same per-compilation policy. Upgrades validate the union of the smaller
+regions at the replacement dispatch. The valid-token gather can inline
+its proved index offsets while a shared Add remains available elsewhere.
+An unpaired multi-row transpose remains on the original MatMul path.
+A deferred Resize counts as fused only when convolution emits that variant.
+
+A diagnostic build stages the entire compilation. The builder records its
+ordered primitive calls, shader fingerprints and output bindings. Successful
+compilation publishes these with the counters. Failure discards them together.
+Fingerprints compare two arms within one process and are not persistent cache
+keys. They describe the program submitted to the backend, not driver internals.
+
 Keep these invariants across regional and whole-graph lowering.
 
 1. **Prepare.** Resolve versions and concrete shape facts in the private
@@ -242,7 +259,7 @@ it. Provider-specific transport details stay behind the optional extension.
 2. Move duplicate standard rewrites into the optimizer, starting with Swish.
    Preserve tests for narrow rounding, multiple readers, captured values,
    older opsets, mixed providers and downstream compound matches.
-3. Migrate Drift selection incrementally. Compare accepted and rejected
+3. Keep Drift ownership changes inside Selection. Compare accepted and rejected
    plans for overlapping candidates, graph outputs, shared views and state
    writers. Exercise both region compilation and whole-graph rediscovery.
 4. Switch the benchmark to optional discovery. Test a provider without the
@@ -255,7 +272,9 @@ it. Provider-specific transport details stay behind the optional extension.
    and negative graph. A source scan alone cannot prove a rule took effect.
 
 For every performance comparison, clone the same graph, weights and inputs,
-hold placement and numerical policy fixed, verify the final plan or compiler
-selection, then compare outputs before timing. Report unverified or unsupported
+hold placement and numerical policy fixed and verify a plan difference and
+output parity before timing. Compiler rules additionally require a changed
+committed partition in two nonempty reports. Identical plans always fail
+verification even if a candidate counter changed. Report unverified or unsupported
 arms without a speedup. Use the [shared queue and benchmark procedure](EP_GRAPH_PREPARATION.md#comparing-plans)
 for local measurements. Scope claims to the hardware actually tested.

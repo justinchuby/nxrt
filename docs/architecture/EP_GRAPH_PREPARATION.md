@@ -523,11 +523,16 @@ let all_enrolled = Ablation::ALL;
 Declare shared IDs in `nxrt-optimizer/src/ablation.rs` and private IDs in
 the owning provider's `src/fusion.rs`. The diagnostic-only
 `nxrt_optimizer::fusion_rules!` macro generates local constants for direct
-selections and a catalog. The provider attaches its own pass descriptors
+selections and a catalog. The header lists shared rules explicitly, for
+example `Rules, "example", [LocalSwish, PackedGather];`. Omit unimplemented
+passes. Family-only entries cannot be selected with `--exact`.
+The provider attaches its own pass descriptors
 with `with_registry(Rules::RULES)`. Each pass uses its stable name within
 that registry. Register the ordered list with `policy.register(&mut passes)`,
-use `policy.run` for individual passes and `policy.select` before consuming
-producers for a compiler choice. Preserve fallback when a choice is disabled.
+use `policy.run` for individual passes and stage speculative compiler work
+with `policy.staged()`. Use `propose` before consuming producers and `changed`
+when the lowering survives. Publish a partition and its observations after
+successful compilation. Preserve fallback when a choice is disabled.
 Mandatory lowering, cleanup and opaque compilers remain enabled.
 
 CPU, CUDA, AMDGPU and ANE accept `with_ablation`. Drift uses
@@ -573,8 +578,9 @@ types. Both sessions see the same source graph and inputs.
 
 JSON lines distinguish pass attempts, proposals, changed invocations and
 skips. A skipped pass can be filtered at registration. A proposal alone
-does not prove a committed rewrite. The benchmark requires a changed operator
-sequence or an internal compiler selection and skip, then checks output
+does not prove a committed rewrite. The benchmark requires different final plans and
+evidence the requested rule was skipped. Internal compiler choices also need
+two distinct nonempty partition reports. The benchmark then checks output
 shape, type and values before timing. Unsupported, unverified and unmatched
 cases carry no speedup claim. Timings alternate execution order after warmup.
 Speedup is disabled median divided by default median. The activation estimate

@@ -1,6 +1,10 @@
 //! Provider-local diagnostic descriptors for passes and direct compiler choices.
 nxrt_optimizer::fusion_rules! {
-    Rules, "drift", true;
+    Rules, "drift", [
+        SpecializeGgufFunctions, LocalSwish, PackedBias, PackedGather, PackedGrouped, PackedMatMul,
+        ParallelPacked, PackedGroupedSwiGlu, RankHistogramLookup, ChannelBias,
+        LinearAttentionReadout, StreamAttention,
+    ];
     DriftComputePrefix, "DriftComputePrefix", "private";
     ShareIndexExpressions, "ShareIndexExpressions", "cleanup";
     StreamWriteback, "StreamWriteback", "private";
@@ -15,6 +19,11 @@ nxrt_optimizer::fusion_rules! {
     MLDriftFuseCompareSelect, "MLDriftFuseCompareSelect", "private";
     MLDriftFuseRegions, "MLDriftFuseRegions", "private";
     HalfConvFusion, "HalfConvFusion", "private";
+    DriftSplitGate, "DriftSplitGate", "compiler", ("shared","Gate");
+    DriftHalfBias, "DriftHalfBias", "compiler", ("shared","Projection");
+    DriftGateTranspose, "DriftGateTranspose", "compiler";
+    // The graph's packed integer input binding requires a decoder.
+    DriftAffineDecode, "DriftAffineDecode", "required";
     DriftGatedCasts, "DriftGatedCasts", "compiler";
     DriftPackedBias, "DriftPackedBias", "compiler", ("shared", "PackedBiasEpilogue");
     DriftPackedSwiGlu, "DriftPackedSwiGlu", "compiler", ("shared", "PackedSwiGlu");

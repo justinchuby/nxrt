@@ -32,7 +32,9 @@ jobs:
       - name: Audit pass names and compiler selectors
         run: |
           python3 scripts/check_fusion_registry.py
-          python3 scripts/check_fusion_patterns.py
+          python3 -m venv "$RUNNER_TEMP/fusion-audit"
+          "$RUNNER_TEMP/fusion-audit/bin/python" -m pip install tree-sitter==0.25.2 tree-sitter-rust==0.24.0
+          "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_fusion_patterns.py
       - name: Check registry invariants and session isolation
         run: |
           cargo test --locked -p nxrt-ep-api --lib abi::extensions
@@ -42,8 +44,8 @@ jobs:
           cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation silu
           cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation local_swish
           cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu
-          cargo test --locked -p nxrt-ep-qnn --features fusion-ablation --lib ablation_declines_qdq
-          cargo test --locked -p nxrt-session --features fusion-ablation --test packed_fusion_perf
+          cargo test --locked -p nxrt-ep-qnn --features fusion-ablation --lib
+          cargo test --locked -p nxrt-session --features fusion-ablation --test packed_fusion_perf --test affine_moe
       - name: Verify actual CPU plans and outputs
         run: |
           cargo build --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench

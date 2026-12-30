@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) fn prepare<'g>(
-    device: &Device,
+    api: &Api,
     device_info: &ffi::NxrtDriftDeviceInfo,
     subgroup: bool,
     graph: &'g Graph,
@@ -108,7 +108,7 @@ pub(super) fn prepare<'g>(
         }
         if swish {
             rewrite(
-                device.api(),
+                api,
                 &nxrt_optimizer::standard_fusion::LocalSwish,
                 &mut candidate,
                 &context,
@@ -117,23 +117,16 @@ pub(super) fn prepare<'g>(
         }
         if fuse_packed {
             #[cfg(feature = "fusion-ablation")]
-            if device
-                .api()
-                .ablation
-                .enter(crate::fusion::Rules::DriftGatedCasts)
-            {
+            if api.ablation.propose(crate::fusion::Rules::DriftGatedCasts) {
                 let before = candidate.num_nodes();
                 math29::fuse_gated_casts(&mut candidate);
                 if before != candidate.num_nodes() {
-                    device
-                        .api()
-                        .ablation
-                        .changed(crate::fusion::Rules::DriftGatedCasts)
+                    api.ablation.changed(crate::fusion::Rules::DriftGatedCasts)
                 }
             }
             #[cfg(not(feature = "fusion-ablation"))]
             math29::fuse_gated_casts(&mut candidate);
-            rewrite_packed(device.api(), &mut candidate, &context)?;
+            rewrite_packed(api, &mut candidate, &context)?;
         }
         // Express unclaimed Gemm projections in the shared internal MatMul
         // representation so the existing ordered projection and pairing passes
@@ -171,7 +164,7 @@ pub(super) fn prepare<'g>(
         }
 
         rewrite(
-            device.api(),
+            api,
             &PackedGroupedSwiGluFusion::selecting(crate::packed_grouped::accepts_graph),
             &mut candidate,
             &context,
@@ -195,21 +188,21 @@ pub(super) fn prepare<'g>(
             }
         }
         rewrite(
-            device.api(),
+            api,
             &nxrt_optimizer::rank_histogram::RankHistogramLookup,
             &mut candidate,
             &context,
         )
         .map_err(|error| invalid(format!("rewriting Drift rank lookup: {error}")))?;
         rewrite(
-            device.api(),
+            api,
             &super::super::visibility::Fuse,
             &mut candidate,
             &context,
         )
         .map_err(|error| invalid(format!("rewriting Drift index visibility: {error}")))?;
         rewrite(
-            device.api(),
+            api,
             &super::super::share_indices::ShareIndexExpressions,
             &mut candidate,
             &context,
@@ -225,7 +218,7 @@ pub(super) fn prepare<'g>(
         }
         if fuse_groups {
             rewrite(
-                device.api(),
+                api,
                 &crate::layer_normalization::FuseSwish {
                     tensor_ops: device_info.capabilities
                         & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS)
@@ -238,7 +231,7 @@ pub(super) fn prepare<'g>(
         }
         if fuse_writeback {
             rewrite(
-                device.api(),
+                api,
                 &super::super::stream_writeback::Fuse,
                 &mut candidate,
                 &context,
@@ -247,7 +240,7 @@ pub(super) fn prepare<'g>(
         }
         if std::env::var_os("NXRT_DRIFT_FUSE_STREAM_MIX").is_some() {
             rewrite(
-                device.api(),
+                api,
                 &super::super::stream_writeback::FuseMix,
                 &mut candidate,
                 &context,
@@ -259,7 +252,7 @@ pub(super) fn prepare<'g>(
         }
         if fuse_stream_slices {
             rewrite(
-                device.api(),
+                api,
                 &super::super::stream_writeback::FuseProjectionSlices,
                 &mut candidate,
                 &context,
