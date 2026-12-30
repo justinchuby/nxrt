@@ -326,8 +326,12 @@ impl Step {
         dtype: DataType,
         shared: bool,
     ) -> Result<Graph> {
-        self.shape
-            .prepare_rows(limits, guided, dtype, shared, self.unit_input)
+        if self.unit_input {
+            self.shape
+                .prepare_unscaled(limits, guided, dtype, shared, 1.)
+        } else {
+            self.shape.prepare_rows(limits, guided, dtype, shared)
+        }
     }
 
     /// Apply the first-order update using the grid's state gain.

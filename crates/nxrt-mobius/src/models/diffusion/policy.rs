@@ -264,7 +264,7 @@ impl LatentShape {
 
     /// Scale and optionally duplicate the batch. A training timestep can be fractional.
     pub fn prepare(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
-        self.prepare_rows(limits, guided, dtype, false, false)
+        self.prepare_rows(limits, guided, dtype, false)
     }
 
     /// Prepare an unscaled flow state. The grid stores normalized time,
@@ -273,8 +273,19 @@ impl LatentShape {
         if !time_scale.is_finite() || time_scale <= 0. {
             return Err(invalid("expected positive finite flow time scale"));
         }
+        self.prepare_unscaled(limits, false, F, false, time_scale)
+    }
+
+    fn prepare_unscaled(
+        self,
+        limits: Limits,
+        guided: bool,
+        dtype: DataType,
+        shared: bool,
+        time_scale: f32,
+    ) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
-        let dims = self.dims(&mut g, false)?;
+        let dims = self.dims(&mut g, guided)?;
         let state = g.input("state", F, dims)?;
         let row = schedule_row(&mut g, 4)?;
         let mut op = g.ops();
@@ -282,13 +293,14 @@ impl LatentShape {
         if time_scale != 1. {
             time = op.onnx("Mul", &[(&time).into(), time_scale.into()], &[])?;
         }
-        prepare_batch(&mut g, &state, state.clone(), time, false, false)?;
+        let sample = op.cast(&state, check_dtype(dtype)?)?;
+        prepare_batch(&mut g, &state, sample, time, guided, shared)?;
         g.finish()
     }
 
     /// Keep one timestep per physical frame, shared by both guidance branches.
     pub fn prepare_clip(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
-        self.prepare_rows(limits, guided, dtype, true, false)
+        self.prepare_rows(limits, guided, dtype, true)
     }
 
     fn prepare_rows(
@@ -297,13 +309,12 @@ impl LatentShape {
         guided: bool,
         dtype: DataType,
         shared: bool,
-        unit_input: bool,
     ) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let dims = self.dims(&mut g, guided)?;
         let state = g.input("state", F, dims)?;
         let row = schedule_row(&mut g, 4)?;
-        prepare_inputs(&mut g, &state, &row, guided, dtype, shared, unit_input)?;
+        prepare_inputs(&mut g, &state, &row, guided, dtype, shared)?;
         g.finish()
     }
 
@@ -995,16 +1006,11 @@ fn prepare_inputs(
     guided: bool,
     dtype: DataType,
     shared: bool,
-    unit_input: bool,
 ) -> Result<()> {
     let mut op = g.ops();
     let t = column(&mut op, row, 0)?;
-    let scaled = if unit_input {
-        state.clone()
-    } else {
-        let scale = column(&mut op, row, 1)?;
-        op.mul(state, &scale)?
-    };
+    let scale = column(&mut op, row, 1)?;
+    let scaled = op.mul(state, &scale)?;
     let sample = op.cast(&scaled, check_dtype(dtype)?)?;
     prepare_batch(g, state, sample, t, guided, shared)
 }
