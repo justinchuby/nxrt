@@ -458,8 +458,7 @@ pub(crate) unsafe fn get_capability(
             let broken = broken_atomic_region_nodes(&snapshot.ir, &clusters, &protected_regions, {
                 let enabled = crate::ops::packed::fusion_enabled();
                 #[cfg(feature = "fusion-ablation")]
-                let enabled =
-                    enabled && ablation.allows(nxrt_optimizer::ablation::Fusion::MlxPackedGrouped);
+                let enabled = enabled && ablation.allows(&crate::fusion::Rules::MlxPackedGrouped);
                 enabled
             });
             let newly_declined: Vec<_> = broken

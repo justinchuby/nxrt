@@ -107,9 +107,9 @@ internal suspend fun Context.streamSpeech(pin: HubArtifact, root: File, host: Ho
                         ensureActive()
                         val count = window.samples.size
                         val pcm = Tensor.floats(longArrayOf(1, count.toLong()), window.samples)
-                        val inputs = features.run(mapOf("pcm" to pcm), listOf("audio_signal", "length"))
+                        val inputs = Catalog.nemoFeatures.run(features, mapOf("pcm" to pcm))
                         ensureActive()
-                        val logits = recognizer.run(inputs, listOf("logprobs")).getValue("logprobs")
+                        val logits = Catalog.nemo.run(recognizer, inputs).getValue("logprobs")
                         val text = decodeSpeech(logits, tokens)
                         withContext(Dispatchers.Main.immediate) { update(text, count, window.final) }
                     }

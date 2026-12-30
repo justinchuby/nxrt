@@ -166,11 +166,16 @@ impl RegionRouting {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Map inputs are borrowed separately from tensor storage"
+    )]
     pub(super) fn run_native_partition(
         &mut self,
         execution: RegionExecution<'_>,
         partition_index: usize,
         inputs: RegionInputs<'_>,
+        maps: &[(ValueId, &nxrt_tensor::map_sequence::MapValue)],
         residents: &mut RegionValues,
         mut lane: Option<&mut DeviceLane>,
         plan: Option<&mut HostBindings<'_>>,
@@ -209,6 +214,7 @@ impl RegionRouting {
         }
         batch.before_consumer(&consumer)?;
         let output_values = &self.program.plan.partitions[partition_index].outputs;
+        let mut region_maps = Vec::new();
         let mut normal_inputs = smallvec::SmallVec::<(&str, RegionFeed<'_>), 4>::new();
         let mut loans = smallvec::SmallVec::<(&str, crate::HostTensorRef<'_>), 4>::new();
         for RegionInput {
@@ -226,6 +232,10 @@ impl RegionRouting {
                 continue;
             }
             if matches!(source, InputSource::External) {
+                if let Some((_, map)) = maps.iter().find(|(id, _)| id == value) {
+                    region_maps.push((name.as_str(), *map));
+                    continue;
+                }
                 match Self::producerless_source(&self.program.graph, *value, &self.inputs, inputs)?
                 {
                     ProducerlessSource::ExternalInput(RegionFeed::Host(view))
@@ -347,6 +357,7 @@ impl RegionRouting {
             RegionOutputs::routed(output_values.len(), &part.string_slots, |outputs| unsafe {
                 execution.run(
                     &normal_inputs,
+                    &region_maps,
                     &loans,
                     bindings,
                     regional,

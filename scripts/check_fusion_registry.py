@@ -13,11 +13,36 @@ ROOT = Path(__file__).resolve().parents[1]
 def audit():
     crates = ROOT / "crates"
     source = (crates / "nxrt-optimizer/src/ablation.rs").read_text()
-    rows = re.findall(r'^\s*(\w+),\s*"([\w-]+)",\s*"([\w.+-]+)",\s*"(\w+)"', source, re.M)
     errors = []
-    if not rows or len(rows) != len({r[2] for r in rows}):
-        errors.append("Empty or duplicate fusion names")
+    rows = []
+    parents = {}
+    blocks = {"shared": source.split("portable_rules! {", 1)[1]}
+    for path in crates.glob("nxrt-ep-*/src/fusion.rs"):
+        text = path.read_text()
+        if "fusion_rules! {" not in text:
+            continue
+        owner = path.parents[1].name.removeprefix("nxrt-ep-")
+        block = text.split("fusion_rules! {", 1)[1]
+        if not re.match(r'\s*Rules,\s*"' + owner + '"', block):
+            errors.append(f"{path}: mismatched owner")
+        blocks[owner] = block
+    pattern = r'^\s*(\w+),\s*"([\w.+-]+)",\s*"(\w+)"(?:,\s*\("([^"]+)",\s*"([^"]+)"\))?;'
+    for owner, block in blocks.items():
+        entries = re.findall(pattern, block.split("}", 1)[0], re.M)
+        if not entries:
+            errors.append(f"{owner}: no rules")
+        for variant, name, group, parent, family in entries:
+            rows.append((variant, owner, name, group))
+            if parent:
+                parents[owner, name] = (parent, family)
+            if owner != "shared" and f'"{name}"' in source:
+                errors.append(f"optimizer knows private rule {owner}/{name}")
     names = {(owner, name) for _, owner, name, _ in rows}
+    if len(rows) != len(names):
+        errors.append("Duplicate qualified fusion names")
+    for key, parent in parents.items():
+        if parent not in names or parent in parents or parent[0] not in ("shared", key[0]):
+            errors.append(f"{key}: invalid family {parent}")
     private = set()
     count = 0
     for ep in sorted(crates.glob("nxrt-ep-*")):
@@ -41,7 +66,7 @@ def audit():
                         name = value[1]
                 key = ("shared" if owner == "ops" else owner, name.strip('"'))
                 if key not in names:
-                    errors.append(f"{path}: register {key} in nxrt-optimizer/src/ablation.rs")
+                    errors.append(f"{path}: register {key} locally in src/fusion.rs")
                 private.add(key)
         joined = "\n".join(contents)
         for variant, provider, name, group in rows:
@@ -49,7 +74,7 @@ def audit():
                 continue
             if group == "compiler":
                 count += 1
-                if not re.search(rf'(?:Fusion::|select!\(\s*){variant}\b', joined):
+                if not re.search(rf'(?:Fusion::|Rules::|(?:admit|select)!\(\s*){variant}\b', joined):
                     errors.append(f"{owner}: missing compiler selector {variant}")
             elif group not in ("opaque", "family") and (owner, name) not in private:
                 errors.append(f"{owner}: stale pass {name}")
@@ -62,14 +87,13 @@ def audit():
 
 
 def smoke(binary, registry):
-    # Listing works without driver libraries. Ensure every EP is discoverable
-    # from this binary, including EPs built on a different CI host.
-    for ep in sorted({row[1] for row in registry} - {"shared"}):
+    # Only adapters compiled into the default diagnostic binary are available.
+    for ep in ("cpu", "qnn"):
         listing = subprocess.check_output([binary, "ablate", "--ep", ep, "--list"], text=True)
-        observed = {json.loads(line)["rule"] for line in listing.splitlines()}
+        observed = {row["rule"] for row in map(json.loads, listing.splitlines()) if row["owner"] == ep}
         expected = {row[2] for row in registry if row[1] == ep}
-        if expected - observed:
-            raise SystemExit(f"{ep} missing CLI entries {sorted(expected - observed)}")
+        if expected != observed:
+            raise SystemExit(f"{ep} inconsistent CLI entries {sorted(expected ^ observed)}")
 
 
     # Minimal ModelProto. Every length and varint in this fixture fits one byte.
@@ -88,6 +112,23 @@ def smoke(binary, registry):
     graph = node(b"Sigmoid", [b"x"], b"s") + node(b"Mul", [b"x", b"s"], b"y")
     graph += field(2, b"swish") + field(11, value(b"x")) + field(12, value(b"y"))
     with tempfile.TemporaryDirectory() as directory:
+        for enabled in (True, False):
+            lib = Path(directory) / f"probe-{enabled}.so"
+            subprocess.run([
+                "cc", "-shared", "-fPIC", "-I", ROOT / "crates/nxrt-ep-api/include",
+                *([] if enabled else ["-DWITHOUT_DIAGNOSTICS"]),
+                ROOT / "scripts/fusion_probe.c", "-o", lib,
+            ], check=True)
+            probe = subprocess.run(
+                [binary, "ablate", "--ep", "external", "--plugin", "--library", lib, "--list"],
+                text=True, capture_output=True, check=False,
+            )
+            if enabled:
+                if probe.returncode or json.loads(probe.stdout)["rule"] != "Example":
+                    raise SystemExit(f"External discovery failed {probe.stderr}")
+            elif not probe.returncode or "no V1 fusion diagnostics" not in probe.stderr:
+                raise SystemExit(f"Missing capability was misreported {probe.stderr}")
+
         model = Path(directory) / "swish.onnx"
         model.write_bytes(b"\x08\x0a" + field(7, graph) + field(8, b"\x10\x1d"))
         cmd = [binary, "ablate", "--model", str(model), "--fusion", "Activation", "--verify-only"]

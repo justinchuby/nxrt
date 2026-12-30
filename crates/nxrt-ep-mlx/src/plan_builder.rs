@@ -147,6 +147,12 @@ pub(crate) unsafe fn build_plan(
     {
         plan.regional = crate::regional::Schedule::build(&plan.nodes);
     }
+    #[cfg(feature = "fusion-ablation")]
+    ablation.compiled_partition(
+        plan.nodes
+            .iter()
+            .map(|n| format!("{}::{}", n.domain, n.op_type)),
+    );
     Ok(CompiledPlanBundle {
         plan,
         ctx_input_names,
@@ -681,10 +687,10 @@ fn build_graph(
         })
         .collect();
     #[cfg(feature = "fusion-ablation")]
-    if ablation.enter(nxrt_optimizer::ablation::Fusion::MlxQdq) {
+    if ablation.enter(crate::fusion::Rules::MlxQdq) {
         crate::ops::qdq::recognize(&mut nodes, &dtypes);
         if nodes.iter().any(|n| n.qdq.is_some()) {
-            ablation.changed(nxrt_optimizer::ablation::Fusion::MlxQdq)
+            ablation.changed(crate::fusion::Rules::MlxQdq)
         }
     }
     #[cfg(not(feature = "fusion-ablation"))]
@@ -696,10 +702,10 @@ fn build_graph(
         .map(|value| snapshot.values[value].name.clone())
         .collect();
     #[cfg(feature = "fusion-ablation")]
-    if ablation.enter(nxrt_optimizer::ablation::Fusion::MlxLut4) {
+    if ablation.enter(crate::fusion::Rules::MlxLut4) {
         crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
         if nodes.iter().any(|n| n.lut4.is_some()) {
-            ablation.changed(nxrt_optimizer::ablation::Fusion::MlxLut4)
+            ablation.changed(crate::fusion::Rules::MlxLut4)
         }
     }
     #[cfg(not(feature = "fusion-ablation"))]

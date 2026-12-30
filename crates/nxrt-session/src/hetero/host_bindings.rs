@@ -483,6 +483,7 @@ impl RegionRouting {
                 submission,
                 Publication {
                     bindings: (!plan.bound.is_empty()).then_some(plan),
+                    maps: &[],
                     outputs,
                 },
             )
@@ -629,9 +630,7 @@ impl SessionPlan {
             }
             return result;
         }
-        self.run_identity("region bindings", |exec| {
-            invoke(BindingPorts::Identity(exec))
-        })
+        self.run_identity(|exec| invoke(BindingPorts::Identity(exec)))
     }
 
     pub(crate) fn prepare_with_device_bindings(

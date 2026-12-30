@@ -1,3 +1,4 @@
+import PlaygroundKit
 import Foundation
 import NXRT
 import NXRTHub
@@ -53,7 +54,7 @@ struct Decision: Sendable {
     do {
       for pair in pairs {
         try Task.checkCancellation()
-        let outputs = try await session.run(pair, outputs: ["logits"])
+        let outputs = try await Catalog.mnli.run(session, pair)
         guard let output = outputs["logits"], output.shape == [1, 3], let row = try? output.floats(),
               row.count == 3, row.allSatisfy(\.isFinite) else {
           throw LabError("Expected three finite MobileBERT logits. Reinstall the catalog model.")

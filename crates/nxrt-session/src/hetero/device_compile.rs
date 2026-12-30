@@ -574,11 +574,8 @@ impl SessionPlan {
             DeviceSelection::Complete(_, kernel) => vec![kernel],
             DeviceSelection::Batch { offers, automatic } => {
                 let provider = providers[1].provider.name();
-                let stream_aware = StrictDeviceRegionOffer::batch_stream_support(&offers)?;
-                if !stream_aware
-                    && let Some(value) = synchronous_device_cut_resident_input(&plan, graph)?
-                {
-                    let reason = resident_device_stream_requirement(graph, value);
+                let batch = DeviceBatch::new(&offers)?;
+                if let Some(reason) = device_stream_refusal(&batch, &plan, graph)? {
                     let Some(automatic) = automatic else {
                         return Err(SessionError::HeterogeneousExecutionUnsupported {
                             placement_summary: reason,
@@ -587,7 +584,7 @@ impl SessionPlan {
                     return automatic.reject(provider, &reason);
                 }
                 // SAFETY: the caller certifies repeated Compile on this exact provider.
-                unsafe { StrictDeviceRegionOffer::compile_together(offers) }?
+                unsafe { batch.compile() }?
             }
         };
         for (index, kernel) in compiled.iter_mut().enumerate() {

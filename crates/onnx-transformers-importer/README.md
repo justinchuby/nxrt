@@ -1694,19 +1694,19 @@ with its config, processor, generation settings, and **both** tokenizer JSON fil
 Keep the source alignment tokenizer in `alignment_tokenizer/tokenizer.json`.
 
 ```sh
-nxrt import ./cohere-transcribe-2.0-nano --package-dir ./speech
-nxrt transcribe ./speech/portable clip.wav --format json --word-timestamps
-nxrt transcribe ./speech/portable - --language zh --transcript-mode clean < clip.wav
+nxrt import ./cohere-transcribe-2.0-nano --package speech.nxrtpackage
+nxrt transcribe speech.nxrtpackage clip.wav --format json --word-timestamps
+nxrt transcribe speech.nxrtpackage - --language zh --transcript-mode clean < clip.wav
 ```
 
 `import_cohere_asr_v2_checkpoint` builds the same assembly in Rust. Generic
 `import_for_export` returns `CheckpointExport::Assembly` for this family and
 `Single` for single-graph exports. A graph alone cannot carry both entrypoints.
-The exported directory contains a portable workflow, deduplicated external
+The exported package contains a portable workflow, deduplicated external
 weights, the text tokenizer and a flat `alignment_tokenizer.json`.
-For single-file distribution, write the **contents** of `speech/portable`
-directly at the root of a [workflow archive](../../docs/genai/MODEL_PACKAGE.md)
-with STORE for weights. Both `SpeechModel::open` and `nxrt transcribe` accept
+If you already imported with `--package-dir ./speech`, run
+`nxrt pack ./speech -o speech.nxrtpackage` to build the same
+[workflow archive](../../docs/genai/MODEL_PACKAGE.md). Both `SpeechModel::open` and `nxrt transcribe` accept
 this `.nxrtpackage` as well as the portable directory.
 
 ```text

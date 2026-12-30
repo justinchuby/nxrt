@@ -693,7 +693,7 @@ fn mixed_session_owns_its_identity_and_borrows_no_region_for_bookkeeping() {
     let payload = allocator.from_f32(&[1], &[7.]).unwrap();
     drop(allocator);
     assert_eq!(payload.to_vec_f32(), [7.]);
-    assert!(first.require_persistent_mut("test").is_err());
+    assert!(first.single_mut().is_none());
     assert!(!first.reset_device_graph().unwrap());
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     assert_eq!(

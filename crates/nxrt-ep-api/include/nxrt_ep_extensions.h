@@ -44,7 +44,8 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_ORDERED_DEVICE_COMPUTE_V1 (1ULL << 16)
 #define NXRT_EP_EXT_CAP_BOUND_DEVICE_GRAPH_V1 (1ULL << 17)
 #define NXRT_EP_EXT_CAP_DEVICE_QUEUE_EDGE_V1 (1ULL << 18)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 19) - 1ULL)
+#define NXRT_EP_EXT_CAP_FUSION_DIAGNOSTICS_V1 (1ULL << 19)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 20) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
@@ -271,6 +272,18 @@ typedef struct NxrtEpExtensionsV1 {
                                uintptr_t producer_stream,
                                const struct OrtNodeComputeInfo *consumer,
                                uintptr_t consumer_stream);
+  uint32_t reserved_fusion;
+  /* Optional diagnostics. Query 0 returns a UTF-8 JSON array of
+   * [owner,name,group,family_owner,family_name]. Before creating an EP,
+   * set nxrt.fusion.v1 to {"id":N,"disabled":[[owner,name],...]}.
+   * Query the unique nonzero N while that instance is alive to get
+   * [counts,partitions]. Counts are [[owner,name,attempts,proposals,changed,skipped],...].
+   * Partitions are ordered arrays of committed operator strings, or [] when
+   * unavailable. Never include proposals or instance-specific IDs.
+   * Return SIZE_MAX on failure. Return the byte count excluding any NUL.
+   * Write exactly that many bytes only when out is non-null and capacity
+   * suffices. The caller owns out. No pointers may be retained. */
+  size_t (*fusion_diagnostics)(uint64_t id, uint8_t *out, size_t capacity);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

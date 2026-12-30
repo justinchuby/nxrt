@@ -2714,7 +2714,7 @@ pub struct BlockQuantizedMoeTrafficObserver<'a> {
     inputs: &'a [IoMeta],
     phase: BlockQuantizedMoeTrafficPhase,
     request_id: u32,
-    active: bool,
+    armed: smallvec::SmallVec<bool, 1>,
 }
 
 fn validate_warmup_shapes(inputs: &[IoMeta], shapes: &[WarmupShape]) -> Result<()> {
@@ -2729,25 +2729,34 @@ fn validate_warmup_shapes(inputs: &[IoMeta], shapes: &[WarmupShape]) -> Result<(
 }
 
 impl BlockQuantizedMoeTrafficObserver<'_> {
-    // Only the counters belong to the selected executor. Use the session
-    // plan for every execution, workspace request and graph operation.
-    fn counters(&mut self) -> Result<&mut executor::Executor> {
-        self.plan
-            .require_persistent_mut("BlockQuantizedMoE traffic observation")
+    fn settle_counters(&mut self) -> Result<()> {
+        for (region, &active) in self.plan.native_regions_mut().zip(&self.armed) {
+            if active {
+                region.finish_device_validation_boundary()?;
+            }
+        }
+        Ok(())
     }
 
     pub fn reset_phase(&mut self, phase: BlockQuantizedMoeTrafficPhase) -> Result<()> {
-        let counters = self.counters()?;
-        counters.finish_device_validation_boundary()?;
-        counters.reset_block_quantized_moe_traffic()?;
+        self.settle_counters()?;
+        for (region, &active) in self.plan.native_regions_mut().zip(&self.armed) {
+            if active {
+                region.reset_block_quantized_moe_traffic()?;
+            }
+        }
         self.phase = phase;
         Ok(())
     }
 
     pub fn snapshot(&mut self) -> Result<BlockQuantizedMoeTrafficSnapshot> {
-        let counters = self.counters()?;
-        counters.finish_device_validation_boundary()?;
-        let traffic = counters.snapshot_block_quantized_moe_traffic()?;
+        self.settle_counters()?;
+        let traffic = executor::Executor::snapshot_region_traffic(
+            self.plan
+                .native_regions()
+                .zip(&self.armed)
+                .filter_map(|(r, &armed)| armed.then_some(r)),
+        )?;
         Ok(BlockQuantizedMoeTrafficSnapshot {
             phase: self.phase,
             request_id: self.request_id,
@@ -2801,11 +2810,17 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
     }
 
     fn cleanup(&mut self) -> Result<()> {
-        let counters = self.counters()?;
-        let validation = counters.finish_device_validation_boundary();
-        let disarm = counters.disarm_block_quantized_moe_traffic();
-        if disarm.is_ok() {
-            self.active = false;
+        // Even on validation failure every armed region needs disarming.
+        let mut validation = Ok(());
+        let mut disarm = Ok(());
+        for (region, active) in self.plan.native_regions_mut().zip(&mut self.armed) {
+            if !*active {
+                continue;
+            }
+            validation = validation.and(region.finish_device_validation_boundary());
+            let result = region.disarm_block_quantized_moe_traffic();
+            *active = result.is_err();
+            disarm = disarm.and(result);
         }
         match (validation, disarm) {
             (Ok(()), Ok(())) => Ok(()),
@@ -2820,7 +2835,7 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
 
 impl Drop for BlockQuantizedMoeTrafficObserver<'_> {
     fn drop(&mut self) {
-        if self.active
+        if self.armed.contains(&true)
             && let Err(error) = self.cleanup()
         {
             eprintln!(
@@ -3383,6 +3398,35 @@ impl InferenceSession {
         true
     }
 
+    /// Measure each Native region on subsequent eager runs. Returns the
+    /// number of participating regions. Opaque Device calls are excluded.
+    /// Use a separate session for latency measurements.
+    pub fn enable_region_activation_memory_plans(&mut self) -> usize {
+        let regions = self.exec.native_regions_mut();
+        let count = regions.len();
+        for region in regions {
+            region.enable_activation_memory_plan();
+        }
+        count
+    }
+
+    /// Last local estimate per Native executor. A region without a measured
+    /// eager run returns None. Replay may retain an earlier measurement.
+    /// Peaks exclude inter-region storage and cannot be added to obtain a
+    /// whole-session peak.
+    pub fn region_activation_memory_plan_stats(
+        &self,
+    ) -> impl ExactSizeIterator<
+        Item = (
+            nxrt_ep_api::executor_artifacts::ExecutorInstanceId,
+            Option<ActivationMemoryPlanStats>,
+        ),
+    > + '_ {
+        self.exec
+            .native_regions()
+            .map(|region| (region.instance_id(), region.activation_memory_plan_stats()))
+    }
+
     /// Most recent activation-memory planner measurement. Mixed plans have
     /// independent region lifetimes and no whole-plan measurement.
     ///
@@ -3471,30 +3515,35 @@ impl InferenceSession {
             .run_with_caller_sized_kv_tails(inputs, bindings, pairs, positions, false, None)
     }
 
+    /// Counts only prepared Native kernels with traffic support. Opaque device
+    /// partitions do not expose their internal counters.
     /// Arm production BlockQuantizedMoE traffic before capture and hold
     /// exclusive session ownership through all observed phases.
     pub fn observe_block_quantized_moe_traffic(
         &mut self,
         config: BlockQuantizedMoeTrafficConfig,
     ) -> Result<BlockQuantizedMoeTrafficObserver<'_>> {
-        self.exec.ensure_original_host_arena()?;
-        let armed = self
-            .exec
-            .run_identity("BlockQuantizedMoE traffic observation", |exec| {
-                Ok(exec.arm_block_quantized_moe_traffic(config.request_id)?)
-            })?;
-        if armed == 0 {
-            return Err(SessionError::Internal(
-                "session has no prepared BlockQuantizedMoE kernel to observe".into(),
-            ));
-        }
-        Ok(BlockQuantizedMoeTrafficObserver {
+        self.exec.prepare_traffic_observation()?;
+        let slots = self.exec.native_regions().len();
+        let mut observer = BlockQuantizedMoeTrafficObserver {
             plan: &mut self.exec,
             inputs: &self.inputs,
             phase: BlockQuantizedMoeTrafficPhase::Load,
             request_id: config.request_id,
-            active: true,
-        })
+            armed: smallvec::SmallVec::with_capacity(slots),
+        };
+        for region in observer.plan.native_regions_mut() {
+            // Drop rolls back earlier successful regions if a later arm fails.
+            observer
+                .armed
+                .push(region.arm_block_quantized_moe_traffic(config.request_id)? != 0);
+        }
+        if !observer.armed.contains(&true) {
+            return Err(SessionError::Internal(
+                "session has no prepared BlockQuantizedMoE kernel to observe".into(),
+            ));
+        }
+        Ok(observer)
     }
 
     /// Reserve known metadata workspace bounds without launching kernels. Inspect
@@ -3806,9 +3855,7 @@ impl InferenceSession {
     /// `1` for a whole-subgraph capture; `>= 2` when the CUDA EP claimed the
     /// subgraph but split it into segments around non-capturable seam nodes.
     pub fn captured_graph_segment_count(&self) -> usize {
-        self.exec
-            .single()
-            .map_or(0, |exec| exec.captured_segment_count())
+        self.exec.captured_segment_count()
     }
 
     /// Structured, transparent segment boundaries from the most recent capture:
@@ -3816,9 +3863,7 @@ impl InferenceSession {
     /// segments (with its structural seam kind and `CaptureSupport` decline reason).
     /// Empty for a whole-subgraph capture.
     pub fn capture_segmentation(&self) -> &[CaptureDecline] {
-        self.exec
-            .single()
-            .map_or(&[], |exec| exec.capture_segmentation())
+        self.exec.capture_segmentation()
     }
 
     /// Read (without clearing) any latching device capture-safety error recorded

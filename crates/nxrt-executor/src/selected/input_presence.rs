@@ -92,6 +92,47 @@ pub(super) struct InputPorts {
 }
 
 impl InputPorts {
+    pub(super) fn bind_maps<'a>(
+        &self,
+        graph: &Graph,
+        maps: &[(&str, &'a nxrt_tensor::map_sequence::MapValue)],
+    ) -> Result<Vec<(ValueId, &'a nxrt_tensor::map_sequence::MapValue)>> {
+        let mut bound_maps = Vec::with_capacity(maps.len());
+        for &(name, map) in maps {
+            let vid = *self
+                .index
+                .get(name)
+                .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
+            let expected = super::ml_maps::map_types(graph.value(vid)).ok_or_else(|| {
+                RuntimeError::SequenceOp {
+                    op: "<graph input>".into(),
+                    reason: format!(
+                        "input '{name}' is not a supported map; bind tensor inputs separately"
+                    ),
+                }
+            })?;
+            let actual = (map.keys().dtype(), map.value_dtype());
+            if expected != actual {
+                return Err(RuntimeError::SequenceOp {
+                    op: "<graph input>".into(),
+                    reason: format!(
+                        "input '{name}' expects map key and value types {expected:?}, got {actual:?}; supply a map matching both declared types"
+                    ),
+                });
+            }
+            if bound_maps.iter().any(|&(bound, _)| bound == vid) {
+                return Err(RuntimeError::SequenceOp {
+                    op: "<graph input>".into(),
+                    reason: format!(
+                        "map input '{name}' was supplied twice; provide one map per input"
+                    ),
+                });
+            }
+            bound_maps.push((vid, map));
+        }
+        Ok(bound_maps)
+    }
+
     pub(super) fn new(graph: &Graph) -> Self {
         let mut index = HashMap::new();
         let mut required = Vec::new();
@@ -244,6 +285,14 @@ pub struct TensorInputPlan {
 }
 
 impl TensorInputPlan {
+    /// Resolve typed Host arguments before any region can submit work.
+    pub fn bind_maps<'a>(
+        &self,
+        maps: &[(&str, &'a nxrt_tensor::map_sequence::MapValue)],
+    ) -> Result<Vec<(ValueId, &'a nxrt_tensor::map_sequence::MapValue)>> {
+        self.ports.bind_maps(&self.graph, maps)
+    }
+
     pub fn new(graph: &Arc<Graph>) -> Self {
         Self {
             graph: graph.clone(),

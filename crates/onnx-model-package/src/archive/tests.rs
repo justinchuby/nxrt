@@ -155,8 +155,16 @@ fn copy_never_forwards_extra_decoded_bytes_to_the_sink() {
 fn deterministic_aligned_writer_and_selected_verification() {
     let mut bytes = archive();
     assert_eq!(bytes, archive());
+    // Local header padding uses Data Stream Alignment. 0xcafe denotes a JAR.
+    let extra = 30 + "manifest.json".len();
+    assert_eq!(&bytes[extra..extra + 2], &0xa11eu16.to_le_bytes());
     let mut pkg = open(bytes.clone()).unwrap();
     pkg.verify_all().unwrap();
+    for (name, size) in pkg.members() {
+        let range = pkg.stored_range_unverified_full(name).unwrap();
+        assert_eq!(range.start % 4096, 0, "{name}");
+        assert_eq!(range.end - range.start, size);
+    }
     let data = pkg.stored_range_unverified(WEIGHT, 0..4).unwrap();
     assert_eq!(data.start % 4096, 0);
     bytes[data.start as usize] ^= 1;

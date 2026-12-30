@@ -1,7 +1,7 @@
 # Fusion target architecture
 
 **Status — design target.** This document defines ownership and acceptance
-criteria. It introduces no API or Cargo feature. For working commands and
+criteria. The table tracks implementation progress. For working commands and
 current behavior, see [EP graph preparation](EP_GRAPH_PREPARATION.md#measuring-fusion-on-identical-graphs).
 
 **Share the tools and the registration protocol. Keep each private rule
@@ -12,11 +12,11 @@ compiler or decline all of these tools.
 
 | Concern | Current implementation | Target |
 | --- | --- | --- |
-| Private rule identity | The test-only [optimizer catalog](../../crates/nxrt-optimizer/src/ablation.rs) includes concrete EP names and looks up passes by name | Each EP declares its rules next to their implementations |
-| Shared math | Some EPs share recognition but repeat rewrites | One portable proof and rewrite for each equivalent standard expression |
-| Compiler fusion | Some selections directly mutate per-pattern maps during compilation | Typed matches, explicit conflicts and validated plans before emission |
-| Discovery | The benchmark can list compiled catalog entries without loading the provider | A diagnostics-enabled provider advertises its own rules and controls |
-| Verification | The [inventory check](../../scripts/check_fusion_registry.py) scans source and exercises a CPU fixture | Validate local registrations, optional discovery and actual execution decisions |
+| Private rule identity | Local provider catalogs and a [shared descriptor macro](../../crates/nxrt-optimizer/src/ablation.rs) | Each EP declares its rules next to their implementations |
+| Shared math | Shared activation, normalization, projection and gate proofs in the optimizer | One portable proof and rewrite for each equivalent standard expression |
+| Compiler fusion | Drift separates graph preparation, ownership checks and paired cache discovery from emission | Typed matches, explicit conflicts and validated plans before emission |
+| Discovery | Enabled adapters and a versioned plugin callback with session-scoped reports | A diagnostics-enabled provider advertises its own rules and controls |
+| Verification | The [inventory check](../../scripts/check_fusion_registry.py) checks local descriptors, external C discovery and CPU parity | Validate local registrations, optional discovery and actual execution decisions |
 
 ## Ownership and data flow
 
@@ -104,8 +104,10 @@ Respect the allowed opset range. Standard Swish requires opset 24 or a
 compatible later revision. An earlier import requires an admitted private
 conversion or an alternative implementation.
 
-- **CPU** can retire its duplicate rewrite once shared handling covers the
-  admitted dtypes, versions and fallback paths.
+- **CPU** runs the optimizer's `LocalSwish` after projection preparation.
+  FP32 and FP64 use node-local Swish at version 24. FP16 and BF16 retain
+  the intermediate sigmoid store. This preserves the two rounding points
+  in a decomposed expression. Authored Swish remains a single operation.
 - **CUDA** must distinguish a decomposed FP16 or BF16 product that rounds
   the sigmoid before multiplication from a single activation that rounds
   once. Share the match. Preserve the intermediate rounding in lowering
@@ -118,6 +120,24 @@ For a following multiplication by an up projection, check the entire chain.
 A legal Swish rewrite should still allow the EP to recognize SwiGLU and
 then a packed gate/up kernel. Validate the final kernel or dispatch plan.
 A smaller graph alone cannot establish a performance improvement.
+
+## Pattern audit and regression coverage
+
+| Expression | Shared implementation | Provider decision |
+| --- | --- | --- |
+| Sigmoid product | [Activation proof](../../crates/nxrt-optimizer/src/expression.rs) and [standard rewrite](../../crates/nxrt-optimizer/src/standard_fusion.rs) | CPU and Drift request a local Swish. CUDA retains its two-store narrow kernel. Drift checks broadcasting for distinct operands. |
+| Swish followed by Mul | [SwiGLU expression](../../crates/nxrt-optimizer/src/recognition.rs) and the shared Swish attribute reader | AMDGPU compiles the same expression with its ORT boundary policy. CPU, CUDA, AMDGPU and Drift check unit alpha for kernels that require it. |
+| GELU with Erf and LayerNormalization with Pow | The [portable matcher](../../crates/nxrt-optimizer/src/fusion/matching.rs) reuses the standard rules | Constant, epsilon, shape and dtype checks remain mandatory for the chosen replacement. |
+| CastLike with known types | [Type resolution](../../crates/nxrt-optimizer/src/expression.rs) | Drift admits the source version and cast attributes before specializing. |
+| Packed GEMM, L2 and state updates | Shared structural facts where the same algebra applies | Storage layout, intermediate rounding, private epsilon markers, update ranges and synchronization belong to the provider. |
+
+Run `python3 scripts/check_fusion_patterns.py` alongside the registration
+audit. It compares literal pattern strings across crates after normalizing
+whitespace, local value names and simple commutative Add and Mul operands.
+Review generated strings and procedural matchers manually. For example,
+two private weight formats can share a gate expression while requiring
+different layout checks. The Drift flat projection test follows both input
+orders through local Swish and standard SwiGLU into the compound matcher.
 
 ## Registration and selection
 
@@ -144,10 +164,19 @@ the selected provider. Unrelated instances retain their own defaults.
 
 ## Drift compilation plan
 
-Move decision making out of the long
-[whole-graph compilation routine](../../crates/nxrt-ep-drift/src/drift/graph.rs)
-one group of related patterns at a time. Keep the same validation rules
-for region and whole-graph compilation.
+[Preparation](../../crates/nxrt-ep-drift/src/drift/graph/prepare.rs)
+borrows an unchanged graph or returns a validated private revision.
+[Selection](../../crates/nxrt-ep-drift/src/drift/graph/selection.rs) checks
+candidate ownership and schedule order on that revision. The anchor is the
+node at which the dispatch runs. Every additional result visible outside
+the candidate must be explicitly published.
+[Paired cache discovery](../../crates/nxrt-ep-drift/src/drift/graph/scatter_pairs.rs)
+groups compatible updates without mutating the schedule. The later write
+can own the pair only when no reader needs the earlier result before then.
+QKV and router upgrades check both smaller plans before removing either.
+Specialized layout decisions and emission still live in the
+[whole-graph compiler](../../crates/nxrt-ep-drift/src/drift/graph.rs).
+Keep these invariants across regional and whole-graph lowering.
 
 1. **Prepare.** Resolve versions and concrete shape facts in the private
    graph. Preserve physical ports, packed weight identities and state

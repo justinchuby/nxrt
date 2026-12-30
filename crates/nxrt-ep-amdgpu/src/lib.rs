@@ -1,5 +1,8 @@
 //! Native AMD GPU execution through HIP and MIGraphX on Linux.
 
+#[cfg(all(feature = "fusion-ablation", target_os = "linux"))]
+pub mod fusion;
+
 #[cfg(target_os = "linux")]
 mod argmax;
 #[cfg(target_os = "linux")]

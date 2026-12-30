@@ -10,7 +10,7 @@ use nxrt_ir::{
     static_shape,
 };
 use nxrt_session::hetero::{
-    HostRegionOffers, ProviderPlacement, execute, plan_with_host_region_discovery,
+    HostRegionOffers, ProviderPlacement, plan_with_host_region_discovery,
     plan_with_selected_host_regions,
 };
 use nxrt_session::{
@@ -179,7 +179,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         None,
         &limits,
     )?;
-    let Err(error) = execute(&invalid, &graph, &weights, &providers, &inputs, &limits) else {
+    let Err(error) = invalid.into_session(&graph, &weights, &providers, &limits) else {
         panic!("Compile must not silently change a selected input order");
     };
     assert!(
@@ -205,14 +205,9 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     changed_source
         .value_mut(graph.inputs()[0])
         .set_name(Some("other_input".into()));
-    let outputs = execute(
-        &plan,
-        &changed_source,
-        &weights,
-        &providers,
-        &inputs,
-        &limits,
-    )?;
+    let outputs = plan
+        .into_session(&changed_source, &weights, &providers, &limits)?
+        .run(&inputs)?;
     assert_eq!(unsafe { compiled() } - before, 2);
     assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);
     assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
@@ -227,15 +222,12 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     assert_eq!(discovered.node_placement[&cpu_node], EpId(1));
     assert!(discovered.transfers.is_empty());
     let replacement = Arc::new(Default::default());
-    let error = execute(
-        &discovered,
-        &graph,
-        &replacement,
-        &providers,
-        &inputs,
-        &limits,
-    )
-    .expect_err("discovery must bind the initializer store before invoking the plugin");
+    let Err(error) = discovered
+        .clone()
+        .into_session(&graph, &replacement, &providers, &limits)
+    else {
+        panic!("discovery must bind the initializer store before invoking the plugin")
+    };
     assert!(
         error
             .to_string()
@@ -243,7 +235,9 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     );
     assert_eq!(unsafe { compiled() } - before, 2);
 
-    let outputs = execute(&discovered, &graph, &weights, &providers, &inputs, &limits)?;
+    let outputs = discovered
+        .into_session(&graph, &weights, &providers, &limits)?
+        .run(&inputs)?;
     assert_eq!(unsafe { compiled() } - before, 5);
     assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);
     assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
@@ -318,14 +312,8 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         .next()
         .expect("one extracted CPU branch");
     invalid.node_placement.insert(unselected, EpId(1));
-    let Err(error) = execute(
-        &invalid,
-        &complete,
-        &weights,
-        &exclusive_providers,
-        &inputs,
-        &limits,
-    ) else {
+    let Err(error) = invalid.into_session(&complete, &weights, &exclusive_providers, &limits)
+    else {
         panic!("mutating a Host plan must not bypass provider exclusivity");
     };
     assert!(

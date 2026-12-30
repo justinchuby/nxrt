@@ -47,6 +47,13 @@ fn resources(limit: u64) -> (CpuMemoryResources, Arc<LedgerGovernor>) {
     (resources, books)
 }
 fn model(root: &Fixture, inline: bool) -> InferenceSession {
+    let (graph, store) = model_parts(root, inline, None);
+    let provider =
+        Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
+    InferenceSession::from_graph_with_provider(graph, store, &root.0, provider, None).unwrap()
+}
+
+fn model_parts(root: &Fixture, inline: bool, rows: Option<usize>) -> (Graph, Arc<WeightStore>) {
     let path = root.0.join("weights.bin");
     let bytes = [2_f32, 0.0, 0.0, 3.0]
         .into_iter()
@@ -57,8 +64,10 @@ fn model(root: &Fixture, inline: bool) -> InferenceSession {
     store.map_external(&path).unwrap();
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
-    let sequence = graph.create_symbol(Some("sequence".into()));
-    let shape = vec![Dim::Static(1), Dim::Symbolic(sequence), Dim::Static(2)];
+    let sequence = rows
+        .map(Dim::Static)
+        .unwrap_or_else(|| Dim::Symbolic(graph.create_symbol(Some("sequence".into()))));
+    let shape = vec![Dim::Static(1), sequence, Dim::Static(2)];
     let input = graph.create_named_value("input", DataType::Float32, shape.clone());
     let past = graph.create_named_value("past", DataType::Float32, shape.clone());
     let weight = graph.create_named_value("weight", DataType::Float32, static_shape([2, 2]));
@@ -93,10 +102,7 @@ fn model(root: &Fixture, inline: bool) -> InferenceSession {
         vec![Some(projected), Some(past)],
         vec![output],
     ));
-    let provider =
-        Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
-    InferenceSession::from_graph_with_provider(graph, Arc::new(store), &root.0, provider, None)
-        .unwrap()
+    (graph, Arc::new(store))
 }
 fn run(session: &mut InferenceSession, input: &[f32], past: &[f32]) -> Tensor {
     let shape = [1, input.len() / 2, 2];
@@ -301,4 +307,51 @@ fn worker_workspace_denial_releases_claims_and_keeps_plan_retryable() {
     drop(worker);
     drop(accepted);
     assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
+fn routed_cpu_worker_rebuilds_all_regions_and_checks_source_payloads() {
+    use crate::hetero::{ProviderPlacement, plan_assigned};
+    use nxrt_ep_api::EpId;
+    let root = Fixture::new();
+    let (mut graph, store) = model_parts(&root, false, Some(1));
+    let slots = [0, 1].map(|index| ProviderPlacement {
+        ep: EpId(index),
+        provider: Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+        ),
+    });
+    let build = |graph: &Graph| {
+        plan_assigned(std::borrow::Cow::Borrowed(graph), false, &slots, |id| {
+            Some(EpId(id.0))
+        })
+        .unwrap()
+        .into_session(graph, &store, &slots, &Default::default())
+        .unwrap()
+    };
+    let mut source = build(&graph);
+    assert_eq!(source.exec.native_regions().len(), 2);
+    let plan = source.cpu_worker_plan().unwrap();
+    assert!(Arc::ptr_eq(&store, &plan.weights));
+    let (resources, _books) = resources(1024 * 1024);
+    let mut worker = plan.build_worker(resources).unwrap();
+    assert_ne!(worker.executor_instance_id(), source.executor_instance_id());
+    let expected = run(&mut source, &[1., 2.], &[0.5, -1.]);
+    drop(source);
+    assert_eq!(
+        run(&mut worker, &[1., 2.], &[0.5, -1.]).as_bytes(),
+        expected.as_bytes()
+    );
+
+    // A dead inline initializer is invisible to the two extracted graphs.
+    let unused = graph.create_named_value("unused", DataType::Float32, static_shape([1]));
+    graph.set_initializer(
+        unused,
+        WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![1], vec![0; 4]).into()),
+    );
+    let rejected = build(&graph).cpu_worker_plan().err().unwrap();
+    assert!(
+        rejected.to_string().contains("inline payload"),
+        "{rejected}"
+    );
 }

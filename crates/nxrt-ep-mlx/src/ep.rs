@@ -22,6 +22,8 @@ pub struct MlxEp {
     ep_api: *const ort::OrtEpApi,
     name: CString,
     #[cfg(feature = "fusion-ablation")]
+    pub(crate) diagnostic: Option<crate::fusion::Registration>,
+    #[cfg(feature = "fusion-ablation")]
     pub(crate) ablation: nxrt_optimizer::ablation::Ablation,
     enable_compile: bool,
     memory_info: *mut ort::OrtMemoryInfo,
@@ -64,6 +66,8 @@ impl MlxEp {
             name: name.to_owned(),
             #[cfg(feature = "fusion-ablation")]
             ablation: Default::default(),
+            #[cfg(feature = "fusion-ablation")]
+            diagnostic: None,
             enable_compile,
             memory_info,
             quarantine: Arc::new(SessionQuarantine::new()),

@@ -1289,17 +1289,21 @@ fn try_build(
     if !(hetero_enabled || managed_strings) {
         return Ok(Continue(Pending));
     }
-    let legacy_source_is_eligible = || {
+    let mut checked = None;
+    let mut admit_split = || {
         if managed_strings {
             return Ok(true);
         }
         match crate::hetero::validate_execution_subset(graph) {
-            Ok(()) => Ok(true),
+            Ok(source) => {
+                checked = Some(source);
+                Ok(true)
+            }
             Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => Ok(false),
             Err(error) => Err(error),
         }
     };
-    if !discover_host && !legacy_source_is_eligible()? {
+    if !discover_host && !admit_split()? {
         return Ok(Continue(Settled(None)));
     }
     let sole_closed_host = !discover_host
@@ -1384,7 +1388,7 @@ fn try_build(
                 if ep.device_type() == DeviceType::Cpu {
                     return Ok(Continue(Pending));
                 }
-                if !legacy_source_is_eligible()? {
+                if !admit_split()? {
                     return Ok(Continue(Settled(None)));
                 }
                 if let Err(error) = decline {
@@ -1429,7 +1433,7 @@ fn try_build(
             .as_ref()
             .is_some_and(|configured| Arc::ptr_eq(configured, &providers[1].provider));
     let settled = || Settled(same_cpu.then(|| cpu.clone()));
-    let plan = match crate::hetero::place_regions((source, legalized), &providers) {
+    let plan = match crate::hetero::place_regions((source, legalized), &providers, checked) {
         Ok(Continue(PlacementDecision::Heterogeneous(plan))) => *plan,
         Ok(Continue(PlacementDecision::SingleProvider(_))) => {
             return Ok(Continue(if same_cpu { settled() } else { Pending }));

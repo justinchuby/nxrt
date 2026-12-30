@@ -83,6 +83,7 @@ impl<F: FnOnce(&mut Executor) -> Result<T>, T> RegionSchedule for IdentityPorts<
 pub(super) struct RoutedPorts<'a, 'input, 'ports, 'append, 'positions> {
     pub(super) routes: &'a mut RegionRouting,
     pub(super) inputs: RegionInputs<'input>,
+    pub(super) maps: &'a [(ValueId, &'a nxrt_tensor::map_sequence::MapValue)],
     pub(super) residents: &'a mut RegionValues,
     // Independent CPU work cannot access the outstanding Device lane.
     pub(super) lane: Option<&'a mut DeviceLane>,
@@ -100,6 +101,7 @@ impl RegionSchedule for RoutedPorts<'_, '_, '_, '_, '_> {
             execution,
             index,
             self.inputs,
+            self.maps,
             self.residents,
             self.lane.as_deref_mut(),
             self.bindings.as_deref_mut(),
@@ -119,6 +121,7 @@ impl RegionSchedule for RoutedPorts<'_, '_, '_, '_, '_> {
         let mut run = DeviceRun {
             native,
             inputs: self.inputs,
+            maps: self.maps,
             residents: self.residents,
             bound: self.bindings.as_deref(),
             cpu: Ok(0),
@@ -147,6 +150,7 @@ impl RegionSchedule for RoutedPorts<'_, '_, '_, '_, '_> {
 pub(super) struct DeviceRun<'a, 'input> {
     pub(super) native: &'a mut NativeRegions,
     pub(super) inputs: RegionInputs<'input>,
+    pub(super) maps: &'a [(ValueId, &'a nxrt_tensor::map_sequence::MapValue)],
     pub(super) residents: &'a mut RegionValues,
     pub(super) bound: Option<&'a HostBindings<'a>>,
     pub(super) cpu: Result<usize>,
@@ -182,6 +186,7 @@ impl DeviceRun<'_, '_> {
                 &mut RoutedPorts {
                     routes: executor,
                     inputs: self.inputs,
+                    maps: self.maps,
                     residents: self.residents,
                     lane: None,
                     bindings: None,

@@ -38,6 +38,9 @@ mod append;
 mod flat_swiglu;
 mod group;
 mod half_attention;
+mod prepare;
+mod scatter_pairs;
+mod selection;
 pub(crate) use half_attention::dense_float_source;
 mod half_causal;
 mod half_layer;
@@ -3087,289 +3090,14 @@ fn compile_graph(
         .map_err(|errors| invalid(format!("invalid ONNX graph: {errors:?}")))?;
     let device_info = device.info()?;
     let subgroup = device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
-    // A concrete whole graph can reach the compiler without having
-    // passed through the partition optimizer. Avoid cloning an already
-    // fused graph or a graph containing only standalone normalization.
-    let fuse_groups = subgroup
-        && graph.nodes().values().any(|n| {
-            n.op_type == "Swish"
-                && n.is_default_domain()
-                && n.input_values()
-                    .next()
-                    .and_then(|x| graph.value(x).producer())
-                    .is_some_and(|id| graph.node(id).op_type == "GroupNormalization")
-        });
-    let fuse_stream_slices = subgroup
-        && graph
-            .nodes()
-            .values()
-            .any(|node| node.op_type == "Slice" && node.is_default_domain());
-    let fold_shapes = needs_shape_folding(graph);
-    let normalize_cast_like = graph
-        .nodes()
-        .values()
-        .any(|node| node.is_default_domain() && node.op_type == "CastLike");
-    let retained_projection = graph
-        .outputs()
-        .first()
-        .and_then(|&id| graph.value(id).producer())
-        .and_then(|id| retained_grouped_replacement(graph, graph.node(id), &OnceCell::new()));
-    let gguf_rewrites: Vec<(NodeId, Node)> = graph
-        .nodes()
-        .iter()
-        .filter(|(id, _)| {
-            retained_projection
-                .as_ref()
-                .is_none_or(|(producer, _)| id != producer)
-        })
-        .filter_map(|(node_id, node)| specialize_gguf_for_graph(node).map(|n| (node_id, n)))
-        .collect();
-    let fuse_packed = graph.nodes().values().any(|node| {
-        node.is_default_domain()
-            && matches!(
-                node.op_type.as_str(),
-                "DequantizePacked" | "Cast" | "CastLike"
-            )
-    });
-    let fuse_writeback = graph
-        .nodes()
-        .values()
-        .any(|node| node.is_default_domain() && node.op_type == "Reshape");
-    let projection_gemms: Vec<_> = graph
-        .nodes()
-        .values()
-        .filter(|node| {
-            !half_projection::is_product(graph, node)
-                && (direct_gemm(graph, node)
-                    || nxrt_ir::packed_matmul::is_transposed_gemm(graph, node))
-        })
-        .map(|node| node.id())
-        .collect();
-    let rewritten;
-    let graph = if fold_shapes
-        || normalize_cast_like
-        || retained_projection.is_some()
-        || !gguf_rewrites.is_empty()
-        || fuse_packed
-        || fuse_writeback
-        || fuse_groups
-        || fuse_stream_slices
-        || !projection_gemms.is_empty()
-    {
-        let mut candidate = graph.clone();
-        let context = PassContext::new();
-        if let Some((producer, replacement)) = retained_projection {
-            candidate.replace_node(replacement.id(), replacement);
-            candidate.remove_nodes(&[producer]);
-            candidate.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
-        }
-        for (node_id, specialized) in gguf_rewrites {
-            candidate.replace_node(node_id, specialized);
-        }
-        if normalize_cast_like {
-            let cast_like_rewrites: Vec<(NodeId, Node)> = candidate
-                .nodes()
-                .iter()
-                .filter_map(|(node_id, node)| {
-                    let opset = candidate.effective_opset(node).unwrap_or(0);
-                    if !crate::cast::is_cast_like(node, opset) {
-                        return None;
-                    }
-                    let [Some(data), Some(target)] = node.inputs() else {
-                        return None;
-                    };
-                    let src_dtype = candidate.value(*data).dtype();
-                    let dst_dtype = candidate.value(*target).dtype();
-                    let mut updated = node.clone();
-                    if src_dtype == dst_dtype {
-                        updated.op_type = "Identity".to_string();
-                        updated.attributes.clear();
-                    } else {
-                        updated.op_type = "Cast".to_string();
-                        updated.attributes.insert(
-                            "to".to_string(),
-                            nxrt_ir::Attribute::Int(i64::from(dst_dtype.to_onnx())),
-                        );
-                    }
-                    Some((node_id, updated.with_inputs(vec![Some(*data)])))
-                })
-                .collect();
-            for (node_id, updated) in cast_like_rewrites {
-                candidate.replace_node(node_id, updated);
-            }
-        }
-        if fuse_packed {
-            #[cfg(feature = "fusion-ablation")]
-            if device
-                .api()
-                .ablation
-                .enter(nxrt_optimizer::ablation::Fusion::DriftGatedCasts)
-            {
-                let before = candidate.num_nodes();
-                math29::fuse_gated_casts(&mut candidate);
-                if before != candidate.num_nodes() {
-                    device
-                        .api()
-                        .ablation
-                        .changed(nxrt_optimizer::ablation::Fusion::DriftGatedCasts)
-                }
-            }
-            #[cfg(not(feature = "fusion-ablation"))]
-            math29::fuse_gated_casts(&mut candidate);
-            rewrite_packed(device.api(), &mut candidate, &context)?;
-        }
-        // Express unclaimed Gemm projections in the shared internal MatMul
-        // representation so the existing ordered projection and pairing passes
-        // can bind the original RHS storage.
-        for id in projection_gemms {
-            let mut node = candidate.node(id).clone();
-            if direct_gemm(&candidate, &node) {
-                node.op_type = "MatMul".into();
-                node.version = None;
-                node.attributes.clear();
-                candidate.replace_node(id, node);
-                continue;
-            }
-            if !nxrt_ir::packed_matmul::is_transposed_gemm(&candidate, &node) {
-                continue;
-            }
-            let right = node.inputs()[1].expect("validated Gemm right input");
-            let info = candidate.value(right);
-            let mut shape = info.shape().to_vec();
-            if shape.len() != 2 {
-                return Err(unsupported(
-                    &node,
-                    "Gemm transB requires a rank-two weight matrix",
-                ));
-            }
-            shape.swap(0, 1);
-            let transposed = candidate.create_value(info.dtype(), shape);
-            let transpose = Node::new(id, "Transpose", vec![Some(right)], vec![transposed]);
-            candidate.insert_node(transpose);
-            node.op_type = "MatMul".into();
-            node.version = None;
-            node.attributes.clear();
-            node.set_input(1, Some(transposed));
-            candidate.replace_node(id, node);
-        }
-
-        rewrite(
-            device.api(),
-            &PackedGroupedSwiGluFusion::selecting(crate::packed_grouped::accepts_graph),
-            &mut candidate,
-            &context,
-        )
-        .map_err(|error| invalid(format!("rewriting packed Drift expert SwiGLU: {error}")))?;
-
-        if fold_shapes {
-            // Folding can expose layout parameters. Infer the resulting layouts
-            // before folding Shape consumers in the next round.
-            loop {
-                let before = candidate.nodes().len();
-                ConstantFolding
-                    .run(&mut candidate, &context)
-                    .map_err(|error| {
-                        invalid(format!("folding concrete Drift graph constants: {error}"))
-                    })?;
-                if candidate.nodes().len() == before || !has_symbolic_shapes(&candidate) {
-                    break;
-                }
-                infer_shapes(&mut candidate)?;
-            }
-        }
-        rewrite(
-            device.api(),
-            &nxrt_optimizer::rank_histogram::RankHistogramLookup,
-            &mut candidate,
-            &context,
-        )
-        .map_err(|error| invalid(format!("rewriting Drift rank lookup: {error}")))?;
-        rewrite(
-            device.api(),
-            &super::visibility::Fuse,
-            &mut candidate,
-            &context,
-        )
-        .map_err(|error| invalid(format!("rewriting Drift index visibility: {error}")))?;
-        rewrite(
-            device.api(),
-            &super::share_indices::ShareIndexExpressions,
-            &mut candidate,
-            &context,
-        )
-        .map_err(|error| invalid(format!("sharing Drift index expressions: {error}")))?;
-        simplify_single_token_valid_prefix(&mut candidate);
-        elide_terminal_trajectory_slices(&mut candidate);
-        DeadNodeElimination
-            .run(&mut candidate, &context)
-            .map_err(|error| invalid(format!("pruning the concrete Drift graph: {error}")))?;
-        if fold_shapes && has_symbolic_shapes(&candidate) {
-            infer_shapes(&mut candidate)?;
-        }
-        if fuse_groups {
-            rewrite(
-                device.api(),
-                &crate::layer_normalization::FuseSwish {
-                    tensor_ops: device_info.capabilities
-                        & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS)
-                        != 0,
-                },
-                &mut candidate,
-                &context,
-            )
-            .map_err(|error| invalid(format!("rewriting Drift group normalization: {error}")))?;
-        }
-        if fuse_writeback {
-            rewrite(
-                device.api(),
-                &super::stream_writeback::Fuse,
-                &mut candidate,
-                &context,
-            )
-            .map_err(|error| invalid(format!("rewriting Drift stream writeback: {error}")))?;
-        }
-        if std::env::var_os("NXRT_DRIFT_FUSE_STREAM_MIX").is_some() {
-            rewrite(
-                device.api(),
-                &super::stream_writeback::FuseMix,
-                &mut candidate,
-                &context,
-            )
-            .map_err(|error| invalid(format!("rewriting Drift stream mix: {error}")))?;
-            DeadNodeElimination
-                .run(&mut candidate, &context)
-                .map_err(|error| invalid(format!("pruning Drift stream mix: {error}")))?;
-        }
-        if fuse_stream_slices {
-            rewrite(
-                device.api(),
-                &super::stream_writeback::FuseProjectionSlices,
-                &mut candidate,
-                &context,
-            )
-            .map_err(|error| invalid(format!("pairing Drift stream projection slices: {error}")))?;
-            DeadNodeElimination
-                .run(&mut candidate, &context)
-                .map_err(|error| {
-                    invalid(format!(
-                        "pruning paired Drift stream projection slices: {error}"
-                    ))
-                })?;
-        }
-        rewritten = candidate;
-        &rewritten
-    } else {
-        graph
-    };
+    let prepared = prepare::prepare(device, &device_info, subgroup, graph)?;
+    let graph = prepared.as_ref();
     // Select only after matching and before consuming any producer or view.
     macro_rules! select {
         ($id:ident) => {{
             #[cfg(feature = "fusion-ablation")]
             {
-                device
-                    .api()
-                    .ablation
-                    .select(nxrt_optimizer::ablation::Fusion::$id)
+                device.api().ablation.select(crate::fusion::Rules::$id)
             }
             #[cfg(not(feature = "fusion-ablation"))]
             {
@@ -3533,6 +3261,15 @@ fn compile_graph(
     let mut values = HashMap::new();
 
     let mut skipped_views = std::collections::HashSet::new();
+    let mut selection = selection::Selection::new(graph, &order);
+    // Admission includes the diagnostic policy. A disabled candidate must
+    // leave its producers available for the next, smaller lowering.
+    macro_rules! admit {
+        ($id:ident, $root:expr, $members:expr $(, $outputs:expr)?) => {{
+            let proposal = selection::Candidate::new($root, $members)$(.publish($outputs))?;
+            selection.commit(proposal, &mut skipped_views, || select!($id))
+        }};
+    }
     let mut snakes = HashMap::new();
     if graph.nodes().values().any(|n| n.op_type == "Sin") {
         for matched in matcher
@@ -3542,10 +3279,13 @@ fn compile_graph(
             if let Some(fusion) = snake::Snake::recognize(graph, &matched) {
                 let root = capture_node(&matched, "out")
                     .map_err(|e| invalid(format!("missing Snake output: {e}")))?;
-                if !select!(DriftSnake) {
+                if !admit!(
+                    DriftSnake,
+                    root,
+                    matched.nodes().iter().copied().filter(|&id| id != root)
+                ) {
                     continue;
                 }
-                skipped_views.extend(matched.nodes().iter().copied().filter(|&id| id != root));
                 snakes.insert(root, fusion);
             }
         }
@@ -3556,10 +3296,9 @@ fn compile_graph(
     let mut direct_filters = HashMap::new();
     for conv in graph.nodes().values() {
         if let Some((view, source)) = channels_last_filter(graph, conv) {
-            if !select!(DriftChannelsLastFilter) {
+            if !admit!(DriftChannelsLastFilter, conv.id(), [view]) {
                 continue;
             }
-            skipped_views.insert(view);
             direct_filters.insert(conv.id(), source);
         }
     }
@@ -3637,10 +3376,9 @@ fn compile_graph(
             .map_err(|error| invalid(format!("matching L2 normalization patterns: {error}")))?
         {
             if let Some(norm) = l2_square_reduction(graph, &matched) {
-                if !select!(DriftL2Square) {
+                if !admit!(DriftL2Square, norm.reduce, [norm.square]) {
                     continue;
                 }
-                skipped_views.insert(norm.square);
                 l2_normalizations.insert(norm.reduce, norm.input);
                 l2_divides.insert(norm.divide, norm);
             }
@@ -4008,10 +3746,14 @@ fn compile_graph(
             .map_err(|error| invalid(format!("matching router projection patterns: {error}")))?
         {
             if let Some((topk_id, router)) = router_projection(graph, &matched) {
-                if !select!(DriftRouter) {
+                if !admit!(
+                    DriftRouter,
+                    topk_id,
+                    router.skipped,
+                    [router.weights, router.indices]
+                ) {
                     continue;
                 }
-                skipped_views.extend(router.skipped);
                 routers.insert(topk_id, router);
             }
         }
@@ -4023,10 +3765,9 @@ fn compile_graph(
             if let Some(tail) = super::stream_writeback::projection_tail(graph, &matcher, node)
                 && builder.supports_x_workgroup(tail.threads())?
             {
-                if !select!(DriftStreamTail) {
+                if !admit!(DriftStreamTail, node.id(), tail.skipped.iter().copied()) {
                     continue;
                 }
-                skipped_views.extend(tail.skipped.iter().copied());
                 stream_tails.insert(node.id(), tail);
             }
         }
@@ -4124,13 +3865,13 @@ fn compile_graph(
         if let Some(layout) =
             super::rotary_layout::recognize(graph, node, &matcher, allow_rms_rotary)
         {
-            if !select!(DriftRotaryLayout) {
+            if !admit!(DriftRotaryLayout, node.id(), layout.removed.iter().copied()) {
                 continue;
             }
             if layout.rms.is_some() {
                 fused_rms_rotary_count += 1;
             }
-            skipped_views.extend(layout.removed.iter().copied());
+
             rotary_layouts.insert(node.id(), layout);
         }
     }
@@ -4149,9 +3890,7 @@ fn compile_graph(
                 if skipped_views.contains(&node.id()) || skipped_views.contains(&fusion.norm) {
                     continue;
                 }
-                if !select!(DriftGatedRms) {
-                    continue;
-                }
+                let mut slices = Vec::new();
                 if let Some(&(source, _, _, [groups, channels, width], _)) =
                     permuted_gates.get(&node.id())
                 {
@@ -4161,7 +3900,7 @@ fn compile_graph(
                     if tensor(graph, fusion.input)?.shape() != [1, 1, heads, width] {
                         continue;
                     }
-                    permuted_gates.remove(&node.id());
+
                     fusion.gate = source;
                     fusion.permuted = Some([groups, channels, width]);
                     // If `source` comes from a private channel Slice (with optional
@@ -4173,13 +3912,20 @@ fn compile_graph(
                         (heads as usize) * (width as usize),
                         &skipped_views,
                     ) {
-                        skipped_views.extend(to_skip);
+                        slices = to_skip;
                         fusion.gate = parent;
                         fusion.gate_slice_offset = offset_slices;
                     }
                 } else if skipped_views.contains(&fusion.sigmoid) {
                     continue;
                 }
+                // The smaller permuted gate remains valid until all shape
+                // checks and policy admission of its replacement succeed.
+                if !select!(DriftGatedRms) {
+                    continue;
+                }
+                permuted_gates.remove(&node.id());
+                skipped_views.extend(slices);
                 skipped_views.extend([fusion.norm, fusion.sigmoid]);
                 gated_norms.insert(node.id(), fusion);
             }
@@ -4227,11 +3973,13 @@ fn compile_graph(
             }
 
             if let Some(pair) = match_packed_swiglu_pair(graph, &matcher, node, &skipped_views) {
-                if !select!(DriftPackedSwiGlu) {
+                if !admit!(
+                    DriftPackedSwiGlu,
+                    node.id(),
+                    [pair.gate_proj, pair.up_proj].into_iter().chain(pair.swish)
+                ) {
                     continue;
                 }
-                skipped_views.extend([pair.gate_proj, pair.up_proj]);
-                skipped_views.extend(pair.swish);
                 packed_swiglu_pairs.insert(node.id(), pair);
             }
         }
@@ -4243,10 +3991,9 @@ fn compile_graph(
                 continue;
             }
             if let Some(gated) = match_q8_scalar_gate(graph, &matcher, node, &skipped_views) {
-                if !select!(DriftQ8ScalarGate) {
+                if !admit!(DriftQ8ScalarGate, node.id(), [gated.proj]) {
                     continue;
                 }
-                skipped_views.insert(gated.proj);
                 q8_gated_projs.insert(node.id(), gated);
             }
         }
@@ -4257,10 +4004,14 @@ fn compile_graph(
                 continue;
             }
             if let Some(sg) = match_q8_split_gate(graph, node, &skipped_views) {
-                if !select!(DriftQ8SplitGate) {
+                if !admit!(
+                    DriftQ8SplitGate,
+                    node.id(),
+                    sg.skipped.iter().copied(),
+                    [sg.out0, sg.out1]
+                ) {
                     continue;
                 }
-                skipped_views.extend(sg.skipped.iter().copied());
                 q8_split_gates.insert(node.id(), sg);
             }
         }
@@ -4316,10 +4067,9 @@ fn compile_graph(
                 let w2 = n2.inputs()[1].unwrap();
                 let o1 = n1.outputs()[0].unwrap();
                 let o2 = n2.outputs()[0].unwrap();
-                if !select!(DriftParallelPacked) {
+                if !admit!(DriftParallelPacked, *first, [*second], [o2]) {
                     continue;
                 }
-                skipped_views.insert(*second);
                 q8_kv_pairs.insert(
                     *first,
                     Q8KvPair {
@@ -4347,10 +4097,9 @@ fn compile_graph(
                 }) {
                     continue;
                 }
-                if !select!(DriftQ8VectorGate) {
+                if !admit!(DriftQ8VectorGate, nid, ig.skipped.iter().copied()) {
                     continue;
                 }
-                skipped_views.extend(ig.skipped.iter().copied());
                 q8_input_gated_projs.insert(nid, ig);
             }
         }
@@ -4433,10 +4182,14 @@ fn compile_graph(
                 };
                 let nq = graph.node(*q8_id);
                 let nh = graph.node(*half_id);
-                if !select!(DriftQ8HalfPair) {
+                if !admit!(
+                    DriftQ8HalfPair,
+                    anchor,
+                    [other],
+                    [graph.node(other).outputs()[0].unwrap()]
+                ) {
                     continue;
                 }
-                skipped_views.insert(other);
                 q8_half_pairs.insert(
                     anchor,
                     Q8HalfPair {
@@ -4815,7 +4568,14 @@ fn compile_graph(
         {
             let mut kv_by_act: HashMap<ValueId, NodeId> = HashMap::new();
             for (&kv_id, kv) in &q8_kv_pairs {
-                kv_by_act.insert(kv.activation, kv_id);
+                kv_by_act
+                    .entry(kv.activation)
+                    .and_modify(|prev| {
+                        if order_pos[&kv_id] < order_pos[prev] {
+                            *prev = kv_id;
+                        }
+                    })
+                    .or_insert(kv_id);
             }
             let mut matched = Vec::new();
             for (&sg_id, sg) in &q8_split_gates {
@@ -4829,12 +4589,12 @@ fn compile_graph(
                     }
                 }
             }
+            matched.sort_unstable_by_key(|&(a, b)| (order_pos[&a], order_pos[&b]));
             for (sg_id, kv_id) in matched {
-                if !select!(DriftQkv) {
-                    continue;
-                }
-                if let (Some(sg), Some(kv)) =
-                    (q8_split_gates.remove(&sg_id), q8_kv_pairs.remove(&kv_id))
+                if let Some((sg, kv)) =
+                    selection::combine(&mut q8_split_gates, sg_id, &mut q8_kv_pairs, kv_id, || {
+                        select!(DriftQkv)
+                    })
                 {
                     let (anchor, other) = if order_pos[&sg_id] < order_pos[&kv_id] {
                         (sg_id, kv_id)
@@ -4865,7 +4625,14 @@ fn compile_graph(
                     && graph.value(sw.gate_weights).producer().is_none()
                     && graph.value(sw.up_weights).producer().is_none()
                 {
-                    sw_by_act.insert(sw.activation, sw_id);
+                    sw_by_act
+                        .entry(sw.activation)
+                        .and_modify(|prev| {
+                            if order_pos[&sw_id] < order_pos[prev] {
+                                *prev = sw_id;
+                            }
+                        })
+                        .or_insert(sw_id);
                 }
             }
             let mut matched = Vec::new();
@@ -4899,13 +4666,14 @@ fn compile_graph(
                 };
                 matched.push((pm_id, sw_id));
             }
+            matched.sort_unstable_by_key(|&(a, b)| (order_pos[&a], order_pos[&b]));
             for (pm_id, sw_id) in matched {
-                if !select!(DriftSwiGluRouter) {
-                    continue;
-                }
-                if let (Some(pair_ports), Some(sw)) = (
-                    paired_matmuls.remove(&pm_id),
-                    packed_swiglu_pairs.remove(&sw_id),
+                if let Some((pair_ports, sw)) = selection::combine(
+                    &mut paired_matmuls,
+                    pm_id,
+                    &mut packed_swiglu_pairs,
+                    sw_id,
+                    || select!(DriftSwiGluRouter),
                 ) {
                     let (anchor, other) = if order_pos[&pm_id] < order_pos[&sw_id] {
                         (pm_id, sw_id)
@@ -5088,8 +4856,13 @@ fn compile_graph(
                     break;
                 }
             }
+            matched_sd.sort_unstable_by_key(|&(wb, pg, sh, _, _)| (wb, pg, sh));
             for (wb_id, pg_id, sh_id, moe_val, sh_k) in matched_sd {
-                if !select!(DriftGroupedSharedDown) {
+                if !q8_gated_projs.contains_key(&sh_id)
+                    || fused_grouped_shared_downs.contains_key(&pg_id)
+                    || wb_combined_block.contains_key(&wb_id)
+                    || !select!(DriftGroupedSharedDown)
+                {
                     continue;
                 }
                 if let Some(sh_gated) = q8_gated_projs.remove(&sh_id) {
@@ -5161,8 +4934,12 @@ fn compile_graph(
                 }
                 matched_rg.push((topk_id, pg_id));
             }
+            matched_rg.sort_unstable();
             for (topk_id, pg_id) in matched_rg {
-                if !select!(DriftRouterGrouped) {
+                if !routers.contains_key(&topk_id)
+                    || fused_router_grouped.contains_key(&pg_id)
+                    || !select!(DriftRouterGrouped)
+                {
                     continue;
                 }
                 if let Some(router) = routers.remove(&topk_id) {
@@ -5570,10 +5347,15 @@ fn compile_graph(
         for (anchor, spec) in
             super::prologue_fusion::match_ngram_hash(graph, &order, &order_pos, &skipped_views)
         {
-            if !select!(DriftNgramHash) {
+            if !admit!(
+                DriftNgramHash,
+                anchor,
+                spec.skipped.iter().copied(),
+                [spec.present_tokens, spec.indices]
+            ) {
                 continue;
             }
-            skipped_views.extend(spec.skipped.iter().copied());
+
             fused_ngram_hashes.insert(anchor, spec);
         }
         if graph_timer().is_some() {
@@ -5590,201 +5372,24 @@ fn compile_graph(
     let mut scatter_pairs: HashMap<NodeId, (NodeId, NodeId)> = HashMap::new();
     let mut tensor_scatter_pairs: HashMap<NodeId, (NodeId, NodeId)> = HashMap::new();
     {
-        // Pair single-token KV `ScatterElements` and `TensorScatter` nodes sharing
-        // identical index, axis, cache shape, update shape, dtype, and narrow_updates
-        // into one 2-output shader, anchoring on the later node in topological order
-        // so both updates are ready.
-        let order_pos: HashMap<NodeId, usize> = order
-            .iter()
-            .enumerate()
-            .map(|(idx, &nid)| (nid, idx))
-            .collect();
-        #[allow(clippy::type_complexity)]
-        let mut by_key: HashMap<
-            (ValueId, usize, Vec<usize>, Vec<usize>, DataType, bool, bool),
-            Vec<NodeId>,
-        > = HashMap::new();
-        #[allow(clippy::type_complexity)]
-        let mut ts_by_key: HashMap<
-            (
-                Option<ValueId>,
-                usize,
-                bool,
-                Vec<usize>,
-                Vec<usize>,
-                DataType,
-                bool,
-                bool,
-            ),
-            Vec<NodeId>,
-        > = HashMap::new();
-        for &nid in &order {
-            if skipped_views.contains(&nid) {
-                continue;
-            }
-            let node = graph.node(nid);
-            let version = graph.effective_opset(node).unwrap_or(0);
-            if !node.is_default_domain() || !node.overload.is_empty() || node.has_runtime_artifact()
-            {
-                continue;
-            }
-            if crate::scatter::is_tensor_scatter(node, version) {
-                let (data, updates, indices_opt) = match node.inputs() {
-                    [Some(data), Some(updates)] => (*data, *updates, None),
-                    [Some(data), Some(updates), opt_idx] => (*data, *updates, *opt_idx),
-                    _ => continue,
-                };
-                let [Some(output)] = node.outputs() else {
-                    continue;
-                };
-                let dtype = graph.value(data).dtype();
-                let narrow = packed_update_casts.contains_key(&updates);
-                if !matches!(
-                    (dtype, narrow),
-                    (DataType::Float16 | DataType::Float8E4M3FN, _)
-                        | (DataType::Float32 | DataType::BFloat16, false)
-                ) {
-                    continue;
+        for pair in scatter_pairs::discover(
+            graph,
+            &order,
+            &skipped_views,
+            &packed_update_casts,
+            &in_place_scatter_outputs,
+        ) {
+            let (a, b) = (pair.first, pair.anchor);
+            let out_a = graph.node(a).outputs()[0].unwrap();
+            // Delaying a write to b is legal only if no earlier reader needs it.
+            match pair.kind {
+                scatter_pairs::Kind::Elements if admit!(DriftScatterPair, b, [a], [out_a]) => {
+                    scatter_pairs.insert(b, (a, b));
                 }
-                let (Ok(shape), Ok(upd_shape)) =
-                    (logical_shape(graph, data), logical_shape(graph, updates))
-                else {
-                    continue;
-                };
-                let Some((axis, circular)) =
-                    crate::scatter::tensor_scatter_axis_mode(node, shape.len())
-                else {
-                    continue;
-                };
-                let align = match dtype {
-                    DataType::Float8E4M3FN => 16,
-                    DataType::Float16 => 8,
-                    _ => 4,
-                };
-                let inner_elems = nxrt_ir::checked_numel(&shape[axis + 1..]).unwrap_or(0);
-                let upd_rows = upd_shape.get(axis).copied().unwrap_or(0);
-                if axis + 1 >= shape.len()
-                    || !inner_elems.is_multiple_of(align)
-                    || upd_rows == 0
-                    || upd_rows > shape[axis]
-                    || shape != logical_shape(graph, *output).unwrap_or_default()
-                    || indices_opt.is_some_and(|idx| {
-                        graph.value(idx).dtype() != DataType::Int64
-                            || logical_shape(graph, idx).ok().as_deref() != Some(&[shape[0]][..])
-                    })
-                {
-                    continue;
+                scatter_pairs::Kind::Tensor if admit!(DriftTensorScatterPair, b, [a], [out_a]) => {
+                    tensor_scatter_pairs.insert(b, (a, b));
                 }
-                let in_place = in_place_scatter_outputs.contains(output);
-                ts_by_key
-                    .entry((
-                        indices_opt,
-                        axis,
-                        circular,
-                        shape,
-                        upd_shape,
-                        dtype,
-                        narrow,
-                        in_place,
-                    ))
-                    .or_default()
-                    .push(nid);
-                continue;
-            }
-            if node.op_type != "ScatterElements" || version < 11 {
-                continue;
-            }
-            let ([Some(data), Some(indices), Some(updates)], [Some(output)]) =
-                (node.inputs(), node.outputs())
-            else {
-                continue;
-            };
-            let dtype = graph.value(*data).dtype();
-            let narrow = packed_update_casts.contains_key(updates);
-            if !matches!(
-                (dtype, narrow),
-                (DataType::Float16 | DataType::Float8E4M3FN, true) | (DataType::Float32, false)
-            ) {
-                continue;
-            }
-            if node
-                .attr("reduction")
-                .and_then(|v| v.as_str())
-                .is_some_and(|r| r != "none")
-            {
-                continue;
-            }
-            let (Ok(shape), Ok(upd_shape)) =
-                (logical_shape(graph, *data), logical_shape(graph, *updates))
-            else {
-                continue;
-            };
-            let Some(axis) = crate::scatter::elements_axis(node, shape.len()) else {
-                continue;
-            };
-            // Resolve broadcast Expand on `indices` (which `broadcast_indices` records during lowering).
-            let idx_src = graph
-                .value(*indices)
-                .producer()
-                .and_then(|pid| {
-                    let pn = graph.node(pid);
-                    scatter_index_expand(graph, pn, graph.effective_opset(pn).unwrap_or(0))
-                        .map(|(src, _, _)| src)
-                })
-                .unwrap_or(*indices);
-            let Ok(idx_shape) = logical_shape(graph, idx_src) else {
-                continue;
-            };
-            let in_place = in_place_scatter_outputs.contains(output);
-            let upd_rows = upd_shape.get(axis).copied().unwrap_or(0);
-            if upd_rows == 0
-                || nxrt_ir::checked_numel(&idx_shape) != Some(upd_rows)
-                || (!in_place && upd_rows != 1)
-                || shape != logical_shape(graph, *output).unwrap_or_default()
-            {
-                continue;
-            }
-            by_key
-                .entry((idx_src, axis, shape, upd_shape, dtype, narrow, in_place))
-                .or_default()
-                .push(nid);
-        }
-        for (_, ids) in by_key {
-            // Pair adjacent scatters within the same layer (each layer has 2: K and V).
-            for chunk in ids.chunks_exact(2) {
-                let (a, b) = (chunk[0], chunk[1]);
-                let out_a = graph.node(a).outputs()[0].unwrap();
-                // Ensure no consumer of `a` runs before `b` in topological order.
-                let a_used_before_b = graph
-                    .consumers(out_a)
-                    .into_iter()
-                    .any(|cid| order_pos.get(&cid).is_some_and(|&p| p <= order_pos[&b]));
-                if a_used_before_b {
-                    continue;
-                }
-                if !select!(DriftScatterPair) {
-                    continue;
-                }
-                skipped_views.insert(a);
-                scatter_pairs.insert(b, (a, b));
-            }
-        }
-        for (_, ids) in ts_by_key {
-            for chunk in ids.chunks_exact(2) {
-                let (a, b) = (chunk[0], chunk[1]);
-                let out_a = graph.node(a).outputs()[0].unwrap();
-                let a_used_before_b = graph
-                    .consumers(out_a)
-                    .into_iter()
-                    .any(|cid| order_pos.get(&cid).is_some_and(|&p| p <= order_pos[&b]));
-                if a_used_before_b {
-                    continue;
-                }
-                if !select!(DriftTensorScatterPair) {
-                    continue;
-                }
-                skipped_views.insert(a);
-                tensor_scatter_pairs.insert(b, (a, b));
+                _ => {}
             }
         }
         if graph_timer().is_some() {
@@ -5863,11 +5468,10 @@ fn compile_graph(
                 continue;
             };
             if spec.supports_sparse_indexed(&attn_shapes, *v_rows, *width) {
-                if !select!(DriftSparseIndices) {
+                if !admit!(DriftSparseIndices, attn_id, [vis_id, unsq_id]) {
                     continue;
                 }
-                skipped_views.insert(vis_id);
-                skipped_views.insert(unsq_id);
+
                 sparse_attention_indices.insert(attn_id, (src_indices, *width));
             }
         }
@@ -5888,11 +5492,13 @@ fn compile_graph(
                 &ordered_weight_layouts,
                 &skipped_views,
             ) {
-                if !select!(DriftFlatPair) {
+                if !admit!(
+                    DriftFlatPair,
+                    id,
+                    pair.private.into_iter().chain(pair.swish)
+                ) {
                     continue;
                 }
-                skipped_views.extend(pair.private);
-                skipped_views.extend(pair.swish);
                 flat_pairs.insert(id, pair);
             }
         }
@@ -8609,7 +8215,7 @@ fn bind_packed_bias(
         #[cfg(feature = "fusion-ablation")]
         if !builder
             .ablation()
-            .select(nxrt_optimizer::ablation::Fusion::DriftPackedBias)
+            .select(crate::fusion::Rules::DriftPackedBias)
         {
             continue;
         }

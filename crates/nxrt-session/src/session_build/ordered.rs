@@ -486,7 +486,7 @@ impl<'g> OrderedRegions<'_, 'g> {
                 self.placement_source()?
             }
         };
-        crate::hetero::place_regions(source, self.slots)
+        crate::hetero::place_regions(source, self.slots, None)
     }
 
     fn retry_host_cover(&self) -> Result<Option<SessionPlan>> {

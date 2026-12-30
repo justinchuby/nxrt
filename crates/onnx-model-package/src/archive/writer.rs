@@ -46,7 +46,7 @@ impl<W: Write + Seek> PackageWriter<W> {
             .last_modified_time(zip::DateTime::default())
             .unix_permissions(0o644)
             .large_file(length >= u64::from(u32::MAX))
-            .with_alignment(4096);
+            .with_alignment(super::PAYLOAD_ALIGNMENT);
         self.zip
             .start_file(name, options)
             .map_err(|e| context(name, e))?;

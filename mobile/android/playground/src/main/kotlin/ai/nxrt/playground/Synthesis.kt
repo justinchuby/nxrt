@@ -40,7 +40,7 @@ internal class Synthesis(context: Context) {
             "attention_mask" to Tensor.longs(shape, LongArray(ids.size) { 1L }))
         ensureActive()
         val output = Session.open(model.open(root).absolutePath, maxLoadBytes = 128_000_000, admission = host).use {
-            it.run(inputs, listOf("waveform")).getValue("waveform")
+            Catalog.mms.run(it, inputs).getValue("waveform")
         }
         ensureActive()
         voicePcm(output)

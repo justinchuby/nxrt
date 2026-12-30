@@ -26,10 +26,13 @@ Prefer one recognizer for standard ONNX rewrites and compound consumers.
 Allow an EP to defer a rewrite when it would hide a larger match or change
 rounding. Never infer a rule from a name suffix.
 
-The existing `fusion-ablation` table is a migration constraint. Move each
-provider's entries and coverage checks together. Keep
-`python3 scripts/check_fusion_registry.py` passing throughout the
-[migration](../../docs/architecture/FUSION.md#migration-and-acceptance).
+Keep `portable_rules!` limited to shared transformations. First-party EPs
+use `fusion_rules!` in their own `src/fusion.rs` under `fusion-ablation`.
+Keep `python3 scripts/check_fusion_registry.py` passing when changing IDs,
+families or compiler selectors. Run `python3 scripts/check_fusion_patterns.py`
+for declarative rules. Review procedural and generated patterns separately.
+Use the same expression with separate native and ORT boundary policies
+when both callers need the same algebra.
 
 When moving a rule, test standard and decomposed inputs. Check numerical
 and state semantics, downstream compound matches and fallback. Review the

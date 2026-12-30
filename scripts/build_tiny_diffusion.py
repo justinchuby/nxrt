@@ -1,24 +1,20 @@
 #!/usr/bin/env python3
-"""Build the tiny deterministic diffusion (iterative) pipeline fixture.
+"""Build deterministic denoising and decoding component tests.
 
-This hand-constructs the minimal ONNX pair needed to exercise the iterative
-pipeline seam (`PipelineEngine::run_pipeline` over a `kind: iterative` strategy):
-
-  * ``denoiser.onnx.textproto``  — one denoise step: ``denoised = (sample + cond) * 0.5``.
-      * ``sample`` is loop-carried (a ``denoiser.denoised -> denoiser.sample``
-        self-edge feeds each step's output into the next step's input).
-      * ``cond`` is constant conditioning re-supplied every step.
-  * ``vae.onnx.textproto``       — a ``final_only`` single-pass decoder: ``image = latent * 2 + 1``,
-      fed the final denoiser output via ``denoiser.denoised -> vae.latent``.
-
-The transforms are affine and deterministic so the Rust test can assert the
-exact tensor after N steps in closed form.
+The application repeats the denoiser with fixed conditioning and passes
+the final latent to the VAE. For a declared iterative workflow see
+tests/fixtures/onnx_genai_workflows/diffusion.
 """
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 import onnx
@@ -162,36 +158,6 @@ def build_vae(path: Path) -> None:
     save_model(ir.Model(graph, ir_version=8, producer_name="nxrt tiny-diffusion"), path)
 
 
-METADATA = """\
-pipeline:
-  models:
-    denoiser:
-      filename: denoiser.onnx.textproto
-      type: denoiser
-    vae:
-      filename: vae.onnx.textproto
-      type: vae
-  dataflow:
-    - from: denoiser.denoised
-      to: denoiser.sample
-      dtype: fp32
-    - from: denoiser.denoised
-      to: vae.latent
-      dtype: fp32
-  strategy:
-    kind: iterative
-    denoiser: denoiser
-    num_steps: 3
-  phases:
-    vae:
-      run_on: final_only
-"""
-
-
-def write_metadata(path: Path) -> None:
-    path.write_text(METADATA)
-
-
 def _textproto_bytes(path) -> bytes:
     """Load a .onnx.textproto fixture and return serialized binary ModelProto bytes."""
     return ir.to_proto(ir.load(str(path), format="textproto")).SerializeToString()
@@ -236,7 +202,7 @@ def main() -> None:
     build_denoiser_dualcond(output_dir / "denoiser_dualcond.onnx.textproto")
     build_denoiser_step(output_dir / "denoiser_step.onnx.textproto")
     build_vae(output_dir / "vae.onnx.textproto")
-    write_metadata(output_dir / "inference_metadata.yaml")
+    write_stages(output_dir, "denoiser", "vae", "denoiser_multi", "denoiser_dualcond", "denoiser_step")
     if not args.no_validate:
         validate_with_ort(output_dir)
 

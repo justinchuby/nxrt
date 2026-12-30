@@ -11,44 +11,7 @@ impl SessionPlan {
         policy: SessionRuntimePolicy,
         storage: Option<&SiblingStoragePolicy>,
     ) -> Result<OwnedSibling> {
-        let mut sibling = OwnedSibling::build(self, storage, |primary| {
-            let mut preparation = None;
-            let native = primary.native_regions();
-            let mut executors = smallvec::SmallVec::<Executor, 1>::with_capacity(native.len());
-            RegionRouting::fold_native(
-                primary.routing(),
-                native,
-                (),
-                |(), index, original, source| {
-                    // A retained claim must still describe this exact registration.
-                    let offer = source.as_ref().map(|s| s.offer()).transpose()?.flatten();
-                    let executor = if let Some(context) = original.try_build_verify_context()? {
-                        context
-                    } else if let Some(source) = source {
-                        source.recompile(index, offer, &mut preparation)?
-                    } else {
-                        rebuild(
-                            original,
-                            original.graph().clone(),
-                            DeviceGraphSlot::Verify,
-                            policy,
-                        )?
-                    };
-                    executors.push(executor);
-                    Ok(())
-                },
-            )?;
-            if let Some(routes) = primary.routing() {
-                let routing = RegionRouting::new(
-                    routes.program.clone(),
-                    &executors,
-                    routes.host_output_allocator.clone(),
-                )?;
-                Ok(Self::routed(executors, routing))
-            } else {
-                Ok(Self::direct(executors.pop().expect("one identity region")))
-            }
-        })?;
+        let mut sibling = self.build_sibling(policy, storage, HashMap::new())?;
         // A direct recording pins its workspace. Projected recordings remain
         // on the execution lane, with fresh leases for warmed boundaries.
         if let Some(exec) = sibling.single_mut() {
@@ -75,25 +38,90 @@ impl SessionPlan {
                 .filter(|n| n.is_default_domain() && n.op_type == "Scan")
                 .count()
         };
-        let before = scans(self.graph());
-        if before == 0 {
+        // Only specialize the live Native bodies. An opaque plugin claim can
+        // hide a Scan in the source graph without exposing a rewritable body.
+        let mut replacements = HashMap::new();
+        for (index, original) in self.native_regions().enumerate() {
+            let graph = original.graph();
+            let before = scans(graph);
+            if before != 0 {
+                let inlined = nxrt_ir::inline_single_trip_scan_bodies(graph);
+                if scans(&inlined) < before {
+                    replacements.insert(index, inlined);
+                }
+            }
+        }
+        if replacements.is_empty() {
             return Ok(None);
         }
-        let graph = nxrt_ir::inline_single_trip_scan_bodies(self.graph());
-        if scans(&graph) >= before {
-            return Ok(None);
-        }
-        OwnedSibling::build(self, storage, |primary| {
-            let selected = primary.require_persistent("decode-inline sibling")?;
-            Ok(Self::direct(rebuild(
-                selected,
-                graph,
-                DeviceGraphSlot::Primary,
-                policy,
-            )?))
-        })
-        .map(Some)
+        self.build_sibling(policy, storage, replacements).map(Some)
     }
+
+    fn build_sibling(
+        &mut self,
+        policy: SessionRuntimePolicy,
+        storage: Option<&SiblingStoragePolicy>,
+        mut replacements: HashMap<usize, Graph>,
+    ) -> Result<OwnedSibling> {
+        OwnedSibling::build(self, storage, |primary| {
+            let mut preparation = None;
+            let native = primary.native_regions();
+            let mut executors = smallvec::SmallVec::<Executor, 1>::with_capacity(native.len());
+            RegionRouting::fold_native(
+                primary.routing(),
+                native,
+                (),
+                |(), index, original, source| {
+                    // A retained claim must still describe this exact registration.
+                    let offer = source.as_ref().map(|s| s.offer()).transpose()?.flatten();
+                    let executor = if let Some(graph) = replacements.remove(&index) {
+                        let rebuilt = rebuild(original, graph, DeviceGraphSlot::Primary, policy)?;
+                        if source.is_some() && !same_ports(original.graph(), rebuilt.graph()) {
+                            return Err(SessionError::Internal(format!(
+                                "decode region {index} changed its ordered ports. Keep the original Scan session"
+                            )));
+                        }
+                        rebuilt
+                    } else if let Some(context) = original.try_build_verify_context()? {
+                        context
+                    } else if let Some(source) = source {
+                        source.recompile(index, offer, &mut preparation)?
+                    } else {
+                        rebuild(
+                            original,
+                            original.graph().clone(),
+                            DeviceGraphSlot::Verify,
+                            policy,
+                        )?
+                    };
+                    executors.push(executor);
+                    Ok(())
+                },
+            )?;
+            if let Some(routes) = primary.routing() {
+                let routing = RegionRouting::new(
+                    routes.program.clone(),
+                    &executors,
+                    routes.host_output_allocator.clone(),
+                )?;
+                Ok(Self::routed(executors, routing))
+            } else {
+                Ok(Self::direct(executors.pop().expect("one identity region")))
+            }
+        })
+    }
+}
+
+fn same_ports(before: &Graph, after: &Graph) -> bool {
+    let matches = |lhs: &[ValueId], rhs: &[ValueId]| {
+        lhs.len() == rhs.len()
+            && lhs.iter().zip(rhs).all(|(&l, &r)| {
+                let a = before.value(l);
+                let b = after.value(r);
+                a.name == b.name && a.dtype() == b.dtype() && a.tensor_shape() == b.tensor_shape()
+            })
+    };
+    matches(before.inputs(), after.inputs()) && matches(before.outputs(), after.outputs())
 }
 
 fn rebuild(
@@ -147,7 +175,7 @@ impl<'a> MappedRegion<'a> {
             .map(|feed| (feed.value, &feed.name)))
         {
             return Err(SessionError::Internal(format!(
-                "verify region {index} changed its ordered boundary ports. Rebuild the session with stable provider offers"
+                "sibling region {index} changed its ordered boundary ports. Rebuild the session with stable provider offers"
             )));
         }
         Ok(built.executor)

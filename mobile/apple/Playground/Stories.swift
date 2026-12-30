@@ -1,3 +1,4 @@
+import PlaygroundKit
 import Foundation
 import NXRT
 import NXRTHub
@@ -24,7 +25,8 @@ struct Stories: Sendable {
   // Only this pinned demo knows which tensor inputs carry KV and their axes.
   static func cacheEstimate(_ signature: ModelSignature, from: Int, to: Int) -> String {
     let unknown = "KV payload estimate unavailable"
-    let cache = signature.inputs.filter { $0.name.hasPrefix("past_key_values.") }
+    let names = Set(Catalog.tiny.carries.compactMap { Catalog.tiny.inputPorts[$0] })
+    let cache = signature.inputs.filter { names.contains($0.name) }
     var begin: [Int64: Int64] = [:], end: [Int64: Int64] = [:]
     for port in cache {
       guard let shape = port.shape, shape.count == 4, shape[2] < 0, shape[2] != shape[0],
@@ -58,8 +60,7 @@ struct Stories: Sendable {
     do {
       let ports = try await session.signature()
       let promptRows = next.count
-      let names = ports.outputs.map(\.name)
-      var past: [String: Tensor] = [:]
+      var past = try Catalog.tiny.initialState()
       var offset = 0
       var previous = try codec.decode(sequence, skipSpecialTokens: true)
       for step in 0..<Self.generationLimit {
@@ -69,23 +70,16 @@ struct Stories: Sendable {
           "attention_mask": ids(Array(repeating: 1, count: offset + next.count)),
           "position_ids": ids(next.indices.map { Int64(offset + $0) }),
         ]
-        for port in ports.inputs where port.name.hasPrefix("past_key_values.") {
-          let key = "present." + port.name.dropFirst("past_key_values.".count)
-          if step == 0, let shape = port.shape, shape.count == 4 {
-            inputs[port.name] = Tensor([], shape: [1, shape[1], 0, shape[3]])
-          } else if let cached = past[key] {
-            inputs[port.name] = cached
-          } else { throw LabError("Missing TinyStories cache.") }
-        }
+        for key in Catalog.tiny.carries { inputs[key] = past[key] }
         let runStart = ContinuousClock.now
-        past = try await session.run(inputs, outputs: names)
+        past = try await Catalog.tiny.run(session, inputs)
         if step == 0 {
           let seconds = (ContinuousClock.now - runStart) / .seconds(1)
           if seconds > 0 { timing.prefillRate = Double(next.count) / seconds }
         }
         try Task.checkCancellation()
         let rows = offset + next.count
-        let vocab = 50257
+        let vocab = Catalog.tinyVocabulary
         guard let logits = try past["logits"]?.floats(), logits.count == next.count * vocab else {
           throw LabError("Unexpected TinyStories output.")
         }
@@ -94,12 +88,12 @@ struct Stories: Sendable {
           throw LabError("Invalid TinyStories prediction.")
         }
         let id = Int64(best - last.startIndex)
-        if id == 50256 || step == Self.generationLimit - 1 {
-          let bytes = past.filter { $0.key.hasPrefix("present.") }.values.reduce(0) { $0 + $1.bytes.count }
+        if Catalog.tinyStops.contains(id) || step == Self.generationLimit - 1 {
+          let bytes = Catalog.tiny.carries.compactMap { past[$0] }.reduce(0) { $0 + $1.bytes.count }
           timing.cacheSummary = Self.cacheEstimate(ports, from: promptRows, to: rows)
             + "\nReturned KV · \(bytes) B"
         }
-        if id == 50256 {
+        if Catalog.tinyStops.contains(id) {
           timing.record(at: (ContinuousClock.now - start) / .seconds(1), hasText: false)
           break
         }

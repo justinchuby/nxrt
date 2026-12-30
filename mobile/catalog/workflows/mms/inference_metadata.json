@@ -1,0 +1,30 @@
+{
+  "schema_version": "v2",
+  "pipeline": {
+    "workflow": {
+      "publication_mode": "commit_only",
+      "inputs": {
+        "input_ids": {"contract": {"dtype": "int64", "shape": [1, "sequence_length"]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "input_ids"}},
+        "attention_mask": {"contract": {"dtype": "int64", "shape": [1, "sequence_length"]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "attention_mask"}}
+      },
+      "outputs": {
+        "waveform": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, "n_samples"]}, "role": "tensor", "stage": "pre_adapter"}
+      },
+      "components": {"mms": {"implementation": {"kind": "onnx", "artifact": "onnx/model.onnx"}}},
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "mms",
+          "inputs": {
+            "input_ids": "input_ids",
+            "attention_mask": "attention_mask"
+          },
+          "outputs": {
+            "waveform": "r.waveform"
+          }
+        },
+        {"kind": "emit", "value": "r.waveform", "output": "waveform", "mode": "replace"}
+      ]
+    }
+  }
+}

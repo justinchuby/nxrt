@@ -4,7 +4,5 @@
   "filename": "u2netp.onnx",
   "sha256": "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8",
   "bytes": 4574861,
-  "input": "input.1",
-  "output": "1959",
   "license": "Apache-2.0"
 }
