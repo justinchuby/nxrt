@@ -767,7 +767,10 @@ to select 2 to 512 tokens within the encoder and tokenizer limits. Each
 truncated prompt retains its terminal token. The packaged tokenizer lowercases and trims like the Diffusers
 `clean_caption=False` path. No resolution binning or HTML cleanup runs.
 
-The workflow encodes each prompt once. PixArt masks the padding of each
+The workflow encodes each prompt once. After applying the requested token limit,
+PixArt and Latte drop trailing groups of 32 positions that are masked across
+all active prompts. The final group is capped at the requested length.
+This shortens both T5 and denoiser cross-attention. PixArt masks the padding of each
 row independently. For one Latte clip both rows use the positive prompt
 length in cross-attention after independent T5 encoding. A guidance scale at or below one skips negative text encoding,
 negative denoising and the guidance combination.

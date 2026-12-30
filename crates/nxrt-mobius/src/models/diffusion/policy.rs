@@ -785,13 +785,28 @@ pub fn masked_caption_prefix(limits: Limits, capacity: usize) -> Result<Graph> {
     let batch = g.symbol("batch")?;
     let ids = g.input("input_ids", DataType::Int64, vec![batch, capacity.into()])?;
     let mut op = g.ops();
-    let mask = caption_mask(&mut op, &ids)?;
-    let positions = op.onnx(
-        "Range",
-        &[Input::I64(0), Input::I64(capacity as i64), Input::I64(1)],
-        &[],
-    )?;
-    let visible = op.mul(&mask, &positions)?;
+    let length = Input::I64(capacity as i64);
+    let positions = op.onnx("Range", &[Input::I64(0), length, Input::I64(1)], &[])?;
+    let (ids, mask) = trim_caption(&mut op, &ids, &positions, length)?;
+    g.output("tokens", &ids)?;
+    g.output("mask", &mask)?;
+    g.finish()
+}
+
+/// Apply the requested length and EOS first. Only use this when both the
+/// encoder and the consumer ignore masked trailing positions.
+pub fn compact_caption_text(limits: Limits, capacity: usize, eos: i64) -> Result<Graph> {
+    prepare_text(limits, capacity, Some(eos), TextLayout::CompactCaption)
+}
+
+fn trim_caption(
+    op: &mut OpBuilder<'_>,
+    ids: &Value,
+    positions: &Value,
+    length: Input<'_>,
+) -> Result<(Value, Value)> {
+    let mask = caption_mask(op, ids)?;
+    let visible = op.mul(&mask, positions)?;
     let last = op.onnx(
         "ReduceMax",
         &[(&visible).into()],
@@ -801,7 +816,7 @@ pub fn masked_caption_prefix(limits: Limits, capacity: usize) -> Result<Graph> {
     let blocks = op.onnx("Div", &[(&last).into(), Input::I64(32)], &[])?;
     let blocks = op.onnx("Add", &[(&blocks).into(), Input::I64(1)], &[])?;
     let extent = op.onnx("Mul", &[(&blocks).into(), Input::I64(32)], &[])?;
-    let extent = op.onnx("Min", &[(&extent).into(), Input::I64(capacity as i64)], &[])?;
+    let extent = op.onnx("Min", &[(&extent).into(), length], &[])?;
     let end = op.reshape_to(&extent, &[1])?;
     let mut trim = |v: &Value| {
         op.onnx(
@@ -815,11 +830,7 @@ pub fn masked_caption_prefix(limits: Limits, capacity: usize) -> Result<Graph> {
             &[],
         )
     };
-    let ids = trim(&ids)?;
-    let mask = trim(&mask)?;
-    g.output("tokens", &ids)?;
-    g.output("mask", &mask)?;
-    g.finish()
+    Ok((trim(ids)?, trim(&mask)?))
 }
 
 /// Restore the fixed cross-attention extent after masked text encoding.
@@ -849,6 +860,7 @@ pub fn restore_caption(limits: Limits, [batch, capacity, width]: [usize; 3]) -> 
 enum TextLayout {
     Flow { guidance: bool },
     Caption { mask_padding: bool },
+    CompactCaption,
 }
 
 fn prepare_text(
@@ -896,7 +908,7 @@ fn prepare_tokens(
     let cap = i64::try_from(capacity).map_err(|_| invalid("text capacity overflow"))?;
     let minimum = match layout {
         TextLayout::Flow { .. } => 1,
-        TextLayout::Caption { .. } => 2,
+        TextLayout::Caption { .. } | TextLayout::CompactCaption => 2,
     };
     let positive = op.onnx(
         "GreaterOrEqual",
@@ -943,11 +955,16 @@ fn prepare_tokens(
         )?;
         let boundary = op.onnx("Equal", &[(&positions).into(), (&last).into()], &[])?;
         let replace = op.onnx("And", &[(&boundary).into(), (&clipped).into()], &[])?;
-        op.onnx(
+        let selected = op.onnx(
             "Where",
             &[(&replace).into(), Input::I64(eos), (&selected).into()],
             &[],
-        )?
+        )?;
+        if matches!(layout, TextLayout::CompactCaption) {
+            let (selected, mask) = trim_caption(&mut op, &selected, &positions, (&length).into())?;
+            return Ok((selected, mask, length));
+        }
+        selected
     } else {
         selected
     };
@@ -1270,6 +1287,45 @@ mod tests {
                 .flat_map(|x| [if x == 0 { 0. } else { 2. }; 2])
                 .collect();
             assert_eq!(padded[0].to_vec_f32(), expected);
+        }
+    }
+
+    #[test]
+    fn compact_captions_keep_runtime_eos_and_longer_negative_rows() {
+        let mut graph = session(
+            compact_caption_text(
+                Limits {
+                    max_nodes: 48,
+                    ..LIMITS
+                },
+                96,
+                1,
+            )
+            .unwrap(),
+        );
+        let mut ids = vec![0; 192];
+        ids[..43].fill(7);
+        ids[43] = 1;
+        ids[96..99].copy_from_slice(&[2, 3, 1]);
+        let ids = Tensor::from_i64(&[2, 96], &ids).unwrap();
+        for (limit, extent) in [(96, 64), (35, 35), (16, 16), (96, 64)] {
+            let length = Tensor::from_i64(&[], &[limit]).unwrap();
+            let out = graph
+                .run(&[("input_ids", &ids), ("length", &length)])
+                .unwrap();
+            let mut expected = vec![0; 2 * extent];
+            let eos = 43.min(extent - 1);
+            expected[..eos].fill(7);
+            expected[eos] = 1;
+            expected[extent..extent + 3].copy_from_slice(&[2, 3, 1]);
+            assert_eq!(out[0].to_vec_i64(), expected);
+            assert_eq!(
+                out[1].to_vec_i64(),
+                expected
+                    .into_iter()
+                    .map(|x| i64::from(x > 0))
+                    .collect::<Vec<_>>()
+            );
         }
     }
 

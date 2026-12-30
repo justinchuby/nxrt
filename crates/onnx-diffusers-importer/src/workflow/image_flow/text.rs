@@ -2,6 +2,7 @@
 use super::*;
 use crate::tokenizer::TokenizerMode;
 use nxrt_mobius::builder::Input;
+use nxrt_mobius::models::diffusion::policy;
 use std::num::NonZeroUsize;
 
 pub(super) struct Text {
@@ -272,15 +273,12 @@ pub(super) fn encode(
         paired.push((input, len));
         let selected = active(input);
         wf = t5_control(wf, default)?;
-        stages.push(Stage::policy(
-            "padding",
-            nxrt_mobius::models::diffusion::policy::caption_text(
-                limits,
-                len,
-                tokenizer::T5_EOS,
-                !sd3,
-            )?,
-        ));
+        let graph = if profile.discrete() {
+            policy::compact_caption_text(limits, len, tokenizer::T5_EOS)?
+        } else {
+            policy::caption_text(limits, len, tokenizer::T5_EOS, !sd3)?
+        };
+        stages.push(Stage::policy("padding", graph));
         padding = Some(invoke(
             "padding",
             [("input_ids", selected.as_str()), ("length", "t5_tokens")],
@@ -330,7 +328,7 @@ pub(super) fn encode(
     };
     let max_batch = MAX_TEXT_TOKENS / rows / tokens;
     ensure!(o.batch <= max_batch, "caption batch exceeds token budget");
-    let graph = nxrt_mobius::models::diffusion::policy::caption_groups(limits, &paired)?;
+    let graph = policy::caption_groups(limits, &paired)?;
     stages.push(Stage::policy("caption_groups", graph));
     let mut inputs = vec![("scale", "guidance_scale")];
     inputs.extend(paired.iter().map(|&(name, _)| (name, name)));
@@ -350,7 +348,7 @@ pub(super) fn encode(
     } else {
         let batch = g.input("batch", DataType::Int64, vec![])?;
         feeds.push(("batch", "actual_batch"));
-        Some(nxrt_mobius::models::diffusion::policy::conditioning_rows(
+        Some(policy::conditioning_rows(
             &mut g.ops(),
             &context,
             (&batch).into(),
