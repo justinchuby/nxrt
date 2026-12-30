@@ -476,11 +476,9 @@ impl SessionPlan {
         if maps.is_empty() {
             return self.run_input_values(RegionInputs::Tensors(inputs));
         }
-        self.require_selected(|| SessionError::UnsupportedModel {
-            reason:
-                "map inputs require a selected native executor; build a single-provider session"
-                    .into(),
-        })?;
+        if let Some(routes) = &mut self.routes {
+            return routes.run_with_maps(&mut self.native, RegionInputs::Tensors(inputs), maps);
+        }
         self.native
             .run_identity(|exec| Ok(exec.run_outputs_with_maps(inputs, maps)?))
     }

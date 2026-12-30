@@ -558,7 +558,7 @@ fn planner_declines_device_string_claims_and_rejects_cross_provider_string_trans
     assert!(matches!(
         place_regions(
             placement_source(&graph, &providers, &OnnxLoadLimits::default(), executor_owns_node).unwrap(),
-            &providers,
+            &providers,None,
         ),
         Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
             if placement_summary.contains("tensor(string) 'joined'")
