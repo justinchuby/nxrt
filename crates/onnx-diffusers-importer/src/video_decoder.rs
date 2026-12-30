@@ -61,33 +61,35 @@ impl SpatialProfile for Config {
     }
 }
 
-impl Bindings<'_, Config> {
-    fn filter(&self, n: &str, i: usize, o: usize, k: usize) -> Result<VolumeFilter> {
+impl<C: SourceProfile> Bindings<'_, C> {
+    fn volume_filter(&self, n: &str, i: usize, o: usize, k: usize) -> Result<VolumeFilter> {
         Ok(VolumeFilter {
             weight: self.parameter(format!("{n}.weight"), &[o, i, k, k, k])?,
             bias: self.parameter(format!("{n}.bias"), &[o])?,
         })
     }
+}
+impl Bindings<'_, Config> {
     fn modulation(&self, n: &str, channels: usize) -> Result<SpatialModulation> {
         let z = self.config.latent_channels;
         Ok(SpatialModulation {
             norm: self.norm(&format!("{n}.norm_layer"), self.config.norm_eps),
             channels,
-            scale: self.filter(&format!("{n}.conv_y.conv"), z, channels, 1)?,
-            offset: self.filter(&format!("{n}.conv_b.conv"), z, channels, 1)?,
+            scale: self.volume_filter(&format!("{n}.conv_y.conv"), z, channels, 1)?,
+            offset: self.volume_filter(&format!("{n}.conv_b.conv"), z, channels, 1)?,
         })
     }
     fn block3(&self, n: &str, i: usize, o: usize) -> Result<VolumeResidual> {
         let layer = |j, c| -> Result<_> {
             Ok((
                 self.modulation(&format!("{n}.norm{j}"), c)?,
-                self.filter(&format!("{n}.conv{j}.conv"), c, o, 3)?,
+                self.volume_filter(&format!("{n}.conv{j}.conv"), c, o, 3)?,
             ))
         };
         Ok(VolumeResidual {
             layers: [layer(1, i)?, layer(2, o)?],
             shortcut: (i != o)
-                .then(|| self.filter(&format!("{n}.conv_shortcut"), i, o, 1))
+                .then(|| self.volume_filter(&format!("{n}.conv_shortcut"), i, o, 1))
                 .transpose()?,
         })
     }
@@ -97,7 +99,7 @@ impl Bindings<'_, Config> {
             .block_out_channels
             .last()
             .context("missing decoder widths")?;
-        let input = self.filter("decoder.conv_in.conv", c.latent_channels, width, 3)?;
+        let input = self.volume_filter("decoder.conv_in.conv", c.latent_channels, width, 3)?;
         let mut stages = Vec::new();
         let mut blocks = (0..2)
             .map(|j| self.block3(&format!("decoder.mid_block.resnets.{j}"), width, width))
@@ -121,7 +123,7 @@ impl Bindings<'_, Config> {
             input,
             stages,
             norm: self.modulation("decoder.norm_out", width)?,
-            output: self.filter("decoder.conv_out.conv", width, 3, 3)?,
+            output: self.volume_filter("decoder.conv_out.conv", width, 3, 3)?,
         })
     }
 }
@@ -218,3 +220,6 @@ pub fn import_cogvideo_decoder(
         spatial_factor,
     })
 }
+
+mod wan;
+pub use wan::import_wan_decoder;

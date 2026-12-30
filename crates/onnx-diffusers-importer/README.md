@@ -926,6 +926,21 @@ with one for valid positions. For `use_latent_condition`, also provide
 and zeros at padded frames. Text encoding, integration and audio decoding
 remain external.
 
+### Wan 2.1 video decoder
+
+Use `import_wan_decoder(dir, [frames, height, width], config_limits,
+weight_limits, graph_limits, admission)?.into_video_decoder()?` to package
+the causal decoder with inference metadata. Supply `latent` in FP32
+[1, z_dim, frames, height, width], after applying the original per-channel
+`latent * latents_std + latents_mean`. Read `video` in FP32 NCTHW RGB
+order, clipped to [-1, 1]. With Wan2.1-T2V-1.3B, [1, 16, 3, 12, 16] produces
+[1, 3, 9, 96, 128].
+
+The fixed clip uses zero initial history. Each temporal upsampler passes
+through the first frame and interleaves two learned phases on later frames.
+The package decodes the complete clip. Text conditioning, sampling and video
+file encoding are external to this component.
+
 ### Volumetric video prediction
 
 Select `VideoDenoiser::Wan { extent }` or `VideoDenoiser::SkyReelsV2 { extent }`.

@@ -8,6 +8,44 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 
+pub mod temporal;
+
+fn raster(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    [t, h, w]: [i64; 3],
+    channels: usize,
+) -> Result<Value> {
+    let y = op.transpose(x, &[0, 2, 1, 3, 4])?;
+    op.reshape_to(
+        &y,
+        &[
+            t,
+            i64::try_from(channels).map_err(|_| invalid("video channels overflow"))?,
+            h,
+            w,
+        ],
+    )
+}
+fn volume(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    [t, h, w]: [i64; 3],
+    channels: usize,
+) -> Result<Value> {
+    let y = op.reshape_to(
+        x,
+        &[
+            1,
+            t,
+            i64::try_from(channels).map_err(|_| invalid("video channels overflow"))?,
+            h,
+            w,
+        ],
+    )?;
+    op.transpose(&y, &[0, 2, 1, 3, 4])
+}
+
 pub struct VolumeFilter {
     pub weight: Parameter,
     pub bias: Parameter,
@@ -204,16 +242,12 @@ impl VolumeDecoder {
                     width: w,
                     ..g
                 };
-                let x4 = op.transpose(&x, &[0, 2, 1, 3, 4])?;
-                let c = i64::try_from(stage.channels)
-                    .map_err(|_| invalid("video channels overflow"))?;
-                let x4 = op.reshape_to(&x4, &[t, c, h, w])?;
+                let x4 = raster(op, &x, [t, h, w], stage.channels)?;
                 let (x4, out) = ctx.conv(op, conv, &x4, stage.channels, 3)?;
                 if out != stage.channels {
                     return Err(invalid("video upsampling must preserve channels"));
                 }
-                let x5 = op.reshape_to(&x4, &[1, t, c, h, w])?;
-                x = op.transpose(&x5, &[0, 2, 1, 3, 4])?;
+                x = volume(op, &x4, [t, h, w], out)?;
             }
         }
         let x = self.norm.forward(op, ctx, &x, &z, g)?;
