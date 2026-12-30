@@ -98,8 +98,8 @@ const MIN_PARALLEL_SOFTMAX_ELEMENTS: usize = 16 * 1024;
 /// libm call per element. Native vector kernels find the row max, evaluate
 /// exponentials and normalize each row.
 ///
-/// Native AVX2+FMA and NEON row kernels evaluate a shared polynomial without
-/// linking MLAS. Other ISAs and short rows retain the scalar implementation.
+/// AVX2+FMA, SSE2 and NEON evaluate vector exponentials without linking MLAS.
+/// Short rows and portable builds can use the scalar implementation.
 ///
 /// Rows are independent, so the outer loop fans out across the shared Rayon
 /// pool once the tensor is large enough to pay for it. ORT parallelizes the
@@ -393,6 +393,37 @@ mod exp_coefficients {
     pub(super) const C6: f32 = 1.383_684_6e-3_f32;
 }
 
+#[cfg(all(
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    )
+))]
+#[path = "softmax_sse2.rs"]
+mod softmax_sse2;
+
+#[inline]
+fn check_short_row(width: usize) {
+    if !cfg!(any(miri, feature = "scalar-fallback")) {
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        let limit = MIN_NEON_SOFTMAX_ROW;
+        #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+        let limit = 4;
+        assert!(
+            width < limit,
+            "Softmax missed SIMD for a row of {width} elements. Check baseline dispatch or enable scalar-fallback on portable targets."
+        );
+    }
+}
+
+#[cfg(all(test, not(any(miri, feature = "scalar-fallback"))))]
+#[test]
+#[should_panic(expected = "Softmax missed SIMD")]
+fn rejects_whole_scalar_softmax() {
+    check_short_row(8);
+}
+
 // Two complete four-lane vectors amortize the polynomial/mask prologue.
 // Measured 4/7-element rows do not benefit; keep their original scalar body.
 #[cfg(all(target_arch = "aarch64", not(miri)))]
@@ -411,7 +442,7 @@ mod softmax_neon;
 /// and was the entire gap against ORT's vectorised CPU softmax (9-11x on the
 /// attention shapes). Both the in-place and the out-of-place forms now route
 /// every row through the *one* [`softmax_row_core`] routine, which evaluates
-/// `exp` with AVX2+FMA or NEON (with a scalar fallback). Sharing a
+/// `exp` with AVX2+FMA, SSE2 or NEON (with a scalar fallback). Sharing a
 /// single core is also what keeps the two forms bit-identical - see
 /// `out_of_place_softmax_is_bit_identical_on_pathological_rows`.
 /// Row count comes from complete rows of `columns`; invalid geometry is an
@@ -521,9 +552,8 @@ pub(crate) fn checked_row_width(
 /// non-finite rows the parity tests pin), because the max/`exp`/normalize
 /// arithmetic is literally the same instructions in both.
 ///
-/// AVX2+FMA evaluates eight lanes at a time; NEON evaluates four. Other ISAs,
-/// short rows, and incomplete vector tails retain scalar libm `exp`. NEON also
-/// preserves gradual underflow for the ARM64 scalar path's tiny probabilities.
+/// AVX2+FMA evaluates eight lanes at a time. SSE2 and NEON evaluate four.
+/// Short rows, incomplete tails and portable builds can use scalar libm exp.
 ///
 /// # Safety
 /// `src` must be valid for `d` f32 reads and `dst` for `d` f32 writes. The two
@@ -541,7 +571,7 @@ unsafe fn softmax_row_core(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if softmax_avx2::available() {
+        if d >= 8 && softmax_avx2::available() {
             // SAFETY: the branch proves the running CPU has AVX2+FMA, and the
             // caller's contract on `src`/`dst`/`d` is forwarded unchanged.
             unsafe { softmax_avx2::softmax_row(src, dst, d) };
@@ -555,6 +585,21 @@ unsafe fn softmax_row_core(
         unsafe { softmax_neon::softmax_row(src, dst, d) };
         return crate::dispatch_ledger::Isa::Neon;
     }
+    #[cfg(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "x86", target_feature = "sse2")
+        )
+    ))]
+    if d >= 4 {
+        // SAFETY: SSE2 is guaranteed by the target. Same row contract.
+        unsafe {
+            softmax_sse2::row::<false>(src, dst, d);
+        }
+        return crate::dispatch_ledger::Isa::SseBaseline;
+    }
+    check_short_row(d);
     // SAFETY: same pointer/length contract; the scalar path performs the
     // identical reads and writes without any SIMD.
     unsafe { softmax_row_scalar(src, dst, d) };
@@ -575,7 +620,7 @@ pub(super) unsafe fn log_softmax_row_core(src: *const f32, dst: *mut f32, d: usi
     }
     #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
     {
-        if softmax_avx2::available() {
+        if d >= 16 && softmax_avx2::available() {
             // SAFETY: runtime AVX2+FMA check; forwards identical/disjoint row contract.
             unsafe { softmax_avx2::log_softmax_row(src, dst, d) };
             return;
@@ -587,11 +632,26 @@ pub(super) unsafe fn log_softmax_row_core(src: *const f32, dst: *mut f32, d: usi
         unsafe { softmax_neon::log_softmax_row(src, dst, d) };
         return;
     }
+    #[cfg(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "x86", target_feature = "sse2")
+        )
+    ))]
+    if d >= 4 {
+        // SAFETY: SSE2 is guaranteed by the target. Same row contract.
+        unsafe {
+            softmax_sse2::row::<true>(src, dst, d);
+        }
+        return;
+    }
+    check_short_row(d);
     // SAFETY: forwards identical/disjoint row contract.
     unsafe { log_softmax_row_scalar(src, dst, d) };
 }
 
-/// Sum `exp(v - max)` over `src` in `f64` using AVX2+FMA / NEON `exp` blocks
+/// Sum `exp(v - max)` over `src` in `f64` using AVX2+FMA, SSE2 or NEON blocks
 /// (falling back to scalar for short slices or non-SIMD targets).
 #[inline]
 pub(super) fn sum_exp_shifted(src: &[f32], max: f32) -> f64 {
@@ -607,6 +667,18 @@ pub(super) fn sum_exp_shifted(src: &[f32], max: f32) -> f64 {
         // SAFETY: runtime NEON check; `src` is valid for `src.len()` reads.
         return unsafe { softmax_neon::sum_exp_shifted(src.as_ptr(), src.len(), max) };
     }
+    #[cfg(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "x86", target_feature = "sse2")
+        )
+    ))]
+    if src.len() >= 4 {
+        // SAFETY: the slice covers all reads and no output is requested.
+        return unsafe { softmax_sse2::sum_exp(src.as_ptr(), None, src.len(), max) };
+    }
+    check_short_row(src.len());
     src.iter()
         .fold(0.0f64, |acc, &v| acc + f64::from((v - max).exp()))
 }
