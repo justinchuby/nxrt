@@ -287,6 +287,21 @@ impl std::fmt::Debug for HostCompilerFork {
 }
 
 impl HeterogeneousPlan {
+    /// Consume this placement and compile a reusable session. The graph,
+    /// initializer store and providers must match those used for discovery.
+    pub fn into_session(
+        self,
+        graph: &Graph,
+        weights: &Arc<WeightStore>,
+        providers: &[ProviderPlacement],
+        limits: &OnnxLoadLimits,
+    ) -> Result<crate::InferenceSession> {
+        crate::session_build::build_selected_cover(
+            self, graph, weights, providers, limits, None, None,
+        )
+        .map(crate::InferenceSession::from_region_plan)
+    }
+
     pub(crate) fn bind_host_compiler_forks(&mut self, mut forks: Vec<HostCompilerFork>) {
         forks.retain(|fork| {
             self.partitions

@@ -514,7 +514,7 @@ impl SessionPlan {
             )),
         };
         let source = source.retain();
-        let mut bind = |slot: DeviceKernelSlot, ports: &DeviceRegionPorts| {
+        for (index, ports) in selection.ports().enumerate() {
             partitions.push(compiled_partition(
                 &providers[1],
                 Arc::clone(&ports.claim),
@@ -523,18 +523,13 @@ impl SessionPlan {
                 |selected| {
                     PartitionExecution::CompiledDevice(
                         selected,
-                        DeviceRegionInputs::Bound(slot, Arc::clone(&ports.runtime_inputs)),
+                        DeviceRegionInputs::Bound(
+                            DeviceKernelSlot(index),
+                            Arc::clone(&ports.runtime_inputs),
+                        ),
                     )
                 },
             ));
-        };
-        match &selection {
-            DeviceSelection::Complete(ports, _) => bind(DeviceKernelSlot(0), ports),
-            DeviceSelection::Batch { offers, .. } => {
-                for (index, offer) in offers.iter().enumerate() {
-                    bind(DeviceKernelSlot(index), &offer.admission().ports);
-                }
-            }
         }
         let mut plan = plan_selected_regions(&source, partitions)?;
         plan.host_model_path = build.model_path.map(Path::to_path_buf);

@@ -360,7 +360,10 @@ fn priority_offers_preserve_earlier_regions_without_closing_a_cycle() {
     let tensor = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let inputs = [("x", &tensor)];
     let expected = reference(&graph, &inputs);
-    let actual = execute(&plan, &graph, &weights(), &providers, &inputs, &limits).unwrap();
+    let actual = plan
+        .into_session(&graph, &weights(), &providers, &limits)
+        .and_then(|mut session| session.run(&inputs))
+        .unwrap();
     assert_eq!(actual.len(), expected.len());
     for (actual, expected) in actual.iter().zip(&expected) {
         assert_eq!(actual.as_bytes(), expected.as_bytes());
@@ -498,15 +501,10 @@ fn pure_cpu_single_partition() {
     assert!(plan.transfers.is_empty());
 
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
-    let out = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &x)],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let out = plan
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[("x", &x)]))
+        .unwrap();
     assert_byte_identical(&out, &reference(&graph, &[("x", &x)]));
 }
 
@@ -554,15 +552,10 @@ fn kept_function_declined_by_assignment_ep_is_inlined_and_runs() {
     );
 
     let x = Tensor::from_f32(&[4], &[-2.0, 4.0, -5.0, 100.0]).unwrap();
-    let hetero = execute(
-        &plan,
-        &graph,
-        &store,
-        &providers,
-        &[("x", &x)],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let hetero = plan
+        .into_session(&graph, &store, &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[("x", &x)]))
+        .unwrap();
     let mut reference_exec = crate::session_build::build(
         reference_graph,
         reference_store,
@@ -634,15 +627,10 @@ fn nested_kept_functions_legalize_to_fixpoint() {
     assert_eq!(op_count(legalized, "Relu"), 1);
 
     let x = Tensor::from_f32(&[4], &[-2.0, 4.0, -5.0, 100.0]).unwrap();
-    let hetero = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &x)],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let hetero = plan
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[("x", &x)]))
+        .unwrap();
     let reference = reference(&primitive_add_relu_graph(), &[("x", &x)]);
     assert_byte_identical(&hetero, &reference);
 }
@@ -852,15 +840,10 @@ fn fully_accelerator_single_partition() {
     assert!(plan.transfers.is_empty());
 
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
-    let out = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &x)],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let out = plan
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[("x", &x)]))
+        .unwrap();
     assert_byte_identical(&out, &reference(&graph, &[("x", &x)]));
 }
 
@@ -877,15 +860,16 @@ fn mixed_multiple_partition_boundaries() {
     assert_eq!(eps, vec![EpId(0), EpId(1), EpId(0), EpId(1)]);
 
     let x = Tensor::from_f32(&[4], &[1.0, 4.0, 9.0, 16.0]).unwrap();
-    let hetero = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &x)],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let mut session = plan
+        .clone()
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .unwrap();
+    let hetero = session.run(&[("x", &x)]).unwrap();
+    let changed = Tensor::from_f32(&[4], &[-1., 25., 0., 36.]).unwrap();
+    assert_byte_identical(
+        &session.run(&[("x", &changed)]).unwrap(),
+        &reference(&graph, &[("x", &changed)]),
+    );
     let reference = reference(&graph, &[("x", &x)]);
     assert_byte_identical(&hetero, &reference);
 
@@ -894,14 +878,9 @@ fn mixed_multiple_partition_boundaries() {
     // boundary input unmaterialized, so execution must fail. ---------------
     let mut misordered = plan.clone();
     misordered.partitions.reverse();
-    let broken = execute(
-        &misordered,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &x)],
-        &OnnxLoadLimits::default(),
-    );
+    let broken = misordered
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[("x", &x)]));
     assert!(
         broken.is_err(),
         "reversing partition order must break execution (topological order is load-bearing)"
@@ -909,31 +888,18 @@ fn mixed_multiple_partition_boundaries() {
 
     // --- Mutation probe 2: drop a boundary transfer by clearing a producer
     // partition's outputs, so the downstream partition never receives it. ---
-    let mut dropped = plan.clone();
+    let mut dropped = plan;
     dropped.partitions[0].outputs.clear();
-    let broken2 = execute(
-        &dropped,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &x)],
-        &OnnxLoadLimits::default(),
-    );
+    let broken2 = dropped
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[("x", &x)]));
     assert!(
         broken2.is_err(),
         "dropping a boundary transfer must break execution"
     );
 
-    // --- Restore: the unmutated plan is byte-identical again. --------------
-    let restored = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &x)],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    // The original session still owns the validated cover and can reuse it.
+    let restored = session.run(&[("x", &x)]).unwrap();
     assert_byte_identical(&restored, &reference);
 
     // --- Oracle self-check: a single flipped bit is detected. --------------

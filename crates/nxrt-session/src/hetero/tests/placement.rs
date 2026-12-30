@@ -1437,15 +1437,15 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
                 ep: EpId(u32::from(ordered)),
                 provider: provider.clone(),
             };
-            let error = execute(
-                &routes.program.plan,
-                &graph,
-                &Arc::new(WeightStore::new()),
-                &[slot],
-                &[("x", &input)],
-                &limits,
-            )
-            .expect_err("ordinary placement must retain the initializer store used for discovery");
+            let error = routes
+                .program
+                .plan
+                .clone()
+                .into_session(&graph, &Arc::new(WeightStore::new()), &[slot], &limits)
+                .and_then(|mut session| session.run(&[("x", &input)]))
+                .expect_err(
+                    "ordinary placement must retain the initializer store used for discovery",
+                );
             assert!(
                 error
                     .to_string()

@@ -111,7 +111,6 @@ pub(crate) use device_cover::{
     OrderedDeviceOffers, PinnedDeviceHostAssignment, RegionSource,
 };
 use device_dispatch::DeviceSubmission;
-pub use execution::execute;
 use execution::{ProducerlessSource, Publication};
 use extraction::{
     extract_compiled_host_region, extract_subgraph, preserves_host_ports, subgraph_value_name,

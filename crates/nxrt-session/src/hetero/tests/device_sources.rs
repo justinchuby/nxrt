@@ -55,7 +55,9 @@ fn ordered_device_region_forwards_unpublished_outputs_across_certified_queues() 
             let (_, mut calls) = prepare(x);
             let before = stats();
             let mut fixed = producer.prepare_fixed_sequence(&mut calls).unwrap();
-            fixed.run_with_capture_attempt().unwrap();
+            fixed
+                .run_with_recording_during(&mut nxrt_ep_api::abi::FixedRecording::Initial, || {})
+                .unwrap();
             assert!(!fixed.is_captured());
             assert_eq!(fixture_recording_stats(&image), [0, 0]);
             assert_eq!(stats(), before);
