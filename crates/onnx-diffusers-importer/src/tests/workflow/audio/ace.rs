@@ -285,8 +285,7 @@ fn ace_waveform_reloads_one_workflow_for_multiple_lengths_and_steps() -> Result<
     Ok(())
 }
 
-#[test]
-fn ace_conditioning_packs_unpadded_sequences_and_repeats_silence() -> Result<()> {
+fn conditioned_checkpoint() -> Result<TempDir> {
     let dir = checkpoint("F32");
     let root = dir.path();
     let cfg = json!({"_class_name":"AceStepConditionEncoder","hidden_size":10,"intermediate_size":12,
@@ -330,6 +329,25 @@ fn ace_conditioning_packs_unpadded_sequences_and_repeats_silence() -> Result<()>
             }
         },
     );
+    let file = "transformer/config.json";
+    let mut cfg: serde_json::Value = serde_json::from_slice(&fs::read(root.join(file))?)?;
+    cfg["is_turbo"] = json!(true);
+    write(root, file, cfg);
+    write(
+        root,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1,"shift":1.0,"use_dynamic_shifting":false}),
+    );
+    let mut vae = oobleck(&root.join("vae"), "F32", true, 4);
+    vae["sampling_rate"] = json!(1);
+    write(root, "vae/config.json", vae);
+    Ok(dir)
+}
+#[test]
+fn ace_conditioning_packs_unpadded_sequences_and_repeats_silence() -> Result<()> {
+    let dir = conditioned_checkpoint()?;
+    let root = dir.path();
+    let path = root.join("condition_encoder");
     let encode = |frames| {
         crate::audio::ace::conditions(
             &path,
@@ -393,18 +411,6 @@ fn ace_conditioning_packs_unpadded_sequences_and_repeats_silence() -> Result<()>
             packed[i]
         );
     }
-    let file = "transformer/config.json";
-    let mut cfg: serde_json::Value = serde_json::from_slice(&fs::read(root.join(file))?)?;
-    cfg["is_turbo"] = json!(true);
-    write(root, file, cfg);
-    write(
-        root,
-        "scheduler/scheduler_config.json",
-        json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1,"shift":1.0,"use_dynamic_shifting":false}),
-    );
-    let mut vae = oobleck(&root.join("vae"), "F32", true, 4);
-    vae["sampling_rate"] = json!(1);
-    write(root, "vae/config.json", vae);
     let model = import_ace_step_from_embeddings(
         root,
         2,
@@ -427,3 +433,5 @@ fn ace_conditioning_packs_unpadded_sequences_and_repeats_silence() -> Result<()>
     }
     Ok(())
 }
+
+mod tokens;

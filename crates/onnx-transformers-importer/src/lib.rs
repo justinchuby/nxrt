@@ -8,6 +8,8 @@ mod clip;
 mod cohere_asr_v2;
 mod cohere_compass_text;
 mod config;
+mod prompt_features;
+pub use prompt_features::{ImportedPromptFeatures, import_qwen3_prompt_features};
 mod dac;
 mod decision_transformer;
 mod encodec;

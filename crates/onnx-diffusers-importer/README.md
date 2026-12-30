@@ -933,6 +933,16 @@ For text-to-music generation the first 30 seconds of the learned silence
 bank supply the timbre reference. The source repeats as needed to match
 the noise length. Tokenization and the text encoder remain external.
 
+Use `import_ace_step_from_tokens` to include the checkpoint's Qwen3 text
+encoder in that workflow. Supply `caption_ids` and `lyric_ids` as INT64
+[1, tokens] arrays instead of the two embeddings. Format and tokenize each
+sequence separately with the original tokenizer and ACE-Step templates.
+Include the duration in the caption metadata and match it to the noise
+length. The caption runs through causal attention. The lyrics use only
+the shared embedding table before entering the lyric tower. The package
+accepts unpadded sequences for one clip and has no KV cache or vocabulary
+projection. All three entry points use the same sampler and audio output.
+
 ### ACE-Step latent velocity
 
 Use `import_ace_step` on the ACE-Step transformer directory and call

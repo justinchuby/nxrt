@@ -1,7 +1,9 @@
 //! Waveform and latent audio sampling workflows.
 use super::*;
 mod ace;
-pub use ace::{import_ace_step_from_embeddings, import_conditioned_ace_step};
+pub use ace::{
+    import_ace_step_from_embeddings, import_ace_step_from_tokens, import_conditioned_ace_step,
+};
 mod text;
 use nxrt_mobius::models::diffusion::policy::{geometry::WaveGeometry, ipndm};
 pub(super) use text::import_text_audio;

@@ -3136,7 +3136,9 @@ pub struct DenseOutputs<C = KvCache> {
     pub caches: Vec<C>,
     pub position_history: Option<PositionHistory>,
 }
+mod prompt;
 enum Readout<'a> {
+    Hidden,
     Vocabulary(Option<&'a Value>),
     Marked(
         &'a super::decision::MarkedScalarDecision,
@@ -4858,6 +4860,7 @@ impl DenseForward<'_> {
             }
         })?;
         let logits = match readout {
+            Readout::Hidden => hidden.clone(),
             Readout::Marked(head, positions, valid) => {
                 head.forward(op, &hidden, positions, valid)?
             }
