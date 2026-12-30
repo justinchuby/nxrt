@@ -2283,6 +2283,54 @@ fn anchored_walk_only_uses_first_frame_as_reference() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn pixel_velocity_ddim_reuses_zero_snr_grid_across_requests() -> Result<()> {
+    let root = unet::pixel_checkpoint();
+    let path = root.path();
+    let config = "scheduler/scheduler_config.json";
+    let mut cfg: Value = read_json(&path.join(config), Limits::default())?;
+    cfg["prediction_type"] = json!("v_prediction");
+    cfg["timestep_spacing"] = json!("trailing");
+    cfg["rescale_betas_zero_snr"] = json!(true);
+    write(path, config, cfg);
+    let mut options = media_options(NoiseInput::Supplied, 1, 3);
+    options.latent_height = None;
+    options.latent_width = None;
+    let mut engine = package(path, import_diffusers(path, Arc::new(Admission), options)?)?;
+    // Diffusers 0.44.0 UNet2DModel and DDIMScheduler with identical weights and noise.
+    for (steps, expected) in [
+        (
+            1,
+            [
+                0.6236666, 0.6005523, 0.5543236, 0.5476075, 0.5618129, 0.5386986, 0.5749959,
+                0.6196041, 0.5163575, 0.5593709, 0.5879766, 0.6403975,
+            ],
+        ),
+        (
+            3,
+            [
+                0.562058, 0.542318, 0.4925974, 0.4957964, 0.5227787, 0.5030388, 0.5647505,
+                0.6328738, 0.5064384, 0.5751919, 0.6269494, 0.7094092,
+            ],
+        ),
+    ] {
+        let request =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input("steps", Tensor::from_slice_i64(&[steps], &[])?)
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(&unet::data(12), &[1, 3, 2, 2])?,
+                );
+        let outputs = engine.run_pipeline_outputs(request)?;
+        let pixels = outputs.aggregate("image").unwrap().to_vec_f32()?;
+        assert_eq!(pixels.len(), expected.len());
+        for (x, y) in pixels.iter().zip(expected) {
+            assert!((x - y).abs() < 2e-5, "{steps} steps: {x} vs {y}");
+        }
+    }
+    Ok(())
+}
+
 // Diffusers 0.35.2 UNet2DModel + DDIMScheduler with eta zero.
 // Parameters and initial noise use the same independent unet::data sequence.
 #[test]

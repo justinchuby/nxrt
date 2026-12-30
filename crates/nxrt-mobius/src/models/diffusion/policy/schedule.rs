@@ -604,8 +604,24 @@ impl Grid {
                 let euler = matches!(solver, Solver::Euler { .. });
                 let trailing = spacing == Spacing::Trailing;
                 let n = alpha.len() as i64;
-                if offset >= alpha.len() || alpha.iter().any(|&x| !(0.0 < x && x <= 1.0)) {
-                    return Err(invalid("invalid training grid"));
+                // Velocity DDIM rotates the signal/noise pair without dividing by
+                // the signal. Only that solver admits a pure-noise endpoint.
+                let velocity = matches!(
+                    solver,
+                    Solver::Ddim {
+                        prediction: Prediction::Velocity,
+                        ..
+                    }
+                );
+                if offset >= alpha.len()
+                    || alpha.iter().enumerate().any(|(i, &x)| {
+                        !(0.0 < x && x <= 1.0
+                            || velocity && i > 0 && i + 1 == alpha.len() && x == 0.)
+                    })
+                {
+                    return Err(invalid(
+                        "check training grid offset and cumulative alphas in (0, 1]; only velocity DDIM permits a final zero after a positive signal",
+                    ));
                 }
                 // Trailing Euler follows adjacent points, so it needs no integer
                 // training stride. DDIM uses that stride even on uneven grids.

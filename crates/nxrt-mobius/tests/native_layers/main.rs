@@ -185,6 +185,51 @@ fn terminal_noise_matches_a_stream_draw_without_building_unused_state() {
 }
 
 #[test]
+fn pure_noise_endpoint_requires_velocity_ddim() {
+    use nxrt_mobius::builder::Limits;
+    use nxrt_mobius::models::diffusion::policy::schedule::{Grid, Prediction, Solver, Spacing};
+    let build = |solver, alpha| {
+        Grid::Discrete {
+            alpha,
+            spacing: Spacing::Trailing,
+            solver,
+        }
+        .build(
+            Limits {
+                max_nodes: 256,
+                max_inline_bytes: 65536,
+            },
+            None,
+        )
+    };
+    let velocity = Solver::Ddim {
+        prediction: Prediction::Velocity,
+        terminal_one: true,
+    };
+    quality::checked(build(velocity, vec![0.9, 0.5, 0.]).unwrap());
+    for alpha in [
+        vec![0.],
+        vec![0.9, 0., 0.2],
+        vec![0.9, 0., 0.],
+        vec![0.9, -0.1],
+    ] {
+        assert!(build(velocity, alpha).is_err());
+    }
+    for solver in [
+        Solver::Ddim {
+            prediction: Prediction::Epsilon,
+            terminal_one: true,
+        },
+        Solver::Euler {
+            prediction: Prediction::Velocity,
+        },
+        Solver::Pndm { terminal_one: true },
+    ] {
+        assert!(build(solver, vec![0.9, 0.5, 0.]).is_err());
+    }
+}
+
+#[test]
 fn diffusion_schedules_build_only_the_requested_grid_and_gains() {
     use nxrt_mobius::builder::Limits;
     use nxrt_mobius::models::diffusion::policy::schedule::{
