@@ -155,7 +155,7 @@ impl Args {
             .context("provide --model model.onnx or --list")?;
         let (g, w) = nxrt_loader::load_model_with_weights(path, &Default::default())?;
         nxrt_session::diagnostics::enable_activation_memory_plan_for_process();
-        let build = |policy: Ablation| -> Result<InferenceSession> {
+        let build = |policy: Ablation| -> Result<(InferenceSession, u64)> {
             let id = discovery::instance_id();
             let ep = self.provider(policy.clone(), &catalog, id)?;
             let s = InferenceSession::from_graph_with_provider(
@@ -169,14 +169,15 @@ impl Args {
                 s.execution_provider_fallback_report().is_none(),
                 "unexpected fallback"
             );
-            catalog.import(&policy, id)?;
-            Ok(s)
+            Ok((s, id))
         };
         let on = Ablation::default().observed();
-        let mut reference = build(on.clone())?;
+        let (mut reference, reference_id) = build(on.clone())?;
         let tensors = self.inputs(&reference)?;
         let inputs: Vec<_> = tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
         let expected = reference.run(&inputs)?;
+        // A dynamic provider may defer final selection until its first Compute.
+        catalog.import(&on, reference_id)?;
         let original = plan(&reference, &on)?;
         let stats = on.snapshot();
         println!(
@@ -243,7 +244,7 @@ impl Args {
                 Ablation::default().without(group.iter().cloned())
             }
             .observed();
-            let mut control = match build(off.clone()) {
+            let (mut control, control_id) = match build(off.clone()) {
                 Ok(s) => s,
                 Err(e) => {
                     println!(
@@ -255,6 +256,7 @@ impl Args {
                 }
             };
             let actual = control.run(&inputs)?;
+            catalog.import(&off, control_id)?;
             let other = plan(&control, &off)?;
             if !verified_change(&on, &off, &original, &other) {
                 println!(

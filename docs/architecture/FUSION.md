@@ -166,12 +166,25 @@ An exact experiment can disable one path while leaving its alternative
 eligible. A family experiment disables all advertised alternatives in
 the selected provider. Unrelated instances retain their own defaults.
 
+## Provider execution evidence
+
+See the [Drift and MLX comparison and verification plan](DRIFT_MLX_PLAN.md).
+The benchmark imports the dynamic plugin report after the first successful
+execution of each arm. MLX can choose a different route at Compute time.
+Its diagnostics report the host-visible route, applied region ranges and
+instrumented handler selections. A library-internal kernel without an
+observable selection remains opaque.
+
 ## Drift compilation plan
 
 [Preparation](../../crates/nxrt-ep-drift/src/drift/graph/prepare.rs)
 borrows an unchanged graph or returns a validated private revision.
 [Selection](../../crates/nxrt-ep-drift/src/drift/graph/selection.rs) checks
-candidate ownership and schedule order on that revision. The anchor is the
+candidate ownership and schedule order on that revision.
+[Discovery](../../crates/nxrt-ep-drift/src/drift/graph/plan.rs) constructs
+a typed plan before [binding ports](../../crates/nxrt-ep-drift/src/drift/graph/bindings.rs).
+[Emission](../../crates/nxrt-ep-drift/src/drift/graph/emission.rs) consumes it
+in order and resolves remaining choices requiring concrete tensors. The anchor is the
 node at which the dispatch runs. Every additional result visible outside
 the candidate must be explicitly published.
 [Paired cache discovery](../../crates/nxrt-ep-drift/src/drift/graph/scatter_pairs.rs)

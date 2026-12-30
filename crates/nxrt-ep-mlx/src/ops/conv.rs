@@ -193,6 +193,8 @@ fn conv_general(
 
 fn conv_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     if let Some(y) = packed::execute(ctx, n)? {
+        #[cfg(feature = "fusion-ablation")]
+        ctx.record_dispatch(crate::fusion::packed_rule(n));
         ctx.bind(&n.outputs[0], y);
         return Ok(());
     }

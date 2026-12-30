@@ -439,12 +439,13 @@ impl Schedule {
         // Leave recognized decoded roots and their views lazy in the parent.
         // A compiled region output would evaluate a complete decoded bank even
         // though the strict grouped consumer only needs its encoded source.
-        let producers: HashMap<_, _> = nodes
+        let producer_of: HashMap<_, _> = nodes
             .iter()
             .enumerate()
             .flat_map(|(index, node)| {
                 node.outputs
                     .iter()
+                    .filter(|out| !out.name.is_empty())
                     .map(move |out| (out.name.as_str(), index))
             })
             .collect();
@@ -458,7 +459,7 @@ impl Schedule {
                         return None;
                     }
                     remaining -= 1;
-                    let &index = producers.get(value)?;
+                    let &index = producer_of.get(value)?;
                     deferred.insert(index);
                     if value == root {
                         break;
@@ -466,14 +467,6 @@ impl Schedule {
                     // Recognition certifies a data-view chain: the first input
                     // carries the weight; shape/axes operands remain normal refs.
                     value = &nodes[index].inputs.first()?.name;
-                }
-            }
-        }
-        let mut producer_of: HashMap<&str, usize> = HashMap::new();
-        for (index, node) in nodes.iter().enumerate() {
-            for output in &node.outputs {
-                if !output.name.is_empty() {
-                    producer_of.insert(output.name.as_str(), index);
                 }
             }
         }
@@ -871,6 +864,8 @@ impl Region {
         if template.used_fast_topk.get() {
             parent.mark_used_fast_topk();
         }
+        #[cfg(feature = "fusion-ablation")]
+        parent.record_capture(self.schema.range.clone());
         crate::trace::tracer().record_region_success(partition, id, original.len(), cache, || {
             self.schema.packed_nodes
         });
@@ -1829,6 +1824,16 @@ mod tests {
         // Execute the region under a parent TranslationContext attached to `shadow`.
         let stream = Stream::new_default_gpu();
         let mut parent_plan = Plan::new(vec![]);
+        #[cfg(feature = "fusion-ablation")]
+        let evidence = {
+            let policy = nxrt_optimizer::ablation::Ablation::default().observed();
+            parent_plan.proof = Some(Box::new(crate::fusion::ExecutionProof::new(
+                &policy,
+                policy.staged(),
+                true,
+            )));
+            policy
+        };
         let retained_output = {
             let mut ctx = TranslationContext::new(
                 &mut parent_plan,
@@ -1851,6 +1856,21 @@ mod tests {
             let y_borrow = std::mem::ManuallyDrop::new(Array::from_raw(y_raw));
             y_borrow.retained().expect("retain regional output")
         };
+
+        #[cfg(feature = "fusion-ablation")]
+        {
+            assert!(evidence.partitions().is_empty());
+            parent_plan.proof.take().unwrap().commit(&nodes);
+            assert_eq!(
+                evidence.snapshot()[&crate::fusion::Rules::MlxRegional].changed,
+                1
+            );
+            assert!(
+                evidence.partitions()[0]
+                    .iter()
+                    .any(|op| op == "capture/1..3")
+            );
+        }
 
         // Simulate session teardown while a quarantined GPU batch still holds `retained_output`.
         drop(nodes);

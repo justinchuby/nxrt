@@ -18,3 +18,11 @@ Declare private rules locally and expose them only in diagnostic builds.
 Register regional and packed selections before installing certificates.
 Preserve grouped-weight certification when a rule is disabled. Decline unsafe
 expansion. Keep diagnostics opt-in and isolate reports across plugin instances.
+
+Follow the [provider comparison plan](../../docs/architecture/DRIFT_MLX_PLAN.md).
+Stage candidate and fallback reports separately. Publish a plan's first
+successful Compute only after the operation scope returns. Discard receipts
+from failed attempts before retry. Count applied region ranges and actual
+handler dispatches. A packed certificate or a cached closure alone cannot
+establish a kernel hit. Preserve independent region templates and keep
+diagnostic state out of ordinary builds.

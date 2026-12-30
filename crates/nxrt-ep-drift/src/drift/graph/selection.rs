@@ -38,7 +38,7 @@ impl Candidate {
 
 pub(super) struct Selection<'a> {
     graph: &'a Graph,
-    positions: HashMap<NodeId, usize>,
+    positions: std::rc::Rc<HashMap<NodeId, usize>>,
     exposed: HashSet<ValueId>,
     captures: HashMap<ValueId, Vec<NodeId>>,
     // Track complete contractions so a compound upgrade can recheck all
@@ -59,12 +59,14 @@ impl<'a> Selection<'a> {
         }
         Self {
             graph,
-            positions: order
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(i, n)| (n, i))
-                .collect(),
+            positions: std::rc::Rc::new(
+                order
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(i, n)| (n, i))
+                    .collect(),
+            ),
             exposed: graph
                 .outputs()
                 .iter()
@@ -75,6 +77,12 @@ impl<'a> Selection<'a> {
             regions: HashMap::new(),
             owner: HashMap::new(),
         }
+    }
+
+    // A single immutable index serves both ownership checks and independent
+    // matchers while mutable reservations are in progress.
+    pub(super) fn schedule(&self) -> std::rc::Rc<HashMap<NodeId, usize>> {
+        self.positions.clone()
     }
 
     // A redirected value must be private to its one ordinary consumer.
