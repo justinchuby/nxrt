@@ -707,7 +707,25 @@ fn packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         let [n, k] = *metadata.shape() else {
             return Err(invalid("packed weight must have shape [N,K]".into()));
         };
-        ([n, k], metadata.dtype())
+        let dtype = if ctx.node.op_type == nxrt_ir::packed_matmul::ROUNDED_OP {
+            if !matches!(metadata.dtype(), DataType::Float16 | DataType::BFloat16)
+                || ctx.input_dtype(1).is_some_and(|t| t != DataType::Uint8)
+            {
+                return Err(invalid(
+                    "use UINT8 packed weights decoded to FLOAT16 or BFLOAT16".into(),
+                ));
+            }
+            let Some(x) = ctx.input_dtype(0) else {
+                return Ok(());
+            };
+            if x != metadata.dtype() && x != DataType::Float32 {
+                return Err(invalid("use the decoded weight type or FLOAT for X".into()));
+            }
+            x
+        } else {
+            metadata.dtype()
+        };
+        ([n, k], dtype)
     };
     let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
@@ -2105,12 +2123,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         1,
         gated_causal_conv,
     );
-    reg.register(
-        "pkg.nxrt._private",
+    for op in [
         nxrt_ir::packed_matmul::OP,
-        1,
-        packed_matmul,
-    );
+        nxrt_ir::packed_matmul::ROUNDED_OP,
+    ] {
+        reg.register(nxrt_ir::RUNTIME_DOMAIN, op, 1, packed_matmul);
+    }
     reg.register(
         "pkg.nxrt._private",
         nxrt_ir::packed_matmul::PARALLEL_OP,

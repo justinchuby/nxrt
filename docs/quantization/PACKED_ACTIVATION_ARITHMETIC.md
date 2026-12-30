@@ -224,3 +224,30 @@ storage is `rows * ceil(K / 256) * 292` bytes, plus the same column staging as
 combination order is this runtime's, so outputs are not bit-identical to
 llama.cpp and differ from `float32`.
 
+
+## Narrow decoded weights on Native CPU
+
+For a standard opset-29 `DequantizePacked` with `output_dtype` FLOAT16 or
+BFLOAT16, the dense decoder and the axis-zero gather share a block writer.
+Aligned output uses the CPU's bulk conversion routines. Odd byte offsets
+retain the byte-safe writer. A disjoint output needs no full-size FP32
+temporary. Overlapping output still uses the admitted publication workspace.
+
+The CPU can fold a private `[N,K]` decode into a bias-free `Gemm(transB=1)`
+or a matrix transpose followed by `MatMul`. The activation and result must
+match the decoded type, or both must be FLOAT with an explicit widening
+Cast of the decoded weights before the transpose or Gemm. The last weight
+axis must contain complete blocks. Exposed or shared intermediates retain
+their original computation.
+
+The private `RoundedPackedMatMul` keeps the decode attributes. Its
+`output_dtype` describes the decoded weight boundary. The result type comes
+from the activation. For each weight block, the CPU narrows the decoded
+values, widens them for FP32 multiplication and accumulates in K order.
+Four activation rows can share one rounded block. The workspace holds
+the staged result and up to four widened activation rows, independent of
+the number of decoded weight rows. The kernel retains no decoded bank.
+
+A `PackedMatMul` lowered from a GGUF call has a different contract. Its
+`output_dtype` selects final result storage, so it does not introduce
+intermediate rounding of the weights.

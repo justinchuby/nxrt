@@ -85,12 +85,22 @@ impl OptimizationPass for PackedBiasEpilogue {
 }
 
 pub struct PackedMatMulFusion {
+    rounded: bool,
     accepts: fn(&Node) -> bool,
 }
 
 impl PackedMatMulFusion {
     pub fn selecting(accepts: fn(&Node) -> bool) -> Self {
-        Self { accepts }
+        Self {
+            accepts,
+            rounded: false,
+        }
+    }
+    /// Opt in only when the provider implements RoundedPackedMatMul and
+    /// preserves the decoded weight rounding before the FP32 reduction.
+    pub fn with_rounded_weights(mut self) -> Self {
+        self.rounded = true;
+        self
     }
 }
 
@@ -110,7 +120,9 @@ impl OptimizationPass for PackedMatMulFusion {
             if !is_projection_candidate(graph, source) {
                 continue;
             }
-            let Some((mut removed, replacement)) = projection(graph, source, &captured) else {
+            let Some((mut removed, replacement)) =
+                projection_impl(graph, source, &captured, self.rounded)
+            else {
                 continue;
             };
             if !(self.accepts)(&replacement) {
@@ -139,7 +151,9 @@ impl OptimizationPass for PackedMatMulFusion {
             .collect();
         for id in anchors {
             let source = graph.node(id);
-            let Some((removed, replacement)) = projection(graph, source, &captured) else {
+            let Some((removed, replacement)) =
+                projection_impl(graph, source, &captured, self.rounded)
+            else {
                 continue;
             };
             if !(self.accepts)(&replacement) {
@@ -158,10 +172,29 @@ pub(crate) fn projection(
     source: &Node,
     captured: &std::collections::HashSet<nxrt_ir::ValueId>,
 ) -> Option<(Vec<NodeId>, Node)> {
-    let (removed, replacement) = if let Ok(pattern) =
-        packed_matmul::PackedMatMul::recognize_dynamic(graph, source, captured, |name| {
-            Format::parse(name).map(Format::block)
-        }) {
+    projection_impl(graph, source, captured, false)
+}
+
+fn projection_impl(
+    graph: &Graph,
+    source: &Node,
+    captured: &std::collections::HashSet<nxrt_ir::ValueId>,
+    rounded: bool,
+) -> Option<(Vec<NodeId>, Node)> {
+    let pattern = packed_matmul::PackedMatMul::recognize_dynamic(graph, source, captured, |name| {
+        Format::parse(name).map(Format::block)
+    })
+    .map(|m| (m, packed_matmul::OP))
+    .ok()
+    .or_else(|| {
+        if !rounded {
+            return None;
+        }
+        packed_matmul::PackedMatMul::recognize_rounded(graph, source, captured)
+            .ok()
+            .map(|m| (m, packed_matmul::ROUNDED_OP))
+    });
+    let (removed, replacement) = if let Some((pattern, op)) = pattern {
         let decode = graph.node(*pattern.removed.last().expect("recognizer includes decode"));
         // Runtime PackedMatMul kernels implement float32 activations only;
         // leave a declared integer arithmetic unfused so placement refuses it.
@@ -173,7 +206,7 @@ pub(crate) fn projection(
         }
         let mut replacement = source.clone();
         replacement.set_domain(RUNTIME_DOMAIN);
-        replacement.op_type = packed_matmul::OP.into();
+        replacement.op_type = op.into();
         replacement.version = Some(1);
         replacement.set_inputs(vec![Some(pattern.activation), Some(pattern.weight)]);
         replacement.attributes = decode.attributes.clone();
