@@ -1,13 +1,13 @@
 //! Shape-specialized Rust lowering for Drift elementwise operations.
 
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
 use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 use nxrt_ir::pattern::MatchSession;
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node};
-use nxrt_optimizer::RecognitionRule;
+use nxrt_optimizer::recognition::SIGMOID_MUL_RULE;
 use nxrt_optimizer::recognition::{capture_node, capture_value};
 
 use super::region::builder::{Builder, WordFormat};
@@ -249,19 +249,10 @@ pub(super) fn prepare_softmax(backend: Arc<Backend>) -> Box<dyn Kernel> {
 }
 
 pub(super) fn swish_alpha(node: &Node, opset: u64) -> Option<f32> {
-    if !node.is_default_domain()
-        || node.op_type != "Swish"
-        || opset < 24
-        || !matches!(node.inputs(), [Some(_)])
-        || !matches!(node.outputs(), [Some(_)])
-    {
+    if opset < 24 {
         return None;
     }
-    match node.attributes.len() {
-        0 => Some(1.),
-        1 => node.attr("alpha")?.as_float(),
-        _ => None,
-    }
+    nxrt_optimizer::expression::swish_alpha(node)
 }
 
 pub(super) fn prepare_swish(backend: Arc<Backend>, alpha: f32) -> Box<dyn Kernel> {
@@ -304,19 +295,6 @@ pub(super) fn prepare_sigmoid_mul(backend: Arc<Backend>, slot: usize) -> Box<dyn
         None,
     )
 }
-
-static SIGMOID_MUL_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
-    RecognitionRule::parse(
-        "ML Drift SigmoidMul",
-        "(a, b) => {
-            sig = Sigmoid(a)
-            out = Mul(sig, b) | Mul(b, sig)
-            return out
-        }",
-        "out",
-    )
-    .expect("built-in SigmoidMul pattern must compile; fix its textual definition")
-});
 
 pub(super) struct FuseSigmoidMul;
 

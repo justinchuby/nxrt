@@ -3625,15 +3625,7 @@ impl CudaSwiGluFusion {
         match node.op_type.as_str() {
             DECOMPOSED_SILU_OP => StandaloneCudaRewrite::matches(node),
             "Silu" => node.domain() == MICROSOFT_DOMAIN,
-            "Swish" => {
-                matches!(node.domain(), "" | "ai.onnx")
-                    && node.attributes.keys().all(|name| name.as_str() == "alpha")
-                    && node
-                        .attr("alpha")
-                        .and_then(Attribute::as_float)
-                        .unwrap_or(1.0)
-                        == 1.0
-            }
+            "Swish" => nxrt_optimizer::expression::swish_alpha(node) == Some(1.0),
             _ => false,
         }
     }

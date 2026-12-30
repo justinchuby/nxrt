@@ -1466,6 +1466,9 @@ impl ExecutionProvider for DriftProvider {
             passes.push(Box::new(region::HalfConvFusion));
             passes.push(Box::new(drift::transpose_matmul::Fuse));
         }
+        // Let compound consumers see the standard gate. A distinct-input
+        // broadcast product still reaches the private SigmoidMul pass below.
+        passes.push(Box::new(nxrt_optimizer::standard_fusion::LocalSwish));
         // Keep the direct Add + GroupNormalization path ahead of general
         // region formation, which may otherwise claim the Add for a Conv.
         if is_metal && self.backend.builder_api.supports_subgroup() {

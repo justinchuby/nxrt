@@ -27,6 +27,6 @@ Claim typed attention only for supported storage pairs and validated layouts. Fo
 ## [Fusion target](../../docs/architecture/FUSION.md)
 
 Declare private rules locally and expose them only in diagnostic builds. Reuse
-the shared Swish rewrite when legal. Retire duplicate SiLU rewriting only after
-covering every supported dtype, version and CPU fallback path. Protect packed
-projection and epilogue matches.
+the optimizer's `LocalSwish` and shared alpha reader. Preserve narrow
+intermediate stores, public and captured values, packed projection matches
+and epilogues. Test both authored and decomposed activation paths.

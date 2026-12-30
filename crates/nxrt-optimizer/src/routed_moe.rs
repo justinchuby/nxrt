@@ -125,7 +125,18 @@ fn candidate(
     let [proj1, gstart, gend, gaxis, gstep] = inputs(get(gate, "Slice", &[])?)?;
     let [up_proj, ustart, uend, uaxis, ustep] = inputs(get(up, "Slice", &[])?)?;
     let p1 = projection(g, proj1)?;
-    let [x, flat_shape] = inputs(get(p1.activation, "Reshape", &[])?)?;
+    // A rank-two activation is already flat after identity elimination.
+    // Keep the width and router row proof below for both spellings.
+    let (x, flat_shape) = if g
+        .value(p1.activation)
+        .producer()
+        .is_some_and(|id| g.node(id).op_type == "Reshape")
+    {
+        let [x, shape] = inputs(get(p1.activation, "Reshape", &[])?)?;
+        (x, Some(shape))
+    } else {
+        (p1.activation, None)
+    };
     let shape_source = g.value(shape).producer().and_then(|id| g.try_node(id));
     if shape_source.is_some_and(|n| n.op_type == "Shape") {
         let [shape_x] = inputs(get(shape, "Shape", &[])?)?;
@@ -196,6 +207,7 @@ fn candidate(
         || mask_routing != routing
         || p1.routes != selected
         || up_proj != proj1
+        || flat_shape.map_or(xd.len() != 2, |shape| !eq(shape, &[-1, h]))
         || (!shape_source.is_some_and(|n| n.op_type == "Shape")
             && !expected_shape
                 .as_deref()
@@ -221,7 +233,6 @@ fn candidate(
             (uend, &[i2]),
             (uaxis, &[2]),
             (ustep, &[2]),
-            (flat_shape, &[-1, h]),
         ]
         .iter()
         .all(|(v, a)| eq(*v, a))

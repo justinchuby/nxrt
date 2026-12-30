@@ -205,7 +205,7 @@ impl OptimizationPass for StandardOpFusion {
         apply!(Gelu, emit!(OPSET_GELU, fuse_gelu));
         apply!(Activation, {
             let swish = emit!(OPSET_SWISH, fuse_scaled_swish);
-            swish.max(fuse_activations(graph, self.config, &mut emitted))
+            swish.max(fuse_activations(graph, Some(self.config), &mut emitted))
         });
         apply!(Gate, {
             let first = emit!(28_u64, fuse_gate::<28>);
@@ -966,11 +966,7 @@ pub(crate) fn insert_inline_initializer(
 static SWIGLU_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "StandardSwiGLU",
-        "(x, up) => {
-        gate = Swish(x)
-        out = Mul(gate, up) | Mul(up, gate)
-        return out
-    }",
+        crate::recognition::SWIGLU_EXPRESSION,
         "gate",
     )
     .expect("built-in SwiGLU rule must compile")
@@ -1055,11 +1051,48 @@ static SWISH_ALPHA_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in Swish(alpha) rule must compile")
 });
 
+/// An EP can request just Swish after compound matching. This private graph
+/// accepts a node-local schema version without raising the source import.
+/// The same recognizer and replacement serve the portable whole-graph pass.
+pub struct LocalSwish;
+
+impl LocalSwish {
+    /// Cheap preflight for compilers that borrow an already prepared graph.
+    pub fn applicable(graph: &Graph) -> bool {
+        graph.nodes().values().any(|node| {
+            let [Some(x)] = node.inputs() else {
+                return false;
+            };
+            let [Some(y)] = node.outputs() else {
+                return false;
+            };
+            node.op_type == "Sigmoid"
+                && node.is_default_domain()
+                && graph.uses(*y).iter().any(|&(user, _)| {
+                    let mul = graph.node(user);
+                    mul.op_type == "Mul" && mul.inputs().contains(&Some(*x))
+                })
+        })
+    }
+}
+impl OptimizationPass for LocalSwish {
+    fn name(&self) -> &str {
+        "LocalSwish"
+    }
+
+    fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
+        if fuse_activations(graph, None, &mut HashSet::new()) != 0 {
+            graph.validate()?;
+        }
+        Ok(())
+    }
+}
+
 // Use the same private activation chain as the authored graph audit.
 // Narrow intermediates must retain their explicit rounding points.
 fn fuse_activations(
     graph: &mut Graph,
-    config: StandardOpFusionConfig,
+    config: Option<StandardOpFusionConfig>,
     emitted: &mut HashSet<NodeId>,
 ) -> u64 {
     if !graph
@@ -1081,9 +1114,15 @@ fn fuse_activations(
             continue;
         };
         let (op, version) = m.kind.schema();
-        if !config.allows_opset(import, version)
-            || !all_nodes_same_dtype(graph, &m.nodes, DataType::Float32)
-        {
+        let dtype = graph.value(m.input).dtype();
+        let eligible = match config {
+            Some(policy) => policy.allows_opset(import, version) && dtype == DataType::Float32,
+            None => {
+                matches!(m.kind, crate::expression::Activation::Swish)
+                    && matches!(dtype, DataType::Float32 | DataType::Float64)
+            }
+        };
+        if !eligible || !all_nodes_same_dtype(graph, &m.nodes, dtype) {
             continue;
         }
         let fused = make_standard_node(
@@ -1151,7 +1190,7 @@ fn fuse_scaled_swish(
 
 // ─── 2. Gelu (ai.onnx::Gelu, opset 20) ──────────────────────────────────────
 
-static GELU_ERF_HALF_FIRST: LazyLock<RecognitionRule> = LazyLock::new(|| {
+pub(crate) static GELU_ERF_HALF_FIRST: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "StandardGeluErfHalfFirst",
         "(x, inner_c, half_c, one_c) => {
@@ -1484,7 +1523,7 @@ fn fuse_gelu(graph: &mut Graph, ctx: &PassContext, emitted: &mut HashSet<NodeId>
 
 // ─── 3. LayerNormalization (ai.onnx::LayerNormalization, opset 17) ──────────
 
-static LAYERNORM_POW_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
+pub(crate) static LAYERNORM_POW_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "StandardLayerNormPowBias",
         "(x, power, eps, scale, bias, axes:slots[0:*], vaxes:slots[0:*]) => {
