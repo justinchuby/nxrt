@@ -799,7 +799,7 @@ fn admits_source_node<'g>(
     if effective.op_type == "Pad" {
         return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version) || indexed_pad_plan(graph,effective,*output,version).is_some());
     }
-    if half_layout::indexed_rotary(graph, effective) {
+    if half_layout::packed_rotary(graph, effective) {
         return true;
     }
     if half_causal::matches(graph, effective) {
@@ -1190,7 +1190,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || crate::linear_attention::matches(effective, version)
             || math29::parse(graph, effective, version).is_some()
             || nxrt_ir::standard_math::gated(effective, version).is_some()
-            || half_layout::indexed_rotary(graph, effective)
+            || half_layout::packed_rotary(graph, effective)
             || half_projection::Projection::parse(graph, effective).is_some()
             || (effective.op_type == "Gemm" && admits_float_operator(graph, effective, version))
             || is_graph_conv_or_transpose(graph, effective)
@@ -7906,31 +7906,7 @@ MAIN_FUNCTION($0) {{
             Some(wire) => *wire,
             None => tensor(graph, *output)?,
         };
-        let checked = if half_layout::indexed_rotary(graph, node) {
-            let ids = node.input_values().collect::<Vec<_>>();
-            let shapes = ids
-                .iter()
-                .map(|&id| logical_shape(graph, id))
-                .collect::<Result<Vec<_>>>()?;
-            if shapes[0] != logical_shape(graph, *output)? {
-                return Err(unsupported(
-                    node,
-                    "RotaryEmbedding output shape must match the activation",
-                ));
-            }
-            Some(
-                crate::rotary::emit_packed_indexed(
-                    &mut builder,
-                    node,
-                    version,
-                    &inputs,
-                    &shapes,
-                    graph.value(*output).dtype(),
-                    rotary_views.contains(&ids[0]),
-                )
-                .map_err(|e| unsupported(node, e))?,
-            )
-        } else if crate::packed_codecs::is_dequantize_gather(node, version) {
+        let checked = if crate::packed_codecs::is_dequantize_gather(node, version) {
             let [Some(bank), Some(indices)] = node.inputs() else {
                 return Err(unsupported(
                     node,
@@ -8288,6 +8264,30 @@ MAIN_FUNCTION($0) {{
                 subgroup,
                 Some(resize),
             )?
+        } else if half_layout::packed_rotary(graph, node) {
+            let ids = node.input_values().collect::<Vec<_>>();
+            let shapes = ids
+                .iter()
+                .map(|&id| logical_shape(graph, id))
+                .collect::<Result<Vec<_>>>()?;
+            if shapes[0] != logical_shape(graph, *output)? {
+                return Err(unsupported(
+                    node,
+                    "RotaryEmbedding output shape must match the activation",
+                ));
+            }
+            let (value, status) = crate::rotary::emit_packed(
+                &mut builder,
+                node,
+                version,
+                &inputs,
+                &shapes,
+                graph.value(*output).dtype(),
+                rotary_views.contains(&ids[0]),
+            )
+            .map_err(|e| unsupported(node, e))?;
+            failed.extend(status);
+            value
         } else if let Some((value, status)) = checked {
             failed.push(status);
             value
@@ -12780,7 +12780,7 @@ pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
         "Gemm" => half_projection::Projection::parse(graph, node).is_some(),
         "Attention" => half_attention::admits(graph, node),
-        "RotaryEmbedding" => half_layout::indexed_rotary(graph, node),
+        "RotaryEmbedding" => half_layout::packed_rotary(graph, node),
         "RMSNormalization" => half_rms::epsilon(graph, node).is_some(),
         _ => math29::standalone(graph, node),
     };

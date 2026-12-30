@@ -343,7 +343,7 @@ impl<'a> Rotary<'a> {
             && !node.has_runtime_artifact()
             && matches!(node.outputs(), [Some(_)])
             // This FP32 lane has no status output. Indexed half storage
-            // uses emit_packed_indexed with device-side INT64 validation.
+            // uses emit_packed with device-side INT64 validation.
             && matches!(
                 node.inputs(),
                 [Some(_), Some(_), Some(_)] | [Some(_), Some(_), Some(_), None]
@@ -1001,9 +1001,9 @@ fn indexed_rotary_checks_cache_types_and_position_order() {
     }
 }
 
-/// Indexed RoPE over packed half buffers. A private BSHD -> BHSD view can
+/// RoPE over packed half buffers with preselected or indexed cache rows. A private BSHD -> BHSD view can
 /// be read in source order without materializing a transposed activation.
-pub(crate) fn emit_packed_indexed(
+pub(crate) fn emit_packed(
     builder: &mut crate::drift::builder::Builder,
     node: &Node,
     opset: u64,
@@ -1011,22 +1011,23 @@ pub(crate) fn emit_packed_indexed(
     shapes: &[Vec<usize>],
     dtype: DataType,
     sequence_first: bool,
-) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+) -> Result<(
+    crate::drift::builder::Value,
+    Option<crate::drift::builder::Value>,
+)> {
     use crate::drift::builder::{Reduction, Scalar, Tensor};
     let fail = || {
         EpError::KernelFailed(format!(
-            "expected dense half RotaryEmbedding, matching [rows, rotary/2] caches and INT64 [batch, sequence] positions, got {shapes:?}"
+            "expected dense half RotaryEmbedding, preselected caches or indexed caches with INT64 positions, got {shapes:?}"
         ))
     };
     let spec = Rotary::parse(node, opset, shapes).ok_or_else(fail)?;
     let [batch, seq, heads, width, rotary, rows, flags, ..] = spec.geometry;
-    let [x, cos, sin, positions] = inputs else {
-        return Err(fail());
-    };
+    let (x, positions, cos, sin) = operands(inputs, false).ok_or_else(fail)?;
     let tokens = batch * seq;
     let n = tokens * heads * width;
     let words = |count: i32| [1, 1, 1, (count + 1) / 2];
-    if spec.position != Some(3)
+    if spec.position.is_some() != positions.is_some()
         || x.shape() != words(n)
         || cos.shape() != words(rows * (rotary / 2))
         || sin.shape() != cos.shape()
@@ -1034,10 +1035,9 @@ pub(crate) fn emit_packed_indexed(
     {
         return Err(fail());
     }
-    let positions = builder.reshape(
-        positions,
-        [1, 1, 1, tokens.checked_mul(2).ok_or_else(fail)?],
-    )?;
+    let positions = positions
+        .map(|p| builder.reshape(p, [1, 1, 1, tokens.checked_mul(2).ok_or_else(fail)?]))
+        .transpose()?;
     let token = if flags & 1 != 0 {
         format!("(row / ({seq} * {heads})) * {seq} + row % {seq}")
     } else {
@@ -1072,6 +1072,19 @@ pub(crate) fn emit_packed_indexed(
         String::new()
     };
     let slices = (width + 3) / 4;
+    let half_width = rotary / 2;
+    let lookup = if positions.is_some() {
+        format!(
+            r#"  int4 ids = args.position.Read(0, 0, token / 2);
+  int slot = (token % 2) * 2;
+  int pos = ids[slot];
+  bool valid = ids[slot+1] == 0 && pos >= 0 && pos < {rows};
+  if (head==0 && slice==0) args.failed.Write(ucl::Init<float4>(valid ? 0.0f : 1.0f), token, 0, 0);
+  int offset = (valid ? pos : 0) * {half_width};"#
+        )
+    } else {
+        format!("int offset = token * {half_width};")
+    };
     let code = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -1081,12 +1094,7 @@ MAIN_FUNCTION($0) {{
   int token = {token};
   int head = {head};
   int base = ({input_row}) * {width};
-  int4 ids = args.position.Read(0, 0, token / 2);
-  int slot = (token % 2) * 2;
-  int pos = ids[slot];
-  bool valid = ids[slot+1] == 0 && pos >= 0 && pos < {rows};
-  if (head==0 && slice==0) args.failed.Write(ucl::Init<float4>(valid ? 0.0f : 1.0f), token, 0, 0);
-  int offset = (valid ? pos : 0) * {half_width};
+  {lookup}
   device const ushort* src = reinterpret_cast<device const ushort*>(args.src.GetHandle());
   device const {elem}* cosine = reinterpret_cast<device const {elem}*>(args.cosine.GetHandle());
   device const {elem}* sine = reinterpret_cast<device const {elem}*>(args.sine.GetHandle());
@@ -1111,31 +1119,30 @@ MAIN_FUNCTION($0) {{
 }}
 "#,
         nrows = tokens * heads,
-        half_width = rotary / 2,
         rotate = ROTATE_CHANNELS
             .replace("args.rotary", &rotary.to_string())
             .replace("args.interleaved", &i32::from(flags & 2 != 0).to_string())
     );
-    let status = Tensor::new([1, 1, tokens, 1], Scalar::F32)?;
-    // SAFETY: The parsed geometry bounds partner channels, cache width and
-    // all row offsets. Both INT64 words are checked before indexing caches.
+    let mut sources = vec![(c"src", x), (c"cosine", cos), (c"sine", sin)];
+    let mut outputs = vec![(c"output", Tensor::new(words(n), Scalar::I32)?)];
+    if let Some(pos) = &positions {
+        sources.push((c"position", pos));
+        outputs.push((c"failed", Tensor::new([1, 1, tokens, 1], Scalar::F32)?));
+    }
+    // SAFETY: parse checks one cache row per token for direct access.
+    // Indexed access checks both position words before reading the row.
     let values = unsafe {
         builder.shader(
             &code,
-            &[
-                (c"src", x),
-                (c"cosine", cos),
-                (c"sine", sin),
-                (c"position", &positions),
-            ],
-            &[
-                (c"output", Tensor::new(words(n), Scalar::I32)?),
-                (c"failed", status),
-            ],
+            &sources,
+            &outputs,
             Some([slices as u32, (tokens * heads) as u32, 1]),
             None,
         )
     }?;
-    let failed = builder.reduce(Reduction::Max, &values[1], 1 << 2)?;
+    let failed = values
+        .get(1)
+        .map(|status| builder.reduce(Reduction::Max, status, 1 << 2))
+        .transpose()?;
     Ok((values[0].clone(), failed))
 }
