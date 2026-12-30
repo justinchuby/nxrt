@@ -119,7 +119,14 @@ registry! {
     QnnCompile, "qnn", "qnn_graph_compile", "required";
     QnnQdqMatMul, "qnn", "QnnQdqMatMul", "compiler";
     QnnQdqSplit, "qnn", "QnnQdqSplit", "compiler";
-    QnnQdqResidual, "qnn", "QnnQdqResidual", "compiler";
+    QnnQdqResidual, "qnn", "QnnQdqResidual", "family";
+    QnnQdqActivationMatMul, "qnn", "QnnQdqActivationMatMul", "compiler", QnnQdqMatMul;
+    QnnQdqBinary, "qnn", "QnnQdqBinary", "compiler", QnnQdqResidual;
+    QnnQdqBias, "qnn", "QnnQdqBias", "compiler", QnnQdqResidual;
+    QnnQdqConcat, "qnn", "QnnQdqConcat", "compiler", QnnQdqResidual;
+    QnnQdqReshape, "qnn", "QnnQdqReshape", "compiler", QnnQdqResidual;
+    QnnQdqUnary, "qnn", "QnnQdqUnary", "compiler", QnnQdqResidual;
+
     MlxPackedMatMul, "mlx", "MlxPackedMatMul", "compiler";
     MlxPackedGather, "mlx", "MlxPackedGather", "compiler";
     MlxPackedGrouped, "mlx", "MlxPackedGrouped", "compiler";

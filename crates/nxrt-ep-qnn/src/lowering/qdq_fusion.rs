@@ -1766,7 +1766,17 @@ pub fn try_lower_qdq_residual_at_quantize(
             }],
         };
         match validate_lowered_unit(runtime, graph, resolver, &unit) {
-            Ok(()) => return Some(Ok(unit)),
+            Ok(()) => {
+                #[cfg(feature = "fusion-ablation")]
+                if !runtime
+                    .config()
+                    .ablation
+                    .select(nxrt_optimizer::ablation::Fusion::QnnQdqActivationMatMul)
+                {
+                    return None;
+                }
+                return Some(Ok(unit));
+            }
             Err(error) => tracing::trace!(?res_id, %error, "backend rejected full QDQ MatMul"),
         }
     }
@@ -1905,7 +1915,17 @@ pub fn try_lower_qdq_residual_at_quantize(
             consumed_nodes: consumed,
             ops,
         };
-        return Some(validate_lowered_unit(runtime, graph, resolver, &unit).map(|()| unit));
+        let checked = validate_lowered_unit(runtime, graph, resolver, &unit);
+        #[cfg(feature = "fusion-ablation")]
+        if checked.is_ok()
+            && !runtime
+                .config()
+                .ablation
+                .select(nxrt_optimizer::ablation::Fusion::QnnQdqBinary)
+        {
+            return None;
+        }
+        return Some(checked.map(|()| unit));
     }
 
     // Note: `RmsNorm` stays in native FP16/FP32 rather than `UFIXED_POINT_16` to preserve
@@ -1971,6 +1991,14 @@ pub fn try_lower_qdq_residual_at_quantize(
                 }],
             };
             if validate_lowered_unit(runtime, graph, resolver, &unit).is_ok() {
+                #[cfg(feature = "fusion-ablation")]
+                if !runtime
+                    .config()
+                    .ablation
+                    .select(nxrt_optimizer::ablation::Fusion::QnnQdqBias)
+                {
+                    return None;
+                }
                 return Some(Ok(unit));
             }
         }
@@ -2046,6 +2074,14 @@ pub fn try_lower_qdq_residual_at_quantize(
                 }],
             };
             if validate_lowered_unit(runtime, graph, resolver, &unit).is_ok() {
+                #[cfg(feature = "fusion-ablation")]
+                if !runtime
+                    .config()
+                    .ablation
+                    .select(nxrt_optimizer::ablation::Fusion::QnnQdqConcat)
+                {
+                    return None;
+                }
                 return Some(Ok(unit));
             }
         }
@@ -2145,7 +2181,21 @@ pub fn try_lower_qdq_residual_at_quantize(
                 }],
             }],
         };
-        return Some(validate_lowered_unit(runtime, graph, resolver, &unit).map(|()| unit));
+        let checked = validate_lowered_unit(runtime, graph, resolver, &unit);
+        #[cfg(feature = "fusion-ablation")]
+        if checked.is_ok()
+            && !runtime
+                .config()
+                .ablation
+                .select(if qnn_op_type == "Reshape" {
+                    nxrt_optimizer::ablation::Fusion::QnnQdqReshape
+                } else {
+                    nxrt_optimizer::ablation::Fusion::QnnQdqUnary
+                })
+        {
+            return None;
+        }
+        return Some(checked.map(|()| unit));
     }
 
     None
@@ -2468,7 +2518,7 @@ mod tests {
         let (control, _) = mock_runtime(config, false, false, false);
         let (default, _) = mock_runtime(QnnConfig::htp(), false, false, false);
         assert!(!is_fused_runtime_matmul(&control, &f.graph, f.quantize));
-        assert_eq!(off.snapshot()[&Fusion::QnnQdqMatMul].skipped, 1);
+        assert_eq!(off.snapshot()[&Fusion::QnnQdqActivationMatMul].skipped, 1);
         assert!(is_fused_runtime_matmul(&default, &f.graph, f.quantize));
     }
 

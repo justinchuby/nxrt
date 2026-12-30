@@ -51,7 +51,7 @@ def audit():
                 count += 1
                 if not re.search(rf'(?:Fusion::|select!\(\s*){variant}\b', joined):
                     errors.append(f"{owner}: missing compiler selector {variant}")
-            elif group != "opaque" and (owner, name) not in private:
+            elif group not in ("opaque", "family") and (owner, name) not in private:
                 errors.append(f"{owner}: stale pass {name}")
             elif group == "private" and ".register(&mut " not in joined:
                 errors.append(f"{owner}: no policy registration")
