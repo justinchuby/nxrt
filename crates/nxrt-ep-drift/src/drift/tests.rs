@@ -193,7 +193,20 @@ fn record_shader_ports(
         unsafe { out.write(value) };
         0
     }
+    unsafe extern "C" fn constant(
+        _: *mut ffi::NxrtDriftBuilder,
+        _: *const ffi::NxrtDriftTensorDesc,
+        _: *const std::ffi::c_void,
+        _: usize,
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> i32 {
+        // SAFETY: Builder::constant supplies one writable value slot.
+        unsafe { out.write(8) };
+        0
+    }
     let mut table = test_table();
+    table.constant = Some(constant);
     table.reshape = Some(reshape);
     table.device_info = Some(info);
     table.shader = Some(shader);
@@ -837,3 +850,37 @@ fn metal_v5_topk_constant_tail_preserves_values_and_indices() -> anyhow::Result<
 
 #[cfg(target_os = "macos")]
 mod decoder_block;
+
+#[test]
+fn direct_graph_rewrites_selected_packed_rows_before_lowering() {
+    use nxrt_ir::{
+        Attribute, DataType, Graph, Node, NodeId, graph_rewrite::PassContext, static_shape,
+    };
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let bank = g.create_value(DataType::Uint8, static_shape([288]));
+    let ids = g.create_value(DataType::Int64, static_shape([1, 3]));
+    let table = g.create_value(DataType::Float32, static_shape([2, 256]));
+    let rows = g.create_value(DataType::Float32, static_shape([1, 3, 256]));
+    g.set_inputs(vec![bank, ids]);
+    g.set_outputs(vec![rows]);
+    let mut dq = Node::new(NodeId(0), "DequantizePacked", vec![Some(bank)], vec![table]);
+    dq.attributes
+        .insert("shape".into(), Attribute::Ints(vec![2, 256]));
+    dq.attributes
+        .insert("format".into(), Attribute::String(b"gguf:q4_k".to_vec()));
+    g.insert_node(dq);
+    g.insert_node(Node::new(
+        NodeId(1),
+        "Gather",
+        vec![Some(table), Some(ids)],
+        vec![rows],
+    ));
+    super::graph::rewrite_packed(device().api(), &mut g, &PassContext::new()).unwrap();
+    g.validate().unwrap();
+    assert_eq!(g.num_nodes(), 1);
+    assert!(crate::packed_codecs::is_dequantize_gather(
+        g.node(g.value(rows).producer().unwrap()),
+        1
+    ));
+}
