@@ -358,12 +358,7 @@ impl WaveGeometry {
         let samples = g.input("audio_samples", DataType::Int64, vec![])?;
         let mut op = g.ops();
         let n = self.padded(&mut op, &samples)?;
-        let c = self.channels as i64;
-        let size = op.onnx("Mul", &[(&n).into(), Input::I64(c)], &[])?;
-        let n = op.reshape_to(&n, &[1])?;
-        let shape = concatenate_dims(&mut op, &[Input::Ints(&[1, c]), (&n).into()])?;
-        let root = op.philox_root(&seed)?;
-        let noise = op.philox_samples_sized(&root, &shape, &size, RngDistribution::Normal)?;
+        let noise = audio_noise(&mut op, &seed, &n, self.channels, false)?;
         g.output("samples", &noise)?;
         g.finish()
     }
@@ -394,17 +389,7 @@ impl WaveGeometry {
         let raw = g.input("raw", F, vec![1.into(), self.channels.into(), n])?;
         let samples = g.input("audio_samples", DataType::Int64, vec![])?;
         let mut op = g.ops();
-        let end = op.reshape_to(&samples, &[1])?;
-        let prefix = op.onnx(
-            "Slice",
-            &[
-                (&raw).into(),
-                Input::Ints(&[0]),
-                (&end).into(),
-                Input::Ints(&[2]),
-            ],
-            &[],
-        )?;
+        let prefix = audio_prefix(&mut op, &raw, &samples)?;
         let audio = op.onnx(
             "Clip",
             &[(&prefix).into(), Input::F32(-1.), Input::F32(1.)],
@@ -507,4 +492,101 @@ pub fn crop_audio(limits: Limits, channels: usize) -> Result<Graph> {
     )?;
     g.output("audio", &crop)?;
     g.finish()
+}
+
+/// Number of samples produced by a strided decoder whose odd strides drop
+/// one sample at each stage. Ratios are stored in encoder order.
+pub fn decoded_samples(frames: usize, ratios: &[usize]) -> Result<usize> {
+    ratios
+        .iter()
+        .rev()
+        .try_fold(frames, |n, s| n.checked_mul(*s)?.checked_sub(s % 2))
+        .ok_or_else(|| {
+            invalid("audio sample count overflow; check decoder strides and frame count")
+        })
+}
+
+/// Draw [1, frames, channels] noise for whole latent patches. Bound the
+/// request before allocating, including a partial final decoder hop.
+pub fn draw_audio_latents(
+    limits: Limits,
+    channels: usize,
+    patch: usize,
+    ratios: &[usize],
+    maximum: usize,
+) -> Result<Graph> {
+    let hop = ratios
+        .iter()
+        .try_fold(1usize, |n, s| n.checked_mul(*s))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            invalid("expected nonzero decoder strides fitting the audio sample budget")
+        })?;
+    let loss = hop - decoded_samples(1, ratios)?;
+    let block = hop
+        .checked_mul(patch)
+        .filter(|&v| v > 0 && v <= i32::MAX as usize)
+        .ok_or_else(|| invalid("audio patch size times decoder hop must fit a positive i32"))?;
+    if channels == 0
+        || maximum == 0
+        || maximum > i32::MAX as usize
+        || (maximum + loss)
+            .div_ceil(block)
+            .checked_mul(patch)
+            .and_then(|n| n.checked_mul(channels))
+            .is_none_or(|n| n > i32::MAX as usize)
+    {
+        return Err(invalid(
+            "invalid latent audio budget; use a positive sample limit with at most i32::MAX noise elements",
+        ));
+    }
+    let mut g = GraphBuilder::new(limits);
+    let seed = g.input("seed", DataType::Uint64, vec![])?;
+    let samples = g.input("audio_samples", DataType::Int64, vec![])?;
+    let mut op = g.ops();
+    let safe = bounded_extent(&mut op, &samples, 1, maximum)?;
+    let biased = op.onnx(
+        "Add",
+        &[(&safe).into(), Input::I64((loss + block - 1) as i64)],
+        &[],
+    )?;
+    let blocks = op.onnx("Div", &[(&biased).into(), Input::I64(block as i64)], &[])?;
+    let frames = op.onnx("Mul", &[(&blocks).into(), Input::I64(patch as i64)], &[])?;
+    let noise = audio_noise(&mut op, &seed, &frames, channels, true)?;
+    g.output("samples", &noise)?;
+    g.finish()
+}
+
+fn audio_noise(
+    op: &mut OpBuilder<'_>,
+    seed: &Value,
+    n: &Value,
+    channels: usize,
+    channels_last: bool,
+) -> Result<Value> {
+    let c = channels as i64;
+    let size = op.onnx("Mul", &[n.into(), Input::I64(c)], &[])?;
+    let n = op.reshape_to(n, &[1])?;
+    let shape = if channels_last {
+        concatenate_dims(op, &[Input::Ints(&[1]), (&n).into(), Input::Ints(&[c])])?
+    } else {
+        concatenate_dims(op, &[Input::Ints(&[1, c]), (&n).into()])?
+    };
+    let root = op.philox_root(seed)?;
+    op.philox_samples_sized(&root, &shape, &size, RngDistribution::Normal)
+}
+
+/// Retain the requested prefix after synthesis, before measuring the peak.
+pub fn audio_prefix(op: &mut OpBuilder<'_>, raw: &Value, samples: &Value) -> Result<Value> {
+    let end = op.reshape_to(samples, &[1])?;
+    op.onnx(
+        "Slice",
+        &[
+            raw.into(),
+            Input::Ints(&[0]),
+            (&end).into(),
+            Input::Ints(&[2]),
+        ],
+        &[],
+    )
 }

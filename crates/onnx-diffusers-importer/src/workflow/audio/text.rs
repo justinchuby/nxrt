@@ -217,12 +217,10 @@ impl TextTower {
             .iter()
             .try_fold(frames, |n, s| n.checked_mul(*s))
             .context("audio duration overflow")?;
-        let decoded = decoder
-            .ratios
-            .iter()
-            .rev()
-            .try_fold(frames, |n, s| n.checked_mul(*s)?.checked_sub(s % 2))
-            .context("audio sample count overflow")?;
+        let decoded = nxrt_mobius::models::diffusion::policy::geometry::decoded_samples(
+            frames,
+            &decoder.ratios,
+        )?;
         let dtype = match self.stage.ports()?.outputs[&self.output].dtype.as_str() {
             "float32" => DataType::Float32,
             "float16" => DataType::Float16,

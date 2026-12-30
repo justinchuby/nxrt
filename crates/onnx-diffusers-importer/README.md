@@ -943,6 +943,18 @@ the shared embedding table before entering the lyric tower. The package
 accepts unpadded sequences for one clip and has no KV cache or vocabulary
 projection. All three entry points use the same sampler and audio output.
 
+For seed-based generation use
+`import_seeded_ace_step(root, steps, max_samples, config, weights, limits, admission)`.
+Load the package once and supply the same two ID arrays, a scalar UINT64
+`seed` and a scalar INT64 `audio_samples` per channel. Each request accepts
+1 through `max_samples` samples and can override `steps`. The workflow draws
+Philox noise for complete model patches, decodes the result, crops to the
+requested length and measures the peak on the retained audio. Budget for
+up to one extra patch of internal work. At 48 kHz with 1,920 samples per
+frame and two frames per patch, five seconds requires 126 latent frames
+and returns exactly 240,000 samples per channel. The supplied-noise entry
+point preserves the provided frame count, including partial patches.
+
 ### ACE-Step latent velocity
 
 Use `import_ace_step` on the ACE-Step transformer directory and call

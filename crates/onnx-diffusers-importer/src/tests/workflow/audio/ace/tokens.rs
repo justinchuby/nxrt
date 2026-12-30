@@ -250,3 +250,74 @@ fn ace_tokens_match_reference_embeddings_in_one_workflow() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ace_seed_draws_complete_patches_and_crops_before_normalizing() -> Result<()> {
+    let dir = token_checkpoint()?;
+    let build = |limit| {
+        import_seeded_ace_step(
+            dir.path(),
+            2,
+            limit,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    assert!(build(0).is_err());
+    assert!(build(usize::MAX).is_err());
+    let mut engine = package(dir.path(), build(58)?)?;
+    let mut render = |n: i64, seed: u64| -> Result<_> {
+        let req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input("caption_ids", Tensor::from_slice_i64(&[0, 3, 2], &[1, 3])?)
+                .with_input("lyric_ids", Tensor::from_slice_i64(&[1, 2], &[1, 2])?)
+                .with_input(
+                    "seed",
+                    Tensor::from_raw_bytes(
+                        seed.to_le_bytes().to_vec(),
+                        &[],
+                        nxrt_model_io::DataType::Uint64,
+                    )?,
+                )
+                .with_input("audio_samples", Tensor::from_slice_i64(&[n], &[])?);
+        let out = engine.run_pipeline_outputs(req)?;
+        let wave = out.aggregate("audio").unwrap();
+        assert_eq!(wave.shape(), [1, 2, n]);
+        let pcm = wave.to_vec_f32()?;
+        assert!(pcm.iter().all(|x| x.is_finite()));
+        let peak = pcm.iter().map(|x| x.abs()).fold(0f32, f32::max);
+        assert!((peak - 10f32.powf(-1. / 20.)).abs() < 1e-6);
+        let calls = engine.component_invocations();
+        for stage in [
+            "draw_noise",
+            "text_encoder",
+            "condition_encoder",
+            "vae",
+            "normalize",
+        ] {
+            assert_eq!(calls[stage], 1);
+        }
+        Ok(pcm)
+    };
+    // The odd decoder stride loses two samples. Eight frames yield 46
+    // samples and the next whole patch (ten frames) yields 58.
+    let first = render(47, 42)?;
+    let full = render(58, 42)?;
+    for channel in 0..2 {
+        let a = &first[channel * 47..(channel + 1) * 47];
+        let b = &full[channel * 58..channel * 58 + 47];
+        for (x, y) in a.iter().zip(b) {
+            assert!((x * b[0] - y * a[0]).abs() < 1e-6);
+        }
+    }
+    render(46, 42)?;
+    render(1, 42)?;
+    assert_ne!(first, render(47, 43)?);
+    for n in [-1, 0, 59, i64::MAX] {
+        assert!(render(n, 42).is_err());
+    }
+    assert_eq!(first, render(47, 42)?);
+    Ok(())
+}

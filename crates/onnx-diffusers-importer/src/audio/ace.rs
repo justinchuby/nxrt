@@ -59,7 +59,7 @@ pub(crate) fn velocity(
     limits: WeightLimits,
     budget: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
-) -> Result<(ComponentGraph, bool)> {
+) -> Result<(ComponentGraph, bool, usize)> {
     let source = Component::read(
         dir.into(),
         Role::Denoiser,
@@ -179,7 +179,7 @@ pub(crate) fn velocity(
     }
     .build(budget)?;
     let turbo = c.is_turbo == Some(true) || c.model_version.as_deref() == Some("turbo");
-    Ok((b.finish(graph, inspected, admission)?, turbo))
+    Ok((b.finish(graph, inspected, admission)?, turbo, patch))
 }
 
 struct LayerBindings<'a, 'b, C> {
