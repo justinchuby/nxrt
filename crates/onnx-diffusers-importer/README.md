@@ -342,6 +342,26 @@ the draw. Use distinct seeds or split labels for independent requests.
 Transcendental rounding can vary by provider. Use identical supplied noise
 when comparing implementations with different RNG algorithms.
 
+## ControlNet
+
+Use `import_controlnet` with a local Stable Diffusion base, a separate
+RGB ControlNetModel directory, and `NoiseInput::Supplied`. Both checkpoints
+must have matching encoder layouts and storage precision. This profile
+supports single spatial ControlNets such as SD 1.5 Canny and Depth.
+
+Load the resulting package with `Engine::from_dir`. Pass the prompt, a seed
+or latent noise and `control_image` as FP32 [B,3,H,W] in [0,1] to one
+`run_pipeline_outputs` call. Supply the actual control map. The caller
+computes edges or depth before the request. Optional FP32 scalar
+`control_scale` defaults to 1. Zero removes the residual contribution.
+The control image sets the requested batch and spatial dimensions.
+
+The image encoder and control network share one checkpoint. The workflow
+encodes the image once, arranges the feature rows for the current guidance
+setting and reuses them throughout sampling. Each solver evaluation passes
+the projected skip and middle residuals directly to the UNet in checkpoint
+precision. The regular decoder and any declared checker still run.
+
 ## Inpainting
 
 For a nine-channel `StableDiffusionInpaintPipeline` or

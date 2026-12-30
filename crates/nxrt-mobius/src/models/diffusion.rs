@@ -311,7 +311,10 @@ pub mod policy;
 mod spatial_tests;
 
 mod unet;
-pub use unet::{ClipLayout, ConditionalUnet, ConditionedLayer, ResolutionStage, UnetAttention};
+pub use unet::{
+    ClipLayout, ConditionalUnet, ConditionedLayer, ControlEmbedding, ControlNet, ResolutionStage,
+    UnetAttention, UnetEncoder,
+};
 
 mod decoder;
 pub mod volume;

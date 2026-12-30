@@ -9,7 +9,14 @@ pub(super) fn request(
     profile: ImageGeometry,
     stages: &mut Vec<Stage>,
 ) -> Result<ImageRequests> {
-    let wf = noise::spatial(wf, limits, latent, profile, Some(EditSource::Rgb), stages)?;
+    let wf = noise::spatial(
+        wf,
+        limits,
+        latent,
+        profile,
+        Some(noise::SpatialSource::Edit(EditSource::Rgb)),
+        stages,
+    )?;
     stages.push(Stage::policy("draw_noise", profile.draw(limits)?));
     Ok(ImageRequests {
         primary: wf.application_input(

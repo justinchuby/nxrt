@@ -19,6 +19,7 @@ pub use kandinsky::Kandinsky3;
 pub use lite::DreamLite;
 mod bind;
 mod config;
+mod control;
 use crate::spatial::{Bindings, SpatialProfile};
 use config::Config;
 
@@ -133,6 +134,15 @@ impl Bindings<'_, Config> {
         })
     }
     fn graph(&self, budget: GraphLimits, ports: DataType) -> Result<Graph> {
+        self.prediction_graph(budget, ports, false)
+    }
+
+    fn prediction_graph(
+        &self,
+        budget: GraphLimits,
+        ports: DataType,
+        controlled: bool,
+    ) -> Result<Graph> {
         let model = self.model()?;
         let c = self.config;
         let dtype = self.dtype;
@@ -167,7 +177,19 @@ impl Bindings<'_, Config> {
             tensors: &self.tensors,
             dtype,
         };
-        let out = model.forward(&mut g.ops(), &ctx, &x, t, text.as_ref(), extra.as_ref())?;
+        let residuals = controlled
+            .then(|| control::ports(&mut g, c, dtype, b, h, w))
+            .transpose()?;
+        let context = text.as_ref().map(EncoderContext::from);
+        let out = model.forward_conditioned(
+            &mut g.ops(),
+            &ctx,
+            &x,
+            t,
+            context.as_slice(),
+            extra.as_ref(),
+            residuals.as_deref(),
+        )?;
         let out = port_cast(&mut g.ops(), out, dtype, ports)?;
         g.output("noise_pred", &out)?;
         Ok(g.finish()?)

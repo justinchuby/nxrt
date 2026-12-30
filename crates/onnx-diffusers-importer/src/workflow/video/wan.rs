@@ -89,7 +89,7 @@ fn sample(mut wf: WorkflowBuilder, dims: &[usize], guided: bool) -> Result<Workf
         [("sample", "sample"), ("timestep", "time"), ("row", "row")],
     );
     let (mut body, estimate) = if guided {
-        guided_prediction(prep, prediction(), None, "guidance_scale", [])
+        guided_prediction(prep, [prediction()], None, "guidance_scale", [])
     } else {
         (vec![prep, prediction()], "prediction")
     };

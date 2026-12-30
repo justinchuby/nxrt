@@ -377,7 +377,7 @@ fn sample(
     );
     let (mut body, estimate) = guided_prediction(
         coordinate("coordinate"),
-        prediction,
+        [prediction],
         single,
         "guidance_scale",
         [("selected_row", "row", "row")],

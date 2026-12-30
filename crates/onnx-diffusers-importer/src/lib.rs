@@ -158,7 +158,7 @@ mod workflow;
 pub use nxrt_mobius::state::PhiloxSeed;
 pub use workflow::{
     NoiseInput, TokenPipelineOptions, import_animatediff, import_conditioned_image_flow,
-    import_conditioned_patch, import_conditioned_stable_audio, import_diffusers,
+    import_conditioned_patch, import_conditioned_stable_audio, import_controlnet, import_diffusers,
     import_oobleck_decoder, import_token_pipeline, import_with_audio_limit,
 };
 mod flow;

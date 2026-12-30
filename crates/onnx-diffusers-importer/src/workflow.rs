@@ -338,7 +338,35 @@ pub fn import_animatediff(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
-    assemble(root, admission, options, true, Some((motion, compute)))
+    assemble(
+        root,
+        admission,
+        options,
+        true,
+        Some(Adapter::Motion(motion, compute)),
+    )
+}
+
+enum Adapter<'a> {
+    Motion(&'a Path, VideoCompute),
+    Control(&'a Path),
+}
+
+/// Import a local SD base and a separate ControlNet checkpoint. The caller
+/// provides an RGB control image with the prompt on every request.
+pub fn import_controlnet(
+    root: &Path,
+    control: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
+    assemble(
+        root,
+        admission,
+        options,
+        true,
+        Some(Adapter::Control(control)),
+    )
 }
 
 fn sample_axis(unet: &Component, axis: usize) -> Option<usize> {
@@ -358,9 +386,24 @@ fn assemble(
     admission: Arc<dyn ExternalMappingAdmission>,
     mut o: TokenPipelineOptions,
     with_assets: bool,
-    motion: Option<(&Path, VideoCompute)>,
+    adapter: Option<Adapter<'_>>,
 ) -> Result<ModelArtifact<WeightStore>> {
     let i = inspect_diffusers(root, o.config_limits)?;
+    let (motion, control) = match adapter {
+        Some(Adapter::Motion(dir, compute)) => (Some((dir, compute)), None),
+        Some(Adapter::Control(dir)) => {
+            ensure!(
+                i.pipeline == Pipeline::StableDiffusionPipeline
+                    && !i.inpaint
+                    && matches!(o.noise, NoiseInput::Supplied)
+                    && i.components[&Role::Denoiser].class == "UNet2DConditionModel",
+                "ControlNet requires a spatial SD base with runtime noise or seed"
+            );
+            o.guidance_scale.get_or_insert(7.5);
+            (None, Some(dir))
+        }
+        None => (None, None),
+    };
     if i.inpaint {
         if matches!(o.noise, NoiseInput::Supplied) {
             o.noise = NoiseInput::ImageEdit {
@@ -562,7 +605,22 @@ fn assemble(
     let prep = Stage::policy("prepare", prepare_graph(guided)?);
     let mut initial = None;
     let mut frame_limit = None;
-    let denoiser = if let Some((dir, compute)) = motion {
+    let mut control_stages = Vec::new();
+    let mut residuals = Vec::new();
+    let denoiser = if let Some(dir) = control {
+        let graphs = i.control_graphs(dir, factor, &o, admission.clone())?;
+        residuals = graphs.residuals;
+        control_stages.extend([
+            Stage::bind(
+                "control_image_encoder",
+                graphs.image,
+                &graphs.control.weights,
+            )?,
+            Stage::policy("control_rows", graphs.rows),
+            Stage::learned("controlnet", graphs.control)?,
+        ]);
+        Stage::learned("unet", graphs.unet)?
+    } else if let Some((dir, compute)) = motion {
         let video = VideoUnet {
             compute,
             batch: if guided { 2 } else { 1 },
@@ -731,6 +789,7 @@ fn assemble(
         ));
     }
     stages.extend(checker);
+    stages.extend(control_stages);
     // Only the request front end and latent initialization depend on the mode.
     // Build the learned stages and sampling loop once, even for edit packages.
     let requests = if let Some(profile) = profile {
@@ -741,7 +800,9 @@ fn assemble(
             text_default,
             &mut stages,
         )?;
-        if i.inpaint {
+        if control.is_some() {
+            control::request(wf, limits, latent, profile, &mut stages)?
+        } else if i.inpaint {
             inpaint::request(wf, limits, latent, profile, &mut stages)?
         } else {
             noise::spatial_requests(
@@ -800,6 +861,11 @@ fn assemble(
         },
         &mut stages,
     )?;
+    let (conditioned, prediction) = if control.is_some() {
+        control::prediction(conditioned, prediction, residuals)?
+    } else {
+        (conditioned, vec![prediction])
+    };
     let conditioned = conditioned.build()?;
     let wf = WorkflowBuilder::new().state("state", cell.clone());
     let history = grid.uses_history();
@@ -841,7 +907,12 @@ fn assemble(
         };
         guided_prediction(prepare("prepare"), prediction, single, "guidance_scale", [])
     } else {
-        (vec![prepare("prepare"), prediction], "prediction")
+        (
+            std::iter::once(prepare("prepare"))
+                .chain(prediction)
+                .collect(),
+            "prediction",
+        )
     };
     let (base, estimate) = if history {
         stages.push(Stage::policy("history", shape.linear_multistep(limits)?));
@@ -1816,6 +1887,7 @@ fn check_pixels([images, h, w]: [usize; 3], expansion: usize, max_pixels: usize)
     Ok(())
 }
 
+mod control;
 mod image_flow;
 mod inpaint;
 pub use image_flow::{import_conditioned_image_flow, import_conditioned_patch};
@@ -2004,7 +2076,7 @@ fn first_order_loop(
     positive: Option<WorkflowStep>,
 ) -> Result<WorkflowStep> {
     let (mut body, estimate) = if let Some(scale) = scale {
-        guided_prediction(prepare("prepare"), prediction, positive, scale, [])
+        guided_prediction(prepare("prepare"), [prediction], positive, scale, [])
     } else {
         (vec![prepare("prepare"), prediction], "prediction")
     };
@@ -2019,7 +2091,7 @@ fn first_order_loop(
 
 fn guided_prediction(
     prepare: WorkflowStep,
-    prediction: WorkflowStep,
+    prediction: impl IntoIterator<Item = WorkflowStep>,
     positive: Option<WorkflowStep>,
     scale: &str,
     exports: impl IntoIterator<Item = (&'static str, &'static str, &'static str)>,
@@ -2029,17 +2101,19 @@ fn guided_prediction(
         [("prediction", "prediction"), ("guidance_scale", scale)],
         [("estimate", "guided")],
     );
+    let mut guided = vec![prepare];
+    guided.extend(prediction);
     let Some(single) = positive else {
-        return (vec![prepare, prediction, combine], "guided");
+        guided.push(combine);
+        return (guided, "guided");
     };
+    let plain = std::iter::once(single)
+        .chain(guided[1..].iter().cloned())
+        .collect();
+    guided.push(combine);
     let results = std::iter::once(("selected_estimate", "guided", "prediction")).chain(exports);
     (
-        vec![choose(
-            "cfg_enabled",
-            vec![prepare, prediction.clone(), combine],
-            vec![single, prediction],
-            results,
-        )],
+        vec![choose("cfg_enabled", guided, plain, results)],
         "selected_estimate",
     )
 }

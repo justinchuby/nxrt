@@ -1,4 +1,5 @@
 mod checker;
+mod control;
 mod inpaint;
 mod isolation;
 mod precision;
