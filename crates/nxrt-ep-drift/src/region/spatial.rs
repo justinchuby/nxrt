@@ -2470,13 +2470,13 @@ pub(crate) fn try_emit_packed_conv(
         nxrt_ep_api::EpError::KernelFailed("Drift packed Conv needs matching dense half input, filter, optional bias and output geometry".into())
     };
     let c = super::Conv2d::new(node, version, shapes)
-        .and_then(|c| super::packed_conv(&c, shapes))
+        .and_then(|c| super::packed_conv(&c, shapes, super::PackedSource::Graph))
         .ok_or_else(fail)?;
     if output != c.output
         || inputs.len() != shapes.len()
         || inputs.iter().zip(shapes).enumerate().any(|(i, (v, s))| {
             let lanes = if doubled && i == 0 { 8 } else { 2 };
-            v.shape() != [1, 1, 1, (s.iter().product::<usize>() / lanes) as i32]
+            v.shape() != [1, 1, 1, s.iter().product::<usize>().div_ceil(lanes) as i32]
         })
     {
         return Err(fail());

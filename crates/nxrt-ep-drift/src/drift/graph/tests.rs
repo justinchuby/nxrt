@@ -1198,6 +1198,51 @@ fn packed_residual_conv(dtype: DataType, shape: &[usize], bias: bool) -> Graph {
     g
 }
 
+fn odd_channel_conv(dtype: DataType, width: nxrt_ir::Dim) -> Graph {
+    use nxrt_ir::{Dim::Static, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(dtype, vec![Static(1), Static(9), Static(3), width]);
+    let w = g.create_value(dtype, static_shape([8, 9, 1, 1]));
+    let y = g.create_value(dtype, vec![Static(1), Static(8), Static(3), width]);
+    g.set_inputs(vec![x, w]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    g
+}
+
+#[test]
+fn symbolic_packed_conv_accepts_odd_input_channels() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let g = odd_channel_conv(dtype, nxrt_ir::Dim::Symbolic(nxrt_ir::SymbolId(0)));
+        assert!(admits_source(&g));
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_packed_conv_reads_last_input_half() -> anyhow::Result<()> {
+    for (dtype, one) in [(DataType::Float16, 0x3c00u16), (DataType::BFloat16, 0x3f80)] {
+        for width in [5, 8] {
+            let g = odd_channel_conv(dtype, nxrt_ir::Dim::Static(width));
+            let plane = 3 * width;
+            let mut x = vec![0; 9 * plane];
+            x[9 * plane - 1] = one;
+            let mut w = [0; 8 * 9];
+            w[8] = one;
+            let mut expected = vec![0; 8 * plane];
+            expected[plane - 1] = one;
+            assert_eq!(run_typed_metal(&g, &[&x, &w], dtype, 0xdead)?, expected);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn packed_convolution_checks_filter_type_and_groups() {
     for dtype in [DataType::Float16, DataType::BFloat16] {

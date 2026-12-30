@@ -37,7 +37,13 @@ pub(super) fn packed_convolution(g: &Graph, n: &Node) -> bool {
         .input_values()
         .map(|id| g.value(id).dtype())
         .collect::<Vec<_>>();
-    crate::region::supports_packed_conv(n, g.effective_opset(n).unwrap_or(0), &shapes, &dtypes)
+    crate::region::supports_packed_conv_source(
+        n,
+        g.effective_opset(n).unwrap_or(0),
+        &shapes,
+        &dtypes,
+        crate::region::PackedSource::Graph,
+    )
 }
 
 /// Whole-graph admission for FP32 convolution and transposed convolution.

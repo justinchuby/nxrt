@@ -2785,7 +2785,15 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for HalfConvFusion {
 
 // Normalize lower-rank spatial convolutions to depth one. The shader
 // addresses dense NCHW storage directly, including the original half filters.
-fn packed_conv(c: &Conv2d, shapes: &[Vec<usize>]) -> Option<Conv3d> {
+// Graph values own a padded final word. Standalone kernels borrow the
+// caller's exact buffer and cannot read past its last half.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackedSource {
+    Borrowed,
+    Graph,
+}
+
+fn packed_conv(c: &Conv2d, shapes: &[Vec<usize>], source: PackedSource) -> Option<Conv3d> {
     let [batch, ic, h, w] = c.inputs[0];
     let [oc, wic, kh, kw] = c.inputs[1];
     let [_, _, oh, ow] = c.output_bhwc;
@@ -2801,9 +2809,10 @@ fn packed_conv(c: &Conv2d, shapes: &[Vec<usize>]) -> Option<Conv3d> {
     {
         return None;
     }
-    for dims in shapes.iter().chain([&c.output]) {
+    for (slot, dims) in shapes.iter().chain([&c.output]).enumerate() {
         let n = nxrt_ir::checked_numel(dims)?;
-        if n == 0 || n % 2 != 0 || n > (i32::MAX - 3) as usize {
+        let partial_word = slot == 0 && source == PackedSource::Graph;
+        if n == 0 || (!partial_word && n % 2 != 0) || n > (i32::MAX - 3) as usize {
             return None;
         }
     }
@@ -3170,6 +3179,16 @@ pub(super) fn supports_packed_conv(
     shapes: &[nxrt_ir::Shape],
     dtypes: &[DataType],
 ) -> bool {
+    supports_packed_conv_source(node, opset, shapes, dtypes, PackedSource::Borrowed)
+}
+
+pub(super) fn supports_packed_conv_source(
+    node: &Node,
+    opset: u64,
+    shapes: &[nxrt_ir::Shape],
+    dtypes: &[DataType],
+    source: PackedSource,
+) -> bool {
     if !cfg!(target_endian = "little")
         || !matches!(dtypes.first(), Some(DataType::Float16 | DataType::BFloat16))
         || (opset < 22 && dtypes[0] == DataType::BFloat16)
@@ -3194,10 +3213,12 @@ pub(super) fn supports_packed_conv(
     if !(3..=4).contains(&x.len()) || x.len() != w.len() {
         return false;
     }
-    // With even input and output channel counts the packed word boundary
-    // is independent of symbolic batch and spatial extents. Recheck concrete
-    // geometry before compiling a runtime shape.
-    if !nxrt_ir::is_fully_static(x) && (!w[0].is_multiple_of(2) || !w[1].is_multiple_of(2)) {
+    // Require complete words for every symbolic extent except the graph
+    // activation. Concrete geometry is checked again at specialization.
+    if !nxrt_ir::is_fully_static(x)
+        && (!w[0].is_multiple_of(2)
+            || (source == PackedSource::Borrowed && !w[1].is_multiple_of(2)))
+    {
         return false;
     }
     let mut input = Vec::new();
@@ -3206,7 +3227,7 @@ pub(super) fn supports_packed_conv(
     }
     dims.insert(0, input);
     Conv2d::new(node, opset, &dims)
-        .and_then(|c| packed_conv(&c, &dims))
+        .and_then(|c| packed_conv(&c, &dims, source))
         .is_some()
 }
 
@@ -3449,7 +3470,7 @@ impl Conv2d {
         shapes: &[Vec<usize>],
     ) -> Result<Box<dyn Kernel>> {
         let packed = if backend.builder_api.supports_subgroup() && cfg!(target_endian = "little") {
-            packed_conv(&self, shapes)
+            packed_conv(&self, shapes, PackedSource::Borrowed)
         } else {
             None
         };
