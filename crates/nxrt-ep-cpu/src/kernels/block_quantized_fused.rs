@@ -4699,7 +4699,7 @@ mod tests {
                 .execute(&inputs, &mut outputs)
                 .expect_err("an unrepresentable q8_0 activation scale must fail closed");
             assert!(
-                format!("{err:?}").contains("cannot be stored as finite nonzero f16"),
+                format!("{err:?}").contains("cannot be stored as finite f16"),
                 "{err:?}"
             );
         }
@@ -4763,8 +4763,8 @@ mod tests {
             for (idx, (&e, &g)) in gated_ref.iter().zip(&gated).enumerate() {
                 assert_eq!(e.to_bits(), g.to_bits(), "gated seq={seq} idx={idx}");
             }
-            // Every q8_0 block the out bank quantizes meets the production scale
-            // contract (finite, nonzero once stored as f16).
+            // Keep this fixture away from both scale overflow and underflow
+            // so every block exercises a nonzero dot scale.
             for (block, values) in gated.chunks(32).enumerate() {
                 let scale = values.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
                 let stored = half::f16::from_f32(scale);

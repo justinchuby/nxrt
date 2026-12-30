@@ -3381,7 +3381,7 @@ pub(crate) fn describe_capture_error(flags: u32) -> Option<String> {
         ),
         (
             Q8_CAPTURE_ERROR_ARITHMETIC,
-            "BlockQuantizedMatMul integer activation_arithmetic (q8_k/q8_0) saw a non-finite activation, an activation block scale not representable as finite nonzero f16, or a non-finite q8_0 weight scale; use activation_arithmetic='float32' (import the model with pkg.nxrt.packed_activation_arithmetic=float32) for such inputs",
+            "BlockQuantizedMatMul integer activation_arithmetic (q8_k/q8_0) saw a non-finite activation, an activation block scale not representable as finite f16, or a non-finite q8_0 weight scale; use activation_arithmetic='float32' (import the model with pkg.nxrt.packed_activation_arithmetic=float32) for such inputs",
         ),
     ];
     let mut causes = Vec::new();

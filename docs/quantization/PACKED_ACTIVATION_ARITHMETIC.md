@@ -100,12 +100,15 @@ N = <output channels>
 ```
 
 Each activation row is split into blocks of at most 32 values. A block computes
-`d = max(abs(x))/127` in f32, stores `d` in f16, rounds `x/d` to the nearest
+`d = max(abs(x))/127` in f32, stores `d` in f16, rounds `x * (1/d)` to the nearest
 integer with ties away from zero, and clamps codes to [-127, 127]. The stored
 scale is used for reconstruction; codes are computed with the original f32
 scale. Partial blocks have zero codes in every unused lane. All-zero blocks
-have zero scale and zero codes. Non-finite activations, nonzero activation
-scales that round to zero or infinity in f16, and non-finite weight scales
+have zero scale and zero codes. As in ggml's `quantize_row_q8_0_ref`, a
+finite scale that rounds to zero in f16 gives the block zero dot contribution.
+Representable subnormal scales are preserved. If the f32 scale itself is zero
+or its reciprocal overflows, both providers write zero codes for that block.
+Non-finite activations, f16 scale overflow and non-finite weight scales
 produce actionable errors. Q4_0 uses low 16/high 16 nibbles offset by -8;
 Q8_0 uses signed byte codes. Each i32 block dot combines its f32 scale product
 with the f32 sum; bias is added after all blocks.
