@@ -100,7 +100,7 @@ impl Activation {
             Self::Celu { alpha, .. } => crate::kernels::simd_activations::celu_scalar(x, alpha),
             // Mish(x) = x * tanh(softplus(x)), with softplus in its stable
             // form so large `x` neither overflows nor loses the identity.
-            Self::HardSwish => hard_swish(x),
+            Self::HardSwish => super::simd_activations::hard_swish_scalar(x),
             Self::Mish => x * (x.max(0.0) + (-x.abs()).exp().ln_1p()).tanh(),
         }
     }
@@ -402,18 +402,6 @@ impl Kernel for Celu28Kernel {
     }
 }
 
-// Preserve the ONNX function's FP32 alpha and final multiplication,
-// including signed zero and negative infinity times zero.
-fn hard_swish(x: f32) -> f32 {
-    x * crate::kernels::simd_activations::hard_sigmoid_scalar(x, 1. / 6., 0.5)
-}
-
-fn hard_swish_slice(input: &[f32], output: &mut [f32]) {
-    for (v, y) in input.iter().zip(output) {
-        *y = hard_swish(*v);
-    }
-}
-
 impl KernelFactory for HardSwishFactory {
     fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(ActivationKernel {
@@ -470,7 +458,11 @@ impl Kernel for ActivationKernel {
                     crate::kernels::simd_activations::celu_f32_slice(i, o, alpha);
                 })
             }
-            Activation::HardSwish => contiguous_f32(&inputs[0], &mut outputs[0], hard_swish_slice),
+            Activation::HardSwish => contiguous_f32(
+                &inputs[0],
+                &mut outputs[0],
+                super::simd_activations::hard_swish_f32_slice,
+            ),
             Activation::Mish => contiguous_f32(
                 &inputs[0],
                 &mut outputs[0],
@@ -542,7 +534,7 @@ impl Kernel for ActivationKernel {
                 &mut outputs[0],
                 &input,
                 &[],
-                hard_swish_slice,
+                super::simd_activations::hard_swish_f32_slice,
             )?,
             Activation::Mish => crate::kernels::simd_activations::prepare_mapped_reading(
                 op,
@@ -1593,6 +1585,45 @@ mod tests {
             Activation::Mish.apply_f64(f64::NAN).is_nan(),
             "f64 Mish(NaN)"
         );
+    }
+
+    #[cfg(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_feature = "neon")
+        )
+    ))]
+    #[test]
+    fn hard_swish_kernel_uses_baseline_vectors_for_dense_and_widened_inputs() {
+        use crate::kernels::simd_activations::{BASELINE_LANES, FORCE_BASELINE};
+        std::thread::spawn(|| {
+            FORCE_BASELINE.set(true);
+            let mut values: Vec<f32> = (-33..=33).map(|i| i as f32 * 0.125).collect();
+            values[2] = -0.;
+            let expected: Vec<f32> = values
+                .iter()
+                .map(|&v| v * ((1.0 / 6.0) * v + 0.5).clamp(0., 1.))
+                .collect();
+            for make in [
+                Owned::f32 as fn(&[usize], &[f32]) -> Owned,
+                Owned::f16,
+                Owned::bf16,
+            ] {
+                let input = make(&[67], &values);
+                let mut output = Owned::zeros(input.dtype, &input.shape);
+                BASELINE_LANES.set(0);
+                ActivationKernel {
+                    activation: Activation::HardSwish,
+                }
+                .execute(&[input.view()], &mut [output.view_mut()])
+                .unwrap();
+                assert_eq!(BASELINE_LANES.get(), 64, "{:?}", input.dtype);
+                assert_eq!(output.bytes, make(&[67], &expected).bytes);
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

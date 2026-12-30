@@ -1289,6 +1289,15 @@ where
 #[path = "simd_activations_four.rs"]
 mod four;
 
+#[cfg(all(
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    )
+))]
+pub(super) use four::exp_lanes as exp_sse2;
+
 // ---------------------------------------------------------------------------
 // MLAS constants
 // ---------------------------------------------------------------------------
@@ -1616,8 +1625,8 @@ mod exact;
 ))]
 thread_local! {
     #[cfg(any(target_arch="x86_64",target_arch="aarch64"))]
-    static FORCE_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static BASELINE_LANES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FORCE_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BASELINE_LANES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The portable build and interpreter deliberately allow whole scalar
@@ -1858,6 +1867,16 @@ pub(crate) fn leaky_relu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32
 // Historical ARM64 bodies used only by the same-binary absorption diagnostic.
 // Keep generic scheduler instantiations here: the codegen-locality guard is
 // load-bearing for unrelated activation hot loops.
+
+/// Preserve the ONNX HardSigmoid rounding before multiplying by x,
+/// including signed zero and negative infinity times zero.
+pub(crate) fn hard_swish_scalar(x: f32) -> f32 {
+    x * hard_sigmoid_scalar(x, 1. / 6., 0.5)
+}
+
+pub(crate) fn hard_swish_f32_slice(input: &[f32], output: &mut [f32]) {
+    dispatch!(@exact input, output, hard_swish_scalar, hard_swish_avx2, exact::Op::HardSwish);
+}
 
 /// `y = HardSigmoid(x, alpha, beta)`.
 pub(crate) fn hard_sigmoid_f32_slice(input: &[f32], output: &mut [f32], alpha: f32, beta: f32) {
@@ -3243,6 +3262,20 @@ unsafe fn leaky_relu_avx2(input: &[f32], output: &mut [f32], alpha: f32) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hard_swish_avx2(input: &[f32], output: &mut [f32]) {
+    use core::arch::x86_64::*;
+    let alpha = _mm256_set1_ps(1. / 6.);
+    let beta = _mm256_set1_ps(0.5);
+    // SAFETY: the caller guarantees AVX2+FMA. map_ps bounds its tail.
+    unsafe {
+        avx2::map_ps(input, output, |v| {
+            _mm256_mul_ps(v, avx2::hard_sigmoid_ps(v, alpha, beta))
+        })
+    }
+}
+
 /// `HardSigmoid` over a whole slice.
 ///
 /// # Safety
@@ -3357,6 +3390,7 @@ mod tests {
                 sign_f32_slice,
                 softsign_f32_slice,
                 |x, y| leaky_relu_f32_slice(x, y, 0.25),
+                hard_swish_f32_slice,
                 |x, y| hard_sigmoid_f32_slice(x, y, 0.2, 0.5),
                 |x, y| thresholded_relu_f32_slice(x, y, 1.0),
             ];
