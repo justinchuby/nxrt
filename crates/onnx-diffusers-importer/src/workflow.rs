@@ -639,10 +639,17 @@ fn assemble(
         "default image dimensions exceed checker side limit"
     );
     let (checker, checker_limit) = if checked {
-        let (graph, limit) = i.checker((!dynamic).then_some(image), &o, admission.clone())?;
-        (Some(Stage::learned("checker", graph)?), limit)
+        let c = i.checker((!dynamic).then_some(image), &o, admission.clone())?;
+        (
+            vec![
+                Stage::policy("checker_crop", c.crop),
+                Stage::bind("checker_decision", c.decision, &c.vision.weights)?,
+                Stage::learned("checker", c.vision)?,
+            ],
+            c.batch_limit,
+        )
     } else {
-        (None, usize::MAX)
+        (vec![], usize::MAX)
     };
     let batch = if let Some(layout) = layout {
         let seq = usize::try_from(
@@ -980,8 +987,18 @@ fn assemble(
         flags.shape[0] = output_rows;
         workflow = workflow.output("flagged", WorkflowOutputRole::Tensor, flags);
         decode.push(invoke(
-            "checker",
+            "checker_crop",
             [("rgb", "rgb")],
+            [("pixels", "checker_pixels")],
+        ));
+        decode.push(invoke(
+            "checker",
+            [("pixels", "checker_pixels")],
+            [("pooled", "checker_pooled")],
+        ));
+        decode.push(invoke(
+            "checker_decision",
+            [("rgb", "rgb"), ("pooled", "checker_pooled")],
             [("checked", "checked"), ("flagged", "decisions")],
         ));
         decode.push(emit("flagged", "decisions"));

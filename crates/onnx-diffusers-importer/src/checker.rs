@@ -63,13 +63,20 @@ fn positive(op: &mut OpBuilder<'_>, scores: &Row) -> Result<Row> {
     Ok(op.onnx("Greater", &[(&rounded).into(), Input::F32(0.)], &[])?)
 }
 
+pub(super) struct Checker {
+    pub crop: nxrt_ir::Graph,
+    pub vision: ComponentGraph,
+    pub decision: nxrt_ir::Graph,
+    pub batch_limit: usize,
+}
+
 impl Inventory {
     pub(super) fn checker(
         &self,
         image: Option<[usize; 4]>,
         options: &TokenPipelineOptions,
         admission: Arc<dyn ExternalMappingAdmission>,
-    ) -> Result<(ComponentGraph, usize)> {
+    ) -> Result<Checker> {
         let config = &self.components[&Role::SafetyChecker].config;
         let vision = &config["vision_config"];
         let processor: Processor =
@@ -123,17 +130,27 @@ impl Inventory {
             vision, bind.dtype, d, &weights, &HEAD,
         )?;
         let mut graph = GraphBuilder::new(options.graph_limits);
-        let shape = if let Some(image) = image {
-            image.into_iter().map(Into::into).collect()
-        } else {
-            vec![
-                graph.symbol("image_batch")?,
-                3.into(),
-                graph.symbol("image_height")?,
-                graph.symbol("image_width")?,
-            ]
+        let batch = |g: &mut GraphBuilder| -> Result<nxrt_ir::Dim> {
+            Ok(if let Some([b, ..]) = image {
+                b.into()
+            } else {
+                g.symbol("image_batch")?
+            })
         };
-        let x = graph.input("rgb", F, shape)?;
+        let rgb = |graph: &mut GraphBuilder| -> Result<Row> {
+            let shape = if let Some(image) = image {
+                image.into_iter().map(Into::into).collect()
+            } else {
+                vec![
+                    batch(graph)?,
+                    3.into(),
+                    graph.symbol("image_height")?,
+                    graph.symbol("image_width")?,
+                ]
+            };
+            Ok(graph.input("rgb", F, shape)?)
+        };
+        let x = rgb(&mut graph)?;
         let op = &mut graph.ops();
         let crop = bicubic_rgb_crop(op, &x, processor.size)?;
         let channels = |values: [f32; 3]| {
@@ -147,7 +164,27 @@ impl Inventory {
         let std = op.constant(&channels(processor.image_std))?;
         let centered = op.sub(&crop, &mean)?;
         let pixels = op.div(&centered, &std)?;
-        let pooled = tower.encode(op, pixels)?.pooled;
+        graph.output("pixels", &pixels)?;
+        let crop = graph.finish()?;
+
+        // Only the fixed-size vision tower needs accelerator placement.
+        // Keep full-resolution pixels local to the crop and decision stages.
+        let mut graph = GraphBuilder::new(options.graph_limits);
+        let rows = batch(&mut graph)?;
+        let side = processor.size.into();
+        let pixels = graph.input("pixels", F, vec![rows, 3.into(), side, side])?;
+        let pooled = tower.encode(&mut graph.ops(), pixels)?.pooled;
+        graph.output("pooled", &pooled)?;
+        let vision = ComponentGraph {
+            graph: graph.finish()?,
+            weights,
+        };
+
+        let mut graph = GraphBuilder::new(options.graph_limits);
+        let x = rgb(&mut graph)?;
+        let rows = batch(&mut graph)?;
+        let pooled = graph.input("pooled", F, vec![rows, d.into()])?;
+        let op = &mut graph.ops();
         let embeddings = normalize(op, &pooled)?;
         let scores = |op: &mut OpBuilder<'_>, index: usize, count: usize| -> Result<_> {
             let table = read_parameter(op, &bind.parameter(HEAD[index].into(), &[count, d])?, F)?;
@@ -179,12 +216,11 @@ impl Inventory {
             .checked_mul(processor.size)
             .context("checker crop size overflow")?;
         let limit = (options.max_output_pixels / area).max(options.batch);
-        Ok((
-            ComponentGraph {
-                graph: graph.finish()?,
-                weights,
-            },
-            limit,
-        ))
+        Ok(Checker {
+            crop,
+            vision,
+            decision: graph.finish()?,
+            batch_limit: limit,
+        })
     }
 }

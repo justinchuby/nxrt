@@ -266,6 +266,11 @@ black, and other rows preserve their floating pixel values. The supported
 profile uses FP32 checker computation with homogeneous FP32, FP16 or BF16
 weights and requires equal scalar resize and crop sizes.
 
+The metadata separates exact RGB preprocessing (`checker_crop`), projected
+CLIP vision (`checker`) and filtering (`checker_decision`). The two learned
+stages reference the same checkpoint. To accelerate the tower independently,
+route `checker` to the desired provider and leave crop and decision on CPU.
+
 For dynamic packages the checker builds bicubic sampling tables at the
 requested size. The same checked package can process rectangular images
 and changing batch sizes. Each source axis is limited to 65,536 pixels.

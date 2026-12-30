@@ -90,6 +90,10 @@ fn declared_checker_filters_before_rgb_publication() -> Result<()> {
             .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?))
         };
         let result = engine.run_pipeline_outputs(request()?)?;
+        let counts = engine.component_invocations();
+        for stage in ["checker_crop", "checker", "checker_decision"] {
+            assert_eq!(counts[stage], 1);
+        }
         assert_eq!(result.aggregate("flagged").unwrap().to_vec_bool()?, [flag]);
         let image = result.aggregate("image").unwrap().to_vec_f32()?;
         assert_eq!(image.len(), 180);
