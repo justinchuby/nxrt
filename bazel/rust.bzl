@@ -247,15 +247,29 @@ def _cargo_test_impl(ctx):
         ])
     else:
         launcher = ctx.actions.declare_file(ctx.label.name + ".sh")
+        setup = []
+        if ctx.attr.python:
+            # Embedded CPython has no interpreter executable from which to
+            # discover its standard library. Use the same toolchain as the linker.
+            runtime = ctx.attr.python[platform_common.ToolchainInfo].py3_runtime
+            home = runtime.interpreter.short_path.rsplit("/", 2)[0]
+            setup = [
+                'export PYTHONHOME="$PWD/{}"'.format(home),
+                "unset PYTHONPATH",
+                "export PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1",
+            ]
         content = "\n".join([
             "#!/usr/bin/env bash",
             'test="$PWD/{}"'.format(binary.short_path),
+        ] + setup + [
             'cd "{}" || exit 1'.format(ctx.attr.directory),
             'exec "$test" "$@"',
             "",
         ])
     ctx.actions.write(launcher, content, is_executable = True)
     runfiles = ctx.runfiles(files = [binary]).merge(test[DefaultInfo].default_runfiles)
+    if ctx.attr.python:
+        runfiles = runfiles.merge(ctx.attr.python[DefaultInfo].default_runfiles)
     providers = [DefaultInfo(executable = launcher, runfiles = runfiles)]
     if RunEnvironmentInfo in test:
         providers.append(test[RunEnvironmentInfo])
@@ -269,6 +283,7 @@ cargo_test = rule(
     attrs = {
         "test": attr.label(mandatory = True, cfg = _test_transition),
         "directory": attr.string(mandatory = True),
+        "python": attr.label(),
         "_windows": attr.label(default = "@platforms//os:windows"),
     },
 )
@@ -341,21 +356,22 @@ def crate_tests(name, spec, library):
         )
 
     def declare(target, tags, target_compatible_with = [], **attrs):
+        python = None
         if target in ["nxrt-python-test", "onnx-std-python-test"]:
             # Only test executables embed CPython. Extension modules retain
             # their normal Python-hosted symbol resolution.
-            libs = {
-                ":macos": "@python_embed//:libpython.dylib",
-                ":linux": "@python_embed//:libpython.so",
-            }
-            attrs["compile_data"] += select({k: [v] for k, v in libs.items()} | {"//conditions:default": []})
-            attrs["rustc_flags"] = select({k: ["-Clink-arg=$(execpath {})".format(v)] for k, v in libs.items()} | {"//conditions:default": []})
+            runtime = "@rules_python//python:current_py_toolchain"
+            libs = ["@rules_python//python/cc:current_py_cc_libs"]
+            python = select({":macos": runtime, ":linux": runtime, "//conditions:default": None})
+            attrs["deps"] = attrs["deps"] + select({":macos": libs, ":linux": libs, "//conditions:default": []})
+            attrs["rustc_flags"] = []
         rust_test(name = "_" + target, tags = [t for t in tags if t != "manual"] + ["manual"], target_compatible_with = target_compatible_with, **attrs)
         cargo_test(
             name = target,
             test = ":_" + target,
             target_compatible_with = target_compatible_with,
             directory = path,
+            python = python,
             args = [a for t in _SKIPPED.get(target, []) for a in ["--skip", t]],
             size = "medium",
             timeout = "long",
