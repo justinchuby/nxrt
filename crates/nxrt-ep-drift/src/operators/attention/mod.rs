@@ -311,7 +311,7 @@ impl AttentionSpec {
         let total_keys = keys + past;
         // bind folds batches into both head counts, preserving the GQA ratio.
         // Only use this layout for independent dense rows. Keep the existing
-        // paired-row kernel for narrow batched values.
+        // paired-row kernel for narrow heads with long key sequences.
         let shared_tiles = metal_subgroup
             && batch > 1
             && mask.is_none()
@@ -321,7 +321,7 @@ impl AttentionSpec {
             && flat_key.is_none()
             && flat_value.is_none()
             && depth == vd
-            && (65..=128).contains(&depth)
+            && ((65..=128).contains(&depth) || (depth == 64 && keys < 256))
             && builder.supports_tensor_ops()?
             && crate::drift::graph::dense_float_tiles(
                 [batch * qh, batch * kh, queries, keys, depth],

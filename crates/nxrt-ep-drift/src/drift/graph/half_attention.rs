@@ -147,9 +147,12 @@ pub(crate) fn dense_float_tiles(
 ) -> bool {
     // Medium rows fit in the existing 32x128 score slab after the PV
     // barrier. Each lane stores pairs from one quarter of a row.
-    // Require eight query groups and two complete key windows to
-    // amortize packing. Only the shared store masks overlapping rows.
-    let shared = (64..=128).contains(&width) && width % 8 == 0 && queries >= 256 && keys >= 256;
+    // One full key tile amortizes packing for long 64-wide queries.
+    // Shorter queries and wider heads still require two key tiles.
+    let shared = (64..=128).contains(&width)
+        && width % 8 == 0
+        && queries >= 256
+        && (keys >= 256 || (width == 64 && queries >= 1024 && keys >= 128));
     let direct = width == 512 && queries % 32 == 0 && queries >= 1024 && keys >= 1024;
     if !(direct || shared)
         || bytes < LONG_TILE_BYTES
@@ -1031,6 +1034,28 @@ mod tests {
         }
         assert!(!dense_float_tiles(
             [4, 2, 257, 257, 64],
+            LONG_TILE_BYTES - 1
+        ));
+    }
+
+    #[test]
+    fn short_key_tiles_require_long_queries_and_a_complete_key_window() {
+        for keys in [128, 130, 255] {
+            assert!(dense_float_tiles([48, 24, 1024, keys, 64], LONG_TILE_BYTES));
+            assert!(!dense_float_tiles(
+                [48, 24, 1023, keys, 64],
+                LONG_TILE_BYTES
+            ));
+            assert!(!dense_float_tiles(
+                [48, 24, 1025, keys, 72],
+                LONG_TILE_BYTES
+            ));
+        }
+        for shape in [[48, 24, 1025, 127, 64], [48, 25, 1025, 130, 64]] {
+            assert!(!dense_float_tiles(shape, LONG_TILE_BYTES));
+        }
+        assert!(!dense_float_tiles(
+            [48, 24, 1025, 130, 64],
             LONG_TILE_BYTES - 1
         ));
     }

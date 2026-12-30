@@ -19297,6 +19297,7 @@ fn metal_coalesced_prefill_preserves_kv_heads_and_partial_stripes() -> anyhow::R
     check_coalesced_prefill(1, 257, 258, 64, 64)?;
     check_coalesced_prefill(1, 1186, 1186, 64, 64)?;
     check_coalesced_prefill(2, 319, 386, 72, 72)?;
+    check_coalesced_prefill(2, 1025, 130, 64, 64)?;
     check_coalesced_prefill(2, 1024, 1030, 72, 72)?;
     check_coalesced_prefill(3, 1024, 1030, 128, 128)?;
     Ok(())
