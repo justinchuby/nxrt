@@ -227,7 +227,10 @@ Use `import_token_pipeline` for packages without tokenizer assets.
 with a CLIP text encoder, conditional UNet, deterministic scheduler, decode-only
 VAE and RGB normalization. Unclipped DDIM and discrete Euler support both
 `epsilon` and `v_prediction`. The sampling graph folds velocity conversion
-into the state and prediction gains before the denoising loop. Skipped-PRK
+into the state and prediction gains before the denoising loop. DDIM with
+`v_prediction` supports `rescale_betas_zero_snr` including a pure-noise
+start with trailing spacing. Epsilon DDIM and Euler require positive
+signal and reject this rescaling. Skipped-PRK
 PNDM requires `epsilon`. SD and SDXL accept F16,
 BF16 and F32 checkpoints for the UNet and VAE. Scheduler state and
 normalized RGB stay in FP32. Boundary casts adapt activations to the
