@@ -460,3 +460,188 @@ fn selected_logits_preserve_every_append_across_segment_sizes() -> anyhow::Resul
     }
     Ok(())
 }
+
+fn decoder_workflow() -> Value {
+    let input = |name: &str, shape: Value| {
+        json!({
+            "contract":{"dtype":"int64","shape":shape},
+            "role":{"kind":"opaque"},
+            "source":{"kind":"application","name":name}
+        })
+    };
+    let slots = (0..LAYERS).map(|i| (format!("kv{i}"),json!({
+        "value_type":{"domain":"pkg.nxrt.state","name":"KVCache"},
+        "initializer":"required",
+        "bindings":{"decoder":{"input":format!("past.{i}"),"successor":format!("present.{i}")}}
+    }))).collect::<serde_json::Map<_,_>>();
+    json!({"schema_version":"v2","pipeline":{"workflow":{
+        "inputs":{
+            "ids":input("ids",json!(["batch","tokens"])),
+            "positions":input("positions",json!(["batch","tokens"])),
+            "rows":input("rows",json!(["batch","logits_rows"]))
+        },
+        "outputs":{"scores":{"contract":{"dtype":"float32","shape":["batch","logits_rows","vocab"]},"role":"tensor","stage":"pre_adapter"}},
+        "components":{"decoder":{"implementation":{"kind":"onnx","artifact":"decoder.onnx"}}},
+        "slot_groups":{"history":{"binding":{"slots":slots}}},
+        "steps":[
+            {"kind":"invoke","component":"decoder","inputs":{"input_ids":"ids","position_ids":"positions","rows":"rows"},"outputs":{"logits":"selected"}},
+            {"kind":"emit","value":"selected","output":"scores","mode":"replace"}
+        ]
+    }}})
+}
+
+#[test]
+fn moved_decoder_package_matches_explicit_segments() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        ProcessorAllocationScope,
+        managed::{ManagedLoadOptions, ManagedWorkflow},
+    };
+    use nxrt_model_io::{Value as Feed, WeightExport, write_model_package};
+    use nxrt_session::HostTensorAllocator;
+    let model = fixture();
+    let source = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let archive = target.path().join("decoder.nxrtpackage");
+    let tensors = hf_tensors(&model, !model.rotary_split_half, "F32");
+    write_checkpoint(source.path(), &config(), &tensors, true);
+    let imported = import_dense_with_history_checkpoint(
+        source.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        None,
+        DenseHistoryOptions {
+            logits_rows: LogitsRows::PerLane("rows"),
+            ..Default::default()
+        },
+    )?;
+    quality::assert_clean(&imported.graph);
+    let mut export = nxrt_loader::Model::new(&imported.graph).with_weights(&imported.weights);
+    export.metadata.metadata_props.push((
+        "nxrt.inference_metadata".into(),
+        decoder_workflow().to_string(),
+    ));
+    write_model_package(&archive, &export, WeightExport::External)?;
+    let bytes = fs::read(&archive)?;
+    let preview = nxrt_model_io::PackagePreview::from_tail(&bytes, bytes.len() as u64)?;
+    assert_eq!(preview.entries, 4); // one graph, one workflow, two shards
+    use nxrt_loader::PackageMembers;
+    let members = nxrt_loader::archive::Members::open(&archive)?;
+    assert!(members.contains("decoder.onnx")?);
+    assert!(members.contains("inference_metadata.json")?);
+    let mut originals = [
+        fs::read(source.path().join(SHARD_A))?,
+        fs::read(source.path().join(SHARD_B))?,
+    ];
+    let mut copies = [
+        members.read(Path::new("weights-0.bin"), bytes.len() as u64)?,
+        members.read(Path::new("weights-1.bin"), bytes.len() as u64)?,
+    ];
+    originals.sort();
+    copies.sort();
+    assert_eq!(copies, originals);
+    let owner = KvOwner::dense(16.try_into()?);
+    let mut raw = InvocationSession::new(
+        imported.graph,
+        imported.weights,
+        ExecutionProviderOrder::new(cpu_allocator()),
+        &[("past.0", owner.clone()), ("past.1", owner)],
+    )?;
+    let mut runs = vec![];
+    for batch in [1, 2] {
+        let mut past = empty_history(&raw, &model, batch)?;
+        let mut turns = vec![];
+        for (ids, rows) in [
+            (&[1, 3, 2][..], &[2][..]),
+            (&[4], &[0]),
+            (&[5, 6], &[]),
+            (&[2, 1, 3], &[2, 0]),
+            (&[1], &[0]),
+        ] {
+            let start = past[0].history()?.length as i64;
+            let positions = (start..start + ids.len() as i64).collect::<Vec<_>>();
+            let mut lane_rows = rows.repeat(batch);
+            let mut tokens = ids.repeat(batch);
+            if batch == 2 {
+                tokens[ids.len()..].reverse();
+                lane_rows[rows.len()..].reverse();
+            }
+            let positions = positions.repeat(batch);
+            let t = |x: &[i64]| Tensor::from_i64(&[batch, x.len() / batch], x);
+            let expected = raw.invoke(
+                &[
+                    ("input_ids", &t(&tokens)?),
+                    ("position_ids", &t(&positions)?),
+                    ("rows", &t(&lane_rows)?),
+                ],
+                &[("past.0", &past[0]), ("past.1", &past[1])],
+            )?;
+            for (i, slot) in past.iter_mut().enumerate() {
+                *slot = expected.state(&format!("present.{i}"))?.clone();
+            }
+            turns.push((tokens, positions, lane_rows, expected));
+        }
+        runs.push((batch, turns));
+    }
+    drop(raw);
+    source.close()?;
+    let options = ManagedLoadOptions {
+        resources: ExecutionProviderOrder::new(cpu_allocator()).into(),
+        scope: ProcessorAllocationScope::standalone(4 * 1024 * 1024),
+        allocator: HostTensorAllocator::standalone(),
+        owners: Default::default(),
+        capacity: 16.try_into()?,
+        limits: Default::default(),
+        mapping_admission: Some(Arc::new(Admission::default())),
+    };
+    let mut program = ManagedWorkflow::open_package(&archive, None, options)?;
+    assert!(program.start(&[]).is_err());
+    for (batch, turns) in runs {
+        let mut state = program.start(&[
+            ("kv0", program.empty_kv("kv0", batch.try_into()?)?),
+            ("kv1", program.empty_kv("kv1", batch.try_into()?)?),
+        ])?;
+        for (turn, (tokens, positions, rows, expected)) in turns.into_iter().enumerate() {
+            let feed =
+                |x: &[i64]| Feed::from_slice_i64(x, &[batch as i64, (x.len() / batch) as i64]);
+            let inputs = |selected: &[i64]| -> anyhow::Result<nxrt_engine::PipelineTensors> {
+                Ok([
+                    ("ids".into(), feed(&tokens)?),
+                    ("positions".into(), feed(&positions)?),
+                    ("rows".into(), feed(selected)?),
+                ]
+                .into())
+            };
+            if turn == 3 {
+                assert!(
+                    program
+                        .run_tensors(&mut state, inputs(&vec![3; batch])?)
+                        .is_err()
+                );
+                assert_eq!(state.turn(), 3);
+            }
+            let actual = program.run_tensors(&mut state, inputs(&rows)?)?;
+            let scores = expected.tensor("logits")?;
+            assert_eq!(
+                actual["scores"].shape(),
+                scores.shape.iter().map(|&x| x as i64).collect::<Vec<_>>()
+            );
+            near(
+                &actual["scores"].to_vec_f32()?,
+                &scores.to_vec_f32(),
+                "packaged logits",
+            );
+            for i in 0..LAYERS {
+                let slot = expected.state(&format!("present.{i}"))?;
+                for (a, b) in state
+                    .export_kv(&format!("kv{i}"))?
+                    .iter()
+                    .zip(slot.export()?)
+                {
+                    assert_eq!(a.shape, b.shape);
+                    near(&a.to_vec_f32(), &b.to_vec_f32(), "packaged history");
+                }
+            }
+        }
+    }
+    Ok(())
+}
