@@ -64,6 +64,9 @@ struct DiffusionArgs {
     /// Raise the audio sample limit per channel, including the denoiser alignment.
     #[arg(long, conflicts_with = "motion_dir")]
     max_audio_samples: Option<std::num::NonZeroUsize>,
+    /// Original ControlNetModel directory paired with an SD base.
+    #[arg(long,conflicts_with_all=["motion_dir","frames","max_audio_samples","edit_strength","t5_tokens"])]
+    controlnet_dir: Option<PathBuf>,
     /// Diffusers MotionAdapter or complete UNetMotionModel directory for an SD or SDXL base.
     #[arg(long, requires="frames", conflicts_with_all=["t5_tokens","batch"])]
     motion_dir: Option<PathBuf>,
@@ -386,7 +389,9 @@ impl DiffusionArgs {
             t5_tokens: self.t5_tokens,
             guidance_scale: self.guidance_scale,
         };
-        let model = if let Some(motion) = self.motion_dir {
+        let model = if let Some(control) = self.controlnet_dir {
+            onnx_diffusers_importer::import_controlnet(source, &control, mapping_budget(), options)?
+        } else if let Some(motion) = self.motion_dir {
             onnx_diffusers_importer::import_animatediff(
                 source,
                 &motion,

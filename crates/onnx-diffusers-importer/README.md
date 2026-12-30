@@ -344,6 +344,13 @@ when comparing implementations with different RNG algorithms.
 
 ## ControlNet
 
+Supply a precomputed RGB edge or depth map. The CLI does not run a detector.
+
+```sh
+nxrt import ./sd15 --controlnet-dir ./sd15-canny --package-dir ./controlled --steps 20 --guidance-scale 7.5
+nxrt generate ./controlled "a lake" --control-image ./edges.png --control-scale 1 --seed 42 --output lake.png
+```
+
 Use `import_controlnet` with a local Stable Diffusion base, a separate
 RGB ControlNetModel directory, and `NoiseInput::Supplied`. Both checkpoints
 must have matching encoder layouts and storage precision. This profile
@@ -363,6 +370,13 @@ the projected skip and middle residuals directly to the UNet in checkpoint
 precision. The regular decoder and any declared checker still run.
 
 ## Inpainting
+
+Use a grayscale mask with the same dimensions as the source. White selects
+the area to repaint. Repeat each image option in matching order for a batch.
+
+```sh
+nxrt generate ./inpaint "a sailboat" --source-image ./lake.png --mask-image ./mask.png --strength 0.8 --seed 42 --output boat.png
+```
 
 For a nine-channel `StableDiffusionInpaintPipeline` or
 `StableDiffusionXLInpaintPipeline`, pass a prompt, FP32 `source_image`
