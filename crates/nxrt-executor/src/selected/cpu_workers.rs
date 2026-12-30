@@ -2,11 +2,6 @@
 use super::*;
 
 impl Executor {
-    pub fn cpu_worker_parts(&self) -> Result<(Graph, Arc<WeightStore>)> {
-        self.validate_cpu_worker_ownership()?;
-        Ok((self.graph.clone(), Arc::clone(self.graph.weights())))
-    }
-
     pub fn validate_cpu_worker_ownership(&self) -> Result<()> {
         if self.ep.device_type() != DeviceType::Cpu {
             return Err(RuntimeError::UnsupportedCpuWorkerPlan {
@@ -18,39 +13,8 @@ impl Executor {
                 reason: "the loaded executor owns captured device graphs; capture ownership requires a separate worker implementation".into(),
             });
         }
-        validate_graph(&self.graph)?;
+        Self::validate_cpu_worker_source(&self.graph, self.graph.weights())?;
         for (&value, weight) in self.graph.initializers() {
-            if weight.dtype() == DataType::String
-                || !super::kernel_cache::is_immutable_initializer(&self.graph, value)
-            {
-                return Err(RuntimeError::UnsupportedCpuWorkerPlan {
-                    reason: format!(
-                        "initializer value#{} is string data or mutable state; only immutable numeric mapped weights are admitted",
-                        value.0
-                    ),
-                });
-            }
-            let WeightRef::External { .. } = weight else {
-                return Err(RuntimeError::UnsupportedCpuWorkerPlan {
-                    reason: format!(
-                        "initializer value#{} owns inline payload; graph cloning would copy weights without a second admission, so export external tensor data",
-                        value.0
-                    ),
-                });
-            };
-            if self
-                .graph
-                .weights()
-                .external_mmap_provenance(weight)
-                .is_none()
-            {
-                return Err(RuntimeError::UnsupportedCpuWorkerPlan {
-                    reason: format!(
-                        "initializer value#{} has no validated live external mapping",
-                        value.0
-                    ),
-                });
-            }
             let buffer =
                 self.buffers
                     .get(&value)
@@ -84,6 +48,41 @@ impl Executor {
                         value.0,
                         buffer.len(),
                         canonical.len()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the original graph as well as extracted regions. Extraction
+    /// may omit unused payloads or change which initializers are overridable.
+    pub fn validate_cpu_worker_source(graph: &Graph, weights: &WeightStore) -> Result<()> {
+        validate_graph(graph)?;
+        for (&value, weight) in graph.initializers() {
+            if weight.dtype() == DataType::String
+                || !super::kernel_cache::is_immutable_initializer(graph, value)
+            {
+                return Err(RuntimeError::UnsupportedCpuWorkerPlan {
+                    reason: format!(
+                        "initializer value#{} is string data or mutable state; only immutable numeric mapped weights are admitted",
+                        value.0
+                    ),
+                });
+            }
+            let WeightRef::External { .. } = weight else {
+                return Err(RuntimeError::UnsupportedCpuWorkerPlan {
+                    reason: format!(
+                        "initializer value#{} owns inline payload; graph cloning would copy weights without a second admission, so export external tensor data",
+                        value.0
+                    ),
+                });
+            };
+            if weights.external_mmap_provenance(weight).is_none() {
+                return Err(RuntimeError::UnsupportedCpuWorkerPlan {
+                    reason: format!(
+                        "initializer value#{} has no validated live external mapping",
+                        value.0
                     ),
                 });
             }
@@ -321,7 +320,7 @@ mod mapped_range_tests {
         for invalid in [wrong_region, copied_payload, short, long] {
             assert!(invalid.is_borrowed());
             let original = executor.buffers.insert(weight, invalid).unwrap();
-            let rejected = executor.cpu_worker_parts().map(|_| ());
+            let rejected = executor.validate_cpu_worker_ownership();
             let invalid = executor.buffers.insert(weight, original).unwrap();
             executor.ep.deallocate(invalid).unwrap();
             let error = rejected

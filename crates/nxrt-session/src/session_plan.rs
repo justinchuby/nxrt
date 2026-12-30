@@ -248,13 +248,6 @@ impl SessionPlan {
         self.into_selected(|| crate::executor::child_workspace_provider_error().into())
     }
 
-    pub(crate) fn require_selected(
-        &self,
-        error: impl FnOnce() -> SessionError,
-    ) -> Result<&Executor> {
-        self.single().ok_or_else(error)
-    }
-
     pub(crate) fn graph(&self) -> &nxrt_ir::Graph {
         self.routes
             .as_ref()
@@ -559,6 +552,16 @@ impl SessionPlan {
                 placement_summary: "No session graph is installed for this routed plan. Run with current feeds and bindings on its execution lane or execute eagerly".into(),
             }),
         }
+    }
+
+    // Routed recordings belong to DeviceLane, outside the session and
+    // its bound programs. Never infer a lane recording from a region.
+    pub(crate) fn captured_segment_count(&self) -> usize {
+        self.single().map_or(0, Executor::captured_segment_count)
+    }
+
+    pub(crate) fn capture_segmentation(&self) -> &[crate::CaptureDecline] {
+        self.single().map_or(&[], Executor::capture_segmentation)
     }
 
     pub(crate) fn check_device_capture_error(&self) -> Result<u32> {

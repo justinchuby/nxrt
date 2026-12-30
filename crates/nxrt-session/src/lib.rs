@@ -3398,6 +3398,35 @@ impl InferenceSession {
         true
     }
 
+    /// Measure each Native region on subsequent eager runs. Returns the
+    /// number of participating regions. Opaque Device calls are excluded.
+    /// Use a separate session for latency measurements.
+    pub fn enable_region_activation_memory_plans(&mut self) -> usize {
+        let regions = self.exec.native_regions_mut();
+        let count = regions.len();
+        for region in regions {
+            region.enable_activation_memory_plan();
+        }
+        count
+    }
+
+    /// Last local estimate per Native executor. A region without a measured
+    /// eager run returns None. Replay may retain an earlier measurement.
+    /// Peaks exclude inter-region storage and cannot be added to obtain a
+    /// whole-session peak.
+    pub fn region_activation_memory_plan_stats(
+        &self,
+    ) -> impl ExactSizeIterator<
+        Item = (
+            nxrt_ep_api::executor_artifacts::ExecutorInstanceId,
+            Option<ActivationMemoryPlanStats>,
+        ),
+    > + '_ {
+        self.exec
+            .native_regions()
+            .map(|region| (region.instance_id(), region.activation_memory_plan_stats()))
+    }
+
     /// Most recent activation-memory planner measurement. Mixed plans have
     /// independent region lifetimes and no whole-plan measurement.
     ///
@@ -3826,9 +3855,7 @@ impl InferenceSession {
     /// `1` for a whole-subgraph capture; `>= 2` when the CUDA EP claimed the
     /// subgraph but split it into segments around non-capturable seam nodes.
     pub fn captured_graph_segment_count(&self) -> usize {
-        self.exec
-            .single()
-            .map_or(0, |exec| exec.captured_segment_count())
+        self.exec.captured_segment_count()
     }
 
     /// Structured, transparent segment boundaries from the most recent capture:
@@ -3836,9 +3863,7 @@ impl InferenceSession {
     /// segments (with its structural seam kind and `CaptureSupport` decline reason).
     /// Empty for a whole-subgraph capture.
     pub fn capture_segmentation(&self) -> &[CaptureDecline] {
-        self.exec
-            .single()
-            .map_or(&[], |exec| exec.capture_segmentation())
+        self.exec.capture_segmentation()
     }
 
     /// Read (without clearing) any latching device capture-safety error recorded
