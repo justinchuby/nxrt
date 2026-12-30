@@ -498,6 +498,7 @@ record what each wave landed and are not a statement about today.
   `pkg.nxrt._private::BlockQuantizedShortConv`,
   `pkg.nxrt._private::BlockQuantizedSwiGLU`,
   `pkg.nxrt._private::PackedMatMul`,
+  `pkg.nxrt._private::RoundedPackedMatMul` (CPU packed projection with explicit intermediate rounding),
   `pkg.nxrt._private::TransposedHalfMatMul`,
   `pkg.nxrt._private::PackedGroupedSwiGLU`,
   `pkg.nxrt._private::PackedExpertMlp`,

@@ -56,3 +56,7 @@ mlx_sdk(name = "mlx_sdk")
 manifest_dirs = use_repo_rule("//bazel:local.bzl", "manifest_dirs")
 
 manifest_dirs(name = "manifest_dirs")
+
+python_embed = use_repo_rule("//bazel:local.bzl", "python_embed")
+
+python_embed(name = "python_embed")

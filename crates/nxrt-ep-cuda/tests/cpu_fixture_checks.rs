@@ -24,7 +24,7 @@ fn deform_conv_cpu_matches_fixtures() {
         let out = common::run_cpu(
             "DeformConv",
             "",
-            c.opset,
+            nxrt_ir::TARGET_ONNX_OPSET,
             &c.inputs,
             std::slice::from_ref(&c.output),
             &c.attrs,
@@ -75,7 +75,14 @@ fn standard_attention_opset25_windows_cpu() {
                 absent: input.absent,
             })
             .collect::<Vec<_>>();
-        common::run_cpu("Attention", "", 25, &inputs, outputs, attrs)
+        common::run_cpu(
+            "Attention",
+            "",
+            nxrt_ir::TARGET_ONNX_OPSET,
+            &inputs,
+            outputs,
+            attrs,
+        )
     });
 }
 
@@ -89,7 +96,10 @@ mod mean_variance_normalization;
 fn mean_variance_normalization_cpu_goldens_and_claims() {
     use nxrt_ep_cpu::CpuExecutionProvider;
 
-    mean_variance_normalization::claims(&CpuExecutionProvider::new().unwrap());
+    mean_variance_normalization::claims(
+        &CpuExecutionProvider::new().unwrap(),
+        nxrt_ir::TARGET_ONNX_OPSET,
+    );
     mean_variance_normalization::goldens(None);
 }
 
@@ -146,7 +156,7 @@ fn cpu_dilated_averagepool_matches_expected_vectors() {
         ep.get_kernel(
             node,
             std::slice::from_ref(&input_shape),
-            graph.opset_imports()[""],
+            nxrt_ir::TARGET_ONNX_OPSET,
         )
         .unwrap()
         .execute(&[input], &mut [output])

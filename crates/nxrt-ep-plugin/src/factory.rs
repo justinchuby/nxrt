@@ -1784,7 +1784,9 @@ mod tests {
         native.initialize(&EpConfig::default()).unwrap();
         let native_claims = ort_view.query_capabilities(&native).unwrap();
         assert_eq!(native_claims.len(), 1);
-        assert_eq!(native_claims[0].node_ids, nodes);
+        // Direct native admission requires the target revision. The hosted
+        // factory below claims the two legacy revisions instead.
+        assert_eq!(native_claims[0].node_ids, [nodes[1]]);
 
         let mut factory = build_factory(
             CString::new("linear_attention_scope_test").unwrap(),
@@ -1833,7 +1835,7 @@ mod tests {
         };
         let mut factory = build_factory(
             CString::new("test_rnn_factory").unwrap(),
-            Box::new(|| Box::new(CpuExecutionProvider::new().unwrap())),
+            Box::new(|| Box::new(CpuExecutionProvider::for_ort_plugin().unwrap())),
         );
         factory.kernel_registry_entries = vec![
             entry("", "RNN", 14),
@@ -1853,7 +1855,7 @@ mod tests {
             [("example", "RNN", 1), ("", "Identity", 19)]
         );
 
-        let ep = CpuExecutionProvider::new().unwrap();
+        let ep = CpuExecutionProvider::for_ort_plugin().unwrap();
         for revision in [14, 22] {
             let mut graph = Graph::new();
             graph.set_opset_import(String::new(), revision as u64);
@@ -1956,7 +1958,7 @@ mod tests {
 
         let mut factory = build_factory(
             CString::new("scope_test").unwrap(),
-            Box::new(|| Box::new(CpuExecutionProvider::new().unwrap())),
+            Box::new(|| Box::new(CpuExecutionProvider::for_ort_plugin().unwrap())),
         );
         factory.kernel_registry_entries = [
             ("", "ReverseSequence", 10),
@@ -1986,7 +1988,7 @@ mod tests {
             [("", "Identity"), ("example", "ReverseSequence")],
         );
 
-        let mut ep = CpuExecutionProvider::new().unwrap();
+        let mut ep = CpuExecutionProvider::for_ort_plugin().unwrap();
         ep.initialize(&EpConfig::default()).unwrap();
         for opset in [10, 28] {
             let mut graph = Graph::new();

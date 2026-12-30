@@ -5115,7 +5115,7 @@ mod tests {
         use nxrt_ep_cpu::CpuExecutionProvider;
         use nxrt_ir::{Graph, GraphView, GraphViewCache, Node, NodeId, static_shape};
 
-        let mut provider = CpuExecutionProvider::new().unwrap();
+        let mut provider = CpuExecutionProvider::for_ort_plugin().unwrap();
         provider
             .initialize(&nxrt_ep_api::EpConfig::default())
             .unwrap();
@@ -5268,13 +5268,13 @@ mod tests {
             graph.insert_node(bitshift(vec![Some(converted), Some(unsigned_count)], y));
         let cache = GraphViewCache::build(&graph).unwrap();
         let view = GraphView::new(&graph, &cache);
-        let ep = CpuExecutionProvider::new().unwrap();
+        let ep = CpuExecutionProvider::for_ort_plugin().unwrap();
         let ort = OrtGraphView::new(&view);
 
-        let native_claims = ort.query_capabilities_filtered(&ep, |_, _| true).unwrap();
-        assert_eq!(native_claims.len(), 1);
+        let unfiltered_claims = ort.query_capabilities_filtered(&ep, |_, _| true).unwrap();
+        assert_eq!(unfiltered_claims.len(), 1);
         assert_eq!(
-            native_claims[0].node_ids.as_slice(),
+            unfiltered_claims[0].node_ids.as_slice(),
             &[signed_id, cast_id, unsigned_id]
         );
         let plugin_claims =
@@ -5290,7 +5290,7 @@ mod tests {
                 .iter()
                 .all(|&id| node_passes_dtype_filter(graph.node(id), &graph, &entries))
         };
-        assert!(!passes_final_filter(&native_claims[0]));
+        assert!(!passes_final_filter(&unfiltered_claims[0]));
         assert!(passes_final_filter(&plugin_claims[0]));
         // Compile uses this same check before looking up the native factory.
         assert!(!plugin_bitshift_is_admissible(
@@ -5330,7 +5330,7 @@ mod tests {
             input_dtype_constraints: input_dtype_constraints_for_op("CastLike", ""),
             output_dtype_constraints: output_dtype_constraints_for_op("CastLike", ""),
         }];
-        let provider = CpuExecutionProvider::new().unwrap();
+        let provider = CpuExecutionProvider::for_ort_plugin().unwrap();
         let shapes = [static_shape([2]), static_shape([1])];
         for (opset, fp8) in [(19, DataType::Float8E4M3FN), (24, DataType::Float8E8M0)] {
             for (source, target, allowed) in [
@@ -5345,7 +5345,7 @@ mod tests {
                     provider
                         .supports_op(node, opset, &shapes, &dtypes, &[])
                         .is_supported(),
-                    "native CastLike-{opset} must accept {source:?} -> {target:?}"
+                    "unfiltered CastLike-{opset} must accept {source:?} -> {target:?}"
                 );
                 assert_eq!(
                     super::node_passes_dtype_filter(node, &graph, &entries),

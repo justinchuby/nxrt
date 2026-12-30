@@ -341,6 +341,15 @@ def crate_tests(name, spec, library):
         )
 
     def declare(target, tags, target_compatible_with = [], **attrs):
+        if target in ["nxrt-python-test", "onnx-std-python-test"]:
+            # Only test executables embed CPython. Extension modules retain
+            # their normal Python-hosted symbol resolution.
+            libs = {
+                ":macos": "@python_embed//:libpython.dylib",
+                ":linux": "@python_embed//:libpython.so",
+            }
+            attrs["compile_data"] += select({k: [v] for k, v in libs.items()} | {"//conditions:default": []})
+            attrs["rustc_flags"] = select({k: ["-Clink-arg=$(execpath {})".format(v)] for k, v in libs.items()} | {"//conditions:default": []})
         rust_test(name = "_" + target, tags = [t for t in tags if t != "manual"] + ["manual"], target_compatible_with = target_compatible_with, **attrs)
         cargo_test(
             name = target,

@@ -18,7 +18,7 @@ use nxrt_ir::{Attribute, DataType};
 #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires a CUDA device")]
 fn mean_variance_normalization_cuda_goldens_and_parity() {
     let ep = require_cuda();
-    claims(&ep);
+    claims(&ep, u64::MAX);
     goldens(Some(&ep));
 }
 
