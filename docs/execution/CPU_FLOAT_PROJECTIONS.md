@@ -5,8 +5,10 @@ CPU `MatMul`, `Gemm`, `com.microsoft::FusedMatMulBias` and
 F64. They read original tensor storage through its actual shape, strides and
 byte offset, accumulate in F64, and convert only when storing the declared
 output. Ordinary F32 and half-precision backend dispatch remains unchanged.
-The F64 implementation is portable scalar code; this is a correctness contract,
-not a claim of optimized F64 throughput.
+The CPU kernel resolves batch broadcasting once per matrix. It accumulates
+eight adjacent columns together, or eight rows for single-column output.
+It reads contiguous F64 panels directly.
+Strided, mixed-type and partial panels retain the same K accumulation order.
 
 The shape and attribute contracts remain those of
 [ONNX MatMul](https://onnx.ai/onnx/operators/onnx__MatMul.html) and
