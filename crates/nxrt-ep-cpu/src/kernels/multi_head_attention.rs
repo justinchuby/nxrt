@@ -166,9 +166,9 @@ const MIN_PARALLEL_TRANSPOSE_ELEMENTS: usize = 64 * 1024;
 ///
 /// The innermost `dim` run is contiguous in **both** layouts, so each `(b, s,
 /// h)` triple is one `copy_from_slice` rather than `dim` strided element moves.
-/// Destination `(b, h)` planes are disjoint, so the outer loop fans out across
-/// the shared Rayon pool once the buffer is large enough to pay for it — ORT
-/// parallelizes the same transform inside `MaybeTransposeToBNSHAndAddBias`.
+/// Destination `(b, h)` planes are disjoint, so the outer loop fans out
+/// through [`crate::fan_out`] once the buffer is large enough to pay for it —
+/// ORT parallelizes the same transform inside `MaybeTransposeToBNSHAndAddBias`.
 fn transpose_bsnh_to_bnsh(
     src: &[f32],
     dst: &mut [f32],
@@ -202,10 +202,7 @@ fn transpose_bsnh_to_bnsh(
     };
 
     if dst.len() >= MIN_PARALLEL_TRANSPOSE_ELEMENTS {
-        use rayon::prelude::*;
-        dst.par_chunks_mut(plane).enumerate().for_each(|(bh, out)| {
-            fill(bh, out);
-        });
+        crate::fan_out::chunks_mut(dst, plane, 1, fill);
     } else {
         for (bh, out) in dst.chunks_mut(plane).enumerate() {
             fill(bh, out);
@@ -242,12 +239,7 @@ fn transpose_bnsh_to_bsnh(
     };
 
     if dst.len() >= MIN_PARALLEL_TRANSPOSE_ELEMENTS {
-        use rayon::prelude::*;
-        dst.par_chunks_mut(hidden)
-            .enumerate()
-            .for_each(|(bs, row)| {
-                fill(bs, row);
-            });
+        crate::fan_out::chunks_mut(dst, hidden, 1, fill);
     } else {
         for (bs, row) in dst.chunks_mut(hidden).enumerate() {
             fill(bs, row);
@@ -393,10 +385,7 @@ fn concat_cache(past: Option<&Bnsh>, cur: &Bnsh, name: &str) -> Result<Bnsh> {
     };
 
     if data.len() >= MIN_PARALLEL_TRANSPOSE_ELEMENTS {
-        use rayon::prelude::*;
-        data.par_chunks_mut(plane)
-            .enumerate()
-            .for_each(|(bh, out)| fill(bh, out));
+        crate::fan_out::chunks_mut(&mut data, plane, 1, fill);
     } else {
         for (bh, out) in data.chunks_mut(plane).enumerate() {
             fill(bh, out);
@@ -906,7 +895,7 @@ mod tests {
     #[test]
     fn qkv_transpose_is_bit_identical_on_both_sides_of_the_parallel_threshold() {
         // Deliberately straddles MIN_PARALLEL_TRANSPOSE_ELEMENTS so the serial
-        // and Rayon arms are both exercised, including a decode-shaped case and
+        // and parallel arms are both exercised, including a decode-shaped case and
         // a ragged head_size that is not a multiple of any vector width.
         let cases = [
             (1usize, 1usize, 4usize, 8usize),
@@ -966,5 +955,60 @@ mod tests {
         transpose_bnsh_to_bsnh(&[], &mut dst, 2, 4, 0, 8);
         transpose_bnsh_to_bsnh(&[], &mut dst, 2, 0, 4, 8);
         assert!(dst.is_empty());
+    }
+
+    #[test]
+    fn concat_cache_matches_the_index_oracle_on_both_fan_out_routes() {
+        let explicit = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        // The second case crosses MIN_PARALLEL_TRANSPOSE_ELEMENTS with a ragged
+        // past length, so planes do not align with any task split.
+        let cases = [(1usize, 2usize, 3usize, 1usize, 8usize), (2, 4, 255, 1, 64)];
+        for (ci, &(batch, heads, past_seq, cur_seq, dim)) in cases.iter().enumerate() {
+            let total = past_seq + cur_seq;
+            assert_eq!(
+                batch * heads * total * dim >= MIN_PARALLEL_TRANSPOSE_ELEMENTS,
+                ci == 1,
+                "case {ci} landed on the wrong side of the parallel gate"
+            );
+            let bnsh = |seq: usize, seed: u64| Bnsh {
+                data: (0..batch * heads * seq * dim)
+                    .map(|i| mixed_scale_value(i, seed))
+                    .collect(),
+                batch,
+                heads,
+                seq,
+                dim,
+            };
+            let past = bnsh(past_seq, 0x00E5_0000 + ci as u64);
+            let cur = bnsh(cur_seq, 0x00E5_9000 + ci as u64);
+            let mut expected = vec![f32::NAN; batch * heads * total * dim];
+            for bh in 0..batch * heads {
+                for s in 0..total {
+                    for d in 0..dim {
+                        expected[(bh * total + s) * dim + d] = if s < past_seq {
+                            past.data[(bh * past_seq + s) * dim + d]
+                        } else {
+                            cur.data[(bh * cur_seq + s - past_seq) * dim + d]
+                        };
+                    }
+                }
+            }
+            for in_explicit_pool in [false, true] {
+                let run = || concat_cache(Some(&past), &cur, "key").unwrap();
+                let got = if in_explicit_pool {
+                    explicit.install(run)
+                } else {
+                    run()
+                };
+                assert_eq!(got.seq, total);
+                assert_eq!(
+                    got.data, expected,
+                    "case {ci} in_explicit_pool={in_explicit_pool}"
+                );
+            }
+        }
     }
 }

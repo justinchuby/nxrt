@@ -3671,6 +3671,9 @@ where
 /// * The `numa-split` and flat decode scopes install the forward onto a bounded
 ///   Rayon pool, so `par_chunks_mut` already runs on that pool (no global-pool
 ///   contention); they keep the existing behaviour.
+/// * Outside every decode scope -- a plain session, or an ORT plugin compute
+///   call -- rows go to the CPU task runtime, which borrows ORT's pool inside a
+///   plugin rather than starting global Rayon beside it.
 ///
 /// Each row is independent, so sharding it across workers reproduces the
 /// single-threaded result bit-for-bit. Generality: the routing keys off which
@@ -3688,14 +3691,18 @@ pub fn decode_parallel_output_row_blocks<F>(
         return;
     }
     // numa-split and flat decode scopes run the forward on a bounded Rayon pool,
-    // so this `par_chunks_mut` uses that pool rather than the global one.
+    // so an explicit-pool caller stays on that pool. Every other caller -- the
+    // plain session and ORT plugin compute calls -- uses the task runtime rather
+    // than waking global Rayon beside it.
     //
-    // `for_each_init` rather than `for_each` so the trace span is opened once
-    // per Rayon job — that is, once per worker per contiguous slice of rows —
-    // instead of once per row. A row is far too small to carry a span.
-    result.par_chunks_mut(row_len).enumerate().for_each_init(
+    // The span is opened once per task instead of once per row. A row is far
+    // too small to carry a span.
+    crate::fan_out::chunks_mut_init(
+        result,
+        row_len,
+        1,
         || crate::trace::worker_span("MatMulNBits.decode_rows"),
-        |_span, (row_index, row)| compute(row_index, row),
+        |_span, row_index, row| compute(row_index, row),
     );
 }
 
@@ -3719,9 +3726,9 @@ where
         spmd.dispatch_index_tasks(num_tasks, &compute);
         return;
     }
-    // numa-split and flat decode scopes run the forward on a bounded Rayon pool,
-    // so this parallel iterator uses that pool rather than the global one.
-    (0..num_tasks).into_par_iter().for_each(compute);
+    // numa-split and flat decode scopes keep their bounded Rayon pool; other
+    // callers use the task runtime. See `decode_parallel_output_row_blocks`.
+    crate::fan_out::index_tasks(num_tasks, compute);
 }
 
 /// Effective number of decode workers on the active decode scope.
