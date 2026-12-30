@@ -12502,7 +12502,10 @@ MAIN_FUNCTION($0) {{
                     r#"
   float4 v = args.src.Read(x, y, s, b);
   float4 k = ucl::Init<float4>(0.7978845608f) * (v + ucl::Init<float4>(0.044715f) * v * v * v);
-  float4 res = select(ucl::Init<float4>(0.5f) * v * (ucl::Init<float4>(1.0f) + tanh(k)), ucl::Init<float4>(0.0f), isinf(v) && (v < ucl::Init<float4>(0.0f)));
+  // Metal fast tanh can overflow for finite cubic arguments. At |k| >= 10
+  // tanh already rounds to +/-1 in float32. Keep the original multiplier.
+  float4 gate = select(tanh(k), copysign(ucl::Init<float4>(1.0f), k), fabs(k) >= ucl::Init<float4>(10.0f));
+  float4 res = select(ucl::Init<float4>(0.5f) * v * (ucl::Init<float4>(1.0f) + gate), ucl::Init<float4>(0.0f), isinf(v) && (v < ucl::Init<float4>(0.0f)));
 
 "#
                 }
@@ -20589,8 +20592,8 @@ fn metal_channels_last_filter_matches_reference() -> anyhow::Result<()> {
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_native_glu_matches_ordered_gate_and_up() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, static_shape};
-    let gate = [-3.0_f32, -0.7, 0., 0.2, 2.];
-    let up = [1.5_f32, -2., 1., -1., 3.];
+    let gate = [-3.0_f32, -0.7, 0., 0.2, 2., -11.8, 11.8, -100., 100.];
+    let up = [1.5_f32, -2., 1., -1., 3., -2., 2., 1., -1.];
     for (kind, attr) in [
         ("SwiGLU", Some(("alpha", Attribute::Float(1.702)))),
         (
@@ -20598,30 +20601,53 @@ fn metal_native_glu_matches_ordered_gate_and_up() -> anyhow::Result<()> {
             Some(("approximate", Attribute::String(b"tanh".to_vec()))),
         ),
         ("GeGLU", None),
+        (
+            "Gelu",
+            Some(("approximate", Attribute::String(b"tanh".to_vec()))),
+        ),
     ] {
         let mut g = Graph::new();
         g.set_opset_import("", 29);
-        let [a, b, y] =
-            std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([1, 5])));
-        g.set_inputs(vec![a, b]);
+        let [a, b, y] = std::array::from_fn(|_| {
+            g.create_value(DataType::Float32, static_shape([1, gate.len()]))
+        });
+        let unary = kind == "Gelu";
+        let inputs = if unary { vec![a] } else { vec![a, b] };
+        g.set_inputs(inputs.clone());
         g.set_outputs(vec![y]);
-        let mut n = Node::new(NodeId(0), kind, vec![Some(a), Some(b)], vec![y]);
+        let mut n = Node::new(
+            NodeId(0),
+            kind,
+            inputs.into_iter().map(Some).collect(),
+            vec![y],
+        );
         let tanh = attr.is_some();
         if let Some((key, value)) = attr {
             n.attributes.insert(key.into(), value);
         }
         g.insert_node(n);
-        let actual = run_static_metal(&g, &[&gate, &up])?;
+        let data: [&[f32]; 2] = [&gate, &up];
+        let actual = run_static_metal(&g, &data[..g.inputs().len()])?;
         for (i, &x) in gate.iter().enumerate() {
             let activated = if kind == "SwiGLU" {
                 x / (1. + (-1.702 * x).exp())
             } else if tanh {
                 0.5 * x * (1. + (0.7978846 * (x + 0.044715 * x * x * x)).tanh())
             } else {
-                [-0.004049694, -0.16937456, 0., 0.11585194, 1.9544997][i]
+                [
+                    -0.004049694,
+                    -0.16937456,
+                    0.,
+                    0.11585194,
+                    1.9544997,
+                    0.,
+                    11.8,
+                    0.,
+                    100.,
+                ][i]
             };
             assert!(
-                (actual[i] - activated * up[i]).abs() < 2e-5,
+                (actual[i] - activated * if unary { 1. } else { up[i] }).abs() < 2e-5,
                 "{kind} at {i}: {}",
                 actual[i]
             );

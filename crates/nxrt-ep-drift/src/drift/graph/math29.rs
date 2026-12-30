@@ -365,7 +365,7 @@ fn expression(op: Math, carry: &str, up: &str) -> String {
         ),
         Math::GeGlu { tanh } => {
             let gate = if tanh {
-                "float gate = tanh(0.7978845608f * (v + 0.044715f * v * v * v));"
+                "float k = 0.7978845608f * (v + 0.044715f * v * v * v); float gate = fabs(k) >= 10.0f ? copysign(1.0f, k) : tanh(k);"
             } else {
                 r#"float z = fabs(v) * 0.7071067812f;
       float t = 1.0f / (1.0f + 0.3275911f * z);
@@ -874,6 +874,8 @@ mod tests {
                 }
             };
             let data = [-0.5, -0.25, 0., 0.25, 1.].map(bits).repeat(9);
+            let mut tails = data.clone();
+            tails[..4].copy_from_slice(&[-100., -11.8, 11.8, 100.].map(bits));
             let up = [2., -1., 1.5, 0.5, -2.].map(bits).repeat(9);
             for name in [
                 "Softplus",
@@ -886,6 +888,7 @@ mod tests {
                 "tanh",
             ] {
                 let mut g = graph(if name == "tanh" { "GeGLU" } else { name }, dt, None);
+                let data = if name == "tanh" { &tails } else { &data };
                 let mut inputs = vec![data.as_slice()];
                 if g.inputs().len() == 2 {
                     inputs.push(&up);
@@ -979,7 +982,7 @@ mod tests {
                         .map(|i| bits(if i % 6 == 0 { 1. } else { 0. }))
                         .collect();
                     assert_eq!(
-                        run_typed_metal(&chain, &[&data, &eye, &up], dt, bits(f32::NAN))?,
+                        run_typed_metal(&chain, &[data, &eye, &up], dt, bits(f32::NAN))?,
                         out
                     );
                 }
