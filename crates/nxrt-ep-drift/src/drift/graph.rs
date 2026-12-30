@@ -12304,6 +12304,9 @@ MAIN_FUNCTION($0) {{
                     r#"
   float4 v = args.src.Read(x, y, s, b);
   float4 k = ucl::Init<float4>(0.7978845608f) * (v + ucl::Init<float4>(0.044715f) * v * v * v);
+  // Metal fast tanh can overflow for large positive arguments. At
+  // +/-10 the FP32 gate has rounded to +/-1. Keep v unbounded.
+  k = clamp(k, ucl::Init<float4>(-10.0f), ucl::Init<float4>(10.0f));
   float4 res = select(ucl::Init<float4>(0.5f) * v * (ucl::Init<float4>(1.0f) + tanh(k)), ucl::Init<float4>(0.0f), isinf(v) && (v < ucl::Init<float4>(0.0f)));
 
 "#
@@ -20382,6 +20385,51 @@ fn metal_channels_last_filter_matches_reference() -> anyhow::Result<()> {
             assert_eq!(
                 a, e,
                 "transposed={transposed} batch={batch} oc={oc} index={i}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_gelu_tanh_saturates_without_overflow() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    let data = [-100., -14., -10.2, -3., 0., 1., 3., 10., 10.2, 14., 100.];
+    let up = [-2.; 11];
+    for kind in ["Gelu", "GeGLU"] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let mut inputs = vec![&data[..]];
+        if kind == "GeGLU" {
+            inputs.push(&up[..]);
+        }
+        let ids: Vec<_> = inputs
+            .iter()
+            .map(|_| g.create_value(DataType::Float32, static_shape([1, 11])))
+            .collect();
+        let y = g.create_value(DataType::Float32, static_shape([1, 11]));
+        let mut node = Node::new(
+            NodeId(0),
+            kind,
+            ids.iter().copied().map(Some).collect(),
+            vec![y],
+        );
+        node.attributes
+            .insert("approximate".into(), Attribute::String(b"tanh".to_vec()));
+        g.set_inputs(ids);
+        g.set_outputs(vec![y]);
+        g.insert_node(node);
+        let actual = run_static_metal(&g, &inputs)?;
+        assert_eq!(actual.len(), data.len());
+        for (&x, y) in data.iter().zip(actual) {
+            let expected = 0.5
+                * x
+                * (1. + (0.7978846 * (x + 0.044715 * x.powi(3))).tanh())
+                * if kind == "GeGLU" { -2. } else { 1. };
+            assert!(
+                (y - expected).abs() < 2e-5,
+                "{kind}({x}) = {y}, expected {expected}"
             );
         }
     }
