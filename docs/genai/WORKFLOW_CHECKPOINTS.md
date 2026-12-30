@@ -321,6 +321,13 @@ I/O buffers and allocator overhead. Keep the process memory limits in
 place. `max_bytes` still limits the checkpoint size. The new limit defaults
 to `None` and leaves allocation decisions to the existing memory governor.
 
+With a cap, both file and pinned restores check the aggregate first and
+recheck each KV import against its part of the forecast. If a later slot
+needs more backing or scratch, the private copies are released. Retry
+from the original point. For a handoff or a fork of a saved workflow turn,
+use [`with_host_peak_limit`](../STATEFUL_INFERENCE.md#move-state-with-a-host-memory-limit)
+to include the copied tensor carries and outputs as well.
+
 Run the file, [mixed state](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
 and [worker reload](../../crates/nxrt-serving/src/driver/tests/admission_tests/reload.rs)
 tests. They check refusal one byte below the limit and success at the limit.
@@ -330,6 +337,7 @@ bazelisk test //:nxrt-engine-test-state_kv_pages //:nxrt-serving-test \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=managed_session_file_rebinds --test_arg=restore_budget_covers \
   --test_arg=shared_slot_transfer_binds --test_arg=pinned_history_survives \
+  --test_arg=pinned_restore_rechecks_receiver_after_source_exit \
   --test_output=all --nocache_test_results
 ```
 
@@ -363,6 +371,14 @@ For a reload, keep the same package and a shared
 [`MemoryAuthorityProvider`](../../crates/nxrt-engine/tests/common/host_authority.rs)
 that returns the same process memory manager and Host/Disk authorities.
 Matching numeric limits alone do not establish that relationship.
+
+If reload reports `another memory authority`, reconnect the original
+provider before retrying. If the destination's storage needs grew, keep
+the pin and choose a receiver within its limit. The
+[reload test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+closes the source, rejects a foreign authority, then refuses a cost
+increase on a funded peer. Retrying the same pin once capacity fits
+produces the same tokens as uninterrupted execution.
 
 Suppose the workflow has two KV slots, `left` and `right`, and a carried
 tensor. Keep `left` in place and let the new worker allocate `right`.

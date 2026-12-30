@@ -248,21 +248,37 @@ struct SlotTransfer<'a> {
 
 impl SlotTransfer<'_> {
     fn host_footprint(&self) -> Result<HostTransferFootprint> {
-        self.total_footprint(self.migrations.iter().map(|(id, migration)| {
-            let cost = migration
-                .host_footprint()
-                .with_context(|| format!("cannot price destination slot {id:?}"))?;
-            Ok((u64::try_from(migration.payload_bytes())?, cost))
-        }))
+        Self::total_footprint(
+            self.host_copy_bytes,
+            self.migrations.iter().map(|(id, migration)| {
+                let cost = migration
+                    .host_footprint()
+                    .with_context(|| format!("cannot price destination slot {id:?}"))?;
+                Ok((u64::try_from(migration.payload_bytes())?, cost))
+            }),
+        )
+    }
+
+    // Bind each component of the same forecast we check in aggregate.
+    // Earlier slots can change the receiver's costs during serial staging.
+    fn bind_host_footprint(&mut self) -> Result<HostTransferFootprint> {
+        Self::total_footprint(
+            self.host_copy_bytes,
+            self.migrations.iter_mut().map(|(id, migration)| {
+                let cost = migration
+                    .bind_host_footprint()
+                    .with_context(|| format!("cannot price destination slot {id:?}"))?;
+                Ok((u64::try_from(migration.payload_bytes())?, cost))
+            }),
+        )
     }
 
     // Replace logical slot bytes with receiving costs. The remainder is
     // tensor carries and retained outputs, copied once across scopes.
     fn total_footprint(
-        &self,
+        mut tensors: u64,
         costs: impl Iterator<Item = Result<(u64, HostTransferFootprint)>>,
     ) -> Result<HostTransferFootprint> {
-        let mut tensors = self.host_copy_bytes;
         let mut total = HostTransferFootprint::default();
         for cost in costs {
             let (bytes, host) = cost?;
@@ -401,9 +417,9 @@ impl SlotTransfer<'_> {
     }
 
     // plan_slots has already bounded logical copies by quote.copy_bytes.
-    fn check_quote(&self, offer: QuotedTransfer, slots: &StateSlots) -> Result<()> {
+    fn check_quote(&mut self, offer: QuotedTransfer, slots: &StateSlots) -> Result<()> {
         let quote = offer.quote;
-        let cost = self.host_footprint()?;
+        let cost = self.bind_host_footprint()?;
         ensure!(
             cost.retained_bytes <= quote.retained_bytes,
             "destination storage exceeds the quoted {} bytes, replan the workflow move",
@@ -494,6 +510,18 @@ impl<Source: Deref<Target = ManagedWorkflowState>> WorkflowHandoff<'_, Source> {
     /// supply a bound. Explicit installation does not require a forecast.
     pub fn host_footprint(&self) -> Result<HostTransferFootprint> {
         self.slot_plan.host_footprint()
+    }
+
+    /// Bound additional Host payload during installation. Include destination
+    /// storage and peak transfer scratch. This does not reserve memory.
+    pub fn with_host_peak_limit(mut self, bytes: u64) -> Result<Self> {
+        let cost = self.slot_plan.bind_host_footprint()?;
+        ensure!(
+            cost.peak_bytes() <= u128::from(bytes),
+            "workflow transfer needs {} peak Host bytes, limit {bytes}, share owners or choose a smaller destination",
+            cost.peak_bytes()
+        );
+        Ok(self)
     }
 
     /// Peak provisional Host KV tensor payload. Slots stage serially, so
@@ -1640,9 +1668,9 @@ impl ManagedBackend {
         pinned_bytes: u64,
         limits: crate::WorkflowStateFileLimits,
     ) -> Result<Arc<StateSlots>> {
-        let plan = self.plan_pinned_slots(frame, pinned_bytes)?;
+        let mut plan = self.plan_pinned_slots(frame, pinned_bytes)?;
         if limits.max_restore_slot_host_bytes.is_some() {
-            limits.check_slot_restore(plan.host_footprint()?)?;
+            limits.check_slot_restore(plan.bind_host_footprint()?)?;
         }
         plan.stage(&self.program, frame)
     }
@@ -1699,12 +1727,15 @@ impl ManagedBackend {
         let mut groups =
             Vec::with_capacity(runtime.resolved_state_plan().opaque_slots().groups().len());
         let mut priced = 0;
-        let cost = plan.total_footprint(plan.group_estimates(runtime, slots).map(|entry| {
-            let (name, group) = entry?;
-            priced += group.transfer.migrated_slots;
-            groups.push((name.to_owned(), group));
-            Ok((group.transfer.host_copy_bytes, group.host))
-        }))?;
+        let cost = SlotTransfer::total_footprint(
+            plan.host_copy_bytes,
+            plan.group_estimates(runtime, slots).map(|entry| {
+                let (name, group) = entry?;
+                priced += group.transfer.migrated_slots;
+                groups.push((name.to_owned(), group));
+                Ok((group.transfer.host_copy_bytes, group.host))
+            }),
+        )?;
         ensure!(
             priced == plan.migrations.len(),
             "source groups cover {priced} of {} migrations, check the package slot contracts",
@@ -1741,7 +1772,7 @@ impl ManagedBackend {
             HandoffLimit::Logical(bytes) => *bytes,
             HandoffLimit::Quoted(offer) => offer.quote.copy_bytes,
         };
-        let plan =
+        let mut plan =
             self.program
                 .plan_slots(runtime, session, slots, Transfer::Resume(max_host_bytes))?;
         if let HandoffLimit::Quoted(offer) = limit {

@@ -300,7 +300,6 @@ fn placement_rechecks_live_append_cost_when_a_sibling_moves() -> anyhow::Result<
 
 #[test]
 fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
-    use std::sync::atomic::AtomicBool;
     let dir = tempfile::tempdir()?;
     let archive = dir.path().join("quote.nxrtpackage");
     pack_resumable(tempfile::tempdir()?.path(), &archive)?;
@@ -308,13 +307,7 @@ fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
         &archive,
         KvOwner::with_store(16.try_into()?, Arc::new(pool(8)?)),
     )?;
-    let store = Arc::new(ChangingStore {
-        pool: pool(8)?,
-        block_rows: AtomicUsize::new(1),
-        grown: AtomicBool::default(),
-        forecasts: AtomicUsize::default(),
-        imports: AtomicUsize::default(),
-    });
+    let store = Arc::new(ChangingStore::new(pool(8)?));
     let mut target = open(&archive, KvOwner::with_store(16.try_into()?, store.clone()))?;
     let mut state = source.start(&[("carry", source.initial_fields("carry", initial()?)?)])?;
     for row in [[1., 2.], [3., 4.]] {
@@ -379,6 +372,18 @@ fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
     assert_eq!(state.turn(), 2);
     assert_eq!(store.pool.live_page_counts()?, (0, 0));
     assert_eq!(store.imports.load(Ordering::Relaxed), 0);
+    let mut late = source.placement(&mut state, budget)?;
+    assert!(late.consider((), &mut target, estimate)?.eligible);
+    store.grow_after_forecast.store(true, Ordering::Relaxed);
+    let err = late
+        .run(feeds(next)?, GenerationControl::new())
+        .err()
+        .expect("growth between admission and import");
+    assert!(format!("{err:#}").contains("replan"), "{err:#}");
+    assert_eq!(store.imports.load(Ordering::Relaxed), 0);
+    assert_eq!(store.pool.live_page_counts()?, (0, 0));
+    assert_eq!(state.turn(), 2);
+    store.grown.store(false, Ordering::Relaxed);
     let mut retry = source.placement(&mut state, budget)?;
     assert!(retry.consider((), &mut target, estimate)?.eligible);
     assert_eq!(

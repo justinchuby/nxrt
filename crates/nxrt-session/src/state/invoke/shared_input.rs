@@ -59,6 +59,7 @@ enum MigrationTarget<'a> {
         owner: &'a KvOwner,
         route: value::KvTransfer,
         staging: usize,
+        bound: Option<HostTransferFootprint>,
     },
     Bundle(&'a BundleBinding),
 }
@@ -114,11 +115,25 @@ impl StateMigration<'_> {
         }
     }
 
+    /// Price this transfer and require staging to fit both parts of this
+    /// forecast. This replaces any earlier bound without reserving memory.
+    /// Bundle copies have a fixed cost for the lifetime of the pin.
+    pub fn bind_host_footprint(&mut self) -> Result<HostTransferFootprint> {
+        let cost = self.host_footprint()?;
+        if let MigrationTarget::Kv { bound, .. } = &mut self.target {
+            *bound = Some(cost);
+        }
+        Ok(cost)
+    }
+
     pub fn stage(self, allocator: &crate::HostTensorAllocator) -> Result<StateValue> {
         match self.target {
-            MigrationTarget::Kv { owner, route, .. } => {
-                owner.migrate(route, &self.source, allocator)
-            }
+            MigrationTarget::Kv {
+                owner,
+                route,
+                bound,
+                ..
+            } => owner.migrate(route, &self.source, allocator, bound),
             MigrationTarget::Bundle(binding) => {
                 let (_, fields) = self.source.copy_bundle_fields(Some(allocator))?;
                 binding.retain(fields, None)
@@ -400,6 +415,7 @@ impl SharedStateInput {
                     owner,
                     route,
                     staging,
+                    bound: None,
                 }
             }
             Input::Bundle(binding, _) => MigrationTarget::Bundle(binding),
