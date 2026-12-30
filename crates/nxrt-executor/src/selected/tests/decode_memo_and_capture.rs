@@ -2524,9 +2524,9 @@ fn nested_gemm_borrows_and_grows_the_real_parent_peak() {
                 .values()
                 .flat_map(|child| &child.compiled)
             {
-                assert!(child.exec.workspaces.active().unwrap().step.is_none());
-                assert!(child.exec.workspaces.active().unwrap().persistent.is_none());
-                assert!(child.exec.parent_workspace_policy.is_none());
+                assert!(child.direct().workspaces.active().unwrap().step.is_none());
+                assert!(child.direct().workspaces.active().unwrap().persistent.is_none());
+                assert!(child.direct().parent_workspace_policy.is_none());
             }
         }
     }

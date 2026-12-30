@@ -464,10 +464,10 @@ fn logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portab
         child.run(&inputs).unwrap()[0].as_bytes(),
         expected[0].as_bytes()
     );
-    let child_error = child.into_control_flow_child().err().unwrap().to_string();
+    let error = child.into_control_flow_child().err().unwrap().to_string();
     assert!(
-        child_error.contains("identical provider instance"),
-        "{child_error}"
+        error.contains("cannot certify stateless execution"),
+        "{error}"
     );
     let error = parent_inventory.unwrap_err().to_string();
     assert!(error.contains("then_branch"), "{error}");

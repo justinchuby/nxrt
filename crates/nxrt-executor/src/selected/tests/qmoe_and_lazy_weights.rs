@@ -445,7 +445,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
         let child = &exec.subgraph_execs[&(owner, attribute.into())];
         assert!(child.runs > 0 && !child.compiled.is_empty());
         for compiled in &child.compiled {
-            let child_exec = &compiled.exec;
+            let child_exec = compiled.direct();
             assert!(Arc::ptr_eq(child_exec.weights(), &weights));
             assert_eq!(child_exec.graph.opset_imports()[""], 29);
             assert_eq!(child_exec.graph.opset_imports()["com.microsoft"], 1);
@@ -4680,9 +4680,9 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
     .unwrap();
     let child_output = child.run(&[&input], &HashMap::new()).unwrap();
     assert_eq!(child_output[0].to_vec_f32(), vec![0.0]);
-    assert!(Arc::ptr_eq(&child.compiled[0].exec.ep, &cpu));
+    assert!(Arc::ptr_eq(&child.compiled[0].direct().ep, &cpu));
     assert!(Arc::ptr_eq(
-        child.compiled[0].exec.fallback_ep.as_ref().unwrap(),
+        child.compiled[0].direct().fallback_ep.as_ref().unwrap(),
         &cpu
     ));
     let error = crate::session_build::build_with_policy(

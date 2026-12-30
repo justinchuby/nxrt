@@ -244,8 +244,15 @@ impl SessionPlan {
             .ok_or_else(error)
     }
 
-    pub(crate) fn into_control_flow_child(self) -> Result<Executor> {
+    pub(crate) fn into_control_flow_child(self) -> Result<nxrt_executor::selected::ChildProgram> {
+        use nxrt_executor::selected::ChildProgram;
+        if self.routes.is_some() {
+            // Different shape specializations may not fork mutable state.
+            self.require_stateless_regions()?;
+            return Ok(ChildProgram::Routed(Box::new(self)));
+        }
         self.into_selected(|| crate::executor::child_workspace_provider_error().into())
+            .map(ChildProgram::Direct)
     }
 
     pub(crate) fn graph(&self) -> &nxrt_ir::Graph {
@@ -388,6 +395,12 @@ impl SessionPlan {
             total.subgraph_runs += stats.subgraph_runs;
         }
         total
+    }
+
+    pub(crate) fn set_release_dead_values(&mut self, enabled: bool) {
+        for region in self.native_regions_mut() {
+            region.set_release_dead_values(enabled);
+        }
     }
 
     pub(crate) fn set_trace_context(&mut self, trace: nxrt_tracer::TraceContext) {

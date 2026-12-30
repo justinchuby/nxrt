@@ -2116,7 +2116,7 @@ fn actual_if_child_metadata_protects_later_minimum_without_retiring_unknown_pare
             1,
             "the unselected branch is never built or queried"
         );
-        let child = &executor.subgraph_execs[&(NodeId(0), "then_branch".into())].compiled[0].exec;
+        let child = &executor.subgraph_execs[&(NodeId(0), "then_branch".into())].compiled[0].direct();
         assert!(
             child.workspace_collection_memo.is_some(),
             "proof belongs to the actually selected child executor cache"
@@ -2393,7 +2393,7 @@ fn loop_and_scan_workspace_metadata_follows_actual_child_signature_eviction() {
                     .compiled
                     .last()
                     .unwrap()
-                    .exec
+                    .direct()
                     .workspace_collection_memo
                     .as_ref()
                     .unwrap();
@@ -2426,7 +2426,7 @@ fn loop_and_scan_workspace_metadata_follows_actual_child_signature_eviction() {
                     .compiled
                     .last()
                     .unwrap()
-                    .exec
+                    .direct()
                     .workspace_collection_memo
                     .as_ref()
                     .unwrap()
@@ -2513,7 +2513,7 @@ fn loop_and_scan_workspace_metadata_rechecks_actual_child_execution_context() {
                     1,
                     "context invalidation must not masquerade as signature eviction"
                 );
-                let exec = &child.compiled.last().unwrap().exec;
+                let exec = child.compiled.last().unwrap().direct();
                 let context = exec.ep.workspace_preparation_context().read();
                 if let Some(old) = &previous {
                     assert!(

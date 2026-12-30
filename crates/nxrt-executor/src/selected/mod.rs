@@ -941,7 +941,7 @@ impl Drop for Executor {
 mod cpu_workers;
 mod state;
 use state::*;
-pub use state::{ChildBuildRequest, ChildCompiler, Executor};
+pub use state::{ChildBuildRequest, ChildCompiler, ChildProgram, Executor, RoutedChild};
 mod kernel_cache;
 use build::*;
 pub use build::{
@@ -978,6 +978,7 @@ use bindings::{AxisBound, PlannedInputShape};
 pub use bindings::{RegionBinding, RegionBuffer, shares_host_boundary};
 mod build;
 mod capture;
+mod child_program;
 mod control_flow;
 pub use control_flow::child_workspace_provider_error;
 mod dispatch;

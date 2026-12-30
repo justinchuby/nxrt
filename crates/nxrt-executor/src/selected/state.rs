@@ -2175,7 +2175,7 @@ impl<'input> ExternalBindings<'input> {
 
 /// Concrete child plan cached for one external-input dtype/shape signature.
 pub(super) struct CompiledChildPlan {
-    pub(super) exec: Executor,
+    pub(super) program: ChildProgram,
     pub(super) signature: Vec<ChildInputSignature>,
 }
 
@@ -2203,17 +2203,34 @@ pub struct ChildBuildRequest {
     pub load_limits: nxrt_loader::OnnxLoadLimits,
 }
 
+/// A routed body owns its workspace and completes all borrowed inputs
+/// before returning. Only a direct executor may borrow the parent lane.
+pub trait RoutedChild: Send {
+    fn run(&mut self, inputs: RegionInputs<'_>) -> Result<Vec<Tensor>>;
+    fn set_trace_context(&mut self, trace: TraceContext);
+    fn set_release_dead_values(&mut self, enabled: bool);
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Direct children stay inline in the existing shape cache without a second allocation"
+)]
+pub enum ChildProgram {
+    Direct(Executor),
+    Routed(Box<dyn RoutedChild>),
+}
+
 #[derive(Clone)]
-pub struct ChildCompiler(Arc<dyn Fn(ChildBuildRequest) -> Result<Executor> + Send + Sync>);
+pub struct ChildCompiler(Arc<dyn Fn(ChildBuildRequest) -> Result<ChildProgram> + Send + Sync>);
 
 impl ChildCompiler {
     pub fn new(
-        compile: impl Fn(ChildBuildRequest) -> Result<Executor> + Send + Sync + 'static,
+        compile: impl Fn(ChildBuildRequest) -> Result<ChildProgram> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(compile))
     }
 
-    pub(super) fn compile(&self, request: ChildBuildRequest) -> Result<Executor> {
+    pub(super) fn compile(&self, request: ChildBuildRequest) -> Result<ChildProgram> {
         (self.0)(request)
     }
 }
@@ -2231,7 +2248,7 @@ pub(super) struct ChildInputSignature {
 /// A reusable executor for one nested graph body.
 ///
 /// The body signature and lexical-capture set are resolved once at construction.
-/// Concrete [`Executor`]s are compiled lazily and retained in a small,
+/// Concrete [`ChildProgram`]s are compiled lazily and retained in a small,
 /// deterministic LRU keyed by external-input dtype/shapes, so alternating
 /// Loop/Scan/If signatures reuse prior plans instead of recompiling each switch.
 pub(crate) struct ChildExecutor {

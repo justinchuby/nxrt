@@ -17,6 +17,7 @@ pub(super) type ModelPathLog = Arc<Mutex<Vec<Option<PathBuf>>>>;
 /// distinct, host-accessible logical device and only supports a fixed op set, so
 /// a graph must be split across it and the CPU EP.
 pub(super) struct AcceleratorEp {
+    pub(super) cpu_inventory: bool,
     pub(super) inner: CpuExecutionProvider,
     pub(super) audit: Option<Arc<RegionAudit>>,
     pub(super) allocations: AtomicUsize,
@@ -86,6 +87,7 @@ impl AcceleratorEp {
         inner.initialize(&EpConfig::default()).unwrap();
         Self {
             inner,
+            cpu_inventory: false,
             audit: None,
             allocations: AtomicUsize::new(0),
             frees: AtomicUsize::new(0),
@@ -170,6 +172,23 @@ impl AcceleratorEp {
 }
 
 impl ExecutionProvider for AcceleratorEp {
+    fn create_node_run_state(
+        &self,
+        node: &Node,
+        opset: u64,
+    ) -> EpResult<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+        if self.cpu_inventory {
+            self.inner.create_node_run_state(node, opset)
+        } else {
+            Err(EpError::KernelFailed(format!(
+                "provider '{}' has no portable semantic-state inventory for node '{}' ({})",
+                self.name(),
+                node.name,
+                node.op_type
+            )))
+        }
+    }
+
     fn attach_shared_weight_group(&self, _: &crate::SharedWeightGroup) -> EpResult<()> {
         if let Some(events) = &self.host_search_events {
             events.lock().unwrap().push("group");

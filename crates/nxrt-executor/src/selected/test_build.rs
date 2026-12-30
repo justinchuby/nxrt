@@ -107,6 +107,7 @@ fn child_policy(require_cuda: bool, log_growing_symbols: bool) -> ChildCompiler 
                 shared_weights,
             },
         )
+        .map(ChildProgram::Direct)
     })
 }
 
