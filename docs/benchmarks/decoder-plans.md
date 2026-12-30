@@ -175,3 +175,43 @@ footprint difference in that snapshot (234 → 291 MiB). It does not
 establish peak live bytes or guarantee reclamation under pressure. Dense
 execution still builds present tensors. Recheck RSS under the intended
 allocator and concurrency before increasing session capacity.
+
+## Reuse dense present outputs on CPU
+
+The tensor path still owes the caller two complete successor tensors.
+When standard Attention receives paired history and exactly three outputs
+(Y, present K and present V), the CPU kernel can concatenate directly into
+the two final buffers and read them for attention. It requires contiguous,
+aligned Host FP32 cache outputs disjoint from each other, Y and every
+input, including a broadcast mask. This is automatic for eligible calls.
+Keep using the same `InvocationSession::invoke` example above. Prior
+versions stay immutable and the caller still decides when to publish.
+
+A caller binding a destination over history or requesting score capture
+must not assume this optimization ran. The existing storage and staged
+paths handle other layouts. The optimization removes two joined scratch
+buffers and one extra full copy of each on the eligible path. It does
+not remove the initial history copy into a dense successor. Use a
+row-capable store for shared history without that copy.
+
+To exercise the allocation witness independently of RSS, run
+
+```sh
+bazelisk test //:nxrt-ep-cpu-test-generic_gemm_allocation \
+  --test_arg=attention_scores_and_results --test_output=all
+```
+
+The warmed 257-row FP32 case preallocates both 64-wide destinations.
+The observer detects a control allocation of 65,792 bytes and requires
+zero Rust allocations of 64 KiB or larger on participating threads during
+the direct call. The test checks both complete histories and compares Y
+with a call that omits the presents. It excludes allocator retention,
+provider-internal allocations outside the probe and caller-owned outputs.
+
+On an M5 Ultra, eight release samples of 1,000 Attention-29 calls each
+took 61.9–68.4 µs/call before and 40.8–53.6 µs/call after this change
+(batch 1, 9 query and 3 KV heads, width 64, 512 past rows plus one,
+zero additive mask, preallocated outputs). This isolates the kernel.
+The SmolLM2 graph above lowers KVAppend to separate Concat operations
+followed by read-only Attention. As expected it kept identical token
+IDs but showed no consistent end-to-end latency or RSS gain.

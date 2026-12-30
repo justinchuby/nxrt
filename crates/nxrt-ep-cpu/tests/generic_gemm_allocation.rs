@@ -537,6 +537,7 @@ fn attention_scores_and_results_use_the_admitted_loan_without_large_rust_allocat
         .start_handler(|_| PARTICIPANT.with(|v| v.set(true)))
         .build()
         .unwrap();
+    pool.install(check_dense_present_allocations);
     pool.install(|| {
         let inputs = [
             TensorView::new(
@@ -629,4 +630,81 @@ fn attention_scores_and_results_use_the_admitted_loan_without_large_rust_allocat
             }
         }
     });
+}
+
+// Run inside the isolated attention probe above. Both joined FP32 histories
+// exceed the allocation threshold, while the only score row fits below it.
+fn check_dense_present_allocations() {
+    use nxrt_ep_cpu::kernels::attention::AttentionFactory;
+    let kernel = AttentionFactory { since_version: 29 }
+        .create(&Node::new(NodeId(0), "Attention", vec![], vec![]), &[])
+        .unwrap();
+    let step = [1.0f32; 64];
+    let past = vec![0.0f32; 256 * 64];
+    let mask = [0.0f32; 257];
+    let input = |data: &[f32], shape: &'static [usize], strides: &'static [i64]| {
+        TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            shape,
+            strides,
+            DeviceId::cpu(),
+        )
+    };
+    let row = input(&step, &[1, 1, 1, 64], &[64, 64, 64, 1]);
+    let history = input(&past, &[1, 1, 256, 64], &[16384, 16384, 64, 1]);
+    let inputs = [
+        row,
+        row,
+        row,
+        input(&mask, &[1, 257], &[257, 1]),
+        history,
+        history,
+    ];
+    let mut y = [0.0f32; 64];
+    let mut key = vec![f32::NAN; 257 * 64];
+    let mut value = key.clone();
+    let present = |data: *mut f32| {
+        TensorMut::new(
+            DevicePtrMut(data.cast()),
+            DataType::Float32,
+            &[1, 1, 257, 64],
+            &[16448, 16448, 64, 1],
+            DeviceId::cpu(),
+        )
+    };
+    let run = |y: &mut [f32], key: &mut [f32], value: &mut [f32], count: usize| {
+        let mut outputs = [
+            TensorMut::new(
+                DevicePtrMut(y.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[1, 1, 1, 64],
+                &[64, 64, 64, 1],
+                DeviceId::cpu(),
+            ),
+            present(key.as_mut_ptr()),
+            present(value.as_mut_ptr()),
+        ];
+        kernel.execute(&inputs, &mut outputs[..count]).unwrap();
+    };
+    run(&mut y, &mut key, &mut value, 3);
+    let reference = y;
+    // Keep the allocation witness independent of future fallback improvements.
+    assert!(
+        observed_bytes(|| {
+            std::hint::black_box(vec![0f32; 257 * 64]);
+        }) >= 257 * 64 * 4
+    );
+    y.fill(f32::NAN);
+    run(&mut y, &mut key, &mut value, 1);
+    assert_eq!(y, reference);
+    y.fill(f32::NAN);
+    key.fill(f32::NAN);
+    value.fill(f32::NAN);
+    assert_eq!(observed_bytes(|| run(&mut y, &mut key, &mut value, 3)), 0);
+    assert_eq!(y, reference);
+    for field in [key, value] {
+        assert_eq!(&field[..past.len()], past.as_slice());
+        assert_eq!(&field[past.len()..], step.as_slice());
+    }
 }
