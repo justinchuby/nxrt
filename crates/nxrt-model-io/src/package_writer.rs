@@ -72,7 +72,7 @@ fn encode_relative(
     Ok(format.encode_with_external_data(model, &locations)?)
 }
 
-/// Write a graph and its workflow into a new directory. Publish the manifest last.
+/// Write a graph and its workflow to a new directory or a .nxrtpackage archive.
 /// A package exported by name needs caller-supplied weight containers.
 pub fn write_model_package(
     root: &Path,
@@ -161,7 +161,7 @@ impl<'a> WorkflowPackage<'a> {
         })
     }
 
-    /// Project every component and the manifest to the same representation.
+    /// Publish a portable workflow archive (.nxrtpackage) or a directory with manifest.
     pub fn write(mut self, root: &Path, format: ModelFormat, mode: WeightExport) -> Result<()> {
         let pipeline = self
             .metadata
@@ -260,6 +260,50 @@ fn publish<'a>(
             "invalid or duplicate package member {name:?}, use unique bare filenames"
         );
     }
+    let encode = |name: &str, model: &nxrt_loader::Model<'_>| -> Result<Vec<u8>> {
+        let format = ModelFormat::for_path(Path::new(name));
+        let bytes = match mode {
+            WeightExport::ByName => format.encode_with_weight_keys(model),
+            WeightExport::External if locations.is_empty() => {
+                format.encode(&nxrt_loader::encode_model_proto(model)?)
+            }
+            WeightExport::External => format.encode_with_external_data(model, &locations),
+        }
+        .with_context(|| format!("encode package graph {name}"))?;
+        Ok(bytes)
+    };
+    if nxrt_loader::archive::is_archive_path(root) {
+        enum Entry<'a> {
+            Graph(&'a nxrt_loader::Model<'a>),
+            Bytes(&'a [u8]),
+            File(&'a Path),
+        }
+        let mut sorted = BTreeMap::new();
+        sorted.insert(METADATA, Entry::Bytes(json.as_bytes()));
+        for (name, model) in graphs {
+            sorted.insert(name, Entry::Graph(model));
+        }
+        for (name, data) in assets {
+            sorted.insert(name, Entry::Bytes(data));
+        }
+        for (source, name) in &locations {
+            sorted.insert(name, Entry::File(source));
+        }
+        return crate::pack::publish(root, |mut writer| {
+            for (name, entry) in sorted {
+                writer = match entry {
+                    Entry::Graph(model) => {
+                        let bytes = encode(name, model)?;
+                        writer.add_file(name, bytes.len() as u64, bytes.as_slice())?
+                    }
+                    Entry::Bytes(bytes) => writer.add_file(name, bytes.len() as u64, bytes)?,
+                    Entry::File(path) => crate::pack::add_path(writer, name, path)?,
+                };
+            }
+            writer.finish()?;
+            Ok(())
+        });
+    }
     fs::create_dir(root).with_context(|| {
         format!(
             "create new package {}, choose an unused directory under an existing parent",
@@ -273,15 +317,7 @@ fn publish<'a>(
         Ok(())
     };
     for (name, model) in graphs {
-        let format = ModelFormat::for_path(Path::new(name));
-        let bytes = match mode {
-            WeightExport::ByName => format.encode_with_weight_keys(model),
-            WeightExport::External if locations.is_empty() => {
-                format.encode(&nxrt_loader::encode_model_proto(model)?)
-            }
-            WeightExport::External => format.encode_with_external_data(model, &locations),
-        }
-        .with_context(|| format!("encode package graph {name}"))?;
+        let bytes = encode(name, model)?;
         write(name, &bytes).with_context(|| format!("write package graph {name}"))?;
     }
     for (source, name) in &locations {

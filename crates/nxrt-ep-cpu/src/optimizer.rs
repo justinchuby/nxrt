@@ -8,9 +8,7 @@ use nxrt_ir::{
 #[cfg(not(feature = "fusion-ablation"))]
 use nxrt_optimizer::OpFusion;
 use nxrt_optimizer::RecognitionRule;
-use nxrt_optimizer::recognition::{
-    MATMUL_NBITS_BIAS, SILU_DECOMPOSITION, capture_node, capture_value,
-};
+use nxrt_optimizer::recognition::{MATMUL_NBITS_BIAS, capture_node, capture_value};
 use std::sync::LazyLock;
 
 static NATIVE_GATE_UP: LazyLock<RecognitionRule> = LazyLock::new(|| {
@@ -127,7 +125,7 @@ pub(crate) fn cpu_sparse_preparation_passes() -> Vec<Box<dyn OptimizationPass>> 
 pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
         Box::new(nxrt_optimizer::ConvFilterFolding),
-        Box::new(CpuSiluFusion),
+        Box::new(nxrt_optimizer::standard_fusion::LocalSwish),
         Box::new(crate::storage_attention_fusion::StorageAttentionFusion::new()),
     ];
     if standalone {
@@ -231,48 +229,6 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
     passes
 }
 
-struct CpuSiluFusion;
-
-impl OptimizationPass for CpuSiluFusion {
-    fn name(&self) -> &str {
-        "CpuSiluFusion"
-    }
-
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        let changed = SILU_DECOMPOSITION.rewrite(
-            graph,
-            |graph, matched| {
-                let sigmoid_id = capture_node(matched, "sigmoid")?;
-                let sigmoid_output = capture_value(matched, "sigmoid")?;
-                let mul_id = capture_node(matched, "out")?;
-                let x = capture_value(matched, "x")?;
-                Ok((!graph.outputs().contains(&sigmoid_output)
-                    && graph.consumers(sigmoid_output) == [mul_id])
-                .then_some((sigmoid_id, mul_id, x)))
-            },
-            |graph, (sigmoid_id, mul_id, x)| {
-                let mul = graph.node(mul_id);
-                let mut fused = mul.clone();
-                fused.op_type = "Swish".to_string();
-                fused.set_domain("");
-                // Do not reintroduce Swish's first schema revision into
-                // an already converted Native graph.
-                fused.version = (graph.opset_import("") != Some(nxrt_ir::TARGET_ONNX_OPSET))
-                    .then_some(nxrt_ir::TARGET_ONNX_OPSET as i64);
-                fused.set_inputs(vec![Some(x)]);
-                fused.attributes.clear();
-                graph.replace_node(mul_id, fused);
-                graph.remove_node(sigmoid_id);
-            },
-        )?;
-
-        if changed {
-            graph.validate().map_err(OptimizerError::from)?;
-        }
-        Ok(())
-    }
-}
-
 impl OptimizationPass for ProjectionFusion {
     fn name(&self) -> &str {
         "CpuProjectionFusion"
@@ -319,14 +275,7 @@ fn is_silu_like_activation(node: &Node) -> bool {
     if node.op_type == "Silu" && node.domain() == MICROSOFT_DOMAIN {
         return true;
     }
-    if node.op_type != "Swish" || !node.is_default_domain() {
-        return false;
-    }
-    match node.attr("alpha") {
-        None => true,
-        Some(Attribute::Float(alpha)) => *alpha == 1.0,
-        Some(_) => false,
-    }
+    nxrt_optimizer::expression::swish_alpha(node) == Some(1.0)
 }
 
 /// Folds a standalone bias `Add` into the preceding `MatMulNBits`.
@@ -1482,7 +1431,7 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
 #[cfg(test)]
 mod tests {
     use super::checked_combined_initializer_len;
-    use super::{CpuSiluFusion, MICROSOFT_DOMAIN, MatMulNBitsBiasFusion};
+    use super::{MICROSOFT_DOMAIN, MatMulNBitsBiasFusion};
     use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, static_shape};
 
     use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
@@ -1592,7 +1541,9 @@ mod tests {
     fn cpu_silu_fusion_prefers_standard_swish_when_opset_allows() {
         let (mut graph, x) = silu_decomposition_graph(29, false);
 
-        CpuSiluFusion.run(&mut graph, &PassContext::new()).unwrap();
+        nxrt_optimizer::standard_fusion::LocalSwish
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
 
         assert_eq!(graph.num_nodes(), 1);
         let fused = graph.nodes().values().next().unwrap();
@@ -1607,13 +1558,15 @@ mod tests {
     fn cpu_silu_fusion_records_swish_opset_without_raising_graph_import() {
         let (mut graph, x) = silu_decomposition_graph(21, false);
 
-        CpuSiluFusion.run(&mut graph, &PassContext::new()).unwrap();
+        nxrt_optimizer::standard_fusion::LocalSwish
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
 
         assert_eq!(graph.num_nodes(), 1);
         let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "Swish");
         assert!(fused.domain().is_empty());
-        assert_eq!(fused.version, Some(29));
+        assert_eq!(fused.version, Some(24));
         assert_eq!(fused.inputs(), vec![Some(x)]);
         assert_eq!(graph.opset_imports()[""], 21);
     }
@@ -1645,17 +1598,42 @@ mod tests {
                 }
             }
             graph.replace_node(sigmoid_id, sigmoid);
-            CpuSiluFusion.run(&mut graph, &PassContext::new()).unwrap();
+            nxrt_optimizer::standard_fusion::LocalSwish
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
             assert_eq!(count(&graph, "Sigmoid"), 1, "case {case}");
             assert_eq!(count(&graph, "Mul"), 1, "case {case}");
         }
     }
 
     #[test]
+    fn local_swish_preserves_narrow_rounding_and_malformed_alpha() {
+        let (mut graph, _) = silu_decomposition_graph(24, false);
+        let ids: Vec<_> = graph.values().keys().collect();
+        for v in ids {
+            graph.value_mut(v).set_dtype(DataType::Float16);
+        }
+        nxrt_optimizer::standard_fusion::LocalSwish
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert_eq!(count(&graph, "Sigmoid"), 1);
+        let (mut graph, _) = silu_decomposition_graph(24, false);
+        nxrt_optimizer::standard_fusion::LocalSwish
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        let mut node = graph.nodes().values().next().unwrap().clone();
+        assert_eq!(nxrt_optimizer::expression::swish_alpha(&node), Some(1.));
+        node.attributes.insert("alpha".into(), Attribute::Int(1));
+        assert!(nxrt_optimizer::expression::swish_alpha(&node).is_none());
+    }
+
+    #[test]
     fn cpu_silu_fusion_requires_private_sigmoid_output() {
         let (mut graph, _) = silu_decomposition_graph(24, true);
 
-        CpuSiluFusion.run(&mut graph, &PassContext::new()).unwrap();
+        nxrt_optimizer::standard_fusion::LocalSwish
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
 
         assert_eq!(
             graph

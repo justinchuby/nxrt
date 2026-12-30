@@ -248,30 +248,6 @@ impl SessionPlan {
         self.into_selected(|| crate::executor::child_workspace_provider_error().into())
     }
 
-    pub(crate) fn require_selected(
-        &self,
-        error: impl FnOnce() -> SessionError,
-    ) -> Result<&Executor> {
-        self.single().ok_or_else(error)
-    }
-
-    fn persistent_error(operation: &str) -> SessionError {
-        SessionError::HeterogeneousExecutionUnsupported {
-            placement_summary: format!(
-                "{operation} requires one direct executor. Use per-region bindings for a routed plan"
-            ),
-        }
-    }
-
-    pub(crate) fn require_persistent(&self, operation: &str) -> Result<&Executor> {
-        self.require_selected(|| Self::persistent_error(operation))
-    }
-
-    pub(crate) fn require_persistent_mut(&mut self, operation: &str) -> Result<&mut Executor> {
-        self.single_mut()
-            .ok_or_else(|| Self::persistent_error(operation))
-    }
-
     pub(crate) fn graph(&self) -> &nxrt_ir::Graph {
         self.routes
             .as_ref()
@@ -436,11 +412,16 @@ impl SessionPlan {
 
     pub(crate) fn run_identity<T>(
         &mut self,
-        operation: &str,
         bind: impl FnOnce(&mut Executor) -> Result<T>,
     ) -> Result<T> {
-        self.require_persistent(operation)?;
+        debug_assert!(self.routes.is_none());
         self.native.run_identity(bind)
+    }
+
+    pub(crate) fn prepare_traffic_observation(&mut self) -> Result<()> {
+        self.prepare_context()?;
+        self.native.workspaces.validate_owners(&self.native)?;
+        Ok(())
     }
 
     pub(crate) fn run_inputs(
@@ -476,11 +457,9 @@ impl SessionPlan {
         if maps.is_empty() {
             return self.run_input_values(RegionInputs::Tensors(inputs));
         }
-        self.require_selected(|| SessionError::UnsupportedModel {
-            reason:
-                "map inputs require a selected native executor; build a single-provider session"
-                    .into(),
-        })?;
+        if let Some(routes) = &mut self.routes {
+            return routes.run_with_maps(&mut self.native, RegionInputs::Tensors(inputs), maps);
+        }
         self.native
             .run_identity(|exec| Ok(exec.run_outputs_with_maps(inputs, maps)?))
     }
@@ -573,6 +552,16 @@ impl SessionPlan {
                 placement_summary: "No session graph is installed for this routed plan. Run with current feeds and bindings on its execution lane or execute eagerly".into(),
             }),
         }
+    }
+
+    // Routed recordings belong to DeviceLane, outside the session and
+    // its bound programs. Never infer a lane recording from a region.
+    pub(crate) fn captured_segment_count(&self) -> usize {
+        self.single().map_or(0, Executor::captured_segment_count)
+    }
+
+    pub(crate) fn capture_segmentation(&self) -> &[crate::CaptureDecline] {
+        self.single().map_or(&[], Executor::capture_segmentation)
     }
 
     pub(crate) fn check_device_capture_error(&self) -> Result<u32> {

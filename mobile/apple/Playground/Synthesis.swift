@@ -1,3 +1,4 @@
+import PlaygroundKit
 import AVFoundation
 import NXRT
 import NXRTHub
@@ -48,7 +49,7 @@ struct Synthesis: Sendable {
     let session = try await Session.load(model.open(in: root), maxLoadBytes: 128_000_000, admission: admission)
     let outputs: [String: Tensor]
     do {
-      outputs = try await session.run(inputs, outputs: ["waveform"])
+      outputs = try await Catalog.mms.run(session, inputs)
     } catch {
       await session.close()
       throw error

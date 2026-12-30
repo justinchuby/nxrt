@@ -78,9 +78,9 @@ internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: File, host
                                 try { frame.cropFrame() } finally { frame.close() }
                             } ?: error("Camera timed out. Try again or choose a photo.")
                             ensureActive()
-                            val input = normalizer.run(mapOf("rgb" to bitmap.input()), listOf("input"))
+                            val input = Catalog.normalize.run(normalizer, mapOf("rgb" to bitmap.input()))
                             ensureActive()
-                            val scores = classifier.run(input, listOf("output")).getValue("output").toFloatArray()
+                            val scores = Catalog.mobilenet.run(classifier, input).getValue("output").toFloatArray()
                             val prediction = predictScores(scores, labels)
                             withContext(Dispatchers.Main.immediate) { show(bitmap, prediction) }
                             delay(250)

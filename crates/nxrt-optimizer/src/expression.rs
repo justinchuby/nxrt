@@ -82,6 +82,52 @@ fn pure(n: &Node) -> bool {
         )
 }
 
+/// Resolve a CastLike with known tensor types after the caller checks its
+/// opset and supported cast attributes. The target contributes only a dtype.
+pub fn resolve_cast_like(graph: &Graph, node: &Node) -> Option<Node> {
+    if !plain(node) || node.op_type != "CastLike" || !matches!(node.outputs(), [Some(_)]) {
+        return None;
+    }
+    let [Some(data), Some(target)] = node.inputs() else {
+        return None;
+    };
+    let src = graph.value(*data).tensor_dtype()?;
+    let dst = graph.value(*target).tensor_dtype()?;
+    let mut result = node.clone().with_inputs(vec![Some(*data)]);
+    if src == dst {
+        result.op_type = "Identity".into();
+        result.attributes.clear();
+    } else {
+        result.op_type = "Cast".into();
+        result
+            .attributes
+            .insert("to".into(), Attribute::Int(i64::from(dst.to_onnx())));
+    }
+    Some(result)
+}
+
+/// Structural ONNX Swish proof shared by compound consumers. The caller
+/// checks the effective opset, placement and supported numerical policy.
+/// A malformed explicit alpha never inherits the omitted attribute default.
+pub fn swish_alpha(node: &Node) -> Option<f32> {
+    if !node.is_default_domain()
+        || node.op_type != "Swish"
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+        || node.requires_runtime_artifact()
+        || node.verified_function_specialization().is_some()
+        || !matches!(node.inputs(), [Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
+    {
+        return None;
+    }
+    match node.attributes.len() {
+        0 => Some(1.),
+        1 => node.attr("alpha")?.as_float(),
+        _ => None,
+    }
+}
+
 pub fn plain(n: &Node) -> bool {
     n.is_default_domain()
         && n.overload.is_empty()

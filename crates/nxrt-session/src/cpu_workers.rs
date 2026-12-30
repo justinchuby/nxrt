@@ -39,25 +39,51 @@ pub struct CpuWorkerPlan {
     model_metadata: ModelMetadata,
 }
 
+pub(crate) struct CpuWorkerSource<'a> {
+    pub(crate) graph: &'a Graph,
+    pub(crate) load_limits: nxrt_loader::OnnxLoadLimits,
+    pub(crate) execution_resources: Option<&'a Arc<nxrt_ep_api::resources::ExecutionResources>>,
+}
+
+impl crate::session_plan::SessionPlan {
+    fn cpu_worker_source(&self) -> Result<CpuWorkerSource<'_>> {
+        let source = if let Some(routes) = self.routing() {
+            let source = routes.cpu_worker_source()?;
+            crate::executor::Executor::validate_cpu_worker_source(source.graph, self.weights())?;
+            source
+        } else {
+            let exec = self.native_regions().next().expect("direct CPU region");
+            CpuWorkerSource {
+                graph: exec.graph(),
+                load_limits: exec.load_limits(),
+                execution_resources: exec.execution_resources(),
+            }
+        };
+        for region in self.native_regions() {
+            region.validate_cpu_worker_ownership()?;
+        }
+        Ok(source)
+    }
+}
+
 impl InferenceSession {
     /// Freeze the supported loaded CPU ownership profile without moving or
-    /// exposing any mutable state of this executor to a second worker.
+    /// exposing mutable execution state to a second worker. Extracted CPU
+    /// regions are rebuilt from the complete source with a fresh CPU provider.
+    /// Private compiled offers and device regions cannot be reproduced here.
     pub fn cpu_worker_plan(&self) -> Result<CpuWorkerPlan> {
         if self.decode_inline_exec.is_some() || self.verify_exec.is_some() {
             return Err(SessionError::UnsupportedCpuWorkerPlan {
                 reason: "decode-inline or speculative verify siblings have separate mutable execution state; disable those modes for this initial profile".into(),
             });
         }
-        let exec = self.exec.require_selected(|| SessionError::UnsupportedCpuWorkerPlan {
-            reason: "the loaded executor is heterogeneous or is not CPU; GPU/provider state cannot be shared by this CPU-only plan".into(),
-        })?;
-        let (graph, weights) = exec.cpu_worker_parts()?;
+        let source = self.exec.cpu_worker_source()?;
         Ok(CpuWorkerPlan {
-            load_limits: exec.load_limits(),
+            load_limits: source.load_limits,
             runtime_policy: self.runtime_policy,
-            execution_resources: exec.execution_resources().cloned(),
-            graph: Arc::new(graph),
-            weights,
+            execution_resources: source.execution_resources.cloned(),
+            graph: Arc::new(source.graph.clone()),
+            weights: self.exec.weights().clone(),
             model_metadata: self.model_metadata.clone(),
         })
     }
@@ -104,12 +130,7 @@ impl CpuWorkerPlan {
         // Fresh placement must not silently introduce an inline constant or
         // initializer upload. Failure drops the newly constructed executor and
         // its caches; the source executor and the immutable plan are untouched.
-        worker
-            .exec
-            .require_selected(|| SessionError::UnsupportedCpuWorkerPlan {
-                reason: "worker placement requires a single CPU executor".into(),
-            })?
-            .validate_cpu_worker_ownership()?;
+        worker.exec.cpu_worker_source()?;
         Ok(worker)
     }
 }

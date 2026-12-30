@@ -244,6 +244,19 @@ impl RegionWorkspaces {
         })
     }
 
+    /// Check the full set before changing kernel state across regions.
+    pub fn validate_owners(&self, regions: &[Executor]) -> Result<()> {
+        if self.assignments.len() != regions.len() {
+            return Err(RuntimeError::Internal(
+                "workspace count differs from Native regions. Rebuild placement".into(),
+            ));
+        }
+        for i in 0..regions.len() {
+            self.check(regions, i)?;
+        }
+        Ok(())
+    }
+
     /// Loan the entire lane, including the pressure-reclaimable idle cell.
     /// The region still performs its ordinary completion and release protocol.
     pub fn activate<'a>(
@@ -302,9 +315,14 @@ impl RegionExecution<'_> {
     /// executor, inputs are initialized in queue order, and writes are exclusive.
     /// Output slots must match the compiled graph. Keep owners alive through
     /// completion, including recovery after failed submission or unwind.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Typed map arguments are separate from byte-addressable ports"
+    )]
     pub unsafe fn run(
         self,
         inputs: &[(&str, RegionFeed<'_>)],
+        maps: &[(&str, &nxrt_tensor::map_sequence::MapValue)],
         loans: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
         regional: &mut [RegionBinding<'_>],
@@ -312,7 +330,7 @@ impl RegionExecution<'_> {
         outputs: RegionOutputs<'_>,
     ) -> Result<()> {
         self.executor.execute_scoped_region(
-            scoped_bindings::ScopedFeeds::Region(inputs),
+            scoped_bindings::ScopedFeeds::Region(inputs, maps),
             loans,
             bindings,
             regional,

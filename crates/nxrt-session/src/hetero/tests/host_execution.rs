@@ -1138,3 +1138,88 @@ fn placement_is_deterministic_across_runs() {
     assert_eq!(a.partitions, b.partitions);
     assert_eq!(a.transfers, b.transfers);
 }
+
+#[test]
+fn routed_map_inputs_validate_before_dispatch_and_preserve_output_order() {
+    use crate::map_sequence::{MapKeys, MapSequence};
+    fn map_type(keys: DataType, values: DataType) -> nxrt_ir::onnx::TypeProto {
+        use nxrt_ir::onnx::{TypeProto, type_proto};
+        TypeProto {
+            value: Some(type_proto::Value::MapType(Box::new(type_proto::Map {
+                key_type: keys.to_onnx(),
+                value_type: Some(Box::new(TypeProto {
+                    value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                        elem_type: values.to_onnx(),
+                        shape: None,
+                    })),
+                    ..Default::default()
+                })),
+            }))),
+            ..Default::default()
+        }
+    }
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let map = graph.create_named_value("map", DataType::Undefined, vec![]);
+    graph
+        .value_mut(map)
+        .set_declared_type(Some(map_type(DataType::Int64, DataType::Float32)));
+    let y = graph.create_named_value("vector", DataType::Float32, static_shape([1, 2]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([1, 2]));
+    graph.set_inputs(vec![map]);
+    graph.set_outputs(vec![map, z, map]);
+    let mut vectorize = Node::new(NodeId(0), "DictVectorizer", vec![Some(map)], vec![y]);
+    vectorize.set_domain("ai.onnx.ml");
+    vectorize.attributes.insert(
+        "int64_vocabulary".into(),
+        nxrt_ir::Attribute::Ints(vec![1, 2]),
+    );
+    let reader = graph.insert_node(vectorize);
+    graph.insert_node(Node::new(NodeId(1), "Neg", vec![Some(y)], vec![z]));
+    let providers = [cpu_slot(0), accel_slot(1, vec!["Neg"])];
+    let limits = OnnxLoadLimits::default();
+    let plan = plan_assigned(Cow::Borrowed(&graph), false, &providers, |id| {
+        Some(if id == reader { EpId(0) } else { EpId(1) })
+    })
+    .unwrap();
+    assert_eq!(plan.partitions.len(), 2);
+    let mut session = plan
+        .into_session(&graph, &weights(), &providers, &limits)
+        .unwrap();
+    let maps =
+        MapSequence::from_columns(MapKeys::Int64(vec![2, 1]), 2, vec![3., 4., 5., 6.]).unwrap();
+    let first = maps.at(0).unwrap();
+    let second = maps.at(1).unwrap();
+    assert!(session.run_outputs_with_maps(&[], &[]).is_err());
+    assert!(
+        session
+            .run_outputs_with_maps(&[], &[("unknown", &first)])
+            .is_err()
+    );
+    let wrong = MapSequence::from_columns(MapKeys::String(vec!["a".into()]), 1, vec![9.])
+        .unwrap()
+        .at(0)
+        .unwrap();
+    assert!(
+        session
+            .run_outputs_with_maps(&[], &[("map", &wrong)])
+            .is_err()
+    );
+    assert!(
+        session
+            .run_outputs_with_maps(&[], &[("map", &first), ("map", &second)])
+            .is_err()
+    );
+    for (input, expected) in [
+        (&first, [-4., -3.]),
+        (&second, [-6., -5.]),
+        (&first, [-4., -3.]),
+    ] {
+        let out = session
+            .run_outputs_with_maps(&[], &[("map", input)])
+            .unwrap();
+        assert!(out[0].as_map().is_some() && out[2].as_map().is_some());
+        assert_eq!(out[1].as_tensor().unwrap().to_vec_f32(), expected);
+    }
+}

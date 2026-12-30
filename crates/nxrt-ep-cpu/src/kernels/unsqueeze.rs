@@ -73,6 +73,12 @@ impl Kernel for UnsqueezeKernel {
         false
     }
 
+    // execute validates the bound shape and copies logical elements into
+    // caller storage. Only unbound outputs can take the view shortcut.
+    fn can_materialize_bound_views(&self) -> bool {
+        true
+    }
+
     fn may_produce_views(&self, _input_dtypes: &[nxrt_ir::DataType]) -> bool {
         true
     }

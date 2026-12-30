@@ -520,18 +520,34 @@ let all_enrolled = Ablation::ALL;
 
 ### Registering a fusion path
 
-The test-only registry in `nxrt-optimizer/src/ablation.rs` gives each rule a
-stable ID, owner, name, group and optional family. The EP builds its usual
-ordered pass list and calls `policy.register(&mut passes)`. Direct calls
-use `policy.run`. A compiler calls `policy.select` on a successful match
-before it consumes any producers. Keep the original fallback available.
+Declare shared IDs in `nxrt-optimizer/src/ablation.rs` and private IDs in
+the owning provider's `src/fusion.rs`. The diagnostic-only
+`nxrt_optimizer::fusion_rules!` macro generates local constants for direct
+selections and a catalog. The provider attaches its own pass descriptors
+with `with_registry(Rules::RULES)`. Each pass uses its stable name within
+that registry. Register the ordered list with `policy.register(&mut passes)`,
+use `policy.run` for individual passes and `policy.select` before consuming
+producers for a compiler choice. Preserve fallback when a choice is disabled.
 Mandatory lowering, cleanup and opaque compilers remain enabled.
 
 CPU, CUDA, AMDGPU and ANE accept `with_ablation`. Drift uses
-`open_provider_with_ablation`, QNN uses its configuration and MLX takes
-`ep.mlx.ablation` on the session. The test-only MLX dynamic library exports
-`nxrt_mlx_ablation_v1` for synchronous readback on the creating thread.
-A missing symbol fails the experiment. No shipped EP ABI changes are needed.
+`open_provider_with_ablation` and QNN uses its configuration. Only enabled
+adapters can list rules. The catalog includes eligible families and portable
+tools. Use the session report to establish what actually ran.
+
+MLX and independent host plugins can opt into the
+[V1 diagnostics extension](../../crates/nxrt-ep-api/include/nxrt_ep_extensions.h).
+Use `--ep mlx --library PATH` or `--ep NAME --plugin --library PATH` with a
+trusted library. Query zero lists descriptors. Before building each session,
+the host sets `nxrt.fusion.v1` with a unique positive ID and disabled
+owner/name pairs. Query that ID while the session is alive for counters and
+committed partition plans. The host copies the data before releasing the
+library. An absent callback makes the experiment unsupported. Production
+plugins need no new entry point.
+
+Use `--fusion owner/name` to disambiguate names. The default disables family
+alternatives. Add `--exact` to disable just the selected sites. An explicit
+unmatched request fails validation. The all sweep uses exact selections.
 
 ### Comparing plans
 

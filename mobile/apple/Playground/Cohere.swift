@@ -1,3 +1,4 @@
+import PlaygroundKit
 import Foundation
 import NXRT
 import NXRTText
@@ -27,35 +28,29 @@ struct CaptionSegment {
 struct Cohere {
   let front, encoder, decoder: Session
   let tokenizer, alignment: Tokenizer
-  let names: [String]
 
   private func recognize(_ audio: [Float], start: Int?) async throws -> (String, [String]) {
     let input = Tensor(audio, shape: [1, Int64(audio.count)])
-    let features = try await front.run(["pcm": input], outputs: ["input_features"])
+    let features = try await Catalog.nanoFeatures.run(front, ["pcm": input])
     let outputs = ["last_hidden_state"] + (start == nil ? [] : ["word_timestamp_logits", "word_boundary_logits"])
-    let hidden = try await encoder.run(features, outputs: outputs)
-    var feeds: [String: Tensor] = [:]
+    let hidden = try await Catalog.nanoEncoder.run(encoder, features, selecting: Set(outputs))
+    var feeds = try Catalog.nanoDecoder.initialState()
     feeds["encoder_hidden_states"] = hidden["last_hidden_state"]
-    let cache = names.filter { $0.hasPrefix("present.") }.map {
-      ($0, $0.replacingOccurrences(of: "present.", with: "past_key_values."))
-    }
-    for (_, key) in cache {
-      feeds[key] = Tensor([], shape: [1, key.contains(".encoder.") ? 8 : 4, 0, 128])
-    }
     // Auto language, verbatim transcription prompt from processor_config.json.
     var ids: [Int64] = [13764, 7, 4, 5, 221, 21]
     var generated: [Int64] = []
     for _ in 0..<192 {
       try Task.checkCancellation()
       feeds["input_ids"] = try Tensor(int64: ids, shape: [1, Int64(ids.count)])
-      let out = try await decoder.run(feeds, outputs: names)
-      guard let scores = try out["logits"]?.floats().suffix(16384), scores.count == 16384,
+      let out = try await Catalog.nanoDecoder.run(decoder, feeds)
+      guard let scores = try out["logits"]?.floats().suffix(Catalog.nanoDecoderVocabulary),
+            scores.count == Catalog.nanoDecoderVocabulary,
             let index = scores.indices.max(by: { scores[$0] < scores[$1] }) else {
         throw LabError("Unexpected Nano vocabulary. Reinstall the model.")
       }
       let id = Int64(index - scores.startIndex)
       if id == 1 { return ("", []) }
-      if id == 3 {
+      if Catalog.nanoDecoderStops.contains(id) {
         let phrase = try tokenizer.decode(generated, skipSpecialTokens: true).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let start, !phrase.isEmpty, let ctc = hidden["word_timestamp_logits"],
               let edges = hidden["word_boundary_logits"] else { return (phrase, []) }
@@ -65,7 +60,7 @@ struct Cohere {
       }
       generated.append(id)
       ids = [id]
-      for (name, key) in cache { feeds[key] = out[name] }
+      for key in Catalog.nanoDecoder.carries { feeds[key] = out[key] }
     }
     throw LabError("Nano reached its token limit. Try shorter phrases.")
   }
@@ -89,21 +84,20 @@ struct Cohere {
     let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
-    let models = ["encoder_model_q4.onnx", "decoder_model_merged_q4.onnx"].map { dir.appendingPathComponent($0) }
+    let models = [Catalog.nanoEncoder, Catalog.nanoDecoder].map { dir.appendingPathComponent(URL(fileURLWithPath: $0.artifact).lastPathComponent) }
     for (i, url) in models.enumerated() {
       try FileManager.default.linkItem(at: files[2*i], to: url)
       try FileManager.default.linkItem(at: files[2*i+1], to: dir.appendingPathComponent(url.lastPathComponent + "_data"))
     }
     var sessions: [Session] = []
     do {
-      for url in [try Speech.resource("cohere_features.onnx.textproto")] + models {
+      for url in [try Speech.resource(Catalog.nanoFeatures.artifact)] + models {
         try Task.checkCancellation()
         sessions.append(try await Session.load(url, maxLoadBytes: 600_000_000, admission: admission))
       }
-      let names = try await sessions[2].signature().outputs.map(\.name)
       let model = try Cohere(front: sessions[0], encoder: sessions[1], decoder: sessions[2],
                              tokenizer: Tokenizer(json: Data(contentsOf: files[4])),
-                             alignment: Tokenizer(json: Data(contentsOf: files[5])), names: names)
+                             alignment: Tokenizer(json: Data(contentsOf: files[5])))
       try await SpeechStream.input(sample ? audio : nil, ready: ready, capacity: sample ? 160 : 192) { blocks, rate in
         let converter = rate == 16000 ? nil : try CaptionResampler(rate: rate)
         var segment = CaptionSegment()

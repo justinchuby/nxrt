@@ -166,7 +166,7 @@ fn cuda_verify_sibling_preserves_logical_narrow_attention() {
     }
 }
 
-fn recurrent_state_graph() -> Graph {
+pub(crate) fn recurrent_state_graph() -> Graph {
     use nxrt_ir::{Dim, static_shape};
     const W: usize = 3;
 

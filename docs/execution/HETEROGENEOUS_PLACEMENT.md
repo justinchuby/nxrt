@@ -143,6 +143,13 @@ context owns its argument positions and symbolic dimensions. Each invocation
 binds current shapes and storage. A rejected bind clears both tables and
 leaves the other context unchanged.
 
+Typed map arguments use the same name, key type, value type and duplicate
+checks for direct and routed calls. A routed `run_outputs_with_maps` binds
+each caller map to its source value before dispatch. Host regions can consume
+it with `DictVectorizer` or `CastMap`. Only their tensor results cross
+device boundaries. A forwarded map keeps its declared output position.
+This does not enable intermediate map transfers or arbitrary container ops.
+
 Verification, single-trip Scan specialization and fixed append share one
 preparation boundary. Before reserving storage they check the original Host
 arena, settle outstanding transfers and validation, and reject quarantined
@@ -161,6 +168,11 @@ warming boundaries. Direct and routed plans both require a complete, empty
 inventory because a rejected step cannot roll back an implicit cursor.
 The same inventory checks apply to single-trip Scan specialization so a
 switch from prefill to decode cannot restart a hidden random stream.
+A routed decode sibling specializes visible Native Scan bodies in place
+in the region order. Its new executors retain caller-provided outputs and
+must preserve ordered port names, types and shapes. Opaque Device programs
+keep their original claims. If no Native body can be specialized,
+`enable_decode_inline` returns false.
 The primary writer's in-place authorization stays private. Bind a separate
 verification output.
 Use `session.bound_program(ProgramTarget::Verify)?` for one-shot execution
@@ -1400,6 +1412,10 @@ Whole Device programs and selected cuts bind their runtime inputs in
 discovery order before scheduling. A successful whole probe supplies a
 compiled kernel. Only a pre-Compile decline can start a search for cuts.
 A selected batch checks stream support before compiling any region.
+The stream check belongs to the immutable offer slice. A batch cannot
+reuse that proof with changed offers. The factory must still confirm its
+actual capability when loaded. Source validation can be reused only while
+placement borrows the same graph. A legalized copy requires fresh validation.
 Both paths verify registered device ordinals and bind execution resources
 before assembly. A pending EPContext is published only for an accepted plan.
 

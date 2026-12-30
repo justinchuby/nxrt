@@ -5,7 +5,7 @@ import NXRT
 // This descriptor is part of the signed application. Never decode it from the network.
 public struct DigitModel: Decodable, Sendable {
   private struct Entry: Codable {
-    let repository, revision, filename, sha256, license, input, output: String
+    let repository, revision, filename, sha256, license: String
     let bytes: Int
   }
 
@@ -17,8 +17,6 @@ public struct DigitModel: Decodable, Sendable {
   public var license: String { entry.license }
   public var bytes: Int { entry.bytes }
   public var sha256: String { entry.sha256 }
-  public var input: String { entry.input }
-  public var output: String { entry.output }
   public var source: URL { artifact.url }
 
   public init(from decoder: Decoder) throws {
@@ -41,14 +39,14 @@ public struct DigitModel: Decodable, Sendable {
     let session = try await Session.load(file(in: directory), admission: admission)
     let result: [String: Tensor]
     do {
-      result = try await session.run([input: Tensor(pixels, shape: [1, 1, 28, 28])], outputs: [output])
+      result = try await Catalog.mnist.run(session, ["image": Tensor(pixels, shape: [1, 1, 28, 28])])
     } catch {
       await session.close()
       throw error
     }
     await session.close()
-    guard let logits = result[output], logits.shape == [1, 10] else {
-      throw Failure("Expected \(output) with shape [1, 10]. Check the installed model.")
+    guard let logits = result["scores"], logits.shape == [1, 10] else {
+      throw Failure("Expected digit scores with shape [1, 10]. Check the installed model.")
     }
     let scores = try logits.floats()
     guard scores.count == 10, scores.allSatisfy(\.isFinite),

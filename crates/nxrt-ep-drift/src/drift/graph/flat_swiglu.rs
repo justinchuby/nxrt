@@ -294,7 +294,7 @@ mod tests {
             recognize(
                 g,
                 &MatchSession::new(g).unwrap(),
-                g.node(NodeId(3)),
+                g.node(g.value(g.outputs()[0]).producer().unwrap()),
                 &banks,
                 &Default::default(),
             )
@@ -304,6 +304,38 @@ mod tests {
         assert!(!matches(&native_graph(320, 384, 0.5), flat));
         for reverse in [false, true] {
             let g = graph(320, 384, reverse, 1.);
+            // A producer may supply the original product, a standardized
+            // Swish, or the entire SwiGLU. Verify the final compound match
+            // after the real shared passes, including both operand orders.
+            let mut decomposed = g.clone();
+            let gate = decomposed.node(NodeId(2)).inputs()[0].unwrap();
+            let out = decomposed.node(NodeId(2)).outputs()[0].unwrap();
+            let sig = decomposed.create_value(DataType::Float32, static_shape([1, 384]));
+            decomposed.replace_node(
+                NodeId(2),
+                Node::new(NodeId(2), "Sigmoid", vec![Some(gate)], vec![sig]),
+            );
+            let args = if reverse { [sig, gate] } else { [gate, sig] };
+            decomposed.insert_node(Node::new(
+                NodeId(0),
+                "Mul",
+                args.map(Some).to_vec(),
+                vec![out],
+            ));
+            decomposed.validate().unwrap();
+            use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+            assert!(nxrt_optimizer::standard_fusion::LocalSwish::applicable(
+                &decomposed
+            ));
+            nxrt_optimizer::standard_fusion::LocalSwish
+                .run(&mut decomposed, &PassContext::new())
+                .unwrap();
+            assert!(matches(&decomposed, flat));
+            nxrt_optimizer::StandardOpFusion::new()
+                .run(&mut decomposed, &PassContext::new())
+                .unwrap();
+            assert!(decomposed.nodes().values().any(|n| n.op_type == "SwiGLU"));
+            assert!(matches(&decomposed, flat));
             assert!(matches(&g, flat));
             assert!(!matches(
                 &g,

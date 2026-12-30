@@ -1,3 +1,4 @@
+import PlaygroundKit
 import CoreTransferable
 import ImageIO
 import NXRT
@@ -78,7 +79,7 @@ struct Photo: Transferable {
   }
 
   static func normalizer(_ admission: HostAdmission) async throws -> Session {
-    guard let graph = Bundle.main.url(forResource: "mobilenet_input.onnx", withExtension: "textproto") else {
+    guard let graph = Bundle.main.url(forResource: Catalog.normalize.artifact, withExtension: nil) else {
       throw LabError("Missing MobileNet preprocessing graph. Reinstall Playground.")
     }
     return try await Session.load(graph, admission: admission)
@@ -88,7 +89,7 @@ struct Photo: Transferable {
     let prepare = try await Self.normalizer(admission)
     let inputs: [String: Tensor]
     do {
-      inputs = try await prepare.run(["rgb": rgb], outputs: ["input"])
+      inputs = try await Catalog.normalize.run(prepare, ["rgb": rgb])
     } catch {
       await prepare.close()
       throw error
@@ -130,9 +131,9 @@ struct Classifier: Sendable {
 
   func classify(_ photo: Photo) async throws -> Photo.Prediction {
     try Task.checkCancellation()
-    let inputs = try await prepare.run(["rgb": photo.rgb], outputs: ["input"])
+    let inputs = try await Catalog.normalize.run(prepare, ["rgb": photo.rgb])
     try Task.checkCancellation()
-    let output = try await model.run(inputs, outputs: ["output"])
+    let output = try await Catalog.mobilenet.run(model, inputs)
     guard let scores = try output["output"]?.floats(), scores.count == 1000, labels.count == scores.count,
           scores.allSatisfy(\.isFinite), let best = scores.max() else { throw PhotoError.scores }
     let weights = scores.map { exp(Double($0) - Double(best)) }
@@ -294,14 +295,14 @@ private struct SegmentPhoto: Transferable {
     let model = try await Session.load(pin.open(in: root), maxLoadBytes: 5_000_000, admission: admission)
     let outputs: [String: Tensor]
     do {
-      outputs = try await model.run(["input.1": Tensor(input, shape: [1, 3, 320, 320])], outputs: ["1959"])
+      outputs = try await Catalog.u2netp.run(model, ["image": Tensor(input, shape: [1, 3, 320, 320])])
     } catch {
       await model.close()
       throw error
     }
     await model.close()
     try Task.checkCancellation()
-    guard let output = outputs["1959"], output.shape == [1, 1, 320, 320],
+    guard let output = outputs["mask"], output.shape == [1, 1, 320, 320],
           let scores = try? output.floats(), scores.count == count,
           scores.allSatisfy({ (0...1).contains($0) }) else {
       throw LabError("Expected a finite 320 × 320 foreground mask.")
@@ -416,7 +417,7 @@ struct KolamLab: View {
     let model = try await Session.load(pin.open(in: root), maxLoadBytes: 3_000_000, admission: admission)
     let outputs: [String: Tensor]
     do {
-      outputs = try await model.run(["z": Tensor(z, shape: [1, 100])], outputs: ["picture"])
+      outputs = try await Catalog.kolam.run(model, ["noise": Tensor(z, shape: [1, 100])])
     } catch {
       await model.close()
       throw error

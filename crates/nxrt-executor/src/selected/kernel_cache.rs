@@ -1330,50 +1330,58 @@ impl KernelCache {
         Ok(())
     }
 
-    pub(super) fn snapshot_block_quantized_moe_traffic(
-        &self,
+    pub(super) fn snapshot_block_quantized_moe_traffic<'a>(
+        caches: impl Iterator<Item = &'a Self>,
     ) -> Result<nxrt_ep_api::BlockQuantizedMoeTraffic> {
         let mut visited = HashSet::new();
         let mut total = nxrt_ep_api::BlockQuantizedMoeTraffic::default();
         let mut physical_dram_bytes = 0_u64;
         let mut physical_complete = true;
         let mut observed = false;
-        for (key, kernel) in &self.entries {
-            if !visited.insert(key.node) {
-                continue;
-            }
-            let Some(snapshot) = kernel.kernel().snapshot_block_quantized_moe_traffic()? else {
-                continue;
-            };
-            observed = true;
-            total.uploaded_whole_bank_bytes = total
-                .uploaded_whole_bank_bytes
-                .checked_add(snapshot.uploaded_whole_bank_bytes)
-                .ok_or_else(|| RuntimeError::Internal("uploaded BQMoE bytes overflow".into()))?;
-            total.committed_whole_bank_bytes = total
-                .committed_whole_bank_bytes
-                .checked_add(snapshot.committed_whole_bank_bytes)
-                .ok_or_else(|| RuntimeError::Internal("committed BQMoE bytes overflow".into()))?;
-            total.logical_route_demand_bytes = total
-                .logical_route_demand_bytes
-                .checked_add(snapshot.logical_route_demand_bytes)
-                .ok_or_else(|| RuntimeError::Internal("logical BQMoE bytes overflow".into()))?;
-            total.unique_selected_expert_bytes = total
-                .unique_selected_expert_bytes
-                .checked_add(snapshot.unique_selected_expert_bytes)
-                .ok_or_else(|| RuntimeError::Internal("unique BQMoE bytes overflow".into()))?;
-            total.page_ins = total
-                .page_ins
-                .checked_add(snapshot.page_ins)
-                .ok_or_else(|| RuntimeError::Internal("BQMoE page-ins overflow".into()))?;
-            match snapshot.physical_dram_bytes {
-                Some(bytes) => {
-                    physical_dram_bytes =
-                        physical_dram_bytes.checked_add(bytes).ok_or_else(|| {
-                            RuntimeError::Internal("physical BQMoE bytes overflow".into())
-                        })?;
+        for cache in caches {
+            // Node IDs are local to the prepared region.
+            visited.clear();
+            for (key, kernel) in &cache.entries {
+                if !visited.insert(key.node) {
+                    continue;
                 }
-                None => physical_complete = false,
+                let Some(snapshot) = kernel.kernel().snapshot_block_quantized_moe_traffic()? else {
+                    continue;
+                };
+                observed = true;
+                total.uploaded_whole_bank_bytes = total
+                    .uploaded_whole_bank_bytes
+                    .checked_add(snapshot.uploaded_whole_bank_bytes)
+                    .ok_or_else(|| {
+                        RuntimeError::Internal("uploaded BQMoE bytes overflow".into())
+                    })?;
+                total.committed_whole_bank_bytes = total
+                    .committed_whole_bank_bytes
+                    .checked_add(snapshot.committed_whole_bank_bytes)
+                    .ok_or_else(|| {
+                        RuntimeError::Internal("committed BQMoE bytes overflow".into())
+                    })?;
+                total.logical_route_demand_bytes = total
+                    .logical_route_demand_bytes
+                    .checked_add(snapshot.logical_route_demand_bytes)
+                    .ok_or_else(|| RuntimeError::Internal("logical BQMoE bytes overflow".into()))?;
+                total.unique_selected_expert_bytes = total
+                    .unique_selected_expert_bytes
+                    .checked_add(snapshot.unique_selected_expert_bytes)
+                    .ok_or_else(|| RuntimeError::Internal("unique BQMoE bytes overflow".into()))?;
+                total.page_ins = total
+                    .page_ins
+                    .checked_add(snapshot.page_ins)
+                    .ok_or_else(|| RuntimeError::Internal("BQMoE page-ins overflow".into()))?;
+                match snapshot.physical_dram_bytes {
+                    Some(bytes) => {
+                        physical_dram_bytes =
+                            physical_dram_bytes.checked_add(bytes).ok_or_else(|| {
+                                RuntimeError::Internal("physical BQMoE bytes overflow".into())
+                            })?;
+                    }
+                    None => physical_complete = false,
+                }
             }
         }
         total.physical_dram_bytes = (observed && physical_complete).then_some(physical_dram_bytes);

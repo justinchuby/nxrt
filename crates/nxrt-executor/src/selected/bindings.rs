@@ -1804,40 +1804,7 @@ impl Executor {
         inputs: &[(&str, &Tensor)],
         maps: &[(&str, &nxrt_tensor::map_sequence::MapValue)],
     ) -> Result<Vec<SessionOutput>> {
-        let mut bound_maps = Vec::with_capacity(maps.len());
-        for &(name, map) in maps {
-            let vid = *self
-                .input_ports
-                .index
-                .get(name)
-                .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
-            let expected = super::ml_maps::map_types(self.graph.value(vid)).ok_or_else(|| {
-                RuntimeError::SequenceOp {
-                    op: "<graph input>".into(),
-                    reason: format!(
-                        "input '{name}' is not a supported map; bind tensor inputs separately"
-                    ),
-                }
-            })?;
-            let actual = (map.keys().dtype(), map.value_dtype());
-            if expected != actual {
-                return Err(RuntimeError::SequenceOp {
-                    op: "<graph input>".into(),
-                    reason: format!(
-                        "input '{name}' expects map key and value types {expected:?}, got {actual:?}; supply a map matching both declared types"
-                    ),
-                });
-            }
-            if bound_maps.iter().any(|&(bound, _)| bound == vid) {
-                return Err(RuntimeError::SequenceOp {
-                    op: "<graph input>".into(),
-                    reason: format!(
-                        "map input '{name}' was supplied twice; provide one map per input"
-                    ),
-                });
-            }
-            bound_maps.push((vid, map));
-        }
+        let bound_maps = self.input_ports.bind_maps(&self.graph, maps)?;
         let mut external = ExternalBindings {
             map_inputs: &bound_maps,
             ..Default::default()
@@ -1925,7 +1892,16 @@ impl Executor {
     pub fn snapshot_block_quantized_moe_traffic(
         &self,
     ) -> Result<nxrt_ep_api::BlockQuantizedMoeTraffic> {
-        self.cache.snapshot_block_quantized_moe_traffic()
+        Self::snapshot_region_traffic(std::iter::once(self))
+    }
+
+    /// Sum each region's distinct kernels and compute a single byte-weighted hit rate.
+    pub fn snapshot_region_traffic<'a>(
+        regions: impl Iterator<Item = &'a Self>,
+    ) -> Result<nxrt_ep_api::BlockQuantizedMoeTraffic> {
+        super::kernel_cache::KernelCache::snapshot_block_quantized_moe_traffic(
+            regions.map(|region| &region.cache),
+        )
     }
 
     #[cfg(all(test, feature = "gpu-tests"))]

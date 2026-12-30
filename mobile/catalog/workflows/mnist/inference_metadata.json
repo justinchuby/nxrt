@@ -1,0 +1,28 @@
+{
+  "schema_version": "v2",
+  "pipeline": {
+    "workflow": {
+      "publication_mode": "commit_only",
+      "inputs": {
+        "image": {"contract": {"dtype": "float32", "shape": [1, 1, 28, 28]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "image"}}
+      },
+      "outputs": {
+        "scores": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 10]}, "role": "tensor", "stage": "pre_adapter"}
+      },
+      "components": {"mnist": {"implementation": {"kind": "onnx", "artifact": "mnist-12.onnx"}}},
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "mnist",
+          "inputs": {
+            "Input3": "image"
+          },
+          "outputs": {
+            "Plus214_Output_0": "r.scores"
+          }
+        },
+        {"kind": "emit", "value": "r.scores", "output": "scores", "mode": "replace"}
+      ]
+    }
+  }
+}

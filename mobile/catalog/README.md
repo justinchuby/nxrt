@@ -5,6 +5,55 @@ The apps download weights only on request. Model cards and preprocessing
 instructions are available for [MNIST](https://huggingface.co/onnxmodelzoo/mnist-12)
 and [MobileNetV2](https://huggingface.co/onnxmodelzoo/mobilenetv2-12).
 
+## What controls execution
+
+The pins in this directory select bytes. The v2 [inference metadata](workflows)
+selects graph ports, tensor contracts, emitted values and decoder vocabulary
+and stop IDs. Both apps consume the same declarations. Changes to a physical
+port name belong in the corresponding Invoke step.
+
+```text
+signed workflow → validate_metadata → catalog_bindings.py → Swift / Kotlin bindings
+verified local graph + application tensors → CatalogCall → Session → checked emissions
+```
+
+This is a build-time subset for pinned examples. Each stage accepts application
+tensors, invokes one ONNX component and emits materialized results. The app can
+request a subset of those results. Within a call each symbolic dimension has
+one value. Across calls, the same logical input and output key identifies
+feedback in these examples. Fixed state starts with zeros and variable history
+starts empty. Never infer a cache pair from graph spelling or output order.
+The catalog compiler rejects other programs. It does not load arbitrary
+downloaded metadata. Use the managed workflow SDK for packaged generation.
+
+The examples still own prompt construction, sampling loops, media handling
+and presentation. In particular the community Nano Q4 graphs have tensor
+caches. They are distinct from the opaque-state checkpoint importer.
+The generic Lab intentionally allows direct input and output selection for
+an arbitrary ONNX graph.
+
+| Demo | Declared stages |
+| --- | --- |
+| Handwriting, classification, segmentation, patterns | mnist, normalize → mobilenet, u2netp, kolam |
+| Tickets, speech synthesis, story completion | mnli, mms, tiny |
+| Speech recognition | nemoFeatures → nemo, nanoFeatures → nanoEncoder → nanoDecoder, starlingFeatures → starlingEncoder + starlingDecoder → starlingJoiner |
+
+Run these from the repository root after editing a declaration. Omit
+`--check` to regenerate both targets.
+
+```sh
+cargo run --locked -p nxrt-metadata --bin validate_metadata -- --metadata-only mobile/catalog/workflows/*
+python3 mobile/catalog_bindings.py --check
+python3 mobile/test_catalog_bindings.py
+```
+
+For offline host qualification, populate a directory per stage with the pinned
+graph at its declared relative path, including external data. Put bundled
+preprocessing graphs in their stage directories too. Run
+`NXRT_CATALOG_ROOT=/absolute/path swift test --filter CatalogTests` from
+`mobile/apple` with the SDK staged. This exercises real graphs on synthetic
+inputs and checks second-call feedback. It does not measure output quality.
+
 Both apps bundle the following unmodified files for the MobileNetV2 example.
 
 - [synset.txt](https://github.com/onnx/models/blob/c5cae0f1942c8d7727372c7b1f6b485aa39e4421/validated/vision/classification/synset.txt)

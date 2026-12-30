@@ -70,7 +70,9 @@ encoding. A new package directory defaults to binary.
 
 ```sh
 nxrt import ./checkpoint -o ./checkpoint/model.onnx.json
+nxrt import ./checkpoint --package assistant.nxrtpackage
 nxrt import ./checkpoint --package-dir model-package --model-format textproto
+nxrt pack model-package -o assistant-text.nxrtpackage
 nxrt import model.gguf -o decoder.onnx
 nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
 nxrt import model.gguf --package-dir graph-only --exclude-weights
@@ -92,7 +94,7 @@ includes ONNX function bodies for supported GGUF operators. Other operators
 still require runtime support.
 
 For [Diffusers](crates/onnx-diffusers-importer/README.md), pass the directory
-containing `model_index.json`. Multi-graph pipelines require `--package-dir`,
+containing `model_index.json`. Multi-graph pipelines require either `--package` or `--package-dir`, plus
 `--latent-height`, `--latent-width` and `--steps`. Use `--batch` (default 1)
 and `--guidance-scale` as needed. FLUX also requires `--t5-tokens`.
 For guided profiles, `--guidance-scale` sets an overridable FP32 scalar

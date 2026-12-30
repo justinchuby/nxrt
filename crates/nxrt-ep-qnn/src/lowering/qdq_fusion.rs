@@ -1771,7 +1771,7 @@ pub fn try_lower_qdq_residual_at_quantize(
                 if !runtime
                     .config()
                     .ablation
-                    .select(nxrt_optimizer::ablation::Fusion::QnnQdqActivationMatMul)
+                    .select(crate::fusion::Rules::QnnQdqActivationMatMul)
                 {
                     return None;
                 }
@@ -1921,7 +1921,7 @@ pub fn try_lower_qdq_residual_at_quantize(
             && !runtime
                 .config()
                 .ablation
-                .select(nxrt_optimizer::ablation::Fusion::QnnQdqBinary)
+                .select(crate::fusion::Rules::QnnQdqBinary)
         {
             return None;
         }
@@ -1995,7 +1995,7 @@ pub fn try_lower_qdq_residual_at_quantize(
                 if !runtime
                     .config()
                     .ablation
-                    .select(nxrt_optimizer::ablation::Fusion::QnnQdqBias)
+                    .select(crate::fusion::Rules::QnnQdqBias)
                 {
                     return None;
                 }
@@ -2078,7 +2078,7 @@ pub fn try_lower_qdq_residual_at_quantize(
                 if !runtime
                     .config()
                     .ablation
-                    .select(nxrt_optimizer::ablation::Fusion::QnnQdqConcat)
+                    .select(crate::fusion::Rules::QnnQdqConcat)
                 {
                     return None;
                 }
@@ -2188,9 +2188,9 @@ pub fn try_lower_qdq_residual_at_quantize(
                 .config()
                 .ablation
                 .select(if qnn_op_type == "Reshape" {
-                    nxrt_optimizer::ablation::Fusion::QnnQdqReshape
+                    crate::fusion::Rules::QnnQdqReshape
                 } else {
-                    nxrt_optimizer::ablation::Fusion::QnnQdqUnary
+                    crate::fusion::Rules::QnnQdqUnary
                 })
         {
             return None;
@@ -2508,7 +2508,8 @@ mod tests {
     #[cfg(feature = "fusion-ablation")]
     #[test]
     fn ablation_declines_qdq_without_claiming_its_producers() {
-        use nxrt_optimizer::ablation::{Ablation, Fusion};
+        use crate::fusion::Rules as Fusion;
+        use nxrt_optimizer::ablation::Ablation;
         let f = runtime_qdq_matmul_fixture(None);
         let mut config = QnnConfig::htp();
         let off = Ablation::default()

@@ -33,12 +33,20 @@ synthetic tensor `talker.output_codes` of shape `[1, F, G]` (int64), routed to
 the vocoder by the dataflow edge `talker.output_codes -> vocoder.codes`. The
 per-frame hidden binding is the edge `talker.last_hidden_state ->
 code_predictor.inputs_embeds` (inner step 0 seed).
+
+The v2 graph fixture exposes tensor calls. The caller implements any
+iteration, selection and media processing described above.
 """
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 import onnx
@@ -451,58 +459,6 @@ def build_vocoder(path: Path) -> None:
     )
 
 
-def write_metadata(path: Path) -> None:
-    path.write_text(
-        f"""# Tiny nested-autoregressive (multi-decoder TTS) pipeline fixture.
-# Built by scripts/build_tiny_tts_nested.py; exercises the nested_autoregressive
-# contract (DESIGN.md §20.3): an OUTER talker AR loop where each frame drives an
-# INNER code_predictor AR loop of num_code_groups steps, seeded by the talker's
-# last_hidden_state. Assembled codes are published as `talker.output_codes`
-# [1, frames, num_code_groups] and vocoded into a waveform.
-pipeline:
-  models:
-    talker:
-      filename: talker.onnx.textproto
-      type: decoder
-      tokenizer: tokenizer.json
-    code_predictor:
-      filename: code_predictor.onnx.textproto
-      type: decoder
-    vocoder:
-      filename: vocoder.onnx.textproto
-      type: vocoder
-  dataflow:
-    # Per-frame hidden binding: inner step 0 seed.
-    - from: talker.last_hidden_state
-      to: code_predictor.inputs_embeds
-      dtype: fp32
-      device_transfer: false
-    # Assembled per-frame codes -> vocoder.
-    - from: talker.output_codes
-      to: vocoder.codes
-      dtype: int64
-      device_transfer: false
-  strategy:
-    kind: composite
-    stages:
-      - name: generate_codes
-        strategy:
-          kind: nested_autoregressive
-          outer: talker
-          inner: code_predictor
-          num_code_groups: {NUM_CODE_GROUPS}
-          max_tokens: {MAX_FRAMES}
-      - name: vocode
-        strategy:
-          kind: single_pass
-          model: vocoder
-  audio:
-    sample_rate: 16000
-    output: vocoder.audio
-"""
-    )
-
-
 def _expected_codes() -> np.ndarray:
     codes = np.zeros((MAX_FRAMES, NUM_CODE_GROUPS), dtype=np.int64)
     for f in range(MAX_FRAMES):
@@ -593,7 +549,7 @@ def main() -> None:
     build_code_predictor(args.output / "code_predictor.onnx.textproto")
     build_vocoder(args.output / "vocoder.onnx.textproto")
     write_tokenizer(args.output / "tokenizer.json", VOCAB)
-    write_metadata(args.output / "inference_metadata.yaml")
+    write_stages(args.output, "talker", "code_predictor", "vocoder")
     if not args.no_validate:
         validate_with_ort(args.output)
     total_size = sum(path.stat().st_size for path in args.output.iterdir())

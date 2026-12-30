@@ -948,7 +948,7 @@ fn recognize_scoped(
         .zip(nodes.iter())
         .map(|(w, node)| {
             w.filter(|_| {
-                use nxrt_optimizer::ablation::Fusion;
+                use crate::fusion::Rules as Fusion;
                 !enabled
                     || ablation.select(match node.op_type.as_str() {
                         "GroupedMatMul" => Fusion::MlxPackedGrouped,
@@ -2581,7 +2581,8 @@ mod certification_tests {
     #[cfg(feature = "fusion-ablation")]
     #[test]
     fn ablation_preserves_grouped_certification() {
-        use nxrt_optimizer::ablation::{Ablation, Fusion};
+        use crate::fusion::Rules as Fusion;
+        use nxrt_optimizer::ablation::Ablation;
         let off = Ablation::default()
             .without([Fusion::MlxPackedGrouped])
             .observed();

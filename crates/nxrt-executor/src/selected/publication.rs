@@ -231,7 +231,8 @@ impl RegionOutputs<'_> {
         Ok(())
     }
 
-    pub(super) fn push_value(&mut self, value: SessionOutput) -> Result<()> {
+    /// Publish an owned typed graph value in source output order.
+    pub fn push_value(&mut self, value: SessionOutput) -> Result<()> {
         match &mut self.0 {
             Destination::Values(values) => values.push(value),
             _ => return Err(RuntimeError::SequenceOp {

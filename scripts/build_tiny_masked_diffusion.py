@@ -7,11 +7,19 @@ decreasing* confidence (position 0 highest). Driven by nxrt's
 ``masked_diffusion`` scheduler (mask_token_id=1, num_steps=4), the loop unmasks
 one highest-confidence position per step, so the all-mask seed [1,1,1,1] refines
 to [2,3,4,5] — a deterministic proof of the discrete language-diffusion loop.
+
+The v2 graph fixture exposes tensor calls. The caller implements any
+iteration, selection and media processing described above.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 import onnx
@@ -20,25 +28,6 @@ import onnx_ir as ir
 TARGET = [2, 3, 4, 5]
 VOCAB = 6
 MASK_TOKEN = 1
-
-METADATA = """\
-pipeline:
-  models:
-    denoiser:
-      filename: lm.onnx.textproto
-      type: denoiser
-  dataflow:
-    - from: denoiser.logits
-      to: denoiser.input_ids
-  strategy:
-    kind: iterative
-    denoiser: denoiser
-    num_steps: 4
-    scheduler_config:
-      kind: masked_diffusion
-      mask_token_id: 1
-"""
-
 
 def build(output_dir: Path) -> None:
     # Fixed logits: argmax at TARGET[s], confidence = 10 - 2*s (decreasing).
@@ -72,7 +61,7 @@ def build(output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     ir.save(model, output_dir / "lm.onnx.textproto", format="textproto")
     onnx.checker.check_model(ir.to_proto(model))
-    (output_dir / "inference_metadata.yaml").write_text(METADATA)
+    write_stages(output_dir, "lm")
     print(f"Wrote {output_dir} (target {TARGET}, mask {MASK_TOKEN})")
 
 
