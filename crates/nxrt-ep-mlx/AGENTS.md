@@ -26,3 +26,7 @@ from failed attempts before retry. Count applied region ranges and actual
 handler dispatches. A packed certificate or a cached closure alone cannot
 establish a kernel hit. Preserve independent region templates and keep
 diagnostic state out of ordinary builds.
+
+Use optimizer selection proofs for deferred packed edges. Preserve the exact
+input slot, capture and external-output checks and require a common compiled
+span before suppressing any producer.

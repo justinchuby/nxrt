@@ -61,7 +61,9 @@ def audit():
         for path in (ep / "src").rglob("*.rs"):
             text = path.read_text()
             contents.append(text)
-            if owner == "drift" and path.name in {"graph.rs", "plan.rs", "emission.rs"}:
+            if owner == "drift" and (
+                path.name == "graph.rs" or (ep / "src/drift/graph") in path.parents
+            ):
                 if re.search(r"\bskipped_views\s*\.\s*(?:insert|remove|extend|clear|retain)\b", text):
                     errors.append(f"{path}: only Selection may change node ownership")
                 if re.search(r"\.ablation\s*\.\s*select\s*\(", text):

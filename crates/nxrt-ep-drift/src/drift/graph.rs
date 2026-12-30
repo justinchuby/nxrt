@@ -40,8 +40,8 @@ mod group;
 mod half_attention;
 mod prepare;
 mod scatter_pairs;
-mod selection;
 pub(crate) use half_attention::dense_float_source;
+use nxrt_optimizer::selection;
 mod admission;
 mod half_causal;
 mod half_layer;
@@ -338,7 +338,7 @@ fn compile_graph(
     )?;
     let mut builder = device.builder()?;
     let inputs = bindings::bind(
-        &plan,
+        &plan.layout,
         &mut builder,
         shifted_filters,
         chunk_limit,

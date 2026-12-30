@@ -43,3 +43,8 @@ checks in the ordered Emitter handlers. A handler returning true must have
 handled the node or proved that its owner will publish its result. Put
 temporary tensor handles in emission scratch, never in the discovery plan.
 Keep specialization and resident ownership in graph/execution.rs.
+
+Resolve competing candidates in discovery. Freeze ordered typed steps before
+binding. Keep operation-specific emission beside its rule family and reserve
+late contractions through optimizer Selection. Preserve fallbacks when a
+larger proposal is disabled. Check plan parity and actual emitted dispatches.

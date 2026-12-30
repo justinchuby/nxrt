@@ -1,0 +1,253 @@
+use super::*;
+impl Emitter<'_, '_> {
+    pub(super) fn packed_swi_glu(&mut self, pair: PackedSwiGluPair) -> Result<()> {
+        let graph = self.plan.graph;
+        let input_shape = logical_shape(graph, pair.activation)?;
+        let output_shape = logical_shape(graph, pair.output)?;
+        let activation = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            pair.activation,
+        )?;
+        let gate_weights = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            pair.gate_weights,
+        )?;
+        let up_weights = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            pair.up_weights,
+        )?;
+        let result = crate::packed_matmul::emit_graph_packed_swiglu(
+            &mut self.builder,
+            graph.node(pair.gate_proj),
+            graph.node(pair.up_proj),
+            &activation,
+            &gate_weights,
+            &up_weights,
+            &input_shape,
+            &output_shape,
+        )?;
+        self.inputs.values.insert(pair.output, result);
+        Ok(())
+    }
+
+    pub(super) fn gated_projection(&mut self, gated: Q8ScalarGate) -> Result<()> {
+        let graph = self.plan.graph;
+        let input_shape = logical_shape(graph, gated.activation)?;
+        let weight_shape = logical_shape(graph, gated.weights)?;
+        let output_shape = logical_shape(graph, gated.output)?;
+        let activation = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            gated.activation,
+        )?;
+        let weights = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            gated.weights,
+        )?;
+        let gate_scalar = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            gated.gate_scalar,
+        )?;
+        let result = crate::packed_matmul::emit_graph_with_gate(
+            &mut self.builder,
+            graph.node(gated.proj),
+            &activation,
+            &weights,
+            &input_shape,
+            (DataType::Uint8, &weight_shape),
+            &output_shape,
+            self.plan.subgroup,
+            false,
+            None,
+            Some(&gate_scalar),
+            None,
+        )?;
+        self.inputs.values.insert(gated.output, result);
+        Ok(())
+    }
+
+    pub(super) fn input_gate(&mut self, id: NodeId, ig: Q8VectorInputGate) -> Result<()> {
+        let graph = self.plan.graph;
+        let node = graph.node(id);
+        let input_shape = logical_shape(graph, ig.mul_output)?;
+        let weight_shape = logical_shape(graph, ig.weights)?;
+        let output_shape = logical_shape(graph, ig.output)?;
+        let activation = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            ig.activation,
+        )?;
+        let gate = bind_value(graph, &mut self.builder, &mut self.inputs.values, ig.gate)?;
+        let weights = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            ig.weights,
+        )?;
+        let result = crate::packed_matmul::emit_graph_with_gate(
+            &mut self.builder,
+            node,
+            &activation,
+            &weights,
+            &input_shape,
+            (DataType::Uint8, &weight_shape),
+            &output_shape,
+            self.plan.subgroup,
+            false,
+            None,
+            None,
+            Some(&gate),
+        )?;
+        self.inputs.values.insert(ig.output, result);
+        Ok(())
+    }
+
+    pub(super) fn gated_norm(&mut self, id: NodeId, fusion: GatedRms) -> Result<()> {
+        let graph = self.plan.graph;
+        let node = graph.node(id);
+        let norm = graph.node(fusion.norm);
+        let shape = logical_shape(graph, fusion.input)?;
+        let scale_shape = logical_shape(graph, fusion.scale)?;
+        let spec = crate::layer_normalization::Spec::rms(
+            norm,
+            graph.effective_opset(norm).unwrap_or(0),
+            shape.len(),
+        )
+        .expect("matched RMSNormalization");
+        let wire = aligned_wire(&scale_shape, &shape)
+            .ok_or_else(|| unsupported(node, "gated RMS scale exceeds BHWC limits"))?;
+        let input = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            fusion.input,
+        )?;
+        let scale = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            fusion.scale,
+        )?;
+        let scale = self.builder.reshape(&scale, wire)?;
+        let gate = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            fusion.gate,
+        )?;
+        let (gate, gate_read) = if let Some([groups, channels, width]) = fusion.permuted {
+            let heads = groups * channels;
+            let layout = [1, 1, heads, width];
+            if input.shape() != layout {
+                return Err(unsupported(
+                    node,
+                    "permuted gated RMS requires a single row of heads",
+                ));
+            }
+            let gate = gate.storage_view()?;
+            let slice_off = fusion.gate_slice_offset;
+            let (gate, read) = match gate.shape() {
+                [1, 1, 1, words]
+                    if heads
+                        .checked_mul(width)
+                        .and_then(|n| slice_off.checked_mul(4)?.checked_add(n))
+                        .is_some_and(|end| end <= words) =>
+                {
+                    let expr = if slice_off == 0 {
+                        "args.gate.Read(0, 0, source_head * args.output.Slices() + slice)"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "args.gate.Read(0, 0, {slice_off} + source_head * args.output.Slices() + slice)"
+                        )
+                    };
+                    (gate, expr)
+                }
+                [1, h, w, c] if slice_off == 0 && [h, w, c] == [groups, channels, width] => (
+                    gate,
+                    "args.gate.Read(source_head % CHANNELS, source_head / CHANNELS, slice)"
+                        .to_owned(),
+                ),
+                _ if slice_off == 0 => (
+                    self.builder.reshape(&gate, layout)?,
+                    "args.gate.Read(source_head, 0, slice)".to_owned(),
+                ),
+                _ => {
+                    return Err(unsupported(
+                        node,
+                        "sliced gated RMS requires flat channel storage",
+                    ));
+                }
+            };
+            let read = read.replace("CHANNELS", &channels.to_string());
+            (
+                gate,
+                Some(format!(
+                    "int source_head = (x % {groups}) * {channels} + x / {groups}; float4 gate = {read};"
+                )),
+            )
+        } else {
+            (gate, None)
+        };
+        let result = spec.emit_graph_gated_rms(
+            &mut self.builder,
+            &input,
+            &scale,
+            Some((&gate, gate_read.as_deref())),
+            &retained_axes(&shape),
+            self.plan.subgroup,
+        )?;
+        self.inputs.values.insert(fusion.output, result);
+        Ok(())
+    }
+
+    pub(super) fn snake(&mut self, fusion: snake::Snake) -> Result<()> {
+        let graph = self.plan.graph;
+        let [x, a, b] = fusion
+            .inputs
+            .map(|v| bind_value(graph, &mut self.builder, &mut self.inputs.values, v));
+        let result = snake::emit(
+            &mut self.builder,
+            [x?, a?, b?],
+            tensor(graph, fusion.output)?,
+        )?;
+        self.inputs.values.insert(fusion.output, result);
+        Ok(())
+    }
+
+    pub(super) fn l2_norm(&mut self, id: NodeId, x: ValueId) -> Result<()> {
+        let graph = self.plan.graph;
+        let node = graph.node(id);
+        let x = bind_value(graph, &mut self.builder, &mut self.inputs.values, x)?;
+        let output = node.output_values().next().expect("normalized output");
+        let target = tensor(graph, output)?;
+        let heads = target.shape()[2] as u32;
+        // SAFETY: one group computes a complete head of 32 aligned vectors.
+        let result = unsafe {
+            self.builder.shader(
+                L2_SUM_OF_SQUARES,
+                &[(c"x", &x)],
+                &[(c"output", target)],
+                Some([heads * 32, 1, 1]),
+                Some([32, 1, 1]),
+            )
+        }?;
+        self.inputs.values.insert(
+            output,
+            result.into_iter().next().expect("one normalized output"),
+        );
+        Ok(())
+    }
+}

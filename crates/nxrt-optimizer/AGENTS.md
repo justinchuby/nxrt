@@ -39,3 +39,7 @@ When moving a rule, test standard and decomposed inputs. Check numerical
 and state semantics, downstream compound matches and fallback. Review the
 [current preparation pipeline](../../docs/architecture/EP_GRAPH_PREPARATION.md)
 alongside the target architecture.
+
+Own graph selection legality, private edge proofs and atomic upgrades in
+`selection`. Keep schedules caller-supplied. Never register provider rules,
+score kernels, or allocate backend objects here.

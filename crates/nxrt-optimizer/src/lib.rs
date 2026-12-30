@@ -50,6 +50,7 @@ pub mod quantized_matmul;
 pub mod rank_histogram;
 pub mod recognition;
 pub mod routed_moe;
+pub mod selection;
 mod simplify;
 pub use simplify::{ShareExpressions, SimplifyViews};
 pub mod standard_fusion;

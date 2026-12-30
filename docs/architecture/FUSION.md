@@ -175,17 +175,47 @@ Its diagnostics report the host-visible route, applied region ranges and
 instrumented handler selections. A library-internal kernel without an
 observable selection remains opaque.
 
+## Selection across providers
+
+The optimizer supplies ownership checks over one immutable revision. Providers
+supply the schedule, candidate members, published ports and an enable callback.
+Selection checks dependencies and external readers before calling that callback.
+Only a successful reservation changes ownership. Upgrades inherit the consumed
+nodes and published values of both participants. Keep the same skipped set for
+the life of a selection.
+
+The CPU Attention normalizer keeps the Attention anchor and publishes the
+reduction result. Its discarded score and optional cache ports must remain
+private. MLX already has ordered descriptors. Its packed decoder uses
+`ChainSelection` to walk backward from a specific consumer slot. A duplicate
+reader, external output, nested capture or out-of-order producer stops the walk.
+A region change invalidates the chain before any producer can be skipped.
+CUDA half-weight pruning and residual RMS matching take a snapshot of the
+boundary with `exposed_values`. They recheck ordinary uses on the live graph.
+Provider-specific weight, dtype and kernel tests stay in the provider.
+
 ## Drift compilation plan
 
 [Preparation](../../crates/nxrt-ep-drift/src/drift/graph/prepare.rs)
 borrows an unchanged graph or returns a validated private revision.
-[Selection](../../crates/nxrt-ep-drift/src/drift/graph/selection.rs) checks
+[Selection](../../crates/nxrt-optimizer/src/selection.rs) checks
 candidate ownership and schedule order on that revision.
 [Discovery](../../crates/nxrt-ep-drift/src/drift/graph/plan.rs) constructs
 a typed plan before [binding ports](../../crates/nxrt-ep-drift/src/drift/graph/bindings.rs).
 [Emission](../../crates/nxrt-ep-drift/src/drift/graph/emission.rs) consumes it
-in order and resolves remaining choices requiring concrete tensors. The anchor is the
-node at which the dispatch runs. Every additional result visible outside
+in order and resolves remaining choices requiring concrete tensors.
+
+Each discovery family owns temporary typed candidates. The schedule uses the
+shared topological positions to place the winning payloads directly into a
+vector. An ordinary node needs no kernel payload. Compound projections carry
+their participants together. A step borrows its original ports by anchor and
+carries redirected ports in the typed payload. Layout maps describe physical
+values and retained inputs. The emitter sees no family candidate tables.
+A late contraction rechecks ownership and can suppress a later step.
+A declined specialization keeps its smaller route. An emission error aborts
+compilation and discards staged observations.
+
+The anchor is the node at which the dispatch runs. Every additional result visible outside
 the candidate must be explicitly published.
 [Paired cache discovery](../../crates/nxrt-ep-drift/src/drift/graph/scatter_pairs.rs)
 groups compatible updates without mutating the schedule. The later write
