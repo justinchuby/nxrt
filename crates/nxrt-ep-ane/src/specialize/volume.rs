@@ -7,8 +7,8 @@ use super::*;
 fn carries_frames(n: &Node, slot: usize) -> bool {
     match n.op_type.as_str() {
         "Add" | "Mul" | "Concat" => true,
-        "Pad" | "Conv" | "GroupNormalization" | "Swish" | "Slice" | "Resize" | "Gather"
-        | "Transpose" => slot == 0,
+        "Pad" | "Conv" | "Div" | "ReduceL2" | "GroupNormalization" | "Swish" | "Slice"
+        | "Resize" | "Gather" | "Transpose" => slot == 0,
         _ => false,
     }
 }
@@ -60,6 +60,18 @@ pub(super) fn layouts(g: &Source, live: &HashSet<ValueId>) -> HashMap<ValueId, [
     layouts
 }
 
+pub(super) fn channel_norm(g: &Source, n: &Node, rank: usize) -> Result<bool> {
+    let axes = input(n, 1)?;
+    Ok(n.inputs().len() == 2
+        && dims(g, axes)? == [1]
+        && matches!(ints(g, axes)?.as_slice(), [axis] if nxrt_ir::try_resolve_axis(*axis, rank) == Some(1))
+        && n.attributes.iter().all(|(k, v)| match k.as_str() {
+            "keepdims" => v.as_int() == Some(1),
+            "noop_with_empty_axes" => matches!(v.as_int(), Some(0 | 1)),
+            _ => false,
+        }))
+}
+
 impl Compiler<'_> {
     pub(super) fn volume(&mut self, n: &Node, out: ValueId, shape: [usize; 4]) -> Result<Tensor> {
         let g = self.g;
@@ -77,6 +89,14 @@ impl Compiler<'_> {
         let target = dims(g, out)?;
         let axes = || movement::axis(n, 5);
         match n.op_type.as_str() {
+            // Stacking time along height preserves the channel axis. Keep the
+            // singleton channel so subsequent broadcasts retain this layout.
+            "ReduceL2" if n.inputs().len() == 2 && target == [batch, 1, t, h, w] => {
+                if !channel_norm(g, n, 5)? {
+                    return Err("expected a retained channel axis for volume ReduceL2".into());
+                }
+                Ok(self.b.reduction_l2_norm(&x, &[1])?)
+            }
             "Pad" => movement::video_pad(g, &self.b, n, &x),
             "Conv" => vision::volume_conv(g, &self.b, n, &x, out),
             "Slice" => movement::slice(g, &self.b, n, &x),
@@ -143,8 +163,22 @@ impl Compiler<'_> {
                 Ok(self.b.concat(&parts.iter().collect::<Vec<_>>(), 2, false)?)
             }
             "GroupNormalization" | "Swish" | "Add" | "Mul" if target == [batch, c, t, h, w] => {
-                if matches!(n.op_type.as_str(), "Add" | "Mul") && dims(g, input(n, 1)?)? != target {
-                    return Err("expected same-shape volume operands".into());
+                if matches!(n.op_type.as_str(), "Add" | "Mul") {
+                    let rhs = dims(g, input(n, 1)?)?;
+                    // A logical [C,1,1,1] broadcasts over NCTHW. Shift C
+                    // back to axis one after merging time into height.
+                    if rhs == [c, 1, 1, 1] && n.inputs().len() == 2 && n.attributes.is_empty() {
+                        let gain = self.value(input(n, 1)?)?;
+                        let gain = self.b.reshape(&gain, [1, c, 1, 1])?;
+                        return Ok(if n.op_type == "Mul" {
+                            self.b.multiplication(&x, &gain)?
+                        } else {
+                            self.b.addition(&x, &gain)?
+                        });
+                    }
+                    if rhs != target && !rhs.is_empty() {
+                        return Err("expected aligned volume, scalar or channel operand".into());
+                    }
                 }
                 self.standard_node(n)
             }

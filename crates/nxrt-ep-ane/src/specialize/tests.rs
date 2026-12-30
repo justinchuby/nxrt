@@ -1153,7 +1153,7 @@ fn unit_vector_fusion_requires_same_source_and_exact_l2_geometry() {
         assert_eq!(
             matches!(
                 Region::detect(&Source::from(&g), producer(&g, y, "Div").unwrap()).unwrap(),
-                Some(Region::UnitVector(_))
+                Some(Region::UnitVector(_, -1))
             ),
             valid
         );
@@ -11341,6 +11341,110 @@ fn native_volume_convolution_preserves_taps_and_frame_edges() {
         }
         let actual = run_native(temporal_conv_graph(t, k, s, front), &[&data]);
         assert_eq!(actual[0], expected, "frames={t} kt={k} spatial={s}");
+    }
+}
+
+fn volume_norm_graph(axis: i64, keep: i64) -> Graph {
+    let mut g = volume_conv_graph(3, 1, 1);
+    let x = g.outputs()[0];
+    let axes = weight(&mut g, DataType::Int64, &[1], &[axis]);
+    let norm = op(
+        &mut g,
+        "ReduceL2",
+        &[x, axes],
+        &[1, 1, 3, 3, 4],
+        &[("keepdims", Attribute::Int(keep))],
+    );
+    g.set_outputs(vec![norm]);
+    g
+}
+
+#[test]
+fn volume_norm_requires_retained_channel_axis() {
+    for axis in [1, -4] {
+        build(&volume_norm_graph(axis, 1)).unwrap();
+    }
+    for (axis, keep) in [(2, 1), (3, 1), (1, 0), (1, 2)] {
+        assert!(build(&volume_norm_graph(axis, keep)).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_norm_keeps_frames_and_pixels_independent() {
+    let data: Vec<_> = (0..72).map(|i| (i as f32 - 32.) / 8.).collect();
+    let y = run_native(volume_norm_graph(-4, 1), &[&data]);
+    assert_eq!(y[0].len(), 36);
+    for (i, &actual) in y[0].iter().enumerate() {
+        let a = data[i];
+        let b = data[i + 36] + 1.;
+        let expected = (a * a + b * b + (a + 2.) * (a + 2.)).sqrt();
+        assert!(
+            (actual - expected).abs() <= 0.002 * expected,
+            "pixel {i}: {actual} vs {expected}"
+        );
+    }
+}
+
+fn channel_unit_graph(floor: f32) -> Graph {
+    let mut g = volume_norm_graph(1, 1);
+    let norm = g.outputs()[0];
+    let x = g.node(g.value(norm).producer().unwrap()).inputs()[0].unwrap();
+    let eps = weight(&mut g, DataType::Float32, &[], &[floor]);
+    let denom = op(&mut g, "Max", &[norm, eps], &[1, 1, 3, 3, 4], &[]);
+    let unit = op(&mut g, "Div", &[x, denom], &[1, 3, 3, 3, 4], &[]);
+    let scale = weight(&mut g, DataType::Float32, &[], &[2f32]);
+    let scaled = op(&mut g, "Mul", &[unit, scale], &[1, 3, 3, 3, 4], &[]);
+    let gamma = weight(
+        &mut g,
+        DataType::Float32,
+        &[3, 1, 1, 1],
+        &[0.5f32, -0.5, 0.25],
+    );
+    let gain = op(&mut g, "Mul", &[scaled, gamma], &[1, 3, 3, 3, 4], &[]);
+    g.set_outputs(vec![gain]);
+    g
+}
+
+#[test]
+fn volume_unit_vector_requires_sub_half_floor() {
+    build(&channel_unit_graph(1e-12)).unwrap();
+    for f in [0., -1., 0.1] {
+        assert!(build(&channel_unit_graph(f)).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_norm_scales_before_squaring() {
+    let data: Vec<_> = (0..72).map(|i| (i as f32 - 32.) * 32.).collect();
+    let y = run_native(channel_unit_graph(1e-12), &[&data]);
+    for i in 0..36 {
+        let v = [data[i], data[i + 36] + 1., data[i] + 2.];
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for (c, x) in v.into_iter().enumerate() {
+            assert!((y[0][36 * c + i] - [1., -1., 0.5][c] * x / norm).abs() < 0.003);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_norm_handles_zero_vectors_on_spatial_frames() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 1, 2]));
+    g.add_input(x);
+    let axis = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let norm = op(&mut g, "ReduceL2", &[x, axis], &[1, 1, 1, 2], &[]);
+    let eps = weight(&mut g, DataType::Float32, &[], &[1e-12f32]);
+    let denom = op(&mut g, "Max", &[norm, eps], &[1, 1, 1, 2], &[]);
+    let unit = op(&mut g, "Div", &[x, denom], &[1, 2, 1, 2], &[]);
+    g.add_output(unit);
+    let y = run_native(g, &[&[0., 3., 0., -4.]]);
+    assert_eq!(y[0].len(), 4);
+    for (&a, b) in y[0].iter().zip([0., 0.6, 0., -0.8]) {
+        assert!((a - b).abs() < 0.002, "{a} vs {b}");
     }
 }
 
