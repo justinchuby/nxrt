@@ -439,6 +439,13 @@ struct TranscribeArgs {
     #[arg(long)]
     language: Option<String>,
 
+    /// Package-defined rendering mode for paired speech, e.g. clean or verbatim.
+    #[arg(long)]
+    transcript_mode: Option<String>,
+    /// Emit timed words or tokenizer pieces for paired speech.
+    #[arg(long)]
+    word_timestamps: bool,
+
     /// Optional prior transcript/context, when the model declares prompt conditioning.
     #[arg(long)]
     prompt: Option<String>,

@@ -1582,6 +1582,75 @@ fn resampled_valid_range(
     start..end
 }
 
+/// Reuse the filter bank across clips. Each clip starts its own pre-emphasis
+/// and per-frequency sample statistics, including after a stream revision.
+pub struct SpeechFrontend {
+    mel: LogMelExtractor,
+    max_seconds: usize,
+    preemphasis: f32,
+}
+impl SpeechFrontend {
+    pub fn new(
+        f: &nxrt_metadata::transcription::paired::Frontend,
+    ) -> Result<Self, AudioPreprocessError> {
+        f.validate().map_err(AudioPreprocessError::InvalidConfig)?;
+        let sample_rate = f.sampling_rate;
+        let mel = LogMelExtractor::from_config(LogMelConfig {
+            window: AnalysisWindow {
+                function: WindowFunction::Hann,
+                sampling: WindowSampling::Symmetric,
+            },
+            center_padding: CenterPadding::Zero,
+            frame_count: AnalysisFrameCount::HopFloor,
+            logarithm: MelLogarithm::new(MelLogBase::Natural, MelFloorMode::Add, 2f32.powi(-24))?,
+            projection: SpectrumProjection::Power,
+            n_mels: f.feature_size,
+            sample_rate,
+            n_fft: f.n_fft,
+            hop_length: f.hop_length,
+            win_length: f.win_length,
+        })?;
+        Ok(Self {
+            mel,
+            max_seconds: f.max_audio_clip_s,
+            preemphasis: f.preemphasis,
+        })
+    }
+    /// Return unpadded time-major normalized features for a mono PCM clip.
+    pub fn extract(&self, pcm: &[f32], sample_rate: u32) -> Result<Vec<f32>, AudioPreprocessError> {
+        if sample_rate == 0
+            || pcm.len() > self.max_seconds.saturating_mul(sample_rate as usize)
+            || !pcm.iter().all(|x| x.is_finite() && x.abs() <= 1.)
+        {
+            return Err(AudioPreprocessError::InvalidConfig(
+                "expected normalized mono PCM with a positive sample rate within the clip limit"
+                    .into(),
+            ));
+        }
+        let mut samples = resample(pcm, sample_rate, self.mel.sample_rate)?;
+        if self.mel.analysis.frames(&samples) < 2 {
+            return Err(AudioPreprocessError::InvalidConfig(
+                "speech needs at least two mel frames".into(),
+            ));
+        }
+        for i in (1..samples.len()).rev() {
+            samples[i] -= self.preemphasis * samples[i - 1];
+        }
+        let mel = self.mel.extract_log_resampled(&samples)?;
+        let mut input = vec![0.; mel.data.len()];
+        for (i, row) in mel.data.chunks_exact(mel.n_frames).enumerate() {
+            let mean = row.iter().sum::<f32>() / row.len() as f32;
+            let std = (row.iter().map(|x| (x - mean).powi(2)).sum::<f32>()
+                / (row.len() - 1) as f32)
+                .sqrt();
+            for (j, x) in row.iter().enumerate() {
+                input[j * mel.n_mels + i] = (x - mean) / (std + 1e-5);
+            }
+        }
+        Ok(input)
+    }
+}
+
 fn resample(
     samples: &[f32],
     input_rate: u32,
@@ -1899,6 +1968,40 @@ mod tests {
         for (actual, expected) in decoded.samples.iter().zip(expected) {
             assert!((actual - f32::from(expected) / 32768.0).abs() < f32::EPSILON);
         }
+    }
+
+    #[test]
+    fn paired_speech_normalizes_each_bin_across_time_and_resets_per_clip() {
+        use nxrt_metadata::transcription::paired::{ANALYSIS, Frontend, NORMALIZATION};
+        let f = SpeechFrontend::new(&Frontend {
+            feature_size: 8,
+            sampling_rate: 16000,
+            n_fft: 512,
+            win_length: 400,
+            hop_length: 160,
+            preemphasis: 0.97,
+            max_audio_clip_s: 1,
+            overlap_chunk_second: 0,
+            analysis: ANALYSIS.into(),
+            normalization: NORMALIZATION.into(),
+            dither: 0.,
+        })
+        .unwrap();
+        assert!(f.extract(&[0.; 319], 16000).is_err());
+        assert!(f.extract(&[f32::NAN; 480], 16000).is_err());
+        assert!(f.extract(&[0.; 8001], 8000).is_err());
+        let samples = (0..800)
+            .map(|i| (i as f32 * 0.05).sin())
+            .collect::<Vec<_>>();
+        let features = f.extract(&samples, 8000).unwrap();
+        assert_eq!(features.len(), 10 * 8);
+        for b in 0..8 {
+            let bin = features.iter().skip(b).step_by(8);
+            assert!(bin.clone().sum::<f32>().abs() < 1e-3);
+            assert!((bin.map(|x| x * x).sum::<f32>() - 9.).abs() < 0.05);
+        }
+        assert_eq!(f.extract(&[0.; 320], 16000).unwrap(), vec![0.; 16]);
+        assert_eq!(f.extract(&samples, 8000).unwrap(), features);
     }
 
     #[test]

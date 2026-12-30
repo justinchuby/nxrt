@@ -83,6 +83,14 @@ pub struct ManagedLoadOptions {
 }
 
 impl ManagedLoadOptions {
+    /// Bind explicit multi-entrypoint programs to one governed Native CPU deployment.
+    pub fn for_host(
+        config: &crate::EngineConfig,
+        capacity: NonZeroUsize,
+    ) -> Result<(Self, crate::EngineResourceGovernor)> {
+        let governor = Self::host_governor(config, None)?;
+        Ok((Self::native_owner(config, &governor, capacity)?, governor))
+    }
     /// Resolve one governor for the deployment. Mapped sources, tensor
     /// allocations and processor work share its memory authority.
     fn host_governor(

@@ -17,6 +17,9 @@ pub(crate) struct ManagedPlan {
 }
 
 impl ManagedPlan {
+    pub(crate) fn assets(&self) -> &nxrt_model_io::PipelineAssets {
+        &self.assets
+    }
     pub(crate) fn new(
         workflow: WorkflowSpec,
         compiled: nxrt_metadata::lowering::CompiledWorkflow,

@@ -116,11 +116,13 @@ fn export(
         .artifact()
         .map(|name| metadata(&graph, name, program))
         .transpose()?;
-    Ok(crate::CheckpointExport {
-        graph,
-        weights,
-        metadata,
-    })
+    Ok(crate::CheckpointExport::Single(Box::new(
+        crate::SingleGraphExport {
+            graph,
+            weights,
+            metadata,
+        },
+    )))
 }
 
 fn linear(r: &mut Roles<'_>, p: &str, input: usize, out: usize, bias: bool) -> Result<Linear> {

@@ -988,6 +988,29 @@ impl ManagedWorkflow {
         Ok(shared)
     }
 
+    pub(crate) fn assets(&self) -> &nxrt_model_io::PipelineAssets {
+        self.plan.assets()
+    }
+    /// Bind committed snapshots only to required read-only ports. Mutable
+    /// continuations still require the normal handoff or fork authorization.
+    pub(crate) fn start_with_readers(
+        &self,
+        source: &ManagedWorkflowState,
+        group: &str,
+    ) -> Result<ManagedWorkflowState> {
+        let groups = &self.assets().directory.spec.workflow.slot_groups;
+        let group = groups.get(group).context("missing shared reader group")?;
+        let mut values = Vec::new();
+        for (name, slot) in &group.binding.slots {
+            ensure!(
+                slot.bindings.values().all(|b| b.successor.is_none()),
+                "shared slot {name} must be read-only"
+            );
+            values.push((name.as_str(), source.slots.get(name)?.clone()));
+        }
+        self.start(&values)
+    }
+
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedWorkflowState> {
         Ok(ManagedWorkflowState {
             allocator: self.allocator.clone(),
@@ -1174,7 +1197,7 @@ impl ManagedWorkflow {
         })
     }
 
-    fn check(&self, state: &ManagedWorkflowState) -> Result<()> {
+    pub(crate) fn check(&self, state: &ManagedWorkflowState) -> Result<()> {
         ensure!(
             Arc::ptr_eq(&self.graphs.policy, &state.policy),
             "foreign workflow state, start with this managed workflow"

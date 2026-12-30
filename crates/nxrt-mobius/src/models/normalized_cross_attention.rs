@@ -118,8 +118,10 @@ impl NormalizedCrossAttention {
         mask: &Value,
     ) -> Result<Value> {
         let q = self.project(op, input, &self.query, Some(&self.query_scale))?;
-        let keep = op.cast(mask, DataType::Bool)?;
-        let keep = op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])?;
+        let keep = op.memo_value(mask, b"cross/visibility".to_vec(), |op| {
+            let keep = op.cast(mask, DataType::Bool)?;
+            op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
+        })?;
         let [k, v] = bank.operands();
         let y =
             rounded_attention_context(op, [&q, k, v], &keep, self.heads, self.width, self.dtype)?;

@@ -389,7 +389,7 @@ impl RoundedCausalAttention {
         }
     }
 
-    fn score(
+    pub(super) fn score(
         &self,
         op: &mut OpBuilder<'_>,
         q: Value,
