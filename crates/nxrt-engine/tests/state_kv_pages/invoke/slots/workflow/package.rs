@@ -1300,11 +1300,22 @@ fn stage_artifact(
     format: &str,
 ) -> anyhow::Result<onnx_model_package::PreparedTarget> {
     use nxrt_loader::{PackageGraphs, PackageRoot};
-    use onnx_model_package::{PreparedProfile, PreparedTarget};
     let root = root.canonicalize()?;
     let mut graphs = PackageGraphs::new(PackageRoot::Directory(root.as_path().into()), None);
     let (graph, weights) = graphs.executable(&root.join(model), &[], &Default::default())?;
     let stage = nxrt_session::compute_stage_fingerprint(&graph, &weights)?;
+    write_stage_target(&root, component, model, format, "two", stage)
+}
+
+fn write_stage_target(
+    root: &Path,
+    component: &str,
+    model: &str,
+    format: &str,
+    shape: &str,
+    stage: nxrt_session::StageFingerprint,
+) -> anyhow::Result<onnx_model_package::PreparedTarget> {
+    use onnx_model_package::{PreparedProfile, PreparedTarget};
     let target = PreparedTarget {
         graph: stage.graph,
         weights: stage.weights,
@@ -1315,7 +1326,7 @@ fn stage_artifact(
             runtime_abi: "tensor-v1".into(),
             device: "cpu".into(),
             precision: "fp32".into(),
-            shape: "two".into(),
+            shape: shape.into(),
             capacity: "fixed".into(),
             options: format.into(),
         },
@@ -1890,5 +1901,161 @@ fn checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage() -> anyho
     model.graph.as_mut().unwrap().node[0].op_type = "Sub".into();
     fs::write(graph, model.encode_to_vec())?;
     reject(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn specialized_handoff_refuses_stale_stages_and_preserves_both_slots() -> anyhow::Result<()> {
+    use nxrt_engine::StagePreparation;
+    use nxrt_session::{SessionResources, apply_dimension_overrides, compute_stage_fingerprint};
+    use onnx_model_package::SelectionRequest;
+    use std::sync::Mutex;
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    fs::write(
+        dir.join("bias.bin"),
+        [0.5f32, 1.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let path = dir.join("pair.onnx");
+    fs::write(&path, with_bias(pair_graph_with_rows(None)?, "x")?)?;
+    let (source, weights) = nxrt_loader::load_model_with_weights(&path, &Default::default())?;
+    let capacity = 16.try_into()?;
+    let pages = pool(32)?;
+    let receiver = KvOwner::with_store(capacity, Arc::new(pages.clone()));
+    let dense = KvOwner::dense(capacity);
+    let prepare =
+        |rows, owner: &KvOwner, resources: SessionResources| -> anyhow::Result<InvocationSession> {
+            let mut graph = source.clone();
+            apply_dimension_overrides(&mut graph, &[("x".into(), 2, rows)])?;
+            Ok(InvocationSession::new(
+                graph,
+                weights.clone(),
+                resources,
+                &[("a", owner.clone()), ("b", owner.clone())],
+            )?)
+        };
+    // Capture the live tensor stage identity, not the opaque source graph.
+    let capture = |rows| -> anyhow::Result<Vec<nxrt_session::StageFingerprint>> {
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let captured = stages.clone();
+        let recorder = SessionResources::from(cpu()?).ep_context_resolver(move |graph, weights| {
+            captured
+                .lock()
+                .unwrap()
+                .push(compute_stage_fingerprint(graph, weights)?);
+            Ok(None)
+        });
+        drop(prepare(rows, &receiver, recorder)?);
+        let recorded = std::mem::take(&mut *stages.lock().unwrap());
+        Ok(recorded)
+    };
+    let narrow = capture(1)?;
+    let wide = capture(4)?
+        .into_iter()
+        .find(|stage| {
+            !narrow.iter().any(|other| other.graph == stage.graph)
+                && narrow.iter().any(|other| other.weights == stage.weights)
+        })
+        .expect("only the specialization changed, with the same weight bindings");
+    // Hold the profile constant so that the graph identity alone must
+    // disqualify the incompatible artifact before authorization.
+    let target = write_stage_target(dir, "pair", "pair.onnx", "specialized", "row-family", wide)?;
+    let approvals = Arc::new(AtomicUsize::new(0));
+    let open = |rows| -> anyhow::Result<_> {
+        let (_, _, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
+            dir,
+            Some("pair"),
+            &SelectionRequest::named("cpu"),
+            &Default::default(),
+            None,
+        )?;
+        let attempts = approvals.clone();
+        let stage = StagePreparation::embedded(target.profile.clone(), 4, move |_, _| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("matching stage denied")
+        });
+        prepare(
+            rows,
+            &receiver,
+            SessionResources::from(cpu()?).ep_context_resolver(stage.resolver(artifacts)),
+        )
+    };
+    let mut prompt = prepare(4, &dense, cpu()?.into())?;
+    let seed = prompt.empty("a")?;
+    let x = Tensor::from_f32(&[1, 1, 4, 2], &[1., 2., 3., 4., 5., 6., 7., 8.])?;
+    // Different prefix lengths expose a swapped binding or a partial migration.
+    let prior = Tensor::from_f32(&[1, 1, 1, 2], &[10., 11.])?;
+    let second = prompt.initial("b", [prior.clone(), prior])?;
+    let first = prompt.invoke(&[("x", &x)], &[("a", &seed), ("b", &second)])?;
+    let a = first.state("a_out")?;
+    let b = first.state("b_out")?;
+    let before = a.export()?[0].to_vec_f32();
+    // A matching but unauthorized artifact is fatal. A different shape
+    // must miss this very same entry and plan from the source.
+    let denied = open(4).err().expect("exact stage must reach authorization");
+    assert!(
+        format!("{denied:#}").contains("matching stage denied"),
+        "{denied:#}"
+    );
+    assert_eq!(approvals.load(Ordering::Relaxed), 1);
+    let mut step = open(1)?;
+    assert_eq!(approvals.load(Ordering::Relaxed), 1);
+    let row = Tensor::from_f32(&[1, 1, 1, 2], &[2., 3.])?;
+    let err = step
+        .invoke(&[("x", &row)], &[("a", a), ("b", b)])
+        .err()
+        .expect("foreign owner");
+    assert!(err.to_string().contains("foreign KVCache owner"), "{err}");
+    let small = KvOwner::dense(3.try_into()?);
+    let incompatible = prepare(1, &small, cpu()?.into())?;
+    let input = incompatible.shared_state_input("a")?;
+    let err = input.plan_migration(a).err().expect("capacity");
+    assert!(err.to_string().contains("capacity 3"), "{err}");
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    let migrate = |name: &str, value: &StateValue| -> anyhow::Result<StateValue> {
+        let input = step.shared_state_input(name)?;
+        let mut transfer = input.plan_migration(value)?.expect("dense to pages");
+        transfer.bind_host_footprint()?;
+        Ok(transfer.stage(&HostTensorAllocator::standalone())?)
+    };
+    let head = StateSlots::start(&[("first", migrate("a", a)?), ("second", migrate("b", b)?)])?;
+    let base = head.pin()?;
+    let mut writer = step.bind_slots(&PAIR)?;
+    let live = pages.live_page_counts()?;
+    assert!(live.0 > 0);
+    let ticket = head.reserve(base.version())?;
+    let cancel = ticket.cancellation();
+    let pending = writer.stage(ticket, &[("x", &row)])?;
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    assert!(pending.publish().is_err());
+    assert_eq!(&head.version()?, base.version());
+    assert_eq!(pages.live_page_counts()?, live);
+    let actual = writer.run(head.reserve(base.version())?, &[("x", &row)])?;
+    let mut reference = prepare(1, &dense, cpu()?.into())?;
+    let expected = reference.invoke(&[("x", &row)], &[("a", a), ("b", b)])?;
+    assert_eq!(
+        actual.outputs["z"].as_tensor().unwrap().to_vec_f32(),
+        expected.tensor("z")?.to_vec_f32()
+    );
+    for (slot, out, length) in [("first", "a_out", 4), ("second", "b_out", 5)] {
+        assert_eq!(base.get().get(slot)?.history()?.length, length);
+        for (x, y) in actual
+            .state
+            .get()
+            .get(slot)?
+            .export()?
+            .iter()
+            .zip(expected.state(out)?.export()?)
+        {
+            assert_eq!(x.shape, y.shape);
+            assert_eq!(x.as_bytes(), y.as_bytes());
+        }
+    }
+    assert_eq!(a.export()?[0].to_vec_f32(), before);
+    drop((actual, base, head, writer));
+    assert_eq!(pages.live_page_counts()?, (0, 0));
     Ok(())
 }
