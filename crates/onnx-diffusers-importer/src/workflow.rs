@@ -1736,6 +1736,10 @@ fn image_expansion(
         "expected 1 to 16 VAE resolutions"
     );
     let expansion = 1usize << (levels - 1);
+    check_pixels([images, h, w], expansion, max_pixels)?;
+    Ok(expansion)
+}
+fn check_pixels([images, h, w]: [usize; 3], expansion: usize, max_pixels: usize) -> Result<()> {
     let pixels = [images, h, w, expansion, expansion]
         .into_iter()
         .try_fold(1usize, usize::checked_mul)
@@ -1744,7 +1748,7 @@ fn image_expansion(
         pixels > 0 && pixels <= max_pixels && pixels <= isize::MAX as usize / 12,
         "requested {pixels} output pixels exceeds the image budget or has invalid geometry"
     );
-    Ok(expansion)
+    Ok(())
 }
 
 mod image_flow;

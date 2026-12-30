@@ -929,6 +929,22 @@ with one for valid positions. For `use_latent_condition`, also provide
 and zeros at padded frames. Text encoding, integration and audio decoding
 remain external.
 
+### Wan 2.1 sampling with precomputed UMT5 states
+
+Use `import_conditioned_video(root, latent_frames, admission, options)` on
+a single-transformer WanPipeline snapshot. Set batch to one, latent height
+and width explicitly and noise to `NoiseInput::Supplied`. Provide FP32
+`encoder_hidden_states` with shape [rows, tokens, text_dim] and either
+`seed` or FP32 `noise` in NCTHW order. Tokens default to 512 and can be
+fixed at import with `t5_tokens`. Use one row without guidance or negative
+then positive rows with guidance. Text encoding is external.
+
+One metadata request runs the shifted flow UniPC BH2 loop, reverses the
+per-channel latent normalization and decodes RGB `video` in TCHW order in
+[0, 1]. Override `steps` per request. Each request starts with fresh solver
+history. For Wan2.1-T2V-1.3B, three latent frames at 12 by 16 yield nine
+frames at 96 by 128. The pixel budget covers all nine frames.
+
 ### Wan 2.1 video decoder
 
 Use `import_wan_decoder(dir, [frames, height, width], config_limits,

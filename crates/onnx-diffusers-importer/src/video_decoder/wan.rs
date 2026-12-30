@@ -140,6 +140,16 @@ pub fn import_wan_decoder(
         "AutoencoderKLWan".into(),
         config,
     )?;
+    profile(source, extent)?.build(limits, budget, admission)
+}
+pub(crate) struct Profile {
+    config: Wan,
+    source: Component,
+    extent: [usize; 3],
+    pub spatial: usize,
+    pub temporal: usize,
+}
+pub(crate) fn profile(source: Component, extent: [usize; 3]) -> Result<Profile> {
     let c: Wan =
         serde_json::from_value(source.config.clone()).context("Wan decoder configuration")?;
     ensure!(
@@ -173,30 +183,53 @@ pub fn import_wan_decoder(
                 .is_some_and(|v| v <= isize::MAX as usize),
         "expected positive addressable video extent"
     );
-    let inspected = source.inspect_weights(Role::Autoencoder, None, limits)?;
-    let b = Bindings::new(&c, &inspected)?;
-    let decoder = b.causal_decoder()?;
-    let mut g = GraphBuilder::new(budget);
-    let x = g.input(
-        "latent",
-        b.dtype,
-        [1, c.z_dim, t, h, w].map(Into::into).to_vec(),
-    )?;
-    let ctx = SpatialContext {
-        tensors: &b.tensors,
-        dtype: b.dtype,
-    };
-    let y = decoder.forward(&mut g.ops(), &ctx, &x, extent.map(|v| v as i64))?;
-    g.output("video", &y)?;
-    let omitted = c
-        .temperal_downsample
-        .iter()
-        .rev()
-        .enumerate()
-        .filter(|&(_, enabled)| t == 1 && *enabled)
-        .flat_map(|(i, _)| {
-            ["weight", "bias"]
-                .map(move |key| format!("decoder.up_blocks.{i}.upsamplers.0.time_conv.{key}"))
-        });
-    b.finish_omitting(g.finish()?, inspected, admission, omitted)
+    Ok(Profile {
+        config: c,
+        source,
+        extent,
+        spatial,
+        temporal,
+    })
+}
+impl Profile {
+    pub fn statistics(&self) -> (&[f32], &[f32]) {
+        (&self.config.latents_std, &self.config.latents_mean)
+    }
+    pub fn build(
+        self,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<ComponentGraph> {
+        let source = self.source;
+        let extent = self.extent;
+        let [t, h, w] = extent;
+        let c = self.config;
+        let inspected = source.inspect_weights(Role::Autoencoder, None, limits)?;
+        let b = Bindings::new(&c, &inspected)?;
+        let decoder = b.causal_decoder()?;
+        let mut g = GraphBuilder::new(budget);
+        let x = g.input(
+            "latent",
+            b.dtype,
+            [1, c.z_dim, t, h, w].map(Into::into).to_vec(),
+        )?;
+        let ctx = SpatialContext {
+            tensors: &b.tensors,
+            dtype: b.dtype,
+        };
+        let y = decoder.forward(&mut g.ops(), &ctx, &x, extent.map(|v| v as i64))?;
+        g.output("video", &y)?;
+        let omitted = c
+            .temperal_downsample
+            .iter()
+            .rev()
+            .enumerate()
+            .filter(|&(_, enabled)| t == 1 && *enabled)
+            .flat_map(|(i, _)| {
+                ["weight", "bias"]
+                    .map(move |key| format!("decoder.up_blocks.{i}.upsamplers.0.time_conv.{key}"))
+            });
+        b.finish_omitting(g.finish()?, inspected, admission, omitted)
+    }
 }

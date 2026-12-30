@@ -1,5 +1,6 @@
-//! Frame-major video sampling with a causal, temporally compressed decoder.
+//! Single-clip video sampling with a causal, temporally compressed decoder.
 use super::*;
+mod wan;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,8 +14,8 @@ struct Index {
     tokenizer: Declaration,
 }
 
-/// Import a single CogVideoX clip with precomputed caption states. The noise
-/// grid is NTCHW, the final RGB video is TCHW. Supply negative rows first for CFG.
+/// Import precomputed caption states with NTCHW noise for CogVideoX or NCTHW
+/// noise for Wan 2.1. For both, the final RGB video is TCHW. Supply negative rows first for CFG.
 pub fn import_conditioned_video(
     root: &Path,
     frames: usize,
@@ -46,13 +47,16 @@ pub(super) fn assemble(
     o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
     ensure!(
-        o.batch == 1 && matches!(o.noise, NoiseInput::Supplied) && o.t5_tokens.is_none(),
-        "expected one odd-length latent clip, fixed caption length and seed or noise"
+        o.batch == 1 && matches!(o.noise, NoiseInput::Supplied),
+        "expected one latent clip and seed or noise"
     );
     let cfg = o.config_limits;
     let index: Index = read_json(&root.join("model_index.json"), cfg)?;
+    if index._class_name == "WanPipeline" {
+        return wan::assemble(root, index, captions, admission, o);
+    }
     ensure!(
-        index._class_name == "CogVideoXPipeline",
+        o.t5_tokens.is_none() && index._class_name == "CogVideoXPipeline",
         "expected CogVideoXPipeline"
     );
     let encoder_class = recipe::declared_class(
@@ -243,6 +247,40 @@ pub(super) fn assemble(
     stages.push(Stage::policy("unscale", g.finish()?));
     stages.push(Stage::learned("vae", decoder.component)?);
     let image = [count, 3, height * factor, width * factor];
+    let wf = wf
+        .state(
+            "state",
+            state_cell(contract("float32", &dims)?, "initial_noise"),
+        )
+        .step(first_order_loop(
+            prediction(),
+            o.guidance_scale.map(|_| "guidance_scale"),
+            None,
+        )?);
+    finish_video(wf, primary, stages, image, dtype, limits, assets)
+}
+fn prediction() -> WorkflowStep {
+    invoke(
+        "transformer",
+        [
+            ("sample", "sample"),
+            ("timestep", "time"),
+            ("encoder_hidden_states", "encoder_hidden_states"),
+        ],
+        [("noise_pred", "prediction")],
+    )
+}
+fn finish_video(
+    wf: WorkflowBuilder,
+    primary: Stage,
+    mut stages: Vec<Stage>,
+    image: [usize; 4],
+    dtype: DataType,
+    limits: GraphLimits,
+    assets: Option<PromptAssets>,
+) -> Result<ModelArtifact<WeightStore>> {
+    let count = image[0];
+    let f = DataType::Float32;
     let mut g = GraphBuilder::new(limits);
     let raw = g.input(
         "video",
@@ -261,26 +299,8 @@ pub(super) fn assemble(
     stages.push(Stage::policy("frames", g.finish()?));
     stages.push(transform("pixels", limits, &image, 0.5, 0.5, true)?);
     let (wf, model) = register_stages(wf, primary, stages)?;
-    let prediction = invoke(
-        "transformer",
-        [
-            ("sample", "sample"),
-            ("timestep", "time"),
-            ("encoder_hidden_states", "encoder_hidden_states"),
-        ],
-        [("noise_pred", "prediction")],
-    );
     let wf = wf
-        .state(
-            "state",
-            state_cell(contract("float32", &dims)?, "initial_noise"),
-        )
         .output_raw("video", rgb_output(contract("float32", &image)?, true))
-        .step(first_order_loop(
-            prediction,
-            o.guidance_scale.map(|_| "guidance_scale"),
-            None,
-        )?)
         .step(invoke("unscale", [("x", "state")], [("latent", "latent")]))
         .step(invoke("vae", [("latent", "latent")], [("video", "raw")]))
         .step(invoke(

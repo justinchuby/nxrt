@@ -221,5 +221,5 @@ pub fn import_cogvideo_decoder(
     })
 }
 
-mod wan;
+pub(super) mod wan;
 pub use wan::import_wan_decoder;

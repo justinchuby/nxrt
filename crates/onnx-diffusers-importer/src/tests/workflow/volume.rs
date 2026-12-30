@@ -381,25 +381,7 @@ fn wan_causal_decoder_matches_bypassed_first_frame_and_learned_phases() -> Resul
         "config.json",
         json!({"_class_name":"AutoencoderKLWan","base_dim":4,"z_dim":2,"dim_mult":[1,2,2],"num_res_blocks":1,"temperal_downsample":[true,true],"attn_scales":[],"dropout":0.0,"latents_mean":[0.,0.],"latents_std":[1.,1.]}),
     );
-    let save = |last| {
-        named_weights(
-            &dir.join("diffusion_pytorch_model.safetensors"),
-            "F32",
-            |k, n| {
-                let mut a = distinct_weights(k, n);
-                for v in &mut a {
-                    if k.ends_with(".gamma") {
-                        *v += 1.;
-                    }
-                    if k.ends_with(".weight") {
-                        *v *= 0.25;
-                    }
-                }
-                a
-            },
-            |t| wan_weights(t, last),
-        )
-    };
+    let save = |last| save_wan(&dir, last);
     save(16);
     let import = |t| {
         import_wan_decoder(
@@ -464,5 +446,112 @@ fn wan_causal_decoder_matches_bypassed_first_frame_and_learned_phases() -> Resul
             .to_string()
             .contains("time_conv.bias")
     );
+    Ok(())
+}
+
+fn save_wan(dir: &std::path::Path, last: usize) {
+    named_weights(
+        &dir.join("diffusion_pytorch_model.safetensors"),
+        "F32",
+        |k, n| {
+            let mut a = distinct_weights(k, n);
+            for v in &mut a {
+                if k.ends_with(".gamma") {
+                    *v += 1.;
+                }
+                if k.ends_with(".weight") {
+                    *v *= 0.25;
+                }
+            }
+            a
+        },
+        |t| wan_weights(t, last),
+    )
+}
+#[test]
+fn wan_sampling_replays_with_request_local_history() -> Result<()> {
+    let tmp =
+        super::video::with_output(VideoDenoiser::Wan { extent: [2, 2, 4] }, 1, false, None, 2);
+    let root = tmp.path();
+    write(
+        root,
+        "model_index.json",
+        json!({"_class_name":"WanPipeline","vae":["diffusers","AutoencoderKLWan"],"transformer":["diffusers","WanTransformer3DModel"],"scheduler":["diffusers","UniPCMultistepScheduler"],"text_encoder":["transformers","UMT5EncoderModel"],"tokenizer":["transformers","T5TokenizerFast"]}),
+    );
+    let dir = root.join("vae");
+    write(
+        &dir,
+        "config.json",
+        json!({"_class_name":"AutoencoderKLWan","base_dim":4,"z_dim":2,"dim_mult":[1,2,2],"num_res_blocks":1,"temperal_downsample":[true,true],"attn_scales":[],"dropout":0.0,"latents_mean":[0.2,-0.1],"latents_std":[1.5,0.7]}),
+    );
+    save_wan(&dir, 16);
+    let scheduler = |order| {
+        write(
+            root,
+            "scheduler/scheduler_config.json",
+            json!({"_class_name":"UniPCMultistepScheduler","num_train_timesteps":1000,"flow_shift":3.0,"use_flow_sigmas":true,"prediction_type":"flow_prediction","solver_type":"bh2","solver_order":order,"predict_x0":true,"lower_order_final":true,"final_sigmas_type":"zero"}),
+        )
+    };
+    let import = |budget| {
+        let mut o = media_options(NoiseInput::Supplied, 1, 4);
+        o.t5_tokens = std::num::NonZeroUsize::new(3);
+        o.latent_height = Some(2);
+        o.latent_width = Some(4);
+        o.guidance_scale = Some(3.);
+        o.max_output_pixels = budget;
+        import_conditioned_video(root, 2, Arc::new(Admission), o)
+    };
+    scheduler(1);
+    assert!(import(640).is_err());
+    scheduler(2);
+    assert!(import(639).is_err());
+    let mut engine = package(root, import(640)?)?;
+    let render = |engine: &mut Engine, steps: i64| -> Result<Vec<f32>> {
+        let req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(&distinct_weights("noise", 32), &[1, 2, 2, 2, 4])?,
+                )
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&distinct_weights("text", 60), &[2, 3, 10])?,
+                )
+                .with_input("steps", Tensor::from_slice_i64(&[steps], &[])?);
+        let result = engine.run_pipeline_outputs(req)?;
+        let video = result.aggregate("video").unwrap();
+        assert_eq!(video.shape(), &[5, 3, 8, 16]);
+        let data = video.to_vec_f32()?;
+        assert!(data.iter().all(|x| (0.0..=1.0).contains(x)));
+        Ok(data)
+    };
+    let first = render(&mut engine, 3)?;
+    // Diffusers 0.44 FP32, CFG 3 and three UniPC steps. Check each frame
+    // after unequal per-channel scaling, causal expansion and RGB ordering.
+    for (channel, reference) in [
+        [0.4151072, 0.38918796, 0.41657493, 0.42940146, 0.43078867],
+        [0.34846413, 0.34714362, 0.36906654, 0.33698756, 0.35206628],
+        [0.3667938, 0.384974, 0.35082185, 0.36681372, 0.34831583],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (frame, expected) in reference.into_iter().enumerate() {
+            let actual = first[(frame * 3 + channel) * 128 + 3 * 16 + 4];
+            assert!(
+                (actual - expected).abs() < 2e-5,
+                "{frame}/{channel}: {actual} vs {expected}"
+            );
+        }
+    }
+    let calls = engine.component_invocations();
+    for key in ["transformer", "guidance", "solver"] {
+        assert_eq!(calls[key], 3);
+    }
+    for key in ["sampling_grid", "vae", "unscale"] {
+        assert_eq!(calls[key], 1);
+    }
+    assert_ne!(first, render(&mut engine, 1)?);
+    assert_eq!(first, render(&mut engine, 3)?);
     Ok(())
 }
