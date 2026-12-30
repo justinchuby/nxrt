@@ -1818,7 +1818,7 @@ fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
                 matches!(slot, 4 | 5)
             } else {
                 matches!(slot, 1 | 2)
-                    && node.inputs().get(4..).is_none_or(|past| past.iter().all(Option::is_none))
+                    && node.inputs().iter().skip(4).take(2).all(Option::is_none)
                     && matches!(node.outputs(), [Some(_)])
             };
             private_read && crate::attention::AttentionSpec::parse(node, graph.effective_opset(node).unwrap_or(0)).is_some()
@@ -3047,6 +3047,15 @@ pub(super) fn rewrite_packed(
     candidate: &mut Graph,
     context: &PassContext,
 ) -> Result<()> {
+    // Direct graph compilation can bypass partition-level row selection.
+    rewrite(
+        _api,
+        &nxrt_optimizer::dequantize_packed_gather::DequantizePackedGatherFusion,
+        candidate,
+        context,
+    )
+    .map_err(|error| invalid(format!("rewriting packed Drift gathers: {error}")))?;
+
     rewrite(
         _api,
         &PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph),
@@ -7270,7 +7279,9 @@ MAIN_FUNCTION($0) {{
                 .is_some_and(|id| graph.value(id).dtype() == DataType::Bool);
             if node.inputs().iter().enumerate().any(|(slot, id)| {
                 id.is_some_and(|id| {
-                    graph.value(id).dtype() != DataType::Float32 && !(slot == 3 && bool_mask)
+                    graph.value(id).dtype() != DataType::Float32
+                        && !(slot == 3 && bool_mask)
+                        && !(slot == 6 && graph.value(id).dtype() == DataType::Int64)
                 })
             }) || node
                 .output_values()
@@ -7278,7 +7289,7 @@ MAIN_FUNCTION($0) {{
             {
                 return Err(unsupported(
                     node,
-                    "whole-graph Attention requires FP32 input and cache, with an optional FP32 bias or BOOL mask",
+                    "whole-graph Attention requires FP32 input and cache, optional FP32 bias or BOOL mask, and INT64 nonpad_kv_seqlen",
                 ));
             }
             let flat_caches = [1, 2].map(|slot| {

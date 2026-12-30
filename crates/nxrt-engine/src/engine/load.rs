@@ -1843,7 +1843,11 @@ impl Engine {
                 "Native KV connectors require unconditioned dynamic attention state with uniform head geometry and per-component storage types"
             );
         }
-        if config.gguf_import.fixed_attention && native_adapters.is_none() {
+        if prepared
+            .import()
+            .is_some_and(|import| import.fixed_attention)
+            && native_adapters.is_none()
+        {
             native_session.fixed_prefix_identity = prepared.execution_identity();
         }
         native_session.fixed_pipeline = pipeline;

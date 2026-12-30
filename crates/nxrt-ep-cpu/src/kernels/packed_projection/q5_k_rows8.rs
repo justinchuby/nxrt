@@ -821,6 +821,10 @@ fn q5_k_rows8_avx2_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
 }
 
 fn select_kernels() -> Rows8Kernels {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if let Some(k) = super::rows8_dotprod::select::<true>() {
+        return k;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::isa::avx512_vnni() {

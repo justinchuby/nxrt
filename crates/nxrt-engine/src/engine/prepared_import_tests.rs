@@ -5282,6 +5282,71 @@ fn bare_gguf_mixed_kv_replays_native_and_connector_snapshots() {
 }
 
 #[test]
+fn preferred_fixed_attention_resolves_against_the_decoder() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("causal.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )?;
+    let mut policy = config();
+    policy.context_limit = std::num::NonZeroUsize::new(16);
+    for prefer in [false, true] {
+        policy.gguf_import.prefer_fixed_attention = prefer;
+        let prepared =
+            Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+        assert_eq!(prepared.import().unwrap().fixed_attention, prefer);
+        let mut decoder = prepared.open_host_staged_decoder(&[], Ok)?;
+        assert_eq!(decoder.fixed_prefix_identity.is_some(), prefer);
+        if prefer {
+            decoder
+                .declare_target_verification(nxrt_metadata::TargetVerification::PrefixEquivalent)?;
+            for accepted in 0..=2 {
+                decoder.reset()?;
+                decoder.decode(&[0, 1], 0)?;
+                let snapshot = decoder.snapshot_recurrent_state()?;
+                let draft = [3, 4, 5];
+                assert_eq!(decoder.decode_verify(&draft, 2)?.len(), draft.len());
+                let names = prepared
+                    .inference_metadata()
+                    .unwrap()
+                    .decoder_io()
+                    .unwrap()
+                    .state_groups
+                    .iter()
+                    .flat_map(|group| &group.ports)
+                    .map(|port| port.input.clone())
+                    .collect::<Vec<_>>();
+                let original = names
+                    .iter()
+                    .map(|n| decoder.host_state_bytes_for_test(n).unwrap().to_vec())
+                    .collect::<Vec<_>>();
+                decoder.commit_verified_prefix(&snapshot, 2, &draft[..accepted])?;
+                let keep = 2 + accepted;
+                assert_eq!(decoder.current_len(), keep);
+                for (name, bytes) in names.iter().zip(&original) {
+                    let after = decoder.host_state_bytes_for_test(name)?;
+                    // Fixture has one KV head, with 16 physical rows.
+                    let cut = keep * bytes.len() / 16;
+                    assert_eq!(&after[..cut], &bytes[..cut]);
+                    assert!(after[cut..].iter().all(|b| *b == 0));
+                }
+                let mut oracle = prepared.open_host_staged_decoder(&[], Ok)?;
+                oracle.decode(&[0, 1, 3, 4][..keep], 0)?;
+                // The reference uses a different prefill width and reduction order.
+                let actual = decoder.decode(&[6], keep)?;
+                let expected = oracle.decode(&[6], keep)?;
+                assert_eq!(actual[0].len(), expected[0].len());
+                for (a, b) in actual[0].iter().zip(&expected[0]) {
+                    assert!((a - b).abs() < 1e-6, "accepted={accepted}: {a} vs {b}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn fixed_prefix_handoff_keeps_admitted_weights_and_continues_after_source_drop()
 -> anyhow::Result<()> {
     use crate::native_decode::NativeDecodeSession;

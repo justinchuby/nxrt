@@ -118,6 +118,8 @@ pub struct GgufImportPolicy {
     pub auxiliary_configs: std::collections::BTreeMap<String, std::path::PathBuf>,
     /// Request fixed-capacity, unpadded attention with full causal visibility.
     pub fixed_attention: bool,
+    /// Prefer fixed KV for eligible single-stream decoders on shape-specializing backends.
+    pub prefer_fixed_attention: bool,
     /// Shared default. Component overrides also select the physical page format.
     pub kv_storage: ImportedKvStorage,
     /// Activation arithmetic of packed projections, recorded in the imported
@@ -151,6 +153,7 @@ impl Default for GgufImportPolicy {
             hf_config: None,
             auxiliary_configs: Default::default(),
             fixed_attention: false,
+            prefer_fixed_attention: false,
             kv_storage: ImportedKvStorage::Float16,
             packed_activation_arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8,
             cache_type_k: None,

@@ -13934,8 +13934,14 @@ fn admits_source_allows_verified_gguf_model_functions_and_rejects_shadowed_primi
 fn k_quant_gemm_uses_one_packed_dispatch_for_multiple_rows() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, dequantize_packed::Format, static_shape};
 
-    for format in [Format::Q4K, Format::Q5K, Format::Q6K] {
-        for rows in [2, 9, 64] {
+    for format in [
+        Format::Q4K,
+        Format::Q5K,
+        Format::Q6K,
+        Format::Iq4Xs,
+        Format::Iq3S,
+    ] {
+        for rows in [1, 2, 9, 64] {
             let mut g = ir();
             g.set_opset_import("", 29);
             let (n, k) = (16, 2048);
@@ -13957,7 +13963,17 @@ fn k_quant_gemm_uses_one_packed_dispatch_for_multiple_rows() -> anyhow::Result<(
             let mut gemm = Node::new(NodeId(1), "Gemm", vec![Some(x), Some(decoded)], vec![y]);
             gemm.attributes.insert("transB".into(), Attribute::Int(1));
             g.insert_node(gemm);
-            super::assert_single_shader(&g)?;
+            if format == Format::Iq3S {
+                let ports = super::record_shader_ports(|api| {
+                    let device = super::Device::open_device(api, 0)?;
+                    crate::drift::graph::compile(&device, &g)?;
+                    Ok(())
+                })?;
+                // Activation, packed weights and the graph-local dictionary.
+                assert_eq!(ports, [(3, 1)]);
+            } else {
+                super::assert_single_shader(&g)?;
+            }
         }
     }
     Ok(())
@@ -13989,6 +14005,8 @@ fn metal_k_quant_simdgroup_projections_match_cpu_reference() -> anyhow::Result<(
             ("Q4_K", Format::Q4K, 144usize),
             ("Q5_K", Format::Q5K, 176usize),
             ("Q6_K", Format::Q6K, 210usize),
+            ("IQ3_S", Format::Iq3S, 110usize),
+            ("IQ4_XS", Format::Iq4Xs, 136usize),
         ] {
             let blocks_per_row = k / 256;
             let row_bytes = blocks_per_row * blk_bytes;
@@ -13996,7 +14014,13 @@ fn metal_k_quant_simdgroup_projections_match_cpu_reference() -> anyhow::Result<(
             for row in 0..n {
                 for b in 0..blocks_per_row {
                     let off = row * row_bytes + b * blk_bytes;
-                    if matches!(fmt, Format::Q4K | Format::Q5K) {
+                    if matches!(fmt, Format::Iq3S | Format::Iq4Xs) {
+                        w_bytes[off..off + 2]
+                            .copy_from_slice(&half::f16::from_f32(0.0001).to_le_bytes());
+                        for i in 2..blk_bytes {
+                            w_bytes[off + i] = (row * 29 + b * 19 + i * 13) as u8;
+                        }
+                    } else if matches!(fmt, Format::Q4K | Format::Q5K) {
                         // Valid positive FP16 d and dmin + varied scales & qs.
                         let d =
                             half::f16::from_f32(0.05 + 0.01 * ((row + b) % 5) as f32).to_le_bytes();
@@ -14102,7 +14126,40 @@ fn metal_k_quant_simdgroup_projections_match_cpu_reference() -> anyhow::Result<(
                 )],
             )?;
             let mut weights = vec![0.0; n * k];
-            nxrt_quantization::dequantize_gguf_rows(fmt, &w_bytes, n, k, &mut weights)?;
+            if matches!(fmt, Format::Iq3S | Format::Iq4Xs) {
+                // Independent scalar wire oracle for IQ formats absent from
+                // the shared K-quant row decoder.
+                for (block, dst) in w_bytes
+                    .chunks_exact(blk_bytes)
+                    .zip(weights.chunks_exact_mut(256))
+                {
+                    let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+                    for (i, out) in dst.iter_mut().enumerate() {
+                        let g = i / 32;
+                        *out = if fmt == Format::Iq3S {
+                            let sc = (block[106 + g / 2] >> (4 * (g % 2))) & 15;
+                            let bit = (block[66 + g] >> (i / 4 % 8)) & 1;
+                            let index = usize::from(block[2 + i / 4]) + usize::from(bit) * 256;
+                            let magnitude =
+                                nxrt_quantization::IQ3S_GRID[index].to_le_bytes()[i % 4];
+                            let sign = if block[74 + i / 8] & (1 << (i % 8)) != 0 {
+                                -1.
+                            } else {
+                                1.
+                            };
+                            d * f32::from(1 + 2 * sc) * f32::from(magnitude) * sign
+                        } else {
+                            let high = (block[2 + g / 4] >> (2 * (g % 4))) & 3;
+                            let low = (block[4 + g / 2] >> (4 * (g % 2))) & 15;
+                            let q = (block[8 + 16 * g + i % 16] >> (4 * (i / 16 % 2))) & 15;
+                            d * (f32::from(low + 16 * high) - 32.)
+                                * f32::from(nxrt_quantization::IQ4_NL_CODEBOOK[usize::from(q)])
+                        };
+                    }
+                }
+            } else {
+                nxrt_quantization::dequantize_gguf_rows(fmt, &w_bytes, n, k, &mut weights)?;
+            }
             // Keep the existing Q4_K and Q6_K decode comparisons. All
             // formats and row counts also check FP64 accumulation below.
             if rows == 1 && matches!(fmt, Format::Q4K | Format::Q6K) {
@@ -14946,6 +15003,59 @@ fn metal_dense_prefill_keeps_adjacent_rows_independent() -> anyhow::Result<()> {
                 &weighted(queries, heads / kv_heads, 1f32.tanh())
             ) < 1e-4
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_fixed_attention_aligns_queries_to_each_valid_prefix() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
+    let device = metal_device()?;
+    for batch in [1, 3] {
+        for queries in [1, 4] {
+            let mut g = ir();
+            g.set_opset_import("", 29);
+            let q = value(&mut g, 0, [batch, 1, queries, 4]);
+            let k = value(&mut g, 1, [batch, 1, 8, 4]);
+            let v = value(&mut g, 2, [batch, 1, 8, 4]);
+            let lengths =
+                g.create_named_value("lengths", DataType::Int64, static_shape([batch as usize]));
+            let y = value(&mut g, 4, [batch, 1, queries, 4]);
+            g.set_inputs(vec![q, k, v, lengths]);
+            g.add_output(y);
+            let mut node = Node::new(
+                NodeId(0),
+                "Attention",
+                vec![Some(q), Some(k), Some(v), None, None, None, Some(lengths)],
+                vec![y],
+            );
+            node.attributes
+                .insert("is_causal".into(), Attribute::Int(1));
+            g.insert_node(node);
+            let exec = crate::drift::graph::compile(&device, &g)?;
+            for base in [4, 6] {
+                // Zero scores give a uniform average of the visible positions.
+                let mut data = vec![
+                    vec![0.; (batch * queries * 4) as usize],
+                    vec![0.; (batch * 8 * 4) as usize],
+                    (0..batch * 8 * 4).map(|i| ((i / 4) % 8) as f32).collect(),
+                    (0..batch)
+                        .flat_map(|i| [f32::from_bits((base + i) as u32), 0.])
+                        .collect(),
+                    vec![f32::NAN; (batch * queries * 4) as usize],
+                ];
+                host_run(&exec, &mut data, &[0, 1, 2, 3], &[4])?;
+                for (i, row) in data[4].chunks_exact(4).enumerate() {
+                    let lane = i as i32 / queries;
+                    let expected = (base + lane - queries + i as i32 % queries) as f32 * 0.5;
+                    assert!(
+                        row.iter().all(|&x| (x - expected).abs() < 1e-5),
+                        "batch {batch}, query count {queries}, row {i}: {row:?} vs {expected}"
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

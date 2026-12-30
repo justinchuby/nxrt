@@ -2508,7 +2508,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             self.session.clear_verify_traces();
         } else {
             match snapshot.as_ref() {
-                Some(snap) => self.session.commit_recurrent_state_to_accepted(
+                Some(snap) => self.session.commit_verified_prefix(
                     snap,
                     base,
                     &verify_batch[..1 + accepted],

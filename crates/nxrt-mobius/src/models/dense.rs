@@ -4399,19 +4399,23 @@ impl Module for DenseForward<'_> {
 }
 
 impl DenseDecoder {
+    /// Whether indexed causal reads can represent all cache layers.
+    pub fn supports_fixed_attention(&self) -> bool {
+        self.uses_append_order()
+            && self.cache_layers.iter().all(|&i| {
+                let AttentionModule::Causal(layer) = &self.blocks[i].attention else {
+                    return false;
+                };
+                layer.sinks.is_none()
+                    && matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. })
+            })
+    }
+
     fn validate_attention_inputs(&self, fixed: bool, masked: bool) -> Result<()> {
         if fixed {
-            let supported = self.uses_append_order()
-                && self.cache_layers.iter().all(|&i| {
-                    let AttentionModule::Causal(layer) = &self.blocks[i].attention else {
-                        return false;
-                    };
-                    layer.sinks.is_none()
-                        && matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. })
-                });
             require(
                 "fixed KV",
-                supported,
+                self.supports_fixed_attention(),
                 "requires contiguous append-order attention without learned sinks. Use the dynamic cache for this graph",
             )?;
         }
@@ -5166,13 +5170,12 @@ impl CausalLMTask {
         if !tap_layers.is_empty() {
             require(
                 "hidden_tap_layers",
-                !fixed
-                    && module.speculative_trunk_layers().is_some()
+                module.speculative_trunk_layers().is_some()
                     && tap_layers
                         .iter()
                         .all(|&layer| layer > 0 && layer < module.blocks.len())
                     && tap_layers.windows(2).all(|pair| pair[0] < pair[1]),
-                "supply strictly increasing block-input indices after the embedding stage for a dynamic append-order causal decoder",
+                "supply strictly increasing block-input indices after the embedding stage for a causal decoder with block-input taps",
             )?;
         }
         module.validate_attention_inputs(fixed, attention_mask_input.is_some())?;
@@ -5712,7 +5715,7 @@ mod tests {
         }
     }
     #[test]
-    fn dynamic_taps_are_ordered_block_inputs_and_admit_prefix_verification() -> Result<()> {
+    fn causal_taps_are_ordered_block_inputs_and_admit_prefix_verification() -> Result<()> {
         let mut module = DenseDecoder::new(resolve(definition(), 4, 64)?, 4096)?;
         module.blocks.resize(3, module.blocks[0].clone());
         module.cache_layers = vec![0, 1, 2];
@@ -5721,37 +5724,40 @@ mod tests {
             max_inline_bytes: 4096,
         };
         let task = CausalLMTask::default();
-        let (built, _) =
-            task.build_profile_with_taps(&module, limits, None, None, false, &[1, 2])?;
-        assert_eq!(module.speculative_trunk_layers(), Some(3));
-        let graph = &built.graph;
-        let tap = graph
-            .outputs()
-            .iter()
-            .copied()
-            .find(|&id| graph.value(id).name.as_deref() == Some("hidden_tap_features"))
-            .unwrap();
-        let producer = graph.value(tap).producer().unwrap();
-        assert_eq!(graph.node(producer).op_type, "Concat");
-        let inputs = graph.node(producer).inputs();
-        assert_eq!(inputs.len(), 2);
-        for (layer, value) in inputs.iter().enumerate() {
-            let residual = graph.node(graph.value(value.unwrap()).producer().unwrap());
-            assert_eq!(residual.op_type, "Add");
+        for fixed in [false, true] {
+            let (built, edges) =
+                task.build_profile_with_taps(&module, limits, None, None, fixed, &[1, 2])?;
+            assert_eq!(edges.len(), if fixed { 3 } else { 0 });
+            assert_eq!(module.speculative_trunk_layers(), Some(3));
+            let graph = &built.graph;
+            let tap = graph
+                .outputs()
+                .iter()
+                .copied()
+                .find(|&id| graph.value(id).name.as_deref() == Some("hidden_tap_features"))
+                .unwrap();
+            let producer = graph.value(tap).producer().unwrap();
+            assert_eq!(graph.node(producer).op_type, "Concat");
+            let inputs = graph.node(producer).inputs();
+            assert_eq!(inputs.len(), 2);
+            for (layer, value) in inputs.iter().enumerate() {
+                let residual = graph.node(graph.value(value.unwrap()).producer().unwrap());
+                assert_eq!(residual.op_type, "Add");
+                assert!(
+                    residual.name.contains(&format!("layers.{layer}")),
+                    "{}",
+                    residual.name
+                );
+            }
             assert!(
-                residual.name.contains(&format!("layers.{layer}")),
-                "{}",
-                residual.name
+                task.build_profile_with_taps(&module, limits, None, None, fixed, &[0])
+                    .is_err()
+            );
+            assert!(
+                task.build_profile_with_taps(&module, limits, None, None, fixed, &[2, 1])
+                    .is_err()
             );
         }
-        assert!(
-            task.build_profile_with_taps(&module, limits, None, None, false, &[0])
-                .is_err()
-        );
-        assert!(
-            task.build_profile_with_taps(&module, limits, None, None, false, &[2, 1])
-                .is_err()
-        );
         Ok(())
     }
 

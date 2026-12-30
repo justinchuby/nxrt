@@ -310,3 +310,124 @@ fn empty_decode_validates_descriptors_and_address_overflow_fails_closed() {
         "{error}"
     );
 }
+
+#[test]
+#[ignore = "release throughput probe for all opset-29 packed formats"]
+fn packed_decode_throughput() {
+    const ELEMENTS: usize = 1 << 18;
+    for &format in Format::ALL {
+        let width = format.block().0;
+        let kernel = kernel(format, DataType::Float32, ELEMENTS / width);
+        let packed: Vec<_> = (0..kernel.0.packed_bytes())
+            .map(|i| (i * 37 + i / 251 + 11) as u8)
+            .collect();
+        let shape = [packed.len()];
+        let src = TensorView::new(
+            DevicePtr(packed.as_ptr().cast()),
+            DataType::Uint8,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        );
+        let mut result = vec![0f32; ELEMENTS];
+        let strides = [width as i64, 1];
+        let mut dst = TensorMut::new(
+            DevicePtrMut(result.as_mut_ptr().cast()),
+            DataType::Float32,
+            kernel.0.shape(),
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut run = || {
+            kernel
+                .execute_in_context(
+                    &[src],
+                    std::slice::from_mut(&mut dst),
+                    nxrt_ep_api::resources::KernelExecutionContext::new(None, None),
+                )
+                .unwrap()
+        };
+        run();
+        let mut ns = [0u128; 9];
+        for t in &mut ns {
+            let start = std::time::Instant::now();
+            for _ in 0..8 {
+                run();
+            }
+            *t = start.elapsed().as_nanos();
+        }
+        ns.sort_unstable();
+        eprintln!(
+            "packed {} {:.3} ns/value",
+            format.name(),
+            ns[4] as f64 / (8 * ELEMENTS) as f64
+        );
+        std::hint::black_box(result);
+    }
+}
+
+#[test]
+fn packed_planes_preserve_wire_order_and_extreme_scales() {
+    let mut values = [0.; 256];
+    for format in [Format::Q1_0, Format::Q2_0, Format::Tq1_0, Format::Tq2_0] {
+        let (width, bytes) = format.block();
+        let mut b: Vec<u8> = (0..bytes).map(|i| (i * 113 + 23) as u8).collect();
+        let start = if matches!(format, Format::Tq1_0 | Format::Tq2_0) {
+            bytes - 2
+        } else {
+            0
+        };
+        b[start..start + 2].copy_from_slice(&half::f16::from_f32(-0.5).to_le_bytes());
+        decoder(format)(&b, &mut values[..width]);
+        for (j, value) in values[..width].iter().enumerate() {
+            let q = match format {
+                Format::Q1_0 => 2 * ((b[2 + j / 8] >> (j % 8)) & 1),
+                Format::Q2_0 => (b[2 + j / 4] >> (2 * (j % 4))) & 3,
+                Format::Tq2_0 => (b[32 * (j / 128) + j % 32] >> (2 * ((j / 32) % 4))) & 3,
+                Format::Tq1_0 => {
+                    let (offset, stride, lane) = match j {
+                        0..160 => (0, 32, j),
+                        160..240 => (32, 16, j - 160),
+                        _ => (48, 4, j - 240),
+                    };
+                    let x = u32::from(b[offset + lane % stride]) * 3u32.pow((lane / stride) as u32);
+                    ((x % 256) * 3 / 256) as u8
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                value.to_bits(),
+                (-0.5 * (f32::from(q) - 1.)).to_bits(),
+                "{format:?} at {j}"
+            );
+        }
+    }
+    let mut mx = [0x91; 17];
+    mx[0] = 255;
+    decoder(Format::Mxfp4)(&mx, &mut values[..32]);
+    assert_eq!(values[..16], [f32::from_bits(254 << 23); 16]);
+    assert_eq!(values[16..32], [-f32::from_bits(254 << 23); 16]);
+    let mut nv = [0x91; 36];
+    nv[..4].copy_from_slice(&[0, 1, 56, 127]);
+    decoder(Format::Nvfp4)(&nv, &mut values[..64]);
+    for (group, d) in values[..64].chunks_exact(16).zip([0., 1. / 1024., 0.5, 0.]) {
+        assert_eq!(group[..8], [d; 8]);
+        assert_eq!(group[8..], [-d; 8]);
+    }
+}
+
+#[test]
+fn packed_fp8_table_and_partial_chunk_preserve_all_encodings() {
+    let packed: Vec<u8> = (0..269).map(|i| i as u8).collect();
+    let kernel = kernel(Format::F8E4M3, DataType::Float32, packed.len());
+    let mut dst = vec![MaybeUninit::new(0x55); 4 * packed.len() + 1];
+    RowDecoder::new(&kernel.0).decode(&packed, &mut dst[1..]);
+    for (&x, lane) in packed.iter().zip(dst[1..].as_chunks::<4>().0) {
+        // SAFETY: every byte was initialized before the decode.
+        let bits = lane.map(|v| unsafe { v.assume_init() });
+        assert_eq!(
+            bits,
+            nxrt_ep_ops::block_dequant::decode_e4m3fn(x).to_ne_bytes()
+        );
+    }
+}

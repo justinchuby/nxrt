@@ -175,6 +175,10 @@ pub(super) fn q4_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
 }
 
 pub(super) fn rows8_dot() -> Rows8Dot {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if let Some(k) = super::rows8_dotprod::select::<false>() {
+        return k.rows8;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::isa::avx512_vnni() {
@@ -213,6 +217,10 @@ pub(super) fn q4_k_rows8_gemm_scalar(
 }
 
 pub(super) fn rows8_gemm_dot() -> Rows8GemmDot {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if let Some(k) = super::rows8_dotprod::select::<false>().and_then(|k| k.gemm4) {
+        return k;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::isa::avx512_vnni() {
@@ -298,6 +306,9 @@ impl KFormat {
         }
         #[cfg(target_arch = "x86_64")]
         {
+            if let Some((row, _)) = ssse3::for_format(self) {
+                return row;
+            }
             if crate::isa::avx512_vnni() {
                 return match self {
                     Self::Q2K => q2_k_row_scalar,
@@ -334,6 +345,9 @@ impl KFormat {
         }
         #[cfg(target_arch = "x86_64")]
         {
+            if let Some((_, tile)) = ssse3::for_format(self) {
+                return tile;
+            }
             if crate::isa::avx512_vnni() {
                 return match self {
                     Self::Q4K => q4_k_tile_avx512_dispatch,
@@ -616,6 +630,8 @@ pub(super) fn q6_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod ssse3;
 
 #[cfg(target_arch = "x86_64")]
 mod avx_vnni;
