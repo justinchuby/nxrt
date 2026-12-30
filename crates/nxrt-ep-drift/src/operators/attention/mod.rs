@@ -309,8 +309,26 @@ impl AttentionSpec {
             && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
             && builder.supports_x_workgroup(workspace)?;
         let total_keys = keys + past;
+        // bind folds batches into both head counts, preserving the GQA ratio.
+        // Only use this layout for independent dense rows. Keep the existing
+        // paired-row kernel for narrow batched values.
+        let shared_tiles = metal_subgroup
+            && batch > 1
+            && mask.is_none()
+            && right.is_none()
+            && past == 0
+            && !self.present
+            && flat_key.is_none()
+            && flat_value.is_none()
+            && depth == vd
+            && (65..=128).contains(&depth)
+            && builder.supports_tensor_ops()?
+            && crate::drift::graph::dense_float_tiles(
+                [batch * qh, batch * kh, queries, keys, depth],
+                builder.max_workgroup_bytes()?,
+            );
         let flash_prefill = metal_subgroup
-            && batch == 1
+            && (batch == 1 || shared_tiles)
             && queries >= 4
             && window <= 0
             && f32::from_bits(softcap as u32) == 0.0

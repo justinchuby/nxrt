@@ -141,10 +141,10 @@ const LONG_TILE_BYTES: u32 = 32 * (128 + 1) * 4;
 
 // The direct FP32 store writes a full 32-row tile. Unlike the narrowing
 // path it cannot slide the last group back over previously written rows.
-pub(crate) fn dense_float_source(
+pub(crate) fn dense_float_tiles(
     [heads, kv_heads, queries, keys, width]: [i32; 5],
     bytes: u32,
-) -> Option<(String, u32)> {
+) -> bool {
     // Medium rows fit in the existing 32x128 score slab after the PV
     // barrier. Each lane stores pairs from one quarter of a row.
     let shared = (64..=128).contains(&width) && width % 8 == 0;
@@ -157,11 +157,25 @@ pub(crate) fn dense_float_source(
         || kv_heads <= 0
         || heads % kv_heads != 0
     {
-        return None;
+        return false;
     }
     for (count, len) in [(heads, queries), (kv_heads, keys)] {
-        count.checked_mul(len)?.checked_mul(width)?;
+        if count
+            .checked_mul(len)
+            .and_then(|rows| rows.checked_mul(width))
+            .is_none()
+        {
+            return false;
+        }
     }
+    true
+}
+
+pub(crate) fn dense_float_source(shape: [i32; 5], bytes: u32) -> Option<(String, u32)> {
+    if !dense_float_tiles(shape, bytes) {
+        return None;
+    }
+    let [heads, kv_heads, queries, keys, width] = shape;
     let geometry = [
         1, heads, kv_heads, queries, keys, 0, width, width, 0, 0, 0, 0, 0, 0, 0, 0,
     ];

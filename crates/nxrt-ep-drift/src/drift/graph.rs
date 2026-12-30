@@ -38,7 +38,7 @@ mod append;
 mod flat_swiglu;
 mod group;
 mod half_attention;
-pub(crate) use half_attention::dense_float_source;
+pub(crate) use half_attention::{dense_float_source, dense_float_tiles};
 mod half_causal;
 mod half_layer;
 mod half_layout;
@@ -19287,21 +19287,34 @@ fn metal_bool_feed_updates_an_odd_byte_view() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_coalesced_prefill_preserves_kv_heads_and_partial_stripes() -> anyhow::Result<()> {
-    check_coalesced_prefill(1026, 1030, 132, 156)?;
+    check_coalesced_prefill(1, 1026, 1030, 132, 156)?;
     // Complete query tiles, a partial last key tile and grouped KV heads.
     for width in (64..=128).step_by(8) {
-        check_coalesced_prefill(1024, 1030, width, width)?;
+        check_coalesced_prefill(1, 1024, 1030, width, width)?;
     }
+    check_coalesced_prefill(2, 1024, 1030, 72, 72)?;
+    check_coalesced_prefill(3, 1024, 1030, 128, 128)?;
     Ok(())
 }
 
 #[cfg(test)]
-fn check_coalesced_prefill(n: usize, m: usize, d: usize, v: usize) -> anyhow::Result<()> {
+fn check_coalesced_prefill(
+    batch: usize,
+    n: usize,
+    m: usize,
+    d: usize,
+    v: usize,
+) -> anyhow::Result<()> {
     use nxrt_ir::static_shape;
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let [q, k, value, y] = [[1, 4, n, d], [1, 2, m, d], [1, 2, m, v], [1, 4, n, v]]
-        .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+    let [q, k, value, y] = [
+        [batch, 4, n, d],
+        [batch, 2, m, d],
+        [batch, 2, m, v],
+        [batch, 4, n, v],
+    ]
+    .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
     g.set_inputs(vec![q, k, value]);
     g.set_outputs(vec![y]);
     g.insert_node(Node::new(
@@ -19313,22 +19326,22 @@ fn check_coalesced_prefill(n: usize, m: usize, d: usize, v: usize) -> anyhow::Re
     // The final Q/K channel sets the logit. Each value lane carries
     // the key sign scaled by a distinct factor within its own KV head.
     let sign = |row: usize| if row.is_multiple_of(2) { 1.0f32 } else { -1.0 };
-    let mut q = vec![0.; 4 * n * d];
-    let mut k = vec![0.; 2 * m * d];
+    let mut q = vec![0.; batch * 4 * n * d];
+    let mut k = vec![0.; batch * 2 * m * d];
     for (i, row) in q.chunks_exact_mut(d).enumerate() {
-        row[d - 1] = sign(i) * (d as f32).sqrt();
+        row[d - 1] = sign(i + i / n / 4) * (d as f32).sqrt();
     }
     for (i, row) in k.chunks_exact_mut(d).enumerate() {
         row[d - 1] = sign(i) * sign(i / m);
     }
-    let factor = |h: usize, c: usize| (h * v + c + 1) as f32 / (2 * v) as f32;
-    let values = (0..2 * m * v)
+    let factor = |h: usize, c: usize| (h * v + c + 1) as f32 / (batch * 2 * v) as f32;
+    let values = (0..batch * 2 * m * v)
         .map(|i| sign(i / v) * factor(i / v / m, i % v))
         .collect::<Vec<_>>();
     let out = run_static_metal(&g, &[&q, &k, &values])?;
     for (i, actual) in out.into_iter().enumerate() {
         let h = i / v / n / 2;
-        let expected = sign(i / v) * sign(h) * factor(h, i % v) * 1.0f32.tanh();
+        let expected = sign(i / v + h / 2) * sign(h) * factor(h, i % v) * 1.0f32.tanh();
         assert!(
             (actual - expected).abs() < 1e-4,
             "lane {i}: {actual} vs {expected}"
