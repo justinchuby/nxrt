@@ -284,3 +284,146 @@ fn ace_waveform_reloads_one_workflow_for_multiple_lengths_and_steps() -> Result<
     assert!(build().is_err());
     Ok(())
 }
+
+#[test]
+fn ace_conditioning_packs_unpadded_sequences_and_repeats_silence() -> Result<()> {
+    let dir = checkpoint("F32");
+    let root = dir.path();
+    let cfg = json!({"_class_name":"AceStepConditionEncoder","hidden_size":10,"intermediate_size":12,
+       "text_hidden_dim":6,"timbre_hidden_dim":4,"num_attention_heads":1,"num_key_value_heads":1,
+       "head_dim":10,"num_lyric_encoder_hidden_layers":2,"num_timbre_encoder_hidden_layers":1,
+       "rope_theta":10000.,"sliding_window":1,"rms_norm_eps":1e-6,"attention_bias":false,
+       "layer_types":["full_attention","sliding_attention"]});
+    write(root, "condition_encoder/config.json", cfg);
+    let path = root.join("condition_encoder");
+    named_weights(
+        &path.join("diffusion_pytorch_model.safetensors"),
+        "F32",
+        |_, n| values(n),
+        |tensor| {
+            tensor("text_projector.weight", &[10, 6]);
+            tensor("silence_latent", &[1, 6, 4]);
+            tensor("null_condition_emb", &[1, 1, 10]);
+            tensor("timbre_encoder.special_token", &[1, 1, 10]);
+            for (n, width, layers) in [("lyric_encoder", 6, 2), ("timbre_encoder", 4, 1)] {
+                tensor(&format!("{n}.embed_tokens.weight"), &[10, width]);
+                tensor(&format!("{n}.embed_tokens.bias"), &[10]);
+                tensor(&format!("{n}.norm.weight"), &[10]);
+                for i in 0..layers {
+                    let l = format!("{n}.layers.{i}");
+                    for key in [
+                        "input_layernorm",
+                        "post_attention_layernorm",
+                        "self_attn.norm_q",
+                        "self_attn.norm_k",
+                    ] {
+                        tensor(&format!("{l}.{key}.weight"), &[10]);
+                    }
+                    for key in ["to_q", "to_k", "to_v", "to_out.0"] {
+                        tensor(&format!("{l}.self_attn.{key}.weight"), &[10, 10]);
+                    }
+                    for key in ["up", "gate"] {
+                        tensor(&format!("{l}.mlp.{key}_proj.weight"), &[12, 10]);
+                    }
+                    tensor(&format!("{l}.mlp.down_proj.weight"), &[10, 12]);
+                }
+            }
+        },
+    );
+    let encode = |frames| {
+        crate::audio::ace::conditions(
+            &path,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+            frames,
+        )
+    };
+    assert!(encode(7).is_err());
+    let stage = encode(5)?;
+    let tmp = tempdir()?;
+    let mut encoder = package(tmp.path(), stage.into_transformer()?)?;
+    let request = |n: usize| -> Result<_> {
+        Ok(
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(&values(n * 4), &[1, n as i64, 4])?,
+                )
+                .with_input(
+                    "lyric_hidden_states",
+                    Tensor::from_slice_f32(&values(24), &[1, 4, 6])?,
+                )
+                .with_input(
+                    "text_hidden_states",
+                    Tensor::from_slice_f32(&values(12), &[1, 2, 6])?,
+                ),
+        )
+    };
+    let out = encoder.run_pipeline_outputs(request(9)?)?;
+    let context = out.aggregate("context_latents").unwrap().to_vec_f32()?;
+    let silence = values(24);
+    assert_eq!(context.len(), 72);
+    for (i, row) in context.chunks_exact(8).enumerate() {
+        let start = i % 6 * 4;
+        assert_eq!(row[..4], silence[start..start + 4]);
+        assert_eq!(row[4..], [1.; 4]);
+    }
+    // Diffusers 0.44.0 with the same weights and one five-frame reference.
+    let hidden = out.aggregate("encoder_hidden_states").unwrap();
+    assert_eq!(hidden.shape(), [1, 7, 10]);
+    let packed = hidden.to_vec_f32()?;
+    for (i, v) in [
+        (0usize, -0.1274451f32),
+        (3usize, 0.02909628f32),
+        (12usize, 0.06050094f32),
+        (23usize, 0.2730969f32),
+        (37usize, 0.02338736f32),
+        (40usize, 0.0004240208f32),
+        (43usize, 0.3577807f32),
+        (47usize, 0.05047301f32),
+        (50usize, 0.2646484f32),
+        (62usize, 0.0009765625f32),
+        (69usize, -0.06640625f32),
+    ] {
+        assert!(
+            (packed[i] - v).abs() < 2e-5,
+            "lane {i}: {} vs {v}",
+            packed[i]
+        );
+    }
+    let file = "transformer/config.json";
+    let mut cfg: serde_json::Value = serde_json::from_slice(&fs::read(root.join(file))?)?;
+    cfg["is_turbo"] = json!(true);
+    write(root, file, cfg);
+    write(
+        root,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1,"shift":1.0,"use_dynamic_shifting":false}),
+    );
+    let mut vae = oobleck(&root.join("vae"), "F32", true, 4);
+    vae["sampling_rate"] = json!(1);
+    write(root, "vae/config.json", vae);
+    let model = import_ace_step_from_embeddings(
+        root,
+        2,
+        Limits::default(),
+        WeightLimits::default(),
+        dance::limits(),
+        Arc::new(Admission),
+    )?;
+    let mut engine = package(root, model)?;
+    for n in [4, 9] {
+        let outputs = engine.run_pipeline_outputs(request(n)?)?;
+        assert_eq!(
+            outputs.aggregate("audio").unwrap().shape(),
+            [1, 2, (6 * n - 2) as i64]
+        );
+        let calls = engine.component_invocations();
+        assert_eq!(calls["condition_encoder"], 1);
+        assert_eq!(calls["transformer"], 2);
+        assert_eq!(calls["vae"], 1);
+    }
+    Ok(())
+}
