@@ -58,9 +58,20 @@ def audit():
     if errors:
         raise SystemExit("\n".join(errors))
     print(f"Checked {len(rows)} rules, {len(private)} provider passes, {count} compiler selectors")
+    return rows
 
 
-def smoke(binary):
+def smoke(binary, registry):
+    # Listing works without driver libraries. Ensure every EP is discoverable
+    # from this binary, including EPs built on a different CI host.
+    for ep in sorted({row[1] for row in registry} - {"shared"}):
+        listing = subprocess.check_output([binary, "ablate", "--ep", ep, "--list"], text=True)
+        observed = {json.loads(line)["rule"] for line in listing.splitlines()}
+        expected = {row[2] for row in registry if row[1] == ep}
+        if expected - observed:
+            raise SystemExit(f"{ep} missing CLI entries {sorted(expected - observed)}")
+
+
     # Minimal ModelProto. Every length and varint in this fixture fits one byte.
     def field(n, data):
         assert len(data) < 128
@@ -85,12 +96,17 @@ def smoke(binary):
         if len(rows) != 2 or rows[1]["status"] != "verified" or rows[0]["plan"] == rows[1]["plan"]:
             raise SystemExit(result)
         print("Verified CPU Swish selection, fallback plan and parity")
+        cmd[cmd.index("Activation")] = "CpuStorageAttentionFusion"
+        negative = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        outcome = json.loads(negative.stdout.splitlines()[-1])
+        if negative.returncode == 0 or outcome["status"] != "unverified" or "speedup" in outcome:
+            raise SystemExit("Unmatched explicit request must fail without reporting speedup")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench")
     args = parser.parse_args()
-    audit()
+    registry = audit()
     if args.bench:
-        smoke(args.bench)
+        smoke(args.bench, registry)
