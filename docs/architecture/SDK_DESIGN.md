@@ -2,13 +2,13 @@
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
 
-Proposal for [the mobile epic](https://github.com/justinchuby/nxrt/issues/6381). API sketches below are design targets. For shipping APIs see the [mobile guide](README.md).
+Proposal for [the mobile epic](https://github.com/justinchuby/nxrt/issues/6381). API sketches below are design targets. For shipping APIs see the [mobile guide](../../mobile/README.md).
 
 ## What should feel easy?
 
 A user picks live captions, sees the supported languages and download size, and speaks. The app supplies microphone frames. It can change the model without knowing which tokenizer, prompt, encoder, cache or timing head the replacement uses. A developer bringing a new vibration classifier should have the same ability to run it on both platforms without waiting for a new SDK task enum.
 
-Today the [offline example](apple/Tests/NXRTTests/CatalogTests.swift) already hides graph names X and Y behind pixels and scores. But the [Swift](apple/Playground/Cohere.swift) and [Kotlin](android/playground/src/main/kotlin/ai/nxrt/playground/Cohere.kt) demos still implement model-specific decoding and alignment. Rust already has [paired speech contracts](../crates/nxrt-metadata/src/transcription/paired.rs), a [driver](../crates/nxrt-engine/src/transcription/paired.rs) and [timing projection](../crates/nxrt-engine/src/transcription/paired/timing.rs). Expose those semantics once. Verify package compatibility before replacing the demos.
+Today the [offline example](../../mobile/apple/Tests/NXRTTests/CatalogTests.swift) already hides graph names X and Y behind pixels and scores. But the [Swift](../../mobile/apple/Playground/Cohere.swift) and [Kotlin](../../mobile/android/playground/src/main/kotlin/ai/nxrt/playground/Cohere.kt) demos still implement model-specific decoding and alignment. Rust already has [paired speech contracts](../../crates/nxrt-metadata/src/transcription/paired.rs), a [driver](../../crates/nxrt-engine/src/transcription/paired.rs) and [timing projection](../../crates/nxrt-engine/src/transcription/paired/timing.rs). Expose those semantics once. Verify package compatibility before replacing the demos.
 
 ## Boundary
 
@@ -33,7 +33,7 @@ Keep bare graph Session and InvocationSession usable without inference metadata 
 
 ## Three views of one contract
 
-1. **Authored facts.** The importer declares graph components, application inputs, defaults, typed constraints, assets, control flow, state, publication and outputs in [inference metadata](../crates/nxrt-metadata/src/schema/ir.rs). Existing [task profiles and extensions](../crates/nxrt-metadata/src/schema/package.rs) give those facts domain meaning. A profile can bind several programs, such as an acoustic encoder and text decoder. Never infer their relationship from names.
+1. **Authored facts.** The importer declares graph components, application inputs, defaults, typed constraints, assets, control flow, state, publication and outputs in [inference metadata](../../crates/nxrt-metadata/src/schema/ir.rs). Existing [task profiles and extensions](../../crates/nxrt-metadata/src/schema/package.rs) give those facts domain meaning. A profile can bind several programs, such as an acoustic encoder and text decoder. Never infer their relationship from names.
 2. **Resolved interface.** Rust projects immutable descriptors from those facts and registered drivers. A descriptor answers what the caller can send and receive. Its logical keys need not be tensor names. A driver can expose one PCM input for a pair of tensor programs. Keep the underlying tensor interface independently discoverable when valid. Do not serialize a second copy of the workflow schema.
 3. **Availability now.** Intersect the contract with installed features, EP capabilities, resource policy and requested options. Report supported choices and structured reasons for excluded choices. Inspection can report unknown until preparation. Admission is rechecked at prepare and relevant run boundaries. An estimate reserves no memory.
 
@@ -119,7 +119,7 @@ Prepared model (shareable immutable assets and plan)
 
 Use the existing workflow interpreter and managed execution paths. Reuse the paired speech driver for paired speech. Implement missing reusable streaming coordination in Rust. Keep domain-specific dependencies feature gated. The optional workflow surface can initially ship in the GenAI bundle. Base graph users should not link speech or text dependencies.
 
-The [workflow C API](../crates/nxrt-capi/src/workflow.rs) currently requires owner-thread serialization. Extend it with opaque inspected, prepared and run handles, descriptor queries, input submission, finish-input, next, cancellation and release. Keep synchronous run for one-shot uses. A bounded nonblocking pump reports readiness, would-block, end and errors distinctly. Provide wakeups without polling loops. Use an independently lifetime-safe cancellation token from any thread. Never concurrently release the owner handle. No callbacks under engine locks. Retain borrowed inputs through asynchronous completion or copy before returning. Output leases live until explicit release even after the run closes. Validate sizes, shapes and lengths before use.
+The [workflow C API](../../crates/nxrt-capi/src/workflow.rs) currently requires owner-thread serialization. Extend it with opaque inspected, prepared and run handles, descriptor queries, input submission, finish-input, next, cancellation and release. Keep synchronous run for one-shot uses. A bounded nonblocking pump reports readiness, would-block, end and errors distinctly. Provide wakeups without polling loops. Use an independently lifetime-safe cancellation token from any thread. Never concurrently release the owner handle. No callbacks under engine locks. Retain borrowed inputs through asynchronous completion or copy before returning. Output leases live until explicit release even after the run closes. Validate sizes, shapes and lengths before use.
 
 Swift async sequences and Kotlin Flow adapt the same pump. Propagate task cancellation and lifecycle teardown. Keep model work off the UI thread. Generate the ABI header and verify exports, layouts and bindings in CI. The mobile distribution crate only links selected features. A third-party driver registers a versioned contract, validator, projection and executor in trusted host code. Packages cannot load arbitrary native plugins or scripts.
 

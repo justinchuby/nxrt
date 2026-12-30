@@ -104,7 +104,7 @@ No API should require waiting for completion while ignoring a full output queue.
 
 ## Metadata and preparation
 
-Use existing [workflow declarations](../crates/nxrt-metadata/src/schema/ir.rs), [task and realtime contracts](../crates/nxrt-metadata/src/schema/package.rs), and registered drivers. The following is a **resolved descriptor example**, not new package JSON.
+Use existing [workflow declarations](../../crates/nxrt-metadata/src/schema/ir.rs), [task and realtime contracts](../../crates/nxrt-metadata/src/schema/package.rs), and registered drivers. The following is a **resolved descriptor example**, not new package JSON.
 
 ```text
 entry       captions
@@ -137,7 +137,7 @@ Start with existing declarations. When two packages using the same driver requir
 
 ## Publish with the engine
 
-Reuse [WorkflowOutputPublication and TypedRevisionEnvelope](../crates/nxrt-engine/src/pipeline/output.rs) and [TurnTransactionOutcome](../crates/nxrt-engine/src/pipeline/turn_transaction.rs). The adapter adds run identity and a monotonic delivery ordinal for ordered observation. Preserve engine transaction, stream identity, sequence, revision, base and lineage. Delivery order cannot substitute for any of those. Preserve payload types and existing validation. Where a finite managed call exposes only results, add an engine publication sink at the existing publication boundary. Do not reconstruct token or revision history from final tensors.
+Reuse [WorkflowOutputPublication and TypedRevisionEnvelope](../../crates/nxrt-engine/src/pipeline/output.rs) and [TurnTransactionOutcome](../../crates/nxrt-engine/src/pipeline/turn_transaction.rs). The adapter adds run identity and a monotonic delivery ordinal for ordered observation. Preserve engine transaction, stream identity, sequence, revision, base and lineage. Delivery order cannot substitute for any of those. Preserve payload types and existing validation. Where a finite managed call exposes only results, add an engine publication sink at the existing publication boundary. Do not reconstruct token or revision history from final tensors.
 
 | Existing publication | Receiver action |
 |---|---|
@@ -180,7 +180,7 @@ Before an irreversible commit, reserve sufficient staging for the admitted commi
 A microphone callback cannot block. Use a bounded capture ring and schedule sends outside the callback. Report overrun with the affected time range or stop with an actionable error. Lossy latest-frame behavior requires both an independent-frame contract and explicit host opt-in. Never apply it to PCM, stateful video, tokens or mandatory events.
 
 - Cancel before admission consumes no input. During execution request cooperative stop. A non-preemptible kernel may finish before reclamation. Do not free its buffers early.
-- If cancellation wins the turn gate, reconcile with the exact baseline. If commit wins, preserve it and stop before the next turn. If the run already completed, cancellation is a no-op. Follow the existing [generation control](../crates/nxrt-engine/src/pipeline/stream_control.rs) where applicable. Give each turn one commit authority.
+- If cancellation wins the turn gate, reconcile with the exact baseline. If commit wins, preserve it and stop before the next turn. If the run already completed, cancellation is a no-op. Follow the existing [generation control](../../crates/nxrt-engine/src/pipeline/stream_control.rs) where applicable. Give each turn one commit authority.
 - On cancellation wake blocked sends immediately. For a reader that stays attached, drain already published data and reconciliation in order before the terminal result. If the reader detaches, discard undelivered data and restore or invalidate the local projection. Cleanup must complete even with no reader.
 - Reject requested rollback guarantees that the state owner cannot satisfy. A failed restoration invalidates the session. Reset or reopen explicitly. A cancelled run never poisons a separate session sharing weights.
 
