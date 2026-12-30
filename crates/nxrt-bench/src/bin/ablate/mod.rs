@@ -72,6 +72,48 @@ fn plan(s: &InferenceSession, policy: &Ablation) -> Result<Vec<String>> {
         )
         .collect())
 }
+// A diagnostic counter alone cannot distinguish a committed rewrite from
+// a candidate replaced by a fallback. Compiler decisions additionally need
+// observable changes to the provider's executable plan.
+fn verified_change(on: &Ablation, off: &Ablation, original: &[String], other: &[String]) -> bool {
+    if original == other {
+        return false;
+    }
+    let observed = off.snapshot();
+    let partitions = on.partitions();
+    let control = off.partitions();
+    let compiled = !partitions.is_empty() && !control.is_empty() && partitions != control;
+    on.snapshot().iter().any(|(rule, c)| {
+        !off.allows(rule)
+            && (if rule.descriptor().2 == "compiler" {
+                compiled && c.changed > 0
+            } else {
+                c.changed > 0 || c.proposals > 0
+            })
+            && observed
+                .get(rule)
+                .is_some_and(|x| x.skipped > 0 && x.changed == 0)
+    })
+}
+
+#[test]
+fn compiler_counter_without_different_committed_work_is_unverified() {
+    let rule = Fusion::new("test", "projection", "compiler", None);
+    let on = Ablation::default().observed();
+    let off = Ablation::default().without_exact([rule.clone()]).observed();
+    assert!(on.select(rule.clone()));
+    assert!(!off.select(rule));
+    let plan = ["MatMul".to_string()];
+    let other = ["Transpose".to_string()];
+    assert!(!verified_change(&on, &off, &plan, &plan));
+    assert!(!verified_change(&on, &off, &plan, &other));
+    on.compiled_partition(plan.clone().into_iter());
+    off.compiled_partition(plan.clone().into_iter());
+    assert!(!verified_change(&on, &off, &plan, &other));
+    off.compiled_partition(other.clone().into_iter());
+    assert!(verified_change(&on, &off, &plan, &other));
+}
+
 fn sample(s: &mut InferenceSession, inputs: &[(&str, &Tensor)]) -> Result<f64> {
     let t = Instant::now();
     std::hint::black_box(s.run(inputs)?);
@@ -144,7 +186,10 @@ impl Args {
         let sweep = self.fusion == "all";
         let mut groups = Vec::new();
         if sweep {
-            for r in rules.iter().filter(|r| r.optional()) {
+            for r in rules
+                .iter()
+                .filter(|r| r.optional() && r.descriptor().2 != "family")
+            {
                 if stats
                     .get(r)
                     .is_some_and(|c| c.changed > 0 || c.proposals > 0)
@@ -164,6 +209,7 @@ impl Args {
                     .iter()
                     .filter(|r| {
                         r.optional()
+                            && (!self.exact || r.descriptor().2 != "family")
                             && (token == "all-off"
                                 || r.descriptor().1 == token
                                 || r.descriptor().2 == token
@@ -210,23 +256,7 @@ impl Args {
             };
             let actual = control.run(&inputs)?;
             let other = plan(&control, &off)?;
-            let observed = off.snapshot();
-            let evidence = stats.iter().any(|(r, c)| {
-                !off.allows(r)
-                    && (c.changed > 0 || c.proposals > 0)
-                    && observed
-                        .get(r)
-                        .is_some_and(|x| x.skipped > 0 && x.changed == 0)
-            });
-            let compiler = stats.iter().any(|(r, c)| {
-                r.descriptor().2 == "compiler"
-                    && !off.allows(r)
-                    && c.changed > 0
-                    && observed
-                        .get(r)
-                        .is_some_and(|x| x.skipped > 0 && x.changed == 0)
-            });
-            if !evidence || (original == other && !compiler) {
+            if !verified_change(&on, &off, &original, &other) {
                 println!(
                     "{}",
                     json!({"rules":names,"status":"unverified","stats":report(&off),"plan":other})

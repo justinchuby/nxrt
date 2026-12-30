@@ -1,6 +1,9 @@
 //! Provider-local diagnostic descriptors for passes and direct compiler choices.
 nxrt_optimizer::fusion_rules! {
-    Rules, "mlx", true;
+    Rules, "mlx", [
+        LinearAttention, Attention, RotaryEmbedding, LayerNormalization, RmsNormalization,
+        Gelu, Activation, Gate, Projection,
+    ];
     MlxPackedMatMul, "MlxPackedMatMul", "compiler";
     MlxPackedGather, "MlxPackedGather", "compiler";
     MlxPackedGrouped, "MlxPackedGrouped", "compiler";

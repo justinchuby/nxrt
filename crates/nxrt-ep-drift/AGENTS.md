@@ -31,4 +31,7 @@ Finish private graph mutation in `drift/graph/prepare.rs` before indexing.
 Use `selection::Candidate` and `admit!` for closed regions. Include every
 non-anchor result the dispatch publishes. Discover paired state writers in
 `scatter_pairs.rs`. Upgrade competing plans atomically with `selection::combine`.
-Test the rejected path as well as the winning dispatch.
+Recheck contracted dependencies with `upgrade!`. Reserve `dispatch!` for
+terminal emission or the final callback of a validated candidate. Stage
+observations until compilation succeeds. A declined kernel cannot contribute
+a changed count. Test the rejected path as well as the winning dispatch.

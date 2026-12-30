@@ -367,11 +367,21 @@ impl ExecutionProvider for QnnExecutionProvider {
         &self,
         graph: &mut Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
-        _: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
-        _: nxrt_ep_api::GraphPreparationScope,
+        resources: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        scope: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        // Mixed candidates must keep the fallback's authored arithmetic.
-        if self.host_fallback.is_none() && !ctx.required_only() {
+        // Mixed graphs share one dispatch graph. Forward the terminal EP's
+        // mandatory version conversion even when optional rewrites are off.
+        // Optional folding or fusion here could hide the source QDQ boundary.
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.optimize_graph(
+                graph,
+                &ctx.clone().with_required_only(),
+                resources,
+                scope,
+            );
+        }
+        if !ctx.required_only() {
             nxrt_ep_ops::optimize::upgrade(graph, ctx, self);
         }
         Ok(())

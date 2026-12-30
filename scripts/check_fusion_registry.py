@@ -16,6 +16,7 @@ def audit():
     errors = []
     rows = []
     parents = {}
+    imports = {}
     blocks = {"shared": source.split("portable_rules! {", 1)[1]}
     for path in crates.glob("nxrt-ep-*/src/fusion.rs"):
         text = path.read_text()
@@ -25,6 +26,11 @@ def audit():
         block = text.split("fusion_rules! {", 1)[1]
         if not re.match(r'\s*Rules,\s*"' + owner + '"', block):
             errors.append(f"{path}: mismatched owner")
+        header = re.match(r'\s*Rules,\s*"[^"]+",\s*\[([^\]]*)\]\s*;', block)
+        if not header:
+            errors.append(f"{path}: explicitly enumerate shared rule IDs")
+            continue
+        imports[owner] = re.findall(r"\w+", header[1])
         blocks[owner] = block
     pattern = r'^\s*(\w+),\s*"([\w.+-]+)",\s*"(\w+)"(?:,\s*\("([^"]+)",\s*"([^"]+)"\))?;'
     for owner, block in blocks.items():
@@ -43,6 +49,10 @@ def audit():
     for key, parent in parents.items():
         if parent not in names or parent in parents or parent[0] not in ("shared", key[0]):
             errors.append(f"{key}: invalid family {parent}")
+    shared = {variant: (name, group) for variant, ep, name, group in rows if ep == "shared"}
+    for owner, declared in imports.items():
+        if len(set(declared)) != len(declared) or set(declared) - shared.keys():
+            errors.append(f"{owner}: duplicate or unknown shared IDs {declared}")
     private = set()
     count = 0
     for ep in sorted(crates.glob("nxrt-ep-*")):
@@ -51,6 +61,11 @@ def audit():
         for path in (ep / "src").rglob("*.rs"):
             text = path.read_text()
             contents.append(text)
+            if owner == "drift" and path == ep / "src/drift/graph.rs":
+                if re.search(r"\bskipped_views\s*\.\s*(?:insert|remove|extend|clear|retain)\b", text):
+                    errors.append(f"{path}: only Selection may change node ownership")
+                if re.search(r"\.ablation\s*\.\s*select\s*\(", text):
+                    errors.append(f"{path}: stage decisions until successful compilation")
             for impl in re.finditer(r'\bimpl\b[^;{}]*?\bOptimizationPass\s+for\s+(\w+)[^{]*\{', text):
                 if impl[1] == "Proposal" and path.name == "compile_optimizer.rs" and owner == "plugin":
                     continue  # Unit-test double.
@@ -69,12 +84,20 @@ def audit():
                     errors.append(f"{path}: register {key} locally in src/fusion.rs")
                 private.add(key)
         joined = "\n".join(contents)
+        if owner in imports:
+            # Every provider configuring StandardOpFusion can control its standard groups.
+            # LocalSwish is a separate, opt-in EP pass.
+            configured = re.search(r"\b(?:rules|r)\.with_ablation\(", joined)
+            for variant, (label, role) in shared.items():
+                if role == "standard" and variant != "LocalSwish":
+                    if bool(configured) != (variant in imports[owner]):
+                        errors.append(f"{owner}: check StandardOpFusion selector {variant}")
         for variant, provider, name, group in rows:
             if owner != provider:
                 continue
-            if group == "compiler":
+            if group == "compiler" or (group == "required" and (owner, name) not in private):
                 count += 1
-                if not re.search(rf'(?:Fusion::|Rules::|(?:admit|select)!\(\s*){variant}\b', joined):
+                if not re.search(rf'(?:Fusion::|Rules::|(?:admit|upgrade|dispatch|enabled|select)!\(\s*){variant}\b', joined):
                     errors.append(f"{owner}: missing compiler selector {variant}")
             elif group not in ("opaque", "family") and (owner, name) not in private:
                 errors.append(f"{owner}: stale pass {name}")
@@ -83,15 +106,21 @@ def audit():
     if errors:
         raise SystemExit("\n".join(errors))
     print(f"Checked {len(rows)} rules, {len(private)} provider passes, {count} compiler selectors")
-    return rows
+    catalogs = {}
+    for owner, declared in imports.items():
+        expected = {(ep, name) for _, ep, name, _ in rows if ep == owner}
+        expected.update(("shared", shared[v][0]) for v in declared)
+        expected.update({parents[key] for key in expected if key in parents})
+        catalogs[owner] = expected
+    return catalogs
 
 
 def smoke(binary, registry):
     # Only adapters compiled into the default diagnostic binary are available.
     for ep in ("cpu", "qnn"):
         listing = subprocess.check_output([binary, "ablate", "--ep", ep, "--list"], text=True)
-        observed = {row["rule"] for row in map(json.loads, listing.splitlines()) if row["owner"] == ep}
-        expected = {row[2] for row in registry if row[1] == ep}
+        observed = {(row["owner"], row["rule"]) for row in map(json.loads, listing.splitlines())}
+        expected = registry[ep]
         if expected != observed:
             raise SystemExit(f"{ep} inconsistent CLI entries {sorted(expected ^ observed)}")
 

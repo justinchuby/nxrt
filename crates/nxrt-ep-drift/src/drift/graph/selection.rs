@@ -9,6 +9,7 @@ pub(super) struct Candidate {
     anchor: NodeId,
     consumed: Vec<NodeId>,
     published: Vec<ValueId>,
+    bypassed: Vec<(NodeId, NodeId)>,
 }
 
 impl Candidate {
@@ -19,7 +20,15 @@ impl Candidate {
             // anchor (notably rotary). Its dispatch must remain scheduled.
             consumed: nodes.into_iter().filter(|&id| id != anchor).collect(),
             published: Vec::new(),
+            bypassed: Vec::new(),
         }
+    }
+    /// The gather matcher proves the kernel reads a graph input and adds
+    /// constant offsets internally. The original Add may still serve other
+    /// readers. Only this particular input edge disappears.
+    pub(super) fn inline_offsets(mut self, gather: NodeId, add: NodeId) -> Self {
+        self.bypassed.push((gather, add));
+        self
     }
     pub(super) fn publish(mut self, values: impl IntoIterator<Item = ValueId>) -> Self {
         self.published.extend(values);
@@ -31,11 +40,23 @@ pub(super) struct Selection<'a> {
     graph: &'a Graph,
     positions: HashMap<NodeId, usize>,
     exposed: HashSet<ValueId>,
-    anchors: HashSet<NodeId>,
+    captures: HashMap<ValueId, Vec<NodeId>>,
+    // Track complete contractions so a compound upgrade can recheck all
+    // dependencies at its new position, including earlier publications.
+    regions: HashMap<NodeId, Candidate>,
+    owner: HashMap<NodeId, NodeId>,
 }
 
 impl<'a> Selection<'a> {
     pub(super) fn new(graph: &'a Graph, order: &[NodeId]) -> Self {
+        // Lexical captures do not appear in the ordinary input-slot use
+        // index. A published result must still precede every enclosing reader.
+        let mut captures = HashMap::<_, Vec<_>>::new();
+        for (reader, values) in graph.captured_inputs_by_node() {
+            for value in values {
+                captures.entry(value).or_default().push(reader);
+            }
+        }
         Self {
             graph,
             positions: order
@@ -48,15 +69,23 @@ impl<'a> Selection<'a> {
                 .outputs()
                 .iter()
                 .copied()
-                .chain(graph.captured_inputs_by_node().into_values().flatten())
+                .chain(captures.keys().copied())
                 .collect(),
-            anchors: HashSet::new(),
+            captures,
+            regions: HashMap::new(),
+            owner: HashMap::new(),
         }
+    }
+
+    // A redirected value must be private to its one ordinary consumer.
+    // Graph outputs and lexical readers can observe the pre-redirect value.
+    pub(super) fn private_edge(&self, value: ValueId) -> bool {
+        !self.exposed.contains(&value) && self.graph.uses(value).len() == 1
     }
 
     // Reject a contraction if it hides a live value or crosses a producer
     // or reader in the chosen schedule. Shared external inputs are harmless.
-    fn legal(&self, region: &Candidate, skipped: &HashSet<NodeId>) -> bool {
+    fn legal(&self, region: &Candidate, skipped: &HashSet<NodeId>, upgrading: bool) -> bool {
         let g = self.graph;
         let anchor = region.anchor;
         let Some(&at) = self.positions.get(&anchor) else {
@@ -71,8 +100,9 @@ impl<'a> Selection<'a> {
             return false;
         }
         for id in std::iter::once(anchor).chain(region.consumed.iter().copied()) {
-            if skipped.contains(&id)
-                || self.anchors.contains(&id)
+            if (skipped.contains(&id)
+                && !(upgrading && self.owner.get(&id).is_some_and(|&parent| inside(parent))))
+                || (!upgrading && self.regions.contains_key(&id))
                 || !self.positions.contains_key(&id)
             {
                 return false;
@@ -81,22 +111,90 @@ impl<'a> Selection<'a> {
             if node
                 .input_values()
                 .filter_map(|v| g.value(v).producer())
-                .any(|p| !inside(p) && self.positions[&p] >= at)
+                .any(|p| {
+                    !inside(p)
+                        && !region.bypassed.contains(&(id, p))
+                        && self
+                            .positions
+                            .get(self.owner.get(&p).unwrap_or(&p))
+                            .is_none_or(|&pos| pos >= at)
+                })
             {
                 return false;
             }
             for value in node.output_values() {
                 let exported = id == anchor || region.published.contains(&value);
                 if (!exported && self.exposed.contains(&value))
-                    || g.consumers(value).into_iter().any(|reader| {
-                        !inside(reader) && (!exported || self.positions[&reader] <= at)
-                    })
+                    || g.consumers(value)
+                        .into_iter()
+                        .chain(self.captures.get(&value).into_iter().flatten().copied())
+                        .any(|reader| {
+                            !inside(reader)
+                                && (!exported
+                                    || self
+                                        .positions
+                                        .get(self.owner.get(&reader).unwrap_or(&reader))
+                                        .is_none_or(|&pos| pos <= at))
+                        })
                 {
                     return false;
                 }
             }
         }
         true
+    }
+
+    /// A split is bypassed by two distinct readers. Neither reader is
+    /// moved, so the source must precede both in the contracted schedule.
+    pub(super) fn redirect(
+        &self,
+        split: NodeId,
+        readers: [NodeId; 2],
+        skipped: &mut HashSet<NodeId>,
+        enabled: impl FnOnce() -> bool,
+    ) -> bool {
+        let available = |id| {
+            self.positions
+                .get(self.owner.get(&id).unwrap_or(&id))
+                .copied()
+        };
+        let Some(at) = available(split) else {
+            return false;
+        };
+        if self.regions.contains_key(&split)
+            || skipped.contains(&split)
+            || readers
+                .into_iter()
+                .any(|r| available(r).is_none_or(|pos| pos <= at))
+            || self.graph.node(split).output_values().any(|v| {
+                self.exposed.contains(&v)
+                    || self
+                        .graph
+                        .consumers(v)
+                        .into_iter()
+                        .any(|r| !readers.contains(self.owner.get(&r).unwrap_or(&r)))
+            })
+            || !enabled()
+        {
+            return false;
+        }
+        skipped.insert(split)
+    }
+
+    /// Remove shared scaffolding only after its last live consumer is gone.
+    pub(super) fn prune(&self, id: NodeId, skipped: &mut HashSet<NodeId>) {
+        if !self.regions.contains_key(&id)
+            && self.graph.node(id).output_values().all(|v| {
+                !self.exposed.contains(&v)
+                    && self
+                        .graph
+                        .consumers(v)
+                        .into_iter()
+                        .all(|c| skipped.contains(&c))
+            })
+        {
+            skipped.insert(id);
+        }
     }
 
     /// Policy and legality are both decided before changing ownership.
@@ -106,11 +204,47 @@ impl<'a> Selection<'a> {
         skipped: &mut HashSet<NodeId>,
         enabled: impl FnOnce() -> bool,
     ) -> bool {
-        if !self.legal(&region, skipped) || !enabled() {
+        self.reserve(region, skipped, false, enabled)
+    }
+
+    /// Only an explicit compound match may absorb a previous anchor.
+    /// Preserve all its skipped producers in the new dependency proof.
+    pub(super) fn upgrade(
+        &mut self,
+        mut region: Candidate,
+        skipped: &mut HashSet<NodeId>,
+        enabled: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut extra = Vec::new();
+        for id in std::iter::once(region.anchor).chain(region.consumed.iter().copied()) {
+            if let Some(previous) = self.regions.get(&id) {
+                extra.extend_from_slice(&previous.consumed);
+                region.published.extend_from_slice(&previous.published);
+                region.bypassed.extend_from_slice(&previous.bypassed);
+            }
+        }
+        region.consumed.extend(extra);
+        region.consumed.sort_unstable();
+        region.consumed.dedup();
+        self.reserve(region, skipped, true, enabled)
+    }
+
+    fn reserve(
+        &mut self,
+        region: Candidate,
+        skipped: &mut HashSet<NodeId>,
+        upgrading: bool,
+        enabled: impl FnOnce() -> bool,
+    ) -> bool {
+        if !self.legal(&region, skipped, upgrading) || !enabled() {
             return false;
         }
-        self.anchors.insert(region.anchor);
-        skipped.extend(region.consumed);
+        for &id in &region.consumed {
+            self.regions.remove(&id);
+            self.owner.insert(id, region.anchor);
+            skipped.insert(id);
+        }
+        self.regions.insert(region.anchor, region);
         true
     }
 }
@@ -183,5 +317,14 @@ mod tests {
         assert!(!plan.commit(smaller(), &mut skipped, || true));
         assert!(plan.commit(Candidate::new(other, []), &mut skipped, || true));
         assert_eq!(skipped, HashSet::from([first]));
+        // The old anchor is also public. An upgrade must explicitly publish
+        // it and inherit the first contraction's earlier publication.
+        assert!(!plan.upgrade(Candidate::new(last, [reader]), &mut skipped, || true));
+        let compound = || Candidate::new(last, [reader]).publish([b]);
+        assert!(!plan.upgrade(compound(), &mut skipped, || false));
+        assert_eq!(skipped, HashSet::from([first]));
+        assert!(plan.upgrade(compound(), &mut skipped, || true));
+        assert_eq!(skipped, HashSet::from([first, reader]));
+        assert_eq!(plan.owner[&first], last);
     }
 }

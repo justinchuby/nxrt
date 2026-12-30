@@ -7428,11 +7428,23 @@ mod tests {
         g.set_outputs(vec![y]);
 
         // 1. HTP accepts fused quantized-weight MatMul directly -> single QNN `MatMul` op!
-        let (rt_htp, tel_htp) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let config = QnnConfig::htp();
+        #[cfg(feature = "fusion-ablation")]
+        let config = QnnConfig {
+            ablation: config.ablation.observed(),
+            ..config
+        };
+        #[cfg(feature = "fusion-ablation")]
+        let report = config.ablation.clone();
+        let (rt_htp, tel_htp) = mock_runtime(config, false, false, false);
         let ctx_htp = QnnSharedContext::new(rt_htp).unwrap();
         let parts_htp = partition_graph(&ctx_htp, &g, None, false).unwrap();
         assert_eq!(parts_htp.len(), 1);
+        #[cfg(feature = "fusion-ablation")]
+        assert!(report.partitions().is_empty());
         let k_htp = compile_partition(&ctx_htp, &g, None, &parts_htp[0], "htp_qdq".into()).unwrap();
+        #[cfg(feature = "fusion-ablation")]
+        assert_eq!(report.partitions(), vec![vec!["MatMul".to_string()]]);
         assert_eq!(tel_htp.lock().unwrap().ops_added, vec!["MatMul"]);
 
         // Execute and verify exact dequantized dot product!

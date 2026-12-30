@@ -1,6 +1,13 @@
 //! Provider-local diagnostic descriptors for passes and direct compiler choices.
 nxrt_optimizer::fusion_rules! {
-    Rules, "cpu", true;
+    Rules, "cpu", [
+        LinearAttention, Attention, RotaryEmbedding, LayerNormalization, RmsNormalization,
+        Gelu, Activation, Gate, Projection, LocalSwish, SpecializeGgufFunctions, AffineMatMul,
+        PackedGather, PackedGrouped, PackedMatMul, AffineGather, GroupedMatMulTranspose,
+        RoutedMoe, SoftmaxFirstMoe, PackedGroupedArithmeticStamp, SoftmaxFirstMoeExpansion,
+        ConvFilterFolding, CompactExpand, ShareExpressions, OpAttention, OpLayerNorm, OpGelu,
+        OpMatMulBias, OpMatMulBiasRelu,
+    ];
     CpuAttentionLogNormalizerFusion, "CpuAttentionLogNormalizerFusion", "private";
     CpuProjectionFusion, "CpuProjectionFusion", "private", ("shared", "Projection");
     CpuMatMulNBitsBiasFusion, "CpuMatMulNBitsBiasFusion", "private";

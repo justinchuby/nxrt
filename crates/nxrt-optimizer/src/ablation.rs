@@ -72,11 +72,11 @@ impl Fusion {
     }
 }
 
-/// A provider declares its own namespace and whether it runs shared passes.
+/// A provider declares its own namespace and the exact shared passes it runs.
 /// This generates both the selectors and the discoverable inventory.
 #[macro_export]
 macro_rules! fusion_rules {
-    ($rules:ident, $owner:literal, $shared:literal; $($id:ident,$name:literal,$group:literal $(,($parent:literal,$family:literal))?;)*)=>{
+    ($rules:ident, $owner:literal, [$($shared:ident),* $(,)?]; $($id:ident,$name:literal,$group:literal $(,($parent:literal,$family:literal))?;)*)=>{
         pub struct $rules;
         #[allow(non_upper_case_globals)]
         impl $rules {
@@ -84,13 +84,32 @@ macro_rules! fusion_rules {
             pub const RULES:&'static [$crate::ablation::Fusion]=&[$(Self::$id,)*];
             pub fn catalog()->Vec<$crate::ablation::Fusion>{
                 let mut entries=Self::RULES.to_vec();
-                if $shared{ entries.extend_from_slice($crate::ablation::Fusion::RULES); }
+                $(entries.push($crate::ablation::Fusion::$shared);)*
+                $crate::ablation::include_families(&mut entries);
                 entries
             }
         }
     };
     (@parent)=>{None};
     (@parent $owner:literal,$name:literal)=>{Some(($owner,$name))};
+}
+
+/// Include parents needed for family controls, without advertising an
+/// unimplemented parent as a separately selectable rewrite.
+#[doc(hidden)]
+pub fn include_families(entries: &mut Vec<Fusion>) {
+    for i in 0..entries.len() {
+        let key = entries[i].family();
+        if !entries.iter().any(|entry| entry.key() == key) {
+            let mut family = Fusion::RULES
+                .iter()
+                .find(|entry| entry.key() == key)
+                .expect("declare a known family in the provider catalog")
+                .clone();
+            family.group = Cow::Borrowed("family");
+            entries.push(family);
+        }
+    }
 }
 
 macro_rules! portable_rules {
@@ -209,6 +228,36 @@ impl Ablation {
         self.report = Some(Default::default());
         self
     }
+    /// Isolate speculative compilation. Dropping this policy discards every
+    /// event, including successful inner rewrites of a rejected partition.
+    pub fn staged(&self) -> Self {
+        let mut stage = self.clone();
+        stage.report = self.report.as_ref().map(|_| Default::default());
+        stage
+    }
+    pub fn observing(&self) -> bool {
+        self.report.is_some()
+    }
+    /// Publish only after backend compilation has accepted the executable.
+    pub fn publish(&self, stage: Self) {
+        let (Some(dst), Some(src)) = (&self.report, stage.report) else {
+            return;
+        };
+        assert!(
+            !Arc::ptr_eq(dst, &src),
+            "publish a distinct compilation stage"
+        );
+        let pending = std::mem::take(&mut *src.lock().unwrap());
+        let mut dst = dst.lock().unwrap();
+        for (rule, counts) in pending.counts {
+            let total = dst.counts.entry(rule).or_default();
+            total.attempts += counts.attempts;
+            total.proposals += counts.proposals;
+            total.changed += counts.changed;
+            total.skipped += counts.skipped;
+        }
+        dst.partitions.extend(pending.partitions);
+    }
     /// Import one session snapshot across a dynamic plugin boundary.
     pub fn import_counts(&self, rule: Fusion, counts: Counts) {
         self.record(rule, |c| *c = counts)
@@ -261,9 +310,12 @@ impl Ablation {
         self.record(rule, |c| c.changed += 1);
     }
     /// Used by compilers that recognize a candidate before selecting a kernel.
-    pub fn select(&self, rule: Fusion) -> bool {
+    pub fn propose(&self, rule: Fusion) -> bool {
         self.record(rule.clone(), |c| c.proposals += 1);
-        if !self.enter(rule.clone()) {
+        self.enter(rule)
+    }
+    pub fn select(&self, rule: Fusion) -> bool {
+        if !self.propose(rule.clone()) {
             return false;
         }
         self.changed(rule);
@@ -390,9 +442,30 @@ pub fn builtin_patterns() -> impl Iterator<Item = Box<dyn OptimizationPass>> {
 mod tests {
     use super::*;
     crate::fusion_rules! {
-        Example,"example",true;
+        Example,"example",[LocalSwish];
         ProjectionChild,"Child","private",("shared","Projection");
     }
+    #[test]
+    fn failed_compilation_does_not_leak_hits_or_plans() {
+        let policy = Ablation::default().observed();
+        let stage = policy.staged();
+        assert!(stage.select(Example::ProjectionChild));
+        stage.compiled_partition(["discard".into()].into_iter());
+        drop(stage);
+        assert!(policy.snapshot().is_empty() && policy.partitions().is_empty());
+        for _ in 0..2 {
+            let stage = policy.staged();
+            assert!(stage.propose(Example::ProjectionChild));
+            stage.compiled_partition(["fallback".into()].into_iter());
+            policy.publish(stage);
+        }
+        let counts = &policy.snapshot()[&Example::ProjectionChild];
+        assert_eq!(
+            (counts.proposals, counts.changed, policy.partitions().len()),
+            (2, 0, 2)
+        );
+    }
+
     #[test]
     fn family_control_works_without_an_observer() {
         let mut passes: Vec<_> = builtin_patterns().take(1).collect();
@@ -412,7 +485,17 @@ mod tests {
                     .any(|p| p.key() == r.family() && p.family() == p.key())
             );
         }
-        assert!(Example::catalog().contains(&Example::ProjectionChild));
+        let catalog = Example::catalog();
+        assert!(catalog.contains(&Example::ProjectionChild));
+        assert!(catalog.contains(&Fusion::LocalSwish));
+        assert!(!catalog.contains(&Fusion::Attention));
+        assert_eq!(
+            catalog
+                .iter()
+                .filter(|r| r.descriptor().2 == "family")
+                .count(),
+            2
+        );
         let single = Ablation::default().without_exact([Fusion::Projection]);
         assert!(!single.allows(&Fusion::Projection));
         assert!(single.allows(&Example::ProjectionChild));

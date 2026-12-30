@@ -40,6 +40,7 @@ pub(super) fn lower(
     [x, scale, bias]: [&Value; 3],
     eps: f32,
     subgroup: bool,
+    admit: impl FnMut(&Activation) -> bool,
 ) -> Result<(Value, Option<Activation>)> {
     let ([Some(input), Some(gain), Some(offset)], [Some(output)]) = (node.inputs(), node.outputs())
     else {
@@ -86,13 +87,7 @@ pub(super) fn lower(
                     (std, mean)
                 };
             let inverse = reciprocal(builder, &std)?;
-            let fused = swish(graph, *output);
-            #[cfg(feature = "fusion-ablation")]
-            let fused = fused.filter(|_| {
-                builder
-                    .ablation()
-                    .select(crate::fusion::Rules::DriftGroupSwish)
-            });
+            let fused = swish(graph, *output).filter(admit);
             let value = emit(
                 builder,
                 x.shape(),

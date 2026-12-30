@@ -19,6 +19,8 @@ impl Device {
             half_rowmajor: std::collections::HashMap::new(),
             iq_table: None,
             poisoned: false,
+            #[cfg(feature = "fusion-ablation")]
+            plan: self.api().ablation.observing().then(Vec::new),
         })
     }
 }
@@ -161,12 +163,26 @@ pub(crate) struct Builder {
         std::collections::HashMap<(ffi::NxrtDriftValue, [i32; 4], nxrt_ir::DataType), Value>,
     iq_table: Option<Value>,
     poisoned: bool,
+    // Only compiler operations and shader fingerprints, never diagnostic
+    // rule names. A change to policy alone must leave the plan identical.
+    #[cfg(feature = "fusion-ablation")]
+    plan: Option<Vec<String>>,
 }
 
 impl Builder {
     #[cfg(feature = "fusion-ablation")]
-    pub(super) fn ablation(&self) -> &nxrt_optimizer::ablation::Ablation {
-        &self.device.api().ablation
+    pub(super) fn finish_plan(&mut self, outputs: &[Value]) -> Vec<String> {
+        let Some(mut plan) = self.plan.take() else {
+            return Vec::new();
+        };
+        plan.push(format!(
+            "outputs {:?}",
+            outputs
+                .iter()
+                .map(|v| (v.id, v.shape()))
+                .collect::<Vec<_>>()
+        ));
+        plan
     }
 
     pub(crate) fn supports_shader(&self) -> bool {
@@ -284,6 +300,10 @@ MAIN_FUNCTION($0) {{
     ) -> Result<()> {
         self.check_open()?;
         let result = call(label, |error| invoke(self.handle.ptr(), error));
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(plan) = &mut self.plan {
+            plan.push(label.to_owned());
+        }
         self.poisoned = result.is_err();
         result
     }
@@ -924,6 +944,22 @@ MAIN_FUNCTION($0) {{
                 tensor: tensor.raw,
             })
             .collect();
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(plan) = &mut self.plan {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut digest = DefaultHasher::new();
+            source.hash(&mut digest);
+            for slot in &inputs {
+                slot.value.hash(&mut digest);
+            }
+            for (_, tensor) in outputs {
+                tensor.shape().hash(&mut digest);
+            }
+            plan.push(format!(
+                "shader {:016x} {grid:?} {group:?}",
+                digest.finish()
+            ));
+        }
         let shader = ffi::NxrtDriftShaderV1 {
             source: source.as_ptr().cast(),
             source_bytes: source.len(),
