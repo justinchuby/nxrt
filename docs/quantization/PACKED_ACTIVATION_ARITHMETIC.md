@@ -251,3 +251,16 @@ the number of decoded weight rows. The kernel retains no decoded bank.
 A `PackedMatMul` lowered from a GGUF call has a different contract. Its
 `output_dtype` selects final result storage, so it does not introduce
 intermediate rounding of the weights.
+
+## CPU build selection
+
+The default CPU build requires SSE2 on x86 or NEON on AArch64 for packed integer projections. AVX2, VNNI and Arm dot product are optional runtime accelerators. The baseline kernel widens signed byte products before adding pairs, including two products of −128 by −128. A partial tile can still finish with a scalar tail.
+
+For a target without the baseline instructions, enable the portable implementation explicitly. On SIMD hosts this option leaves the vector dispatch order intact.
+
+```sh
+cargo build -p nxrt-ep-cpu --features scalar-fallback
+bazel build //:nxrt-ep-cpu --//bazel:features=nxrt-ep-cpu/scalar-fallback
+```
+
+Keep the option off for ordinary kernel tests. Use a separate portable build to exercise the fallback. A successful build proves that the packed integer primitives have an implementation for the target. It cannot establish vectorization of unrelated operators or every format-specific bit unpacker.

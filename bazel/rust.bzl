@@ -96,6 +96,12 @@ def crate_options(name, spec, config = None):
     resolved = TEST_CONFIGS[config] if config else {}
     extra = resolved.get("extra", {}).get(name, [])
 
+    if name == "nxrt-ep-cpu":
+        extra = extra + select({
+            ":cpu_scalar_fallback": ["scalar-fallback"],
+            "//conditions:default": [],
+        })
+
     # Optional dependencies that the configuration's features enable.
     enabled = _platform_deps(resolved.get("deps", {}).get(name, {}), config)
     enabled += _by_platform(resolved.get("crates", {}).get(name, {}))

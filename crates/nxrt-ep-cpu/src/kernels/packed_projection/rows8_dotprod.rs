@@ -123,8 +123,8 @@ unsafe fn project<const FIVE: bool, const M: usize>(
 #[test]
 fn rows8_dotprod_matches_scalar_for_decode_and_four_row_tiles() {
     use super::{
-        q5_k_rows8::q5_k_rows8_scalar,
-        q8_k::{ACTIVATION_BYTES, q4_k_rows8_scalar, quantize_row},
+        q5_k_rows8::q5_k_rows8_baseline,
+        q8_k::{ACTIVATION_BYTES, q4_k_rows8_baseline, quantize_row},
     };
     fn check<const FIVE: bool>(size: usize, scalar: fn(&[u8], &[u8]) -> [f32; 8]) {
         let Some(kernels) = select::<FIVE>() else {
@@ -165,8 +165,8 @@ fn rows8_dotprod_matches_scalar_for_decode_and_four_row_tiles() {
             expected
         );
     }
-    check::<false>(Q4_K_ROWS8_BYTES, q4_k_rows8_scalar);
-    check::<true>(Q5_K_ROWS8_BYTES, q5_k_rows8_scalar);
+    check::<false>(Q4_K_ROWS8_BYTES, q4_k_rows8_baseline);
+    check::<true>(Q5_K_ROWS8_BYTES, q5_k_rows8_baseline);
 }
 
 pub(super) fn select_q6() -> Option<Rows8Kernels> {

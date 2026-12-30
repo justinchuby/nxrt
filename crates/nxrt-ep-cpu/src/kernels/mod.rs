@@ -4812,6 +4812,7 @@ mod tests {
 }
 
 mod decoded_projection;
+mod integer_simd;
 mod packed_bytes;
 mod packed_projection;
 mod projection_input;

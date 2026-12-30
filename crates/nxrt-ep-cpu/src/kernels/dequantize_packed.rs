@@ -459,8 +459,24 @@ pub(super) fn write_values(dtype: DataType, values: &[f32], output: &mut [MaybeU
                 }
             }
         }
-        DataType::Float16 => convert(values, output, |v| half::f16::from_f32(v).to_ne_bytes()),
-        DataType::BFloat16 => convert(values, output, |v| half::bf16::from_f32(v).to_ne_bytes()),
+        DataType::Float16 | DataType::BFloat16 => {
+            assert_eq!(output.len(), values.len() * 2);
+            // Keep bulk conversion even for a byte-offset view. Stage at most
+            // one superblock and copy the initialized prefix without alignment.
+            let mut tmp = [0u16; 256];
+            for (src, dst) in values.chunks(256).zip(output.chunks_mut(512)) {
+                let tmp = &mut tmp[..src.len()];
+                if dtype == DataType::Float16 {
+                    crate::dtype::narrow_f16_slice_into(src, tmp);
+                } else {
+                    crate::dtype::narrow_bf16_slice_into(src, tmp);
+                }
+                // SAFETY: tmp has exactly dst.len() initialized bytes and is disjoint.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(tmp.as_ptr().cast(), dst.as_mut_ptr(), dst.len());
+                }
+            }
+        }
         _ => unreachable!("Metadata validated output dtype"),
     }
 }

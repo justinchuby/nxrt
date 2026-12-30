@@ -277,6 +277,18 @@ impl Bank<'_> {
             unsafe { neon::project(self, first, input, output) };
             return;
         }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        ))]
+        if output.len() >= 4 {
+            assert_eq!(input.len(), self.depth);
+            // SAFETY: SSE2 is enabled and bank dimensions and input length are validated.
+            unsafe {
+                avx2::project_sse(self, first, input, output, &mut [[0.; 256]; 8]);
+            }
+            return;
+        }
         let mut scratch = [0.; 256];
         for (column, value) in output.iter_mut().enumerate() {
             *value = self.dot(first + column, input, &mut scratch);

@@ -1,6 +1,6 @@
 use super::{
     ActivationBlock, KFormat, Q2_K_BYTES, Q8KBlock, TileDot, activation_blocks, f16,
-    q2_k_row_scalar,
+    q2_k_row_baseline,
 };
 use nxrt_quantization::q8_k::SUMS_OFFSET;
 use std::arch::aarch64::*;
@@ -88,7 +88,7 @@ fn rows<const N: usize>(weights: [&[u8]; N], activation: &[u8]) -> [f32; N] {
     let mut result = [0f32; N];
     let weight_blocks = weights.map(|w| w.as_chunks::<Q2_K_BYTES>().0);
     if weight_blocks.windows(2).any(|p| p[0].len() != p[1].len()) {
-        return weights.map(|w| q2_k_row_scalar(w, activation));
+        return weights.map(|w| q2_k_row_baseline(w, activation));
     }
     for (b, a) in activation_blocks(activation).iter().enumerate() {
         if b >= weight_blocks[0].len() {

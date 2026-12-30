@@ -91,7 +91,7 @@ See [`.github/skills/test-discipline`](.github/skills/test-discipline/SKILL.md) 
 
 **The runtime must run correctly on whatever CPU, GPU, and memory tier it lands on—detecting capabilities at runtime and degrading gracefully, never demanding a specific fast ISA, arch, or footprint.**
 
-- Detect CPU ISAs at runtime (AVX-512/AVX2/NEON/SVE) with a correct portable fallback; a missing fast ISA slows execution, never fails to run.
+- Use baseline SIMD for CPU compute and detect faster instruction sets at runtime. Keep whole-kernel non-SIMD fallbacks behind the opt-in `nxrt-ep-cpu/scalar-fallback` feature, outside `default` and `full`. Build with that feature for portable targets without baseline SIMD. Ordinary tests must use production dispatch. Scalar test oracles, short tails, validation and exact exceptional-value handling may remain available independently.
 - Compile/JIT GPU kernels for the device actually present and tune from queried device properties—no hard runtime dependency on a specific vendor toolkit, driver, or datacenter arch beyond the declared minimum.
 - Degrade gracefully or fail clearly (per Rule 4) when VRAM or memory bandwidth cannot satisfy a feature—never silently OOM.
 - Scope every performance claim to the exact device, EP, and tier measured.

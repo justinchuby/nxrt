@@ -8041,7 +8041,14 @@ fn dot_u8_i8(activation: &[u8], weight: &[i8], _kernel: DotKernel) -> i32 {
             DotKernel::Scalar => {}
         }
     }
-    dot_u8_i8_scalar(activation, weight)
+    let mut sum = 0;
+    let mut i = 0;
+    while i + 16 <= activation.len() {
+        let signed: [i16; 16] = std::array::from_fn(|j| weight[i + j] as i16);
+        sum += super::integer_simd::dot_u8_i16(&activation[i..i + 16], &signed);
+        i += 16;
+    }
+    sum + dot_u8_i8_scalar(&activation[i..], &weight[i..])
 }
 
 fn dot_u8_i8_scalar(activation: &[u8], weight: &[i8]) -> i32 {
@@ -8494,10 +8501,10 @@ fn block_dot_u8_i16(weights: &[u8], activation: &[i16], group_scales: &[f32], gr
             return unsafe { block_dot_u8_i16_avx2(weights, activation, group_scales, group) };
         }
     }
-    block_dot_u8_i16_scalar(weights, activation, group_scales, group)
+    block_dot_u8_i16_baseline(weights, activation, group_scales, group)
 }
 
-fn block_dot_u8_i16_scalar(
+fn block_dot_u8_i16_baseline(
     weights: &[u8],
     activation: &[i16],
     group_scales: &[f32],
@@ -8506,11 +8513,7 @@ fn block_dot_u8_i16_scalar(
     let mut acc = 0.0f32;
     for (group_index, chunk) in weights.chunks(group).enumerate() {
         let start = group_index * group;
-        let dot: i32 = chunk
-            .iter()
-            .zip(&activation[start..start + chunk.len()])
-            .map(|(&w, &a)| w as i32 * a as i32)
-            .sum();
+        let dot = super::integer_simd::dot_u8_i16(chunk, &activation[start..start + chunk.len()]);
         acc += group_scales[group_index] * dot as f32;
     }
     acc

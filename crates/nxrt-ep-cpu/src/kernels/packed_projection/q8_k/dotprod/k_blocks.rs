@@ -220,7 +220,7 @@ mod tests {
                         &activation[1..],
                         &activation[1..(count - 1) * BLOCK_BYTES + 2],
                     ] {
-                        let expected = w.map(|w| format.scalar_row_dot()(w, a).to_bits());
+                        let expected = w.map(|w| format.baseline_row_dot()(w, a).to_bits());
                         assert_eq!(tile(w, a).map(f32::to_bits), expected);
                         assert_eq!(w.map(|w| row(w, a).to_bits()), expected);
                     }

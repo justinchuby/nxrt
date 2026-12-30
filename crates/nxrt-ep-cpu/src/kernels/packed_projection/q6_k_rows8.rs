@@ -6,7 +6,7 @@
 //! `scales: [[i8; 8]; 16]` (128 B), 4-byte-interleaved `ql` (1024 B), and
 //! 4-byte-interleaved `qh` (512 B). AVX-512 VNNI processes 16 output rows per
 //! pass (`rows16`) with 512-bit `vpdpbusd` and zero horizontal reductions,
-//! producing bit-identical (0 ULP) outputs to [`super::q8_k::q6_k_row_scalar`].
+//! producing bit-identical (0 ULP) outputs to [`super::q8_k::q6_k_row_baseline`].
 use super::error;
 #[cfg(test)]
 use super::q8_k::ACTIVATION_BYTES;
@@ -106,9 +106,9 @@ pub(super) fn repack_q6_k_rows8(
     Ok(())
 }
 
-/// Scalar reference over one repacked `Q6_K rows8` group, bit-identical to
-/// [`super::q8_k::q6_k_row_scalar`].
-pub(super) fn q6_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+/// Baseline kernel over one repacked `Q6_K rows8` group, bit-identical to
+/// [`super::q8_k::q6_k_row_baseline`].
+pub(super) fn q6_k_rows8_baseline(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
     let mut sums = [0.0f32; ROWS8];
     for (block, activation) in group
         .chunks_exact(Q6_K_ROWS8_BYTES)
@@ -132,21 +132,21 @@ pub(super) fn q6_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
                     let a1 = &codes[128 * half + 32 + 4 * t..][..4];
                     let a2 = &codes[128 * half + 64 + 4 * t..][..4];
                     let a3 = &codes[128 * half + 96 + 4 * t..][..4];
-                    for lane in 0..ROWS8 {
-                        let l0 = &block[ql0_off + 4 * lane..][..4];
-                        let l1 = &block[ql1_off + 4 * lane..][..4];
-                        let h = &block[qh_off + 4 * lane..][..4];
-                        for j in 0..4 {
-                            let q0 = i32::from((l0[j] & 15) | ((h[j] & 3) << 4));
-                            let q1 = i32::from((l1[j] & 15) | (((h[j] >> 2) & 3) << 4));
-                            let q2 = i32::from((l0[j] >> 4) | (((h[j] >> 4) & 3) << 4));
-                            let q3 = i32::from((l1[j] >> 4) | (((h[j] >> 6) & 3) << 4));
-                            d0[lane] += q0 * i32::from(a0[j]);
-                            d1[lane] += q1 * i32::from(a1[j]);
-                            d2[lane] += q2 * i32::from(a2[j]);
-                            d3[lane] += q3 * i32::from(a3[j]);
-                        }
-                    }
+                    let h = &block[qh_off..];
+                    let l0 = &block[ql0_off..];
+                    let l1 = &block[ql1_off..];
+                    super::baseline::accumulate8(&mut d0, a0, |i| {
+                        ((l0[i] & 15) | ((h[i] & 3) << 4)) as i8
+                    });
+                    super::baseline::accumulate8(&mut d1, a1, |i| {
+                        ((l1[i] & 15) | (((h[i] >> 2) & 3) << 4)) as i8
+                    });
+                    super::baseline::accumulate8(&mut d2, a2, |i| {
+                        ((l0[i] >> 4) | (((h[i] >> 4) & 3) << 4)) as i8
+                    });
+                    super::baseline::accumulate8(&mut d3, a3, |i| {
+                        ((l1[i] >> 4) | (((h[i] >> 6) & 3) << 4)) as i8
+                    });
                 }
                 let sb0 = 8 * half + g;
                 let sb1 = 8 * half + 2 + g;
@@ -1007,7 +1007,7 @@ fn select_kernels() -> Rows8Kernels {
         }
     }
     Rows8Kernels {
-        rows8: q6_k_rows8_scalar,
+        rows8: q6_k_rows8_baseline,
         rows16: None,
         gemm4: None,
         gemm8: None,
@@ -1052,7 +1052,7 @@ pub(super) fn strip_rows8(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::packed_projection::q8_k::{KFormat, q6_k_row_scalar, quantize_row};
+    use crate::kernels::packed_projection::q8_k::{KFormat, q6_k_row_baseline, quantize_row};
     use crate::kernels::packed_projection::{IntegerKind, IntegerRowDot};
 
     #[test]
@@ -1117,7 +1117,7 @@ mod tests {
                 let act = &acts[r * act_stride..(r + 1) * act_stride];
                 for f in 0..n {
                     let w = &packed[f * row_bytes..(f + 1) * row_bytes];
-                    let want = q6_k_row_scalar(w, act);
+                    let want = q6_k_row_baseline(w, act);
                     assert_eq!(
                         actual[r * n + f].to_bits(),
                         want.to_bits(),
@@ -1142,7 +1142,7 @@ mod tests {
             let g0 = &r8[..group_stride];
             let check = |m1: [f32; ROWS8], m4: [[f32; ROWS8]; GEMM_ROWS4], label: &str| {
                 for r in 0..GEMM_ROWS4 {
-                    let want = q6_k_rows8_scalar(g0, a_refs[r]);
+                    let want = q6_k_rows8_baseline(g0, a_refs[r]);
                     for lane in 0..ROWS8 {
                         assert_eq!(
                             m4[r][lane].to_bits(),
