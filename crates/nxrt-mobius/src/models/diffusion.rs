@@ -314,6 +314,7 @@ mod unet;
 pub use unet::{ClipLayout, ConditionalUnet, ConditionedLayer, ResolutionStage, UnetAttention};
 
 mod decoder;
+pub mod volume;
 pub use decoder::{DecoderStage, EncoderStage, LatentDecoder, LatentEncoder};
 pub mod audio;
 pub mod patch;

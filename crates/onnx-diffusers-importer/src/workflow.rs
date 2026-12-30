@@ -1917,7 +1917,14 @@ impl ComponentGraph {
     /// Package a standalone transformer invocation. The caller supplies the
     /// graph inputs by name and owns the scheduler and any surrounding codecs.
     pub fn into_transformer(self) -> Result<ModelArtifact<WeightStore>> {
-        let stage = Stage::learned("transformer", self)?;
+        self.standalone("transformer")
+    }
+    /// Package one decoder invocation under the standard VAE component name.
+    pub fn into_video_decoder(self) -> Result<ModelArtifact<WeightStore>> {
+        self.standalone("vae")
+    }
+    fn standalone(self, name: &'static str) -> Result<ModelArtifact<WeightStore>> {
+        let stage = Stage::learned(name, self)?;
         let ports = stage.ports()?;
         let (mut wf, model) = register_stages(WorkflowBuilder::new(), stage, [])?;
         let mut inputs = BTreeMap::new();
@@ -1931,7 +1938,7 @@ impl ComponentGraph {
             .map(|k| (k.clone(), format!("prediction_{k}")))
             .collect();
         wf = wf.step(WorkflowStep::Invoke {
-            component: "transformer".into(),
+            component: name.into(),
             inputs,
             outputs,
             state_groups: Default::default(),

@@ -1246,6 +1246,23 @@ Plücker projections. All frames must be valid. It uses precomputed Plücker
 features without the separate raw-camera ray transform branch. The two
 scans are unrolled at import time, so graph size grows with clip length.
 
+### CogVideoX video decoder
+
+Call `import_cogvideo_decoder(vae_dir, [frames, height, width], config_limits,
+weight_limits, graph_limits, admission)` on a local AutoencoderKLCogVideoX
+directory. Export `decoder.component.into_video_decoder()?` to run the
+`vae` component through inference metadata. Supply `latent` in
+[1, channels, frames, height, width] order after dividing the denoiser
+latents by `decoder.scaling_factor`. The raw `video` tensor has RGB channels
+on axis 1. For CogVideoX-2B, a [1, 16, 5, 4, 6] input yields [1, 3, 17, 32, 48].
+
+This fixed-size graph preserves temporal convolution history across
+two-latent-frame normalization windows. An odd clip keeps its first frame
+at each temporal upsampling stage. The graph materializes the whole clip.
+It supports the first-frame padding convention and direct latents without
+quantization projections, channel statistics, shifts or inverted scaling.
+Text encoding, sampling and video file encoding are outside this component.
+
 ### CogVideoX and EasyAnimate predictions
 
 Import with `JointClip { model, batch, frames, text_tokens }.import(...)`.

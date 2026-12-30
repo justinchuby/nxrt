@@ -2,6 +2,7 @@ mod checker;
 mod isolation;
 mod precision;
 mod traces;
+mod volume;
 use super::*;
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
