@@ -11,6 +11,8 @@ dated performance evidence.
 | How providers share fusion rules and expose optional diagnostics | [Fusion target architecture](architecture/FUSION.md) |
 | What the project is and how it is put together | [`architecture/DESIGN.md`](architecture/DESIGN.md) |
 | Why crates are separate, and which components are not integrated | [`architecture/CRATE_BOUNDARIES.md`](architecture/CRATE_BOUNDARIES.md) |
+| How SDKs discover and run packaged models | [Universal SDK design](architecture/SDK_DESIGN.md) |
+| How streaming inputs, backpressure and cancellation interact with state | [Streaming workflow design](architecture/STREAMING_WORKFLOW.md) |
 | How to pass, branch and save model state | [Stateful inference quickstart](STATEFUL_INFERENCE.md) |
 | What sessions promise about threads, and why | [`architecture/SESSION_CONCURRENCY.md`](architecture/SESSION_CONCURRENCY.md) |
 | How to choose native CUDA, a plugin, or ORT CUDA | [Build features](build-features.md) |
