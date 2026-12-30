@@ -76,7 +76,7 @@ pub fn import_conditioned_image_flow(
     assemble(root, Captions::Flow(text_tokens), admission, o)
 }
 
-/// DDIM with precomputed PixArt or Latte caption states.
+/// DDIM or deterministic DPM-Solver++ with precomputed PixArt or Latte caption states.
 pub fn import_conditioned_patch(
     root: &Path,
     text_tokens: usize,
@@ -158,13 +158,16 @@ pub(super) fn assemble(
         Role::Scheduler,
         index.scheduler.clone(),
         if discrete {
-            &["DDIMScheduler"]
+            &["DDIMScheduler", crate::schedule::DPM]
         } else {
             &["FlowMatchEulerDiscreteScheduler"]
         },
     )?;
+    let midpoint = scheduler.class == crate::schedule::DPM;
     let sampling_grid = || {
-        if discrete {
+        if midpoint {
+            scheduler.midpoint_grid(o.steps)
+        } else if discrete {
             scheduler.sampling_grid(o.steps)
         } else {
             scheduler.training_flow(!sd3)
@@ -280,9 +283,21 @@ pub(super) fn assemble(
         sampling_grid,
         &mut stages,
     )?;
+    let prepare_graph = |guided| {
+        if midpoint {
+            shape.prepare_midpoint(limits, guided)
+        } else {
+            shape.prepare(limits, guided, f)
+        }
+    };
+    let solver = if midpoint {
+        nxrt_mobius::models::diffusion::policy::edm::discrete_update(shape, limits)?
+    } else {
+        shape.solver(limits, f)?
+    };
     stages.extend([
-        Stage::policy("prepare", shape.prepare(limits, guided, f)?),
-        Stage::policy("solver", shape.solver(limits, f)?),
+        Stage::policy("prepare", prepare_graph(guided)?),
+        Stage::policy("solver", solver),
     ]);
     let mut requests = requests.map_primary_and_latent(|request| {
         scheduled(
@@ -479,10 +494,7 @@ pub(super) fn assemble(
         transform("pixels", limits, &image, 0.5, 0.5, true)?,
     ]);
     let positive = if guided && (dit || assets.is_some()) {
-        stages.push(Stage::policy(
-            "prepare_positive",
-            shape.prepare(limits, false, f)?,
-        ));
+        stages.push(Stage::policy("prepare_positive", prepare_graph(false)?));
         Some(prepare("prepare_positive"))
     } else {
         None
@@ -494,13 +506,19 @@ pub(super) fn assemble(
     if video {
         pixels.shape[0] = TensorDimension::Symbol("decoded_frames".into());
     }
+    let wf = if midpoint {
+        wf.state("previous", state_cell(state.clone(), "initial_noise"))
+    } else {
+        wf
+    };
     let wf = wf
         .state("state", state_cell(state, "initial_noise"))
         .output_raw("image", rgb_output(pixels, video))
-        .step(first_order_loop(
+        .step(denoising_loop(
             prediction,
             guided.then_some("guidance_scale"),
             positive,
+            midpoint,
         )?);
     let (wf, source) = if video {
         // Keep the complete state for all temporal attention. Avoid a full

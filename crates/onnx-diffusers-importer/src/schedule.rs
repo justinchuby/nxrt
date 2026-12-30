@@ -130,7 +130,74 @@ impl Inventory {
     }
 }
 
+pub(super) const DPM: &str = "DPMSolverMultistepScheduler";
+
+/// Python writes the default unbounded lambda cutoff as a bare -Infinity.
+/// Accept just that field of the selected built-in scheduler. Never modify
+/// the snapshot or relax JSON parsing for other components.
+pub(super) fn read_midpoint_config(path: &Path, limits: Limits) -> Result<Value> {
+    let bytes = read_bytes(path, limits)?;
+    if let Ok(config) = serde_json::from_slice(&bytes) {
+        return Ok(config);
+    }
+    let text = std::str::from_utf8(&bytes)?;
+    let (prefix, suffix) = text
+        .split_once("-Infinity")
+        .context("invalid DPM scheduler JSON")?;
+    ensure!(
+        prefix
+            .trim_end()
+            .strip_suffix(':')
+            .is_some_and(|s| s.trim_end().ends_with(r#""lambda_min_clipped""#)),
+        "only lambda_min_clipped may be -Infinity"
+    );
+    let mut config: Value = serde_json::from_str(&format!("{prefix}null{suffix}"))?;
+    ensure!(
+        config.get("lambda_min_clipped") == Some(&Value::Null),
+        "invalid lambda_min_clipped"
+    );
+    config
+        .as_object_mut()
+        .context("expected scheduler object")?
+        .remove("lambda_min_clipped");
+    Ok(config)
+}
+
 impl Component {
+    pub(super) fn midpoint_grid(&self, steps: usize) -> Result<Grid> {
+        let mut config = self.config.clone();
+        let fields = config
+            .as_object_mut()
+            .context("expected scheduler object")?;
+        for (name, expected) in [
+            ("algorithm_type", Value::from("dpmsolver++")),
+            ("solver_order", Value::from(2)),
+            ("solver_type", Value::from("midpoint")),
+            ("euler_at_final", Value::from(false)),
+            ("lower_order_final", Value::from(true)),
+            ("use_lu_lambdas", Value::from(false)),
+            ("use_flow_sigmas", Value::from(false)),
+            ("variance_type", Value::Null),
+        ] {
+            ensure!(
+                fields.remove(name).is_none_or(|value| value == expected),
+                "unsupported DPM {name}, expected {expected}"
+            );
+        }
+        let mut cfg: Discrete =
+            serde_json::from_value(config).context("DPM scheduler_config.json")?;
+        ensure!(
+            (1..cfg.num_train_timesteps).contains(&steps)
+                && steps <= 10000
+                && cfg.steps_offset.unwrap_or(0) == 0
+                && cfg.timestep_spacing.as_deref().unwrap_or("linspace") == "linspace"
+                && cfg.prediction_type.as_deref().unwrap_or("epsilon") == "epsilon",
+            "DPM midpoint requires epsilon, linspace and fewer steps than training coordinates"
+        );
+        cfg.clip_sample.get_or_insert(false);
+        cfg.grid(steps, false, false)
+    }
+
     pub(super) fn sampling_grid(&self, steps: usize) -> Result<Grid> {
         ensure!(
             (1..=10000).contains(&steps),
@@ -246,6 +313,9 @@ impl Discrete {
                 .all(|&a| a > 0. && (a.sqrt().recip() as f32).is_finite()),
             "nonfinite training coefficients, check scheduler_config.json"
         );
+        if self._class_name == DPM {
+            return Ok(Grid::DpmMidpoint { alpha });
+        }
         let terminal_one = self.set_alpha_to_one.unwrap_or(true);
         let solver = if euler {
             Solver::Euler { prediction }
@@ -334,6 +404,9 @@ impl Flow {
 impl Schedule {
     fn inspect(grid: Grid, steps: usize, packed: Option<usize>) -> Result<Self> {
         let result = match grid {
+            Grid::DpmMidpoint { .. } => bail!(
+                "midpoint requires the workflow history and cannot be inspected as four gains"
+            ),
             Grid::Flow { shift } => Self::flow(shift.at(packed)?, steps, None, 1.),
             Grid::FlowLinspace {
                 shift,

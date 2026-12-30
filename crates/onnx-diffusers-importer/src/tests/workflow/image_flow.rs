@@ -783,6 +783,10 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
         let mut index: Value = read_json(&root.join("model_index.json"), Limits::default())?;
         index["text_encoder"] = json!(["transformers", "T5EncoderModel"]);
         index["tokenizer"] = json!(["transformers", "T5Tokenizer"]);
+        if class == "Transformer2DModel" {
+            index["scheduler"][1] = json!("DPMSolverMultistepScheduler");
+            fs::write(root.join("scheduler/scheduler_config.json"), MIDPOINT)?;
+        }
         write(root, "model_index.json", index);
         let raw = |tokens| -> Result<Engine> {
             let mut o = media_options(NoiseInput::Supplied, 1, 2);
@@ -1045,5 +1049,69 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
         assert_eq!(replay.aggregate("image").unwrap().to_vec_f32()?, first);
         assert_eq!(engine.component_invocations()["patch_positions"], 1);
     }
+    Ok(())
+}
+
+const MIDPOINT: &str = r#"{
+        "_class_name":"DPMSolverMultistepScheduler", "num_train_timesteps":1000,
+        "beta_start":0.0001,"beta_end":0.02,"beta_schedule":"linear",
+        "algorithm_type":"dpmsolver++","solver_order":2,"solver_type":"midpoint",
+        "lambda_min_clipped": -Infinity,"prediction_type":"epsilon",
+        "timestep_spacing":"linspace","variance_type":null,
+        "use_lu_lambdas":false,"lower_order_final":true,"euler_at_final":false
+    }"#;
+
+#[test]
+fn pixart_midpoint_replays_runtime_steps_without_shared_history() -> Result<()> {
+    let dir = patch::snapshot_width(PatchImageModel::PixArt { text_tokens: 3 }, 32);
+    let root = dir.path();
+    patch::original_pixart(root)?;
+    let _decoder = patch_pipeline(root, "PixArtAlphaPipeline", "Transformer2DModel")?;
+    let mut index: Value = read_json(&root.join("model_index.json"), Limits::default())?;
+    index["scheduler"][1] = json!("DPMSolverMultistepScheduler");
+    write(root, "model_index.json", index);
+    let cfg = MIDPOINT;
+    let path = root.join("scheduler/scheduler_config.json");
+    let build = || {
+        let mut o = media_options(NoiseInput::Supplied, 1, 4);
+        o.max_output_pixels = 64;
+        o.guidance_scale = Some(3.);
+        o.latent_height = None;
+        o.latent_width = None;
+        import_conditioned_patch(root, 3, Arc::new(Admission), o)
+    };
+    for (key, bad) in [
+        ("midpoint", "heun"),
+        ("epsilon", "sample"),
+        ("-Infinity", "0.5"),
+        ("0.0001", "-Infinity"),
+        ("dpmsolver++", "sde-dpmsolver++"),
+    ] {
+        fs::write(&path, cfg.replace(key, bad))?;
+        assert!(build().is_err(), "{bad}");
+    }
+    fs::write(&path, cfg)?;
+    let dst = tempdir()?;
+    let mut engine = package(dst.path(), build()?)?;
+    assert_eq!(fs::read_to_string(&path)?, cfg);
+    let mut run = |steps: i64| -> Result<Vec<f32>> {
+        let req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input("noise", Tensor::from_slice_f32(&data(32), &[1, 2, 4, 4])?)
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&data(192), &[2, 3, 32])?,
+                )
+                .with_input("steps", Tensor::from_slice_i64(&[steps], &[])?);
+        let out = engine.run_pipeline_outputs(req)?;
+        let image = out.aggregate("image").unwrap();
+        assert_eq!(image.shape(), [1, 3, 8, 8]);
+        Ok(image.to_vec_f32()?)
+    };
+    let a = run(4)?;
+    assert!(a.iter().all(|x| x.is_finite()));
+    assert_ne!(a, run(2)?);
+    assert_eq!(a, run(4)?);
+    assert!(run(1000).is_err());
     Ok(())
 }

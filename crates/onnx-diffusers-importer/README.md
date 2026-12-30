@@ -690,7 +690,7 @@ PixArt accepts both `PixArtTransformer2DModel` and the original
 out of the inference graph. This does not enable arbitrary Transformer2D
 layouts or change the scheduler declared in the snapshot.
 
-The DDIM profiles below also accept raw prompts through `import_diffusers`
+The DDIM and DPM-Solver++ profiles below also accept raw prompts through `import_diffusers`
 when the snapshot includes a T5EncoderModel and T5 Unigram tokenizer JSON.
 Import fixes the token capacity. PixArt accepts a
 request batch and Latte generates one clip. Set
@@ -729,11 +729,18 @@ decodes eight evenly spaced frames including both endpoints. Omit
 `--output-frames` or request the full count to skip latent selection.
 Use a directory as `--output` to save individual PNG frames.
 
-### Caption states to images or video with DDIM
+### Caption states to images or video with DDIM or DPM-Solver++
 
 `import_conditioned_patch(root, text_tokens, admission, options)` combines
 the PixArt Alpha, PixArt Sigma or Latte predictions described below with
-a deterministic DDIM schedule and an unshifted AutoencoderKL. Choose
+a deterministic DDIM or DPM-Solver++ schedule and an unshifted AutoencoderKL.
+For `DPMSolverMultistepScheduler`, use second-order `dpmsolver++` midpoint,
+epsilon prediction, linspace spacing and a zero terminal sigma. Supply fewer
+steps than training coordinates. The package computes the schedule once per
+request and carries one previous clean estimate. Startup and the terminal
+step use first order. The original unbounded `lambda_min_clipped` is supported.
+
+Choose
 `NoiseInput::Supplied`, leave `t5_tokens` unset and supply unmasked FP32
 `encoder_hidden_states` with shape [batch, text_tokens, caption_channels].
 When exporting with guidance, prepend all negative rows. Use an explicit
@@ -743,7 +750,7 @@ prompts or interpret a padding mask.
 Supply a UINT64 `seed` or explicit FP32 `noise`. Both profiles accept
 the same request dimensions as their text workflows. PixArt uses NCHW. Latte uses
 [1, channels, frames, height, width] for one clip. Override `steps`
-and, on paired exports, `guidance_scale` per request. The DDIM graph drops
+and, on paired exports, `guidance_scale` per request. The prediction graph drops
 the variance half of doubled predictions before restoring spatial patches.
 Latte requires a doubled projection. The sampler keeps frames together
 through the entire loop and decodes the final state as a batch of frames.
