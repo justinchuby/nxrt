@@ -1829,8 +1829,8 @@ fn conditioning(
 
 mod audio;
 pub use audio::{
-    import_ace_step_from_embeddings, import_conditioned_ace_step, import_conditioned_stable_audio,
-    import_oobleck_decoder,
+    import_ace_step_from_embeddings, import_ace_step_from_tokens, import_conditioned_ace_step,
+    import_conditioned_stable_audio, import_oobleck_decoder,
 };
 mod noise;
 

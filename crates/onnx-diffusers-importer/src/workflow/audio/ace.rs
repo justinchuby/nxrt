@@ -11,7 +11,15 @@ pub fn import_conditioned_ace_step(
     limits: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
 ) -> Result<ModelArtifact<WeightStore>> {
-    sample_ace(root, count, config, weights, limits, admission, false)
+    sample_ace(
+        root,
+        count,
+        config,
+        weights,
+        limits,
+        admission,
+        Source::Conditions,
+    )
 }
 
 /// Build the conditioning towers and waveform workflow for a single unpadded
@@ -24,7 +32,41 @@ pub fn import_ace_step_from_embeddings(
     limits: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
 ) -> Result<ModelArtifact<WeightStore>> {
-    sample_ace(root, count, config, weights, limits, admission, true)
+    sample_ace(
+        root,
+        count,
+        config,
+        weights,
+        limits,
+        admission,
+        Source::Embeddings,
+    )
+}
+
+/// Accept unpadded caption and lyric token IDs along with initial noise.
+pub fn import_ace_step_from_tokens(
+    root: &Path,
+    count: usize,
+    config: Limits,
+    weights: WeightLimits,
+    limits: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<ModelArtifact<WeightStore>> {
+    sample_ace(
+        root,
+        count,
+        config,
+        weights,
+        limits,
+        admission,
+        Source::Tokens,
+    )
+}
+
+enum Source {
+    Conditions,
+    Embeddings,
+    Tokens,
 }
 
 fn sample_ace(
@@ -34,7 +76,7 @@ fn sample_ace(
     weights: WeightLimits,
     limits: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
-    embeddings: bool,
+    source: Source,
 ) -> Result<ModelArtifact<WeightStore>> {
     ensure!(
         (1..=10000).contains(&count),
@@ -77,7 +119,7 @@ fn sample_ace(
     state.shape[0] = TensorDimension::Fixed(1);
     let mut wf = WorkflowBuilder::new().application_input("initial_noise", "noise", state.clone());
     let mut prefix = vec![];
-    if embeddings {
+    if !matches!(source, Source::Conditions) {
         let hop = decoder.ratios.iter().product::<usize>();
         let reference = decoder
             .sample_rate
@@ -91,7 +133,7 @@ fn sample_ace(
                 config,
                 weights,
                 limits,
-                admission,
+                admission.clone(),
                 reference,
             )?,
         )?;
@@ -106,8 +148,46 @@ fn sample_ace(
             ep.inputs["noise"].shape[2] == state.shape[2],
             "timbre width must match the audio latent channels"
         );
-        for name in ["text_hidden_states", "lyric_hidden_states"] {
-            wf = wf.application_input(name, name, ep.inputs[name].clone());
+        if matches!(source, Source::Tokens) {
+            let text = onnx_transformers_importer::import_qwen3_prompt_features(
+                &root.join("text_encoder"),
+                admission,
+                onnx_transformers_importer::ImportOptions {
+                    context_limit: None,
+                    graph_limits: limits,
+                },
+            )?;
+            let text = Stage {
+                name: "text_encoder",
+                graph: text.graph,
+                weights: text.weights,
+            };
+            let tp = text.ports()?;
+            for (output, name) in [
+                ("hidden_states", "text_hidden_states"),
+                ("auxiliary_embeddings", "lyric_hidden_states"),
+            ] {
+                ensure!(
+                    tp.outputs[output].shape[2] == ep.inputs[name].shape[2],
+                    "text_encoder {output} width must match condition_encoder {name}"
+                );
+            }
+            wf = wf
+                .application_input("caption_ids", "caption_ids", tp.inputs["input_ids"].clone())
+                .application_input("lyric_ids", "lyric_ids", tp.inputs["auxiliary_ids"].clone())
+                .step(invoke(
+                    "text_encoder",
+                    [("input_ids", "caption_ids"), ("auxiliary_ids", "lyric_ids")],
+                    [
+                        ("hidden_states", "text_hidden_states"),
+                        ("auxiliary_embeddings", "lyric_hidden_states"),
+                    ],
+                ));
+            prefix.push(text);
+        } else {
+            for name in ["text_hidden_states", "lyric_hidden_states"] {
+                wf = wf.application_input(name, name, ep.inputs[name].clone());
+            }
         }
         wf = wf.step(invoke(
             "condition_encoder",

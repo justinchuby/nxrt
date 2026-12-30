@@ -4,7 +4,7 @@ mod rotary;
 mod routing;
 
 use crate::registry::{ModelProfile, TensorRoles};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use attention::WindowPattern;
 use nxrt_ir::DataType;
 use nxrt_mobius::models::dense::{RotaryFactors, RotaryLayout};
@@ -297,7 +297,21 @@ impl FeedForwardPolicy {
 
 impl Config {
     pub fn geometry(&self, profile: &ModelProfile) -> Result<Geometry> {
-        let class = profile.class;
+        self.geometry_for_class(profile, profile.class)
+    }
+    pub(super) fn qwen3_features(&self) -> Result<Geometry> {
+        ensure!(
+            self._model_type == "qwen3"
+                && self.architectures.is_some()
+                && self.tie_word_embeddings == Some(true),
+            "expected a tied Qwen3Model checkpoint"
+        );
+        self.geometry_for_class(
+            crate::registry::built_in("qwen3").context("missing Qwen3 profile")?,
+            "Qwen3Model",
+        )
+    }
+    fn geometry_for_class(&self, profile: &ModelProfile, class: &'static str) -> Result<Geometry> {
         if profile.admits_legacy_pre_norm_flags {
             ensure!(
                 self.qk_norm != Some(false) && self.post_norm != Some(true),

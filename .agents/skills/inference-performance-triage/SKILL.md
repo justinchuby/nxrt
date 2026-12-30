@@ -35,6 +35,8 @@ Start with a short representative replay. Include different prompt lengths and a
 
 Separate prefill from steady decode. Validate outputs, cache state and stopping behavior. For stochastic paths check the sampling distribution and quality even when seeds match.
 
+Check causal attention before accepting a fast reference. Keep the sequence length and prefix fixed, change only the suffix, and compare hidden states at the unchanged positions. Disable dropout and reuse the same positions and mask. If the prefix changes beyond numerical noise, compare eager attention, fused attention and a CPU control on identical IDs. Record backend, dtype, sequence length and library version. A faulty reference encoder can change the entire generated sample even when denoising is correct.
+
 For diffusion, replay the same saved initial noise across runtimes and verify its values, dtype and scaling. Match resolution, frames, conditioning, guidance, scheduler, sigma sequence and denoiser evaluations. Compare decoded pixels or frames at multiple sizes. Label checks on tiny fixtures separately from real checkpoint measurements.
 
 For packaged image workflows, keep one HTTP owner alive. Replay sizes A, A, B, B, A, B with the same initial noise per size. Separate startup, first use of each shape and repeat requests including the return to A. Check that each repeat reproduces its own decoded output. Report HTTP transport and encoding alongside the timing boundaries used by each reference. In stable-diffusion.cpp, load the models once in DGL and repeat the sampling and decode calls. Check conditioning cache hits and report stage sums separately from total process time.
