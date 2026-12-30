@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Coordinate bounded application workflow delivery and cancellation. Leave platform scheduling and presentation to bindings.
 - Execute paired speech programs with read-only acoustic snapshots and independent text histories. Keep prompt selection, cancellation and timing projection in the speech driver.
 - Share complete GGUF group admission, embedded tokenizer resolution and source-bound decoder construction with file export.
 - Use the loader format classification for metadata and state identity so textual sources follow the same admitted model path.

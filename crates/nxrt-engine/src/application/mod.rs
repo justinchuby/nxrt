@@ -2,6 +2,7 @@
 //! Package-owned transforms can reuse their request-local staging buffers
 //! between invocations. The workflow retains its own Loop and Carry semantics.
 mod grid;
+pub mod transport;
 use crate::{
     Engine, EngineConfig, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
     managed::PreparedWorkflowPackage, pipeline::PipelineTensors,
