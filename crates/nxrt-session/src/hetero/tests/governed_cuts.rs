@@ -567,7 +567,7 @@ fn ordered_unexecutable_legacy_splits_allow_a_closed_device_host_cover() {
         );
         if graph_claim {
             let source = placement_source(&graph, &slots, &limits, executor_owns_node).unwrap();
-            let discovery = place_regions(source, &slots).unwrap();
+            let discovery = place_regions(source, &slots, None).unwrap();
             assert!(
                 matches!(discovery, ControlFlow::Break(placement_summary)
                     if placement_summary.contains("graph-backed claim")),

@@ -1898,3 +1898,42 @@ fn linked_cpu_host_body_uses_the_callers_governed_resource_envelope() {
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
+
+#[test]
+fn routed_scan_reuses_ports_and_keeps_the_primary_program() {
+    let mut graph = crate::selected_sibling_tests::recurrent_state_graph();
+    for id in [graph.inputs()[1], graph.outputs()[1]] {
+        graph
+            .value_mut(id)
+            .set_tensor_facts(DataType::Float32, static_shape([1, 3]));
+    }
+    let store = weights();
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, store.clone())
+        .execution_provider(linked_compile_only_cpu(&store, OnnxLoadLimits::default()))
+        .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
+        .build()
+        .unwrap();
+    assert!(session.exec.routing().is_some());
+    assert!(session.enable_decode_inline().unwrap());
+    let sibling = session.decode_inline_exec.as_mut().unwrap();
+    assert!(Arc::ptr_eq(
+        &sibling.routing().unwrap().program,
+        &session.exec.routing().unwrap().program
+    ));
+    assert!(sibling.native_regions().all(|exec| {
+        exec.graph()
+            .nodes()
+            .values()
+            .all(|node| node.op_type != "Scan")
+    }));
+    let mut state = Tensor::from_f32(&[3], &[0.; 3]).unwrap();
+    for n in [2., 1., -4.] {
+        let input = Tensor::from_f32(&[1, 3], &[n, 1., -2.]).unwrap();
+        let feeds = [("past_state", &state), ("x", &input)];
+        let mut expected = session.exec.run(&feeds).unwrap();
+        let actual = sibling.run(&feeds).unwrap();
+        assert_byte_identical(&actual, &expected);
+        state = expected.remove(0);
+    }
+}

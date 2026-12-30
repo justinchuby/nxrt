@@ -483,6 +483,7 @@ impl RegionRouting {
                 submission,
                 Publication {
                     bindings: (!plan.bound.is_empty()).then_some(plan),
+                    maps: &[],
                     outputs,
                 },
             )

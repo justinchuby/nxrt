@@ -49,7 +49,9 @@ use nxrt_loader::{OnnxLoadLimits, WeightStore};
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
 use crate::placement::{EpCandidate, LoweredCoverCost, PlacementControl, PlacementPlanner};
-use crate::plugin_provider::{DeviceRegionPorts, StrictDeviceAdmission, StrictDeviceRegionOffer};
+use crate::plugin_provider::{
+    DeviceBatch, DeviceRegionPorts, StrictDeviceAdmission, StrictDeviceRegionOffer,
+};
 use crate::session_plan::{NativeRegions, RecordingOwner, SessionPlan};
 use crate::tensor::{DeviceIoBinding, Tensor};
 
@@ -166,8 +168,7 @@ use ports::{
     CompletedBatch, DeviceBindings, DeviceCall, DevicePorts, DeviceWorkspace, FixedPorts,
     FixedSequence, FixedSequencePolicy, FixedSequences, InputSource, NativeRegionId, OutputSlot,
     ProducerPort, ReadbackUse, RegionInput, RegionRelease, RegionStep, RegionTarget,
-    can_share_fence, host_output_copy, plan_inline_destinations,
-    resident_device_stream_requirement, synchronous_device_cut_resident_input,
+    can_share_fence, device_stream_refusal, host_output_copy, plan_inline_destinations,
 };
 pub(crate) use ports::{DeviceLane, host_regions_publish_all_outputs};
 use priority::{

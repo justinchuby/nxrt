@@ -491,25 +491,6 @@ impl<'a> StrictDeviceRegionOffer<'a> {
         &self.admission.ports.runtime_inputs
     }
 
-    pub(crate) fn batch_stream_support(offers: &[Self]) -> nxrt_ep_api::Result<bool> {
-        let Some(first) = offers.first() else {
-            return Err(EpError::KernelFailed(
-                "a Device batch needs at least one offer; select a complete cover before compiling"
-                    .into(),
-            ));
-        };
-        if offers
-            .iter()
-            .any(|offer| offer.admission.stream_aware != first.admission.stream_aware)
-        {
-            return Err(EpError::KernelFailed(format!(
-                "provider '{}' reported conflicting stream capabilities for the same Device registration; use one stable factory configuration for all cuts",
-                first.provider.name(),
-            )));
-        }
-        Ok(first.admission.stream_aware)
-    }
-
     fn materialize(&self) -> nxrt_ep_api::Result<Cow<'_, Graph>> {
         let mut region = if self.admission.ports.whole_source {
             Cow::Borrowed(self.source)
@@ -567,9 +548,47 @@ impl<'a> StrictDeviceRegionOffer<'a> {
     pub unsafe fn compile_together(
         offers: Vec<Self>,
     ) -> nxrt_ep_api::Result<Vec<PluginCompiledKernel>> {
-        let Some(first) = offers.first() else {
+        if offers.is_empty() {
             return Ok(Vec::new());
+        }
+        // SAFETY: caller guarantees repeated compilation on this provider.
+        unsafe { DeviceBatch::new(&offers)?.compile() }
+    }
+}
+
+/// Keep the stream proof tied to the exact immutable offers until Compile.
+pub(crate) struct DeviceBatch<'s, 'a> {
+    offers: &'s [StrictDeviceRegionOffer<'a>],
+    first: &'s StrictDeviceRegionOffer<'a>,
+}
+
+impl<'s, 'a> DeviceBatch<'s, 'a> {
+    pub(crate) fn new(offers: &'s [StrictDeviceRegionOffer<'a>]) -> nxrt_ep_api::Result<Self> {
+        let Some(first) = offers.first() else {
+            return Err(EpError::KernelFailed(
+                "a Device batch needs at least one offer; select a complete cover before compiling"
+                    .into(),
+            ));
         };
+        if offers
+            .iter()
+            .any(|offer| offer.admission.stream_aware != first.admission.stream_aware)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' reported conflicting stream capabilities for the same Device registration; use one stable factory configuration for all cuts",
+                first.provider.name(),
+            )));
+        }
+        Ok(Self { offers, first })
+    }
+
+    pub(crate) fn stream_aware(&self) -> bool {
+        self.first.admission.stream_aware
+    }
+
+    /// Requires the same repeated-Compile guarantee as compile_together.
+    pub(crate) unsafe fn compile(self) -> nxrt_ep_api::Result<Vec<PluginCompiledKernel>> {
+        let Self { offers, first } = self;
         if offers.iter().any(|offer| {
             !std::ptr::eq(offer.provider, first.provider)
                 || !std::ptr::eq(offer.source, first.source)
@@ -591,7 +610,6 @@ impl<'a> StrictDeviceRegionOffer<'a> {
             .partition_remaining_nodes(&members, |_| false)?;
 
         let provider = first.provider;
-        let stream_aware = Self::batch_stream_support(&offers)?;
         let (spec, library) = provider
             .identity
             .effective_configuration(provider.ep_context_override.as_ref())?;
@@ -603,7 +621,13 @@ impl<'a> StrictDeviceRegionOffer<'a> {
             model_path: first.admission.model_path.as_deref(),
         };
         // SAFETY: the caller certifies repeated Compile on this exact provider.
-        unsafe { compiler.compile_batch(&offers, first.admission.geometry, stream_aware) }
+        unsafe {
+            compiler.compile_batch(
+                offers,
+                first.admission.geometry,
+                first.admission.stream_aware,
+            )
+        }
     }
 }
 
