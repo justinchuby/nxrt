@@ -11688,3 +11688,48 @@ fn native_widened_matrix_gather_preserves_bias_rows() {
         );
     }
 }
+
+fn volume_blend_graph(count: usize) -> Graph {
+    let mut g = volume_conv_graph(3, 1, 1);
+    let x = g.outputs()[0];
+    let shape = [1, 3, 3, 3, 4];
+    let channels = weight(&mut g, DataType::Float32, &[3, 1, 1, 1], &[1f32, 2., 4.]);
+    let offset = op(&mut g, "Sub", &[x, channels], &shape, &[]);
+    let delta = op(&mut g, "Sub", &[x, offset], &shape, &[]);
+    let coeff = weight(
+        &mut g,
+        DataType::Float32,
+        &[count, 1, 1],
+        &[0f32, 0.25, 0.75][..count],
+    );
+    let weighted = op(&mut g, "Mul", &[delta, coeff], &shape, &[]);
+    let output = op(&mut g, "Add", &[offset, weighted], &shape, &[]);
+    g.set_outputs(vec![output]);
+    g
+}
+
+#[test]
+fn volume_blend_requires_matching_frame_count() {
+    build(&volume_blend_graph(3)).unwrap();
+    assert!(build(&volume_blend_graph(2)).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_blend_distinguishes_frames_from_channels() {
+    let data: Vec<_> = (0..72).map(|i| i as f32 / 8.).collect();
+    let out = run_native(volume_blend_graph(3), &[&data]);
+    assert_eq!(out[0].len(), 108);
+    for (c, gain) in [1., 2., 4.].into_iter().enumerate() {
+        for (t, alpha) in [0., 0.25, 0.75].into_iter().enumerate() {
+            for p in 0..12 {
+                let x = data[(c % 2 * 3 + t) * 12 + p] + c as f32;
+                assert_eq!(
+                    out[0][(c * 3 + t) * 12 + p],
+                    x - gain * (1. - alpha),
+                    "channel {c} frame {t} pixel {p}"
+                );
+            }
+        }
+    }
+}

@@ -6,7 +6,7 @@ use super::*;
 // channel vectors retain their original contracts.
 fn carries_frames(n: &Node, slot: usize) -> bool {
     match n.op_type.as_str() {
-        "Add" | "Mul" | "Concat" => true,
+        "Add" | "Sub" | "Mul" | "Concat" => true,
         "Pad" | "Conv" | "Clip" | "Div" | "ReduceL2" | "GroupNormalization" | "Swish" | "Slice"
         | "Resize" | "Gather" | "Transpose" => slot == 0,
         _ => false,
@@ -163,22 +163,38 @@ impl Compiler<'_> {
                 }
                 Ok(self.b.concat(&parts.iter().collect::<Vec<_>>(), 2, false)?)
             }
-            "GroupNormalization" | "Swish" | "Add" | "Mul" if target == [batch, c, t, h, w] => {
-                if matches!(n.op_type.as_str(), "Add" | "Mul") {
+            "GroupNormalization" | "Swish" | "Add" | "Sub" | "Mul"
+                if target == [batch, c, t, h, w] =>
+            {
+                if matches!(n.op_type.as_str(), "Add" | "Sub" | "Mul") {
                     let rhs = dims(g, input(n, 1)?)?;
-                    // A logical [C,1,1,1] broadcasts over NCTHW. Shift C
-                    // back to axis one after merging time into height.
-                    if rhs == [c, 1, 1, 1] && n.inputs().len() == 2 && n.attributes.is_empty() {
-                        let gain = self.value(input(n, 1)?)?;
-                        let gain = self.b.reshape(&gain, [1, c, 1, 1])?;
-                        return Ok(if n.op_type == "Mul" {
-                            self.b.multiplication(&x, &gain)?
+                    // Channel and time vectors address different axes even
+                    // when C == T. Broadcast over a view with the matching
+                    // axis exposed and restore the stacked frames afterwards.
+                    if n.inputs().len() == 2 && n.attributes.is_empty() {
+                        let view = if rhs == [c, 1, 1, 1] {
+                            Some(([batch, c, t * h, w], c))
+                        } else if rhs == [t, 1, 1] {
+                            Some(([batch * c, t, h, w], t))
                         } else {
-                            self.b.addition(&x, &gain)?
-                        });
+                            None
+                        };
+                        if let Some((layout, len)) = view {
+                            let gain = self.value(input(n, 1)?)?;
+                            let gain = reshape(&self.b, &gain, &[1, len, 1, 1])?;
+                            let data = reshape(&self.b, &x, &layout)?;
+                            let y = match n.op_type.as_str() {
+                                "Mul" => self.b.multiplication(&data, &gain)?,
+                                "Sub" => self.b.subtraction(&data, &gain)?,
+                                _ => self.b.addition(&data, &gain)?,
+                            };
+                            return reshape(&self.b, &y, &shape);
+                        }
                     }
                     if rhs != target && !rhs.is_empty() {
-                        return Err("expected aligned volume, scalar or channel operand".into());
+                        return Err(
+                            "expected aligned volume, scalar, channel or frame operand".into()
+                        );
                     }
                 }
                 self.standard_node(n)
