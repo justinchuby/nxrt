@@ -376,35 +376,22 @@ fn quantize_f32_into<Out: Copy + Send>(
     zp: &[i64],
     params: &Params,
     dst: &mut [MaybeUninit<Out>],
-    clamp: fn(i64) -> Out,
+    clamp: impl Fn(i64) -> Out + Sync,
 ) {
-    let len = x.len();
-    let scalar_params = params.count == 1;
-    let scalar_zp = zp.len() == 1;
-    let zp0 = zp[0];
-    let s0 = scale[0];
-
-    let run_range = |start: usize, out_slice: &mut [MaybeUninit<Out>]| {
-        if scalar_params {
-            for (i, slot) in out_slice.iter_mut().enumerate() {
-                let q = ((x[start + i] / s0).round_ties_even() as i64).saturating_add(zp0);
-                slot.write(clamp(q));
-            }
-        } else if scalar_zp {
-            for (i, slot) in out_slice.iter_mut().enumerate() {
-                let p = params.at(start + i);
-                let q = ((x[start + i] / scale[p]).round_ties_even() as i64).saturating_add(zp0);
-                slot.write(clamp(q));
-            }
-        } else {
-            for (i, slot) in out_slice.iter_mut().enumerate() {
-                let p = params.at(start + i);
-                let q = ((x[start + i] / scale[p]).round_ties_even() as i64).saturating_add(zp[p]);
-                slot.write(clamp(q));
-            }
-        }
+    let run_range = |start: usize, dst: &mut [MaybeUninit<Out>]| {
+        params.apply(start, dst, scale, zp, |i, s, z| {
+            clamp(((x[i] / s).round_ties_even() as i64).saturating_add(z))
+        });
     };
 
+    fill_ranges(dst, run_range);
+}
+
+fn fill_ranges<T: Send>(
+    dst: &mut [MaybeUninit<T>],
+    run_range: impl Fn(usize, &mut [MaybeUninit<T>]) + Sync,
+) {
+    let len = dst.len();
     if len >= MIN_PARALLEL_QUANT_ELEMS && crate::task_runtime::caller_has_standard_fp_mode() {
         let min_elems = QUANT_TASK_WORK_ELEMS.clamp(1, len);
         if len / min_elems >= 2 {
@@ -484,19 +471,28 @@ impl QuantizeLinearKernel {
             DataType::BFloat16 => half::bf16::from_f64(value).to_f64(),
             _ => value,
         };
-        let mut bytes = Vec::with_capacity(x.len() * out.dtype.byte_size());
-        for (i, value) in x.into_iter().enumerate() {
-            let p = params.at(i);
-            let quotient = if precision == DataType::Float32 {
-                f64::from(value as f32 / scale[p] as f32)
-            } else {
-                narrow(narrow(value) / narrow(scale[p]))
-            };
-            let code = (quotient.round_ties_even() as i64)
-                .saturating_add(zeros[if zp.is_some() { p } else { 0 }]);
-            write_integer(&mut bytes, out.dtype, code)?;
+        let (min, max) = if out.dtype == DataType::Int16 {
+            (i64::from(i16::MIN), i64::from(i16::MAX))
+        } else {
+            (0, i64::from(u16::MAX))
+        };
+        let mut bytes = Vec::<[u8; 2]>::with_capacity(x.len());
+        fill_ranges(&mut bytes.spare_capacity_mut()[..x.len()], |start, run| {
+            params.apply(start, run, &scale, &zeros, |i, s, z| {
+                let quotient = if precision == DataType::Float32 {
+                    f64::from(x[i] as f32 / s as f32)
+                } else {
+                    narrow(narrow(x[i]) / narrow(s))
+                };
+                let code = (quotient.round_ties_even() as i64).saturating_add(z);
+                (code.clamp(min, max) as u16).to_le_bytes()
+            });
+        });
+        // SAFETY: fill_ranges completed the full output or unwound.
+        unsafe {
+            bytes.set_len(x.len());
         }
-        write_dense_bytes(out, &bytes)
+        write_dense_bytes(out, bytes.as_flattened())
     }
 }
 
@@ -579,7 +575,7 @@ impl Kernel for DequantizeLinearKernel {
             ))
         })?;
         match inputs[0].dtype {
-            DataType::Uint8 => dequantize_dispatch_out::<u8>(
+            DataType::Int4 | DataType::Uint4 | DataType::Uint8 => dequantize_dispatch_out::<u8>(
                 &params,
                 inputs,
                 &mut outputs[0],
@@ -619,23 +615,6 @@ impl Kernel for DequantizeLinearKernel {
                 len,
                 output_dtype,
             ),
-            DataType::Int4 | DataType::Uint4 => {
-                let scale = read_floats("DequantizeLinear", &inputs[1])?;
-                validate_scale_and_zp("DequantizeLinear", &scale, &zp)?;
-                if len == 0 {
-                    return Ok(());
-                }
-                let x = read_integers("DequantizeLinear", &inputs[0], accepts_int16)?;
-                let out: Vec<f32> = x
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, value)| {
-                        let p = params.at(i);
-                        (value - zp[if zp.len() == 1 { 0 } else { p }]) as f32 * scale[p]
-                    })
-                    .collect();
-                write_floats(&mut outputs[0], &out)
-            }
             other => {
                 let extra = if accepts_int16 { "Int16, Uint16, " } else { "" };
                 Err(EpError::KernelFailed(format!(
@@ -686,7 +665,7 @@ fn dequantize_typed<
     output: &mut TensorMut,
     zp: &[i64],
     len: usize,
-    narrow: fn(f32) -> Out,
+    narrow: impl Fn(f32) -> Out + Sync,
 ) -> Result<()> {
     let mut staged: Vec<Out> = Vec::new();
     let direct;
@@ -697,59 +676,44 @@ fn dequantize_typed<
         if len == 0 {
             return Ok(());
         }
-        let x_cow = to_dense_borrowed::<In>("DequantizeLinear", &inputs[0])?;
-        let x: &[In] = &x_cow;
+        let view = &inputs[0];
         let mut read_ranges = Vec::with_capacity(2);
-        if let Cow::Borrowed(s) = &x_cow {
-            read_ranges.push(slice_byte_range(s));
-        }
         if let Cow::Borrowed(s) = &scale_cow {
             read_ranges.push(slice_byte_range(s));
         }
+        let packed = matches!(view.dtype, DataType::Int4 | DataType::Uint4);
+        let bytes = if packed {
+            let bytes = packed_codes("DequantizeLinear", view)?;
+            read_ranges.push(slice_byte_range(bytes));
+            bytes
+        } else {
+            &[]
+        };
+        let x = if packed {
+            Cow::Borrowed(&[] as &[In])
+        } else {
+            let x = to_dense_borrowed::<In>("DequantizeLinear", view)?;
+            if let Cow::Borrowed(s) = &x {
+                read_ranges.push(slice_byte_range(s));
+            }
+            x
+        };
         direct = output_direct_write_eligible_typed::<Out>(output, len, &read_ranges);
-
-        let scalar_params = params.count == 1;
-        let scalar_zp = zp.len() == 1;
-        let zp0 = zp[0];
-        let s0 = scale[0];
-
-        let run_range = |start: usize, out_slice: &mut [MaybeUninit<Out>]| {
-            if scalar_params {
-                for (i, slot) in out_slice.iter_mut().enumerate() {
-                    let v = (x[start + i].into() - zp0) as f32 * s0;
-                    slot.write(narrow(v));
-                }
-            } else if scalar_zp {
-                for (i, slot) in out_slice.iter_mut().enumerate() {
-                    let p = params.at(start + i);
-                    let v = (x[start + i].into() - zp0) as f32 * scale[p];
-                    slot.write(narrow(v));
-                }
+        let sign = if view.dtype == DataType::Int4 { 8 } else { 0 };
+        let run_range = |start: usize, dst: &mut [MaybeUninit<Out>]| {
+            if packed {
+                params.apply(start, dst, scale, zp, |i, s, z| {
+                    let value = nibble(bytes, i, sign);
+                    narrow((value - z) as f32 * s)
+                });
             } else {
-                for (i, slot) in out_slice.iter_mut().enumerate() {
-                    let p = params.at(start + i);
-                    let v = (x[start + i].into() - zp[p]) as f32 * scale[p];
-                    slot.write(narrow(v));
-                }
+                params.apply(start, dst, scale, zp, |i, s, z| {
+                    narrow((x[i].into() - z) as f32 * s)
+                });
             }
         };
 
-        let fill = |dst: &mut [MaybeUninit<Out>]| {
-            if len >= MIN_PARALLEL_QUANT_ELEMS && crate::task_runtime::caller_has_standard_fp_mode()
-            {
-                let min_elems = QUANT_TASK_WORK_ELEMS.clamp(1, len);
-                if len / min_elems >= 2 {
-                    let backend =
-                        crate::task_runtime::chunk_runs_mut(dst, 1, min_elems, |start, run| {
-                            let _fp = crate::task_runtime::StandardFpModeGuard::enter();
-                            run_range(start, run);
-                        });
-                    record_parallel_quant_dispatch(backend);
-                    return;
-                }
-            }
-            run_range(0, dst);
-        };
+        let fill = |dst: &mut [MaybeUninit<Out>]| fill_ranges(dst, run_range);
 
         if direct {
             // SAFETY: disjoint aligned contiguous host output of `len` `Out`s.
@@ -1078,6 +1042,59 @@ impl Params {
         })
     }
 
+    /// Visit a contiguous worker range. Each run either broadcasts one
+    /// parameter or advances through adjacent scales. A worker may begin
+    /// inside a block and the final block can be shorter than block_size.
+    #[inline]
+    fn apply<T, S: Copy>(
+        &self,
+        mut start: usize,
+        mut dst: &mut [MaybeUninit<T>],
+        scales: &[S],
+        zeros: &[i64],
+        f: impl Fn(usize, S, i64) -> T,
+    ) {
+        while !dst.is_empty() {
+            let p = self.at(start);
+            let (len, advance) = if self.count == 1 {
+                (dst.len(), false)
+            } else if self.inner == 1 && self.block_size > 1 {
+                let axis = start % self.axis_dim;
+                (
+                    (self.block_size - axis % self.block_size).min(self.axis_dim - axis),
+                    false,
+                )
+            } else if self.inner == 1 {
+                (self.axis_dim - start % self.axis_dim, true)
+            } else {
+                (self.inner - start % self.inner, self.blocked)
+            };
+            let (run, tail) = dst.split_at_mut(len.min(dst.len()));
+            if advance {
+                let row = &scales[p..p + run.len()];
+                if zeros.len() == 1 {
+                    let z = zeros[0];
+                    for (i, (slot, &s)) in run.iter_mut().zip(row).enumerate() {
+                        slot.write(f(start + i, s, z));
+                    }
+                } else {
+                    let zp = &zeros[p..p + run.len()];
+                    for (i, ((slot, &s), &z)) in run.iter_mut().zip(row).zip(zp).enumerate() {
+                        slot.write(f(start + i, s, z));
+                    }
+                }
+            } else {
+                let s = scales[p];
+                let z = zeros[if zeros.len() == 1 { 0 } else { p }];
+                for (i, slot) in run.iter_mut().enumerate() {
+                    slot.write(f(start + i, s, z));
+                }
+            }
+            start += run.len();
+            dst = tail;
+        }
+    }
+
     fn at(&self, linear_index: usize) -> usize {
         if self.count == 1 {
             0
@@ -1121,34 +1138,37 @@ fn read_floats(op: &str, view: &TensorView) -> Result<Vec<f32>> {
     })
 }
 
+fn packed_codes<'a>(op: &str, view: &'a TensorView<'_>) -> Result<&'a [u8]> {
+    view.validate()?;
+    if !view.device.is_host_accessible() {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: sub-byte inputs must be host-accessible"
+        )));
+    }
+    if view.numel() == 0 {
+        return Ok(&[]);
+    }
+    if !view.is_contiguous() {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: sub-byte inputs must be contiguous and host-accessible"
+        )));
+    }
+    // SAFETY: validated contiguous packed storage contains ceil(numel/2) bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), view.byte_size()) };
+    Ok(bytes)
+}
+
+#[inline]
+fn nibble(bytes: &[u8], i: usize, sign: u8) -> i64 {
+    let code = (bytes[i / 2] >> (4 * (i % 2))) & 15;
+    i64::from(code ^ sign) - i64::from(sign)
+}
+
 fn read_integers(op: &str, view: &TensorView, int16: bool) -> Result<Vec<i64>> {
     if matches!(view.dtype, DataType::Int4 | DataType::Uint4) {
-        view.validate()?;
-        if !view.device.is_host_accessible() {
-            return Err(EpError::KernelFailed(format!(
-                "{op}: sub-byte inputs must be host-accessible"
-            )));
-        }
-        if view.numel() == 0 {
-            return Ok(Vec::new());
-        }
-        if !view.is_contiguous() {
-            return Err(EpError::KernelFailed(format!(
-                "{op}: sub-byte inputs must be contiguous and host-accessible"
-            )));
-        }
-        // SAFETY: validated contiguous packed storage contains ceil(numel/2) bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(view.data_ptr::<u8>(), view.byte_size()) };
-        return Ok((0..view.numel())
-            .map(|i| {
-                let code = (bytes[i / 2] >> ((i % 2) * 4)) & 15;
-                if view.dtype == DataType::Int4 {
-                    i64::from((code ^ 8) as i8 - 8)
-                } else {
-                    i64::from(code)
-                }
-            })
-            .collect());
+        let bytes = packed_codes(op, view)?;
+        let sign = if view.dtype == DataType::Int4 { 8 } else { 0 };
+        return Ok((0..view.numel()).map(|i| nibble(bytes, i, sign)).collect());
     }
     let bytes = to_dense_bytes(view)?;
     Ok(match view.dtype {
@@ -1179,55 +1199,6 @@ fn read_integers(op: &str, view: &TensorView, int16: bool) -> Result<Vec<i64>> {
             )));
         }
     })
-}
-
-fn write_floats(out: &mut TensorMut, data: &[f32]) -> Result<()> {
-    let mut bytes = Vec::with_capacity(data.len() * out.dtype.byte_size());
-    match out.dtype {
-        DataType::Float32 => {
-            for &value in data {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-        }
-        DataType::Float16 => {
-            for &value in data {
-                bytes.extend_from_slice(&half::f16::from_f32(value).to_le_bytes());
-            }
-        }
-        DataType::BFloat16 => {
-            for &value in data {
-                bytes.extend_from_slice(&half::bf16::from_f32(value).to_le_bytes());
-            }
-        }
-        other => {
-            return Err(EpError::KernelFailed(format!(
-                "quantization: floating output must be Float32, Float16, or BFloat16, got {other:?}"
-            )));
-        }
-    }
-    write_dense_bytes(out, &bytes)
-}
-
-fn write_integer(bytes: &mut Vec<u8>, dtype: DataType, value: i64) -> Result<()> {
-    match dtype {
-        DataType::Int8 => bytes.push(value.clamp(i8::MIN as i64, i8::MAX as i64) as i8 as u8),
-        DataType::Uint8 => bytes.push(value.clamp(0, u8::MAX as i64) as u8),
-        DataType::Int16 => bytes.extend_from_slice(
-            &(value.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16).to_le_bytes(),
-        ),
-        DataType::Uint16 => {
-            bytes.extend_from_slice(&(value.clamp(0, i64::from(u16::MAX)) as u16).to_le_bytes())
-        }
-        DataType::Int32 => bytes.extend_from_slice(
-            &(value.clamp(i32::MIN as i64, i32::MAX as i64) as i32).to_le_bytes(),
-        ),
-        other => {
-            return Err(EpError::KernelFailed(format!(
-                "QuantizeLinear: unsupported output dtype {other:?}"
-            )));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1327,6 +1298,105 @@ mod tests {
                 .expect("fixture shape has representable contiguous strides"),
             dtype: DataType::Int8,
         }
+    }
+
+    #[test]
+    fn linear_runs_match_independent_coordinates_in_split_workers() {
+        for inner in [1, 3, 8] {
+            for block in [None, Some(1usize), Some(2), Some(4), Some(7)] {
+                let shape = [3, 7, inner];
+                let groups = 7usize.div_ceil(block.unwrap_or(1));
+                let dims = if block.is_some() {
+                    vec![3, groups, inner]
+                } else {
+                    vec![7]
+                };
+                let p = Params::from_shapes("test", &shape, &dims, None, 1, block).unwrap();
+                let scale: Vec<_> = (0..p.count).map(|i| i as f32 + 1.).collect();
+                let zp: Vec<_> = (0..p.count as i64).map(|x| -x).collect();
+                for zeros in [&zp[..], &[0][..]] {
+                    let mut out = vec![MaybeUninit::new((0, 0., 0)); 3 * 7 * inner];
+                    for (worker, chunk) in out.chunks_mut(5).enumerate() {
+                        p.apply(5 * worker, chunk, &scale, zeros, |i, s, z| (i, s, z));
+                    }
+                    for (i, v) in out.into_iter().enumerate() {
+                        let axis = i / inner % 7;
+                        let index = match block {
+                            None => axis,
+                            Some(b) => (i / inner / 7 * groups + axis / b) * inner + i % inner,
+                        };
+                        // SAFETY: each element starts initialized.
+                        let got = unsafe { v.assume_init() };
+                        assert_eq!(got, (i, scale[index], zeros[index % zeros.len()]));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int4_dequantizes_odd_block_boundaries_and_ignores_padding() {
+        for (dtype, want) in [
+            (DataType::Int4, [-4., -0.5, 3.5, 0., 2.]),
+            (DataType::Uint4, [4., 7.5, 3.5, 0., 2.]),
+        ] {
+            let x = Owned {
+                bytes: vec![0xf8, 0x07, 0xf1],
+                shape: vec![5],
+                strides: vec![1],
+                dtype,
+            };
+            let scale = Owned::f32(&[2], &[0.5, 2.]);
+            let mut out = Owned::zeros_f32(&[5]);
+            DequantizeLinearKernel {
+                int16: None,
+                output_dtype: None,
+                axis: 0,
+                block_size: Some(3),
+            }
+            .execute(&[x.view(), scale.view()], &mut [out.view_mut()])
+            .unwrap();
+            assert_eq!(out.to_f32(), want);
+        }
+    }
+
+    #[test]
+    fn packed_dequantization_stages_overlapping_output_and_handles_per_axis_zero_points() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ir::DeviceId;
+        let mut storage = [0f32; 5];
+        storage[0] = f32::from_ne_bytes([0x21, 0x43, 0xf5, 0]);
+        let ptr = storage.as_mut_ptr();
+        let scale = Owned::f32(&[5], &[0.5, 1., 2., 3., 4.]);
+        let zero = Owned {
+            bytes: vec![0x10, 0x32, 0x54],
+            shape: vec![5],
+            strides: vec![1],
+            dtype: DataType::Uint4,
+        };
+        let x = TensorView::new(
+            DevicePtr(ptr.cast()),
+            DataType::Uint4,
+            &[5],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let y = TensorMut::new(
+            DevicePtrMut(ptr.cast()),
+            DataType::Float32,
+            &[5],
+            &[1],
+            DeviceId::cpu(),
+        );
+        DequantizeLinearKernel {
+            int16: None,
+            output_dtype: None,
+            axis: 0,
+            block_size: None,
+        }
+        .execute(&[x, scale.view(), zero.view()], &mut [y])
+        .unwrap();
+        assert_eq!(storage, [0.5, 1., 2., 3., 4.]);
     }
 
     #[test]
