@@ -1006,7 +1006,12 @@ with the local UMT5 encoder and fast tokenizer in the snapshot. Set
 `options.config_limits.max_config_bytes = 32 << 20` for the 16 MiB Wan
 tokenizer JSON. Supply clean prompt text and, for guidance, a negative
 prompt. The workflow tokenizes and encodes both rows once, masks padding
-during attention and clears hidden states after EOS before sampling.
+during attention and clears hidden states at padding positions before sampling.
+The encoder skips trailing columns masked in every row. It rounds the
+retained length up to a multiple of 32 within the requested capacity, then
+restores the fixed context with zeros before cross-attention. Internal
+padding keeps its original positions. CogVideoX attends to padding and
+continues to encode every position.
 The caller owns any HTML cleanup or text repair before tokenization.
 
 Use `import_conditioned_video(root, latent_frames, admission, options)` on

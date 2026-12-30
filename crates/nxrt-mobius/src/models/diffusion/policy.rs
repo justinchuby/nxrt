@@ -775,6 +775,77 @@ pub fn caption_text(
     )
 }
 
+/// Trim only columns masked for every row. Keep absolute positions intact,
+/// including internal padding, and bound the number of encoder shapes.
+pub fn masked_caption_prefix(limits: Limits, capacity: usize) -> Result<Graph> {
+    if !(2..=i32::MAX as usize).contains(&capacity) {
+        return Err(invalid("invalid caption capacity"));
+    }
+    let mut g = GraphBuilder::new(limits);
+    let batch = g.symbol("batch")?;
+    let ids = g.input("input_ids", DataType::Int64, vec![batch, capacity.into()])?;
+    let mut op = g.ops();
+    let mask = caption_mask(&mut op, &ids)?;
+    let positions = op.onnx(
+        "Range",
+        &[Input::I64(0), Input::I64(capacity as i64), Input::I64(1)],
+        &[],
+    )?;
+    let visible = op.mul(&mask, &positions)?;
+    let last = op.onnx(
+        "ReduceMax",
+        &[(&visible).into()],
+        &[("keepdims", Attribute::Int(0))],
+    )?;
+    // A zero-based last index makes even a fully masked batch nonempty.
+    let blocks = op.onnx("Div", &[(&last).into(), Input::I64(32)], &[])?;
+    let blocks = op.onnx("Add", &[(&blocks).into(), Input::I64(1)], &[])?;
+    let extent = op.onnx("Mul", &[(&blocks).into(), Input::I64(32)], &[])?;
+    let extent = op.onnx("Min", &[(&extent).into(), Input::I64(capacity as i64)], &[])?;
+    let end = op.reshape_to(&extent, &[1])?;
+    let mut trim = |v: &Value| {
+        op.onnx(
+            "Slice",
+            &[
+                v.into(),
+                Input::Ints(&[0]),
+                (&end).into(),
+                Input::Ints(&[1]),
+            ],
+            &[],
+        )
+    };
+    let ids = trim(&ids)?;
+    let mask = trim(&mask)?;
+    g.output("tokens", &ids)?;
+    g.output("mask", &mask)?;
+    g.finish()
+}
+
+/// Restore the fixed cross-attention extent after masked text encoding.
+pub fn restore_caption(limits: Limits, [batch, capacity, width]: [usize; 3]) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let tokens = g.symbol("active_tokens")?;
+    let caption = g.input("caption", F, vec![batch.into(), tokens, width.into()])?;
+    let mask = g.input("mask", DataType::Int64, vec![batch.into(), tokens])?;
+    let mut op = g.ops();
+    let shape = op.shape(&mask)?;
+    let length = column(&mut op, &shape, 1)?;
+    let capacity = i64::try_from(capacity).map_err(|_| invalid("caption length overflow"))?;
+    let pad = op.onnx("Sub", &[Input::I64(capacity), (&length).into()], &[])?;
+    let pad = op.reshape_to(&pad, &[1])?;
+    let pads = concatenate_dims(
+        &mut op,
+        &[Input::Ints(&[0, 0, 0, 0]), (&pad).into(), Input::Ints(&[0])],
+    )?;
+    let mask = op.cast(&mask, F)?;
+    let mask = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[-1])], &[])?;
+    let hidden = op.mul(&mask, &caption)?;
+    let hidden = op.onnx("Pad", &[(&hidden).into(), (&pads).into()], &[])?;
+    g.output("hidden", &hidden)?;
+    g.finish()
+}
+
 enum TextLayout {
     Flow { guidance: bool },
     Caption { mask_padding: bool },
@@ -800,6 +871,11 @@ fn prepare_text(
         g.output("text_length", &length)?;
     }
     g.finish()
+}
+
+fn caption_mask(op: &mut OpBuilder<'_>, ids: &Value) -> Result<Value> {
+    let visible = op.onnx("Greater", &[ids.into(), Input::I64(0)], &[])?;
+    op.cast(&visible, DataType::Int64)
 }
 
 fn prepare_tokens(
@@ -876,8 +952,7 @@ fn prepare_tokens(
         selected
     };
     let mask = if matches!(layout, TextLayout::Caption { mask_padding: true }) {
-        let visible = op.onnx("Greater", &[(&selected).into(), Input::I64(0)], &[])?;
-        op.cast(&visible, DataType::Int64)?
+        caption_mask(&mut op, &selected)?
     } else {
         let dims = op.shape(&selected)?;
         op.onnx("Expand", &[Input::I64(1), (&dims).into()], &[])?
@@ -1166,6 +1241,35 @@ mod tests {
                 previous.copy_from_slice(&row[3..]);
             }
             assert_eq!(previous, [1., 0.]);
+        }
+    }
+
+    #[test]
+    fn masked_caption_batches_trim_only_shared_trailing_padding() {
+        let mut prefix = session(masked_caption_prefix(LIMITS, 67).unwrap());
+        let mut restore = session(restore_caption(LIMITS, [2, 67, 2]).unwrap());
+
+        for (row, last, extent) in [(0, 31, 32), (1, 32, 64), (0, 66, 67), (1, 4, 32)] {
+            let mut ids = vec![0; 134];
+            ids[0] = 3;
+            ids[67] = 5;
+            ids[row * 67 + last] = 1;
+            let input = Tensor::from_i64(&[2, 67], &ids).unwrap();
+            let out = prefix.run(&[("input_ids", &input)]).unwrap();
+            let expected: Vec<_> = ids
+                .chunks_exact(67)
+                .flat_map(|x| x[..extent].iter().copied())
+                .collect();
+            assert_eq!(out[0].to_vec_i64(), expected);
+            let caption = Tensor::from_f32(&[2, extent, 2], &vec![2.; 4 * extent]).unwrap();
+            let padded = restore
+                .run(&[("caption", &caption), ("mask", &out[1])])
+                .unwrap();
+            let expected: Vec<_> = ids
+                .into_iter()
+                .flat_map(|x| [if x == 0 { 0. } else { 2. }; 2])
+                .collect();
+            assert_eq!(padded[0].to_vec_f32(), expected);
         }
     }
 

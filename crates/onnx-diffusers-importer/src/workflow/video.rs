@@ -336,24 +336,16 @@ impl VideoCaption<'_> {
         let (selected, output) = if mask_padding {
             stages.push(Stage::policy(
                 "padding",
-                nxrt_mobius::models::diffusion::policy::caption_text(
+                nxrt_mobius::models::diffusion::policy::masked_caption_prefix(
                     o.graph_limits,
                     tokens,
-                    tokenizer::T5_EOS,
-                    true,
                 )?,
             ));
-            wf = wf
-                .literal_input(
-                    "length",
-                    contract("int64", &[])?,
-                    LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(tokens)?)),
-                )
-                .step(invoke(
-                    "padding",
-                    [("input_ids", input), ("length", "length")],
-                    [("tokens", "caption_ids"), ("mask", "mask")],
-                ));
+            wf = wf.step(invoke(
+                "padding",
+                [("input_ids", input)],
+                [("tokens", "caption_ids"), ("mask", "mask")],
+            ));
             ("caption_ids", "caption")
         } else {
             // CogVideoX calls T5 without a mask. Padding participates in attention.
@@ -372,23 +364,13 @@ impl VideoCaption<'_> {
         stages.push(tower.stage);
         if mask_padding {
             // Wan cross attention sees a fixed context with zero vectors after EOS.
-            let mut g = GraphBuilder::new(o.graph_limits);
-            let caption = g.input(
-                "caption",
-                DataType::Float32,
-                dimensions.map(Into::into).to_vec(),
-            )?;
-            let mask = g.input("mask", DataType::Int64, vec![batch.into(), tokens.into()])?;
-            let mut op = g.ops();
-            let mask = op.cast(&mask, DataType::Float32)?;
-            let mask = op.onnx(
-                "Unsqueeze",
-                &[(&mask).into(), nxrt_mobius::builder::Input::Ints(&[-1])],
-                &[],
-            )?;
-            let hidden = op.mul(&mask, &caption)?;
-            g.output("hidden", &hidden)?;
-            stages.push(Stage::policy("mask_caption", g.finish()?));
+            stages.push(Stage::policy(
+                "mask_caption",
+                nxrt_mobius::models::diffusion::policy::restore_caption(
+                    o.graph_limits,
+                    dimensions,
+                )?,
+            ));
             wf = wf.step(invoke(
                 "mask_caption",
                 [("caption", output), ("mask", "mask")],
