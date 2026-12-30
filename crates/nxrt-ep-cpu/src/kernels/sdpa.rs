@@ -371,7 +371,7 @@ pub(super) fn sdpa_f32_into(
 ) {
     // Accelerate (cblas_sgemm) fast path for macOS/iOS: replaces the NEON
     // scalar dot/axpy loops with AMX-backed GEMMs for QK^T and probs·V,
-    // parallelized across (batch, head) tiles via Rayon.
+    // scheduled across (batch, head) tiles according to query and KV work.
     //
     // For decode (q_seq=1) with small per-head work, bypass Accelerate and use
     // inline NEON instead. The cblas_sgemm framework call + AMX dispatch setup
@@ -2073,6 +2073,29 @@ fn accelerate_products(
         }
     };
 
+    // A single query makes BHSD and BSHD identical contiguous head tiles.
+    // Crossing the per-head BLAS threshold does not make a whole call worth
+    // waking a second worker pool. Use the SIMD path's aggregate work gate
+    // and CPU task runtime, preserving explicit decode scopes below.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+    if q_seq == 1 && !crate::kernels::matmul_nbits::decode_pool_active() {
+        let work = kv_seq.saturating_mul(head_size.saturating_add(v_head_size));
+        let grain = sdpa_rows_per_task(total_heads, work).unwrap_or(total_heads);
+        match y {
+            DenseOutput::Initialized(out) => {
+                crate::task_runtime::chunks_mut(out, tile_v, grain, |bh, tile| {
+                    head_body(bh, tile.as_mut_ptr());
+                });
+            }
+            DenseOutput::Fresh(out) => {
+                crate::task_runtime::chunks_mut(out, tile_v, grain, |bh, tile| {
+                    head_body(bh, tile.as_mut_ptr().cast());
+                });
+            }
+        }
+        return;
+    }
+
     #[cfg(not(miri))]
     if let ProductLayout::Bshd = layout {
         let base = match y {
@@ -3482,6 +3505,59 @@ mod tests {
             "sdpa_f32 did not take the inline NEON decode path for small per-head work"
         );
         assert!(y.iter().all(|v| v.is_finite()));
+    }
+
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
+    #[test]
+    fn accelerate_decode_matches_reference_across_layouts_and_work_gates() {
+        // Either side of the inline SIMD cutoff, then enough aggregate work
+        // to schedule more than one task. Asymmetric V catches stride errors.
+        for len in [128, 129, 4096] {
+            let (batch, heads, groups, d, dv) = (2, 6, 2, 64, 32);
+            let t = SdpaTensors {
+                q: &deterministic_values(batch * heads * d, 1, 0.5),
+                k: &deterministic_values(batch * groups * len * d, 2, 0.5),
+                v: &deterministic_values(batch * groups * len * dv, 3, 0.5),
+                batch,
+                num_heads: heads,
+                num_kv_heads: groups,
+                q_seq: 1,
+                kv_seq: len,
+                head_size: d,
+                v_head_size: dv,
+            };
+            let cfg = SdpaConfig {
+                scale: ScaleMode::PostDot(0.125),
+                softcap: None,
+                causal: true,
+                past_seq: len - 1,
+                causal_fill: f32::MIN,
+            };
+            let reference = sdpa_f64_reference(&t, &cfg, &NoBias, &NoMask);
+            // Observe the real dispatch without timing assertions or global counters.
+            struct Local(std::thread::ThreadId);
+            impl AttnBias for Local {
+                fn at(&self, _: usize, _: usize, _: usize, _: usize) -> f32 {
+                    assert_eq!(self.0, std::thread::current().id());
+                    0.0
+                }
+            }
+            let local = Local(std::thread::current().id());
+            let bias: &dyn AttnBias = if len <= 129 { &local } else { &NoBias };
+            let mut y = vec![f32::NAN; batch * heads * dv];
+            sdpa_f32(&t, &cfg, bias, &NoMask, &mut y, None);
+            let mut packed = vec![std::mem::MaybeUninit::new(f32::NAN); y.len()];
+            assert!(try_sdpa_bshd(&t, &cfg, bias, &mut packed));
+            for ((got, packed), want) in y.into_iter().zip(packed).zip(reference) {
+                // SAFETY: each element started initialized, including untouched lanes.
+                let packed = unsafe { packed.assume_init() };
+                assert!((got - want).abs() < 1e-4, "BHSD at {len}: {got} vs {want}");
+                assert!(
+                    (packed - want).abs() < 1e-4,
+                    "BSHD at {len}: {packed} vs {want}"
+                );
+            }
+        }
     }
 
     /// Numerics parity: inline NEON decode path vs Accelerate and scalar
