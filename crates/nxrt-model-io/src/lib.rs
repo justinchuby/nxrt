@@ -43,6 +43,8 @@ pub mod decode_contract;
 mod input_artifacts;
 pub mod io_roles;
 pub mod model_assets;
+mod pack;
+pub use pack::pack_directory;
 mod package_writer;
 pub use package_writer::{
     ModelFormat, WeightExport, WorkflowPackage, write_external_graph, write_model_package,
