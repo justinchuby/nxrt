@@ -73,8 +73,9 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
       # Heavy jobs run unless this says `false`, so a crash here runs them
       # rather than skipping the required checks with this job.
@@ -261,8 +262,9 @@ jobs:
       NXRT_REQUIRE_SIMD_X86_TESTS: "1"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
       # Run 47464445670 exhausted even the runner diagnostic log filesystem.
       # Reclaim unused image SDKs before restoring/building the unchanged cohort.
@@ -285,7 +287,7 @@ jobs:
           target="$(rustc -Vv | sed -n 's/^host: //p')"
           echo "triple=$target" >> "$GITHUB_OUTPUT"
       - name: Cache cargo registry
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -294,15 +296,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-cargo-registry-
       - name: Cache fast cargo target
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target
           key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-fast-bounded-v3-rust-${{ steps.rust-toolchain.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install Python test dependencies
         run: python -m pip install --upgrade numpy onnxscript==0.7.2 pyyaml tokenizers==0.23.3
+      - name: Check workflow trust boundaries
+        run: python -I -m unittest discover -s .github/scripts -p test_build_security.py
       - name: Check weight-free ACE package and sampling
         run: |
           python -m unittest discover -s scripts -p test_prepare_ace_music_v1_flash.py
@@ -319,7 +323,7 @@ jobs:
         id: capi-tool
         run: echo "version=$(python3 scripts/generate_capi.py --tool-version)" >> "$GITHUB_OUTPUT"
       - name: Cache the pinned header generator
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cargo/bin/cbindgen
           key: cbindgen-${{ runner.os }}-${{ runner.arch }}-${{ steps.capi-tool.outputs.version }}
@@ -453,7 +457,7 @@ jobs:
       # of Cargo. The following offline tests never fetch tokenizer data.
       - name: Restore pinned tokenizer test fixtures
         id: tokenizer-fixtures
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.TOKENIZER_FIXTURE_DIR }}
           key: tokenizer-test-fixtures-${{ hashFiles('.github/scripts/tokenizer_test_fixtures.json') }}
@@ -462,7 +466,7 @@ jobs:
       # Keep verified downloads even when an unrelated check later fails.
       - name: Save verified tokenizer test fixtures
         if: steps.tokenizer-fixtures.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.TOKENIZER_FIXTURE_DIR }}
           key: ${{ steps.tokenizer-fixtures.outputs.cache-primary-key }}
@@ -508,9 +512,11 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "1"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
+          fetch-depth: 2
       # The Rust toolchain is pinned in rust-toolchain.toml so a runner image
       # rolling forward cannot turn `-D warnings` red with no commit to blame,
       # and so a contributor sees the same lints CI does. The cache key still
@@ -534,7 +540,7 @@ jobs:
           target="$(rustc -Vv | sed -n 's/^host: //p')"
           echo "triple=$target" >> "$GITHUB_OUTPUT"
       - name: Cache cargo artifacts
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/bin
@@ -667,7 +673,6 @@ jobs:
         run: |
           python3 -m unittest discover -s .github/scripts -p test_env_var_registry.py
           if [ -n "$ENV_REGISTRY_BASE" ]; then
-            git fetch --no-tags --depth=1 origin "$ENV_REGISTRY_BASE"
             python3 .github/scripts/verify_documented_env_vars.py --base "$ENV_REGISTRY_BASE"
           else
             python3 .github/scripts/verify_documented_env_vars.py
@@ -831,7 +836,7 @@ jobs:
       # Cargo/host-tool caches. Console excerpts alone omit unit occurrences.
       - name: Upload maintained-source lint failure evidence
         if: ${{ failure() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: maintained-lint-${{ github.job }}-${{ github.run_attempt }}
           if-no-files-found: warn
@@ -975,8 +980,9 @@ jobs:
       NXRT_REQUIRE_PLACEMENT_TESTS: ${{ matrix.require_placement }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
       - name: Install the pinned Rust toolchain
         id: rust-toolchain
@@ -993,7 +999,7 @@ jobs:
           target="$(rustc -Vv | sed -n 's/^host: //p')"
           echo "triple=$target" >> "$GITHUB_OUTPUT"
       - name: Cache cargo registry
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -1002,7 +1008,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-cargo-registry-
       - name: Cache coverage cargo target and tools
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/bin
@@ -1010,7 +1016,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-coverage-line-tables-v1-rust-${{ steps.rust-toolchain.outputs.version }}-cargo-tools-${{ env.CARGO_LLVM_COV_VERSION }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-coverage-line-tables-v1-rust-${{ steps.rust-toolchain.outputs.version }}-cargo-tools-${{ env.CARGO_LLVM_COV_VERSION }}-
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install Python test dependencies
@@ -1055,12 +1061,12 @@ jobs:
           cargo llvm-cov --locked --codecov --output-path codecov-offline.json $packages
       - name: Upload offline coverage to Codecov
         if: always()
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           files: codecov-offline.json
           flags: offline
           fail_ci_if_error: false
-          token: ${{ secrets.CODECOV_TOKEN }}
+          token: ${{ github.event_name != 'pull_request' && secrets.CODECOV_TOKEN || '' }}
 
   rust-windows-arm64:
     name: Rust (Windows ARM64)
@@ -1086,8 +1092,9 @@ jobs:
       NXRT_REQUIRE_PLACEMENT_TESTS: "1"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
       - name: Install the pinned Rust toolchain
         id: rust-toolchain
@@ -1104,7 +1111,7 @@ jobs:
           target="aarch64-pc-windows-msvc"
           echo "triple=$target" >> "$GITHUB_OUTPUT"
       - name: Cache cargo artifacts
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -1113,7 +1120,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-platform-test-rust-${{ steps.rust-toolchain.outputs.version }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-platform-test-rust-${{ steps.rust-toolchain.outputs.version }}-
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install Python test dependencies
@@ -1160,8 +1167,9 @@ jobs:
       RUSTFLAGS: "-D warnings"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
       - name: Install the pinned Rust toolchain
         id: rust-toolchain
@@ -1178,7 +1186,7 @@ jobs:
           target="$(rustc -Vv | sed -n 's/^host: //p')"
           echo "triple=$target" >> "$GITHUB_OUTPUT"
       - name: Cache cargo registry
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -1187,19 +1195,21 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-cargo-registry-
       - name: Cache conformance cargo target
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target
           key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-ep-conformance-rust-${{ steps.rust-toolchain.outputs.version }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-ep-conformance-rust-${{ steps.rust-toolchain.outputs.version }}-
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Check out onnx-tests conformance suite
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           repository: cbourjau/onnx-tests
+          ref: e1a55a40e7718b63d3d5fdd7cd2d973d17c499ca
           path: external/onnx-tests
       - name: Install conformance dependencies
         run: >-
@@ -1261,8 +1271,9 @@ jobs:
       NXRT_REQUIRE_ORT_TESTS: "1"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
       # The Rust toolchain is pinned in rust-toolchain.toml so a runner image
       # rolling forward cannot turn `-D warnings` red with no commit to blame,
@@ -1287,7 +1298,7 @@ jobs:
           target="$(rustc -Vv | sed -n 's/^host: //p')"
           echo "triple=$target" >> "$GITHUB_OUTPUT"
       - name: Cache cargo artifacts
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/bin
@@ -1386,12 +1397,12 @@ jobs:
           -p nxrt-ep-cpu-plugin --all-features
       - name: Upload CLI ORT coverage to Codecov
         if: always()
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           files: codecov-cli-ort.json
           flags: ${{ matrix.coverage_flag }}
           fail_ci_if_error: false
-          token: ${{ secrets.CODECOV_TOKEN }}
+          token: ${{ github.event_name != 'pull_request' && secrets.CODECOV_TOKEN || '' }}
       - name: Clippy nxrt-cli
         run: python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked -p nxrt-cli --all-targets -- -D warnings
       # The step above builds these crates with their *default* features, under
@@ -1434,8 +1445,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "1"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
       # The Rust toolchain is pinned in rust-toolchain.toml so a runner image
       # rolling forward cannot turn `-D warnings` red with no commit to blame,
@@ -1460,7 +1472,7 @@ jobs:
           target="$(rustc -Vv | sed -n 's/^host: //p')"
           echo "triple=$target" >> "$GITHUB_OUTPUT"
       - name: Cache cargo artifacts
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/bin
@@ -1595,7 +1607,7 @@ jobs:
       # Cargo/host-tool caches. Console excerpts alone omit unit occurrences.
       - name: Upload maintained-source lint failure evidence
         if: ${{ failure() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: maintained-lint-${{ github.job }}-${{ github.run_attempt }}
           if-no-files-found: warn
@@ -1629,8 +1641,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "1"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
       # The Rust toolchain is pinned in rust-toolchain.toml so a runner image
       # rolling forward cannot turn `-D warnings` red with no commit to blame,
@@ -1655,7 +1668,7 @@ jobs:
           target="$(rustc -Vv | sed -n 's/^host: //p')"
           echo "triple=$target" >> "$GITHUB_OUTPUT"
       - name: Cache cargo artifacts
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/bin

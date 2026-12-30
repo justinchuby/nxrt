@@ -68,6 +68,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
     ),
     "benchmark.yml": (
         "Kernel micro-benchmarks",
+        "Post benchmark report",
     ),
     "ci-full-label.yml": (
         "Start heavy CI",
@@ -94,6 +95,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "Drift iOS ARM64 (cross-build)",
         "Heavy CI gate",
     ),
+    "fusion-registry.yml": ("registry",),
     "fuzz.yml": (
         "IR pattern parser fuzz",
     ),
@@ -120,7 +122,9 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
     ),
     "publish.yml": (
         "Build nxrt (${{ matrix.name }})",
+        "Build nxrt sdist",
         "Build nxrt-server (${{ matrix.platform.name }})",
+        "Build nxrt-server sdist",
         "Publish nxrt CPU wheels to PyPI",
         "Publish nxrt sdist to PyPI",
         "Publish nxrt-server sdist to PyPI",
@@ -226,6 +230,7 @@ PR_TRIGGERED_WORKFLOWS: dict[str, dict[str | None, frozenset[str]]] = {
             {f"{_NOT_PULL_REQUEST} && !inputs.metal_boundaries_only"}
         ),
     },
+    "fusion-registry.yml": {},
     "fuzz.yml": {},
     "hostlock.yml": {},
     "miri.yml": {"Miri unsafe-crate soundness": frozenset({_HEAVY_GUARD})},
@@ -612,6 +617,8 @@ def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
             or dep.startswith("nxrt-ep-")
         ):
             return True
+        if dep == "nxrt-bench":
+            return True
         # The application loads GPU providers through the plugin ABI.
         # Permit direct kernel fixtures, but never linked production providers.
         if dep in {"nxrt-ep-amdgpu", "nxrt-ep-cuda", "nxrt-ep-drift", "nxrt-ep-mlx"}:
@@ -659,6 +666,39 @@ def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
     )
 
 
+def _optional_tool_edge(package: dict, dep: dict) -> bool:
+    """Allow only the documented workflow ABI and non-shipping ablation hooks."""
+    if dep.get("kind") is not None or not dep.get("optional") or dep.get("rename"):
+        return False
+    name = dep["name"]
+    features = package.get("features", {})
+    if package["name"] == "nxrt-capi" and name == "nxrt-engine":
+        gate = "workflow"
+        if f"dep:{name}" not in features.get(gate, []):
+            return False
+    elif package["name"] == "nxrt-bench" and package.get("publish") == [] and name in {
+        "nxrt-ep-amdgpu", "nxrt-ep-cuda", "nxrt-ep-drift",
+    }:
+        gate = "ablate-" + name.removeprefix("nxrt-ep-")
+        if f"{name}/fusion-ablation" not in features.get(gate, []):
+            return False
+    else:
+        return False
+
+    # Cargo's weak dep?/feature forwarding does not activate the dependency.
+    pending = ["default"]
+    seen = set()
+    while pending:
+        feature = pending.pop()
+        if feature in seen:
+            continue
+        seen.add(feature)
+        if feature in {gate, name, f"dep:{name}"} or feature.startswith(name + "/"):
+            return False
+        pending.extend(features.get(feature, []))
+    return True
+
+
 def extract_disallowed_layer_dep_edges(metadata: dict) -> set[tuple[str, str, str]]:
     """Extract canonical `(package, section, dep)` edges that cross an ownership boundary.
 
@@ -682,7 +722,7 @@ def extract_disallowed_layer_dep_edges(metadata: dict) -> set[tuple[str, str, st
         for dep in package.get("dependencies", []):
             dep_name = dep.get("name", "")
             section = kind_to_section.get(dep.get("kind"), str(dep.get("kind")))
-            if violates_layer_boundary(name, section, dep_name):
+            if violates_layer_boundary(name, section, dep_name) and not _optional_tool_edge(package, dep):
                 edges.add((name, section, dep_name))
             if name in {"nxrt-server", "nxrt-serving"} and section != "dev-dependencies":
                 for feature in dep.get("features", []):

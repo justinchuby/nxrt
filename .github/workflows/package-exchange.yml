@@ -18,7 +18,7 @@ jobs:
     outputs:
       digest: ${{ steps.package.outputs.exchange_sha256 }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Capture a synthetic stage and checkpoint a mixed workflow on x86-64
@@ -29,7 +29,7 @@ jobs:
           python3 scripts/conformance/package_exchange.py --cargo produce "$RUNNER_TEMP/exchange" \
             | tee "$RUNNER_TEMP/producer.log"
           grep -Ex 'exchange_sha256=[a-f0-9]{64}' "$RUNNER_TEMP/producer.log" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: native-exchange
           path: ${{ runner.temp }}/exchange/
@@ -41,10 +41,10 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: native-exchange
           path: ${{ runner.temp }}/exchange

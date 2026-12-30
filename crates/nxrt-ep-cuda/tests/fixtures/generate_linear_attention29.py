@@ -4,6 +4,7 @@ Requires NumPy and ONNX. Run from any directory; writes the sibling fixture.
 The pinned upstream source is Apache-2.0 (ONNX Project Contributors).
 """
 
+from hashlib import sha256
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -13,9 +14,19 @@ PIN = "622adf94d4e720142950aa8178f7357d52e63db0"
 BASE = f"https://raw.githubusercontent.com/onnx/onnx/{PIN}/onnx"
 
 
+DIGESTS = {
+    "reference/ops/op_linear_attention.py": "ba6678dd9b96b3638220f6ccc93255c62baa75340540d8dc829bf886ac5a5b91",
+    "backend/test/case/node/linear_attention.py": "8a2d59a1ea9136679a5469db53190d6fce67a94702eb6cb9256b5221ea555c9e",
+}
+
+
 def source(path):
-    with urlopen(f"{BASE}/{path}") as response:
-        return response.read().decode()
+    expected = DIGESTS[path]
+    with urlopen(f"{BASE}/{path}", timeout=30) as response:
+        data = response.read()
+    if sha256(data).hexdigest() != expected:
+        raise ValueError(f"Unexpected upstream source for {path} at {PIN}")
+    return data.decode()
 
 
 def generate():

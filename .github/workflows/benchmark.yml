@@ -41,7 +41,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 concurrency:
   group: benchmark-${{ inputs.pr_number }}
@@ -51,46 +50,36 @@ jobs:
   micro-benchmarks:
     name: Kernel micro-benchmarks
     runs-on: macos-latest
+    permissions:
+      contents: read
+      pull-requests: read
     env:
       CARGO_TERM_COLOR: always
 
     steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-          fetch-depth: 0
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: bench-v1
-
-      # ── Resolve the PR under test ─────────────────────────────────────
-      # workflow_dispatch checks out the default branch, not the PR, so the
-      # head sha and base ref have to be looked up and the head fetched.
-      - name: Resolve PR
-        id: pr
-        run: |
-          HEAD_SHA=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
-          BASE_REF=$(gh pr view "$PR" --json baseRefName --jq .baseRefName)
-          git fetch --no-tags origin "pull/$PR/head:pr-head" "$BASE_REF"
-          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
-          echo "base_ref=$BASE_REF" >> "$GITHUB_OUTPUT"
-          echo "PR #$PR head=$HEAD_SHA base=$BASE_REF"
+      - name: Validate PR number
         env:
           PR: ${{ inputs.pr_number }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: '[[ "$PR" =~ ^[1-9][0-9]*$ ]]'
 
-      # ── Benchmark the merge-base FIRST (eats cold-start) ──────────────
-      - name: Determine merge-base
-        id: merge-base
+      # Do not restore or save a default-branch build cache for PR code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: refs/pull/${{ inputs.pr_number }}/head
+          fetch-depth: 0
+
+      - name: Resolve immutable comparison commits
+        id: pr
+        env:
+          PR: ${{ inputs.pr_number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          BASE=$(git merge-base ${{ steps.pr.outputs.head_sha }} origin/${{ steps.pr.outputs.base_ref }})
-          echo "sha=$BASE" >> "$GITHUB_OUTPUT"
-          echo "Merge-base: $BASE"
-
-      - name: Checkout merge-base
-        run: git checkout ${{ steps.merge-base.outputs.sha }}
+          read -r head base < <(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.head.sha,.base.sha] | @tsv')
+          [[ "$head" =~ ^[0-9a-f]{40}$ && "$base" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$head" ]]
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          git checkout --detach "$(git merge-base "$head" "$base")"
 
       - name: Benchmark merge-base (ep-cpu kernels)
         run: |
@@ -107,7 +96,9 @@ jobs:
 
       # ── Benchmark the PR head SECOND (warm runner) ────────────────────
       - name: Checkout PR head
-        run: git checkout ${{ steps.pr.outputs.head_sha }}
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
+        run: git checkout --detach "$HEAD_SHA"
 
       - name: Benchmark PR head (ep-cpu kernels)
         run: cargo bench -p nxrt-ep-cpu --bench kernels -- --noplot
@@ -136,36 +127,49 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Generate comparison
+        env:
+          HOST_INFO: ${{ steps.host.outputs.info }}
         run: |
           python3 scripts/ci_bench_compare.py \
             --base-dir base-criterion \
             --pr-dir pr-criterion \
             --output benchmark-comment.md \
-            --host-info "${{ steps.host.outputs.info }}"
+            --host-info "$HOST_INFO"
 
-      - name: Find existing comment
-        id: find-comment
-        run: |
-          COMMENT_ID=$(gh api \
-            "repos/${{ github.repository }}/issues/${{ inputs.pr_number }}/comments" \
-            --paginate --jq '.[] | select(.body | startswith("## ")) | select(.body | contains("Benchmark")) | .id' \
-            | head -1)
-          echo "id=$COMMENT_ID" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: benchmark-report
+          path: benchmark-comment.md
+          if-no-files-found: error
+          retention-days: 1
+
+  comment:
+    name: Post benchmark report
+    needs: micro-benchmarks
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      # The report is untrusted data. Never check out the PR or execute its scripts here.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: benchmark-report
+          path: report
+      - name: Post or update this workflow's comment
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Post or update PR comment
+          PR: ${{ inputs.pr_number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          BODY=$(cat benchmark-comment.md)
-          if [ -n "${{ steps.find-comment.outputs.id }}" ]; then
-            gh api \
-              --method PATCH \
-              "repos/${{ github.repository }}/issues/comments/${{ steps.find-comment.outputs.id }}" \
-              -f body="$BODY"
-            echo "Updated existing comment ${{ steps.find-comment.outputs.id }}"
+          set -euo pipefail
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          file=report/benchmark-comment.md
+          [[ -f "$file" && ! -L "$file" && $(wc -c < "$file") -le 65000 ]]
+          marker='<!-- nxrt-kernel-benchmark -->'
+          { echo "$marker"; cat "$file"; } > "$RUNNER_TEMP/comment.md"
+          comments="repos/$GITHUB_REPOSITORY/issues/$PR/comments"
+          existing=$(gh api "$comments" --paginate --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- nxrt-kernel-benchmark -->"))) | .id')
+          if [[ "$existing" =~ ^[0-9]+$ ]]; then
+            gh api --silent --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F "body=@$RUNNER_TEMP/comment.md"
           else
-            gh pr comment "${{ inputs.pr_number }}" --body "$BODY"
-            echo "Posted new comment"
+            gh api --silent --method POST "$comments" -F "body=@$RUNNER_TEMP/comment.md"
           fi
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
