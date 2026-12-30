@@ -49,74 +49,21 @@ pub(super) struct Step {
 }
 pub(super) enum Operation {
     Reserved,
-    Kernel(Box<Kernel>),
+    Private(Box<Call>),
+    SampleLogits,
+    ProjectionSlices,
     Visibility,
     ConvPrefix((NodeId, NodeId, ValueId, i32)),
-    CausalConv(Option<Box<TokenMajorConv>>),
+    CausalConv,
     Recurrence(Box<Recurrence>),
-    Attention(
-        Box<crate::attention::AttentionSpec>,
-        Option<(ValueId, usize)>,
-    ),
+    Attention(Box<crate::attention::AttentionSpec>),
     View,
     Layout,
     Standard,
 }
-impl Operation {
-    fn kernel(k: Kernel) -> Self {
-        Self::Kernel(Box::new(k))
-    }
-}
-pub(super) enum Kernel {
-    Embedding(nxrt_ir::affine_projection::AffineEmbedding),
-    Affine(nxrt_ir::affine_projection::AffineProjection),
-    Writeback(Writeback),
-    StreamTail(crate::drift::stream_writeback::ProjectionTail),
-    RotaryRms(
-        (
-            crate::drift::rotary_layout::RotaryLayout,
-            crate::drift::rotary_layout::RotaryLayout,
-        ),
-    ),
-    QkvGate((Q8SplitGate, Q8KvPair, NodeId)),
-    SwiGluRouter((PackedSwiGluPair, [ProjectionPort; 2])),
-    Rotary(crate::drift::rotary_layout::RotaryLayout),
-    Router(RouterProjection),
-    RoutedExpert(RouterProjection, Option<(Q8ScalarGate, usize)>),
-    SharedDown((Q8ScalarGate, usize)),
-    Filter(ValueId),
-    PermutedGate(PermutedGate),
-    PairedProjection([ProjectionPort; 2]),
-    PackedRhs(
-        (
-            crate::drift::packed_rhs_matmul::Match,
-            Option<ValueId>,
-            Option<crate::drift::packed_rhs_matmul::MaskedScores>,
-        ),
-    ),
-    DirectMatMul(ValueId),
-    BiasedProjection(half_projection::Biased),
-    SplitGate(math29::split::Gate),
-    FlatPair(flat_swiglu::Pair),
-    SampleLogits,
-    ProjectionSlices,
-    NgramGate(crate::drift::prologue_fusion::FusedConditionedNgramGate),
-    ResidualRms(crate::drift::prologue_fusion::FusedResidualAddRms),
-    NgramHash(crate::drift::prologue_fusion::FusedNgramHash),
-    FlatNorm(FlatStreamRms),
-    SplitProjection(Q8SplitGate),
-    KvPair(Q8KvPair),
-    HalfPair(Q8HalfPair),
-    ScatterPair((NodeId, NodeId)),
-    TensorScatterPair((NodeId, NodeId)),
-    PackedSwiGlu(PackedSwiGluPair),
-    GatedProjection(Q8ScalarGate),
-    InputGate(Q8VectorInputGate),
-    GatedNorm(GatedRms),
-    Snake(snake::Snake),
-    L2Norm(ValueId),
-}
+use super::emission::private::{Call, Proof};
 pub(super) struct LoweringPlan<'g> {
+    pub(super) program: super::emission::private::Revision<'g>,
     pub(super) steps: Vec<Step>,
     pub(super) layout: Layout<'g>,
 }
@@ -388,10 +335,10 @@ pub(super) fn discover<'g>(
         #[cfg(feature = "fusion-ablation")]
         api,
     )?;
-    Ok(plan.freeze())
+    plan.freeze()
 }
 impl<'g> Discovery<'g> {
-    fn freeze(mut self) -> LoweringPlan<'g> {
+    fn freeze(mut self) -> Result<LoweringPlan<'g>> {
         self.layout.l2_sources = self
             .projection
             .l2_normalizations
@@ -399,22 +346,17 @@ impl<'g> Discovery<'g> {
             .copied()
             .collect();
         let positions = self.layout.selection.schedule();
-        let mut steps: Vec<_> = std::mem::take(&mut self.order)
-            .into_iter()
-            .map(|anchor| Step {
-                anchor,
-                op: Operation::Standard,
-            })
-            .collect();
+        let order = std::mem::take(&mut self.order);
+        let mut proposals: Vec<_> = order.iter().map(|_| None).collect();
         // Place winners directly by topological position. Never scan every
         // rule table for every node. Family order preserves the existing
         // preference among alternatives at one anchor.
         let mut schedule = Schedule {
             positions: &positions,
-            steps: &mut steps,
+            proposals: &mut proposals,
         };
-        schedule.place(&mut self.projection.affine.embeddings, Kernel::Embedding);
-        schedule.place(&mut self.projection.affine.products, Kernel::Affine);
+        schedule.place(&mut self.projection.affine.embeddings, Proof::Embedding);
+        schedule.place(&mut self.projection.affine.products, Proof::Affine);
         for id in self
             .state
             .fused_writeback_gates
@@ -429,76 +371,86 @@ impl<'g> Discovery<'g> {
             let wb_combined = self.state.wb_combined_block.remove(&id);
             schedule.install(
                 id,
-                Kernel::Writeback(Writeback {
+                Proof::Writeback(Writeback {
                     gate: wb_gate_fusion,
                     rms: wb_rms_fusion,
                     combined: wb_combined,
                 }),
             );
         }
-        schedule.place(&mut self.state.stream_tails, Kernel::StreamTail);
-        schedule.place(&mut self.gate.rotary_rms_pairs, Kernel::RotaryRms);
-        schedule.place(&mut self.quantized.q8_qkv_gates, Kernel::QkvGate);
-        schedule.place(&mut self.quantized.q8_swiglu_routers, Kernel::SwiGluRouter);
-        schedule.place(&mut self.gate.rotary_layouts, Kernel::Rotary);
-        schedule.place(&mut self.expert.routers, Kernel::Router);
+        schedule.place(&mut self.state.stream_tails, Proof::StreamTail);
+        schedule.place(&mut self.gate.rotary_rms_pairs, Proof::RotaryRms);
+        schedule.place(&mut self.quantized.q8_qkv_gates, Proof::QkvGate);
+        schedule.place(&mut self.quantized.q8_swiglu_routers, Proof::SwiGluRouter);
+        schedule.place(&mut self.gate.rotary_layouts, Proof::Rotary);
+        schedule.place(&mut self.expert.routers, Proof::Router);
         for (id, router) in self.expert.fused_router_grouped.drain() {
             let down = self.expert.fused_grouped_shared_downs.remove(&id);
-            schedule.install(id, Kernel::RoutedExpert(router, down));
+            schedule.install(id, Proof::RoutedExpert((router, down)));
         }
         schedule.place(
             &mut self.expert.fused_grouped_shared_downs,
-            Kernel::SharedDown,
+            Proof::SharedDown,
         );
-        schedule.place(&mut self.projection.direct_filters, Kernel::Filter);
-        schedule.place(&mut self.gate.permuted_gates, Kernel::PermutedGate);
-        schedule.place(
-            &mut self.projection.paired_matmuls,
-            Kernel::PairedProjection,
-        );
-        schedule.place(&mut self.projection.packed_rhs_matmuls, Kernel::PackedRhs);
-        schedule.place(&mut self.projection.direct_matmuls, Kernel::DirectMatMul);
+        schedule.place(&mut self.projection.direct_filters, Proof::Filter);
+        schedule.place(&mut self.gate.permuted_gates, Proof::PermutedGate);
+        schedule.place(&mut self.projection.paired_matmuls, Proof::PairedProjection);
+        schedule.place(&mut self.projection.packed_rhs_matmuls, Proof::PackedRhs);
+        schedule.place(&mut self.projection.direct_matmuls, Proof::DirectMatMul);
         schedule.place(
             &mut self.terminal.biased_projections,
-            Kernel::BiasedProjection,
+            Proof::BiasedProjection,
         );
-        schedule.place(&mut self.terminal.split_gates, Kernel::SplitGate);
-        schedule.place(&mut self.terminal.flat_pairs, Kernel::FlatPair);
-        schedule.place(&mut self.terminal.fused_ngram_gates, Kernel::NgramGate);
+        schedule.place(&mut self.terminal.split_gates, Proof::SplitGate);
+        schedule.place(&mut self.terminal.flat_pairs, Proof::FlatPair);
+        schedule.place(&mut self.terminal.fused_ngram_gates, Proof::NgramGate);
         schedule.place(
             &mut self.terminal.fused_residual_add_rms,
-            Kernel::ResidualRms,
+            Proof::ResidualRms,
         );
-        schedule.place(&mut self.terminal.fused_ngram_hashes, Kernel::NgramHash);
-        schedule.place(&mut self.terminal.flat_norms, Kernel::FlatNorm);
-        schedule.place(&mut self.quantized.q8_split_gates, Kernel::SplitProjection);
-        schedule.place(&mut self.quantized.q8_kv_pairs, Kernel::KvPair);
-        schedule.place(&mut self.quantized.q8_half_pairs, Kernel::HalfPair);
-        schedule.place(&mut self.terminal.scatter_pairs, Kernel::ScatterPair);
+        schedule.place(&mut self.terminal.fused_ngram_hashes, Proof::NgramHash);
+        schedule.place(&mut self.terminal.flat_norms, Proof::FlatNorm);
+        schedule.place(&mut self.quantized.q8_split_gates, Proof::SplitProjection);
+        schedule.place(&mut self.quantized.q8_kv_pairs, Proof::KvPair);
+        schedule.place(&mut self.quantized.q8_half_pairs, Proof::HalfPair);
+        schedule.place(&mut self.terminal.scatter_pairs, Proof::ScatterPair);
         schedule.place(
             &mut self.terminal.tensor_scatter_pairs,
-            Kernel::TensorScatterPair,
+            Proof::TensorScatterPair,
         );
-        schedule.place(&mut self.gate.packed_swiglu_pairs, Kernel::PackedSwiGlu);
-        schedule.place(&mut self.quantized.q8_gated_projs, Kernel::GatedProjection);
-        schedule.place(&mut self.quantized.q8_input_gated_projs, Kernel::InputGate);
-        schedule.place(&mut self.gate.gated_norms, Kernel::GatedNorm);
-        schedule.place(&mut self.projection.snakes, Kernel::Snake);
-        schedule.place(&mut self.projection.l2_normalizations, Kernel::L2Norm);
+        schedule.place(&mut self.gate.packed_swiglu_pairs, Proof::PackedSwiGlu);
+        schedule.place(&mut self.quantized.q8_gated_projs, Proof::GatedProjection);
+        schedule.place(&mut self.quantized.q8_input_gated_projs, Proof::InputGate);
+        schedule.place(&mut self.gate.gated_norms, Proof::GatedNorm);
+        schedule.place(&mut self.projection.snakes, Proof::Snake);
+        schedule.place(&mut self.projection.l2_normalizations, Proof::L2Norm);
 
-        for step in &mut steps {
-            let id = step.anchor;
-            if self.projection.affine.skip.contains(&id) || self.layout.skipped_views.contains(&id)
-            {
-                step.op = Operation::Reserved;
-            } else if matches!(step.op, Operation::Standard) {
-                step.op = self.classify(id);
-            }
-        }
-        LoweringPlan {
+        let mut steps: Vec<_> = order
+            .into_iter()
+            .zip(proposals)
+            .map(|(anchor, proposal)| {
+                let op = if self.projection.affine.skip.contains(&anchor)
+                    || self.layout.skipped_views.contains(&anchor)
+                {
+                    Operation::Reserved
+                } else if let Some(proof) = proposal {
+                    Operation::Private(proof.lower(anchor))
+                } else {
+                    self.classify(anchor)
+                };
+                Step { anchor, op }
+            })
+            .collect();
+        let program = super::emission::private::materialize(
+            self.layout.graph,
+            &self.layout.selection,
+            &mut steps,
+        )?;
+        Ok(LoweringPlan {
+            program,
             steps,
             layout: self.layout,
-        }
+        })
     }
 
     fn classify(&mut self, id: NodeId) -> Operation {
@@ -512,10 +464,10 @@ impl<'g> Discovery<'g> {
             return Operation::Reserved;
         }
         if crate::sample_logits::matches(node) {
-            return Operation::kernel(Kernel::SampleLogits);
+            return Operation::SampleLogits;
         }
         if is_drift_op(node, crate::drift::stream_writeback::PROJECTION_SLICES_OP) {
-            return Operation::kernel(Kernel::ProjectionSlices);
+            return Operation::ProjectionSlices;
         }
         if let Some(prefix) = conv_input_prefix(graph, node) {
             return Operation::ConvPrefix(prefix);
@@ -523,25 +475,38 @@ impl<'g> Discovery<'g> {
         let opset = graph.effective_opset(node).unwrap_or(0);
         if node.overload.is_empty() && !node.has_runtime_artifact() {
             if crate::causal_conv::matches(node, opset) {
-                return Operation::CausalConv(
-                    self.sequence.token_major_convs.remove(&id).map(Box::new),
-                );
+                return match self.sequence.token_major_convs.remove(&id) {
+                    Some(token) => Operation::Private(Proof::TokenMajorConv(token).lower(id)),
+                    None => Operation::CausalConv,
+                };
             }
             if crate::linear_attention::matches(node, opset) {
-                return Operation::Recurrence(Box::new(Recurrence {
+                let payload = Recurrence {
                     fused_conv_la: self.sequence.fused_conv_la.remove(&id),
                     paired_recurrent_l2: self.sequence.paired_recurrent_l2.remove(&id),
                     fused_recurrent_gates: self.sequence.fused_recurrent_gates.remove(&id),
                     la_valid_tokens: self.sequence.la_valid_tokens.remove(&id),
                     fused_la_gated_rms: self.sequence.fused_la_gated_rms.remove(&id),
-                }));
+                };
+                return if payload.fused_conv_la.is_some()
+                    || payload.paired_recurrent_l2.is_some()
+                    || payload.fused_recurrent_gates.is_some()
+                    || payload.la_valid_tokens.is_some()
+                    || payload.fused_la_gated_rms.is_some()
+                {
+                    Operation::Private(Proof::LinearAttention(payload).lower(id))
+                } else {
+                    Operation::Recurrence(Box::new(payload))
+                };
             }
         }
         if let Some(spec) = crate::attention::AttentionSpec::parse(node, opset) {
-            return Operation::Attention(
-                Box::new(spec),
-                self.terminal.sparse_attention_indices.remove(&id),
-            );
+            return match self.terminal.sparse_attention_indices.remove(&id) {
+                Some(sparse) => {
+                    Operation::Private(Proof::SparseAttention((spec, sparse)).lower(id))
+                }
+                None => Operation::Attention(Box::new(spec)),
+            };
         }
         if (node.is_default_domain() && matches!(node.op_type.as_str(), "Transpose" | "Expand"))
             || node
@@ -566,18 +531,15 @@ impl<'g> Discovery<'g> {
 
 struct Schedule<'a> {
     positions: &'a HashMap<NodeId, usize>,
-    steps: &'a mut [Step],
+    proposals: &'a mut [Option<Box<Proof>>],
 }
 impl Schedule<'_> {
-    fn install(&mut self, id: NodeId, kernel: Kernel) {
-        let step = &mut self.steps[self.positions[&id]];
-        if matches!(step.op, Operation::Standard) {
-            step.op = Operation::kernel(kernel);
-        }
+    fn install(&mut self, id: NodeId, proof: Proof) {
+        self.proposals[self.positions[&id]].get_or_insert_with(|| Box::new(proof));
     }
-    fn place<T>(&mut self, table: &mut HashMap<NodeId, T>, to_kernel: fn(T) -> Kernel) {
+    fn place<T>(&mut self, table: &mut HashMap<NodeId, T>, proposal: fn(T) -> Proof) {
         for (id, choice) in table.drain() {
-            self.install(id, to_kernel(choice));
+            self.install(id, proposal(choice));
         }
     }
 }
@@ -591,22 +553,23 @@ mod tests {
         // Sparse node numbers and reverse discovery order must not change dispatch order.
         let ids = [NodeId(91), NodeId(2), NodeId(34)];
         let positions = HashMap::from([(ids[0], 0), (ids[1], 1), (ids[2], 2)]);
-        let mut steps = ids.map(|anchor| Step {
-            anchor,
-            op: Operation::Standard,
-        });
+        let mut proposals = ids.map(|_| None);
         let mut schedule = Schedule {
             positions: &positions,
-            steps: &mut steps,
+            proposals: &mut proposals,
         };
-        schedule.install(ids[2], Kernel::SampleLogits);
+        schedule.install(ids[2], Proof::L2Norm(ValueId(5)));
         let mut candidates = HashMap::from([(ids[0], ValueId(9)), (ids[2], ValueId(7))]);
-        schedule.place(&mut candidates, Kernel::DirectMatMul);
+        schedule.place(&mut candidates, Proof::DirectMatMul);
         assert!(candidates.is_empty());
-        assert!(
-            matches!(&steps[0].op,Operation::Kernel(k) if matches!(**k, Kernel::DirectMatMul(ValueId(9))))
-        );
-        assert!(matches!(steps[1].op, Operation::Standard));
-        assert!(matches!(&steps[2].op,Operation::Kernel(k) if matches!(**k, Kernel::SampleLogits)));
+        assert!(matches!(
+            proposals[0].as_deref(),
+            Some(Proof::DirectMatMul(ValueId(9)))
+        ));
+        assert!(proposals[1].is_none());
+        assert!(matches!(
+            proposals[2].as_deref(),
+            Some(Proof::L2Norm(ValueId(5)))
+        ));
     }
 }

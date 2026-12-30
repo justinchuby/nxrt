@@ -26,3 +26,9 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 Keep generic matching, use and capture analysis, boundary proofs and graph
 mutation here. Put reusable ONNX fusion patterns and their rewrite decisions in
 `nxrt-optimizer`. Keep rule catalogs and observers outside the IR.
+
+## Typed lowering
+
+Keep typed views in `operator` independent of the provider catalog. Define
+concrete schemas in the owning crate. Body ports are positional and body IDs
+are local. Keep layout facts portable and check block size arithmetic.

@@ -161,6 +161,10 @@ impl Emitter<'_, '_> {
                 outputs
             )
         });
+        if parts.is_some() {
+            self.revision
+                .upgrade(&self.plan.selection, id, private::Kind::ConvChannelParts)?;
+        }
         let part_layouts = parts.zip(part_views).map(|((_, slots), views)| {
             std::array::from_fn(|i| views[i].map_or([1, slots[i].2], |(_, _, layout)| layout))
         });

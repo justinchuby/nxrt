@@ -21,6 +21,8 @@ impl Emitter<'_, '_> {
             )
         {
             self.scratch.conv_prefixes.insert(conv, backing);
+            self.revision
+                .upgrade(&self.plan.selection, conv, private::Kind::ConvInputPrefix)?;
 
             return Ok(());
         }

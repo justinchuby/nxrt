@@ -110,6 +110,43 @@ pub fn exposed_values(graph: &Graph) -> HashSet<ValueId> {
     )
 }
 
+/// Check a live edge without building a schedule. Use a boundary snapshot
+/// instead for repeated probes over graphs with lexical captures.
+pub fn observable(graph: &Graph, value: ValueId) -> bool {
+    graph.value(value).is_graph_output()
+        || (!graph.subgraphs().is_empty()
+            && graph
+                .captured_inputs_by_node()
+                .values()
+                .any(|values| values.contains(&value)))
+}
+
+/// One reader may consume the same value at several slots. Use this only
+/// when replacing that entire reader, never when redirecting one input.
+pub fn private_reader(graph: &Graph, value: ValueId) -> Option<NodeId> {
+    let [reader] = graph.consumers(value)[..] else {
+        return None;
+    };
+    (!observable(graph, value)).then_some(reader)
+}
+
+/// Exactly one ordinary input slot, with no external observer.
+pub fn private_use(graph: &Graph, value: ValueId) -> Option<(NodeId, u32)> {
+    if graph.num_uses(value) != 1 || observable(graph, value) {
+        return None;
+    }
+    graph.uses(value).first().copied()
+}
+
+/// Ordered boundary of a contraction on the borrowed graph. Reconstruction
+/// dependencies are read in place of their bypassed result. A reconstructed
+/// producer can remain live elsewhere and is never implicitly reserved.
+pub struct Region {
+    pub body: Vec<NodeId>,
+    pub inputs: Vec<ValueId>,
+    pub outputs: Vec<ValueId>,
+}
+
 /// Reservations for a single immutable graph in caller-supplied topological order.
 pub struct Selection<'a> {
     graph: &'a Graph,
@@ -159,6 +196,86 @@ impl<'a> Selection<'a> {
     /// ordinary dataflow users on this graph revision.
     pub fn exposed(&self, value: ValueId) -> bool {
         self.exposed.contains(&value)
+    }
+
+    /// Freeze the actual ownership decision. Include singleton anchors for
+    /// implementations that only change representation. Source order gives
+    /// stable ports even for compound matches assembled from hash tables.
+    pub fn region(&self, anchor: NodeId) -> Region {
+        let region = self.regions.get(&anchor);
+        let mut body = vec![anchor];
+        if let Some(r) = region {
+            body.extend(&r.consumed);
+            body.sort_unstable_by_key(|id| self.positions[id]);
+            body.dedup();
+        }
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        for &id in &body {
+            let node = self.graph.node(id);
+            let mut add_input = |value| {
+                if !self
+                    .graph
+                    .value(value)
+                    .producer()
+                    .is_some_and(|p| body.contains(&p))
+                    && !inputs.contains(&value)
+                {
+                    inputs.push(value);
+                }
+            };
+            for v in node.input_values() {
+                if let Some(p) = self.graph.value(v).producer()
+                    && region.is_some_and(|r| r.bypassed.contains(&(id, p)))
+                {
+                    self.graph.node(p).input_values().for_each(&mut add_input);
+                } else {
+                    add_input(v);
+                }
+            }
+            for v in node.output_values() {
+                if (id == anchor || region.is_some_and(|r| r.published.contains(&v)))
+                    && (self.exposed(v)
+                        || self
+                            .graph
+                            .consumers(v)
+                            .iter()
+                            .any(|reader| !body.contains(reader)))
+                {
+                    outputs.push(v);
+                }
+            }
+        }
+        Region {
+            body,
+            inputs,
+            outputs,
+        }
+    }
+
+    /// Capture the computation, including reconstructed dependencies, in
+    /// an independent arena. Only consumed nodes leave the parent graph.
+    pub fn replacement<K: nxrt_ir::operator::BodyKind>(
+        &self,
+        anchor: NodeId,
+        kind: K,
+    ) -> nxrt_ir::Result<nxrt_ir::graph_rewrite::ClosedReplacement> {
+        let region = self.region(anchor);
+        let mut definition = region.body.clone();
+        if let Some(r) = self.regions.get(&anchor) {
+            for &(_, producer) in &r.bypassed {
+                if !definition.contains(&producer) {
+                    definition.push(producer);
+                }
+            }
+        }
+        let body = self
+            .graph
+            .function_body(&definition, &region.inputs, &region.outputs)?;
+        Ok(nxrt_ir::graph_rewrite::ClosedReplacement {
+            source_nodes: region.body,
+            replacement: nxrt_ir::operator::body_node(kind, region.inputs, region.outputs, body),
+        })
     }
 
     // A redirected value must be private to its one ordinary consumer.
@@ -358,6 +475,18 @@ mod tests {
     use super::*;
     use nxrt_ir::{DataType, Node, static_shape};
     #[test]
+    fn repeated_slots_have_one_reader_but_no_exclusive_edge() {
+        let mut g = Graph::new();
+        let [x, y] = std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([1])));
+        g.add_input(x);
+        let add = g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+        assert_eq!(private_reader(&g, x), Some(add));
+        assert!(private_use(&g, x).is_none());
+        g.add_output(x);
+        assert!(private_reader(&g, x).is_none());
+    }
+
+    #[test]
     fn deferred_chain_preserves_slot_order_visibility_and_partition() {
         let mut chain = ChainSelection::new(4, 1);
         assert!(!chain.extend(4, 0, &[(4, 1)], || false));
@@ -429,5 +558,9 @@ mod tests {
         assert!(plan.upgrade(compound(), &mut skipped, || true));
         assert_eq!(skipped, HashSet::from([first, reader]));
         assert_eq!(plan.owner[&first], last);
+        let region = plan.region(last);
+        assert_eq!(region.body, [first, reader, last]);
+        assert_eq!(region.inputs, [x]);
+        assert_eq!(region.outputs, [a, b, c]);
     }
 }

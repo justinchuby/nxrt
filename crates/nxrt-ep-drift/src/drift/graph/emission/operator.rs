@@ -538,6 +538,8 @@ impl Emitter<'_, '_> {
                 Some((resize, &mut fused)),
             )?;
             if fused {
+                self.revision
+                    .upgrade(&self.plan.selection, id, private::Kind::ResizeConv)?;
                 committed!(DriftResizeConv, api);
             }
             value
@@ -568,6 +570,8 @@ impl Emitter<'_, '_> {
                 },
             )?;
             if let Some(activation) = fused {
+                self.revision
+                    .upgrade(&self.plan.selection, id, private::Kind::GroupSwish)?;
                 destination = activation.output;
             }
             result

@@ -914,10 +914,12 @@ impl OptimizationPass for CudaRsqrtFusion {
                     return Ok(None);
                 }
                 let recip = graph.node(recip_id);
-                Ok((!graph.outputs().contains(&sqrt_output)
-                    && graph.consumers(sqrt_output) == [recip_id]
-                    && recip.attr(CUDA_RSQRT_ATTR).is_none())
-                .then_some((sqrt_id, recip_id, x)))
+                Ok(
+                    (nxrt_optimizer::selection::private_reader(graph, sqrt_output)
+                        == Some(recip_id)
+                        && recip.attr(CUDA_RSQRT_ATTR).is_none())
+                    .then_some((sqrt_id, recip_id, x)),
+                )
             },
             |graph, (sqrt_id, recip_id, x)| {
                 let recip = graph.node(recip_id);
@@ -1064,11 +1066,11 @@ impl OptimizationPass for CudaL2NormalizeFusion {
                 ) {
                     return Ok(None);
                 }
-                if graph.value(nrm).is_graph_output() || graph.consumers(nrm).len() != 1 {
+                if nxrt_optimizer::selection::private_reader(graph, nrm).is_none() {
                     return Ok(None);
                 }
                 let rss = graph.node(rss_id);
-                if graph.value(sq).is_graph_output() || graph.consumers(sq).len() != 1 {
+                if nxrt_optimizer::selection::private_reader(graph, sq).is_none() {
                     return Ok(None);
                 }
                 let Some(axis) = Self::reduce_axis(graph, rss) else {
@@ -1166,9 +1168,10 @@ impl CudaL2NormalizeFusion {
                 } else {
                     None
                 };
-                if private.iter().any(|&value| {
-                    graph.value(value).is_graph_output() || graph.consumers(value).len() != 1
-                }) {
+                if private
+                    .iter()
+                    .any(|&value| nxrt_optimizer::selection::private_reader(graph, value).is_none())
+                {
                     return Ok(None);
                 }
                 let Some(axis) = Self::reduce_axis(graph, graph.node(removed[1])) else {
@@ -1332,7 +1335,7 @@ impl CudaLinearAttentionGatingFusion {
         la_id: NodeId,
         io_dtype: DataType,
     ) -> OptimizerResult<Option<BetaSigmoidFold>> {
-        if graph.outputs().contains(&beta) || graph.consumers(beta) != [la_id] {
+        if nxrt_optimizer::selection::private_reader(graph, beta) != Some(la_id) {
             return Ok(None);
         }
         let Some(sigmoid_id) = graph.value(beta).producer() else {
@@ -2758,9 +2761,7 @@ impl CudaMatMulNBitsBiasFusion {
 
         // The GEMV output must feed only this Add and must not escape as a
         // graph output (folding would otherwise drop an observable value).
-        if graph.consumers(matmul_out).len() != 1 || graph.value(matmul_out).is_graph_output() {
-            return None;
-        }
+        nxrt_optimizer::selection::private_reader(graph, matmul_out)?;
 
         let matmul = graph.node(matmul_id);
         // The folded bias is an output-side epilogue — the kernel reproduces
@@ -3641,8 +3642,7 @@ impl OptimizationPass for CudaSwiGluFusion {
                 let silu = graph.node(silu_id);
                 let mul = graph.node(mul_id);
                 if !Self::is_silu(silu)
-                    || graph.outputs().contains(&silu_output)
-                    || graph.consumers(silu_output) != [mul_id]
+                    || nxrt_optimizer::selection::private_reader(graph, silu_output) != Some(mul_id)
                     || !mul.attributes.is_empty()
                 {
                     return Ok(None);

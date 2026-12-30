@@ -92,6 +92,7 @@ mod node;
 pub mod onnax;
 mod onnax_attention_pullback;
 pub mod onnx;
+pub mod operator;
 pub mod opset26;
 pub mod packed_arithmetic;
 pub mod packed_integer;
@@ -164,8 +165,9 @@ pub use error::{GraphError, IrError, Result};
 pub use graph::{Graph, GraphAttribute, ModelFunction, ModelFunctionKey, function_has_local_calls};
 pub use graph_view::{ConsumerUse, FrozenGraph, GraphView, GraphViewCache, NodeIndex, ValueIndex};
 pub use layout::{
-    ContiguousStridePlan, MemoryFormat, TensorLayout, ViewElementRange, ViewElementRangeError,
-    broadcast_shapes, compute_contiguous_strides, is_contiguous, is_dense,
+    BlockLayout, ContiguousStridePlan, LayoutConstraint, MemoryFormat, TensorLayout,
+    ViewElementRange, ViewElementRangeError, broadcast_shapes, compute_contiguous_strides,
+    is_contiguous, is_dense,
 };
 pub use node::{
     Attribute, EP_CONTEXT_DOMAIN, EP_CONTEXT_OP, Node, NodeId, NodeMut, RUNTIME_DOMAIN,

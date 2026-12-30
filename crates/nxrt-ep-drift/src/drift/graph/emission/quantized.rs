@@ -38,8 +38,6 @@ impl Emitter<'_, '_> {
 
     pub(super) fn kv_pair(&mut self, id: NodeId, kv: Q8KvPair) -> Result<()> {
         let graph = self.plan.graph;
-        #[cfg(feature = "fusion-ablation")]
-        let api = self.api;
         let input_shape = logical_shape(graph, kv.activation)?;
         let activation = bind_value(
             graph,
@@ -61,21 +59,7 @@ impl Emitter<'_, '_> {
         )?;
         let out_a_shape = tensor(graph, kv.out_a)?.shape();
         let out_b_shape = tensor(graph, kv.out_b)?.shape();
-        let ([a, b], biases) = bind_packed_bias(
-            |add, result, skipped| {
-                self.plan.selection.upgrade(
-                    selection::Candidate::new(id, [add]).publish([result]),
-                    skipped,
-                    || dispatch!(DriftPackedBias, api),
-                )
-            },
-            graph,
-            &self.plan.matcher,
-            &mut self.builder,
-            &mut self.plan.skipped_views,
-            &mut self.inputs.values,
-            [kv.out_a, kv.out_b],
-        )?;
+        let ([a, b], biases) = self.packed_bias(id, [kv.out_a, kv.out_b])?;
         let (va, vb) = crate::packed_matmul::emit_graph_q8_kv_pair(
             &mut self.builder,
             graph.node(kv.proj_a),
@@ -95,8 +79,6 @@ impl Emitter<'_, '_> {
 
     pub(super) fn half_pair(&mut self, id: NodeId, qh: Q8HalfPair) -> Result<()> {
         let graph = self.plan.graph;
-        #[cfg(feature = "fusion-ablation")]
-        let api = self.api;
         let input_shape = logical_shape(graph, qh.activation)?;
         let activation = bind_value(
             graph,
@@ -118,21 +100,7 @@ impl Emitter<'_, '_> {
         )?;
         let out_q8_shape = tensor(graph, qh.out_q8)?.shape();
         let out_half_shape = tensor(graph, qh.out_half)?.shape();
-        let ([a, b], biases) = bind_packed_bias(
-            |add, result, skipped| {
-                self.plan.selection.upgrade(
-                    selection::Candidate::new(id, [add]).publish([result]),
-                    skipped,
-                    || dispatch!(DriftPackedBias, api),
-                )
-            },
-            graph,
-            &self.plan.matcher,
-            &mut self.builder,
-            &mut self.plan.skipped_views,
-            &mut self.inputs.values,
-            [qh.out_q8, qh.out_half],
-        )?;
+        let ([a, b], biases) = self.packed_bias(id, [qh.out_q8, qh.out_half])?;
         let (vq, vh) = crate::packed_matmul::emit_graph_q8_half_pair(
             &mut self.builder,
             graph.node(qh.q8_proj),

@@ -92,14 +92,10 @@ struct Pattern {
 }
 
 fn next(g: &Graph, v: ValueId) -> Option<(&Node, ValueId)> {
-    let [id] = g.consumers(v)[..] else {
-        return None;
-    };
+    let (id, _) = nxrt_optimizer::selection::private_use(g, v)?;
     let n = g.node(id);
     let [Some(y)] = n.outputs() else { return None };
-    (g.num_uses(v) == 1
-        && !g.outputs().contains(&v)
-        && n.is_default_domain()
+    (n.is_default_domain()
         && n.overload.is_empty()
         && !n.has_runtime_artifact()
         && n.inputs().first() == Some(&Some(v))

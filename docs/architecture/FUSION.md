@@ -208,8 +208,9 @@ in order and resolves remaining choices requiring concrete tensors.
 Each discovery family owns temporary typed candidates. The schedule uses the
 shared topological positions to place the winning payloads directly into a
 vector. An ordinary node needs no kernel payload. Compound projections carry
-their participants together. A step borrows its original ports by anchor and
-carries redirected ports in the typed payload. Layout maps describe physical
+their participants together. A private step refers to a real operator in the
+derived revision. A compiler-local proof retains the source anchor and
+physical binding choices only for this compilation. Layout maps describe physical
 values and retained inputs. The emitter sees no family candidate tables.
 A late contraction rechecks ownership and can suppress a later step.
 A declined specialization keeps its smaller route. An emission error aborts
@@ -388,3 +389,67 @@ Set NXRT_ML_DRIFT_BACKEND_LIBRARY to the trusted Metal backend for the
 last command. A pure Swish partition exercises the standard activation
 rewrite and the inactive regional control. A mixed boundary fixture in
 regional.rs verifies capture of the Add and Relu range on a real GPU.
+
+## Private operators and kernel selection
+
+### Migration plan
+
+1. Share exclusive slot, visibility and region boundary proofs in
+   `nxrt-optimizer::selection`. Use the smallest applicable proof for each
+   provider. Preserve provider-specific numerical and placement constraints.
+2. Keep the source revision immutable. Lower accepted Drift regions to
+   opset 1 nodes in `pkg.nxrt._private.drift` during planning or a binding-time upgrade. Keep typed
+   implementation details local. Expose external inputs and published results,
+   including secondary state outputs. Retain source operations on decline.
+3. Resolve revisions before choosing among implementations. Keep a provider's
+   registration order deterministic. A rejected capability may fall through
+   to the next implementation. A construction or execution error is final.
+4. Test duplicate readers, nested captures, observable results, overlapping
+   regions, unsupported revisions and alternative kernels. Compare release
+   plans and output bytes against 3d88c522b. Use the default tq queue for
+   interleaved timing. Require active and inactive ablation controls and
+   isolate tracing from timing. Report unsupported hardware separately.
+
+### Typed lowering roadmap
+
+- P0. Define a checked operator view and a portable layout contract in
+  `nxrt-ir`. Keep the wire representation in ordinary nodes and graph
+  attributes. Preserve absent interior slots and default attributes.
+- P1. Bind analysis to the borrowed revision. Let Selection return a closed
+  replacement with explicit ports and an independently numbered definition.
+  Consume the analysis before mutation and reanalyse after a rewrite.
+- P2. Couple each registration to its decoded operator type. Check layout
+  admission before selecting an implementation.
+- P3. Give every semantic Drift contraction a private schema or an explicit
+  ONNX body. A graph-local source ID cannot define semantics. Reopen a private
+  program without the producing match cache, validate it and lower again.
+- P4. Apply these contracts to first-party providers. Keep physical tiling,
+  runtime ownership, eligibility and cost policy local.
+- P5. Exercise malformed declarations, graph mutation, round trips, execution
+  parity, isolated ablation and paired release performance before landing.
+
+### Implementing a contraction
+
+Use [typed views](../../crates/nxrt-ir/src/operator.rs) for fixed signatures
+such as Drift's transposed product. For variable regions, use
+`Selection::replacement` to build positional inputs, observable outputs and a
+flat ONNX GRAPH attribute named `body`. Weights cross the boundary as inputs.
+A bypassed producer is reconstructed in the body and can still have external
+readers. Interior omitted slots stay in the body. An indexed graph attribute
+takes precedence over a load-time inline copy.
+
+[Drift's catalog](../../crates/nxrt-ep-drift/src/drift/graph/emission/private.rs)
+contracts disjoint winners in one pass. A packed bias or convolution upgrade
+rebuilds its definition from the original revision. Reopening expands the
+definition and repeats discovery, so a different device or disabled fusion
+can choose a different implementation. A private name alone never authorizes
+a fast path. Physical views, scheduling and scratch lifetimes stay local.
+
+Use [layout analysis](../../crates/nxrt-optimizer/src/layout.rs) to test
+alternatives while borrowing the graph. Drop it before rewriting. Offers
+are possibilities and do not imply alias rights. Check capacity and device
+addresses at binding. [Kernel registration](../../crates/nxrt-ep-api/src/registry.rs)
+supports static slices and dynamic tables. For example, a typed family decodes
+the call once and tests each implementation against its device context.
+A provider with a descriptor stream can use the same ordered probes after
+its own decoding. Count work only after successful emission.

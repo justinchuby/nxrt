@@ -23,3 +23,9 @@ Declare private rules locally and expose them only in diagnostic builds. Reuse
 shared recognition for standard activations and gated products. Keep HIP
 layout, cache, replay and kernel admission local. Distinguish provider
 selections from opaque vendor compiler decisions.
+
+## Typed lowering
+
+Use optimizer selection for private recurrent edges. Check layout
+constraints on the current graph and recheck physical bindings on replay.
+Use ordered admission for pointwise fast paths.

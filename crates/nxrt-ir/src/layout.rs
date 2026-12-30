@@ -285,6 +285,95 @@ pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Result<Vec<usize>, IrError>
     Ok(result)
 }
 
+/// Constraints on a logical value's possible representations. Alignment
+/// here describes a plan. Physical bindings must separately check pointers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayoutConstraint {
+    Contiguous,
+    UnitStride(usize),
+    Aligned(std::num::NonZeroUsize),
+    Blocked(std::num::NonZeroUsize),
+}
+
+impl LayoutConstraint {
+    pub fn accepts(self, layout: &TensorLayout, shape: &[crate::Dim]) -> bool {
+        if layout
+            .strides
+            .as_ref()
+            .is_some_and(|s| s.len() != shape.len())
+        {
+            return false;
+        }
+        match self {
+            Self::Contiguous => {
+                layout.strides.is_none()
+                    || crate::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
+            }
+            Self::UnitStride(axis) => {
+                axis < shape.len()
+                    && match &layout.strides {
+                        Some(strides) => strides[axis] == 1,
+                        None => shape[axis + 1..]
+                            .iter()
+                            .all(|d| matches!(d, crate::Dim::Static(1))),
+                    }
+            }
+            Self::Aligned(bytes) => {
+                layout.alignment != 0 && layout.alignment.is_multiple_of(bytes.get())
+            }
+            Self::Blocked(width) => layout.format == MemoryFormat::Blocked(width.get()),
+        }
+    }
+}
+
+/// Physical block extent independent of a provider's codec. No implicit
+/// padding. Consumers must explicitly choose a padded shape if required.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockLayout {
+    pub axis: usize,
+    pub elements: std::num::NonZeroUsize,
+    pub bytes: std::num::NonZeroUsize,
+}
+
+impl BlockLayout {
+    pub fn storage_bytes(self, shape: &[usize]) -> Option<usize> {
+        if !shape.get(self.axis)?.is_multiple_of(self.elements.get()) {
+            return None;
+        }
+        if shape.contains(&0) {
+            return Some(0);
+        }
+        shape
+            .iter()
+            .enumerate()
+            .try_fold(self.bytes.get(), |total, (axis, &size)| {
+                total.checked_mul(if axis == self.axis {
+                    size / self.elements
+                } else {
+                    size
+                })
+            })
+    }
+}
+
+#[test]
+fn physical_blocks_and_stride_contracts() {
+    use std::num::NonZeroUsize as Width;
+    let b = BlockLayout {
+        axis: 1,
+        elements: Width::new(32).unwrap(),
+        bytes: Width::new(18).unwrap(),
+    };
+    assert_eq!(b.storage_bytes(&[2, 64]), Some(72));
+    assert_eq!(b.storage_bytes(&[2, 63]), None);
+    assert_eq!(b.storage_bytes(&[usize::MAX, 64]), None);
+    let shape = crate::static_shape([2, 4]);
+    let view = TensorLayout::strided(vec![1, 2]);
+    assert!(LayoutConstraint::UnitStride(0).accepts(&view, &shape));
+    assert!(!LayoutConstraint::Contiguous.accepts(&view, &shape));
+    assert!(!LayoutConstraint::UnitStride(2).accepts(&view, &shape));
+}
+
 /// Memory-format hint used to pick vectorized kernels.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum MemoryFormat {

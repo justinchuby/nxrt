@@ -325,7 +325,8 @@ fn compile_graph(
     let api = &stage;
     #[cfg(not(feature = "fusion-ablation"))]
     let api = device.api();
-    let prepared = prepare::prepare(api, &device_info, subgroup, graph)?;
+    let expanded = emission::private::reopen(graph)?;
+    let prepared = prepare::prepare(api, &device_info, subgroup, expanded.as_ref())?;
     let graph = prepared.as_ref();
 
     let plan = plan::discover(

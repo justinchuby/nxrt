@@ -432,7 +432,9 @@ pub(super) struct MetadataOp<'a> {
 
 impl<'a> MetadataOp<'a> {
     pub(super) fn resolve(node: &'a Node, opset: u64) -> Option<Self> {
-        let registration = METADATA.iter().find(|op| (op.matches)(node, opset))?;
+        let registration =
+            nxrt_ep_api::registry::select_kernel(METADATA, |op| (op.matches)(node, opset))?
+                .implementation;
         Some(Self {
             node,
             opset,

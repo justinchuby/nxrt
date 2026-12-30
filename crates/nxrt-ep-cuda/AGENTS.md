@@ -31,3 +31,9 @@ lowering and downstream SwiGLU matches before retiring a private rule.
 Use optimizer selection's visibility snapshot when rewriting only ordinary
 edges. Recheck live uses before pruning producers. Rebuild the snapshot if
 a pass changes graph outputs or nested captures.
+
+## Typed lowering
+
+Use optimizer selection for private intermediates. Keep revision lookup
+separate from ordered launch selection and preserve rejection diagnostics
+when falling back to the general implementation.

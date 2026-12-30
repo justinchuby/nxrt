@@ -26,3 +26,9 @@ Declare private rules locally and expose them only in diagnostic builds.
 Register ANE projection and boundary rules independently of host passes.
 Preserve static admission, shape specialization and the host fallback when an
 ANE proposal is declined.
+
+## Typed lowering
+
+Check private chain edges through optimizer selection before contracting
+prefill regions. Keep mask probe precedence local and preserve a normal
+decline when no implementation matches.

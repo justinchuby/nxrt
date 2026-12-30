@@ -170,7 +170,7 @@ pub struct OpRegistration {
 
 /// The opset-aware (domain, op) -> entry table (process-wide singleton).
 pub struct OpRegistry {
-    table: Vec<RegisteredOp>,
+    table: nxrt_ep_api::registry::KernelTable<RegisteredOp>,
 }
 
 enum CompileShapeRule {
@@ -185,12 +185,14 @@ struct RegisteredOp {
 
 impl OpRegistry {
     fn new() -> Self {
-        OpRegistry { table: Vec::new() }
+        OpRegistry {
+            table: Default::default(),
+        }
     }
 
     /// Register a lowering that deliberately opts in to shapeless compilation.
     pub fn register_shapeless(&mut self, entry: OpRegistration) {
-        self.table.push(RegisteredOp {
+        self.table.register(RegisteredOp {
             entry,
             compile_shape_rule: CompileShapeRule::Always(CompileShapeSafety::Shapeless),
         });
@@ -204,7 +206,7 @@ impl OpRegistry {
             entry.domain,
             entry.op_type
         );
-        self.table.push(RegisteredOp {
+        self.table.register(RegisteredOp {
             entry,
             compile_shape_rule: CompileShapeRule::Always(CompileShapeSafety::ShapeKeyedOnly {
                 reason,
@@ -220,7 +222,7 @@ impl OpRegistry {
             entry.domain,
             entry.op_type
         );
-        self.table.push(RegisteredOp {
+        self.table.register(RegisteredOp {
             entry,
             compile_shape_rule: CompileShapeRule::Always(CompileShapeSafety::EagerOnly { reason }),
         });
@@ -232,7 +234,7 @@ impl OpRegistry {
         entry: OpRegistration,
         classifier: CompileShapeClassifier,
     ) {
-        self.table.push(RegisteredOp {
+        self.table.register(RegisteredOp {
             entry,
             compile_shape_rule: CompileShapeRule::Classified(classifier),
         });
@@ -240,15 +242,17 @@ impl OpRegistry {
 
     fn find_entry_index(&self, domain: &str, op_type: &str, since_version: i32) -> Option<usize> {
         let domain = nxrt_ir::normalize_domain(domain);
-        self.table.iter().position(|registered| {
-            let e = &registered.entry;
-            e.domain.matches(domain, since_version)
-                && (e.op_type == op_type
-                    || (domain == "pkg.onnax"
-                        && e.op_type == "AttentionVJP"
-                        && (op_type.starts_with("AttentionVJP_")
-                            || op_type.starts_with("AttentionVJPRecompute_"))))
-        })
+        self.table
+            .select(|registered| {
+                let e = &registered.entry;
+                e.domain.matches(domain, since_version)
+                    && (e.op_type == op_type
+                        || (domain == "pkg.onnax"
+                            && e.op_type == "AttentionVJP"
+                            && (op_type.starts_with("AttentionVJP_")
+                                || op_type.starts_with("AttentionVJPRecompute_"))))
+            })
+            .map(|choice| choice.index)
     }
 
     /// The matching entry for (domain, op_type, since_version), or None.
@@ -259,7 +263,7 @@ impl OpRegistry {
         since_version: i32,
     ) -> Option<&OpRegistration> {
         self.find_entry_index(domain, op_type, since_version)
-            .map(|index| &self.table[index].entry)
+            .map(|index| &self.table.entries()[index].entry)
     }
 
     fn compile_shape_safety(&self, node: &NodeView) -> CompileShapeSafety {
@@ -271,7 +275,7 @@ impl OpRegistry {
                 reason: "no matching registered lowering; shapeless compile denied conservatively",
             };
         };
-        let safety = match self.table[index].compile_shape_rule {
+        let safety = match self.table.entries()[index].compile_shape_rule {
             CompileShapeRule::Always(safety) => safety,
             CompileShapeRule::Classified(classifier) => classifier(node),
         };
@@ -2010,12 +2014,12 @@ mod tests {
         let index = registry()
             .find_entry_index(domain, op_type, since_version)
             .unwrap_or_else(|| panic!("missing registration for {domain}::{op_type}"));
-        &registry().table[index].compile_shape_rule
+        &registry().table.entries()[index].compile_shape_rule
     }
 
     #[test]
     fn every_shape_keyed_registration_carries_a_reason() {
-        for registered in &registry().table {
+        for registered in registry().table.entries() {
             if let CompileShapeRule::Always(CompileShapeSafety::ShapeKeyedOnly { reason }) =
                 registered.compile_shape_rule
             {

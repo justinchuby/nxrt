@@ -29,6 +29,7 @@ struct Scratch<'g> {
     deferred_resizes: HashMap<NodeId, (&'g Node, Value)>,
 }
 struct Emitter<'g, 'env> {
+    revision: private::Revision<'g>,
     plan: plan::Layout<'g>,
     inputs: bindings::Inputs,
     builder: Builder,
@@ -47,6 +48,7 @@ pub(super) fn lower(
     #[cfg(feature = "fusion-ablation")] api: &Api,
 ) -> Result<Program> {
     let mut emitter = Emitter {
+        revision: plan.program,
         plan: plan.layout,
         inputs,
         builder,
@@ -62,7 +64,8 @@ pub(super) fn lower(
     }
     emitter.finish()
 }
-use plan::{Kernel, Operation, PermutedGate, Writeback};
+pub(super) mod private;
+use plan::{Operation, PermutedGate, Writeback};
 impl Emitter<'_, '_> {
     fn emit(&mut self, step: plan::Step) -> Result<()> {
         let id = step.anchor;
@@ -73,47 +76,12 @@ impl Emitter<'_, '_> {
         }
         match step.op {
             Operation::Reserved => Ok(()),
-            Operation::Kernel(kernel) => match *kernel {
-                Kernel::Embedding(value) => self.embedding(id, value),
-                Kernel::Affine(value) => self.affine(id, value),
-                Kernel::Writeback(value) => self.writeback(id, value),
-                Kernel::StreamTail(value) => self.stream_tail(id, value),
-                Kernel::RotaryRms(value) => self.rotary_rms(id, value),
-                Kernel::QkvGate(value) => self.qkv_gate(id, value),
-                Kernel::SwiGluRouter(value) => self.swi_glu_router(value),
-                Kernel::Rotary(value) => self.rotary(id, value),
-                Kernel::Router(value) => self.router(value),
-                Kernel::RoutedExpert(router, down) => self.routed_expert(id, router, down),
-                Kernel::SharedDown(down) => self.emit_operator(id, None, Some(down)),
-                Kernel::Filter(filter) => self.emit_operator(id, Some(filter), None),
-                Kernel::PermutedGate(value) => self.permuted_gate(value),
-                Kernel::PairedProjection(value) => self.paired_projection(id, value),
-                Kernel::PackedRhs(value) => self.packed_rhs(id, value),
-                Kernel::DirectMatMul(value) => self.direct_mat_mul(id, value),
-                Kernel::BiasedProjection(value) => self.biased_projection(value),
-                Kernel::SplitGate(value) => self.split_gate(value),
-                Kernel::FlatPair(value) => self.flat_pair(id, value),
-                Kernel::SampleLogits => self.sample_logits(id),
-                Kernel::ProjectionSlices => self.projection_slices(id),
-                Kernel::NgramGate(value) => self.ngram_gate(value),
-                Kernel::ResidualRms(value) => self.residual_rms(value),
-                Kernel::NgramHash(value) => self.ngram_hash(value),
-                Kernel::FlatNorm(value) => self.flat_norm(value),
-                Kernel::SplitProjection(value) => self.split_projection(id, value),
-                Kernel::KvPair(value) => self.kv_pair(id, value),
-                Kernel::HalfPair(value) => self.half_pair(id, value),
-                Kernel::ScatterPair(value) => self.scatter_pair(value),
-                Kernel::TensorScatterPair(value) => self.tensor_scatter_pair(value),
-                Kernel::PackedSwiGlu(value) => self.packed_swi_glu(value),
-                Kernel::GatedProjection(value) => self.gated_projection(value),
-                Kernel::InputGate(value) => self.input_gate(id, value),
-                Kernel::GatedNorm(value) => self.gated_norm(id, value),
-                Kernel::Snake(value) => self.snake(value),
-                Kernel::L2Norm(value) => self.l2_norm(id, value),
-            },
-            Operation::CausalConv(token) => self.causal_conv(id, token.map(|b| *b)),
+            Operation::Private(call) => call.emit(id, self),
+            Operation::SampleLogits => self.sample_logits(id),
+            Operation::ProjectionSlices => self.projection_slices(id),
+            Operation::CausalConv => self.causal_conv(id, None),
             Operation::Recurrence(payload) => self.recurrence(id, *payload),
-            Operation::Attention(spec, sparse) => self.attention(id, *spec, sparse),
+            Operation::Attention(spec) => self.attention(id, *spec, None),
             Operation::ConvPrefix(prefix) => self.conv_prefix(id, prefix),
             Operation::Visibility => self.visibility(id),
             Operation::View => self.view(id),
@@ -121,7 +89,37 @@ impl Emitter<'_, '_> {
             Operation::Standard => self.operator(id),
         }
     }
+    fn packed_bias(
+        &mut self,
+        id: NodeId,
+        outputs: [ValueId; 2],
+    ) -> Result<([ValueId; 2], [Option<Value>; 2])> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let result = bind_packed_bias(
+            |add, result, skipped| {
+                self.plan.selection.upgrade(
+                    selection::Candidate::new(id, [add]).publish([result]),
+                    skipped,
+                    || dispatch!(DriftPackedBias, api),
+                )
+            },
+            self.plan.graph,
+            &self.plan.matcher,
+            &mut self.builder,
+            &mut self.plan.skipped_views,
+            &mut self.inputs.values,
+            outputs,
+        )?;
+        if result.1.iter().any(Option::is_some) {
+            self.revision
+                .upgrade(&self.plan.selection, id, private::Kind::PackedBias)?;
+        }
+        Ok(result)
+    }
+
     fn finish(self) -> Result<Program> {
+        self.revision.validate()?;
         let Self {
             plan,
             inputs,

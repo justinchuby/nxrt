@@ -30,3 +30,9 @@ diagnostic state out of ordinary builds.
 Use optimizer selection proofs for deferred packed edges. Preserve the exact
 input slot, capture and external-output checks and require a common compiled
 span before suppressing any producer.
+
+## Typed lowering
+
+Use the EP API registration table for operator handlers and ordered
+admission for alternative Metal implementations. Keep descriptor selection
+and capture boundaries intact when a physical kernel declines.

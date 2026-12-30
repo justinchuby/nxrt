@@ -158,6 +158,18 @@ fn metal_direct_projection_reports_only_emitted_work() -> anyhow::Result<()> {
             vec![Some(x), Some(t)],
             vec![y],
         ));
+        // Reopening a private call must honor the new device policy. Even
+        // a valid two-node body cannot force the single-row specialization.
+        let order = g.topological_order().unwrap();
+        let mut picked = selection::Selection::new(&g, &order);
+        assert!(picked.commit(
+            selection::Candidate::new(order[1], [order[0]]),
+            &mut Default::default(),
+            || true
+        ));
+        let region = picked.replacement(order[1], emission::private::Kind::DirectMatMul)?;
+        g.ensure_opset_import(crate::drift::DRIFT_DOMAIN, 1);
+        g.replace_node_groups(vec![(region.source_nodes, region.replacement)], &[y].into());
         let run = |policy: Ablation| -> anyhow::Result<_> {
             let mut api = base.api().clone();
             api.ablation = policy.observed();

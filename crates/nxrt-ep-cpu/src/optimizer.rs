@@ -370,8 +370,7 @@ impl MatMulNBitsBias {
         }
         // The intermediate MatMulNBits result must be private to this Add so it
         // can be dropped once the bias is folded in.
-        !graph.outputs().contains(&matmul_output)
-            && graph.consumers(matmul_output) == [add_id]
+        nxrt_optimizer::selection::private_reader(graph, matmul_output) == Some(add_id)
             && match graph.value(matmul_output).shape().last() {
                 Some(&Dim::Static(n)) => Self::bias_is_row_vector(graph, bias, n),
                 _ => false,
@@ -553,20 +552,19 @@ impl GateUpCandidate {
                 return None;
             }
             let output = activation.outputs()[0]?;
-            if graph.outputs().contains(&output) || graph.consumers(output) != [mul_id] {
+            if nxrt_optimizer::selection::private_reader(graph, output) != Some(mul_id) {
                 return None;
             }
         } else if !nxrt_ir::standard_math::is_unit_swiglu(graph, graph.try_node(mul_id)?) {
             return None;
         }
-        if graph.outputs().contains(&gate_output)
-            || graph.consumers(gate_output) != [activation_id.unwrap_or(mul_id)]
+        if nxrt_optimizer::selection::private_reader(graph, gate_output)
+            != Some(activation_id.unwrap_or(mul_id))
         {
             return None;
         }
         if up_output == gate_output
-            || graph.outputs().contains(&up_output)
-            || graph.consumers(up_output) != [mul_id]
+            || nxrt_optimizer::selection::private_reader(graph, up_output) != Some(mul_id)
         {
             return None;
         }
@@ -750,9 +748,8 @@ impl OptimizationPass for ConvBatchNormActivationFusion {
                 let output = capture_value(matched, "out")?;
                 let relu = if output != bn_output {
                     let relu_id = capture_node(matched, "out")?;
-                    (!graph.outputs().contains(&bn_output)
-                        && graph.consumers(bn_output) == [relu_id])
-                    .then_some((relu_id, output))
+                    (nxrt_optimizer::selection::private_reader(graph, bn_output) == Some(relu_id))
+                        .then_some((relu_id, output))
                 } else {
                     None
                 };
@@ -814,7 +811,7 @@ impl ConvBnFusion {
             return None;
         }
         // The Conv result must be private to this BN so it can be rewritten away.
-        if graph.outputs().contains(&conv_output) || graph.consumers(conv_output) != [bn_id] {
+        if nxrt_optimizer::selection::private_reader(graph, conv_output) != Some(bn_id) {
             return None;
         }
 
