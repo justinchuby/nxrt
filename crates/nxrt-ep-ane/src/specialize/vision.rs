@@ -725,18 +725,24 @@ pub(super) fn volume_conv(
         || g.value(*filter).dtype() != DataType::Float32
         || g.value(out).dtype() != DataType::Float32
         || c != ic
-        || k > t
+        || k == 0
         || k > 3
         || x.shape() != [n, c, t * h, w]
     {
         return Err("volume Conv needs dense FP32 frames and matching channels with at most three temporal taps".into());
     }
     let mut spatial = node.clone();
+    let mut front = 0;
     for (key, a) in &node.attributes {
         let values = match (key.as_str(), a.as_ints()) {
             ("kernel_shape", Some([kt, y, x])) if *kt == k as i64 => vec![*y, *x],
             ("strides" | "dilations", Some([1, y, x])) => vec![*y, *x],
-            ("pads", Some([0, top, left, 0, bottom, right])) => vec![*top, *left, *bottom, *right],
+            ("pads", Some([before, top, left, 0, bottom, right]))
+                if *before == 0 || *before == k as i64 - 1 =>
+            {
+                front = *before as usize;
+                vec![*top, *left, *bottom, *right]
+            }
             ("group", _) if a.as_int() == Some(1) => continue,
             ("auto_pad", _) if a.as_str() == Some("NOTSET") => continue,
             _ => {
@@ -747,6 +753,10 @@ pub(super) fn volume_conv(
             .attributes
             .insert(key.clone(), nxrt_ir::Attribute::Ints(values));
     }
+    let t = t
+        .checked_add(front)
+        .filter(|&v| v >= k)
+        .ok_or("invalid temporal Conv extent")?;
     let depth = t - k + 1;
     let channels = c.checked_mul(k).ok_or("volume channel overflow")?;
     let shape = [o, channels, kh, kw];
@@ -767,6 +777,16 @@ pub(super) fn volume_conv(
     if k == 1 && kh == 1 && kw == 1 && desc.padding == [0; 4] && desc.strides == [1; 2] {
         return Ok(b.convolution_2d(x, &weight, bias.as_ref(), &desc)?);
     }
+    // The physical height stacks complete frames. A zero prefix therefore
+    // adds temporal history without altering any spatial boundary.
+    let padded;
+    let x = if front == 0 {
+        x
+    } else {
+        let rows = front.checked_mul(h).ok_or("volume padding overflow")?;
+        padded = b.pad(x, [rows, 0, 0, 0], ane::PadFillMode::Constant, 0.)?;
+        &padded
+    };
     let taps = if k == 1 || depth == 1 {
         *x
     } else {

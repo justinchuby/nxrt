@@ -11249,6 +11249,10 @@ fn fp16_checkpoint_scan_matches_every_encoding_and_unaligned_tail() {
 }
 
 fn volume_conv_graph(t: usize, k: usize, spatial: usize) -> Graph {
+    temporal_conv_graph(t, k, spatial, 0)
+}
+
+fn temporal_conv_graph(t: usize, k: usize, spatial: usize, front: usize) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let x = g.create_value(DataType::Float32, static_shape([1, 2, t, 3, 4]));
@@ -11272,22 +11276,32 @@ fn volume_conv_graph(t: usize, k: usize, spatial: usize) -> Graph {
         &mut g,
         "Conv",
         &[x, w, bias],
-        &[1, 3, t - k + 1, 3, 4],
-        &[("pads", Attribute::Ints(vec![0, p, p, 0, p, p]))],
+        &[1, 3, t + front - k + 1, 3, 4],
+        &[("pads", Attribute::Ints(vec![front as i64, p, p, 0, p, p]))],
     );
     g.add_output(out);
     g
 }
 
+const VOLUME_CONV_CASES: [(usize, usize, usize, usize); 7] = [
+    (3, 3, 3, 0),
+    (5, 3, 3, 0),
+    (4, 1, 1, 0),
+    (4, 2, 1, 0),
+    (1, 3, 3, 2),
+    (2, 3, 1, 2),
+    (5, 3, 3, 2),
+];
+
 #[test]
 fn volume_convolution_checks_temporal_geometry() {
-    for (t, k, s) in [(3, 3, 3), (5, 3, 3), (4, 1, 1), (4, 2, 1)] {
-        let mut g = volume_conv_graph(t, k, s);
+    for (t, k, s, front) in VOLUME_CONV_CASES {
+        let mut g = temporal_conv_graph(t, k, s, front);
         build(&g).unwrap();
         let id = g.value(g.outputs()[0]).producer().unwrap();
         for (key, a) in [
             ("strides", vec![2, 1, 1]),
-            ("pads", vec![1, 0, 0, 0, 0, 0]),
+            ("pads", vec![0, 0, 0, 1, 0, 0]),
             ("dilations", vec![2, 1, 1]),
         ] {
             let mut invalid = g.clone();
@@ -11306,22 +11320,26 @@ fn volume_convolution_checks_temporal_geometry() {
 #[test]
 #[ignore = "requires Apple Neural Engine"]
 fn native_volume_convolution_preserves_taps_and_frame_edges() {
-    for (t, k, s) in [(3, 3, 3), (5, 3, 3), (4, 1, 1), (4, 2, 1)] {
+    for (t, k, s, front) in VOLUME_CONV_CASES {
         let data: Vec<_> = (1..=2 * t * 12).map(|v| v as f32).collect();
         let mut expected = Vec::new();
         for c in 0..3 {
-            for frame in 0..=t - k {
+            for frame in 0..=t + front - k {
                 for row in 0..3 {
                     for col in 0usize..4 {
                         let column = (col + c % s).checked_sub(s / 2).filter(|&x| x < 4);
-                        let plane = (c % 2) * t + frame + c % k;
+                        let Some(source) = (frame + c % k).checked_sub(front) else {
+                            expected.push(c as f32);
+                            continue;
+                        };
+                        let plane = (c % 2) * t + source;
                         expected
                             .push(c as f32 + column.map_or(0., |x| data[plane * 12 + row * 4 + x]));
                     }
                 }
             }
         }
-        let actual = run_native(volume_conv_graph(t, k, s), &[&data]);
+        let actual = run_native(temporal_conv_graph(t, k, s, front), &[&data]);
         assert_eq!(actual[0], expected, "frames={t} kt={k} spatial={s}");
     }
 }
