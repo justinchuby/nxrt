@@ -208,10 +208,13 @@ scale is stored in the low nibble and its minimum in the high nibble. Q4_K
 and Q5_K instead use eight 6-bit sub-block scales and minimums, with
 `M = sum_j min_j * (bsum_2j + bsum_2j+1)`. These formats add
 `(a.d * w.d) * S - (a.d * w.dmin) * M` in f32. For explicit `q8_k` on
-little-endian AArch64 with dot-product support, CPU Q2_K and Q4_K unpack
+little-endian AArch64 with dot-product support, CPU Q2_K, Q4_K, Q5_K and Q6_K unpack
 the original weights in registers and use SDOT for single outputs and
-four-output tiles. Both keep the scalar f32 operation order and need no
-weight repack. AArch64 without dot-product support retains the scalar path.
+four-output tiles. On x86-64, SSSE3 handles original Q2_K and Q5_K rows
+and tiles. Even with signed activation extrema, each adjacent pair sums to
+at most 7936 in magnitude, within the signed 16-bit range of PMADDUBSW.
+These paths preserve f32 operation order and need no weight repack.
+Processors without the required instructions retain portable execution.
 Q6_K adds `(a.d * w.d) * S`
 with `S = sum_g scale_g * (dot_g - 32 * bsum_g)` over its sixteen signed
 16-value groups. Blocks accumulate in K order from +0, then bias is added.
@@ -221,3 +224,43 @@ storage is `rows * ceil(K / 256) * 292` bytes, plus the same column staging as
 combination order is this runtime's, so outputs are not bit-identical to
 llama.cpp and differ from `float32`.
 
+
+## Narrow decoded weights on Native CPU
+
+For a standard opset-29 `DequantizePacked` with `output_dtype` FLOAT16 or
+BFLOAT16, the dense decoder and the axis-zero gather share a block writer.
+Aligned output uses the CPU's bulk conversion routines. Odd byte offsets
+retain the byte-safe writer. A disjoint output needs no full-size FP32
+temporary. Overlapping output still uses the admitted publication workspace.
+
+The CPU can fold a private `[N,K]` decode into a bias-free `Gemm(transB=1)`
+or a matrix transpose followed by `MatMul`. The activation and result must
+match the decoded type, or both must be FLOAT with an explicit widening
+Cast of the decoded weights before the transpose or Gemm. The last weight
+axis must contain complete blocks. Exposed or shared intermediates retain
+their original computation.
+
+The private `RoundedPackedMatMul` keeps the decode attributes. Its
+`output_dtype` describes the decoded weight boundary. The result type comes
+from the activation. For each weight block, the CPU narrows the decoded
+values, widens them for FP32 multiplication and accumulates in K order.
+Four activation rows can share one rounded block. The workspace holds
+the staged result and up to four widened activation rows, independent of
+the number of decoded weight rows. The kernel retains no decoded bank.
+
+A `PackedMatMul` lowered from a GGUF call has a different contract. Its
+`output_dtype` selects final result storage, so it does not introduce
+intermediate rounding of the weights.
+
+## CPU build selection
+
+The default CPU build requires SSE2 on x86 or NEON on AArch64 for packed integer projections. AVX2, VNNI and Arm dot product are optional runtime accelerators. The baseline kernel widens signed byte products before adding pairs, including two products of −128 by −128. A partial tile can still finish with a scalar tail.
+
+For a target without the baseline instructions, enable the portable implementation explicitly. On SIMD hosts this option leaves the vector dispatch order intact.
+
+```sh
+cargo build -p nxrt-ep-cpu --features scalar-fallback
+bazel build //:nxrt-ep-cpu --//bazel:features=nxrt-ep-cpu/scalar-fallback
+```
+
+Keep the option off for ordinary kernel tests. Use a separate portable build to exercise the fallback. A successful build proves that the packed integer primitives have an implementation for the target. It cannot establish vectorization of unrelated operators or every format-specific bit unpacker.

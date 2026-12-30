@@ -218,9 +218,7 @@ pub struct SeluFactory;
 pub struct ThresholdedReluFactory;
 pub struct SwishFactory;
 pub struct SiluFactory;
-pub struct CeluFactory {
-    pub require_same_dtype: bool,
-}
+pub struct CeluFactory;
 pub struct Celu28Factory;
 pub struct MishFactory;
 pub struct HardSwishFactory;
@@ -310,7 +308,7 @@ impl KernelFactory for CeluFactory {
         Ok(Box::new(ActivationKernel {
             activation: Activation::Celu {
                 alpha,
-                require_same_dtype: self.require_same_dtype,
+                require_same_dtype: false,
             },
         }))
     }
@@ -1351,7 +1349,7 @@ mod tests {
                 [0, 0xbc26, 0xbed5, 0x42c8, 0x8000, 0xbfa6],
             ),
         ] {
-            let y = run(&node, 28, x);
+            let y = run(&node, 29, x);
             assert_eq!(
                 y.bytes,
                 expected
@@ -1363,7 +1361,7 @@ mod tests {
             );
         }
         let x = [-0.001, -0.01, -0.5, 100.125, -0.0, f64::INFINITY, f64::NAN];
-        let y = run(&node, 28, Owned::f64(&[7], &x)).to_f64();
+        let y = run(&node, 29, Owned::f64(&[7], &x)).to_f64();
         for (got, expected) in y.iter().zip([
             -0.000999615483201602,
             -0.009961636890103128,
@@ -1379,15 +1377,16 @@ mod tests {
         assert_eq!(y[5], f64::INFINITY);
         assert!(y[6].is_nan());
         node.attributes.clear();
-        for opset in [12, 27, 28, 29] {
+        {
+            let opset = 29;
             let y = run(&node, opset, Owned::f32(&[2], &[-2.0, -0.0])).to_f32();
             assert!((y[0] - (-0.864_664_73)).abs() < 2e-7);
-            assert_eq!(y[1].is_sign_negative(), opset >= 28);
+            assert!(y[1].is_sign_negative());
         }
         for (alpha, expected) in [(-2.0, 1.264_241_2), (0.0, f32::NAN)] {
             node.attributes
                 .insert("alpha".into(), Attribute::Float(alpha));
-            let y = run(&node, 28, Owned::f32(&[1], &[2.0])).to_f32()[0];
+            let y = run(&node, 29, Owned::f32(&[1], &[2.0])).to_f32()[0];
             assert!(if expected.is_nan() {
                 y.is_nan()
             } else {
@@ -1396,56 +1395,26 @@ mod tests {
         }
         node.attributes
             .insert("alpha".into(), Attribute::Float(1e-10));
-        let y = run(&node, 28, Owned::f16(&[1], &[2.0]));
+        let y = run(&node, 29, Owned::f16(&[1], &[2.0]));
         assert!(half::f16::from_le_bytes(y.bytes.try_into().unwrap()).is_nan());
 
         node.attributes.insert("alpha".into(), Attribute::Int(1));
         let err = ep
-            .get_kernel(&node, &[vec![1]], 28)
+            .get_kernel(&node, &[vec![1]], 29)
             .err()
             .expect("integer alpha must be rejected");
         assert!(err.to_string().contains("'alpha' must be an ONNX FLOAT"));
     }
 
     #[test]
-    fn celu12_native_cpu_preserves_legacy_float_dtypes() {
+    fn celu_direct_dispatch_requires_conversion() {
         let ep = crate::CpuExecutionProvider::new().unwrap();
-        let mut node = Node::new(NodeId(0), "Celu", vec![Some(ValueId(0))], vec![ValueId(1)]);
-        node.attributes
-            .insert("alpha".into(), Attribute::Float(-2.0));
-        for opset in [12, 27] {
-            for (x, expected) in [
-                (
-                    Owned::f16(&[3], &[2.0, -2.0, -0.0]),
-                    Owned::f16(&[3], &[2.0, -3.436_563_7, 0.0]),
-                ),
-                (
-                    Owned::bf16(&[3], &[2.0, -2.0, -0.0]),
-                    Owned::bf16(&[3], &[2.0, -3.436_563_7, 0.0]),
-                ),
-                (
-                    Owned::f64(&[3], &[16_777_217.0, -2.0, -0.0]),
-                    Owned::f64(&[3], &[16_777_217.0, -3.436_563_656_918_09, 0.0]),
-                ),
-            ] {
-                let claim = ep.supports_op(&node, opset, &[static_shape([3])], &[x.dtype], &[]);
-                assert!(claim.is_supported(), "{:?}: {:?}", x.dtype, claim.reason());
-                let kernel = ep.get_kernel(&node, &[vec![3]], opset).unwrap();
-                let mut y = Owned::zeros(x.dtype, &[3]);
-                kernel.execute(&[x.view()], &mut [y.view_mut()]).unwrap();
-                if x.dtype == DataType::Float64 {
-                    let y = y.to_f64();
-                    assert_eq!(y[0], 16_777_217.0);
-                    assert!((y[1] - expected.to_f64()[1]).abs() < 2e-15);
-                    assert_eq!(y[2].to_bits(), 0);
-                } else {
-                    assert_eq!(y.bytes, expected.bytes, "{:?}", x.dtype);
-                }
-                let mut wrong_dtype = Owned::zeros(DataType::Float32, &[3]);
-                let err = kernel
-                    .execute(&[x.view()], &mut [wrong_dtype.view_mut()])
-                    .unwrap_err();
-                assert!(err.to_string().contains("must match X dtype"));
+        let node = Node::new(NodeId(0), "Celu", vec![Some(ValueId(0))], vec![ValueId(1)]);
+        for opset in [12, 27, 28] {
+            for dtype in [DataType::Float16, DataType::BFloat16, DataType::Float64] {
+                let claim = ep.supports_op(&node, opset, &[static_shape([3])], &[dtype], &[]);
+                assert!(claim.reason().unwrap().contains("graph preparation"));
+                assert!(ep.get_kernel(&node, &[vec![3]], opset).is_err());
             }
         }
     }

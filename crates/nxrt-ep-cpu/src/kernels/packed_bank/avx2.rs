@@ -361,8 +361,30 @@ pub(super) unsafe fn project(bank: &Bank<'_>, first: usize, input: &[f32], outpu
             _mm256_storeu_ps(output.as_mut_ptr().add(row), acc);
         }
 
-        let mut row_cursor = full_rows_8;
-        if output.len() - row_cursor >= 4 {
+        project_sse(
+            bank,
+            first + full_rows_8,
+            input,
+            &mut output[full_rows_8..],
+            &mut decoded,
+        );
+    }
+}
+
+/// Caller verifies SSE2, bank geometry and exact activation depth.
+#[target_feature(enable = "sse2")]
+pub(super) unsafe fn project_sse(
+    bank: &Bank<'_>,
+    first: usize,
+    input: &[f32],
+    output: &mut [f32],
+    decoded: &mut [[f32; 256]; 8],
+) {
+    let blocks = bank.depth / bank.width;
+    // SAFETY: four complete rows per vector. Each decoded block is at most 256 lanes.
+    unsafe {
+        let mut row_cursor = 0;
+        while output.len() - row_cursor >= 4 {
             let full_width_4 = bank.width / 4 * 4;
             let mut acc = _mm_setzero_ps();
             for block in 0..blocks {

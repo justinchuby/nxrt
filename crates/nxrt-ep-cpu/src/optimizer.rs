@@ -157,12 +157,16 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
     // Fuse Cast(F16/BF16 [N,K] weight -> F32) -> Gemm(transB=1)/Transpose+MatMul
     // so decode reads half-precision weights directly without widening them to
     // temporary F32 buffers on every forward pass.
-    passes.push(Box::new(
-        nxrt_optimizer::packed_matmul::PackedMatMulFusion::selecting(|node| {
-            node.op_type == nxrt_ir::packed_matmul::HALF_OP
-                && nxrt_ir::packed_matmul::half_metadata(node).is_ok()
-        }),
-    ));
+    let packed = nxrt_optimizer::packed_matmul::PackedMatMulFusion::selecting(|node| {
+        node.op_type == nxrt_ir::packed_matmul::ROUNDED_OP
+            || (node.op_type == nxrt_ir::packed_matmul::HALF_OP
+                && nxrt_ir::packed_matmul::half_metadata(node).is_ok())
+    });
+    passes.push(Box::new(if standalone {
+        packed.with_rounded_weights()
+    } else {
+        packed
+    }));
     // The generic fusion machinery emits contrib/private fused ops that the CPU
     // EP registers kernels for. Keeping it EP-scoped prevents those rewrites from
     // shrinking another provider's chance to claim the original standard ops.
@@ -1539,7 +1543,7 @@ mod tests {
 
     #[test]
     fn cpu_silu_fusion_prefers_standard_swish_when_opset_allows() {
-        let (mut graph, x) = silu_decomposition_graph(24, false);
+        let (mut graph, x) = silu_decomposition_graph(29, false);
 
         nxrt_optimizer::standard_fusion::LocalSwish
             .run(&mut graph, &PassContext::new())
@@ -1549,7 +1553,7 @@ mod tests {
         let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "Swish");
         assert!(fused.domain().is_empty());
-        assert_eq!(fused.version, Some(24));
+        assert_eq!(fused.version, None);
         assert_eq!(fused.inputs(), vec![Some(x)]);
         assert!(!graph.opset_imports().contains_key(MICROSOFT_DOMAIN));
     }

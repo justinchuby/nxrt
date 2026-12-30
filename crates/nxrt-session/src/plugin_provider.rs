@@ -4584,7 +4584,7 @@ pub(crate) mod domain_tests {
             Ok::<_, crate::SessionError>((session, provider))
         };
         let mut mixed = graph(2);
-        mixed.set_opset_import(String::new(), 13);
+        mixed.set_opset_import(String::new(), 29);
         let weight =
             mixed.create_named_value("staged_weight", DataType::Float32, static_shape([1]));
         mixed.set_initializer(
@@ -4909,7 +4909,7 @@ pub(crate) mod domain_tests {
         )
         .unwrap();
         let add = Node::new(NodeId(1), "Add", vec![], vec![]);
-        assert!(provider.create_node_run_state(&add, 13).unwrap().is_none());
+        assert!(provider.create_node_run_state(&add, 29).unwrap().is_none());
         let mut custom = Node::new(NodeId(2), "UnregisteredStatefulOp", vec![], vec![]);
         custom.set_domain("unknown.test");
         assert!(provider.create_node_run_state(&custom, 1).is_err());

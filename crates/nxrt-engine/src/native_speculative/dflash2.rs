@@ -618,7 +618,7 @@ impl DFlash2Runner {
             if let Err(err) = self.inject(&dummy, 0, width) {
                 tracing::warn!(
                     width,
-                    error = %err,
+                    error = %format_args!("{err:#}"),
                     "startup plugin warmup DFlash2 inject width failed"
                 );
             }
@@ -643,7 +643,7 @@ impl DFlash2Runner {
                     tracing::warn!(
                         target_pos,
                         k,
-                        error = %err,
+                        error = %format_args!("{err:#}"),
                         "startup plugin warmup DFlash2 draft failed"
                     );
                 }

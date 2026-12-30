@@ -51,7 +51,6 @@ fn run(mode: &str, write_indices: Option<&[i64]>) -> Vec<f32> {
             ("mode", Attribute::String(mode.to_string().into_bytes())),
         ],
         &shapes,
-        24,
     )
     .execute(&inputs, &mut [present.view_mut()])
     .expect("TensorScatter executes");
@@ -91,7 +90,6 @@ fn an_absent_write_indices_input_means_offset_zero() {
         "TensorScatter",
         [],
         &[CACHE_SHAPE.to_vec(), UPDATE_SHAPE.to_vec(), vec![]],
-        24,
     )
     .execute(
         &[
@@ -149,7 +147,6 @@ fn circular_does_not_wrap_the_batch_coordinate() {
             ),
         ],
         &[vec![5, 4, 1], vec![5, 1, 1], vec![5]],
-        24,
     )
     .execute(
         &[past.view(), update.view(), indices.view()],
@@ -205,7 +202,6 @@ fn a_float16_cache_produces_the_same_placement_as_f32() {
             ("mode", Attribute::String("linear".to_string().into_bytes())),
         ],
         &[CACHE_SHAPE.to_vec(), UPDATE_SHAPE.to_vec(), vec![2]],
-        24,
     )
     .execute(
         &[past.view(), update.view(), indices.view()],
@@ -238,7 +234,6 @@ fn linear_refuses_a_write_that_would_run_past_the_cache() {
             ("mode", Attribute::String("linear".to_string().into_bytes())),
         ],
         &[CACHE_SHAPE.to_vec(), UPDATE_SHAPE.to_vec(), vec![2]],
-        24,
     )
     .execute(
         &[past.view(), update.view(), indices.view()],
@@ -280,7 +275,6 @@ fn the_untouched_region_is_carried_over_from_the_past_cache() {
             ("mode", Attribute::String("linear".to_string().into_bytes())),
         ],
         &[CACHE_SHAPE.to_vec(), vec![2, 1, 1, 2], vec![2]],
-        24,
     )
     .execute(
         &[past.view(), update.view(), indices.view()],
@@ -309,7 +303,6 @@ fn aliased_linear_tensor_scatter_validates_all_batches_before_writing() {
         "TensorScatter",
         [("axis", Attribute::Int(2))],
         &[CACHE_SHAPE.to_vec(), UPDATE_SHAPE.to_vec(), vec![2]],
-        29,
     );
     let run_aliased = |cache: &mut Tensor, offsets: &[i64]| {
         let offsets = Tensor::i64(&[2], offsets);

@@ -83,7 +83,7 @@ fn owner_case(op: &str, name: &str) {
             };
             let provider = CpuExecutionProvider::new().unwrap();
             let kernel = provider
-                .get_kernel(&Node::new(NodeId(0), op, vec![], vec![]), &[], 13)
+                .get_kernel(&Node::new(NodeId(0), op, vec![], vec![]), &[], 29)
                 .unwrap();
             let metadata = inputs.map(|v| nxrt_ep_api::TensorMetadata::new(v.dtype, v.shape, true));
             let req = kernel

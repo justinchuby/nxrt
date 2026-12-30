@@ -96,7 +96,7 @@ fn attributed_leaky_relu_model_bytes() -> Vec<u8> {
         node: vec![body],
         opset_import: vec![onnx::OperatorSetIdProto {
             domain: String::new(),
-            version: 17,
+            version: 29,
         }],
         ..Default::default()
     };
@@ -117,7 +117,7 @@ fn attributed_leaky_relu_model_bytes() -> Vec<u8> {
         opset_import: vec![
             onnx::OperatorSetIdProto {
                 domain: String::new(),
-                version: 17,
+                version: 29,
             },
             onnx::OperatorSetIdProto {
                 domain: "custom.domain".to_string(),
@@ -143,7 +143,7 @@ fn fused_add_relu_model_bytes() -> Vec<u8> {
         ],
         opset_import: vec![onnx::OperatorSetIdProto {
             domain: String::new(),
-            version: 17,
+            version: 29,
         }],
         ..Default::default()
     };
@@ -164,7 +164,7 @@ fn fused_add_relu_model_bytes() -> Vec<u8> {
         opset_import: vec![
             onnx::OperatorSetIdProto {
                 domain: String::new(),
-                version: 17,
+                version: 29,
             },
             onnx::OperatorSetIdProto {
                 domain: "custom.domain".to_string(),
@@ -254,7 +254,7 @@ fn priority_placement_selects_provider_offers_before_querying_fallback() {
 #[test]
 fn priority_offers_preserve_earlier_regions_without_closing_a_cycle() {
     let mut graph = Graph::new();
-    graph.set_opset_import("", 17);
+    graph.set_opset_import("", 29);
     let mut value = |name| graph.create_named_value(name, DataType::Float32, static_shape([4]));
     let (x, a, b, sum, product) = (
         value("x"),
@@ -971,7 +971,7 @@ fn fan_out_boundary_transfer_is_deduplicated() {
     // two separate CPU partitions on the same device. The Mlx->CPU transfer of
     // `y` must be materialized exactly once, not once per consumer.
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));

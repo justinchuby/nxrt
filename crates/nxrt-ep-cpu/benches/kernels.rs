@@ -37,7 +37,7 @@ fn bench_add(c: &mut Criterion) {
             let a = Tensor::floats(dtype, &shape, &float_values(len));
             let b = Tensor::floats(dtype, &[width], &float_values(width));
             let mut output = Tensor::zeros(dtype, &shape);
-            let kernel = make_kernel("Add", [], &[shape.clone(), vec![width]], 13);
+            let kernel = make_kernel("Add", [], &[shape.clone(), vec![width]]);
             group.bench_with_input(
                 BenchmarkId::new(format!("{size}/{}/threads=1-internal", dtype.name()), len),
                 &(),
@@ -79,7 +79,6 @@ fn bench_reduce_mean(c: &mut Criterion) {
                 ("keepdims", Attribute::Int(1)),
             ],
             std::slice::from_ref(&shape),
-            13,
         );
         group.bench_function(
             BenchmarkId::new(format!("{size}/f32/threads=1-internal"), len),
@@ -122,7 +121,6 @@ fn bench_gather(c: &mut Criterion) {
                 "Gather",
                 [("axis", Attribute::Int(0))],
                 &[shape.clone(), vec![index_count]],
-                13,
             );
             group.bench_function(
                 BenchmarkId::new(
@@ -350,7 +348,7 @@ fn bench_block_quantized_matmul_cache(c: &mut Criterion) {
     let dense_b_values = dequantize_mxfp4_kn(n, k, &packed);
     let dense_b = Tensor::floats(FloatDType::F32, &[k, n], &dense_b_values);
     let mut once_like_output = Tensor::zeros(FloatDType::F32, &[m, n]);
-    let mut once_like_kernel = make_kernel("MatMul", [], &[vec![m, k], vec![k, n]], 13);
+    let mut once_like_kernel = make_kernel("MatMul", [], &[vec![m, k], vec![k, n]]);
     once_like_kernel.set_constant_inputs(&[false, true]);
     once_like_kernel
         .execute(

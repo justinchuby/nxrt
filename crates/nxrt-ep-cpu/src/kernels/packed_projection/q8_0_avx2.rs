@@ -4,7 +4,7 @@
 //! Each 32-value block sum is computed exactly in `i32` (as in the portable
 //! dot), then combined with the identical unfused f32 expression and block
 //! order, so outputs are bit-identical to the scalar path.
-use super::{ACTIVATION_BYTES, DotFormat, error, q8_0_row_dot_scalar};
+use super::{ACTIVATION_BYTES, DotFormat, error, q8_baseline};
 use nxrt_ep_api::Result;
 use std::arch::x86_64::*;
 
@@ -218,7 +218,7 @@ fn nonfinite_weight_error(
     activations: &[u8],
 ) -> Result<()> {
     for (lane, w) in weights.iter().enumerate() {
-        let _ = q8_0_row_dot_scalar(format, first_feature + lane, w, activations)?;
+        let _ = q8_baseline(format, first_feature + lane, w, [activations])?;
     }
     Err(error("q8_0 projection weight has non-finite scale"))
 }

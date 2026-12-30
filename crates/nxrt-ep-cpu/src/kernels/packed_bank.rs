@@ -73,6 +73,7 @@ pub(super) struct Bank<'a> {
     pub(super) width: usize,
     pub(super) block_bytes: usize,
     pub(super) format: Option<nxrt_ir::dequantize_packed::Format>,
+    rounding: Option<nxrt_ir::DataType>,
     decode: fn(&[u8], &mut [f32]),
 }
 impl<'a> Prepared<'a> {
@@ -116,11 +117,29 @@ impl<'a> Prepared<'a> {
             width,
             block_bytes,
             format: Some(self.metadata.format()),
+            rounding: None,
             decode: super::dequantize_packed::decoder(self.metadata.format()),
         }
     }
 }
 impl Bank<'_> {
+    /// Dense projections may combine adjacent one-byte FP8 blocks because
+    /// their scales are independent. Preserve the exact row extent.
+    pub(super) fn for_projection(mut self, rounding: Option<nxrt_ir::DataType>) -> Self {
+        if self.format == Some(nxrt_ir::dequantize_packed::Format::F8E4M3) {
+            self.width = (1usize << self.depth.trailing_zeros().min(8)).min(self.depth);
+            self.block_bytes = self.width;
+            self.decode = super::dequantize_packed::decode_fp8;
+        }
+        if rounding.is_some() {
+            // Direct packed dot shortcuts bypass decode_block and cannot
+            // observe the intermediate store. Use the tiled SIMD decoder.
+            self.format = None;
+            self.rounding = rounding;
+        }
+        self
+    }
+
     pub(super) fn block_width(&self) -> usize {
         self.width
     }
@@ -152,7 +171,52 @@ impl Bank<'_> {
         scratch: &'scratch mut [f32; 256],
     ) -> &'scratch [f32] {
         (self.decode)(self.encoded_block(row, block), &mut scratch[..self.width]);
+        if let Some(dtype) = self.rounding {
+            let values = &mut scratch[..self.width];
+            let mut bits = [0u16; 256];
+            let bits = &mut bits[..self.width];
+            if dtype == nxrt_ir::DataType::Float16 {
+                crate::dtype::narrow_f16_slice_into(values, bits);
+                crate::dtype::widen_f16_slice_into(bits, values);
+            } else {
+                crate::dtype::narrow_bf16_slice_into(values, bits);
+                crate::dtype::widen_bf16_slice_into(bits, values);
+            }
+        }
         &scratch[..self.width]
+    }
+
+    /// Reuse a single rounded weight block across four tokens. The four
+    /// independent sums preserve sequential K order, including block edges.
+    pub(super) fn project_four(&self, input: [&[f32]; 4], output: &mut [f32]) -> Result<()> {
+        let columns = output.len() / 4;
+        super::packed_projection::dispatch_row_major_columns(
+            output,
+            4,
+            columns,
+            &|first, count, dst| {
+                let mut scratch = [0.; 256];
+                for col in first..first + count {
+                    let mut sums = [0.0f32; 4];
+                    for block in 0..self.depth / self.width {
+                        let w = self.decode_block(col, block, &mut scratch);
+                        let begin = block * self.width;
+                        let x = input.map(|row| &row[begin..begin + self.width]);
+                        for (k, &v) in w.iter().enumerate() {
+                            for r in 0..4 {
+                                sums[r] += x[r][k] * v;
+                            }
+                        }
+                    }
+                    for (r, sum) in sums.into_iter().enumerate() {
+                        // SAFETY: the dispatcher assigns this shard exclusive
+                        // columns of all four complete rows and joins before return.
+                        unsafe { dst.add(r * columns + col).write(sum) };
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Independent output rows share immutable encoded weights and activation.
@@ -211,6 +275,18 @@ impl Bank<'_> {
             // exact activation depth and the caller's exclusive output staging.
             // Every decoder writes at most 256 lanes into private stack scratch.
             unsafe { neon::project(self, first, input, output) };
+            return;
+        }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        ))]
+        if output.len() >= 4 {
+            assert_eq!(input.len(), self.depth);
+            // SAFETY: SSE2 is enabled and bank dimensions and input length are validated.
+            unsafe {
+                avx2::project_sse(self, first, input, output, &mut [[0.; 256]; 8]);
+            }
             return;
         }
         let mut scratch = [0.; 256];
@@ -313,6 +389,7 @@ mod tests {
                 width,
                 block_bytes,
                 format: Some(format),
+                rounding: None,
                 decode: super::super::dequantize_packed::decoder(format),
             };
             let input: Vec<_> = (0..depth).map(|i| (i as f32 - 257.) / 512.).collect();
@@ -374,6 +451,7 @@ mod tests {
                     width: 4,
                     block_bytes: 16,
                     format: None,
+                    rounding: None,
                     decode: decode_test_f32_block,
                 };
                 for threads in [1, 4] {
@@ -427,6 +505,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Q2K),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Q2K),
         };
         let input: Vec<f32> = (0..depth)
@@ -493,6 +572,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         let input: Vec<f32> = (0..depth)
@@ -538,6 +618,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         for (label, lane0) in [("pos", 0.25f32), ("zero", 0.0f32)] {
@@ -572,6 +653,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         let huge_input = {
@@ -632,6 +714,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         let mut cancel_in = vec![0.0f32; depth];
@@ -663,6 +746,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         let mut rev_in = vec![0.0f32; depth];
@@ -701,6 +785,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         let mut cross_in = vec![0.0f32; depth];
@@ -739,6 +824,7 @@ mod tests {
                 width,
                 block_bytes,
                 format: Some(Format::Mxfp4),
+                rounding: None,
                 decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
             };
             // Finite lane 0 only when lane 32 has 0.0 produces NaN (0.0 * +Inf),
@@ -782,6 +868,7 @@ mod tests {
                 width,
                 block_bytes,
                 format: Some(Format::Mxfp4),
+                rounding: None,
                 decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
             };
             let mut fin_in = vec![0.0f32; depth];
@@ -822,6 +909,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Q4K),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Q4K),
         };
         let input: Vec<f32> = (0..depth).map(|i| (i as f32 - 257.0) / 128.0).collect();
@@ -889,6 +977,7 @@ mod tests {
                 width,
                 block_bytes,
                 format: Some(format),
+                rounding: None,
                 decode: super::super::dequantize_packed::decoder(format),
             };
             let values = [0., -0., f32::from_bits(1), -f32::from_bits(1), 1., -1.];

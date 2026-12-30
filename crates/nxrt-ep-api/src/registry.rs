@@ -172,6 +172,35 @@ impl OpRegistry {
         Self::default()
     }
 
+    /// Retain only the effective factory at a provider's compiled domain
+    /// revision. Resolve before consuming entries so an expired newer
+    /// registration never exposes a shadowed older implementation.
+    pub fn into_domain_revision(self, domain: &str, revision: u64) -> Self {
+        let domain = norm_domain(domain);
+        let mut selected = vec![false; self.entries.len()];
+        if let Some(ops) = self.by_op.get(domain) {
+            for revisions in ops.values() {
+                let end =
+                    revisions.partition_point(|&i| self.entries[i].key.since_version <= revision);
+                if let Some(&i) = revisions[..end].last() {
+                    selected[i] = revision <= self.entries[i].end_version;
+                }
+            }
+        }
+        let mut result = Self::new();
+        for (mut entry, keep) in self.entries.into_iter().zip(selected) {
+            if entry.key.domain == domain {
+                if !keep {
+                    continue;
+                }
+                entry.key.since_version = revision;
+                entry.end_version = revision;
+            }
+            result.insert(entry);
+        }
+        result
+    }
+
     /// Register a factory under `key`.
     pub fn register(
         &mut self,
@@ -334,6 +363,38 @@ mod tests {
         fn create(&self, _node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
             let _ = self.0;
             unreachable!("registry tests do not create kernels")
+        }
+    }
+
+    #[test]
+    fn domain_revision_keeps_only_selected_factories_and_respects_expiry() {
+        let mut reg = OpRegistry::new();
+        for op in ["Active", "Expired"] {
+            reg.register(
+                OpKey::new(op, "", 1),
+                WorkspacePlanning::None,
+                Box::new(DummyFactory(1)),
+            );
+        }
+        reg.register_through(
+            OpKey::new("Expired", "ai.onnx", 13),
+            28,
+            WorkspacePlanning::None,
+            Box::new(DummyFactory(2)),
+        );
+        reg.register(
+            OpKey::new("Active", "custom", 1),
+            WorkspacePlanning::None,
+            Box::new(DummyFactory(3)),
+        );
+        let current = reg.into_domain_revision("ai.onnx", 29);
+        assert_eq!(current.len(), 2);
+        assert!(current.supports("Active", "custom", 1));
+        for domain in ["", "ai.onnx"] {
+            assert!(current.supports("Active", domain, 29));
+            assert!(!current.supports("Expired", domain, 29));
+            assert!(!current.supports("Active", domain, 28));
+            assert!(!current.supports("Active", domain, 30));
         }
     }
 

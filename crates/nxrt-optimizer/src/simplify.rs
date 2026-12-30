@@ -60,6 +60,20 @@ impl OptimizationPass for SimplifyViews {
                 continue;
             }
             if let Some(source) = expression::identity(g, node, &exposed) {
+                // The grouped projection matcher uses the explicit flatten /
+                // restore views to prove route geometry. For a single selected
+                // expert or a unit batch these can be identity reshapes.
+                if node.op_type == "Reshape" {
+                    let grouped = |id| {
+                        let n = g.node(id);
+                        n.is_default_domain() && n.op_type == "GroupedMatMul"
+                    };
+                    if g.value(source).producer().is_some_and(grouped)
+                        || g.consumers(out).iter().copied().any(grouped)
+                    {
+                        continue;
+                    }
+                }
                 if compatible(g, source, out) {
                     g.replace_all_uses(out, source);
                     g.remove_node(id);

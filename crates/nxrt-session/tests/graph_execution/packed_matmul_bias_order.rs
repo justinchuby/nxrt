@@ -298,3 +298,75 @@ fn packed_bias_observable_decoded_output_or_overrideable_source_keep_standard_fa
         }
     }
 }
+
+#[test]
+fn rounded_packed_projection_retains_narrow_weight_bits_in_native_sessions() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        for widen in [false, true] {
+            let compute = if widen { DataType::Float32 } else { dtype };
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 29);
+            let x = graph.create_named_value("x", compute, static_shape([5, 32]));
+            graph.add_input(x);
+            let mut data = vec![0; 34 * N];
+            for (i, block) in data.chunks_mut(34).enumerate() {
+                block[..2].copy_from_slice(&0x3555u16.to_le_bytes());
+                block[2] = 11 + i as u8;
+            }
+            let w = graph.create_named_value("w", DataType::Uint8, static_shape([data.len()]));
+            graph.set_initializer(
+                w,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Uint8, vec![data.len()], data).into(),
+                ),
+            );
+            let decoded = graph.create_value(dtype, static_shape([N, 32]));
+            let mut dq = Node::new(NodeId(0), "DequantizePacked", vec![Some(w)], vec![decoded]);
+            dq.attributes
+                .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+            dq.attributes
+                .insert("shape".into(), Attribute::Ints(vec![N as i64, 32]));
+            dq.attributes
+                .insert("output_dtype".into(), Attribute::Int(dtype as i64));
+            graph.insert_node(dq);
+            let rhs = if widen {
+                let cast = graph.create_value(compute, static_shape([N, 32]));
+                let mut node = Node::new(NodeId(0), "Cast", vec![Some(decoded)], vec![cast]);
+                node.attributes.insert("to".into(), Attribute::Int(1));
+                graph.insert_node(node);
+                cast
+            } else {
+                decoded
+            };
+            let t = graph.create_value(compute, static_shape([32, N]));
+            graph.insert_node(Node::new(NodeId(0), "Transpose", vec![Some(rhs)], vec![t]));
+            let y = graph.create_named_value("y", compute, static_shape([5, N]));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "MatMul",
+                vec![Some(x), Some(t)],
+                vec![y],
+            ));
+            graph.add_output(y);
+            let mut fused = InferenceSession::from_graph(graph.clone()).unwrap();
+            assert_eq!(
+                count(&fused, nxrt_ir::packed_matmul::ROUNDED_OP),
+                1,
+                "{dtype:?} widen={widen}"
+            );
+            assert_eq!(fused.graph().num_nodes(), 1);
+            graph.add_output(decoded);
+            let mut exposed = InferenceSession::from_graph(graph).unwrap();
+            assert_eq!(count(&exposed, nxrt_ir::packed_matmul::ROUNDED_OP), 0);
+            let one = match compute {
+                DataType::Float32 => 1f32.to_le_bytes().to_vec(),
+                DataType::Float16 => 0x3c00u16.to_le_bytes().to_vec(),
+                _ => 0x3f80u16.to_le_bytes().to_vec(),
+            };
+            let x = Tensor::from_raw(compute, vec![5, 32], &one.repeat(160)).unwrap();
+            let actual = fused.run(&[("x", &x)]).unwrap();
+            let reference = exposed.run(&[("x", &x)]).unwrap();
+            assert_eq!(actual[0].as_bytes(), reference[0].as_bytes());
+        }
+    }
+}

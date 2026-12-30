@@ -1587,7 +1587,7 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
                 matches!(
                     &error,
                     SessionError::RegionBuild { provider, region, source: nxrt_ep_api::EpError::KernelFailed(message) }
-                        if provider == "accel_ep" && region.contains("ai.onnx::Relu@17")
+                        if provider == "accel_ep" && region.contains("ai.onnx::Relu@29")
                             && message == "recorded model source path"
                 ),
                 "{error}"

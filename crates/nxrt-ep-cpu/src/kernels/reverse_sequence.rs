@@ -335,7 +335,8 @@ mod tests {
                     .insert("time_axis".into(), Attribute::Int(1));
             }
             let claim_shapes = [static_shape(shape), static_shape([3])];
-            for opset in [10, 28] {
+            {
+                let opset = 29;
                 let claim = ep.supports_op(&node, opset, &claim_shapes, &dtypes, &[]);
                 assert!(claim.is_supported(), "opset {opset}: {claim:?}");
                 let kernel = ep.get_kernel(&node, &shapes, opset).unwrap();
@@ -358,24 +359,24 @@ mod tests {
         let mut node = node();
         let shapes = [static_shape([0, 2]), static_shape([2])];
         for (opset, dtypes, reason) in [
-            (9, [DataType::Uint8, DataType::Int64], "since opset 10"),
+            (9, [DataType::Uint8, DataType::Int64], "requires opset 29"),
             (
                 27,
                 [DataType::Float8E5M2, DataType::Int64],
-                "not supported by native execution (opset 27)",
+                "requires opset 29",
             ),
-            (28, [DataType::Uint8, DataType::Int32], "must be Int64"),
-            (28, [DataType::String, DataType::Int64], "managed-string"),
+            (29, [DataType::Uint8, DataType::Int32], "must be Int64"),
+            (29, [DataType::String, DataType::Int64], "managed-string"),
         ] {
             let claim = ep.supports_op(&node, opset, &shapes, &dtypes, &[]);
             assert!(claim.reason().unwrap().contains(reason), "{claim:?}");
         }
         let dtypes = [DataType::Uint8, DataType::Int64];
         assert!(
-            ep.supports_op(&node, 10, &shapes, &dtypes, &[])
+            ep.supports_op(&node, 29, &shapes, &dtypes, &[])
                 .is_supported()
         );
-        let kernel = ep.get_kernel(&node, &[vec![0, 2], vec![2]], 10).unwrap();
+        let kernel = ep.get_kernel(&node, &[vec![0, 2], vec![2]], 29).unwrap();
         let input = Owned::u8(&[0, 2], &[]);
         let mut output = Owned::zeros(DataType::Uint8, &[0, 2]);
         for raw in [i64::MIN, 1, i64::MAX] {
@@ -396,11 +397,11 @@ mod tests {
         assert!(output.to_u8().is_empty());
 
         let shapes = [static_shape([4, 2]), static_shape([1])];
-        let claim = ep.supports_op(&node, 28, &shapes, &dtypes, &[]);
+        let claim = ep.supports_op(&node, 29, &shapes, &dtypes, &[]);
         assert!(claim.reason().unwrap().contains("one length per batch"));
         node.attributes
             .insert("time_axis".into(), Attribute::Int(1));
-        let claim = ep.supports_op(&node, 28, &shapes, &dtypes, &[]);
+        let claim = ep.supports_op(&node, 29, &shapes, &dtypes, &[]);
         assert!(claim.reason().unwrap().contains("must be distinct"));
     }
 

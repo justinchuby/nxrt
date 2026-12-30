@@ -310,10 +310,22 @@ pub(crate) fn execute(
     let b_rank = b_shape.len();
     let a_batch_rank = a_rank.saturating_sub(2);
     let b_batch_rank = b_rank.saturating_sub(2);
-    for index in 0..geometry.result_len {
-        let row = index / geometry.n % geometry.m;
-        let col = index % geometry.n;
-        let batch = index / geometry.c_mat;
+    const COLS: usize = 8;
+    let a_m = if geometry.k == 0 || a_rank == 1 {
+        0
+    } else {
+        a_strides[a_rank - 2] as isize
+    };
+    let a_k = a_strides[a_rank - 1] as isize;
+    let b_k = b_strides[b_batch_rank] as isize;
+    let b_n = if geometry.k == 0 || b_rank == 1 {
+        0
+    } else {
+        b_strides[b_rank - 1] as isize
+    };
+    // Nonempty output implies positive matrix extent. Resolve leading
+    // broadcast axes once, then visit output positions in logical order.
+    for batch in 0..geometry.result_len / geometry.c_mat {
         let a_batch = broadcast_offset(
             batch,
             &geometry.batch_shape,
@@ -326,44 +338,80 @@ pub(crate) fn execute(
             &b_shape[..b_batch_rank],
             &b_strides[..b_batch_rank],
         );
-        let a_row = if a_rank == 1 {
-            0
+
+        // A single output column is contiguous along M. Share B across
+        // independent rows without transposing storage or changing write order.
+        let left = (&inputs[0], a_batch, a_k, a_m);
+        let right = (&inputs[1], b_batch, b_k, b_n);
+        let (rows, cols, outer, inner) = if geometry.n == 1 {
+            (1, geometry.m, right, left)
         } else {
-            row as i128 * a_strides[a_rank - 2] as i128
+            (geometry.m, geometry.n, left, right)
         };
-        let b_col = if b_rank == 1 {
-            0
-        } else {
-            col as i128 * b_strides[b_rank - 1] as i128
-        };
-        let mut sum = 0.0f64;
-        for k in 0..geometry.k {
-            let ai = a_batch as i128 + a_row + k as i128 * a_strides[a_rank - 1] as i128;
-            let bi = b_batch as i128
-                + b_col
-                + k as i128 * b_strides[b_rank - usize::from(b_rank > 1) - 1] as i128;
-            sum += read(&inputs[0], ai as isize) * read(&inputs[1], bi as isize);
-        }
-        let mut value = epilogue.alpha * sum;
-        if let Some(bias) = bias
-            && epilogue.beta != 0.0
-        {
-            value += epilogue.beta
-                * read(
-                    bias,
-                    broadcast_offset(index, &expected, bias.shape, bias.strides),
-                );
-        }
-        if epilogue.relu && value < 0.0 {
-            value = 0.0;
-        }
-        if region.bytes() == 0 {
-            write(output, offset(index, output.shape, output.strides), value);
-        } else {
-            // SAFETY: executor-owned, aligned f64 workspace is live, exclusive
-            // and disjoint from every input/output for this synchronous call.
-            unsafe {
-                scratch.add(index).write(value);
+        let (shared, a_batch, a_k, a_m) = outer;
+        let (panel, b_batch, b_k, b_n) = inner;
+        for row in 0..rows {
+            let a_row = a_batch + row as isize * a_m;
+            for col in (0..cols).step_by(COLS) {
+                let width = COLS.min(cols - col);
+                let b_col = b_batch + col as isize * b_n;
+                let mut sums = [0.0f64; COLS];
+                // Independent columns permit SIMD without reassociating K.
+                if width == COLS {
+                    for k in 0..geometry.k {
+                        let x = read(shared, a_row + k as isize * a_k);
+                        let at = b_col + k as isize * b_k;
+                        let values = if b_n == 1 && panel.dtype == DataType::Float64 {
+                            // SAFETY: the checked view includes all eight lanes
+                            // at unit stride, including the view byte offset.
+                            unsafe {
+                                panel
+                                    .data_ptr::<f64>()
+                                    .offset(at)
+                                    .cast::<[f64; COLS]>()
+                                    .read_unaligned()
+                            }
+                        } else {
+                            std::array::from_fn(|lane| read(panel, at + lane as isize * b_n))
+                        };
+                        for (sum, y) in sums.iter_mut().zip(values) {
+                            *sum += x * y;
+                        }
+                    }
+                } else {
+                    for k in 0..geometry.k {
+                        let x = read(shared, a_row + k as isize * a_k);
+                        let at = b_col + k as isize * b_k;
+                        for (lane, sum) in sums[..width].iter_mut().enumerate() {
+                            *sum += x * read(panel, at + lane as isize * b_n);
+                        }
+                    }
+                }
+                for (lane, &sum) in sums[..width].iter().enumerate() {
+                    let index = batch * geometry.c_mat + row * cols + col + lane;
+                    let mut value = epilogue.alpha * sum;
+                    if let Some(bias) = bias
+                        && epilogue.beta != 0.0
+                    {
+                        value += epilogue.beta
+                            * read(
+                                bias,
+                                broadcast_offset(index, &expected, bias.shape, bias.strides),
+                            );
+                    }
+                    if epilogue.relu && value < 0.0 {
+                        value = 0.0;
+                    }
+                    if region.bytes() == 0 {
+                        write(output, offset(index, output.shape, output.strides), value);
+                    } else {
+                        // SAFETY: executor-owned, aligned f64 workspace is live, exclusive
+                        // and disjoint from every input/output for this synchronous call.
+                        unsafe {
+                            scratch.add(index).write(value);
+                        }
+                    }
+                }
             }
         }
     }
@@ -461,6 +509,57 @@ mod tests {
     use super::*;
     use crate::kernels::{matmul::MatMulKernel, testutil::Owned};
     use nxrt_ep_api::{DevicePtrMut, Kernel, WorkspaceExecutionPreparation, WorkspacePreparation};
+
+    #[test]
+    fn f64_projection_column_tiles_preserve_order_broadcast_and_tails() {
+        let kernel = MatMulKernel::new(
+            Default::default(),
+            None,
+            crate::backend::CpuBackend::from_env().unwrap(),
+        );
+        let x = [1e25, 1., -1e25, 3., -1., 0.5, 2., -3.];
+        let a = Owned::f64(&[2, 1, 4], &x);
+        for n in [1, 7, 8, 9, 16, 19] {
+            let y: Vec<_> = (0..4 * n).map(|i| (i % n + 1) as f64 + 1e-12).collect();
+            let b = Owned::f64(&[4, n], &y);
+            for reverse in [false, true] {
+                let mut bv = b.view();
+                let strides = [n as i64, -1];
+                if reverse {
+                    bv.byte_offset = (n - 1) * 8;
+                    bv.strides = &strides;
+                }
+                let mut out = Owned::zeros(DataType::Float64, &[2, 1, n]);
+                kernel
+                    .execute(&[a.view(), bv], &mut [out.view_mut()])
+                    .unwrap();
+                for (i, value) in out.to_f64().into_iter().enumerate() {
+                    let col = if reverse { n - 1 - i % n } else { i % n };
+                    let expected = (0..4).fold(0.0, |s, k| s + x[i / n * 4 + k] * y[k * n + col]);
+                    assert_eq!(value.to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f64_projection_single_column_tiles_use_the_left_row_stride() {
+        let kernel = MatMulKernel::new(
+            Default::default(),
+            None,
+            crate::backend::CpuBackend::from_env().unwrap(),
+        );
+        let x: Vec<_> = (0..54).map(|i| i as f64 - 20.25).collect();
+        let a = Owned::f64(&[2, 9, 3], &x);
+        let b = Owned::f64(&[3], &[1.0, -2.0, 0.5]);
+        let mut out = Owned::zeros(DataType::Float64, &[2, 9]);
+        kernel
+            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .unwrap();
+        for (v, r) in out.to_f64().into_iter().zip(x.chunks_exact(3)) {
+            assert_eq!(v, r[0] - 2.0 * r[1] + 0.5 * r[2]);
+        }
+    }
 
     #[test]
     fn f64_projection_preserves_mantissa_vector_and_broadcast_strided_axes() {
@@ -637,7 +736,7 @@ mod tests {
                 .get_kernel(
                     &node,
                     &[a.shape.clone(), b.shape.clone(), bias.shape.clone()],
-                    if nd { 29 } else { 17 },
+                    29,
                 )
                 .unwrap();
             kernel.set_constant_inputs(&[false, true, true]);
@@ -753,7 +852,7 @@ mod tests {
         let mut node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
         node.attributes.insert("beta".into(), Attribute::Float(0.0));
         let kernel = provider
-            .get_kernel(&node, &[vec![1, 1], vec![1, 2], vec![1, 2]], 17)
+            .get_kernel(&node, &[vec![1, 1], vec![1, 2], vec![1, 2]], 29)
             .unwrap();
         let a = Owned::f64(&[1, 1], &[3.0]);
         let b = Owned::f64(&[1, 2], &[2.0, 4.0]);
@@ -806,7 +905,7 @@ mod tests {
                 node.set_domain("com.microsoft");
             }
             let kernel = provider
-                .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 17)
+                .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 29)
                 .unwrap();
             let a = Owned::f64(&[1, 2], &[1e-200, 2e-200]);
             let b = Owned::f64(&[2, 1], &[1e200, 3e200]);
@@ -839,20 +938,20 @@ mod tests {
         let bias = Owned::f64(&[4], &[0.0; 4]);
         let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
         let multiply = provider
-            .get_kernel(&node, &[vec![1, 1], vec![1, 4]], 17)
+            .get_kernel(&node, &[vec![1, 1], vec![1, 4]], 29)
             .unwrap();
         let add = provider
             .get_kernel(
                 &Node::new(NodeId(1), "Add", vec![], vec![]),
                 &[vec![1, 4], vec![4]],
-                17,
+                29,
             )
             .unwrap();
         let relu = provider
             .get_kernel(
                 &Node::new(NodeId(2), "Relu", vec![], vec![]),
                 &[vec![1, 4]],
-                17,
+                29,
             )
             .unwrap();
         let mut raw = Owned::zeros(DataType::Float64, &[1, 4]);
@@ -868,7 +967,7 @@ mod tests {
         let mut node = Node::new(NodeId(3), "FusedGemm", vec![], vec![]);
         node.set_domain("com.microsoft");
         let fused = provider
-            .get_kernel(&node, &[vec![1, 1], vec![1, 4], vec![4]], 17)
+            .get_kernel(&node, &[vec![1, 1], vec![1, 4], vec![4]], 29)
             .unwrap();
         let mut output = Owned::zeros(DataType::Float64, &[1, 4]);
         fused

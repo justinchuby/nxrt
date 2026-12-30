@@ -497,7 +497,7 @@ mod tests {
         );
     }
     #[test]
-    fn provider_runs_integer_matmul_at_opsets_21_and_29() {
+    fn provider_runs_integer_matmul_at_current_opset() {
         use crate::CpuExecutionProvider;
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::{Node, NodeId};
@@ -508,7 +508,8 @@ mod tests {
         let expected = u64::MAX
             .wrapping_mul(3)
             .wrapping_add(2u64.wrapping_mul(1 << 63));
-        for opset in [21, 29] {
+        {
+            let opset = 29;
             let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
             let claim = ep.supports_op(
                 &node,

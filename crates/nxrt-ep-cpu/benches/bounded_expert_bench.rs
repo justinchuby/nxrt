@@ -180,7 +180,7 @@ fn main() {
             .collect::<Vec<_>>(),
     )
     .expect("write exact benchmark output for numerical comparison");
-    let control = common::make_kernel("Relu", [], &[vec![16384]], 24);
+    let control = common::make_kernel("Relu", [], &[vec![16384]]);
     let values = Tensor::floats(FloatDType::F32, &[16384], &common::float_values(16384));
     let mut result = Tensor::zeros(FloatDType::F32, &[16384]);
     let control_cpu = usage().0;

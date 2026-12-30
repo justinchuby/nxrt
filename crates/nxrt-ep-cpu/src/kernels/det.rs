@@ -367,22 +367,22 @@ mod tests {
         use DataType::*;
         // Pinned ONNX test_det_2d and test_det_nd.
         let x = Owned::f32(&[2, 2], &[0., 1., 2., 3.]);
-        assert_eq!(execute(&x, Float32, &[], 11).to_f32(), [-2.]);
+        assert_eq!(execute(&x, Float32, &[], 29).to_f32(), [-2.]);
         let x = Owned::f32(
             &[3, 2, 2],
             &[1., 2., 3., 4., 1., 2., 2., 1., 1., 3., 3., 1.],
         );
-        let y = execute(&x, Float32, &[3], 22);
+        let y = execute(&x, Float32, &[3], 29);
         for (got, want) in y.to_f32().into_iter().zip([-2., -3., -8.]) {
             assert!((got - want).abs() <= 1e-6);
         }
 
         let values = [0., 2., 3., 0., 1., 2., 1., 2.];
         let x = Owned::f16(&[1, 2, 2, 2], &values);
-        assert_eq!(execute(&x, Float16, &[1, 2], 21).to_f16_as_f32(), [-6., 0.]);
+        assert_eq!(execute(&x, Float16, &[1, 2], 29).to_f16_as_f32(), [-6., 0.]);
         let x = Owned::bf16(&[1, 2, 2, 2], &values);
         assert_eq!(
-            execute(&x, BFloat16, &[1, 2], 22).to_bf16_as_f32(),
+            execute(&x, BFloat16, &[1, 2], 29).to_bf16_as_f32(),
             [-6., 0.]
         );
 
@@ -391,12 +391,12 @@ mod tests {
             diag[i * 5] = v;
         }
         let x = Owned::f64(&[4, 4], &diag);
-        let result = execute(&x, Float64, &[], 11).to_f64()[0];
+        let result = execute(&x, Float64, &[], 29).to_f64()[0];
         assert!((result - 1.0).abs() < 1e-14);
         let x = Owned::f32(&[2, 0, 0], &[]);
-        assert_eq!(execute(&x, Float32, &[2], 22).to_f32(), [1., 1.]);
+        assert_eq!(execute(&x, Float32, &[2], 29).to_f32(), [1., 1.]);
         let x = Owned::f32(&[0, 3, 3], &[]);
-        assert!(execute(&x, Float32, &[0], 22).to_f32().is_empty());
+        assert!(execute(&x, Float32, &[0], 29).to_f32().is_empty());
     }
 
     #[test]
@@ -404,11 +404,11 @@ mod tests {
         use DataType::*;
         let ep = CpuExecutionProvider::new().unwrap();
         for (opset, dtype, shape, reason) in [
-            (10, Float32, vec![2, 2], "since opset 11"),
-            (21, BFloat16, vec![2, 2], "requires opset 22"),
-            (22, Int32, vec![2, 2], "Int32"),
-            (22, Float32, vec![2], "rank"),
-            (22, Float32, vec![2, 3], "square"),
+            (10, Float32, vec![2, 2], "requires opset 29"),
+            (21, BFloat16, vec![2, 2], "requires opset 29"),
+            (29, Int32, vec![2, 2], "Int32"),
+            (29, Float32, vec![2], "rank"),
+            (29, Float32, vec![2, 3], "square"),
         ] {
             let claim = ep.supports_op(&node(), opset, &[static_shape(shape)], &[dtype], &[]);
             assert!(
@@ -416,13 +416,11 @@ mod tests {
                 "{claim:?}"
             );
         }
-        let kernel = ep.get_kernel(&node(), &[vec![2, 2]], 21).unwrap();
+        let kernel = ep.get_kernel(&node(), &[vec![2, 2]], 29).unwrap();
         let x = Owned::bf16(&[2, 2], &[0., 1., 2., 3.]);
         let mut y = Owned::zeros(BFloat16, &[]);
-        let err = kernel
-            .execute(&[x.view()], &mut [y.view_mut()])
-            .unwrap_err();
-        assert!(err.to_string().contains("requires opset 22"), "{err}");
+        kernel.execute(&[x.view()], &mut [y.view_mut()]).unwrap();
+        assert_eq!(y.to_bf16_as_f32(), [-2.]);
 
         let x = Owned::f32(&[2, 2], &[0., 1., 2., 3.]);
         let mut y = Owned::zeros(Float32, &[1]);

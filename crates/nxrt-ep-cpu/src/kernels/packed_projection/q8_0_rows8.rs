@@ -1,4 +1,4 @@
-//! Governed persistent `rows8` repacking and AVX-512/AVX2/scalar kernels for
+//! Governed persistent `rows8` repacking and AVX-512/AVX2/baseline kernels for
 //! explicit `activation_arithmetic='q8_0'` (`Q8_0`, `Q5_0`, `Q4_0`).
 //!
 //! Interleaves 8 output rows per 32-element block into contiguous cache lines
@@ -8,16 +8,18 @@
 //! horizontal reductions and a single sequential hardware prefetch stream.
 //!
 //! Every block computes the exact same `i32` integer dot and the exact same
-//! `f32` accumulation order as [`super::q8_0_row_dot_scalar`], so outputs are
+//! `f32` accumulation order as [`super::q8_0_row_dot`], so outputs are
 //! bit-identical (0 ULP) to the scalar reference.
 use super::super::block_quantized_matmul::BlockFormat;
 use super::super::decoded_projection::ProjectionScratch;
+#[cfg(test)]
+use super::q8_0_row_dot_scalar;
 #[cfg(target_arch = "x86_64")]
 use super::rows8_common::{GEMM_ROWS4, GEMM_ROWS8};
 use super::rows8_common::{f32_le as read_f32_le, parallel_repack_groups, u32_le as read_u32_le};
 use super::{
     ACTIVATION_BYTES, DotFormat, QK, dispatch_row_major_columns, error, prepare_activations,
-    q8_0_row_dot_scalar, q8_geometry,
+    q8_0_row_dot, q8_geometry,
 };
 use nxrt_ep_api::Result;
 
@@ -161,88 +163,44 @@ pub(super) fn repack(
     Ok(())
 }
 
-/// Scalar reference over one repacked `rows8` group, bit-identical to
-/// [`q8_0_row_dot_scalar`] for every lane.
-fn rows8_dot_scalar(format: DotFormat, group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
-    let g_bytes = group_block_bytes(format);
-    let mut sums = [0.0f32; ROWS8];
+fn rows8_baseline(format: DotFormat, group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+    let mut sums = [0.; ROWS8];
     for (block, activation) in group
-        .chunks_exact(g_bytes)
+        .chunks_exact(group_block_bytes(format))
         .zip(activations.chunks_exact(ACTIVATION_BYTES))
     {
         let a_scale = half::f16::from_le_bytes([activation[0], activation[1]]).to_f32();
-        let a = &activation[2..];
-        let a_sum: i32 = a.iter().map(|&b| i32::from(b as i8)).sum();
-        let mut dots = [0i32; ROWS8];
-        match format {
-            DotFormat::Q8_0 => {
-                for t in 0..8 {
-                    let base = 32 + t * 32;
-                    for lane in 0..ROWS8 {
-                        let q = &block[base + 4 * lane..base + 4 * lane + 4];
-                        let mut s = 0i32;
-                        for j in 0..4 {
-                            s += i32::from(q[j]) * i32::from(a[4 * t + j] as i8);
-                        }
-                        dots[lane] += s;
-                    }
-                }
-                for dot in &mut dots {
-                    *dot -= a_sum << 7;
-                }
-            }
-            DotFormat::Q4_0 => {
-                for t in 0..4 {
-                    let base = 32 + t * 32;
-                    for lane in 0..ROWS8 {
-                        let q = &block[base + 4 * lane..base + 4 * lane + 4];
-                        let mut s = 0i32;
-                        for j in 0..4 {
-                            s += i32::from(q[j] & 0x0f) * i32::from(a[4 * t + j] as i8)
-                                + i32::from(q[j] >> 4) * i32::from(a[16 + 4 * t + j] as i8);
-                        }
-                        dots[lane] += s;
-                    }
-                }
-                for dot in &mut dots {
-                    *dot -= a_sum << 3;
-                }
-            }
-            DotFormat::Q5_0 => {
-                for t in 0..4 {
-                    let base = 32 + t * 32;
-                    let mask_lo = read_u32_le(block, 160 + 4 * t);
-                    let mask_hi = read_u32_le(block, 176 + 4 * t);
-                    for lane in 0..ROWS8 {
-                        let q = &block[base + 4 * lane..base + 4 * lane + 4];
-                        let mut s = 0i32;
-                        for j in 0..4 {
-                            let bit_idx = 4 * lane + j;
-                            let lo =
-                                i32::from(q[j] & 0x0f) + (((mask_lo >> bit_idx) & 1) as i32 * 16);
-                            let hi =
-                                i32::from(q[j] >> 4) + (((mask_hi >> bit_idx) & 1) as i32 * 16);
-                            s += lo * i32::from(a[4 * t + j] as i8)
-                                + hi * i32::from(a[16 + 4 * t + j] as i8);
-                        }
-                        dots[lane] += s;
-                    }
-                }
-                for dot in &mut dots {
-                    *dot -= a_sum << 4;
+        let a = std::array::from_fn::<_, 32, _>(|i| activation[2 + i] as i8);
+        let mut dots = [0; ROWS8];
+        for t in 0..8 {
+            let values = &block[32 + (t % 4) * 32..];
+            let codes = &a[t * 4..];
+            match format {
+                DotFormat::Q8_0 => super::baseline::accumulate8(&mut dots, codes, |i| {
+                    (block[32 + t * 32 + i] ^ 128) as i8
+                }),
+                DotFormat::Q4_0 => super::baseline::accumulate8(&mut dots, codes, |i| {
+                    ((values[i] >> (4 * (t / 4))) & 15) as i8 - 8
+                }),
+                DotFormat::Q5_0 => {
+                    let bits = read_u32_le(block, 160 + 4 * t);
+                    super::baseline::accumulate8(&mut dots, codes, |i| {
+                        (((values[i] >> (4 * (t / 4))) & 15) | ((((bits >> i) & 1) as u8) << 4))
+                            as i8
+                            - 16
+                    });
                 }
             }
         }
         for lane in 0..ROWS8 {
-            let w_scale = read_f32_le(block, 4 * lane);
-            sums[lane] += dots[lane] as f32 * (w_scale * a_scale);
+            sums[lane] += dots[lane] as f32 * (read_f32_le(block, 4 * lane) * a_scale);
         }
     }
     sums
 }
 
 /// Cold-path verification when any lane in `sums` is non-finite: re-evaluates
-/// via `q8_0_row_dot_scalar` so non-finite weight scales produce the exact same
+/// via `q8_0_row_dot` so non-finite weight scales produce the exact same
 /// actionable error while finite-weight overflow preserves the exact result.
 #[cold]
 #[inline(never)]
@@ -257,7 +215,7 @@ fn verify_nonfinite_group(
     for (lane, slot) in out.iter_mut().enumerate() {
         let feature = first_feature + lane;
         let w = &packed[feature * row_stride..(feature + 1) * row_stride];
-        *slot = q8_0_row_dot_scalar(format, feature, w, activations)?;
+        *slot = q8_0_row_dot(format, feature, w, activations)?;
     }
     Ok(out)
 }
@@ -287,12 +245,12 @@ fn eval_group_m1(
                 // SAFETY: runtime detected avx2 + f16c.
                 unsafe { simd::rows8_dot_avx2(format, group, activation) }
             } else {
-                rows8_dot_scalar(format, group, activation)
+                rows8_baseline(format, group, activation)
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            rows8_dot_scalar(format, group, activation)
+            rows8_baseline(format, group, activation)
         }
     };
     if dots.iter().all(|v| v.is_finite()) {

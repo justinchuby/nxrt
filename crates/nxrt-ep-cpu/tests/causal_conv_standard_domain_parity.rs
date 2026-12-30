@@ -66,7 +66,7 @@ fn run(
         None => vec![],
     };
 
-    make_kernel("CausalConvWithState", attrs, &shapes, 27)
+    make_kernel("CausalConvWithState", attrs, &shapes)
         .execute(&views, &mut [output.view_mut(), present.view_mut()])
         .expect("CausalConvWithState executes under the ai.onnx domain");
     (output.to_f32(), present.to_f32())
@@ -129,7 +129,6 @@ fn silu_is_applied_after_the_bias() {
         "CausalConvWithState",
         vec![("activation", Attribute::String(b"silu".to_vec()))],
         &[vec![1, 1, 4], vec![1, 1, 3]],
-        27,
     )
     .execute(
         &[input.view(), weight.view()],
@@ -153,7 +152,6 @@ fn narrow_silu_rounds_the_preactivation_before_activating() {
         "CausalConvWithState",
         [("activation", Attribute::String(b"silu".to_vec()))],
         &[shape.to_vec(), shape.to_vec()],
-        27,
     );
     // Both dtypes produce a different final value if SiLU sees the unrounded
     // f32 product instead of the convolution result rounded to the input dtype.
@@ -182,7 +180,6 @@ fn swish_is_the_same_function_as_silu() {
             "CausalConvWithState",
             vec![("activation", Attribute::String(name.as_bytes().to_vec()))],
             &[vec![1, 1, 4], vec![1, 1, 3]],
-            27,
         )
         .execute(
             &[input.view(), weight.view()],
@@ -221,7 +218,6 @@ fn an_omitted_bias_before_a_present_past_state_is_not_read_as_the_bias() {
             vec![],
             STATE_SHAPE.to_vec(),
         ],
-        27,
     )
     .execute(
         &[input.view(), weight.view(), absent_bias, past.view()],
@@ -262,7 +258,6 @@ fn causal_conv_opset29_keeps_raw_history_across_short_empty_and_long_chunks() {
             "CausalConvWithState",
             [("dilation", Attribute::Int(2))],
             &shapes,
-            29,
         )
         .execute(&inputs, &mut [output.view_mut(), present.view_mut()])
         .unwrap();
@@ -317,12 +312,7 @@ fn causal_conv_opset29_requires_one_dtype_for_all_inputs() {
     let weight = Tensor::floats(FloatDType::F16, &shape, &[1.0]);
     let mut output = Tensor::zeros(FloatDType::F32, &shape);
     let mut present = Tensor::zeros(FloatDType::F32, &[1, 1, 0]);
-    let kernel = make_kernel(
-        "CausalConvWithState",
-        [],
-        &[shape.to_vec(), shape.to_vec()],
-        29,
-    );
+    let kernel = make_kernel("CausalConvWithState", [], &[shape.to_vec(), shape.to_vec()]);
     let error = kernel
         .execute(
             &[input.view(), weight.view()],

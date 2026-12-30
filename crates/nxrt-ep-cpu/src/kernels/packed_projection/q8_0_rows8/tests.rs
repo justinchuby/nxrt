@@ -330,7 +330,7 @@ fn avx_vnni_q8_0_q5_0_q4_0_rows8_and_gemm4_match_scalar_bit_for_bit() {
         let g0 = &r8[..group_stride];
         let check = |m1: [f32; ROWS8], m4: [[f32; ROWS8]; GEMM_ROWS4], label: &str| {
             for r in 0..GEMM_ROWS4 {
-                let want = rows8_dot_scalar(format, g0, a_refs[r]);
+                let want = rows8_baseline(format, g0, a_refs[r]);
                 for lane in 0..ROWS8 {
                     assert_eq!(
                         m4[r][lane].to_bits(),

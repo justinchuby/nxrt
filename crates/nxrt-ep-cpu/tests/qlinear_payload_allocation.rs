@@ -66,7 +66,7 @@ fn strided_operands_and_typed_quantization_refill_admitted_payload_lanes() {
                     .get_kernel(
                         &Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]),
                         &[],
-                        23,
+                        29,
                     )
                     .unwrap();
                 let mut y = [0u8; 3 * 19];
@@ -155,7 +155,7 @@ fn native_avx2_pairs_and_packed_panels_borrow_the_operation_loan() {
                 .get_kernel(
                     &Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]),
                     &[],
-                    10,
+                    29,
                 )
                 .unwrap();
             let mut y = vec![0xa5u8; M * N];

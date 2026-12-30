@@ -101,7 +101,7 @@ impl BlockFormat {
     pub(crate) fn parse_projection(value: &str) -> Result<Self> {
         if let Some(format) = nxrt_ir::dequantize_packed::Format::parse(value) {
             return Ok(
-                super::dequantize_packed::legacy_block_format(format).unwrap_or(Self::Onnx(format))
+                super::dequantize_packed::projection_format(format).unwrap_or(Self::Onnx(format))
             );
         }
         Self::parse(value)
@@ -193,7 +193,7 @@ impl BlockFormat {
         }
     }
 
-    fn decoder(self) -> fn(&[u8], &mut [f32]) {
+    pub(super) fn decoder(self) -> fn(&[u8], &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             return match self {
@@ -209,6 +209,7 @@ impl BlockFormat {
                 Self::Mxfp4 => decode_mxfp4_block_neon_dispatch,
                 Self::Iq4Nl => decode_iq4_nl_block_neon_dispatch,
                 Self::Iq4Xs => decode_iq4_xs_block_neon_dispatch,
+                Self::Iq3S => decode_iq3_s_neon_dispatch,
                 _ => self.scalar_decoder(),
             };
         }
@@ -2601,6 +2602,72 @@ unsafe fn decode_nibbles_scaled_neon(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn decode_iq3_s_neon_dispatch(block: &[u8], output: &mut [f32]) {
+    // SAFETY: BlockFormat::decoder checks NEON before selecting this decoder.
+    unsafe { decode_iq3_s_neon(block, output) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_iq3_s_neon(block: &[u8], output: &mut [f32]) {
+    use std::arch::aarch64::*;
+    assert_eq!(block.len(), IQ3_S_BLOCK_BYTES);
+    assert_eq!(output.len(), IQ_SUPER_QK);
+    let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+    let bits = vcreate_u8(0x8040201008040201);
+    for group in 0..8 {
+        let nibble = (block[106 + group / 2] >> (4 * (group % 2))) & 15;
+        let delta = vdupq_n_f32(scale * f32::from(1 + 2 * nibble));
+        let high = block[66 + group];
+        for pair in 0..4 {
+            let offset = group * 8 + pair * 2;
+            let grid = |i: usize| {
+                let index = usize::from(block[2 + offset + i])
+                    | (usize::from((high >> (pair * 2 + i)) & 1) << 8);
+                u64::from(IQ3S_GRID[index])
+            };
+            let magnitudes = vcreate_u8(grid(0) | (grid(1) << 32));
+            let signs = vtst_u8(vdup_n_u8(block[74 + offset / 2]), bits);
+            // Apply signs to the small integer magnitudes before widening.
+            let signed = vmovl_s8(vreinterpret_s8_u8(vsub_u8(
+                veor_u8(magnitudes, signs),
+                signs,
+            )));
+            let lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(signed)));
+            let hi = vcvtq_f32_s32(vmovl_high_s16(signed));
+            // SAFETY: each pair fills eight consecutive lanes in the checked 256-lane output.
+            unsafe {
+                let dst = output.as_mut_ptr().add(4 * offset);
+                vst1q_f32(dst, vmulq_f32(delta, lo));
+                vst1q_f32(dst.add(4), vmulq_f32(delta, hi));
+            }
+        }
+    }
+}
+
+/// Both IQ2 and IQ3 store eight positive, signed-byte-sized magnitudes
+/// per sign mask. Expand signs before widening so a whole group can be
+/// converted together. This also handles IQ3
+/// groups assembled from two independent four-lane dictionary entries.
+#[inline(always)]
+fn signed_grid(grid: u64, signs: u8, scale: f32, out: &mut [f32]) {
+    let out = &mut out[..8];
+    let mags = grid.to_le_bytes();
+    for i in 0..8 {
+        let mask = 0u8.wrapping_sub((signs >> i) & 1);
+        let signed = (mags[i] ^ mask).wrapping_sub(mask) as i8;
+        out[i] = scale * f32::from(signed);
+    }
+}
+
+#[inline(always)]
+fn offset_grid(grid: u64, delta: f32, scale: f32, out: &mut [f32]) {
+    for (y, q) in out[..8].iter_mut().zip(grid.to_le_bytes()) {
+        *y = scale * (f32::from(q as i8) + delta);
+    }
+}
+
 fn decode_iq3_s_block(block: &[u8], output: &mut [f32]) {
     debug_assert_eq!(block.len(), IQ3_S_BLOCK_BYTES);
     debug_assert_eq!(output.len(), IQ_SUPER_QK);
@@ -2627,20 +2694,12 @@ fn decode_iq3_s_block(block: &[u8], output: &mut [f32]) {
                 let grid1 = IQ3S_GRID[index1];
                 let sign_mask = signs[sign_base + vector];
                 let vector_base = output_base + vector * 8;
-                for j in 0..4 {
-                    let magnitude0 = ((grid0 >> (8 * j)) & 0xff) as f32;
-                    let magnitude1 = ((grid1 >> (8 * j)) & 0xff) as f32;
-                    output[vector_base + j] = if sign_mask & (1 << j) != 0 {
-                        -subscale * magnitude0
-                    } else {
-                        subscale * magnitude0
-                    };
-                    output[vector_base + j + 4] = if sign_mask & (1 << (j + 4)) != 0 {
-                        -subscale * magnitude1
-                    } else {
-                        subscale * magnitude1
-                    };
-                }
+                signed_grid(
+                    u64::from(grid0) | (u64::from(grid1) << 32),
+                    sign_mask,
+                    subscale,
+                    &mut output[vector_base..],
+                );
             }
         }
     }
@@ -2668,20 +2727,12 @@ fn decode_iq3_xxs_block(block: &[u8], output: &mut [f32]) {
             let grid0 = IQ3XXS_GRID[quants[quant_base + 2 * vector] as usize];
             let grid1 = IQ3XXS_GRID[quants[quant_base + 2 * vector + 1] as usize];
             let output_base = group32 * 32 + vector * 8;
-            for j in 0..4 {
-                let magnitude0 = ((grid0 >> (8 * j)) & 0xff) as f32;
-                let magnitude1 = ((grid1 >> (8 * j)) & 0xff) as f32;
-                output[output_base + j] = if sign_mask & (1 << j) != 0 {
-                    -subscale * magnitude0
-                } else {
-                    subscale * magnitude0
-                };
-                output[output_base + j + 4] = if sign_mask & (1 << (j + 4)) != 0 {
-                    -subscale * magnitude1
-                } else {
-                    subscale * magnitude1
-                };
-            }
+            signed_grid(
+                u64::from(grid0) | (u64::from(grid1) << 32),
+                sign_mask,
+                subscale,
+                &mut output[output_base..],
+            );
         }
     }
 }
@@ -2705,14 +2756,7 @@ fn decode_iq2_s_block(block: &[u8], output: &mut [f32]) {
             let grid = IQ2S_GRID[index];
             let sign_mask = signs[group32 * 4 + vector];
             let output_base = group32 * 32 + vector * 8;
-            for j in 0..8 {
-                let magnitude = ((grid >> (8 * j)) & 0xff) as f32;
-                output[output_base + j] = if sign_mask & (1 << j) != 0 {
-                    -subscale * magnitude
-                } else {
-                    subscale * magnitude
-                };
-            }
+            signed_grid(grid, sign_mask, subscale, &mut output[output_base..]);
         }
     }
 }
@@ -2733,14 +2777,7 @@ fn decode_iq2_xs_block(block: &[u8], output: &mut [f32]) {
             let grid = IQ2XS_GRID[usize::from(quant & 511)];
             let sign_mask = IQ2XS_SIGNS[usize::from(quant >> 9)];
             let output_base = group32 * 32 + vector * 8;
-            for j in 0..8 {
-                let magnitude = ((grid >> (8 * j)) & 0xff) as f32;
-                output[output_base + j] = if sign_mask & (1 << j) != 0 {
-                    -subscale * magnitude
-                } else {
-                    subscale * magnitude
-                };
-            }
+            signed_grid(grid, sign_mask, subscale, &mut output[output_base..]);
         }
     }
 }
@@ -2762,14 +2799,7 @@ fn decode_iq2_xxs_block(block: &[u8], output: &mut [f32]) {
             let grid = IQ2XXS_GRID[block[base + vector] as usize];
             let sign_mask = IQ2XS_SIGNS[((metadata >> (7 * vector)) & 127) as usize];
             let output_base = group32 * 32 + vector * 8;
-            for j in 0..8 {
-                let magnitude = ((grid >> (8 * j)) & 0xff) as f32;
-                output[output_base + j] = if sign_mask & (1 << j) != 0 {
-                    -subscale * magnitude
-                } else {
-                    subscale * magnitude
-                };
-            }
+            signed_grid(grid, sign_mask, subscale, &mut output[output_base..]);
         }
     }
 }
@@ -2795,10 +2825,7 @@ fn decode_iq1_s_block(block: &[u8], output: &mut [f32]) {
                 | (usize::from((qh >> (3 * vector)) & 7) << 8);
             let grid = IQ1S_GRID[index];
             let output_base = group32 * 32 + vector * 8;
-            for j in 0..8 {
-                let value = ((grid >> (8 * j)) & 0xff) as u8 as i8;
-                output[output_base + j] = subscale * (f32::from(value) + delta);
-            }
+            offset_grid(grid, delta, subscale, &mut output[output_base..]);
         }
     }
 }
@@ -2839,10 +2866,7 @@ fn decode_iq1_m_block(block: &[u8], output: &mut [f32]) {
             let subscale = if vector < 2 { subscale1 } else { subscale2 };
             let grid = IQ1S_GRID[index];
             let output_base = group32 * 32 + vector * 8;
-            for j in 0..8 {
-                let value = ((grid >> (8 * j)) & 0xff) as u8 as i8;
-                output[output_base + j] = subscale * (f32::from(value) + delta);
-            }
+            offset_grid(grid, delta, subscale, &mut output[output_base..]);
         }
     }
 }
@@ -4683,6 +4707,23 @@ mod tests {
         // Byte 0x98 therefore gives 2.5*codebook[8] = 2.5 at y[0] and
         // 2.5*codebook[9] = 32.5 at y[16].
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn iq3_s_dispatch_matches_scalar_for_all_signs_and_grid_indices() {
+        let decode = BlockFormat::Iq3S.decoder();
+        for byte in 0..=255u8 {
+            for high in [0, 255, byte] {
+                let mut block = [byte; IQ3_S_BLOCK_BYTES];
+                block[66..74].fill(high);
+                block[..2].copy_from_slice(&[byte, [0, 128, 60, 188][usize::from(high % 4)]]);
+                let mut got = [0.; IQ_SUPER_QK];
+                let mut expected = got;
+                decode(&block, &mut got);
+                decode_iq3_s_block(&block, &mut expected);
+                assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+        }
     }
 
     #[test]

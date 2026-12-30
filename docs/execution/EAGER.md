@@ -237,7 +237,7 @@ out = nxrt.dispatch(
     inputs=[a, b],                # positional inputs (required)
     # --- optional ---
     domain="",                    # ONNX domain (default: standard "")
-    opset=26,                     # opset version (default: context opset)
+    opset=29,                     # opset version (default: context opset)
     # All other kwargs → ONNX attributes
     alpha=0.5,                    # attribute
 )
@@ -280,28 +280,19 @@ ONNX opsets introduce breaking changes: parameters move from attributes to input
 default values change, new required parameters appear. Users need control without
 surprises.
 
-### 5.2 Three Levels of Control
+### 5.2 Native CPU dispatch
+
+Standard ONNX calls default to the current revision (29). An explicit
+version must match that revision. An Eager call has no source graph on
+which to run version adapters. Use a session for an older ONNX model.
+Other domains resolve versions independently.
 
 ```python
-import nxrt
-
-# Level 1: Global default (process-wide)
-nxrt.default_opset           # 26 (latest at nxrt release)
-nxrt.default_opset = 18      # pin everything to opset 18
-
-# Level 2: Context manager (block-scoped)
-with nxrt.opset(18):
-    out = nxrt.ops.resize(x, sizes=target)  # opset 18 semantics
-
-# Level 3: Per-call (finest granularity, dispatch() only)
-out = nxrt.dispatch("Resize", [x, roi, scales, sizes], opset=11)
+out = nxrt.dispatch("Add", [a, b])
+out = nxrt.dispatch("Add", [a, b], opset=29)
 ```
 
-> **Note:** `dispatch()` accepts any opset version for forward compatibility, but kernel availability follows OPERATORS.md — minimum supported opset is 17. Lower opset versions will use the opset-17 kernel semantics (backward-compatible per ONNX spec).
-
-**Priority:** `dispatch(opset=N)` > `with nxrt.opset(N)` > `nxrt.default_opset`
-
-### 5.3 Context Manager Implementation
+### 5.3 Proposed Context Manager Implementation
 
 ```python
 class opset:
@@ -310,9 +301,9 @@ class opset:
     Supports standard domain + custom domains via keyword arguments.
 
     Examples:
-        with nxrt.opset(18):                          # standard domain = 18
+        with nxrt.opset(29):                          # standard domain = 29
         with nxrt.opset(microsoft=2):                  # com.microsoft = 2
-        with nxrt.opset(18, microsoft=2, ml=3):        # multiple domains
+        with nxrt.opset(29, microsoft=2, ml=3):        # multiple domains
     """
 
     # Convenient aliases for common domains
@@ -422,8 +413,8 @@ out = ms.ops.fused_matmul(a, b, alpha=0.5)  # if registered
 
 ```python
 # Context manager supports per-domain opset
-with nxrt.opset(18, microsoft=2):
-    out1 = nxrt.ops.relu(x)                                       # standard opset 18
+with nxrt.opset(29, microsoft=2):
+    out1 = nxrt.ops.relu(x)                                       # standard opset 29
     out2 = nxrt.dispatch("FusedMatMul", [a, b],
                          domain="com.microsoft", alpha=0.5)        # microsoft opset 2
 

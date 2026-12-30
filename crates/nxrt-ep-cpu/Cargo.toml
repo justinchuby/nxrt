@@ -10,6 +10,8 @@ categories = ["science", "hardware-support"]
 
 [features]
 fusion-ablation = ["nxrt-optimizer/fusion-ablation"]
+# Portable integer microkernels for targets without baseline vector instructions.
+scalar-fallback = []
 default = ["full"]
 # Default-on compatibility umbrella. Minimal builds disable defaults and select
 # only the capability groups emitted by the operator-selection manifest.

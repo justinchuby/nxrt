@@ -251,7 +251,7 @@ fn ordered_executor_keeps_automatic_cuda_string_split_but_not_in_strict_mode() {
 
 fn if_with_captured_inputs(cond_name: &str, then_branch: Graph, else_branch: Graph) -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     let cond = graph.create_named_value(cond_name, DataType::Bool, vec![]);
     let output = graph.create_named_value("y", DataType::Float32, static_shape([4]));

@@ -4,7 +4,7 @@
 //!
 //! Uses single-instruction `_mm256_dpbusd_avx_epi32` in place of AVX2's
 //! 3-instruction `vpmaddubsw + vpmaddwd + vpaddd` chain while preserving exact
-//! 0-ULP bit-identity with [`super::q4_k_rows8_scalar`].
+//! 0-ULP bit-identity with [`super::q4_k_rows8_baseline`].
 use super::*;
 use std::arch::x86_64::*;
 

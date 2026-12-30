@@ -134,8 +134,8 @@ fn rows8_f32(block: &[u8], at: usize) -> f32 {
 }
 
 /// Scalar reference over one rows8 group; per row it computes the same
-/// integers and f32 sequence as [`q4_k_row_scalar`].
-pub(super) fn q4_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+/// integers and f32 sequence as [`q4_k_row_baseline`].
+pub(super) fn q4_k_rows8_baseline(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
     let mut sums = [0f32; ROWS8];
     for (block, activation) in group
         .chunks_exact(Q4_K_ROWS8_BYTES)
@@ -143,38 +143,35 @@ pub(super) fn q4_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
     {
         let codes = Q8KBlock::from_array(activation).codes();
         let d = activation_scale(activation);
-        for (lane, sum) in sums.iter_mut().enumerate() {
-            let (mut scaled, mut minimum) = (0i32, 0i32);
-            for pair in 0..4 {
-                let (mut dot_lo, mut dot_hi) = (0i32, 0i32);
-                for t in 0..8 {
-                    let q4 = &block[ROWS8_QUANTS + (pair * 8 + t) * 32 + 4 * lane..][..4];
-                    let a_lo = &codes[64 * pair + 4 * t..][..4];
-                    let a_hi = &codes[64 * pair + 32 + 4 * t..][..4];
-                    for i in 0..4 {
-                        dot_lo += i32::from(q4[i] & 15) * i32::from(a_lo[i]);
-                        dot_hi += i32::from(q4[i] >> 4) * i32::from(a_hi[i]);
-                    }
-                }
-                let sub_lo = 2 * pair;
-                let sub_hi = sub_lo + 1;
-                scaled += i32::from(block[ROWS8_SCALES + 8 * sub_lo + lane]) * dot_lo
-                    + i32::from(block[ROWS8_SCALES + 8 * sub_hi + lane]) * dot_hi;
-                minimum += i32::from(block[ROWS8_MINS + 8 * sub_lo + lane])
-                    * (activation_sum(activation, 2 * sub_lo)
-                        + activation_sum(activation, 2 * sub_lo + 1))
-                    + i32::from(block[ROWS8_MINS + 8 * sub_hi + lane])
-                        * (activation_sum(activation, 2 * sub_hi)
-                            + activation_sum(activation, 2 * sub_hi + 1));
+        let mut scaled = [0; ROWS8];
+        let mut minimum = [0; ROWS8];
+        for sub in 0..8 {
+            let mut dots = [0; ROWS8];
+            for t in 0..8 {
+                let quants = &block[ROWS8_QUANTS + (sub / 2 * 8 + t) * 32..];
+                super::baseline::accumulate8(&mut dots, &codes[sub * 32 + 4 * t..], |i| {
+                    ((quants[i] >> (4 * (sub % 2))) & 15) as i8
+                });
             }
-            *sum += (d * rows8_f32(block, 4 * lane)) * scaled as f32
-                - (d * rows8_f32(block, 32 + 4 * lane)) * minimum as f32;
+            let sum = activation_sum(activation, 2 * sub) + activation_sum(activation, 2 * sub + 1);
+            for lane in 0..ROWS8 {
+                scaled[lane] += i32::from(block[ROWS8_SCALES + 8 * sub + lane]) * dots[lane];
+                minimum[lane] += i32::from(block[ROWS8_MINS + 8 * sub + lane]) * sum;
+            }
+        }
+        for lane in 0..ROWS8 {
+            sums[lane] += (d * rows8_f32(block, 4 * lane)) * scaled[lane] as f32
+                - (d * rows8_f32(block, 32 + 4 * lane)) * minimum[lane] as f32;
         }
     }
     sums
 }
 
 pub(super) fn rows8_dot() -> Rows8Dot {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if let Some(k) = super::rows8_dotprod::select::<false>() {
+        return k.rows8;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::isa::avx512_vnni() {
@@ -187,7 +184,7 @@ pub(super) fn rows8_dot() -> Rows8Dot {
             return q4_k_rows8_avx2_dispatch;
         }
     }
-    q4_k_rows8_scalar
+    q4_k_rows8_baseline
 }
 
 pub(super) fn rows16_dot() -> Option<Rows16Dot> {
@@ -204,15 +201,19 @@ pub(super) fn rows16_dot() -> Option<Rows16Dot> {
 }
 
 /// Scalar reference for the prefill tile: each activation row independently
-/// through [`q4_k_rows8_scalar`].
-pub(super) fn q4_k_rows8_gemm_scalar(
+/// through [`q4_k_rows8_baseline`].
+pub(super) fn q4_k_rows8_gemm_baseline(
     group: &[u8],
     activations: [&[u8]; GEMM_ROWS],
 ) -> [[f32; ROWS8]; GEMM_ROWS] {
-    activations.map(|activation| q4_k_rows8_scalar(group, activation))
+    activations.map(|activation| q4_k_rows8_baseline(group, activation))
 }
 
 pub(super) fn rows8_gemm_dot() -> Rows8GemmDot {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if let Some(k) = super::rows8_dotprod::select::<false>().and_then(|k| k.gemm4) {
+        return k;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::isa::avx512_vnni() {
@@ -225,7 +226,7 @@ pub(super) fn rows8_gemm_dot() -> Rows8GemmDot {
             return q4_k_rows8_gemm_avx2_dispatch;
         }
     }
-    q4_k_rows8_gemm_scalar
+    q4_k_rows8_gemm_baseline
 }
 
 pub(super) fn rows8_gemm8_dot() -> Option<Rows8Gemm8Dot> {
@@ -298,32 +299,35 @@ impl KFormat {
         }
         #[cfg(target_arch = "x86_64")]
         {
+            if let Some((row, _)) = ssse3::for_format(self) {
+                return row;
+            }
             if crate::isa::avx512_vnni() {
                 return match self {
-                    Self::Q2K => q2_k_row_scalar,
+                    Self::Q2K => q2_k_row_baseline,
                     Self::Q4K => q4_k_row_avx512_dispatch,
-                    Self::Q5K => q5_k_row_scalar,
+                    Self::Q5K => q5_k_row_baseline,
                     Self::Q6K => q6_k_row_avx512_dispatch,
                 };
             }
             if std::arch::is_x86_feature_detected!("avx2") {
                 return match self {
-                    Self::Q2K => q2_k_row_scalar,
+                    Self::Q2K => q2_k_row_baseline,
                     Self::Q4K => q4_k_row_avx2_dispatch,
-                    Self::Q5K => q5_k_row_scalar,
+                    Self::Q5K => q5_k_row_baseline,
                     Self::Q6K => q6_k_row_avx2_dispatch,
                 };
             }
         }
-        self.scalar_row_dot()
+        self.baseline_row_dot()
     }
 
-    pub(super) fn scalar_row_dot(self) -> fn(&[u8], &[u8]) -> f32 {
+    pub(super) fn baseline_row_dot(self) -> fn(&[u8], &[u8]) -> f32 {
         match self {
-            Self::Q2K => q2_k_row_scalar,
-            Self::Q4K => q4_k_row_scalar,
-            Self::Q5K => q5_k_row_scalar,
-            Self::Q6K => q6_k_row_scalar,
+            Self::Q2K => q2_k_row_baseline,
+            Self::Q4K => q4_k_row_baseline,
+            Self::Q5K => q5_k_row_baseline,
+            Self::Q6K => q6_k_row_baseline,
         }
     }
 
@@ -334,22 +338,25 @@ impl KFormat {
         }
         #[cfg(target_arch = "x86_64")]
         {
+            if let Some((_, tile)) = ssse3::for_format(self) {
+                return tile;
+            }
             if crate::isa::avx512_vnni() {
                 return match self {
                     Self::Q4K => q4_k_tile_avx512_dispatch,
-                    Self::Q2K | Self::Q5K => self.scalar_tile_dot(),
+                    Self::Q2K | Self::Q5K => self.baseline_tile_dot(),
                     Self::Q6K => q6_k_tile_avx512_dispatch,
                 };
             }
             if std::arch::is_x86_feature_detected!("avx2") {
                 return match self {
                     Self::Q4K => q4_k_tile_avx2_dispatch,
-                    Self::Q2K | Self::Q5K => self.scalar_tile_dot(),
+                    Self::Q2K | Self::Q5K => self.baseline_tile_dot(),
                     Self::Q6K => q6_k_tile_avx2_dispatch,
                 };
             }
         }
-        self.scalar_tile_dot()
+        self.baseline_tile_dot()
     }
 
     pub(super) fn tile_gemm4_dot(self) -> Option<TileGemm4Dot> {
@@ -393,20 +400,20 @@ impl KFormat {
         None
     }
 
-    pub(super) fn scalar_tile_dot(self) -> TileDot {
+    pub(super) fn baseline_tile_dot(self) -> TileDot {
         match self {
-            Self::Q2K => {
-                |weights, activations| weights.map(|weights| q2_k_row_scalar(weights, activations))
-            }
-            Self::Q4K => {
-                |weights, activations| weights.map(|weights| q4_k_row_scalar(weights, activations))
-            }
-            Self::Q5K => {
-                |weights, activations| weights.map(|weights| q5_k_row_scalar(weights, activations))
-            }
-            Self::Q6K => {
-                |weights, activations| weights.map(|weights| q6_k_row_scalar(weights, activations))
-            }
+            Self::Q2K => |weights, activations| {
+                weights.map(|weights| q2_k_row_baseline(weights, activations))
+            },
+            Self::Q4K => |weights, activations| {
+                weights.map(|weights| q4_k_row_baseline(weights, activations))
+            },
+            Self::Q5K => |weights, activations| {
+                weights.map(|weights| q5_k_row_baseline(weights, activations))
+            },
+            Self::Q6K => |weights, activations| {
+                weights.map(|weights| q6_k_row_baseline(weights, activations))
+            },
         }
     }
 }
@@ -492,54 +499,48 @@ fn q6_k_offset(weight: &[u8], activation: &ActivationBlock) -> i32 {
         * 32
 }
 
-fn q4_k_block_scalar(weight: &[u8], activation: &ActivationBlock) -> (i32, i32) {
+fn q4_k_block_baseline(weight: &[u8], activation: &ActivationBlock) -> (i32, i32) {
     let (scales, mins) = q4_k_scales(weight);
     let codes = Q8KBlock::from_array(activation).codes();
     let mut scaled = 0i32;
     for sub in 0..8 {
         let quants = &weight[16 + sub / 2 * 32..][..32];
         let shift = 4 * (sub % 2);
-        let dot: i32 = quants
-            .iter()
-            .zip(&codes[32 * sub..32 * sub + 32])
-            .map(|(&packed, &code)| i32::from((packed >> shift) & 15) * i32::from(code))
+        let dot: i32 = (0..2)
+            .map(|half| {
+                super::baseline::dot(
+                    std::array::from_fn(|i| ((quants[half * 16 + i] >> shift) & 15) as i8),
+                    &codes[32 * sub + 16 * half..],
+                )
+            })
             .sum();
         scaled += i32::from(scales[sub]) * dot;
     }
     (scaled, q4_k_minimum_sum(activation, &mins))
 }
 
-fn q6_k_block_scalar(weight: &[u8], activation: &ActivationBlock) -> i32 {
+fn q6_k_block_baseline(weight: &[u8], activation: &ActivationBlock) -> i32 {
     let low_bits = &weight[..128];
     let high_bits = &weight[128..192];
     let scales = &weight[192..208];
     let codes = Q8KBlock::from_array(activation).codes();
-    let mut groups = [0i32; 16];
-    for half in 0..2 {
-        for lane in 0..32 {
+    let mut scaled = 0;
+    for (group, &scale) in scales.iter().enumerate() {
+        let half = group / 8;
+        let quarter = group / 2 % 4;
+        let weights = std::array::from_fn(|i| {
+            let lane = (group % 2) * 16 + i;
             let high = high_bits[32 * half + lane];
-            for quarter in 0..4 {
-                let packed = low_bits[64 * half + 32 * (quarter & 1) + lane];
-                let low = if quarter < 2 {
-                    packed & 15
-                } else {
-                    packed >> 4
-                };
-                let quant = i32::from(low | (((high >> (2 * quarter)) & 3) << 4));
-                let index = 128 * half + 32 * quarter + lane;
-                groups[index / 16] += quant * i32::from(codes[index]);
-            }
-        }
+            let packed = low_bits[64 * half + 32 * (quarter & 1) + lane];
+            let low = (packed >> (4 * (quarter / 2))) & 15;
+            (low | (((high >> (2 * quarter)) & 3) << 4)) as i8
+        });
+        scaled += i32::from(scale as i8) * super::baseline::dot(weights, &codes[group * 16..]);
     }
-    let scaled: i32 = groups
-        .iter()
-        .zip(scales)
-        .map(|(&sum, &scale)| sum * i32::from(scale as i8))
-        .sum();
     scaled - q6_k_offset(weight, activation)
 }
 
-fn q5_k_block_scalar(weight: &[u8], activation: &ActivationBlock) -> (i32, i32) {
+fn q5_k_block_baseline(weight: &[u8], activation: &ActivationBlock) -> (i32, i32) {
     let (scales, mins) = q4_k_scales(weight);
     let high_bits = &weight[16..48];
     let quants = &weight[48..176];
@@ -548,11 +549,15 @@ fn q5_k_block_scalar(weight: &[u8], activation: &ActivationBlock) -> (i32, i32) 
     for sub in 0..8 {
         let q_slice = &quants[sub / 2 * 32..][..32];
         let shift = 4 * (sub % 2);
-        let dot: i32 = (0..32)
-            .map(|lane| {
-                let low = (q_slice[lane] >> shift) & 15;
-                let high = ((high_bits[lane] >> sub) & 1) << 4;
-                i32::from(low | high) * i32::from(codes[32 * sub + lane])
+        let dot: i32 = (0..2)
+            .map(|half| {
+                let weights = std::array::from_fn(|i| {
+                    let lane = half * 16 + i;
+                    let low = (q_slice[lane] >> shift) & 15;
+                    let high = ((high_bits[lane] >> sub) & 1) << 4;
+                    (low | high) as i8
+                });
+                super::baseline::dot(weights, &codes[32 * sub + half * 16..])
             })
             .sum();
         scaled += i32::from(scales[sub]) * dot;
@@ -560,17 +565,17 @@ fn q5_k_block_scalar(weight: &[u8], activation: &ActivationBlock) -> (i32, i32) 
     (scaled, q4_k_minimum_sum(activation, &mins))
 }
 
-pub(super) fn q5_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
+pub(super) fn q5_k_row_baseline(weights: &[u8], activations: &[u8]) -> f32 {
     weights
         .chunks_exact(Q5_K_BYTES)
         .zip(activation_blocks(activations))
         .fold(0., |sum, (weight, activation)| {
-            let (scaled, minimum) = q5_k_block_scalar(weight, activation);
+            let (scaled, minimum) = q5_k_block_baseline(weight, activation);
             sum + q4_k_combine(weight, activation, scaled, minimum)
         })
 }
 
-fn q2_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
+fn q2_k_row_baseline(weights: &[u8], activations: &[u8]) -> f32 {
     weights
         .chunks_exact(Q2_K_BYTES)
         .zip(activation_blocks(activations))
@@ -581,11 +586,10 @@ fn q2_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
                 // Each stored 16-byte lane is shared by four 2-bit groups.
                 let at = 16 + (group / 8) * 32 + (group % 2) * 16;
                 let shift = 2 * (group / 2 % 4);
-                let dot: i32 = weight[at..at + 16]
-                    .iter()
-                    .zip(&codes[group * 16..(group + 1) * 16])
-                    .map(|(&w, &a)| i32::from((w >> shift) & 3) * i32::from(a))
-                    .sum();
+                let dot = super::baseline::dot(
+                    std::array::from_fn(|i| ((weight[at + i] >> shift) & 3) as i8),
+                    &codes[group * 16..],
+                );
                 scaled += i32::from(scale_min & 15) * dot;
                 minimum += i32::from(scale_min >> 4) * activation_sum(activation, group);
             }
@@ -594,28 +598,30 @@ fn q2_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
         })
 }
 
-pub(super) fn q4_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
+pub(super) fn q4_k_row_baseline(weights: &[u8], activations: &[u8]) -> f32 {
     weights
         .chunks_exact(Q4_K_BYTES)
         .zip(activation_blocks(activations))
         .fold(0., |sum, (weight, activation)| {
-            let (scaled, minimum) = q4_k_block_scalar(weight, activation);
+            let (scaled, minimum) = q4_k_block_baseline(weight, activation);
             sum + q4_k_combine(weight, activation, scaled, minimum)
         })
 }
 
-pub(super) fn q6_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
+pub(super) fn q6_k_row_baseline(weights: &[u8], activations: &[u8]) -> f32 {
     weights
         .chunks_exact(Q6_K_BYTES)
         .zip(activation_blocks(activations))
         .fold(0., |sum, (weight, activation)| {
-            let scaled = q6_k_block_scalar(weight, activation);
+            let scaled = q6_k_block_baseline(weight, activation);
             sum + q6_k_combine(weight, activation, scaled)
         })
 }
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod ssse3;
 
 #[cfg(target_arch = "x86_64")]
 mod avx_vnni;

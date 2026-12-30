@@ -184,7 +184,7 @@ impl ExecutionProvider for ProbeEp {
 
 fn graph(passthrough: bool) -> (Graph, ValueId) {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import(String::new(), 29);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
     graph.add_input(input);
     let output = if passthrough {
@@ -360,7 +360,7 @@ fn pure_view_output_is_owned_before_the_borrowed_source_can_expire() {
 
 fn dynamic_session(ep: Arc<ProbeEp>, passthrough: bool) -> (Executor, ValueId) {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import(String::new(), 29);
     let n = graph.create_symbol(Some("rows".into()));
     let shape = vec![nxrt_ir::Dim::Symbolic(n)];
     let input = graph.create_named_value("input", DataType::Float32, shape.clone());
@@ -763,7 +763,7 @@ impl ManagedArenaFixture {
         let ep = ProbeEp::with_cpu(cpu);
         let (mut session, input) = if owned_intermediate {
             let mut graph = Graph::new();
-            graph.set_opset_import(String::new(), 24);
+            graph.set_opset_import(String::new(), 29);
             let n = graph.create_symbol(Some("rows".into()));
             let shape = vec![nxrt_ir::Dim::Symbolic(n)];
             let input = graph.create_named_value("input", DataType::Float32, shape.clone());
@@ -1367,7 +1367,7 @@ fn temporary_host_arena_rejects_runtime_string_owners_without_changing_ordinary_
     use nxrt_memory_governor::MemoryGovernor;
     let fixture = ManagedArenaFixture::new();
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import(String::new(), 29);
     let value = graph.create_named_value("text", DataType::String, static_shape([1]));
     graph.add_input(value);
     graph.add_output(value);
@@ -1454,7 +1454,7 @@ fn temporary_host_arena_cold_scan_readiness_and_begin_reject_without_new_records
     // A real recurrent, single-trip Scan: state_out = state + scan_input.
     // Both parent inputs are authored ports; no initializer or model seed runs.
     let mut body = Graph::new();
-    body.set_opset_import(String::new(), 17);
+    body.set_opset_import(String::new(), 29);
     let state = body.create_named_value("state", DataType::Float32, static_shape([1]));
     let step = body.create_named_value("step", DataType::Float32, static_shape([1]));
     let next = body.create_named_value("next", DataType::Float32, static_shape([1]));
@@ -1476,7 +1476,7 @@ fn temporary_host_arena_cold_scan_readiness_and_begin_reject_without_new_records
     body.add_output(next);
     body.add_output(scan_value);
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let initial = graph.create_named_value("initial", DataType::Float32, static_shape([1]));
     let sequence = graph.create_named_value("sequence", DataType::Float32, static_shape([1, 1]));
     let final_state = graph.create_named_value("final_state", DataType::Float32, static_shape([1]));
@@ -1918,7 +1918,7 @@ fn temporary_host_arena_reads_original_inline_and_mapped_initializers_and_retain
                 }))
             };
             let mut graph = Graph::new();
-            graph.set_opset_import(String::new(), 24);
+            graph.set_opset_import(String::new(), 29);
             let w = graph.create_named_value(
                 "immutable_nonzero_weight",
                 DataType::Float32,

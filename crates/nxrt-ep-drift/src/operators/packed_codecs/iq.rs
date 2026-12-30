@@ -16,7 +16,7 @@ const IQ2XXS: usize = IQ1 + 2 * IQ1S_GRID.len();
 const IQ2XS: usize = IQ2XXS + 2 * IQ2XXS_GRID.len();
 const IQ2S: usize = IQ2XS + 2 * IQ2XS_GRID.len();
 const IQ3XXS: usize = IQ2S + 2 * IQ2S_GRID.len();
-const IQ3S: usize = IQ3XXS + IQ3XXS_GRID.len();
+pub(crate) const IQ3S: usize = IQ3XXS + IQ3XXS_GRID.len();
 const SIGNS: usize = IQ3S + IQ3S_GRID.len();
 
 pub(crate) fn needs_grid(format: Format) -> bool {
@@ -32,9 +32,9 @@ pub(crate) fn needs_grid(format: Format) -> bool {
     )
 }
 
-pub(crate) fn bind(builder: &mut Builder<'_>) -> Result<Value> {
+pub(crate) fn table_words() -> &'static [i32] {
     static WORDS: OnceLock<Vec<i32>> = OnceLock::new();
-    let words = WORDS.get_or_init(|| {
+    WORDS.get_or_init(|| {
         IQ1S_GRID
             .iter()
             .chain(&IQ2XXS_GRID)
@@ -49,7 +49,11 @@ pub(crate) fn bind(builder: &mut Builder<'_>) -> Result<Value> {
             )
             .chain(IQ2XS_SIGNS.iter().map(|&value| i32::from(value)))
             .collect()
-    });
+    })
+}
+
+pub(crate) fn bind(builder: &mut Builder<'_>) -> Result<Value> {
+    let words = table_words();
     builder.word_constant([1, 1, 1, words.len() as i32], words)
 }
 

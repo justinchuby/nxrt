@@ -609,6 +609,12 @@ impl ResolvedDecoder {
         }
     }
 
+    /// Auto-selection is restricted to decoders with indexed causal reads.
+    pub fn supports_indexed_causal_decode(&self) -> bool {
+        self.decision_config().is_none()
+            && matches!(&self.model, ResolvedKind::Dense(module) if module.supports_fixed_attention())
+    }
+
     /// Source-level upper bound for a fixed attention graph,
     /// independent of the current bucket. Zero rules out this profile.
     /// A positive bound still requires topology and build limit checks.
@@ -918,6 +924,21 @@ impl ResolvedDecoder {
         limits: crate::builder::Limits,
         indices: Option<&str>,
     ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
+        self.build_fixed_with_taps(limits, indices, &[])
+    }
+
+    /// Export ordered block inputs without changing fixed KV or residual ownership.
+    pub fn build_fixed_with_taps(
+        &self,
+        limits: crate::builder::Limits,
+        indices: Option<&str>,
+        taps: &[usize],
+    ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
+        if !taps.is_empty() && !matches!(self.model, ResolvedKind::Dense(_)) {
+            return Err(MobiusError::InvalidArgument(
+                "fixed attention cannot export block inputs for this topology. Use the standard cache profile".into(),
+            ));
+        }
         if self.decision_config().is_some() {
             return Err(MobiusError::InvalidArgument(
                 "fixed attention does not support decision decoders. Use the standard cache profile".into(),
@@ -951,7 +972,7 @@ impl ResolvedDecoder {
             },
         };
         let (model, edges) = match &self.model {
-            ResolvedKind::Dense(module) => task.build_fixed_with_residuals(module, limits, indices)?,
+            ResolvedKind::Dense(module) => task.build_profile_with_taps(module, limits, indices, None, true, taps)?,
             ResolvedKind::Lfm3(module) => module.build_fixed_with_residuals(task.options, limits, indices)?,
             _ => return Err(MobiusError::InvalidArgument(
                 "this decoder cannot build fixed attention. Use the standard cache profile for this topology".into(),

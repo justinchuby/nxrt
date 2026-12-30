@@ -2926,7 +2926,7 @@ fn dynamic_mask_coordinates_retain_element_types_through_indexing() {
     assert_eq!(graph.value(indices).dtype(), DataType::Int64);
     assert_eq!(
         graph.value(indices).shape(),
-        &[axes[1].clone(), axes[0].clone()]
+        &[axes[1], axes[0]]
     );
     assert_eq!(graph.value(selected).dtype(), DataType::Float32);
     assert_eq!(graph.value(selected).tensor_shape(), None);

@@ -415,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn std_gelu_opset20_preserves_float64_precision() {
+    fn std_gelu_current_preserves_float64_precision() {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::{Attribute, NodeId};
 
@@ -436,7 +436,7 @@ mod tests {
                     Attribute::String(mode.as_bytes().to_vec()),
                 );
             }
-            let kernel = ep.get_kernel(&node, &[shape.to_vec()], 20).unwrap();
+            let kernel = ep.get_kernel(&node, &[shape.to_vec()], 29).unwrap();
             let mut out = Owned::zeros(DataType::Float64, &shape);
             kernel
                 .execute(&[input.view()], &mut [out.view_mut()])

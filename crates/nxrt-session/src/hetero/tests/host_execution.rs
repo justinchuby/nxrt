@@ -954,7 +954,7 @@ fn empty_graph_has_no_partitions() {
     // A graph with a single pass-through value (input == output) and no nodes:
     // no partitions, no transfers; execution returns the input unchanged.
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let v = graph.create_named_value("x", DataType::Float32, static_shape([3]));
     graph.add_input(v);
     graph.add_output(v);
@@ -976,7 +976,7 @@ fn empty_graph_has_no_partitions() {
 #[test]
 fn initializer_only_outputs_use_canonical_bytes_including_zero_size() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let values = graph.create_named_value("values", DataType::Int64, static_shape([3]));
     graph.set_initializer(values, inline_i64(&[3], &[7, -2, 99]));
     graph.add_output(values);
@@ -1013,7 +1013,7 @@ fn initializer_only_outputs_use_canonical_bytes_including_zero_size() {
 #[test]
 fn initializer_consumed_by_partition_and_returned_as_output_is_not_a_transfer() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let bias = graph.create_named_value("bias", DataType::Float32, static_shape([4]));
@@ -1124,7 +1124,7 @@ fn node_unsupported_by_all_providers_fails_before_execution() {
         "the error must preserve both provider decline reasons: {msg}"
     );
     assert!(msg.contains("ai.onnx::Sqrt"), "{msg}");
-    assert!(msg.contains("opset 17"), "{msg}");
+    assert!(msg.contains("opset 29"), "{msg}");
 }
 
 #[test]
@@ -1159,7 +1159,7 @@ fn routed_map_inputs_validate_before_dispatch_and_preserve_output_order() {
         }
     }
     let mut graph = Graph::new();
-    graph.set_opset_import("", 17);
+    graph.set_opset_import("", 29);
     graph.set_opset_import("ai.onnx.ml", 5);
     let map = graph.create_named_value("map", DataType::Undefined, vec![]);
     graph

@@ -1081,7 +1081,15 @@ impl OptimizationPass for LocalSwish {
     }
 
     fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
-        if fuse_activations(graph, None, &mut HashSet::new()) != 0 {
+        let mut emitted = HashSet::new();
+        if fuse_activations(graph, None, &mut emitted) != 0 {
+            // Converted graphs already select the current schema. Keep the
+            // local minimum only for providers working on older imports.
+            if graph.opset_import("") == Some(nxrt_ir::TARGET_ONNX_OPSET) {
+                for id in emitted {
+                    graph.node_mut(id).set_version(None);
+                }
+            }
             graph.validate()?;
         }
         Ok(())

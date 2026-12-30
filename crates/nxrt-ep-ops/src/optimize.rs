@@ -533,7 +533,20 @@ fn upgrade_with(
             tracing::warn!(diagnostics = %report.diagnostics(), "retaining source ONNX opset");
             continue;
         }
-        let Some(candidate) = candidate else { continue };
+        let Some(mut candidate) = candidate else {
+            continue;
+        };
+        // An ML-only source may import an older standard revision without
+        // using it. Lowering can introduce the first standard operators.
+        // Convert them before capability checks, in the same transaction.
+        if domain == OpsetDomain::Ml
+            && !has_opset_domain_nodes(graph, OpsetDomain::Standard)
+            && has_opset_domain_nodes(&candidate, OpsetDomain::Standard)
+            && let Err(error) = onnx_std::pipeline::require_current_opset(&mut candidate)
+        {
+            tracing::warn!(%error, "retaining source ML opset");
+            continue;
+        }
         if accepts(&candidate, &report) {
             if !report.messages.is_empty() {
                 tracing::warn!(domain = domain.name(), diagnostics = %report.diagnostics(), "ONNX opset conversion succeeded with diagnostics");

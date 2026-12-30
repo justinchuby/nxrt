@@ -1,19 +1,29 @@
 use super::{
     ActivationBlock, KFormat, Q2_K_BYTES, Q8KBlock, TileDot, activation_blocks, f16,
-    q2_k_row_scalar,
+    q2_k_row_baseline,
 };
 use nxrt_quantization::q8_k::SUMS_OFFSET;
 use std::arch::aarch64::*;
 
-mod q4;
+mod k_blocks;
 
 type RowDot = fn(&[u8], &[u8]) -> f32;
 
 pub(super) fn for_format(format: KFormat) -> Option<(RowDot, TileDot)> {
     let kernels: (RowDot, TileDot) = match format {
         KFormat::Q2K => (row_dot, tile_dot),
-        KFormat::Q4K => (q4::row_dot, q4::tile_dot),
-        _ => return None,
+        KFormat::Q4K => (
+            k_blocks::row_dot::<{ super::Q4_K_BYTES }>,
+            k_blocks::tile_dot::<{ super::Q4_K_BYTES }>,
+        ),
+        KFormat::Q5K => (
+            k_blocks::row_dot::<{ super::Q5_K_BYTES }>,
+            k_blocks::tile_dot::<{ super::Q5_K_BYTES }>,
+        ),
+        KFormat::Q6K => (
+            k_blocks::row_dot::<{ super::Q6_K_BYTES }>,
+            k_blocks::tile_dot::<{ super::Q6_K_BYTES }>,
+        ),
     };
     std::arch::is_aarch64_feature_detected!("dotprod").then_some(kernels)
 }
@@ -78,7 +88,7 @@ fn rows<const N: usize>(weights: [&[u8]; N], activation: &[u8]) -> [f32; N] {
     let mut result = [0f32; N];
     let weight_blocks = weights.map(|w| w.as_chunks::<Q2_K_BYTES>().0);
     if weight_blocks.windows(2).any(|p| p[0].len() != p[1].len()) {
-        return weights.map(|w| q2_k_row_scalar(w, activation));
+        return weights.map(|w| q2_k_row_baseline(w, activation));
     }
     for (b, a) in activation_blocks(activation).iter().enumerate() {
         if b >= weight_blocks[0].len() {

@@ -9,7 +9,7 @@ fn add_golden(dtype: FloatDType, tolerance: f32) {
     let a = Tensor::floats(dtype, &[2, 3], &[1.0, -2.0, 3.5, 4.0, 0.5, -6.0]);
     let b = Tensor::floats(dtype, &[3], &[0.5, 2.0, -1.5]);
     let mut output = Tensor::zeros(dtype, &[2, 3]);
-    make_kernel("Add", [], &[vec![2, 3], vec![3]], 13)
+    make_kernel("Add", [], &[vec![2, 3], vec![3]])
         .execute(&[a.view(), b.view()], &mut [output.view_mut()])
         .unwrap();
     assert_close(
@@ -33,7 +33,6 @@ fn gather_golden(dtype: FloatDType, tolerance: f32) {
         "Gather",
         [("axis", Attribute::Int(0))],
         &[vec![4, 3], vec![3]],
-        13,
     )
     .execute(&[data.view(), indices.view()], &mut [output.view_mut()])
     .unwrap();
@@ -52,7 +51,7 @@ fn matmul_golden(dtype: FloatDType, tolerance: f32) {
     let inputs = [a.view(), b.view()];
     let mut prepared = PreparedKernel::new(
         &provider,
-        make_kernel("MatMul", [], &[vec![2, 3], vec![3, 2]], 13),
+        make_kernel("MatMul", [], &[vec![2, 3], vec![3, 2]]),
         &inputs,
         &[output.view_mut()],
     );
@@ -94,7 +93,6 @@ fn reduce_mean_f32_golden() {
             ("keepdims", Attribute::Int(1)),
         ],
         &[vec![2, 2, 3]],
-        13,
     )
     .execute(&[input.view()], &mut [output.view_mut()])
     .unwrap();

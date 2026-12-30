@@ -3029,7 +3029,7 @@ fn identity_capture_body() -> Graph {
 /// buffer away, so the later capture would read freed memory.
 fn inplace_capture_if_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let cond = graph.create_named_value("cond", DataType::Bool, static_shape([1]));
@@ -6909,6 +6909,7 @@ fn decomposed_kv_growth_cone_with_position_ids() -> (Graph, NodeId, NodeId, Valu
 #[test]
 fn capacity_append_final_coverage_checks_the_lowered_graph() {
     let (mut graph, key, value, _) = decomposed_kv_growth_cone_with_position_ids();
+    graph.set_opset_import("", 29);
     for name in ["current_key", "current_value", "q"] {
         let id = graph
             .values()

@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn bitshift_claim_accepts_signed_from_introduction_in_both_default_domains() {
+    fn bitshift_claim_accepts_signed_at_current_opset_in_both_default_domains() {
         let cpu = crate::CpuExecutionProvider::new().unwrap();
         let mut node = Node::new(nxrt_ir::NodeId(0), "BitShift", vec![], vec![]);
         for domain in ["", "ai.onnx"] {
@@ -430,11 +430,11 @@ mod tests {
                 |opset, dtypes: &[DataType]| cpu.supports_op(&node, opset, &[], dtypes, &[]);
             let signed = &[DataType::Int32; 2];
             assert!(!claim(10, signed).is_supported());
-            assert!(claim(11, signed).is_supported());
-            assert!(claim(28, signed).is_supported());
-            assert!(claim(28, &[DataType::Uint32; 2]).is_supported());
+            assert!(!claim(11, signed).is_supported());
+            assert!(claim(29, signed).is_supported());
+            assert!(claim(29, &[DataType::Uint32; 2]).is_supported());
             assert!(
-                claim(28, &[DataType::Int32, DataType::Uint32])
+                claim(29, &[DataType::Int32, DataType::Uint32])
                     .reason()
                     .unwrap()
                     .contains("same dtype")
@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_bitshift_opset_28_directions_broadcast_and_counts() {
+    fn signed_bitshift_directions_broadcast_and_counts() {
         let cpu = crate::CpuExecutionProvider::new().unwrap();
         for dtype in [
             DataType::Int8,
@@ -489,12 +489,12 @@ mod tests {
                 );
                 let dtypes = [dtype; 2];
                 assert!(
-                    cpu.supports_op(&node, 28, &[], &dtypes, &[]).is_supported(),
+                    cpu.supports_op(&node, 29, &[], &dtypes, &[]).is_supported(),
                     "{dtype:?}"
                 );
 
                 let mut out = Owned::zeros(dtype, &out_shape);
-                let current = cpu.get_kernel(&node, &shapes, 28).unwrap();
+                let current = cpu.get_kernel(&node, &shapes, 29).unwrap();
                 current
                     .execute(&[x.view(), y.view()], &mut [out.view_mut()])
                     .unwrap();
@@ -612,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_bitshift_opset_11_executes_arithmetic_right_shift() {
+    fn signed_bitshift_executes_arithmetic_right_shift() {
         let cpu = crate::CpuExecutionProvider::new().unwrap();
         let dtype = DataType::Int32;
         let x = from_bits(&[1], dtype, &[(-8i64) as u64]);
@@ -621,7 +621,7 @@ mod tests {
         let mut node = Node::new(NodeId(0), "BitShift", vec![], vec![]);
         node.attributes
             .insert("direction".into(), Attribute::String(b"RIGHT".to_vec()));
-        cpu.get_kernel(&node, &[vec![1], vec![4]], 11)
+        cpu.get_kernel(&node, &[vec![1], vec![4]], 29)
             .unwrap()
             .execute(&[x.view(), y.view()], &mut [out.view_mut()])
             .unwrap();
