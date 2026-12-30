@@ -449,7 +449,10 @@ fn assigned_region_does_not_probe_a_second_cuda_factory_before_compilation() {
         .collect::<Vec<_>>();
     let x = Tensor::from_f32(&[4], &[1.; 4]).unwrap();
     let error = executor
-        .run_scoped_host_inputs(&[("x", x.borrow_host().unwrap())])
+        .run_inputs(
+            RegionInputs::ScopedHost(&[("x", x.borrow_host().unwrap())]),
+            None,
+        )
         .unwrap_err()
         .to_string();
     assert!(

@@ -3259,7 +3259,7 @@ impl InferenceSession {
     /// Mixed plans validate every input before dispatch and borrow the same
     /// views for each region. Graph outputs always own their storage.
     pub fn run_host_inputs(&mut self, inputs: &[(&str, HostTensorRef<'_>)]) -> Result<Vec<Tensor>> {
-        self.exec.run_host_inputs(inputs)
+        self.exec.run_inputs(RegionInputs::Host(inputs), None)
     }
 
     /// Execute with invocation-scoped Host inputs. Eligible aligned read-only
@@ -3273,7 +3273,7 @@ impl InferenceSession {
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        self.exec.run_scoped_host_inputs(inputs)
+        self.exec.run_inputs(RegionInputs::ScopedHost(inputs), None)
     }
 
     /// Check the loaded storage/inventory and exact Host funding without
@@ -3306,7 +3306,7 @@ impl InferenceSession {
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
         ticket.0.execute(self.exec.instance_id(), || {
-            self.exec.run_scoped_host_inputs(inputs)
+            self.run_scoped_host_inputs(inputs)
         })
     }
     pub fn run_in_temporary_host_arena_with_device_bindings(
@@ -3316,8 +3316,7 @@ impl InferenceSession {
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
         ticket.0.execute(self.exec.instance_id(), || {
-            self.exec
-                .run_scoped_host_inputs_with_device_bindings(inputs, bindings)
+            self.run_host_inputs_with_device_bindings(inputs, bindings)
         })
     }
     /// Reject semantic writes while storage retirement is unresolved.
@@ -3335,7 +3334,7 @@ impl InferenceSession {
 
     /// Run inference and preserve tensor, map, or sequence outputs.
     pub fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
-        self.exec.run_outputs(inputs)
+        self.exec.run_input_values(RegionInputs::Tensors(inputs))
     }
 
     /// Run with tensor inputs and explicitly declared, typed Host maps.
@@ -3440,7 +3439,7 @@ impl InferenceSession {
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
         self.exec
-            .run_scoped_host_inputs_with_device_bindings(inputs, bindings)
+            .run_bound(RegionInputs::ScopedHost(inputs), bindings, None)
     }
 
     /// Run with compact loans for certified terminal KV outputs and original

@@ -255,13 +255,6 @@ impl SessionPlan {
         self.single().ok_or_else(error)
     }
 
-    pub(crate) fn require_selected_mut(
-        &mut self,
-        error: impl FnOnce() -> SessionError,
-    ) -> Result<&mut Executor> {
-        self.single_mut().ok_or_else(error)
-    }
-
     fn persistent_error(operation: &str) -> SessionError {
         SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: format!(
@@ -275,7 +268,8 @@ impl SessionPlan {
     }
 
     pub(crate) fn require_persistent_mut(&mut self, operation: &str) -> Result<&mut Executor> {
-        self.require_selected_mut(|| Self::persistent_error(operation))
+        self.single_mut()
+            .ok_or_else(|| Self::persistent_error(operation))
     }
 
     pub(crate) fn graph(&self) -> &nxrt_ir::Graph {
@@ -465,10 +459,6 @@ impl SessionPlan {
         self.run_inputs(RegionInputs::Tensors(inputs), None)
     }
 
-    pub(crate) fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
-        self.run_input_values(RegionInputs::Tensors(inputs))
-    }
-
     pub(crate) fn run_input_values(
         &mut self,
         inputs: RegionInputs<'_>,
@@ -484,7 +474,7 @@ impl SessionPlan {
         maps: &[(&str, &nxrt_tensor::map_sequence::MapValue)],
     ) -> Result<Vec<SessionOutput>> {
         if maps.is_empty() {
-            return self.run_outputs(inputs);
+            return self.run_input_values(RegionInputs::Tensors(inputs));
         }
         self.require_selected(|| SessionError::UnsupportedModel {
             reason:
@@ -495,34 +485,12 @@ impl SessionPlan {
             .run_identity(|exec| Ok(exec.run_outputs_with_maps(inputs, maps)?))
     }
 
-    pub(crate) fn run_host_inputs(
-        &mut self,
-        inputs: &[(&str, HostTensorRef<'_>)],
-    ) -> Result<Vec<Tensor>> {
-        self.run_inputs(RegionInputs::Host(inputs), None)
-    }
-
-    pub(crate) fn run_scoped_host_inputs(
-        &mut self,
-        inputs: &[(&str, HostTensorRef<'_>)],
-    ) -> Result<Vec<Tensor>> {
-        self.run_inputs(RegionInputs::ScopedHost(inputs), None)
-    }
-
     pub(crate) fn run_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
         self.run_bound(RegionInputs::Tensors(inputs), bindings, None)
-    }
-
-    pub(crate) fn run_scoped_host_inputs_with_device_bindings(
-        &mut self,
-        inputs: &[(&str, HostTensorRef<'_>)],
-        bindings: &mut [DeviceIoBinding],
-    ) -> Result<DeviceBindingOutputs> {
-        self.run_bound(RegionInputs::ScopedHost(inputs), bindings, None)
     }
 
     pub(crate) fn run_bound(

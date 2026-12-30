@@ -40,14 +40,10 @@ fn region_schedule_checks_identity_workspace_before_publication() {
             .prepare_with_device_bindings(&feeds, &mut bindings, None),
     );
     rejects(session.exec.run(&feeds));
-    rejects(session.exec.run_host_inputs(&views));
-    rejects(session.exec.run_scoped_host_inputs(&views));
+    rejects(session.run_host_inputs(&views));
+    rejects(session.run_scoped_host_inputs(&views));
     rejects(session.exec.run_with_device_bindings(&feeds, &mut bindings));
-    rejects(
-        session
-            .exec
-            .run_scoped_host_inputs_with_device_bindings(&views, &mut bindings),
-    );
+    rejects(session.run_host_inputs_with_device_bindings(&views, &mut bindings));
     rejects(
         session
             .exec
