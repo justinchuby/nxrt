@@ -315,54 +315,56 @@ fn empty_decode_validates_descriptors_and_address_overflow_fails_closed() {
 #[ignore = "release throughput probe for all opset-29 packed formats"]
 fn packed_decode_throughput() {
     const ELEMENTS: usize = 1 << 18;
-    for &format in Format::ALL {
-        let width = format.block().0;
-        let kernel = kernel(format, DataType::Float32, ELEMENTS / width);
-        let packed: Vec<_> = (0..kernel.0.packed_bytes())
-            .map(|i| (i * 37 + i / 251 + 11) as u8)
-            .collect();
-        let shape = [packed.len()];
-        let src = TensorView::new(
-            DevicePtr(packed.as_ptr().cast()),
-            DataType::Uint8,
-            &shape,
-            &[1],
-            DeviceId::cpu(),
-        );
-        let mut result = vec![0f32; ELEMENTS];
-        let strides = [width as i64, 1];
-        let mut dst = TensorMut::new(
-            DevicePtrMut(result.as_mut_ptr().cast()),
-            DataType::Float32,
-            kernel.0.shape(),
-            &strides,
-            DeviceId::cpu(),
-        );
-        let mut run = || {
-            kernel
-                .execute_in_context(
-                    &[src],
-                    std::slice::from_mut(&mut dst),
-                    nxrt_ep_api::resources::KernelExecutionContext::new(None, None),
-                )
-                .unwrap()
-        };
-        run();
-        let mut ns = [0u128; 9];
-        for t in &mut ns {
-            let start = std::time::Instant::now();
-            for _ in 0..8 {
-                run();
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        for &format in Format::ALL {
+            let width = format.block().0;
+            let kernel = kernel(format, dtype, ELEMENTS / width);
+            let packed: Vec<_> = (0..kernel.0.packed_bytes())
+                .map(|i| (i * 37 + i / 251 + 11) as u8)
+                .collect();
+            let shape = [packed.len()];
+            let src = TensorView::new(
+                DevicePtr(packed.as_ptr().cast()),
+                DataType::Uint8,
+                &shape,
+                &[1],
+                DeviceId::cpu(),
+            );
+            let mut result = vec![0u32; ELEMENTS * dtype.byte_size() / 4];
+            let strides = [width as i64, 1];
+            let mut dst = TensorMut::new(
+                DevicePtrMut(result.as_mut_ptr().cast()),
+                dtype,
+                kernel.0.shape(),
+                &strides,
+                DeviceId::cpu(),
+            );
+            let mut run = || {
+                kernel
+                    .execute_in_context(
+                        &[src],
+                        std::slice::from_mut(&mut dst),
+                        nxrt_ep_api::resources::KernelExecutionContext::new(None, None),
+                    )
+                    .unwrap()
+            };
+            run();
+            let mut ns = [0u128; 9];
+            for t in &mut ns {
+                let start = std::time::Instant::now();
+                for _ in 0..8 {
+                    run();
+                }
+                *t = start.elapsed().as_nanos();
             }
-            *t = start.elapsed().as_nanos();
+            ns.sort_unstable();
+            eprintln!(
+                "packed {dtype:?} {} {:.3} ns/value",
+                format.name(),
+                ns[4] as f64 / (8 * ELEMENTS) as f64
+            );
+            std::hint::black_box(result);
         }
-        ns.sort_unstable();
-        eprintln!(
-            "packed {} {:.3} ns/value",
-            format.name(),
-            ns[4] as f64 / (8 * ELEMENTS) as f64
-        );
-        std::hint::black_box(result);
     }
 }
 
@@ -429,5 +431,50 @@ fn packed_fp8_table_and_partial_chunk_preserve_all_encodings() {
             bits,
             nxrt_ep_ops::block_dequant::decode_e4m3fn(x).to_ne_bytes()
         );
+    }
+}
+
+#[test]
+fn narrow_packed_writes_match_scalar_bits_at_both_byte_alignments() {
+    let mut values = vec![
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::from_bits(0xff80_0001),
+        f32::from_bits(1),
+        f32::from_bits(0x3f80_8000),
+        f32::from_bits(0x3f81_8000),
+        f32::from_bits(0x3f80_1000),
+        f32::from_bits(0x3f80_3000),
+        65504.,
+        65520.,
+        2f32.powi(-25),
+        2f32.powi(-24),
+    ];
+    values.extend((0..242u32).map(|i| f32::from_bits(i.wrapping_mul(0x9e37_79b9))));
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let expected: Vec<_> = values
+            .iter()
+            .flat_map(|&v| match dtype {
+                DataType::Float16 => half::f16::from_f32(v).to_ne_bytes(),
+                _ => half::bf16::from_f32(v).to_ne_bytes(),
+            })
+            .collect();
+        for start in [0, 1] {
+            let mut bytes = vec![MaybeUninit::new(0xabu8); expected.len() + 2];
+            write_values(dtype, &values, &mut bytes[start..start + expected.len()]);
+            // SAFETY: initialized sentinel bytes, and every written lane is initialized.
+            let bytes: Vec<_> = bytes
+                .into_iter()
+                .map(|v| unsafe { v.assume_init() })
+                .collect();
+            assert_eq!(bytes[start..start + expected.len()], expected);
+            assert_eq!(bytes[bytes.len() - 1], 0xab);
+            if start == 1 {
+                assert_eq!(bytes[0], 0xab);
+            }
+        }
     }
 }

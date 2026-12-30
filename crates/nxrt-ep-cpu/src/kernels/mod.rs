@@ -357,7 +357,10 @@ pub fn input_dtype_constraints_for_op(
         }
         ("ReverseSequence", "") => nxrt_ep_api::reverse_sequence::INPUT_DTYPES,
         ("DequantizePacked", "") => nxrt_ir::dequantize_packed::INPUT_DTYPES,
-        (nxrt_ir::packed_matmul::OP, nxrt_ir::RUNTIME_DOMAIN) => packed_matmul::INPUT_DTYPES,
+        (
+            nxrt_ir::packed_matmul::OP | nxrt_ir::packed_matmul::ROUNDED_OP,
+            nxrt_ir::RUNTIME_DOMAIN,
+        ) => packed_matmul::INPUT_DTYPES,
         (nxrt_ir::packed_matmul::HALF_OP, nxrt_ir::RUNTIME_DOMAIN) => {
             packed_matmul::HALF_INPUT_DTYPES
         }
@@ -434,9 +437,12 @@ pub fn output_dtype_constraints_for_op(
         ("DFT", "") => DFT_OUTPUTS,
         ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => WINDOW_OUTPUTS,
         ("DequantizePacked", "") => nxrt_ir::dequantize_packed::OUTPUT_DTYPES,
-        (nxrt_ir::packed_matmul::OP | nxrt_ir::packed_matmul::HALF_OP, nxrt_ir::RUNTIME_DOMAIN) => {
-            packed_matmul::OUTPUT_DTYPES
-        }
+        (
+            nxrt_ir::packed_matmul::OP
+            | nxrt_ir::packed_matmul::ROUNDED_OP
+            | nxrt_ir::packed_matmul::HALF_OP,
+            nxrt_ir::RUNTIME_DOMAIN,
+        ) => packed_matmul::OUTPUT_DTYPES,
         ("DsaIndexSelect", nxrt_ir::RUNTIME_DOMAIN) => DSA_INDEX_SELECT_OUTPUTS,
         (
             nxrt_ir::routed_moe::OP | nxrt_ir::routed_moe::softmax_first::OP,
@@ -667,7 +673,10 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
 
         // Quantization: specific types but advertise broad.
         ("DequantizePacked", "") => nxrt_ir::dequantize_packed::DTYPES,
-        (nxrt_ir::packed_matmul::OP, nxrt_ir::RUNTIME_DOMAIN) => &[
+        (
+            nxrt_ir::packed_matmul::OP | nxrt_ir::packed_matmul::ROUNDED_OP,
+            nxrt_ir::RUNTIME_DOMAIN,
+        ) => &[
             DataType::Float32,
             DataType::Float16,
             DataType::BFloat16,
@@ -1441,6 +1450,17 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(grouped_matmul::AffineFactory),
     );
+    if standalone {
+        rec.register_native_only(
+            OpKey::new(
+                nxrt_ir::packed_matmul::ROUNDED_OP,
+                nxrt_ir::RUNTIME_DOMAIN,
+                1,
+            ),
+            nxrt_ep_api::WorkspacePlanning::Metadata,
+            Box::new(packed_matmul::Factory),
+        );
+    }
     nxrt_ep_ops::ops::register_private_op(
         &mut rec,
         nxrt_ep_ops::ops::PrivateOp::PackedMatMul,

@@ -157,12 +157,16 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
     // Fuse Cast(F16/BF16 [N,K] weight -> F32) -> Gemm(transB=1)/Transpose+MatMul
     // so decode reads half-precision weights directly without widening them to
     // temporary F32 buffers on every forward pass.
-    passes.push(Box::new(
-        nxrt_optimizer::packed_matmul::PackedMatMulFusion::selecting(|node| {
-            node.op_type == nxrt_ir::packed_matmul::HALF_OP
-                && nxrt_ir::packed_matmul::half_metadata(node).is_ok()
-        }),
-    ));
+    let packed = nxrt_optimizer::packed_matmul::PackedMatMulFusion::selecting(|node| {
+        node.op_type == nxrt_ir::packed_matmul::ROUNDED_OP
+            || (node.op_type == nxrt_ir::packed_matmul::HALF_OP
+                && nxrt_ir::packed_matmul::half_metadata(node).is_ok())
+    });
+    passes.push(Box::new(if standalone {
+        packed.with_rounded_weights()
+    } else {
+        packed
+    }));
     // The generic fusion machinery emits contrib/private fused ops that the CPU
     // EP registers kernels for. Keeping it EP-scoped prevents those rewrites from
     // shrinking another provider's chance to claim the original standard ops.

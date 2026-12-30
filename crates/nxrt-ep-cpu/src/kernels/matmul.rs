@@ -11403,7 +11403,9 @@ mod weight_cache_accounting {
                 "borrows expert banks and decodes dot products into execution-local scratch without retaining transposes",
             ),
 
-            nxrt_ir::packed_matmul::OP | nxrt_ir::packed_matmul::HALF_OP => NoWeightCache(
+            nxrt_ir::packed_matmul::OP
+            | nxrt_ir::packed_matmul::ROUNDED_OP
+            | nxrt_ir::packed_matmul::HALF_OP => NoWeightCache(
                 "reads packed or pre-transposed half weights directly without MatMulPrepack caching",
             ),
             "ArgSort" | "CountEqual" | "GeluErf" | "GeluQuick" | "GetRowsBack"
