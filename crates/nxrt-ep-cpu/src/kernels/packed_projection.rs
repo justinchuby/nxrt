@@ -5,6 +5,7 @@ use nxrt_ep_api::{EpError, Result, WorkspaceLayout};
 use nxrt_ir::packed_arithmetic::ActivationArithmetic;
 
 use super::integer_simd as baseline;
+mod activation;
 const QK: usize = 32;
 const ACTIVATION_BYTES: usize = 34;
 fn error(message: impl Into<String>) -> EpError {
@@ -460,7 +461,11 @@ pub(super) fn quantize_activation_block(
             unsafe { quantize_activation_block_32_avx2(values, inverse, &mut target[2..]) };
             return Ok(());
         }
-        for (target, &value) in target[2..].iter_mut().zip(values) {
+        let (chunks, tail) = values.as_chunks::<16>();
+        for (src, dst) in chunks.iter().zip(target[2..].as_chunks_mut::<16>().0) {
+            activation::encode16::<false>(src, inverse, dst);
+        }
+        for (target, &value) in target[2 + 16 * chunks.len()..].iter_mut().zip(tail) {
             *target = ((value * inverse).round().clamp(-127., 127.) as i8) as u8;
         }
     }
