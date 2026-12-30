@@ -69,9 +69,12 @@ Miri, and wheel and release packaging, including vendored notice staging.
 
 ## Tests
 
-Every Cargo test target has a Bazel test. A few that stage real models or run
-long are tagged `manual`, and two unit tests that assert Cargo's own layout are
-skipped (`_SKIPPED` in [rust.bzl](rust.bzl)).
+Run ONNX Runtime (ORT) tests with Cargo, e.g. `cargo test -p nxrt-ort`.
+Bazel omits the ORT packages' tests, ORT-only integration suites and
+`bench-ort` binary tests. Mixed suites keep their native cases and skip
+individual ORT cases via `_SKIPPED` in [rust.bzl](rust.bzl). The inventory
+still includes ORT libraries for shared fixtures and reference code.
+A few suites that stage real models or run long are tagged `manual`.
 
 | Cargo | Bazel |
 | --- | --- |
