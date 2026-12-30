@@ -122,6 +122,20 @@ pub(super) enum DeviceSelection<'a> {
     },
 }
 
+impl DeviceSelection<'_> {
+    /// Kernel slots follow discovery order even when placement later
+    /// reorders the partitions. A precompiled program occupies one slot.
+    pub(super) fn ports(&self) -> impl Iterator<Item = &DeviceRegionPorts> {
+        let (ready, pending) = match self {
+            Self::Complete(ports, _) => (Some(ports), &[][..]),
+            Self::Batch { offers, .. } => (None, offers.as_slice()),
+        };
+        ready
+            .into_iter()
+            .chain(pending.iter().map(|offer| &offer.admission().ports))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum DeviceHostTrialOrder {
     HostFirst,

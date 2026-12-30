@@ -390,25 +390,3 @@ impl RegionRouting {
         Ok(())
     }
 }
-
-/// Build and execute one heterogeneous plan. Session integration stores the
-/// persistent `SessionPlan`; this wrapper remains for focused tests.
-pub fn execute(
-    plan: &HeterogeneousPlan,
-    graph: &Graph,
-    weights: &Arc<WeightStore>,
-    providers: &[ProviderPlacement],
-    inputs: &[(&str, &Tensor)],
-    limits: &OnnxLoadLimits,
-) -> Result<Vec<Tensor>> {
-    crate::session_build::build_selected_cover(
-        plan.clone(),
-        graph,
-        weights,
-        providers,
-        limits,
-        None,
-        None,
-    )?
-    .run(inputs)
-}

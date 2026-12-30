@@ -3937,11 +3937,15 @@ fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dy
 
     let (mut sibling, input) = prepare([4., 0.])?;
     drop(input);
-    sibling.run_with_capture_attempt()?;
+    sibling.run_with_recording_during(&mut nxrt_ep_api::abi::FixedRecording::Initial, || {})?;
     assert!(sibling.is_captured());
     let output = Tensor::from_raw(DataType::Float32, vec![2], &sibling.readback(0, 0)?)?;
     assert!((output.to_vec_f32()[1] - 0.5).abs() <= 2e-6);
-    assert!(sibling.run_with_capture_attempt().is_err());
+    assert!(
+        sibling
+            .run_with_recording_during(&mut nxrt_ep_api::abi::FixedRecording::Initial, || {})
+            .is_err()
+    );
     refill(&mut fixed, [2., -2.])?;
     refill(&mut sibling, [-4., 0.5])?;
     refill(&mut fixed, [0., 4.])?;

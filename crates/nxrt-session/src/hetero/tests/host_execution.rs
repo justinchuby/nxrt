@@ -965,15 +965,10 @@ fn empty_graph_has_no_partitions() {
     assert!(plan.transfers.is_empty());
 
     let x = Tensor::from_f32(&[3], &[7.0, 8.0, 9.0]).unwrap();
-    let out = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &x)],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let out = plan
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[("x", &x)]))
+        .unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].as_bytes(), x.as_bytes());
 }
@@ -994,15 +989,10 @@ fn initializer_only_outputs_use_canonical_bytes_including_zero_size() {
     assert!(plan.partitions.is_empty());
     assert!(plan.transfers.is_empty());
 
-    let output = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let output = plan
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[]))
+        .unwrap();
     assert_eq!(output.len(), 2);
     assert_eq!(output[0].dtype, DataType::Int64);
     assert_eq!(output[0].shape, [3]);
@@ -1103,16 +1093,11 @@ fn unknown_producerless_output_fails_with_source_classification() {
     graph.add_output(orphan);
     let providers = vec![cpu_slot(0)];
     let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
-    let error = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap_err()
-    .to_string();
+    let error = plan
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[]))
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("orphan"), "{error}");
     assert!(
         error.contains("neither a graph input nor an initializer"),

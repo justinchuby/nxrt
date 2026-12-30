@@ -1351,13 +1351,6 @@ impl FixedDeviceSequence {
         self.fixed.as_ref().map(AsRef::as_ref)
     }
 
-    /// Execute an uncaptured sequence and attempt to record it. On success
-    /// the outputs are ready for readback whether or not recording was admitted.
-    pub fn run_with_capture_attempt(&mut self) -> Result<()> {
-        let mut recording = FixedRecording::Initial;
-        self.run_with_recording_during(&mut recording, || {})
-    }
-
     /// Fence warmup and recording before launching the first replay. Run
     /// independent work only after a successful launch, before its fence.
     /// A clean decline publishes the warmup and skips the callback. The

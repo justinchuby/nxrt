@@ -309,25 +309,25 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
     }
     let mut changed_plan = selected.clone();
     changed_plan.legalized_graph = Some(Arc::new(revision));
-    let error = execute(&changed_plan, &graph, &weights, &providers, &[], &limits)
+    let error = changed_plan
+        .into_session(&graph, &weights, &providers, &limits)
+        .and_then(|mut session| session.run(&[]))
         .expect_err("a modified plan must not compile a discovered offer on another graph");
     assert!(error.to_string().contains("discovery source"));
     let replaced_weights = Arc::new(WeightStore::new());
-    let error = execute(
-        &selected,
-        &graph,
-        &replaced_weights,
-        &providers,
-        &[],
-        &limits,
-    )
-    .expect_err("an unrelated store must not be used to compile a discovered offer");
+    let error = selected
+        .clone()
+        .into_session(&graph, &replaced_weights, &providers, &limits)
+        .and_then(|mut session| session.run(&[]))
+        .expect_err("an unrelated store must not be used to compile a discovered offer");
     assert!(
         error
             .to_string()
             .contains("initializer store from discovery")
     );
-    let error = execute(&selected, &graph, &weights, &providers, &[], &limits)
+    let error = selected
+        .into_session(&graph, &weights, &providers, &limits)
+        .and_then(|mut session| session.run(&[]))
         .expect_err("the fixture must stop at the first winning region's compile");
     assert!(error.to_string().contains("recorded model source path"));
     assert_eq!(

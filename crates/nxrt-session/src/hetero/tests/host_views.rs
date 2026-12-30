@@ -127,15 +127,10 @@ fn transpose_packed_cpu_is_admitted_by_heterogeneous_preflight() {
     let providers = vec![cpu_slot(0)];
     let packed = Tensor::from_raw(DataType::Uint2, vec![3, 5], &[0xac, 0xc1, 0x1a, 0xec]).unwrap();
     let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
-    let outputs = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &packed)],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let outputs = plan
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[("x", &packed)]))
+        .unwrap();
     assert_eq!(outputs[0].as_bytes(), &[0xd0, 0xe0, 0xe8, 0x29]);
 }
 

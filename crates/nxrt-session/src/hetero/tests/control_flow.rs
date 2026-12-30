@@ -1765,7 +1765,10 @@ fn linked_cpu_offers_regions_around_retained_and_unconvertible_nodes() {
     assert_eq!(plan.transfers.len(), 2);
     let x = Tensor::from_f32(&[4], &[-3., 1., -2., 5.]).unwrap();
     let feeds = [("x", &x)];
-    let actual = execute(&plan, &graph, &weights, &slots, &feeds, &limits).unwrap();
+    let actual = plan
+        .into_session(&graph, &weights, &slots, &limits)
+        .and_then(|mut session| session.run(&feeds))
+        .unwrap();
     assert_byte_identical(&actual, &reference(&graph, &feeds));
 
     graph.set_opset_import("", 11);

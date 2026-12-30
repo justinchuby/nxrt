@@ -955,7 +955,10 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     .unwrap();
     assert!(shared::private_edges(&graph, &copied).is_empty());
     assert_eq!(copied.transfers.len(), 1);
-    let Err(error) = execute(&shared, &graph, &weights, &providers, &[], &limits) else {
+    let Err(error) = shared
+        .into_session(&graph, &weights, &providers, &limits)
+        .and_then(|mut session| session.run(&[]))
+    else {
         panic!("replacing a provider must invalidate the old Host allocator proof");
     };
     assert!(error.to_string().contains("lost its allocator proof"));

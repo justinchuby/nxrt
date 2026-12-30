@@ -1389,6 +1389,20 @@ The compile-only CPU also validates each batch before retaining it for the
 next storage mode. If the batch would create a cycle, it keeps the first
 schedulable alternatives in provider order.
 
+A caller with a `hetero::HeterogeneousPlan` can consume it with
+`plan.into_session(&graph, &weights, &providers, &limits)`. Pass the same
+source, initializer store and provider instances used for discovery. Keep
+the returned session across requests and use `session.run(&feeds)` for
+each invocation. This keeps compiled artifacts and workspaces alive across
+input changes.
+
+Whole Device programs and selected cuts bind their runtime inputs in
+discovery order before scheduling. A successful whole probe supplies a
+compiled kernel. Only a pre-Compile decline can start a search for cuts.
+A selected batch checks stream support before compiling any region.
+Both paths verify registered device ordinals and bind execution resources
+before assembly. A pending EPContext is published only for an accepted plan.
+
 For Host graphs with fixed ports, `hetero::plan_with_selected_host_regions` accepts
 whole offers from providers exposing a Host region compiler. It keeps those
 providers restricted to their selected offers, then asks other providers for
