@@ -610,7 +610,14 @@ fn opaque_histories_preserve_position_rules_and_explicit_feedback() -> Result<()
         );
         assert!(module.validate_attention_inputs(true, false).is_err());
         for padding in [None, Some("valid")] {
-            let mut g = CausalLMTask::default().build_with_history(&module, limits, padding)?;
+            let mut g = CausalLMTask::default().build_with_history(
+                &module,
+                limits,
+                DenseHistoryOptions {
+                    attention_mask_input: padding,
+                    ..Default::default()
+                },
+            )?;
             // This shape-only decoder fixture has no backing checkpoint.
             for (_, w) in g.initializers_mut() {
                 if let nxrt_ir::WeightRef::Unresolved { dtype, dims } = w {

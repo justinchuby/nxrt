@@ -22,6 +22,7 @@ It takes one command and creates its own model.
 | Read a large history | Start with |
 | --- | --- |
 | A graph that needs only the logical length or element count | [Query history length without reading the rows](#query-history-length-without-reading-the-rows) |
+| A decoder that needs only some logits | [Select logits before projection](#select-logits-before-projection) and keep the full KV append |
 | A custom reader that uses one KV field | [Read only keys or only values](#read-only-keys-or-only-values) with a smaller Host staging budget |
 | Several Attention nodes reading the same keys and values | [Share one history across query head counts](#share-one-history-across-query-head-counts) and pass one padding mask |
 | A KV reader that already knows which keys are visible | [Pass logical key ranges](validation/state-kv/README.md#pass-visible-key-ranges) to avoid building a dense Boolean or zero/negative-infinity mask. Keep additive rows for other bias values. |
@@ -212,6 +213,72 @@ pins the same version. Drop unused pins to let the store reclaim space.
   For [random draws](architecture/STATE_OPERATORS.md#stochastic-workloads),
   retaining the same stream state permits replay. Split the stream to
   draw independently on sibling branches.
+
+## Select logits before projection
+
+A prompt of 2,048 tokens may need only the last distribution. A verifier
+may want several rows from a later segment. A dense decoder can append
+every token to each KV state and project just those rows. The graph fixes
+the index rank at construction. Each call supplies the indices and row count.
+
+For a local Transformers checkpoint, choose the ports once. The same
+options work with Mobius `CausalLMTask::build_with_history`.
+
+```rust,ignore
+use onnx_transformers_importer::{
+    DenseHistoryOptions, ImportOptions, LogitsRows, import_dense_with_history_checkpoint,
+};
+
+let decoder = import_dense_with_history_checkpoint(
+    directory, admission, ImportOptions::default(), None,
+    DenseHistoryOptions {
+        logits_rows: LogitsRows::Shared("rows"),
+        ..Default::default()
+    },
+)?;
+```
+
+Bind `decoder.graph` and `decoder.weights` to an `InvocationSession`
+with a KV owner per layer as in [Pass a state value](#pass-a-state-value).
+For a two-layer decoder with a three-token segment, feed its last row
+even if the KV history already contains thousands of tokens.
+
+```rust,ignore
+let rows = Tensor::from_i64(&[1], &[2])?;
+let result = session.invoke(
+    &[("input_ids", &ids), ("position_ids", &positions), ("rows", &rows)],
+    &[("past.0", &past[0]), ("past.1", &past[1])],
+)?;
+let logits = result.tensor("logits")?; // [batch, 1, vocab]
+let next = [result.state("present.0")?.clone(), result.state("present.1")?.clone()];
+```
+
+| Graph choice | INT64 feed for a segment of length S | Logits |
+| --- | --- | --- |
+| `LogitsRows::All` (default) | No index input | [B, S, V] |
+| `LogitsRows::Shared("rows")` | [L], e.g. `[0]` for one token or `[2, 0, 2]` for a three-token segment | [B, L, V] |
+| `LogitsRows::PerLane("rows")` | [B, L], e.g. `[[2], [1]]` for two lanes | [B, L, V] |
+
+When an intermediate chunk needs no logits, pass an empty index tensor
+(`Tensor::from_i64(&[0], &[])?` for shared rows or shape `[B, 0]` per lane).
+The Native CPU fixture returns `[B, 0, V]` and appends the whole segment.
+This requires a plan that supports zero extents. It does not guarantee
+that a particular provider skips launching the head.
+
+Indices are local to this segment. ONNX Gather and GatherND preserve
+order and duplicates. Set `output_hidden_state: true` to also return
+`last_hidden_state` for **all** S tokens. A key mask controls visibility.
+Neither it nor the row selection shortens an append. For different append
+lengths, group compatible lanes or invoke separately. Keep the original
+state until the call succeeds and you choose to adopt the successors.
+
+This is the explicit graph API. The packaged decoder workflow currently
+binds a shared rank-one index input. The [two-lane example](../crates/onnx-transformers-importer/tests/support/dense_history.rs)
+builds a local checkpoint and checks each layer against full-prefix replay.
+
+```sh
+bazelisk test //:onnx-transformers-importer-test-llama_native --test_arg=selected_logits_preserve_every_append
+```
 
 ## Read only keys or only values
 
