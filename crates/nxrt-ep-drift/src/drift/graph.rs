@@ -13216,7 +13216,7 @@ fn emit_graph_conv_or_transpose(
     let x_shape = logical_shape(graph, node.inputs()[0].unwrap())?;
     match x_shape.len() {
         3 | 4 if node.op_type == "ConvTranspose" && (x_shape.len() == 4 || x_shape[0] > 1) => {
-            emit_transpose_patches(graph, builder, node, inputs, output)
+            emit_transpose_patches(graph, builder, node, inputs, output, i32::MAX)
         }
         3 => emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output, subgroup),
         4 | 5 if node.op_type == "Conv" => {
@@ -13285,6 +13285,10 @@ fn transpose_patch_channels(positions: i32, taps: i32, channels: i32) -> Option<
 
 #[test]
 fn transpose_patch_tiles_keep_whole_channels_and_bound_gemm_indices() {
+    assert_eq!(temporal_patch_limit(64, 33, 32, 15625), Some(32));
+    assert_eq!(temporal_patch_limit(63, 33, 32, 15625), None);
+    assert_eq!(temporal_patch_limit(128, 65, 4, 4_000_000), None);
+    assert_eq!(temporal_patch_limit(128, 1, 4, 4_000_001), None);
     assert_eq!(transpose_patch_channels(2 * 1024 * 512, 12, 256), Some(128));
     assert_eq!(transpose_patch_channels(2 * 512 * 512, 12, 256), Some(256));
     assert_eq!(transpose_patch_channels(i32::MAX, 2, 1), None);
@@ -13303,6 +13307,7 @@ fn emit_transpose_patches(
     node: &Node,
     inputs: &[Value],
     output: ValueId,
+    channel_limit: i32,
 ) -> Result<Value> {
     let [x, w, rest @ ..] = inputs else {
         return Err(unsupported(node, "ConvTranspose needs data and filters"));
@@ -13365,6 +13370,7 @@ fn emit_transpose_patches(
             "one ConvTranspose output channel exceeds i32 patch indexing",
         )
     })?;
+    let tile = tile.min(channel_limit);
     let channels_last = channels_last_filter(graph, node).is_some();
     let (input, filter) = if channels_last {
         // W[O*KH*KW,I] × X[I,B*H*W]. The common single-image case
@@ -14696,10 +14702,22 @@ MAIN_FUNCTION($0) {{
     Ok(res[0].clone())
 }
 
-const MAX_IM2COL_WIDTH: usize = 16_000_000 / 64;
+const TEMPORAL_PATCH_ELEMENTS: usize = 16_000_000;
+const MAX_IM2COL_WIDTH: usize = TEMPORAL_PATCH_ELEMENTS / 64;
+
+// Bound each intermediate to the same budget as the full projection. Avoid
+// expanding a single direct dispatch into an unbounded number of graph nodes.
+fn temporal_patch_limit(ic: usize, oc: usize, taps: usize, width: usize) -> Option<i32> {
+    let limit = TEMPORAL_PATCH_ELEMENTS
+        .checked_div(width)?
+        .checked_div(taps)?;
+    (ic >= 64 && limit > 0 && oc.div_ceil(limit) <= 64).then_some(limit as i32)
+}
 
 fn transpose_columns_fit(columns: usize, width: usize) -> bool {
-    columns.checked_mul(width).is_some_and(|n| n <= 16_000_000)
+    columns
+        .checked_mul(width)
+        .is_some_and(|n| n <= TEMPORAL_PATCH_ELEMENTS)
 }
 
 fn emit_graph_conv1d_or_transpose(
@@ -14832,6 +14850,14 @@ MAIN_FUNCTION($0) {{
                 )
             }?;
             return Ok(res[0].clone());
+        }
+        // For long signals reuse the batched patch path. Each tile owns
+        // whole output channels, so overlap only needs a local reduction.
+        if batch == 1
+            && dw == 1
+            && let Some(limit) = temporal_patch_limit(ic, oc, kw, iw)
+        {
+            return emit_transpose_patches(graph, builder, node, inputs, output, limit);
         }
         // General direct 1D ConvTranspose fallback.
         let w_4d = builder.reshape(w, [1, ic as i32, oc as i32, kw as i32])?;
@@ -14977,10 +15003,13 @@ MAIN_FUNCTION($0) {{
             builder.matmul(&w_mat, &col[0])
         };
 
-        let y = if ic_kw.checked_mul(ow).is_some_and(|n| n <= 16_000_000) {
+        let y = if ic_kw
+            .checked_mul(ow)
+            .is_some_and(|n| n <= TEMPORAL_PATCH_ELEMENTS)
+        {
             emit_im2col_chunk(builder, &x_4d, 0, ow)?
         } else {
-            let max_chunk_w = ((16_000_000 / ic_kw) & !3).max(64);
+            let max_chunk_w = ((TEMPORAL_PATCH_ELEMENTS / ic_kw) & !3).max(64);
             let mut chunks = Vec::new();
             let mut pos = 0usize;
             while pos < ow {
@@ -20291,6 +20320,59 @@ fn metal_transpose_patch_input_preserves_channel_and_spatial_order() -> anyhow::
             input,
             "{shape:?}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_long_temporal_transpose_keeps_tail_bias_and_overlap() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    // 32 complete channels fill the patch budget. The final channel must
+    // use its own bias and filter even for the overlapping boundary taps.
+    let (ic, oc, n, k) = (64usize, 33usize, 15625usize, 32usize);
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, w, y] = [[1, ic, n], [ic, oc, k], [1, oc, 3 * n]]
+        .map(|s| g.create_value(DataType::Float32, static_shape(s)));
+    let b = g.create_value(DataType::Float32, static_shape([oc]));
+    g.set_inputs(vec![x, w, b]);
+    g.set_outputs(vec![y]);
+    let mut conv = Node::new(
+        NodeId(0),
+        "ConvTranspose",
+        vec![Some(x), Some(w), Some(b)],
+        vec![y],
+    );
+    conv.attributes
+        .insert("pads".into(), Attribute::Ints(vec![14, 15]));
+    conv.attributes
+        .insert("strides".into(), Attribute::Ints(vec![3]));
+    g.insert_node(conv);
+    let mut input = vec![0.; ic * n];
+    let weights = (0..ic * oc * k)
+        .map(|j| (j % 13) as f32 - 6.)
+        .collect::<Vec<_>>();
+    let bias = (0..oc).map(|c| c as f32).collect::<Vec<_>>();
+    let mut expected = bias
+        .iter()
+        .flat_map(|&v| std::iter::repeat_n(v, 3 * n))
+        .collect::<Vec<_>>();
+    for (channel, pos, v) in [(0, 0, 2.), (ic - 1, 1, -3.), (17, n - 1, 4.)] {
+        input[channel * n + pos] = v;
+        for c in 0..oc {
+            for tap in 0..k {
+                let t = 3 * pos + tap;
+                if (14..14 + 3 * n).contains(&t) {
+                    expected[c * 3 * n + t - 14] += v * weights[(channel * oc + c) * k + tap];
+                }
+            }
+        }
+    }
+    let actual = run_static_metal(&g, &[&input, &weights, &bias])?;
+    assert_eq!(actual.len(), expected.len());
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(*a, b, "sample {i}");
     }
     Ok(())
 }
