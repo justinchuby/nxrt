@@ -18378,9 +18378,10 @@ mod tests {
                 #[cfg(target_arch = "x86_64")]
                 assert_eq!(
                     took_gebp,
-                    m >= INT4_PREFILL_GEBP_MIN_ROWS_L2_RESIDENT,
+                    crate::backend::detected_simd_x86()
+                        && m >= INT4_PREFILL_GEBP_MIN_ROWS_L2_RESIDENT,
                     "asymmetric={asymmetric} m={m}: an L2-resident weight must take \
-                     the GEBP prefill exactly when m >= \
+                     the GEBP prefill exactly when AVX2+FMA is available and m >= \
                      INT4_PREFILL_GEBP_MIN_ROWS_L2_RESIDENT"
                 );
             }
@@ -18445,9 +18446,10 @@ mod tests {
                 // that it left decode where it was.
                 assert_eq!(
                     took_gebp,
-                    m >= INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED,
+                    crate::backend::detected_simd_x86()
+                        && m >= INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED,
                     "asymmetric={asymmetric} m={m}: block_size=16 must take the \
-                     GEBP prefill exactly when m >= \
+                     GEBP prefill exactly when AVX2+FMA is available and m >= \
                      INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED"
                 );
                 assert!(
