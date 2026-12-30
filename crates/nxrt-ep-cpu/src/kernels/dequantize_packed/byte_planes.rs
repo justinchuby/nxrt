@@ -161,6 +161,16 @@ pub(super) mod neon {
         nxrt_quantization::dequantize_packed_conformance::record_vector_lanes(16);
     }
 
+    #[inline]
+    pub(in super::super) fn q8(src: &[u8], d: f32, dst: &mut [f32]) {
+        debug_assert_eq!(src.len(), dst.len());
+        debug_assert!(src.len().is_multiple_of(16));
+        for (bytes, out) in src.chunks_exact(16).zip(dst.chunks_exact_mut(16)) {
+            // SAFETY: NEON is enabled and the chunk contains 16 signed codes.
+            scaled(unsafe { vld1q_s8(bytes.as_ptr().cast()) }, d, out);
+        }
+    }
+
     pub(in super::super) fn q2(src: &[u8], d: f32, dst: &mut [f32]) {
         assert_eq!(src.len(), 16);
         assert_eq!(dst.len(), 64);

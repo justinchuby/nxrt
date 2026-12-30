@@ -156,6 +156,32 @@ fn every_format_and_output_dtype_preserves_direct_and_overlapping_decode() {
 }
 
 #[test]
+fn q8_codes_skip_auxiliary_sums_and_keep_signed_zero() {
+    for format in [Format::Q8_1, Format::Q8K] {
+        let (width, bytes) = format.block();
+        for scale in [-0.0f32, 0.5, -8.0] {
+            let mut block = vec![0xff; bytes];
+            if format == Format::Q8_1 {
+                block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+            } else {
+                block[..4].copy_from_slice(&scale.to_le_bytes());
+            }
+            for start in (0..256).step_by(width) {
+                for (i, b) in block[4..4 + width].iter_mut().enumerate() {
+                    *b = (i + start) as u8;
+                }
+                let mut out = vec![f32::NAN; width];
+                decoder(format)(&block, &mut out);
+                for (i, x) in out.iter().enumerate() {
+                    let want = scale * f32::from((i + start) as i8);
+                    assert_eq!(x.to_bits(), want.to_bits(), "{format:?} {scale} {i}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn q8_decode_keeps_values_and_float_encoding() {
     for dtype in [
         DataType::Float32,
