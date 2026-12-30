@@ -1,5 +1,5 @@
 use super::*;
-fn checkpoint() -> TempDir {
+fn checkpoint(dtype: &str) -> TempDir {
     let root = tempdir().unwrap();
     write(
         root.path(),
@@ -10,7 +10,7 @@ fn checkpoint() -> TempDir {
         &root
             .path()
             .join("transformer/diffusion_pytorch_model.safetensors"),
-        "F32",
+        dtype,
         |name, n| {
             let mut v = values(n);
             if name.starts_with("layers.1.") || name.starts_with("time_embed_r.") {
@@ -64,12 +64,32 @@ fn checkpoint() -> TempDir {
     root
 }
 
+const ODD: [f32; 56] = [
+    -1.138661, -1.401495, 0.018692, 0.617493, -1.470769, -0.710677, -0.001093, 0.103475, -1.275415,
+    -1.576097, -0.083499, 0.575481, -1.522769, -0.835277, -0.080874, 0.077538, -1.169446,
+    -1.369069, 0.095002, 0.738114, -1.439096, -0.649148, 0.089999, 0.217264, -1.262491, -1.503354,
+    -0.033195, 0.616727, 0.213282, -0.410337, -0.868158, -0.320294, 0.101782, -1.02396, -0.78849,
+    0.001938, 0.254616, -0.315606, -0.772927, -0.257907, 0.108918, -0.9144, -0.707588, 0.067375,
+    0.140072, -0.416427, -0.823483, -0.321953, -0.026218, -0.957898, -0.765201, 0.00402, 0.217561,
+    -0.39009, -0.839111, -0.3027,
+];
+const EVEN: [f32; 64] = [
+    -1.13825, -1.401466, 0.018598, 0.617288, -1.47042, -0.710711, -0.001247, 0.103261, -1.275041,
+    -1.576054, -0.083568, 0.575308, -1.522455, -0.83529, -0.080999, 0.077351, -1.17166, -1.370331,
+    0.094335, 0.737824, -1.441078, -0.650117, 0.089634, 0.217297, -1.317333, -1.505165, -0.012118,
+    0.663063, -1.550385, -0.774067, 0.000678, 0.160822, 0.126425, -0.547248, -0.723443, -0.220896,
+    -0.02531, -0.862829, -0.660189, 0.08643, 0.203383, -0.366199, -0.885348, -0.405157, -0.008347,
+    -1.003241, -0.843588, -0.097661, 0.281327, -0.365166, -0.900898, -0.348339, 0.143733,
+    -1.057216, -0.820713, -0.013071, 0.238182, -0.264198, -0.876997, -0.3179996, 0.127272,
+    -1.027723, -0.802404, 0.009644,
+];
+
 // Diffusers 0fe91f0, layer 0 has a bidirectional radius of one and layer 1
 // attends globally. Distinct second timestep weights exercise the t-r branch.
 #[test]
 fn native_ace_step_handles_aligned_and_padded_audio() -> Result<()> {
     let mut comparisons = References::default();
-    let root = checkpoint();
+    let root = checkpoint("F32");
     let dir = root.path().join("transformer");
     let build = || {
         import_ace_step(
@@ -100,44 +120,8 @@ fn native_ace_step_handles_aligned_and_padded_audio() -> Result<()> {
     assert_eq!(windows.iter().filter(|w| **w == [Some(1); 2]).count(), 1);
     assert_eq!(windows.iter().filter(|w| **w == [None; 2]).count(), 3);
     let mut engine = package(root.path(), component.into_transformer()?)?;
-    let odd: [f32; 56] = [
-        -1.138661, -1.401495, 0.018692, 0.617493, -1.470769, -0.710677, -0.001093, 0.103475,
-        -1.275415, -1.576097, -0.083499, 0.575481, -1.522769, -0.835277, -0.080874, 0.077538,
-        -1.169446, -1.369069, 0.095002, 0.738114, -1.439096, -0.649148, 0.089999, 0.217264,
-        -1.262491, -1.503354, -0.033195, 0.616727, 0.213282, -0.410337, -0.868158, -0.320294,
-        0.101782, -1.02396, -0.78849, 0.001938, 0.254616, -0.315606, -0.772927, -0.257907,
-        0.108918, -0.9144, -0.707588, 0.067375, 0.140072, -0.416427, -0.823483, -0.321953,
-        -0.026218, -0.957898, -0.765201, 0.00402, 0.217561, -0.39009, -0.839111, -0.3027,
-    ];
-    let even: [f32; 64] = [
-        -1.13825, -1.401466, 0.018598, 0.617288, -1.47042, -0.710711, -0.001247, 0.103261,
-        -1.275041, -1.576054, -0.083568, 0.575308, -1.522455, -0.83529, -0.080999, 0.077351,
-        -1.17166, -1.370331, 0.094335, 0.737824, -1.441078, -0.650117, 0.089634, 0.217297,
-        -1.317333, -1.505165, -0.012118, 0.663063, -1.550385, -0.774067, 0.000678, 0.160822,
-        0.126425, -0.547248, -0.723443, -0.220896, -0.02531, -0.862829, -0.660189, 0.08643,
-        0.203383, -0.366199, -0.885348, -0.405157, -0.008347, -1.003241, -0.843588, -0.097661,
-        0.281327, -0.365166, -0.900898, -0.348339, 0.143733, -1.057216, -0.820713, -0.013071,
-        0.238182, -0.264198, -0.876997, -0.3179996, 0.127272, -1.027723, -0.802404, 0.009644,
-    ];
-    for (n, expected) in [(7, &odd[..]), (8, &even[..])] {
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(8 * n), &[2, n as i64, 4])?,
-        )
-        .with_input(
-            "context_latents",
-            Tensor::from_slice_f32(&values(16 * n), &[2, n as i64, 8])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[0.43, 0.72], &[2])?)
-        .with_input("timestep_r", Tensor::from_slice_f32(&[0.43, 0.15], &[2])?)
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
-        );
+    for (n, expected) in [(7, &ODD[..]), (8, &EVEN[..])] {
+        let req = audio_request(n)?;
         let actual = engine
             .run_pipeline_outputs(req)?
             .aggregate("velocity")
@@ -159,4 +143,73 @@ fn native_ace_step_handles_aligned_and_padded_audio() -> Result<()> {
         assert!(build().is_err(), "{key}");
     }
     comparisons.finish()
+}
+
+fn audio_request(n: usize) -> Result<PipelineGenerateRequest> {
+    Ok(PipelineGenerateRequest::new(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(vec![]),
+        options: Default::default(),
+    })
+    .with_input(
+        "sample",
+        Tensor::from_slice_f32(&values(8 * n), &[2, n as i64, 4])?,
+    )
+    .with_input(
+        "context_latents",
+        Tensor::from_slice_f32(&values(16 * n), &[2, n as i64, 8])?,
+    )
+    .with_input("timestep", Tensor::from_slice_f32(&[0.43, 0.72], &[2])?)
+    .with_input("timestep_r", Tensor::from_slice_f32(&[0.43, 0.15], &[2])?)
+    .with_input(
+        "encoder_hidden_states",
+        Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
+    ))
+}
+
+#[test]
+fn low_precision_audio_keeps_float_request_ports() -> Result<()> {
+    use nxrt_ir::DataType;
+    for (dtype, precision, tolerance) in [
+        ("BF16", DataType::BFloat16, 0.025),
+        ("F16", DataType::Float16, 0.004),
+    ] {
+        let root = checkpoint(dtype);
+        let component = import_ace_step(
+            &root.path().join("transformer"),
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )?;
+        let graph = &component.graph;
+        for port in graph.inputs().iter().chain(graph.outputs()) {
+            assert_eq!(graph.value(*port).dtype(), DataType::Float32);
+        }
+        for op in ["Gemm", "Attention"] {
+            let inputs = graph
+                .nodes()
+                .values()
+                .filter(|node| node.op_type == op)
+                .map(|node| graph.value(node.input_values().next().unwrap()).dtype())
+                .collect::<Vec<_>>();
+            assert!(!inputs.is_empty(), "missing {op}");
+            assert!(inputs.iter().all(|&dt| dt == precision), "{op}: {inputs:?}");
+        }
+        let mut engine = package(root.path(), component.into_transformer()?)?;
+        for (n, expected) in [(7, &ODD[..]), (8, &EVEN[..])] {
+            let actual = engine
+                .run_pipeline_outputs(audio_request(n)?)?
+                .aggregate("velocity")
+                .unwrap()
+                .to_vec_f32()?;
+            assert_eq!(actual.len(), 8 * n);
+            for (i, (got, want)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (got - want).abs() <= tolerance,
+                    "{dtype} length {n} at {i}: {got} vs {want}"
+                );
+            }
+        }
+    }
+    Ok(())
 }

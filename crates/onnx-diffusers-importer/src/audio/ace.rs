@@ -41,11 +41,7 @@ struct Config {
     #[serde(rename = "model_version")]
     _model_version: Option<String>,
 }
-impl SourceProfile for Config {
-    fn compute_dtype(&self, _: DataType) -> DataType {
-        DataType::Float32
-    }
-}
+impl SourceProfile for Config {}
 
 /// Import a standalone ACE-Step transformer for variable-length latent sequences.
 /// Supply the encoder outputs, source context and the two original timesteps.
@@ -186,7 +182,12 @@ pub fn import_ace_step(
         times: [branch("time_embed")?, branch("time_embed_r")?],
         condition: b.linear("condition_embedder", encoder, d, true)?,
         blocks,
-        norm: norm("norm_out", d)?,
+        // The output modulation and synthesis convolution produce the FP32 velocity.
+        norm: RmsNorm::new(
+            b.parameter("norm_out.weight".into(), &[d])?,
+            c.rms_norm_eps,
+            nxrt_ir::DataType::Float32,
+        )?,
         modulation: b.parameter("scale_shift_table".into(), &[1, 2, d])?,
     }
     .build(budget)?;
