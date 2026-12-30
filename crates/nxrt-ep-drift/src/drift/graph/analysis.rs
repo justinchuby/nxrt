@@ -189,17 +189,13 @@ pub(super) fn direct_matmul_source(
             && node.overload.is_empty()
             && !node.has_runtime_artifact()
     };
-    if !plain(transpose, "Transpose") {
+    if !matrix_swap(transpose) {
         return None;
     }
     let ([Some(right)], [Some(view)]) = (transpose.inputs(), transpose.outputs()) else {
         return None;
     };
-    if graph.outputs().contains(view)
-        || !(transpose.attributes.is_empty()
-            || (transpose.attributes.len() == 1
-                && transpose.attr("perm")?.as_ints() == Some(&[1, 0])))
-    {
+    if graph.outputs().contains(view) {
         return None;
     }
     let uses = graph.uses(*view);

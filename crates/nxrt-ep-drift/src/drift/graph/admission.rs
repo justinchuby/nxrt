@@ -533,6 +533,52 @@ pub(super) fn private_matrix_rhs(graph: &Graph, id: ValueId) -> bool {
         && graph_float_matmul_fits_primitive(graph, node)
 }
 
+pub(super) fn matrix_swap(node: &Node) -> bool {
+    node.is_default_domain()
+        && node.op_type == "Transpose"
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && (node.attributes.is_empty()
+            || (node.attributes.len() == 1
+                && node.attr("perm").and_then(|a| a.as_ints()) == Some(&[1, 0])))
+}
+
+// Gemm transB may have been normalized to Transpose -> MatMul. Fused
+// projections that skip this view have their own physical weight layouts.
+pub(super) fn transposed_weight_port(
+    graph: &Graph,
+    id: ValueId,
+    skipped: &std::collections::HashSet<NodeId>,
+) -> Option<Tensor> {
+    let [(consumer, slot)] = graph.uses(id)[..] else {
+        return None;
+    };
+    if graph.value(id).dtype() != DataType::Float32
+        || skipped.contains(&consumer)
+        || graph.outputs().contains(&id)
+    {
+        return None;
+    }
+    let node = graph.node(consumer);
+    let direct = slot == 1 && nxrt_ir::gemm::linear_trans_b(graph, node) == Some(true);
+    let normalized = slot == 0
+        && matrix_swap(node)
+        && matches!(node.outputs(), [Some(view)] if private_matrix_rhs(graph, *view));
+    if !direct && !normalized {
+        return None;
+    }
+    let [n, k] = logical_shape(graph, id).ok()?[..] else {
+        return None;
+    };
+    if n == 0 || !n.is_multiple_of(4) || k < 4 {
+        return None;
+    }
+    // Original safetensors offsets can be word aligned without being
+    // float4 aligned. Read scalar words as part of the existing transpose.
+    let words = i32::try_from(n.checked_mul(k)?).ok()?;
+    Tensor::new([1, 1, 1, words], Scalar::I32).ok()
+}
+
 // A Gemm-29 projection stored as [K,N] already has the primitive's RHS layout.
 pub(super) fn direct_gemm(graph: &Graph, node: &Node) -> bool {
     nxrt_ir::gemm::projection_trans_b(graph, node) == Some(false)

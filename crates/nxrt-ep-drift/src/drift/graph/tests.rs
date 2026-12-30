@@ -43,6 +43,79 @@ fn matrix_product_graph(columns: usize) -> Graph {
     graph
 }
 
+fn transposed_product_graph(inner: usize, bias: bool) -> Graph {
+    use nxrt_ir::static_shape;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [a, w, b, y] = [[33, inner], [12, inner], [inner, 12], [33, 12]]
+        .map(|s| graph.create_value(DataType::Float32, static_shape(s)));
+    graph.set_inputs(vec![a, w]);
+    graph.set_outputs(vec![y]);
+    if bias {
+        let c = graph.create_value(DataType::Float32, static_shape([12]));
+        graph.add_input(c);
+        let mut node = Node::new(NodeId(0), "Gemm", vec![Some(a), Some(w), Some(c)], vec![y]);
+        node.attributes
+            .insert("transB".into(), nxrt_ir::Attribute::Int(1));
+        graph.insert_node(node);
+        return graph;
+    }
+    graph.insert_node(Node::new(NodeId(0), "Transpose", vec![Some(w)], vec![b]));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "MatMul",
+        vec![Some(a), Some(b)],
+        vec![y],
+    ));
+    graph
+}
+
+#[test]
+fn matrix_layout_requires_a_live_private_transpose() {
+    let mut g = transposed_product_graph(64, false);
+    let w = g.inputs()[1];
+    let t = g.uses(w)[0].0;
+    let view = g.node(t).outputs()[0].unwrap();
+    let biased = transposed_product_graph(65, true);
+    assert!(transposed_weight_port(&biased, biased.inputs()[1], &Default::default()).is_some());
+    for trans in [true, false] {
+        let tail = batched_affine(trans, 5, 29);
+        assert!(transposed_weight_port(&tail, tail.inputs()[1], &Default::default()).is_none());
+    }
+    let empty = Default::default();
+    assert_eq!(
+        transposed_weight_port(&g, w, &empty).unwrap().shape(),
+        [1, 1, 1, 12 * 64]
+    );
+    assert!(transposed_weight_port(&g, w, &[t].into()).is_none());
+    g.add_output(view);
+    assert!(transposed_weight_port(&g, w, &empty).is_none());
+    let mut g = transposed_product_graph(64, false);
+    let w = g.inputs()[1];
+    g.add_output(w);
+    assert!(transposed_weight_port(&g, w, &empty).is_none());
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_matrix_transposed_rhs_preserves_rows_and_tails() -> anyhow::Result<()> {
+    for k in [64, 65, 768] {
+        let a: Vec<_> = (0..33 * k).map(|i| (i % 7) as f32 - 2.).collect();
+        let w: Vec<_> = (0..12 * k).map(|i| (i % 29) as f32 - 14.).collect();
+        let actual = run_static_metal(&transposed_product_graph(k, false), &[&a, &w])?;
+        let bias = [3.; 12];
+        let biased = run_static_metal(&transposed_product_graph(k, true), &[&a, &w, &bias])?;
+        assert_eq!(actual.len(), 33 * 12);
+        assert_eq!(biased.len(), actual.len());
+        for (i, &value) in actual.iter().enumerate() {
+            let expected: f32 = (0..k).map(|j| a[i / 12 * k + j] * w[i % 12 * k + j]).sum();
+            assert_eq!(value, expected, "k={k} index={i}");
+            assert_eq!(biased[i], expected + 3., "biased k={k} index={i}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn matrix_layout_requires_a_private_right_operand() {
     let mut g = matrix_product_graph(12);
