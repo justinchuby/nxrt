@@ -36,10 +36,8 @@ struct Config {
     sliding_window: usize,
     layer_types: Option<Vec<Layer>>,
     encoder_hidden_size: Option<usize>,
-    #[serde(rename = "is_turbo")]
-    _is_turbo: Option<bool>,
-    #[serde(rename = "model_version")]
-    _model_version: Option<String>,
+    is_turbo: Option<bool>,
+    model_version: Option<String>,
 }
 impl SourceProfile for Config {}
 
@@ -52,6 +50,16 @@ pub fn import_ace_step(
     budget: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
 ) -> Result<ComponentGraph> {
+    Ok(velocity(dir, config, limits, budget, admission)?.0)
+}
+
+pub(crate) fn velocity(
+    dir: &Path,
+    config: Limits,
+    limits: WeightLimits,
+    budget: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<(ComponentGraph, bool)> {
     let source = Component::read(
         dir.into(),
         Role::Denoiser,
@@ -191,5 +199,6 @@ pub fn import_ace_step(
         modulation: b.parameter("scale_shift_table".into(), &[1, 2, d])?,
     }
     .build(budget)?;
-    b.finish(graph, inspected, admission)
+    let turbo = c.is_turbo == Some(true) || c.model_version.as_deref() == Some("turbo");
+    Ok((b.finish(graph, inspected, admission)?, turbo))
 }

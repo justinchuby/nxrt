@@ -1578,7 +1578,9 @@ fn conditioning(
 }
 
 mod audio;
-pub use audio::{import_conditioned_stable_audio, import_oobleck_decoder};
+pub use audio::{
+    import_conditioned_ace_step, import_conditioned_stable_audio, import_oobleck_decoder,
+};
 mod noise;
 
 fn register_stages(
