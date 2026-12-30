@@ -5,6 +5,32 @@ import NXRT
 import XCTest
 
 final class RunMetricsTests: XCTestCase {
+  func testNanoAlignment() {
+    XCTAssertEqual(NanoAlignment.spans([0, 0], scores: [5, 0, 0, 5, 5, 0], blank: 1), [0..<8, 16..<24])
+    XCTAssertNil(NanoAlignment.spans([0, 0], scores: [1, 0], blank: 1))
+    let scores = [Float](repeating: 0, count: 40)
+    XCTAssertEqual(NanoAlignment.refine([1, 9, 10, 20], scores, length: 20), [1, 9, 10, 20])
+    XCTAssertNil(NanoAlignment.refine([0, 3], scores, length: 3))
+  }
+
+  func testNanoSegments() {
+    var segment = CaptionSegment()
+    let silence = [Float](repeating: 0, count: 1600)
+    let speech = [Float](repeating: 0.2, count: 1600)
+    for _ in 0..<25 { XCTAssertNil(segment.push(silence)) }
+    for _ in 0..<19 { XCTAssertNil(segment.push(speech)) }
+    XCTAssertEqual(segment.push(speech)?.final, false)
+    for _ in 0..<7 { XCTAssertNil(segment.push(silence)) }
+    XCTAssertEqual(segment.push(silence)?.final, true)
+    XCTAssertNil(segment.finish())
+    let events = (0..<150).compactMap { _ in segment.push(speech) }
+    XCTAssertEqual(events.map { $0.audio.count }, [32000, 80000, 160000, 240000])
+    XCTAssertEqual(events.map { $0.final }, [false, false, false, true])
+    for _ in 0..<3 { XCTAssertNil(segment.push(speech)) }
+    XCTAssertEqual(segment.finish()?.audio.count, 4800)
+    XCTAssertNil(segment.finish())
+  }
+
   func testHostConditionsCoverBothSessions() {
     let base = HostConditions(callLimit: 2, lowPower: false, thermal: "nominal")
     let reduced = HostConditions(callLimit: 1, lowPower: true, thermal: "critical")

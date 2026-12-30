@@ -195,28 +195,37 @@ class PlaygroundTest {
         removeExample("Download MobileNetV2")
     }
 
-    @Test fun multilingualCaptions() {
-        openEmptyCatalog("Download Starling")
-        ui.onNodeWithText("Download Starling").assertIsNotEnabled()
+    @Test fun cohereCaptions() = checkCaptions("Download Nano", "lamps", "Final ·")
+
+    @Test fun multilingualCaptions() = checkCaptions("Download Starling", "LIGHT", "100 steps")
+
+    private fun checkCaptions(download: String, english: String, finalMetric: String) {
+        openEmptyCatalog(download)
+        ui.onNodeWithText(download).assertIsNotEnabled()
         tap("Model limit · 64 MiB")
         ui.onNodeWithText("1024 MiB").performClick()
-        tap("Download Starling")
+        tap(download)
         waitForText("Stream three languages", 300000)
         tap("Stream three languages")
         waitForText("研究", 90000, substring = true)
         ui.onNodeWithText("Finish captions").assertExists()
         ui.onNodeWithText("Compute RTF", substring = true).assertExists()
         waitForText("Captions complete", 150000)
-        ui.onNodeWithText("100 steps", substring = true).assertExists()
-        ui.onNode(hasText("研究", substring = true) and hasText("LIGHT", substring = true) and
+        if (download == "Download Nano") {
+            tap("Word & token timestamps")
+            ui.onNode(hasText("lamps", substring = true) and hasText("00:", substring = true)).assertExists()
+            tap("Word & token timestamps")
+        }
+        ui.onNodeWithText(finalMetric, substring = true).assertExists()
+        ui.onNode(hasText("研究", substring = true) and hasText(english, substring = true) and
             hasText("看板", substring = true)).assertExists()
         tap("Stream three languages")
         waitForText("Finish captions", 90000)
         tap("Finish captions")
         waitForText("Stream three languages", 30000)
         ui.onNodeWithText("看板", substring = true).assertDoesNotExist()
-        ui.onNodeWithText("100 steps", substring = true).assertDoesNotExist()
-        removeExample("Download Starling")
+        if (download == "Download Starling") ui.onNodeWithText(finalMetric, substring = true).assertDoesNotExist()
+        removeExample(download)
     }
 
     @Test fun synthesis() {

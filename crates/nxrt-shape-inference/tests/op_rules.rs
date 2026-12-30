@@ -2408,6 +2408,25 @@ fn packed_activation_arithmetic_validates_the_explicit_abi_before_shape_work() {
 }
 
 #[test]
+fn matmul_nbits_keeps_activation_type_when_rank_is_dynamic() {
+    let n = quantized_matmul_node("MatMulNBits", "com.microsoft", 3, 4864);
+    for dtype in [DataType::Float32, DataType::Float16] {
+        let activation = NodeIo::unranked_tensor(dtype);
+        let outputs = run(
+            &n,
+            vec![
+                activation.clone(),
+                tin(DataType::Uint8, vec![c(4864), c(1), c(16)]),
+                tin(dtype, vec![c(4864)]),
+            ],
+            1,
+        );
+        assert!(outputs[0].type_info.is_none());
+        assert_eq!(outputs[0].value_type, activation.value_type);
+    }
+}
+
+#[test]
 fn matmul_nbits_uses_n_and_preserves_leading_dims() {
     let n = quantized_matmul_node("MatMulNBits", "com.microsoft", 3, 4864);
     assert_quantized_matmul_shapes(&n, 3);

@@ -53,6 +53,7 @@ pub fn qlinear_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError>
 
 /// Quantized matmul with packed weights and output width supplied by `N`.
 pub fn quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };

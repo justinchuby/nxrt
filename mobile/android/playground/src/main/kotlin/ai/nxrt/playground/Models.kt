@@ -425,6 +425,10 @@ internal fun Models(lifecycle: Lifecycle) {
     val host = LocalAdmission.current
     val activity = LocalContext.current
     val context = activity.applicationContext
+    val nano = remember {
+        val descriptor = context.assets.open("cohere.json").bufferedReader().use { it.readText() }
+        HubSelection.restore(descriptor, Downloads.ceiling)
+    }
     val starling = remember {
         val descriptor = context.assets.open("starling.json").bufferedReader().use { it.readText() }
         HubSelection.restore(descriptor, Downloads.ceiling)
@@ -769,9 +773,9 @@ internal fun Models(lifecycle: Lifecycle) {
             if (slot != null) TextButton({ select(null) }, enabled = idle) { Text("Add model") }
         }
         if (slot != null) {
-            if (slot.source == starling.files.first().url.toString()) {
-                if (modelLimit < starling.bytes) Text("Choose 1024 MiB or higher to run Starling.")
-                else key(slot.root) { StarlingLab(starling, slot.root, lifecycle, idle) { useModel(slot, it) } }
+            listOf(nano, starling).firstOrNull { slot.source == it.files.first().url.toString() }?.let { captions ->
+                if (modelLimit < captions.bytes) Text("Choose 1024 MiB or higher to run captions.")
+                else key(slot.root) { CaptionLab(captions, captions == nano, slot.root, lifecycle, idle) { useModel(slot, it) } }
             }
             if (slot.source == voice.model.url.toString()) {
                 if (modelLimit < voice.model.bytes) {
@@ -1033,6 +1037,15 @@ internal fun Models(lifecycle: Lifecycle) {
                 start { refresh(library.install(stories.model, null, companions = listOf(stories.tokenizer))) }
             }, enabled = idle) { Text("Download TinyStories") }
             Text("Continuous multilingual captions", style = MaterialTheme.typography.titleMedium)
+            Text("Cohere Transcribe 2 Nano · Q4 · 548 MB · 14 languages · Apache 2.0")
+            TextButton({ links.openUri("https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX") }) {
+                Text("Review Nano model")
+            }
+            if (modelLimit < nano.bytes) Text("Choose 1024 MiB or higher under Model limit.")
+            Button({
+                start { refresh(library.install(nano.files.first(), null, companions = nano.files.drop(1), budget = modelLimit)) }
+            }, enabled = idle && modelLimit >= nano.bytes) { Text("Download Nano") }
+            Text("Streaming with encoder cache", style = MaterialTheme.typography.titleMedium)
             Text("PengChengStarling · 340 MB · 8 languages · License unspecified")
             TextButton({ links.openUri("https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10") }) {
                 Text("Review Starling model and samples")

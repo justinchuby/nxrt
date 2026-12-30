@@ -122,9 +122,9 @@ enum SpeechStream {
     }
   }
 
-  static func input(_ sample: [Float]?, ready: Ready,
+  static func input(_ sample: [Float]?, ready: Ready, capacity: Int = 64,
                     consume: (Blocks, Int) async throws -> Void) async throws {
-    let (blocks, writer) = Blocks.makeStream(bufferingPolicy: .bufferingOldest(64))
+    let (blocks, writer) = Blocks.makeStream(bufferingPolicy: .bufferingOldest(capacity))
     defer { writer.finish() }
     if let pcm = sample {
       await ready { writer.finish() }
