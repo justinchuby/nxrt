@@ -684,6 +684,12 @@ nxrt generate ./still "An island at dawn" --width 768 --height 512 --seed 42 --o
 nxrt generate ./still "A waterfall" --t5-tokens 64 --width 512 --height 768 --seed 42 --output tall.png
 ```
 
+PixArt accepts both `PixArtTransformer2DModel` and the original
+`Transformer2DModel` declaration for caption-conditioned patches with
+`ada_norm_single`. The optional training caption table is checked and left
+out of the inference graph. This does not enable arbitrary Transformer2D
+layouts or change the scheduler declared in the snapshot.
+
 The DDIM profiles below also accept raw prompts through `import_diffusers`
 when the snapshot includes a T5EncoderModel and T5 Unigram tokenizer JSON.
 Import fixes the token capacity. PixArt accepts a

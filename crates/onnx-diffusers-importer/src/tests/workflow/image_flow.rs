@@ -658,6 +658,12 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
             1,
         ),
         (
+            "PixArtAlphaPipeline",
+            "Transformer2DModel",
+            PatchImageModel::PixArt { text_tokens: 3 },
+            1,
+        ),
+        (
             "PixArtSigmaPipeline",
             "PixArtTransformer2DModel",
             PatchImageModel::PixArt { text_tokens: 3 },
@@ -666,6 +672,9 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
     ] {
         let dir = patch::snapshot_width(kind, 32);
         let root = dir.path();
+        if class == "Transformer2DModel" {
+            patch::original_pixart(root)?;
+        }
         let (_decoder, inventory) = patch_pipeline(root, name, class)?;
         let build = |budget| {
             let mut o = media_options(NoiseInput::Supplied, 1, 2);

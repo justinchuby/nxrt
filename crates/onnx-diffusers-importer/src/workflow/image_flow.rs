@@ -129,33 +129,38 @@ pub(super) fn assemble(
             && text_tokens.is_none_or(|n| (1..=MAX_TEXT_TOKENS).contains(&n)),
         "invalid flow steps or caption length"
     );
-    let class = match profile {
-        Profile::DiT => "DiTTransformer2DModel",
-        Profile::Sd3 => "SD3Transformer2DModel",
-        Profile::Aura => "AuraFlowTransformer2DModel",
-        Profile::PixArtAlpha | Profile::PixArtSigma => "PixArtTransformer2DModel",
-        Profile::Latte => "LatteTransformer3DModel",
+    let classes: &[&str] = match profile {
+        Profile::DiT => &["DiTTransformer2DModel"],
+        Profile::Sd3 => &["SD3Transformer2DModel"],
+        Profile::Aura => &["AuraFlowTransformer2DModel"],
+        Profile::PixArtAlpha | Profile::PixArtSigma => crate::patch::PIXART_CLASSES,
+        Profile::Latte => &["LatteTransformer3DModel"],
     };
     let sd3 = profile == Profile::Sd3;
-    let read = |dir: &str, role, declaration, name: &str| {
-        let class = recipe::declared_class(dir, declaration, "diffusers", &[name])?;
+    let read = |dir: &str, role, declaration, classes: &[&str]| {
+        let class = recipe::declared_class(dir, declaration, "diffusers", classes)?;
         Component::read(root.join(dir), role, class, cfg)
     };
     let model = read(
         "transformer",
         Role::Denoiser,
         index.transformer.clone(),
-        class,
+        classes,
     )?;
-    let vae = read("vae", Role::Autoencoder, index.vae.clone(), "AutoencoderKL")?;
+    let vae = read(
+        "vae",
+        Role::Autoencoder,
+        index.vae.clone(),
+        &["AutoencoderKL"],
+    )?;
     let scheduler = read(
         "scheduler",
         Role::Scheduler,
         index.scheduler.clone(),
         if discrete {
-            "DDIMScheduler"
+            &["DDIMScheduler"]
         } else {
-            "FlowMatchEulerDiscreteScheduler"
+            &["FlowMatchEulerDiscreteScheduler"]
         },
     )?;
     let sampling_grid = || {
