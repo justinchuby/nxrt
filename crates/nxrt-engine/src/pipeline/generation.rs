@@ -2292,14 +2292,12 @@ mod publication_clock_tests {
             observer.observe(Some(&tokenizer), &[id], &options)?;
         }
         observer.finish(Some(&tokenizer), &options)?;
-        let original = upstream_tokenizers::Tokenizer::from_bytes(
-            tokenizer.inner().to_string(false)?.as_bytes(),
-        )
-        .map_err(anyhow::Error::from_boxed)?;
+        let original = tokenizers::from_bytes(tokenizer.inner().to_string(false)?.as_bytes())
+            .map_err(anyhow::Error::from_boxed)?;
         assert_eq!(
             observer.history.text(),
             original
-                .decode(&ids, true)
+                .decode(&ids, &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?
         );
         assert_eq!(observer.history.tokens().len(), ids.len());

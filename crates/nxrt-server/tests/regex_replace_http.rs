@@ -153,13 +153,14 @@ fn adversarial_bias(root: &Path) -> Value {
 
 async fn constrained_case(pattern: &str, content: &str, tokens: usize, schema: Value) {
     let (root, router) = fixture(pattern, content);
-    let canonical = upstream_tokenizers::Tokenizer::from_file(root.path().join("tokenizer.json"))
+    let canonical = tokenizers::from_file(root.path().join("tokenizer.json"))
         .unwrap()
-        .decode(&vec![22; tokens], true)
+        .decode(&vec![22; tokens], &tokenizers::DecodeOptions::default())
         .unwrap();
-    let original =
-        upstream_tokenizers::Tokenizer::from_file(root.path().join("tokenizer.json")).unwrap();
-    let bad = original.decode(&vec![23; tokens], true).unwrap();
+    let original = tokenizers::from_file(root.path().join("tokenizer.json")).unwrap();
+    let bad = original
+        .decode(&vec![23; tokens], &tokenizers::DecodeOptions::default())
+        .unwrap();
     assert_ne!(
         bad, canonical,
         "authored incorrect continuation must be distinguishable"
@@ -217,9 +218,9 @@ async fn native_contextual_regex_capture_replacement_is_literal_content() {
 #[tokio::test]
 async fn native_contextual_lookahead_uses_real_future_tokens_in_buffered_and_sse() {
     let (root, router) = fixture(r"@source@(?=@source@)", "X");
-    let canonical = upstream_tokenizers::Tokenizer::from_file(root.path().join("tokenizer.json"))
+    let canonical = tokenizers::from_file(root.path().join("tokenizer.json"))
         .unwrap()
-        .decode(&[22, 22], true)
+        .decode(&[22, 22], &tokenizers::DecodeOptions::default())
         .unwrap();
     assert_eq!(canonical, "X@source@");
     for stream in [false, true] {
@@ -235,9 +236,10 @@ async fn native_contextual_regex_does_not_reinterpret_raw_gbnf_or_lark_as_replac
     let mut control = base(1, false);
     control["ignore_eos"] = json!(false);
     control["logit_bias"] = bias.clone();
-    let original =
-        upstream_tokenizers::Tokenizer::from_file(root.path().join("tokenizer.json")).unwrap();
-    let bad = original.decode(&[23], true).unwrap();
+    let original = tokenizers::from_file(root.path().join("tokenizer.json")).unwrap();
+    let bad = original
+        .decode(&[23], &tokenizers::DecodeOptions::default())
+        .unwrap();
     assert_ne!(bad, "7");
     let (status, wire) = request(router.clone(), control).await;
     assert_eq!(
@@ -280,9 +282,9 @@ async fn native_contextual_unicode_regex_obeys_whole_invalid_byte_run_and_actual
     tokenizer["decoder"]["decoders"][2] =
         json!({"type":"Replace","pattern":{"Regex":"\\p{L}+"},"content":"X"});
     std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-    let canonical = upstream_tokenizers::Tokenizer::from_file(&path)
+    let canonical = tokenizers::from_file(&path)
         .unwrap()
-        .decode(&[22, 23, 24], true)
+        .decode(&[22, 23, 24], &tokenizers::DecodeOptions::default())
         .unwrap();
     assert_eq!(
         canonical, "���",
@@ -511,9 +513,10 @@ async fn live_wire(
 async fn long_lifecycle() {
     let tokens = 512;
     let root = long_package(tokens);
-    let original =
-        upstream_tokenizers::Tokenizer::from_file(root.path().join("tokenizer.json")).unwrap();
-    let canonical = original.decode(&vec![22; tokens], true).unwrap();
+    let original = tokenizers::from_file(root.path().join("tokenizer.json")).unwrap();
+    let canonical = original
+        .decode(&vec![22; tokens], &tokenizers::DecodeOptions::default())
+        .unwrap();
     assert!(canonical.len() >= 16 * 1024);
     assert!(
         canonical.contains("7b"),
@@ -580,7 +583,9 @@ async fn long_lifecycle() {
     );
     assert_eq!(
         response_text(&wire, false).0,
-        original.decode(&[22, 22], true).unwrap()
+        original
+            .decode(&[22, 22], &tokenizers::DecodeOptions::default())
+            .unwrap()
     );
     wait_idle(&metrics).await;
     assert_eq!(metrics.snapshot().predicted_tokens - before_retry, 2);
@@ -611,7 +616,9 @@ async fn long_lifecycle() {
         );
         assert_eq!(
             response_text(&wire, false).0,
-            original.decode(&[22, 22], true).unwrap()
+            original
+                .decode(&[22, 22], &tokenizers::DecodeOptions::default())
+                .unwrap()
         );
         wait_idle(&limited_metrics).await;
         assert_eq!(limited_metrics.snapshot().predicted_tokens - before, 2);

@@ -2444,7 +2444,7 @@
       "target": "test:literal_replace_http",
       "test": "native_literal_deferred_semantic_errors_precede_sse_and_valid_retry_remains_usable",
       "execution_contract": "Actual Native CPU fixture through in-process HTTP router; buffered/SSE as asserted",
-      "assertions": "Invalid JSON schema remains HTTP400 before SSE; supported Regex @source@+ uses independent upstream-tokenizers0.23.2 oracle for id22 JSON7 and higher-biased id23 invalid canonical text, buffered/SSE JSON7 with usage1 and same-owner healthy retry; unforced canonical publication remains supported.",
+      "assertions": "Invalid JSON schema remains HTTP400 before SSE; supported Regex @source@+ uses upstream tokenizers 1.x oracle for id22 JSON7 and higher-biased id23 invalid canonical text, buffered/SSE JSON7 with usage1 and same-owner healthy retry; unforced canonical publication remains supported.",
       "source_markers": [],
       "package": "nxrt-server",
       "package_manifest": "crates/nxrt-server/Cargo.toml"
@@ -3378,7 +3378,7 @@
       "source": "crates/nxrt-engine/src/byte_stream.rs",
       "target": "lib",
       "test": "byte_stream::tests::fused_empty_replace_matches_canonical_unicode_boundaries_at_every_split",
-      "execution_contract": "Pure bounded decoder state against canonical tokenizers0.23.2; no inference/device claim",
+      "execution_contract": "Pure bounded decoder state against the original decoder and Rust str::replace; no inference/device claim",
       "assertions": "Empty String replacement matches scalar-boundary canonical output across every byte split; empty inputs and repeated EOF add nothing.",
       "source_markers": []
     },
@@ -3543,7 +3543,7 @@
       "source": "crates/nxrt-engine/src/canonical_decode_bound.rs",
       "target": "lib",
       "test": "canonical_decode_bound::tests::probability_alternative_rejects_prefix_revision_without_mutating_source_decoder",
-      "execution_contract": "Actual BPEDecoder canonical nonmonotonicity independently evaluated by unmodified tokenizers 0.23.2; prepared Regex separately defers contextual terminal matches; no general nonregular VM/RSS claim",
+      "execution_contract": "Actual BPEDecoder canonical nonmonotonicity independently evaluated by unmodified tokenizers 1.x; prepared Regex separately defers contextual terminal matches; no general nonregular VM/RSS claim",
       "assertions": "Real canonical [a</w>c] = ac is not a prefix of [a</w>c,b] = a cb. Counterfactual preparation returns typed NonMonotonicText, leaves the live source decoder unchanged and refunds temporary grants.",
       "source_markers": []
     },
@@ -8128,7 +8128,7 @@
       "source": "crates/nxrt-server/tests/automatic_lora_http.rs",
       "target": "test:automatic_lora_http",
       "test": "native_automatic_lora_contextual_regex_json_masks_and_restores_same_owner",
-      "execution_contract": "Real Native CPU opaque-matrix model and actual declared red PEFT factors; independent registry tokenizers0.23.2 canonical oracle; actual provider counters gate any post-forward failure claim. One-token turns do not establish active cancellation or byte-exact KV restoration.",
+      "execution_contract": "Real Native CPU opaque-matrix model and actual declared red PEFT factors; registry tokenizers 1.x canonical oracle; actual provider counters gate any post-forward failure claim. One-token turns do not establish active cancellation or byte-exact KV restoration.",
       "assertions": "Unconstrained higher-biased invalid token must actually win; enum7/8 masks it while preserving factor-driven raw selected-ID 8-to-7 difference. Buffered/SSE agree with independent canonical text, one selected token and terminal. Invalid schema/bad adapter refuse; const9 requires actual forward increase with zero selected output and same-owner/fresh-owner base/red recovery.",
       "source_markers": [],
       "package": "nxrt-server",
@@ -11418,9 +11418,9 @@
       "kind": "rust",
       "source": "crates/nxrt-engine/src/byte_stream.rs",
       "target": "lib",
-      "test": "byte_stream::tests::plain_fused_sparse_utf8_literal_and_empty_replace_match_independent_tokenizer",
+      "test": "byte_stream::tests::plain_fused_sparse_utf8_literal_and_empty_replace_match_str_replace",
       "execution_contract": "Focused generic fused UTF8/tokenizer source definition; fresh execution required, not HTTP/frontend acceptance.",
-      "assertions": "Explicit Fuse without ByteLevel/ByteFallback admits sparse12/40 and empty4 through literal/empty Replace; Unicode and hex-looking ordinary token spellings stay text; incremental pieces plus EOF equal independent registry tokenizer output, and holes remain absent.",
+      "assertions": "Explicit Fuse without ByteLevel/ByteFallback admits sparse12/40 and empty4 through literal/empty Replace; Unicode and hex-looking ordinary token spellings stay text; incremental pieces plus EOF match Rust str::replace on the expected fused text, and holes remain absent.",
       "source_markers": [],
       "package": "nxrt-engine",
       "package_manifest": "crates/nxrt-engine/Cargo.toml"

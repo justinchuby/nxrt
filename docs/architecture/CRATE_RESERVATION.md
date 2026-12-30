@@ -118,7 +118,7 @@ model program and its occupied ID inventory.
 The runtime uses `tokenizers` 1.0 directly from crates.io for inference.
 `nxrt-model-io` owns GGUF models, legacy layout adapters and the decoder
 that shares bounded regex programs with streaming and grammar consumers.
-The independent registry 0.23.2 tokenizer remains a test oracle.
+The pinned Hugging Face corpus retains 0.23.2 reference digests without building a second Rust tokenizer.
 Each maintained tree includes its original archive, exact provenance, licenses,
 modified-source ledger and artifact verifier. Both GenAI wheels/sdists carry
 the corresponding source; original Unicode permission notices remain intact.
