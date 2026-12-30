@@ -1963,8 +1963,15 @@ fn build_source(g: &Source, policy: Normalization) -> Result<lower::Plan> {
         }
         let packed = time_layout(g, n, regions.get(&out), &tiled)
             .map_err(|e| format!("checking {id:?} {} time layout: {e}", n.op_type))?;
+        let shape = if let Some(v) = volumes.get(&out) {
+            v.to_vec()
+        } else if c.filters.contains_key(&out) {
+            lower::constant_shape(g, out, dims(g, out)?)
+        } else {
+            surface_shape(g, out, dims(g, out)?)
+        };
         let t = if let Some(r) = regions.remove(&out) {
-            c.region(r, out)
+            c.region(r, out, &shape)
         } else if let Some(&shape) = volumes.get(&out) {
             c.volume(n, out, shape)
         } else if n.op_type == "Range" && routes.contains_key(&out) {
@@ -1979,13 +1986,6 @@ fn build_source(g: &Source, policy: Normalization) -> Result<lower::Plan> {
             c.node(n, out)
         }
         .map_err(|e| format!("lowering {id:?} {}: {e}", n.op_type))?;
-        let shape = if let Some(v) = volumes.get(&out) {
-            v.to_vec()
-        } else if c.filters.contains_key(&out) {
-            lower::constant_shape(g, out, dims(g, out)?)
-        } else {
-            surface_shape(g, out, dims(g, out)?)
-        };
         if packed {
             if !tiled_time(&shape, t.shape()) {
                 return Err(format!(

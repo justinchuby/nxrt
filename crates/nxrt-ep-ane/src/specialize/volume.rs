@@ -7,7 +7,7 @@ use super::*;
 fn carries_frames(n: &Node, slot: usize) -> bool {
     match n.op_type.as_str() {
         "Add" | "Mul" | "Concat" => true,
-        "Pad" | "Conv" | "Div" | "ReduceL2" | "GroupNormalization" | "Swish" | "Slice"
+        "Pad" | "Conv" | "Clip" | "Div" | "ReduceL2" | "GroupNormalization" | "Swish" | "Slice"
         | "Resize" | "Gather" | "Transpose" => slot == 0,
         _ => false,
     }
@@ -97,6 +97,7 @@ impl Compiler<'_> {
                 }
                 Ok(self.b.reduction_l2_norm(&x, &[1])?)
             }
+            "Clip" if target == [batch, c, t, h, w] => self.node(n, out),
             "Pad" => movement::video_pad(g, &self.b, n, &x),
             "Conv" => vision::volume_conv(g, &self.b, n, &x, out),
             "Slice" => movement::slice(g, &self.b, n, &x),

@@ -968,7 +968,7 @@ impl Region {
     }
 }
 impl Compiler<'_> {
-    pub(super) fn region(&mut self, r: Region, out: ValueId) -> Result<Tensor> {
+    pub(super) fn region(&mut self, r: Region, out: ValueId, physical: &[usize]) -> Result<Tensor> {
         let (&first, rest) = r
             .sources()
             .split_first()
@@ -1136,14 +1136,9 @@ impl Compiler<'_> {
                 let norm = b.reduction_l2_norm(&scaled, &[axis])?;
                 Ok(b.division(&scaled, &b.maximum(&norm, &scalar(b, 1. / 1024.)?)?)?)
             }
-            Region::PermuteView { extents, order, .. } => movement::permute_view(
-                b,
-                x,
-                &extents,
-                &order,
-                &surface_shape(g, out, shape),
-                terminal(g, out),
-            ),
+            Region::PermuteView { extents, order, .. } => {
+                movement::permute_view(b, x, &extents, &order, physical, terminal(g, out))
+            }
             Region::ProjectionSlice {
                 index,
                 heads,

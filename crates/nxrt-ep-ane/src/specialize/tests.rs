@@ -11448,6 +11448,59 @@ fn native_volume_norm_handles_zero_vectors_on_spatial_frames() {
     }
 }
 
+fn temporal_phase_graph() -> Graph {
+    let mut g = volume_conv_graph(4, 1, 1);
+    let x = g.outputs()[0];
+    let split = weight(&mut g, DataType::Int64, &[5], &[2i64, 3, 2, 3, 4]);
+    let y = op(&mut g, "Reshape", &[x, split], &[2, 3, 2, 3, 4], &[]);
+    let y = op(
+        &mut g,
+        "Transpose",
+        &[y],
+        &[3, 2, 2, 3, 4],
+        &[("perm", Attribute::Ints(vec![1, 2, 0, 3, 4]))],
+    );
+    let join = weight(&mut g, DataType::Int64, &[5], &[1i64, 3, 4, 3, 4]);
+    let y = op(&mut g, "Reshape", &[y, join], &[1, 3, 4, 3, 4], &[]);
+    let z = op(
+        &mut g,
+        "Concat",
+        &[x, y],
+        &[1, 3, 8, 3, 4],
+        &[("axis", Attribute::Int(2))],
+    );
+    let floor = weight(&mut g, DataType::Float32, &[], &[5f32]);
+    let ceiling = weight(&mut g, DataType::Float32, &[], &[85f32]);
+    let z = op(&mut g, "Clip", &[z, floor, ceiling], &[1, 3, 8, 3, 4], &[]);
+    g.set_outputs(vec![z]);
+    g
+}
+
+#[test]
+fn temporal_phase_permutation_preserves_packed_concat_layout() {
+    build(&temporal_phase_graph()).unwrap();
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_phase_order_after_packed_concat() {
+    let data: Vec<_> = (0..96).map(|i| i as f32).collect();
+    let result = run_native(temporal_phase_graph(), &[&data]);
+    assert_eq!(result[0].len(), 288);
+    for c in 0..3 {
+        for t in 0..4 {
+            let src = (t % 2) * 6 + c * 2 + t / 2;
+            for p in 0..12 {
+                let a = result[0][(c * 8 + 4 + t) * 12 + p];
+                let channel = src / 4;
+                let b =
+                    (data[(channel % 2 * 4 + src % 4) * 12 + p] + channel as f32).clamp(5., 85.);
+                assert_eq!(a, b, "channel {c} frame {t} pixel {p}");
+            }
+        }
+    }
+}
+
 fn volume_sampling_graph(frames: usize, indices: &[i64]) -> Graph {
     let mut g = volume_conv_graph(frames, 1, 1);
     let x = g.outputs()[0];
