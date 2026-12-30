@@ -1,6 +1,6 @@
 use super::*;
-#[test]
-fn ace_tokens_match_reference_embeddings_in_one_workflow() -> Result<()> {
+
+fn token_checkpoint() -> Result<TempDir> {
     let dir = conditioned_checkpoint()?;
     let root = dir.path();
     write(
@@ -28,6 +28,80 @@ fn ace_tokens_match_reference_embeddings_in_one_workflow() -> Result<()> {
             tensor("norm.weight", &[6]);
         },
     );
+    Ok(dir)
+}
+
+#[test]
+fn ace_tokens_replay_aligned_and_partial_patches_through_one_package() -> Result<()> {
+    let dir = token_checkpoint()?;
+    let model = import_ace_step_from_tokens(
+        dir.path(),
+        8,
+        Limits::default(),
+        WeightLimits::default(),
+        dance::limits(),
+        Arc::new(Admission),
+    )?;
+    let mut engine = package(dir.path(), model)?;
+    // Transformers Qwen3Model and Diffusers 0.44.0 in FP32 with the same
+    // deterministic weights, eight shifted Euler steps and -1 dBFS peak.
+    // Check both channels after changing lengths and revisiting an odd clip.
+    let cases = [
+        (
+            8,
+            [0.5155135, 0.19953683, -0.8883048, -0.61722106, -0.18067637],
+        ),
+        (
+            9,
+            [0.5159058, 0.19953756, -0.888579, -0.61722004, -0.181327],
+        ),
+        (
+            10,
+            [
+                0.51591706,
+                0.19953957,
+                -0.88857883,
+                -0.61721843,
+                -0.18184333,
+            ],
+        ),
+    ];
+    for (frames, expected) in cases.into_iter().chain([cases[1]]) {
+        let req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(&values(4 * frames), &[1, frames as i64, 4])?,
+                )
+                .with_input("caption_ids", Tensor::from_slice_i64(&[0, 3, 2], &[1, 3])?)
+                .with_input("lyric_ids", Tensor::from_slice_i64(&[1, 2], &[1, 2])?);
+        let outputs = engine.run_pipeline_outputs(req)?;
+        let wave = outputs.aggregate("audio").unwrap();
+        let n = frames * 6 - 2;
+        assert_eq!(wave.shape(), [1, 2, n as i64]);
+        let pcm = wave.to_vec_f32()?;
+        let mean = pcm.iter().sum::<f32>() / pcm.len() as f32;
+        for (actual, reference) in [pcm[17], pcm[n - 1], pcm[n + 17], pcm[2 * n - 1], mean]
+            .into_iter()
+            .zip(expected)
+        {
+            assert!(
+                (actual - reference).abs() < 3e-6,
+                "{frames} frames: {actual} vs {reference}"
+            );
+        }
+        let calls = engine.component_invocations();
+        assert_eq!(calls["transformer"], 8);
+        assert_eq!(calls["solver"], 8);
+        assert_eq!(calls["vae"], 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn ace_tokens_match_reference_embeddings_in_one_workflow() -> Result<()> {
+    let dir = token_checkpoint()?;
+    let root = dir.path();
     let build = |tokens| {
         if tokens {
             import_ace_step_from_tokens(
