@@ -15,9 +15,14 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Fusion ablation
 
-`nxrt-bench ablate` owns experiment selection, identical inputs, session
-isolation, plan evidence, parity and timing. Use the optimizer registry for
-names and grouping. Require a changed plan or a confirmed compiler choice
-before reporting timings. Keep fixture checks on `--verify-only` and run
-local measurements through the default `tq run` queue. See
-[the graph preparation guide](../../docs/architecture/EP_GRAPH_PREPARATION.md).
+Discover rules and supported controls from the selected diagnostics-enabled
+provider. Keep provider setup separate from rule discovery. Do not maintain
+a private rule list here. Treat missing diagnostics as unsupported and keep
+ordinary provider execution available. See the
+[target protocol](../../docs/architecture/FUSION.md#optional-diagnostics).
+
+Compare fresh sessions on identical graphs and inputs. Require plan or
+compiler evidence and output parity before timing. Report unverified arms
+without speedups. Use `--verify-only` in CI and the default `tq run` queue for
+local timings. The [current CLI guide](../../docs/architecture/EP_GRAPH_PREPARATION.md#measuring-fusion-on-identical-graphs)
+describes the existing catalog-based build.

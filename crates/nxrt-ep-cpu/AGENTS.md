@@ -23,3 +23,10 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## KV storage boundary
 
 Claim typed attention only for supported storage pairs and validated layouts. Fold storage conversions into direct cache reads with FP32 accumulation. Preserve current-row rounding and unit-scale saturating E4M3FN semantics.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Declare private rules locally and expose them only in diagnostic builds. Reuse
+the shared Swish rewrite when legal. Retire duplicate SiLU rewriting only after
+covering every supported dtype, version and CPU fallback path. Protect packed
+projection and epilogue matches.

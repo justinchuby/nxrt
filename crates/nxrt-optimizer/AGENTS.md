@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Keep test-only fusion identifiers and explicit optional pass selection in the fusion-ablation feature. Never classify passes by a name suffix or suppress mandatory preparation.
+- Supply composable rule sets and typed match results. Keep diagnostics optional and preserve mandatory preparation under every selection.
 - Verify broadcast targets from exact dataflow or static extents. Keep state writers and their index tensors explicit. Preserve private attention scales, rotary signs and normalization constants unless their values and use boundaries prove the standard replacement.
 - Own read-only expression recognition shared with the Mobius authoring audit. Keep rewrite decisions, scope and scheduling separate from matching. Run compound fusions before sharing expressions that would change reader counts.
 - Canonicalize closed FP32 linear projections with a channel Add into standard Gemm C. Respect the caller's opset limits and allow providers to defer MatMul bias to larger fusions. Keep low-precision intermediate rounding observable.
@@ -19,10 +19,14 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Fusion registration
 
-The feature-gated `ablation::registry!` owns stable diagnostic IDs, EP ownership,
-families and availability. Keep private matchers, ordering and hardware admission
-in their EP. Route pass lists through `Ablation::register`, direct invocations
-through `run` and compiler matches through `select` before consuming producers.
-Add an entry with each new rule. Classify mandatory lowering, cleanup and opaque
-vendor compilers explicitly. Run `python3 scripts/check_fusion_registry.py` from
-the workspace root. Keep these controls out of nxrt-ir and shipped builds.
+Own portable rules and reusable registration, selection and observation tools.
+A shared rule describes its own identity and family. Keep provider-private
+identifiers, hardware predicates, ordering and dispatch with their provider.
+Prefer one recognizer for standard ONNX rewrites and compound consumers.
+Allow an EP to defer a rewrite when it would hide a larger match or change
+rounding. Never infer a rule from a name suffix.
+
+The existing `fusion-ablation` table is a migration constraint. Move each
+provider's entries and coverage checks together. Keep
+`python3 scripts/check_fusion_registry.py` passing throughout the
+[migration](../../docs/architecture/FUSION.md#migration-and-acceptance).

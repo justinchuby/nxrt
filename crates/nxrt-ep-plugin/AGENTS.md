@@ -11,3 +11,9 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - EP ABI export layer; depends downward on `nxrt-ep-api`, `nxrt-ir`, `nxrt-memory-api`, `nxrt-optimizer`, `nxrt-shape-inference`, `nxrt-tracer` and `nxrt-api`. Must not depend on `nxrt-session` or `onnx-genai-*`.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Bridge only explicitly offered fusion diagnostics. Negotiate the extension
+version separately from normal EP loading. Scope controls and reports to the
+correct instance and keep plugin-owned data within its documented lifetime.
