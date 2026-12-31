@@ -7,6 +7,13 @@ pub(super) use crate::{
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// Manifest reachability probe. Per-executor statistics below separately
+// distinguish compilation from reuse during workspace preparation.
+#[cfg(test)]
+thread_local! {
+    pub(super) static PREBIND_FAST_PATH_TEST_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Cache key for a compiled kernel. Keyed by the concrete node and its
 /// **resolved** (concrete) input shapes and cold shape facts. Attributes are
 /// fixed per node; changed shapes or binding-derived facts compile a distinct
@@ -1550,6 +1557,8 @@ impl KernelCache {
         let kernel = self.entries.get(binding)?;
         self.touch_entry(kernel);
         self.prebind_hits.set(self.prebind_hits.get() + 1);
+        #[cfg(test)]
+        PREBIND_FAST_PATH_TEST_HITS.set(PREBIND_FAST_PATH_TEST_HITS.get() + 1);
         Some(kernel)
     }
 

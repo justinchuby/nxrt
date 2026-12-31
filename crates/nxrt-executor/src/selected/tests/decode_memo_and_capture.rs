@@ -847,6 +847,7 @@ fn kernel_prebinding_fast_path_fires_on_static_graph() {
     let a_val = Tensor::from_f32(&[4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
     let b_val = Tensor::from_f32(&[4], &[10.0, 20.0, 30.0, 40.0]).unwrap();
 
+    let before = PREBIND_FAST_PATH_TEST_HITS.get();
     let initial = executor.cache.stats();
     // Retain both input owners and the first result while rebinding a fresh
     // tensor with the same shape. No call may reuse old data or overwrite it.
@@ -858,6 +859,7 @@ fn kernel_prebinding_fast_path_fires_on_static_graph() {
     let other = Tensor::from_f32(&[4], &[4., 3., 2., 1.]).unwrap();
     let second = executor.run(&[("a", &other), ("b", &b_val)]).unwrap();
     let after = executor.cache.stats();
+    assert_eq!(PREBIND_FAST_PATH_TEST_HITS.get(), before + 2);
     assert_eq!(after.prebind_hits, initial.prebind_hits + 2);
     assert_eq!(after.misses, initial.misses);
     assert_eq!(after.entries, initial.entries);
