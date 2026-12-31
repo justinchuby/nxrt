@@ -3960,7 +3960,40 @@ requires the registered pass to change the enabled source and skip the
 disabled one. Invalid layouts on every present port, a conflicting
 attribute, changed input extents and a wrong binding revision must fail.
 The multi-bank fixture preserves the omitted bias between opposite Q4_0
-banks. Its two outputs are checked separately.
+banks. Its two outputs are checked separately. These six boundaries use
+the runtime domain at revision 1 for shape inference. The activated pair
+uses the ANE private domain at revision 1.
+
+For each boundary, compare the prepared region's operator names and
+domains to the reloaded graph. Both arms are checked against an FP64
+calculation on two different inputs in the same session. For input x,
+let v be x or the scaled RMS-normalized x (epsilon 1e-5). The diagonal
+banks produce v for a linear projection, v and -v for the two-output
+projection, and -v² times sigmoid(v) for SwiGLU. Residuals add x.
+Opposite gate and up banks make a swapped input visible. The one-row
+test requires zero device compilations, calls and processed rows.
+
+Host admission also checks 128-row estimates for all twelve plans.
+Each must identify the intended projection, charge two bytes per weight
+for its one, two or three banks, and offer positive prefill savings
+with zero decode savings under the test profile. These are modeled
+costs. To check device execution on a machine with an ANE, run
+
+```sh
+tq run cargo test --locked -p nxrt-ep-ane --features fusion-ablation --lib -- \
+  --ignored --exact --test-threads=1 \
+  prefill::replay::full_tile_projection_boundaries_execute_on_ane \
+  prefill::admission::tests::reloaded_pair_matches_unfused_ane \
+  dynamic::tests::strict_cache_checks_each_concrete_shape_and_retries_misses
+```
+
+The full-tile test requires a positive dispatch delta, exactly 128
+processed rows per invocation, no recompilation on the second input
+and absolute error at most 0.01. The activated pair checks every
+reversed output column against the Gaussian CDF GELU of the selected
+input, including negative values. Its replay must reject a profile
+whose program budget no longer admits the bank. All three device
+probes reported no Neural Engine in the current macOS environment.
 
 On Apple Silicon run
 `cargo test --locked -p nxrt-ep-ane --features fusion-ablation --lib prefill::`.
@@ -3984,7 +4017,7 @@ tq run cargo test --locked --release -p nxrt-ep-ane --features fusion-ablation -
 
 This compares sessions built from the two serialized graphs. Each input
 is FP32 of shape `[1,32]` with Q4_0 diagonal weights. First check all
-seven outputs at absolute tolerance 1e-6. Then interleave off/on/on/off
+seven outputs at absolute tolerance 1e-6 on both input vectors. Then interleave off/on/on/off
 batches of 256 calls, discard one warmup round and take the median of
 16 batch means per path. Timing excludes startup and includes the session
 call and output allocation. Both paths require zero ANE dispatches.
@@ -4001,6 +4034,29 @@ same new binary. These timings measure one-row Host fusion only.
 | `RmsNormalizedBlockQuantizedSwiGLU` | 2969 | 2851 |
 | `RmsNormalizedBlockQuantizedSwiGLUResidual` | 3261 | 2874 |
 | `RmsNormalizedBlockQuantizedMultiMatMul` | 2645 | 2520 |
+
+#### ANE projection Host replay with independent values (#6928 P4–P5)
+
+After separating the two SwiGLU banks, twelve fresh release processes
+ran the Host timing test above on macOS arm64 under the default queue.
+The first three runs had mixed signs, so nine additional processes ran
+with the same settings. All twelve are included. Set VECLIB_MAXIMUM_THREADS,
+RAYON_NUM_THREADS, OPENBLAS_NUM_THREADS and OMP_NUM_THREADS to one.
+Off and on are medians of per-process medians in nanoseconds. The ratio
+is the median of within-process on/off ratios.
+
+| Projection | Off | On | Ratio | Faster processes |
+| --- | ---: | ---: | ---: | ---: |
+| Linear + residual | 1768.5 | 1526 | 0.862 | 11/12 |
+| SwiGLU + residual | 3408.5 | 3318 | 0.937 | 11/12 |
+| RMS + linear | 1936 | 1785.5 | 0.934 | 10/12 |
+| RMS + SwiGLU | 3398.5 | 3257 | 0.959 | 10/12 |
+| RMS + SwiGLU + residual | 3633 | 3270.5 | 0.901 | 11/12 |
+| RMS + multi | 2982.5 | 2892.5 | 0.962 | 10/12 |
+
+The largest individual ratio was 1.398 for RMS + multi. These data
+support a typical benefit on this Host fixture only. They do not
+establish a cross-build speedup or any ANE hardware performance.
 
 ### CUDA rounded unary and reduction chains
 

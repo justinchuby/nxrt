@@ -1082,9 +1082,10 @@ mod tests {
     #[cfg(feature = "fusion-ablation")]
     #[test]
     #[ignore = "requires Apple Neural Engine"]
-    fn reloaded_pair_matches_unfused_ane() {
-        crate::engine_count().unwrap();
+    fn reloaded_pair_matches_unfused_ane() -> Result<()> {
+        crate::engine_count()?;
         check_reloaded_pair(true);
+        Ok(())
     }
 
     #[cfg(feature = "fusion-ablation")]
@@ -1147,12 +1148,17 @@ mod tests {
             let provider = super::super::replay::reopen(profile);
             drop(g);
             let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+            drop(bytes);
             assert_eq!(graph.num_nodes(), if enabled { 1 } else { 2 });
             let ids = provider.claim_graph(&graph).unwrap();
             assert_eq!(ids.len(), graph.num_nodes());
             if enabled {
                 let n = graph.node(ids[0]);
-                let op = chain::select(&graph, n, pair_profile()).unwrap();
+                assert!(!n.has_runtime_artifact());
+                let op = chain::select(&graph, n, profile).unwrap();
+                let mut rejected = profile;
+                rejected.max_program_bytes = 1;
+                assert!(chain::select(&graph, n, rejected).is_none());
                 assert_eq!((op.region.rows, op.region.k, op.region.n), (128, 1024, 512));
             }
             if !execute {
@@ -1163,7 +1169,10 @@ mod tests {
                 .execution_provider(provider.clone())
                 .build()
                 .unwrap();
-            assert_eq!(session.graph().num_nodes(), if enabled { 1 } else { 2 });
+            assert_eq!(
+                session.whole_native_graph().unwrap().num_nodes(),
+                if enabled { 1 } else { 2 }
+            );
             let data: Vec<_> = (0..128 * 1024)
                 .map(|i| ((i % 13) as f32 - 6.) * 0.5)
                 .collect();
@@ -1174,11 +1183,30 @@ mod tests {
                 provider.counters().snapshot().1,
                 if enabled { 1 } else { 2 }
             );
+            // Exact Gaussian CDF GELU at -3, -2.5, ..., 3, rounded
+            // independently of both the ANE implementation and CPU EP.
+            let gelu = [
+                -0.00404969,
+                -0.01552416,
+                -0.04550026,
+                -0.1002108,
+                -0.15865525,
+                -0.15426877,
+                0.,
+                0.34573123,
+                0.84134475,
+                1.3997892,
+                1.95449974,
+                2.48447584,
+                2.99595031,
+            ];
             for (i, &v) in out.iter().enumerate() {
-                let x = data[i / 512 * 1024 + 1023 - i % 512];
-                if x == 1. {
-                    assert!((v - 0.841345).abs() < 0.003);
-                }
+                let index = i / 512 * 1024 + 1023 - i % 512;
+                let expected: f64 = gelu[index % gelu.len()];
+                assert!(
+                    (f64::from(v) - expected).abs() < 0.003,
+                    "enabled={enabled} output[{i}] {v} vs {expected}"
+                );
             }
             outputs.push(out);
         }

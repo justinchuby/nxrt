@@ -55,8 +55,11 @@ caches. A gate precedes the trailing post scale.
 
 Check dense ports at proposal and reload. Validate concrete shapes at
 binding. Extend `prefill/replay.rs` when adding a projection signature.
-Use a fresh provider with both passes disabled for replay. Keep Host
-measurements separate from actual device dispatch.
+Use a fresh provider with both passes disabled for replay. Compare both
+arms to independent expected values on changed inputs. Check the prepared
+region and its bank budget after reload. Keep Host measurements separate
+from actual device dispatch. Only count full-tile execution when the
+provider reports device calls and the expected number of rows.
 
 Route reconstructed standard nodes through the shared single-node converter
 before calling a current-only Host kernel. Test masked Attention on Host
