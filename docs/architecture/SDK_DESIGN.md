@@ -51,6 +51,17 @@ Discovery reads bounded metadata before allocating weights. Pin the selected pac
 
 Match explicit entry and contract first. Otherwise use the declared compatible default or the sole compatible choice. Return candidates for ambiguity. Never choose the first map element. Reject unsupported required declarations at their declared scope. Skip unknown ignorable extensions only when the remaining interface is independently valid. An explicitly requested unsupported option fails with alternatives. For example, show “Word timestamps unavailable for this entry. Choose segment timing or disable timestamps.” Never invent timing by dividing a sentence evenly.
 
+Rust hosts can register trusted adapters for optional extensions of a finite
+root tensor workflow. Implement [TensorContract](../../crates/nxrt-engine/src/application/registry.rs),
+register it with `TensorRegistry::register::<T>()`, and pass the registry to
+`InspectedModel::inspect_with`. The adapter checks the authored configuration
+and ports during inspection. Its public facts appear in the descriptor.
+Resolving the exact ID and positive integer revision and calling
+`Selection::prepare_finite` consumes the validated binding with the inspected
+model. Registrations are local to the host. They neither load code from the
+package nor relax the metadata reader's checks on required extensions.
+
+
 Design for the target contract. Breaking schema changes are welcome when they improve generality or remove ambiguity. Update producers, validators, readers and fixtures together without maintaining parallel legacy paths. For each missing fact check the existing workflow, asset, task and extension contracts first. A driver owns invariant semantics such as how to interpret its timing head. Package-specific facts such as available languages must be authored. When a variable fact cannot be derived, extend the narrowest versioned contract with validator, importer and fixture together. Core schema changes require a cross-domain invariant and the repository's version gate. Never bury execution semantics in catalog JSON, Swift, Kotlin or an unvalidated options bag.
 
 Keep labels, ordering, artwork, microphone permissions, network policy, battery state and physical KV layout outside inference metadata. Store required sample rates, channel order, normalization, label assets, coordinate frames and algorithmic window rules where they affect correctness. Host chunk size is a transport choice. Explicitly label a windowed preview separately from a genuinely incremental decoder.

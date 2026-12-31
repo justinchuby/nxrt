@@ -15,6 +15,7 @@ use serde::Serialize;
 #[serde(untagged)]
 pub enum Interface {
     Application(ApplicationIo),
+    Registered(serde_json::Value),
     Publications {
         #[serde(flatten)]
         ports: ApplicationIo,
@@ -69,6 +70,7 @@ pub struct InspectedModel {
     package: InspectedPackage,
     config: EngineConfig,
     descriptors: Vec<Descriptor>,
+    adapters: std::collections::BTreeMap<usize, super::registry::Prepare>,
 }
 
 /// A selection owns its inspected source and cannot be applied to another model.
@@ -79,6 +81,14 @@ pub struct Selection {
 
 impl InspectedModel {
     pub fn inspect(path: &Path, config: EngineConfig) -> Result<Self> {
+        Self::inspect_with(path, config, &super::TensorRegistry::default())
+    }
+
+    pub fn inspect_with(
+        path: &Path,
+        config: EngineConfig,
+        registry: &super::TensorRegistry,
+    ) -> Result<Self> {
         let package = InspectedPackage::open(path, &config.onnx_load_limits)
             .with_context(|| format!("inspect workflow package '{}'", path.display()))?;
         let metadata = package.metadata();
@@ -166,7 +176,19 @@ impl InspectedModel {
                 ForegroundInterface::read(m, io).map(Interface::Foreground)
             }),
         ];
-        for &(id, bind) in drivers {
+        let mut adapters = std::collections::BTreeMap::new();
+        enum Driver {
+            BuiltIn(Project),
+            Registered(super::registry::Inspect),
+        }
+        let builtin = drivers
+            .iter()
+            .map(|&(id, bind)| (id, 1, Driver::BuiltIn(bind)));
+        let registered = registry
+            .entries
+            .iter()
+            .map(|(&(id, version), &inspect)| (id, version, Driver::Registered(inspect)));
+        for (id, version, driver) in builtin.chain(registered) {
             if !metadata.extensions.contains_key(id) {
                 continue;
             }
@@ -174,16 +196,26 @@ impl InspectedModel {
             let result = match &root.availability {
                 Availability::NeedsPreparation {
                     io: Interface::Application(io),
-                } if root.contract == "nxrt.tensor" => bind(metadata, io),
+                } if root.contract == "nxrt.tensor" => match driver {
+                    Driver::BuiltIn(bind) => bind(metadata, io),
+                    Driver::Registered(inspect) => {
+                        inspect(&metadata.extensions[id], io).map(|(facts, prepare)| {
+                            adapters.insert(descriptors.len(), prepare);
+                            Interface::Registered(facts)
+                        })
+                    }
+                },
                 Availability::Unavailable { reason, .. } => {
                     Err(anyhow::anyhow!("root tensor program unavailable: {reason}"))
                 }
-                _ => Err(anyhow::anyhow!("{id} v1 requires a root tensor workflow")),
+                _ => Err(anyhow::anyhow!(
+                    "{id} v{version} requires a root tensor workflow"
+                )),
             };
             descriptors.push(Descriptor {
                 entry: None,
                 contract: id,
-                version: 1,
+                version,
                 availability: match result {
                     Ok(io) => Availability::NeedsPreparation { io },
                     Err(error) => Availability::Unavailable {
@@ -229,6 +261,7 @@ impl InspectedModel {
             package,
             config,
             descriptors,
+            adapters,
         })
     }
 
@@ -291,6 +324,7 @@ impl InspectedModel {
 /// prepared drivers as the corresponding typed APIs.
 pub enum FiniteModel {
     Tensors(TensorModel),
+    Registered(Box<dyn super::TensorExecutor>),
     Classification(Classifier),
     Foreground(ForegroundModel),
     Synthesis(Synthesizer),
@@ -302,6 +336,7 @@ impl FiniteModel {
         outputs: &[&str],
     ) -> Result<Vec<nxrt_session::Tensor>> {
         match self {
+            Self::Registered(model) => model.run(inputs, outputs),
             Self::Tensors(model) => model.run(inputs, outputs),
             Self::Classification(model) => model.run(inputs, outputs),
             Self::Foreground(model) => model.run(inputs, outputs),
@@ -311,7 +346,13 @@ impl FiniteModel {
 }
 
 impl Selection {
-    pub fn prepare_finite(self) -> Result<FiniteModel> {
+    pub fn prepare_finite(mut self) -> Result<FiniteModel> {
+        if let Some(prepare) = self.model.adapters.remove(&self.index) {
+            let id = self.descriptor().contract;
+            return prepare(self.model.prepare_tensors(None)?)
+                .with_context(|| format!("prepare tensor adapter {id}"))
+                .map(FiniteModel::Registered);
+        }
         match self.descriptor().contract {
             "nxrt.tensor" => self.prepare_tensors().map(FiniteModel::Tensors),
             classification::ID => self.prepare_classifier().map(FiniteModel::Classification),

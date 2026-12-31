@@ -9,6 +9,8 @@ pub use discovery::{
     SpeechInterface, TensorModel,
 };
 mod grid;
+mod registry;
+pub use registry::{TensorContract, TensorExecutor, TensorRegistry};
 pub mod synthesis;
 pub mod transport;
 mod upload;
