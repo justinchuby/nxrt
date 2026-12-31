@@ -64,7 +64,7 @@ those roles.
 
 The top-level `schema_version` also versions workflow syntax. The workflow
 manifest contains only non-artifact facts such as adapter ABI versions and
-capabilities: it does not duplicate an `ir_version`, and it does not copy a
+cache eligibility. It does not duplicate an `ir_version`, and it does not copy a
 package-wide ONNX opset map when every component artifact already carries its
 own exact imports.
 

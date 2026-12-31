@@ -405,7 +405,7 @@ Live stdin framing continues to use its documented WAV/PCM16 protocol.
 
 ## Feature tensor inputs
 
-Schema v1.16 admits externally executed audio feature programs.
+The v2 schema admits externally executed audio feature programs.
 A rank-3 float32 runtime media input also requires `preprocessing.audio`.
 The program output whose `name` exactly matches that workflow input must declare
 `content: audio_features` and `dtype: float32`. Serving executes that output's

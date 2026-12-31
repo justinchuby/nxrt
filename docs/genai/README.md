@@ -12,7 +12,8 @@
 
 ## Define the workflow
 
-Start with the [authoring guide](AUTHORING_GUIDE.md). Use the
+Read the [workflow design](../architecture/INFERENCE_METADATA.md) for the rationale
+and the [authoring guide](AUTHORING_GUIDE.md) for examples. Use the
 [metadata specification](INFERENCE_METADATA_DECISIONS.md) to resolve
 contract questions and the [extension registry](METADATA_EXTENSION_REGISTRY.md)
 for optional declarations.

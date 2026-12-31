@@ -4,6 +4,7 @@
 `crates/nxrt-metadata/src/schema/` with `schemars`. Do not edit the JSON
 file by hand.
 
+See the [workflow design](../docs/architecture/INFERENCE_METADATA.md) for how a host uses these declarations.
 The normative contract these types encode is
 [docs/genai/INFERENCE_METADATA_DECISIONS.md](../docs/genai/INFERENCE_METADATA_DECISIONS.md).
 JSON Schema is useful for authoring, but it does not express the semantic

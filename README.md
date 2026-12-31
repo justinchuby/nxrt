@@ -200,7 +200,7 @@ does not establish compatibility.
 - [Model packages](docs/genai/MODEL_PACKAGE.md): package layout and loading.
 - [Run a stateful model](docs/state/STATEFUL_INFERENCE.md) with a bare graph, shared slots or a package. Try the [streaming sum](docs/state/STATEFUL_INFERENCE.md#run-a-streaming-sum) on CPU with `cargo run -p nxrt-engine --example streaming_sum`.
 - [Save and resume a workflow session](docs/genai/WORKFLOW_CHECKPOINTS.md) with a runnable Rust example.
-- [Inference metadata](docs/genai/INFERENCE_METADATA_DECISIONS.md): the execution contract.
+- [Inference metadata](docs/architecture/INFERENCE_METADATA.md) and [execution contract](docs/genai/INFERENCE_METADATA_DECISIONS.md).
 - [Examples](examples/README.md): package and workflow examples.
 - [Bare GGUF import](docs/genai/BARE_GGUF_IMPORT.md): supported direct-import behavior
   and limitations. This path currently targets native CPU execution.

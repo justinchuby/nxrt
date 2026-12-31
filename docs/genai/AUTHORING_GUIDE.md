@@ -7,6 +7,8 @@ sliding-window + attention sinks, SSM/recurrent, compressed attention, quantized
 KV), edge/static-shape accelerators, multimodal/audio/video/diffusion pipelines,
 and speculative decoding.
 
+See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the v2 architecture.
+
 For the normative contract, see
 [`INFERENCE_METADATA_DECISIONS.md`](INFERENCE_METADATA_DECISIONS.md).
 For the JSON Schema, see
