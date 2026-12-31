@@ -166,6 +166,12 @@ passes from the provider pipeline on both arms before checking the target.
 Require the exact remaining operators when a public intermediate prevents
 an epilogue from moving into a private call.
 
+Register semantic rewrites independently of region formation. Every
+intermediate private call must execute when downstream passes are disabled.
+Use the effective opset and validate dense ports after reload. Extend
+`--region-calls` and the registry host matrix together. Check the exact
+disabled plan when multiple rules converge on a single Region.
+
 Decode variable expert and state operand groups with `operator::Ports`.
 Keep the original optional slots in the parent signature. Consume each
 enabled group in schema order and reject leftover ports before dispatch.

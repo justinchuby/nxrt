@@ -111,9 +111,9 @@ impl OptimizationPass for FuseNgram {
                 }
                 let flat = match_flat_stream_rms(g, &session, n)?;
                 if flat.private_input_view.is_none()
-                    || g.value(flat.input)
-                        .producer()
-                        .is_some_and(|p| is_drift_op(g.node(p), crate::drift::stream_writeback::OP))
+                    || g.value(flat.input).producer().is_some_and(|p| {
+                        dense_call(g, g.node(p), crate::drift::stream_writeback::OP)
+                    })
                 {
                     return None;
                 }

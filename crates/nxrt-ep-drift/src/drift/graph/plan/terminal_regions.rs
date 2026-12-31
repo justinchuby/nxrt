@@ -177,7 +177,7 @@ impl Discovery<'_> {
                 };
                 let vis = graph.node(vis_id);
                 let attn = graph.node(attn_id);
-                if !is_drift_op(vis, crate::drift::visibility::OP)
+                if !dense_call(graph, vis, crate::drift::visibility::OP)
                     || graph.value(src_indices).dtype() != DataType::Int64
                     || graph.value(vis_out).dtype() != DataType::Bool
                 {

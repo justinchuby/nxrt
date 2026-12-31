@@ -18,6 +18,11 @@ from onnx import TensorProto as T, helper as h, save
 
 # Wire name, source rewrite, physical selector. ProjectedGLU shares SplitGLU's controls.
 RULES = {
+    "CastInt64View": ("MLDriftFuseCastViews", None),
+    "CompareSelect": ("MLDriftFuseCompareSelect", None),
+    "Region": ("MLDriftFuseRegions", None),
+    "SigmoidMul": ("MLDriftFuseSigmoidMul", None),
+    "HalfConv": ("HalfConvFusion", None),
     "PairwiseDistance": ("DriftPairwiseDistance", None),
     "PackedRows": ("DriftPackedRows", None),
     "SumSquares": (None, "DriftL2Square"),
@@ -118,6 +123,41 @@ class Case:
         model = h.make_model(graph, opset_imports=imports, ir_version=12)
         save(model, path)
         return model
+
+
+def region_calls():
+    c = Case("CastInt64View", "insert")
+    x = c.feed("x", [2, 3], T.INT64, [-4, 20, 0, 5, 1, -9])
+    view = c.emit("Unsqueeze", [x, c.constant([1])], "v", [2, 1, 3], T.INT64)
+    c.emit("Cast", [view], "out", [2, 1, 3], T.FLOAT, to=T.FLOAT, result=True)
+    yield c
+    for op in ("Region", "CompareSelect"):
+        c = Case(op, "repeated-port")
+        # Both expanded results exceed the compact host predicate budget.
+        a = c.feed("a", [33, 1], T.FLOAT, np.arange(33))
+        b = c.feed("b", [1, 33], T.FLOAT, np.arange(33))
+        test = c.emit("Equal", [a, b], "test", [33, 33], T.BOOL)
+        c.emit("Where", [test, a, c.fp("fallback", [33, 33])], "out", [33, 33], T.FLOAT, result=True)
+        yield c
+    for slot in (0, 1):
+        c = Case("SigmoidMul", str(slot))
+        # A non-unit batch at rank five exceeds Region BHWC. The
+        # specialized broadcast shader can fold the leading dimensions.
+        shape = [2, 1, 1, 2, 3]
+        x = c.fp("x", shape)
+        inputs = [c.fp("other", [3])]
+        inputs.insert(slot, c.emit("Sigmoid", [x], "gate", shape, T.FLOAT))
+        c.emit("Mul", inputs, "out", shape, T.FLOAT, result=True)
+        yield c
+    for dtype, tag in [(T.FLOAT16, "fp16"), (T.BFLOAT16, "bf16")]:
+        c = Case("HalfConv", tag)
+        shape = [1, 4, 2, 3, 4]
+        x = c.feed("x", shape, T.FLOAT, np.arange(96) % 8 / 8)
+        dims = [4, 4, 1, 1, 1]
+        w = c.feed("w", dims, dtype, (np.arange(16) % 7 - 3) / 8)
+        weight = c.emit("Cast", [w], "weight", dims, T.FLOAT, to=T.FLOAT)
+        c.emit("Conv", [x, weight], "out", shape, T.FLOAT, result=True)
+        yield c
 
 
 def source_calls():
@@ -632,7 +672,14 @@ def measure(args, case, path, route):
             or [(s["changed"], s["skipped"]) for s in counts] != [(1, 0), (0, skips)]
             or (case.physical is not None and not partitions[0])):
         raise RuntimeError(f"missing evidence: {run.stdout}")
-    if case.physical is None:
+    if case.op in {"Region", "CompareSelect"}:
+        # Both controls converge on one Region. Disabling the outer pass
+        # must keep the private semantic kernel independently executable.
+        disabled = (["pkg.nxrt._private.drift::CompareSelect"] if case.op == "Region"
+                    else ["::Equal", "::Where"])
+        valid = (route == "rewrite" and active["plan"] == ["pkg.nxrt._private.drift::Region"]
+                 and graphs[1] == disabled)
+    elif case.physical is None:
         # Standalone GraphOp dispatch has no compiled partition. Require the
         # entire executable plan to be this one call, even after reload.
         valid = (route == "rewrite" and active["plan"] == [wire]
@@ -688,7 +735,9 @@ def check(args, case, path, route):
 
 
 def run_suite(args, root):
-    if args.terminal_math:
+    if args.region_calls:
+        cases = list(region_calls())
+    elif args.terminal_math:
         cases = [terminal_math(), terminal_math(chained=True)]
     elif args.immutable_calls:
         cases = list(immutable_calls())
@@ -774,6 +823,7 @@ if __name__ == "__main__":
                         help="compare the 51 common cases with builds predating standalone calls")
     family.add_argument("--immutable-calls", action="store_true",
                         help="check private reductions and gates with fixed parameter inputs")
+    family.add_argument("--region-calls", action="store_true", help="verify standalone Drift region controls")
     family.add_argument("--terminal-math", action="store_true",
                         help="check a pre-lowered Snake and 15 terminal math results")
     parser.add_argument("--fixtures", type=Path, help="only write the CI host test models")

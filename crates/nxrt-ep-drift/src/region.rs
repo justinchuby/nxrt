@@ -115,11 +115,7 @@ pub(super) struct RegionNode {
 
 // ONNX carries the revision on the domain import after serialization.
 pub(super) fn is_region(node: &Node, opset: u64) -> bool {
-    node.domain() == DOMAIN
-        && node.op_type == OP
-        && opset == 1
-        && node.overload.is_empty()
-        && !node.has_runtime_artifact()
+    crate::drift::rewrite::private_v1(node, OP, opset)
         && node.attributes.keys().all(|key| {
             matches!(
                 key.as_str(),
@@ -181,7 +177,11 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
     };
     let output = fp32_shape(node.output_values().next()?)?;
     let geometry = expand_bhwc(&output)?;
-    if node.domain() == DOMAIN && node.op_type == COMPARE_SELECT && node.version == Some(1) {
+    if crate::drift::rewrite::dense_call(graph, node, COMPARE_SELECT)
+        && node.attributes.is_empty()
+        && matches!(node.inputs(), [Some(_), Some(_), Some(_), Some(_)])
+        && matches!(node.outputs(), [Some(_)])
+    {
         let inputs = node
             .input_values()
             .map(fp32_shape)
@@ -189,6 +189,9 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         let [a, b, t, f] = inputs.as_slice() else {
             return None;
         };
+        for shape in &inputs {
+            expand_bhwc(shape)?;
+        }
         let condition = nxrt_ir::broadcast_shapes(a, b).ok()?;
         let result = nxrt_ir::broadcast_shapes(t, f).ok()?;
         if nxrt_ir::broadcast_shapes(&condition, &result).ok()? == output {
@@ -386,14 +389,93 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
 }
 
 const CAST_VIEW: &str = "CastInt64View";
-const COMPARE_SELECT: &str = "CompareSelect";
+pub(super) const COMPARE_SELECT: &str = "CompareSelect";
 const COMPARE_SELECT_CODE: u32 = 19;
 
-pub(super) fn is_cast_view(node: &Node) -> bool {
-    node.domain() == DOMAIN && node.op_type == CAST_VIEW && node.version == Some(1)
+/// With optional region formation disabled the private Equal + Where
+/// still has four positional ports, including repeated input values.
+pub(super) struct CompareSelect {
+    output: [i32; 4],
+    shape: Vec<usize>,
 }
 
-struct FuseCastViews;
+impl CompareSelect {
+    pub(super) fn decode(graph: &Graph, node: &Node) -> Option<Self> {
+        let op = instruction(graph, node)?;
+        if op.op != COMPARE_SELECT_CODE {
+            return None;
+        }
+        let shape = as_static_shape(
+            graph
+                .try_value(node.output_values().next()?)?
+                .tensor_shape()?,
+        )?;
+        Some(Self {
+            output: op.output,
+            shape,
+        })
+    }
+
+    pub(super) fn prepare(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let dimensions = shapes
+            .iter()
+            .map(|shape| expand_bhwc(shape).map(RegionInput::float))
+            .collect::<Option<Vec<_>>>()
+            .filter(|ports| ports.len() == 4)
+            .ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift CompareSelect needs four static FP32 inputs, got {shapes:?}"
+                ))
+            })?;
+        Ok(Box::new(RegionKernel {
+            backend: Arc::clone(backend),
+            dimensions,
+            instructions: vec![RegionNode {
+                node: DriftNode {
+                    op: COMPARE_SELECT_CODE,
+                    left: 0,
+                    right: 1,
+                },
+                output: self.output,
+                geometry: [2, 3, 0, 0, 0, 0, 0, 0],
+            }],
+            output_shapes: vec![self.shape],
+            output_slots: vec![4],
+            input_shapes: shapes.to_vec(),
+            constants: vec![false; 4],
+            compiled: Mutex::new(None),
+        }))
+    }
+}
+
+pub(super) fn cast_view_shape(graph: &Graph, node: &Node) -> Option<Vec<usize>> {
+    if !crate::drift::rewrite::dense_call(graph, node, CAST_VIEW) || !node.attributes.is_empty() {
+        return None;
+    }
+    let ([Some(x)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return None;
+    };
+    let (x, y) = (graph.try_value(*x)?, graph.try_value(*y)?);
+    if x.dtype() != DataType::Int64 || y.dtype() != DataType::Float32 {
+        return None;
+    }
+    let input = as_static_shape(x.tensor_shape()?)?;
+    let output = as_static_shape(y.tensor_shape()?)?;
+    super::cast_elements(std::slice::from_ref(&input))?;
+    // Unsqueeze may only insert unit axes. Reject a same-size permutation.
+    let mut remaining = input.iter().peekable();
+    (output
+        .iter()
+        .all(|d| remaining.next_if_eq(&d).is_some() || *d == 1)
+        && remaining.next().is_none())
+    .then_some(output)
+}
+
+pub(super) struct FuseCastViews;
 
 impl OptimizationPass for FuseCastViews {
     fn name(&self) -> &str {
@@ -452,6 +534,7 @@ impl OptimizationPass for FuseCastViews {
                 fused.set_domain(DOMAIN);
                 fused.version = Some(1);
                 fused.name.clone_from(&cast.name);
+                cast_view_shape(graph, &fused)?;
                 Some((vec![id, cast.id()], fused))
             })
             .collect();
@@ -460,7 +543,7 @@ impl OptimizationPass for FuseCastViews {
     }
 }
 
-struct FuseCompareSelect;
+pub(super) struct FuseCompareSelect;
 
 impl OptimizationPass for FuseCompareSelect {
     fn name(&self) -> &str {
@@ -509,7 +592,23 @@ impl OptimizationPass for FuseCompareSelect {
                 fused.set_domain(DOMAIN);
                 fused.version = Some(1);
                 fused.name.clone_from(&select.name);
-                instruction(graph, &fused)?;
+                let op = instruction(graph, &fused)?;
+                // An isolated compact pair already runs in Drift's host
+                // predicate kernels. Keep connected work eligible for a
+                // larger region to avoid a device round trip.
+                let out = fused.output_values().next()?;
+                if super::select::compact_predicate(
+                    op.output
+                        .iter()
+                        .try_fold(1usize, |n, &d| n.checked_mul(d as usize)),
+                ) && fused
+                    .input_values()
+                    .all(|v| graph.value(v).producer().is_none())
+                    && graph.consumers(out).is_empty()
+                    && !captured.contains(&out)
+                {
+                    return None;
+                }
                 Some((vec![compare.id(), select.id()], fused))
             })
             .collect();
@@ -518,29 +617,14 @@ impl OptimizationPass for FuseCompareSelect {
     }
 }
 
-pub(super) struct FuseRegions {
-    #[cfg(feature = "fusion-ablation")]
-    pub(super) ablation: nxrt_optimizer::ablation::Ablation,
-}
+pub(super) struct FuseRegions;
 
 impl OptimizationPass for FuseRegions {
     fn name(&self) -> &str {
         "MLDriftFuseRegions"
     }
 
-    fn run(&self, graph: &mut Graph, context: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
-        // Admit and validate the composed rewrite once. CompareSelect is
-        // just an intermediate representation until this pass builds its region.
-        #[cfg(feature = "fusion-ablation")]
-        {
-            self.ablation.run(&FuseCastViews, graph, context)?;
-            self.ablation.run(&FuseCompareSelect, graph, context)?;
-        }
-        #[cfg(not(feature = "fusion-ablation"))]
-        {
-            FuseCastViews.run(graph, context)?;
-            FuseCompareSelect.run(graph, context)?;
-        }
+    fn run(&self, graph: &mut Graph, _: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
         let Ok(order) = graph.topological_order() else {
             return Ok(());
         };
@@ -642,7 +726,7 @@ fn cast_import(
     let producer = value.producer()?;
     let cast = graph.node(producer);
     if !cfg!(target_endian = "little")
-        || !is_cast_view(cast)
+        || cast_view_shape(graph, cast).is_none()
         || cast.has_runtime_artifact()
         || cast.outputs() != [Some(operand)]
         || value.dtype() != DataType::Float32
@@ -2603,11 +2687,11 @@ impl BiasGelu {
     }
 }
 
-pub(super) const HALF_CONV_DOMAIN: &str = "pkg.nxrt._private.drift";
 pub(super) const HALF_CONV_OP: &str = "HalfConv";
 
-pub(super) fn is_half_conv(node: &Node) -> bool {
-    node.domain() == HALF_CONV_DOMAIN && node.op_type == HALF_CONV_OP && node.version == Some(1)
+pub(super) fn is_half_conv(node: &Node, opset: u64) -> bool {
+    crate::drift::rewrite::private_v1(node, HALF_CONV_OP, opset)
+        && matches!(node.outputs(), [Some(_)])
 }
 
 /// Fuse `Cast(BF16/FP16 -> FP32) -> Conv3d` (with optional `Cast(BF16/FP16 -> FP32)`
@@ -2724,7 +2808,7 @@ impl HalfConvFusion {
         }
         source_nodes.push(node.id());
         let mut replacement = node.clone();
-        replacement.set_domain(HALF_CONV_DOMAIN);
+        replacement.set_domain(DOMAIN);
         replacement.op_type = HALF_CONV_OP.to_string();
         replacement.version = Some(1);
         let replacement = replacement.with_inputs(new_inputs);
@@ -2841,10 +2925,11 @@ fn packed_conv(c: &Conv2d, shapes: &[Vec<usize>], source: PackedSource) -> Optio
 
 pub(super) fn supports_half_conv(
     node: &Node,
+    opset: u64,
     shapes: &[nxrt_ir::Shape],
     dtypes: &[DataType],
 ) -> bool {
-    if !is_half_conv(node)
+    if !is_half_conv(node, opset)
         || !cfg!(target_endian = "little")
         || node.outputs().len() != 1
         || node.inputs().len() != shapes.len()
@@ -4632,6 +4717,46 @@ mod reduction_tests {
     use nxrt_ir::{TensorData, WeightRef, static_shape};
 
     #[test]
+    fn compact_selection_stays_on_host_unless_connected_to_more_work() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let a = g.create_value(DataType::Float32, static_shape([2, 1]));
+        let b = g.create_value(DataType::Float32, static_shape([1, 3]));
+        let test = g.create_value(DataType::Bool, static_shape([2, 3]));
+        let result = g.create_value(DataType::Float32, static_shape([2, 3]));
+        g.add_input(a);
+        g.add_input(b);
+        g.add_output(result);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Equal",
+            vec![Some(a), Some(b)],
+            vec![test],
+        ));
+        g.insert_node(Node::new(
+            NodeId(1),
+            "Where",
+            vec![Some(test), Some(a), Some(b)],
+            vec![result],
+        ));
+        FuseCompareSelect.run(&mut g, &PassContext::new()).unwrap();
+        assert_eq!(g.num_nodes(), 2);
+        let extra = g.create_value(DataType::Float32, static_shape([2, 3]));
+        g.add_output(extra);
+        g.insert_node(Node::new(
+            NodeId(2),
+            "Relu",
+            vec![Some(result)],
+            vec![extra],
+        ));
+        crate::drift::rewrite::controlled(&FuseCompareSelect, &mut g);
+        assert_eq!(
+            g.node(g.value(result).producer().unwrap()).op_type,
+            COMPARE_SELECT
+        );
+    }
+
+    #[test]
     fn region_header_uses_imported_revision_and_closed_attribute_set() {
         let mut n = Node::new(NodeId(0), OP, vec![], vec![]);
         n.set_domain(DOMAIN);
@@ -4909,10 +5034,11 @@ mod world_model_spatial_tests {
             .expect("HalfConvFusion should succeed");
         assert_eq!(graph.num_nodes(), 1);
         let fused = graph.nodes().values().next().unwrap();
-        assert!(is_half_conv(fused));
+        assert!(is_half_conv(fused, 1));
         assert_eq!(fused.inputs(), &[Some(x_id), Some(w_bf16), Some(b_bf16)]);
         assert!(supports_half_conv(
             fused,
+            1,
             &[dyn_x, w, b],
             &[DataType::Float32, DataType::BFloat16, DataType::BFloat16]
         ));

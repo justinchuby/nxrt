@@ -84,7 +84,11 @@ impl Discovery<'_> {
             }
             for node in graph.nodes().values() {
                 if self.layout.skipped_views.contains(&node.id())
-                    || !is_drift_op(node, crate::drift::stream_writeback::PROJECTION_SLICES_OP)
+                    || !dense_call(
+                        graph,
+                        node,
+                        crate::drift::stream_writeback::PROJECTION_SLICES_OP,
+                    )
                 {
                     continue;
                 }
@@ -107,7 +111,7 @@ impl Discovery<'_> {
                 };
                 let wb = graph.node(*wb_id);
                 if self.layout.skipped_views.contains(wb_id)
-                    || !is_drift_op(wb, crate::drift::stream_writeback::OP)
+                    || !dense_call(graph, wb, crate::drift::stream_writeback::OP)
                 {
                     continue;
                 }

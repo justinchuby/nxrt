@@ -290,7 +290,7 @@ impl Discovery<'_> {
                         continue;
                     }
                     let wb = graph.node(wb_id);
-                    if !is_drift_op(wb, crate::drift::stream_writeback::OP)
+                    if !dense_call(graph, wb, crate::drift::stream_writeback::OP)
                         || wb.outputs() != [Some(fusion.input)]
                     {
                         continue;

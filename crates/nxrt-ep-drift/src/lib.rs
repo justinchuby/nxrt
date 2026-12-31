@@ -1572,10 +1572,11 @@ impl ExecutionProvider for DriftProvider {
             passes.push(Box::new(drift::graph::prefix::Fuse));
         }
         passes.push(Box::new(region_defaults()));
-        passes.push(Box::new(region::FuseRegions {
-            #[cfg(feature = "fusion-ablation")]
-            ablation: self.backend.primitive_api.ablation.clone(),
-        }));
+        // Each semantic call can execute without region formation. Keep
+        // their controls independent even when the region pass is disabled.
+        passes.push(Box::new(region::FuseCastViews));
+        passes.push(Box::new(region::FuseCompareSelect));
+        passes.push(Box::new(region::FuseRegions));
         passes.push(Box::new(elementwise::FuseSigmoidMul));
         #[cfg(feature = "fusion-ablation")]
         self.backend.primitive_api.ablation.register(&mut passes);
@@ -1795,13 +1796,13 @@ impl ExecutionProvider for DriftProvider {
                 )
             };
         }
-        if region::is_half_conv(node) {
+        if region::is_half_conv(node, opset) {
             if !self.backend.builder_api.supports_subgroup() {
                 return KernelMatch::unsupported(
                     "ML Drift HalfConv requires subgroup Metal support",
                 );
             }
-            return if region::supports_half_conv(node, shapes, dtypes) {
+            return if region::supports_half_conv(node, opset, shapes, dtypes) {
                 KernelMatch::Supported {
                     workspace_planning: WorkspacePlanning::Metadata,
                     cost: nxrt_ep_api::Cost::ZERO,
@@ -2664,7 +2665,7 @@ impl ExecutionProvider for DriftProvider {
         if sample_logits::matches(node) {
             return sample_logits::prepare(node, Arc::clone(&self.backend));
         }
-        if region::is_half_conv(node) {
+        if region::is_half_conv(node, opset) {
             let backend = Arc::clone(&self.backend);
             let node = node.clone();
             let mapped: &'static [usize] = if backend.supports_mapped_run() {

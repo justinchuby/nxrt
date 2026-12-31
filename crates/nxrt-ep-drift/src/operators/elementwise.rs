@@ -264,7 +264,7 @@ pub(super) const SIGMOID_MUL: &str = "SigmoidMul";
 
 pub(super) fn claim_sigmoid_mul(node: &Node, graph: &Graph, opset: u64) -> Option<usize> {
     if opset != 1
-        || !crate::drift::rewrite::is_drift_op(node, SIGMOID_MUL)
+        || !crate::drift::rewrite::dense_call(graph, node, SIGMOID_MUL)
         || !matches!(node.outputs(), [Some(_)])
         || node.attributes.len() != 1
     {
@@ -277,6 +277,21 @@ pub(super) fn claim_sigmoid_mul(node: &Node, graph: &Graph, opset: u64) -> Optio
         return None;
     };
     let (left, right) = (graph.value(*left_id), graph.value(*right_id));
+    let result = graph.try_value(node.outputs()[0]?)?;
+    let output = result.tensor_shape()?;
+    if result.dtype() != DataType::Float32
+        || output.len() != left.tensor_shape()?.len().max(right.tensor_shape()?.len())
+    {
+        return None;
+    }
+    if let (Some(a), Some(b), Some(out)) = (
+        nxrt_ir::as_static_shape(left.tensor_shape()?),
+        nxrt_ir::as_static_shape(right.tensor_shape()?),
+        nxrt_ir::as_static_shape(output),
+    ) && nxrt_ir::broadcast_shapes(&a, &b).ok()? != out
+    {
+        return None;
+    }
     supports(
         2,
         &[left.tensor_shape()?, right.tensor_shape()?],
@@ -340,18 +355,6 @@ impl OptimizationPass for FuseSigmoidMul {
             } else {
                 [other, input]
             };
-            let [left, right] = operands.map(|id| graph.value(id));
-            let (Some(left_shape), Some(right_shape)) = (left.tensor_shape(), right.tensor_shape())
-            else {
-                continue;
-            };
-            if !supports(
-                2,
-                &[left_shape, right_shape],
-                &[left.dtype(), right.dtype()],
-            ) {
-                continue;
-            }
             let mut fused = Node::new(
                 mul.id(),
                 SIGMOID_MUL,
@@ -364,7 +367,9 @@ impl OptimizationPass for FuseSigmoidMul {
             fused
                 .attributes
                 .insert("sigmoid_slot".into(), Attribute::Int(slot as i64));
-            groups.push((vec![sig_id, mul_id], fused));
+            if claim_sigmoid_mul(&fused, graph, 1).is_some() {
+                groups.push((vec![sig_id, mul_id], fused));
+            }
         }
         crate::drift::rewrite::install(graph, groups)?;
         Ok(())

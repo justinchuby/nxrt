@@ -28,7 +28,7 @@ use super::{
     builder::{Binary, Builder, Executable, Scalar, Tensor, Unary, Value},
     ffi, invalid,
     rewrite::{
-        closed_options, compile_pattern, is_drift_op, no_artifacts_or_overload, structural_options,
+        closed_options, compile_pattern, dense_call, no_artifacts_or_overload, structural_options,
     },
     row_binding::{RowBinding, RowIndexCompiler},
 };

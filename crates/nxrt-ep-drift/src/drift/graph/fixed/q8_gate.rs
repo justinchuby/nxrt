@@ -107,7 +107,7 @@ impl OptimizationPass for FuseQ8Gate {
             };
             if g.consumers(m.output)
                 .iter()
-                .any(|&c| is_drift_op(g.node(c), crate::drift::stream_writeback::OP))
+                .any(|&c| dense_call(g, g.node(c), crate::drift::stream_writeback::OP))
             {
                 continue;
             }

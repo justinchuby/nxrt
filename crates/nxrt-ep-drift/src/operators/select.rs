@@ -304,7 +304,7 @@ struct DynamicSelect {
 
 // Bound the expanded result, including broadcast work. Even four full
 // eight-byte operands (three inputs and one output) fit the layout budget.
-fn compact_predicate(elements: Option<usize>) -> bool {
+pub(super) fn compact_predicate(elements: Option<usize>) -> bool {
     const MAX_ELEMENTS: usize = MAX_HOST_LAYOUT_BYTES / (4 * size_of::<u64>());
     elements.is_some_and(|n| (1..=MAX_ELEMENTS).contains(&n))
 }
