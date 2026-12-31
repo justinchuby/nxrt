@@ -2,6 +2,7 @@ import PlaygroundKit
 import CoreTransferable
 import ImageIO
 import NXRT
+import NXRTGenAI
 import NXRTHub
 import PhotosUI
 import SwiftUI
@@ -108,14 +109,10 @@ struct Photo: Transferable {
     let labels = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
     let prepare = try await normalizer(admission)
     do {
-      let model = try await Stage.load("mobilenet", pin.open(in: root), maxLoadBytes: 16_000_000, admission: admission)
-      do {
-        try await run(Classifier(prepare: prepare, model: model, labels: labels))
-      } catch {
-        await model.close()
-        throw error
+      try await Stage.withModel("mobilenet", pin.open(in: root), maxLoadBytes: 16_000_000, admission: admission) { model in
+        let classifier = try await model.prepareClassifier()
+        try await run(Classifier(prepare: prepare, model: classifier, labels: labels))
       }
-      await model.close()
     } catch {
       await prepare.close()
       throw error
@@ -126,25 +123,21 @@ struct Photo: Transferable {
 
 struct Classifier: Sendable {
   let prepare: Stage
-  let model: Stage
+  let model: ClassificationModel
   let labels: [Substring]
 
   func classify(_ photo: Photo) async throws -> Photo.Prediction {
     try Task.checkCancellation()
     let inputs = try await prepare.run(["rgb": photo.rgb], outputs: ["input"])
     try Task.checkCancellation()
-    let output = try await model.run(inputs, outputs: ["output"])
-    guard let scores = try output["output"]?.floats(), scores.count == 1000, labels.count == scores.count,
-          scores.allSatisfy(\.isFinite), let best = scores.max() else { throw PhotoError.scores }
-    let weights = scores.map { exp(Double($0) - Double(best)) }
-    let total = weights.reduce(0, +)
-    let top = weights.indices.sorted { weights[$0] > weights[$1] }.prefix(3)
-    func name(_ i: Int) -> String { String(labels[i].dropFirst(10).prefix { $0 != "," }) }
-    guard let first = top.first else { throw PhotoError.scores }
-    return (photo.preview, top.map { i in
-      let label = name(i)
-      return "\(label) · " + String(format: "%.1f%%", 100 * weights[i] / total)
-    }.joined(separator: "\n"), name(first))
+    guard let input = inputs["input"] else { throw PhotoError.scores }
+    let result = try await model.classify(input)
+    guard labels.count == result.indices.count, let first = result.indices.first else { throw PhotoError.scores }
+    func name(_ i: Int64) -> String { String(labels[Int(i)].dropFirst(10).prefix { $0 != "," }) }
+    let summary = zip(result.indices, result.probabilities).prefix(3).map { index, probability in
+      "\(name(index)) · " + String(format: "%.1f%%", 100 * probability)
+    }.joined(separator: "\n")
+    return (photo.preview, summary, name(first))
   }
 }
 
@@ -283,30 +276,13 @@ private struct SegmentPhoto: Transferable {
     try Task.checkCancellation()
     let count = 320 * 320
     var pixels = [UInt8](photo.rgb.bytes)
-    let peak = Float(max(1, pixels.max() ?? 0))
-    let mean: [Float] = [0.485, 0.456, 0.406]
-    let std: [Float] = [0.229, 0.224, 0.225]
-    var input = [Float](repeating: 0, count: count * 3)
-    for c in 0..<3 {
-      for i in 0..<count {
-        input[c * count + i] = (Float(pixels[3 * i + c]) / peak - mean[c]) / std[c]
-      }
+    let rgb = photo.rgb
+    let output = try await Stage.withModel("u2netp", pin.open(in: root), maxLoadBytes: 5_000_000, admission: admission) { owner in
+      let model = try await owner.prepareForeground()
+      return try await model.segment(rgb)
     }
-    let model = try await Stage.load("u2netp", pin.open(in: root), maxLoadBytes: 5_000_000, admission: admission)
-    let outputs: [String: Tensor]
-    do {
-      outputs = try await model.run(["image": Tensor(input, shape: [1, 3, 320, 320])], outputs: ["mask"])
-    } catch {
-      await model.close()
-      throw error
-    }
-    await model.close()
     try Task.checkCancellation()
-    guard let output = outputs["mask"], output.shape == [1, 1, 320, 320],
-          let scores = try? output.floats(), scores.count == count,
-          scores.allSatisfy({ (0...1).contains($0) }) else {
-      throw LabError("Expected a finite 320 × 320 foreground mask.")
-    }
+    let scores = try output.floats()
     var selected = 0
     var mask = [UInt8](repeating: 0, count: count * 3)
     for (i, score) in scores.enumerated() {

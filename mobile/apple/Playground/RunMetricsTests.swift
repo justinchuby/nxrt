@@ -5,30 +5,25 @@ import NXRT
 import XCTest
 
 final class RunMetricsTests: XCTestCase {
-  func testNanoAlignment() {
-    XCTAssertEqual(NanoAlignment.spans([0, 0], scores: [5, 0, 0, 5, 5, 0], blank: 1), [0..<8, 16..<24])
-    XCTAssertNil(NanoAlignment.spans([0, 0], scores: [1, 0], blank: 1))
-    let scores = [Float](repeating: 0, count: 40)
-    XCTAssertEqual(NanoAlignment.refine([1, 9, 10, 20], scores, length: 20), [1, 9, 10, 20])
-    XCTAssertNil(NanoAlignment.refine([0, 3], scores, length: 3))
-  }
-
-  func testNanoSegments() {
-    var segment = CaptionSegment()
+  func testNanoSegments() throws {
+    let segment = try Cohere.segmenter()
     let silence = [Float](repeating: 0, count: 1600)
     let speech = [Float](repeating: 0.2, count: 1600)
-    for _ in 0..<25 { XCTAssertNil(segment.push(silence)) }
-    for _ in 0..<19 { XCTAssertNil(segment.push(speech)) }
-    XCTAssertEqual(segment.push(speech)?.final, false)
-    for _ in 0..<7 { XCTAssertNil(segment.push(silence)) }
-    XCTAssertEqual(segment.push(silence)?.final, true)
-    XCTAssertNil(segment.finish())
-    let events = (0..<150).compactMap { _ in segment.push(speech) }
+    for _ in 0..<25 { XCTAssertNil(try segment.push(silence)) }
+    for _ in 0..<19 { XCTAssertNil(try segment.push(speech)) }
+    XCTAssertEqual(try segment.push(speech)?.final, false)
+    for _ in 0..<7 { XCTAssertNil(try segment.push(silence)) }
+    let first = try XCTUnwrap(segment.push(silence))
+    XCTAssertTrue(first.final)
+    XCTAssertEqual(first.start, 40000)
+    XCTAssertEqual(first.endExclusive, 84800)
+    XCTAssertEqual(first.audio.count, 34400)
+    let events = try (0..<150).compactMap { _ in try segment.push(speech) }
     XCTAssertEqual(events.map { $0.audio.count }, [32000, 80000, 160000, 240000])
     XCTAssertEqual(events.map { $0.final }, [false, false, false, true])
-    for _ in 0..<3 { XCTAssertNil(segment.push(speech)) }
-    XCTAssertEqual(segment.finish()?.audio.count, 4800)
-    XCTAssertNil(segment.finish())
+    for _ in 0..<3 { XCTAssertNil(try segment.push(speech)) }
+    XCTAssertEqual(try segment.finish()?.audio.count, 4800)
+    XCTAssertNil(try segment.finish())
   }
 
   func testHostConditionsCoverBothSessions() {
@@ -46,28 +41,23 @@ final class RunMetricsTests: XCTestCase {
   }
 
   func testSpeechSynthesis() throws {
-    let vocab: [String: Int64] = ["k": 0, "a": 26, " ": 19]
-    XCTAssertEqual(try Synthesis.ids(" K, a!", table: vocab), [0, 0, 0, 19, 0, 26, 0])
-    for input in ["", "!!!", "A2", "你好", String(repeating: "a", count: 101)] {
-      XCTAssertThrowsError(try Synthesis.ids(input, table: vocab))
-    }
-    let clip = try SpeechClip(Tensor([-1.2, 0.5, 1.2], shape: [1, 3]))
+    let clip = try SpeechClip(Tensor([-1.2, 0.5, 1.2], shape: [1, 3]), rate: 16000)
     XCTAssertEqual(clip.samples, [-32767, 16383, 32767])
     XCTAssertEqual(Array(clip.wav.suffix(6)), [1, 128, 255, 63, 255, 127])
-    let second = try SpeechClip(Tensor(Array(repeating: 0.1, count: 16000), shape: [1, 16000]))
+    let second = try SpeechClip(Tensor(Array(repeating: 0.1, count: 22050), shape: [1, 22050]), rate: 22050)
     let player = try AVAudioPlayer(data: second.wav)
     XCTAssertEqual(player.numberOfChannels, 1)
-    XCTAssertEqual(player.format.sampleRate, 16000)
+    XCTAssertEqual(player.format.sampleRate, 22050)
     XCTAssertEqual(player.duration, 1.0, accuracy: 0.00001)
     for values: [Float] in [[0], [.nan], [.infinity]] {
-      XCTAssertThrowsError(try SpeechClip(Tensor(values, shape: [1, 1])))
+      XCTAssertThrowsError(try SpeechClip(Tensor(values, shape: [1, 1]), rate: 16000))
     }
-    XCTAssertThrowsError(try SpeechClip(Tensor([1], shape: [1])))
+    XCTAssertThrowsError(try SpeechClip(Tensor([1], shape: [1]), rate: 16000))
   }
 
   @MainActor
   func testSpeechPlayback() async throws {
-    let clip = try SpeechClip(Tensor(Array(repeating: 0.01, count: 16000), shape: [1, 16000]))
+    let clip = try SpeechClip(Tensor(Array(repeating: 0.01, count: 16000), shape: [1, 16000]), rate: 16000)
     let playback = Task { try await clip.play(volume: 0) }
     try await Task.sleep(for: .milliseconds(150))
     playback.cancel()
@@ -136,6 +126,20 @@ final class RunMetricsTests: XCTestCase {
       }
       count += try converter.convert([]).count
       XCTAssertEqual(count, 16000 * 15, accuracy: 1, "Input rate \(rate)")
+    }
+  }
+
+  func testPacedFileWaitsForReader() async throws {
+    let pcm = (0..<4803).map { Float($0) / 4803 }
+    try await SpeechStream.input(pcm, ready: { _ in }, capacity: 1) { blocks, rate in
+      XCTAssertEqual(rate, 16000)
+      try await Task.sleep(for: .milliseconds(450))
+      var received: [Float] = []
+      for try await block in blocks { received += block }
+      XCTAssertEqual(received, pcm)
+    }
+    try await SpeechStream.input(pcm, ready: { finish in finish() }) { blocks, _ in
+      for try await _ in blocks { XCTFail("Audio delivered after finish") }
     }
   }
 

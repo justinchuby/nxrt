@@ -26,6 +26,7 @@ pub struct SpeechRequest {
     pub language: Option<String>,
     pub mode: Option<String>,
     pub timing: bool,
+    pub resample: bool,
     pub max_window_samples: NonZeroUsize,
     pub input: Limits,
     pub output: Limits,
@@ -132,6 +133,7 @@ fn serve(
             language: request.language.as_deref(),
             mode: request.mode.as_deref(),
             timing: request.timing,
+            resample: request.resample,
             max_window_samples: request.max_window_samples,
         };
         let stream = match model.stream(request.origin, request.sample_rate, options) {

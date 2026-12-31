@@ -1523,6 +1523,7 @@ graph {
 
     #[derive(Default)]
     struct LifecycleHost {
+        receiver: Option<crate::pipeline::PublicationReceiver>,
         prefix_runs: usize,
         setup_runs: usize,
         body_runs: usize,
@@ -1535,6 +1536,12 @@ graph {
     }
 
     impl WorkflowNodeHost for LifecycleHost {
+        fn begin_turn(&mut self, turn: &TurnTransaction) -> anyhow::Result<()> {
+            if let Some(receiver) = &mut self.receiver {
+                receiver.begin(turn.id(), turn.baseline_id())?;
+            }
+            Ok(())
+        }
         fn hosted_contracts(&self) -> &'static [&'static str] {
             &["test.loop.lifecycle"]
         }
@@ -1556,6 +1563,9 @@ graph {
             publications: &[WorkflowOutputPublication],
         ) -> anyhow::Result<()> {
             for publication in publications {
+                if let Some(receiver) = &mut self.receiver {
+                    receiver.receive(publication)?;
+                }
                 let WorkflowOutputPublication::Revision(envelope) = publication else {
                     anyhow::bail!(
                         "lifecycle provisional transport received a non-revision publication"
@@ -1574,6 +1584,9 @@ graph {
             &mut self,
             publication: &WorkflowOutputPublication,
         ) -> anyhow::Result<()> {
+            if let Some(receiver) = &mut self.receiver {
+                receiver.receive(publication)?;
+            }
             match publication {
                 WorkflowOutputPublication::TransactionCommitted { .. } => {
                     self.terminal.push("commit")
@@ -2330,7 +2343,17 @@ graph {
     #[test]
     fn generic_provisional_transport_observes_revisions_then_exact_terminal_outcome()
     -> anyhow::Result<()> {
-        let runtime = test_runtime(provisional_lifecycle_workflow());
+        let workflow = provisional_lifecycle_workflow();
+        let receiver = || {
+            crate::pipeline::PublicationReceiver::new(
+                &workflow,
+                crate::application::transport::Limits {
+                    items: 8.try_into().unwrap(),
+                    bytes: 1024.try_into().unwrap(),
+                },
+            )
+        };
+        let runtime = test_runtime(workflow.clone());
         let mut plan = WorkflowExecutionPlan::new_hosted(
             &runtime,
             lifecycle_request(1, 2),
@@ -2338,6 +2361,7 @@ graph {
         )?;
         let mut lifecycle = LifecycleHost {
             supports_publication: true,
+            receiver: Some(receiver()),
             ..Default::default()
         };
         {
@@ -2358,6 +2382,17 @@ graph {
         );
         assert_eq!(lifecycle.terminal, ["commit"]);
 
+        assert_eq!(
+            lifecycle
+                .receiver
+                .as_ref()
+                .unwrap()
+                .committed()
+                .chunks("answer", "main")
+                .count(),
+            2
+        );
+        lifecycle.receiver = Some(receiver());
         let mut failing_plan = WorkflowExecutionPlan::new_hosted(
             &runtime,
             lifecycle_request(1, 1),
@@ -2377,6 +2412,17 @@ graph {
         }
         assert_eq!(lifecycle.provisional.len(), 1);
         assert_eq!(lifecycle.terminal, ["abort"]);
+        assert!(lifecycle.receiver.as_ref().unwrap().preview().is_none());
+        assert_eq!(
+            lifecycle
+                .receiver
+                .as_ref()
+                .unwrap()
+                .committed()
+                .chunks("answer", "main")
+                .count(),
+            0
+        );
         assert_eq!(
             lifecycle.abort_streams,
             vec![OutputStreamBaseline {

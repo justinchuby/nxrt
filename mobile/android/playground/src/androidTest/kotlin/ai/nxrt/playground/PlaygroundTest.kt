@@ -2,6 +2,7 @@ package ai.nxrt.playground
 
 import android.os.Build
 import ai.nxrt.HubArtifact
+import ai.nxrt.Tensor
 import java.io.File
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -13,20 +14,190 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assume.assumeTrue
+import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 
 class PlaygroundTest {
     @get:Rule val ui = createAndroidComposeRule<PlaygroundActivity>()
 
+    @Test fun nanoSegments() {
+        captionSegmenter().use { segment ->
+            val silence = FloatArray(1600)
+            val speech = FloatArray(1600) { 0.2f }
+            repeat(25) { assertNull(segment.push(silence)) }
+            repeat(19) { assertNull(segment.push(speech)) }
+            assertFalse(requireNotNull(segment.push(speech)).final)
+            repeat(7) { assertNull(segment.push(silence)) }
+            val first = requireNotNull(segment.push(silence))
+            assertTrue(first.final)
+            assertEquals(40000L, first.start)
+            assertEquals(84800L, first.endExclusive)
+            assertEquals(34400, first.audio.size)
+            val events = (0 until 150).mapNotNull { segment.push(speech) }
+            assertEquals(listOf(32000, 80000, 160000, 240000), events.map { it.audio.size })
+            assertEquals(listOf(false, false, false, true), events.map { it.final })
+            repeat(3) { assertNull(segment.push(speech)) }
+            assertEquals(4800, segment.finish()?.audio?.size)
+            assertNull(segment.finish())
+        }
+    }
+
+    @Test fun catalogCaptions() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("q4") == "true")
+        repeat(2) { checkCatalogCaptions() }
+    }
+
+    private fun checkCatalogCaptions() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        fun pins(name: String) = ai.nxrt.HubSelection.restore(
+            context.assets.open(name).bufferedReader().use { it.readText() }, Downloads.ceiling)
+        val samples = File(context.cacheDir, "nxrt-caption-samples")
+        pins("starling.json").files.drop(4).forEach { it.open(samples) }
+        var lines = ""
+        var text = ""
+        fun rssBytes() = ProcessMemory.read().residentBytes?.toString() ?: "unknown"
+        val before = rssBytes()
+        var readyAt: Long? = null
+        var firstDraft: Long? = null
+        var firstFinal: Long? = null
+        val residentBytes = mutableListOf<Long?>()
+        var drafts = 0
+        var finals = 0
+        ai.nxrt.HostAdmission(1).use { host ->
+            runBlocking {
+                context.cohereCaptions(pins("cohere.json"), File(context.cacheDir, "q4"), host, true,
+                    kotlinx.coroutines.CompletableDeferred(), { lines = it }, { readyAt = System.nanoTime() }) { value, metric ->
+                    val elapsed = readyAt?.let { System.nanoTime() - it }
+                    if (metric.startsWith("Draft")) {
+                        drafts++
+                        if (firstDraft == null && value.isNotEmpty()) firstDraft = elapsed
+                    }
+                    if (metric.startsWith("Final")) {
+                        if (firstFinal == null && value.isNotEmpty()) firstFinal = elapsed
+                        residentBytes.add(ProcessMemory.read().residentBytes)
+                        finals++
+                        text = value
+                    }
+                }
+            }
+        }
+        fun digest(value: String) = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+        val after = rssBytes()
+        val draft = checkNotNull(firstDraft)
+        val final = checkNotNull(firstFinal)
+        check(draft < final)
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+            putDouble("readyToDraftMs", draft / 1e6)
+            putDouble("readyToFinalMs", final / 1e6)
+            putString("beforeLoadRSSBytes", before)
+            putString("afterCloseRSSBytes", after)
+            putString("finalRSSBytes", residentBytes.joinToString(",") { it?.toString() ?: "unknown" })
+        })
+        assertEquals(7, drafts)
+        assertEquals(3, finals)
+        // Full UTF-8 transcript and timeline from the pinned three-language run.
+        assertEquals("36bd8ff29312b18c68b6f1502d5b65be8f2ab4fad0032b8b05eb59927341465b", digest(text))
+        assertEquals("bb8efd3a4750c8c289acf9139747693537b3b472c2bd1b2fe6cf72f54444b0f0", digest(lines))
+        check(listOf("研究", "lamps", "看板").all { it in text }) { text }
+        check("00:" in lines && "lamps" in lines) { lines }
+    }
+
+    @Test fun catalogTensors() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
+        val root = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "catalog")
+        ai.nxrt.HostAdmission(1).use { host ->
+            fun run(name: String, inputs: Map<String, Tensor>, key: String, execution: Stage.Execution = Stage.Execution.TENSORS): Tensor =
+                Stage.open(name, File(root, "$name.onnx").path, admission = host, execution = execution).use {
+                    val result = it.run(inputs, listOf(key)).getValue(key)
+                    check(result.toFloatArray().all { value -> value.isFinite() }) { name }
+                    result
+                }
+            fun zeros(vararg dims: Long) = Tensor.floats(dims, FloatArray(dims.reduce(Long::times).toInt()))
+            fun compare(name: String, input: Tensor, scores: Tensor) {
+                val graph = File(root, "$name.onnx")
+                val result = Stage.withModel(name, graph, admission = host) { it.prepareClassifier().classify(input) }
+                val logits = scores.toFloatArray()
+                check(result.indices.size == logits.size)
+                check(result.indices.first() == logits.indices.maxBy { logits[it] }.toLong())
+                check(kotlin.math.abs(result.probabilities.sum() - 1f) < 0.00001f)
+                Stage.withModel(name, graph, admission = host) { model ->
+                    val dynamic = model.prepareTensors(contract = "pkg.nxrt.classification")
+                    val values = dynamic.run(mapOf("input" to input), listOf("probabilities", "indices"))
+                    check(result.indices.contentEquals(values.getValue("indices").toLongArray()))
+                    check(result.probabilities.contentEquals(values.getValue("probabilities").toFloatArray()))
+                }
+            }
+            val pixels = zeros(1, 1, 28, 28)
+            val digit = run("mnist", mapOf("image" to pixels), "scores")
+            compare("mnist", pixels, digit)
+            check(digit.shape.contentEquals(longArrayOf(1, 10)))
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val input = context.withNormalizer(host) {
+                val rgb = Tensor(2, longArrayOf(1, 224, 224, 3), ByteArray(224 * 224 * 3))
+                it.run(mapOf("rgb" to rgb), listOf("input"))
+            }
+            val scores = run("mobilenet", input, "output")
+            check(scores.toFloatArray().size == 1000)
+            compare("mobilenet", input.getValue("input"), scores)
+            val graph = File(root, "u2netp.onnx")
+            val black = Tensor(2, longArrayOf(1, 320, 320, 3), ByteArray(320 * 320 * 3))
+            val mask = Stage.withModel("u2netp", graph, admission = host) { it.prepareForeground().segment(black) }
+            Stage.withModel("u2netp", graph, admission = host) { model ->
+                val tensors = model.prepareTensors(contract = "pkg.nxrt.foreground")
+                val dynamic = tensors.run(mapOf("rgb" to black), listOf("mask")).getValue("mask")
+                check(mask.toFloatArray().contentEquals(dynamic.toFloatArray()))
+            }
+            check(mask.shape.contentEquals(longArrayOf(1, 1, 320, 320)))
+            check(mask.toFloatArray().all { it in 0f..1f })
+            val pattern = run("kolam", mapOf("noise" to zeros(1, 100)), "picture")
+            check(pattern.shape.contentEquals(longArrayOf(1, 64, 64)))
+            fun ids(vararg values: Long) = Tensor.longs(longArrayOf(1, values.size.toLong()), values)
+            val text = mapOf("input_ids" to ids(1, 2, 3), "attention_mask" to ids(1, 1, 1))
+            val logits = run("mnli", text + ("token_type_ids" to ids(0, 0, 1)), "logits")
+            check(logits.shape.contentEquals(longArrayOf(1, 3)))
+            val waveform = Stage.withModel("mms", File(root, "mms.onnx"), admission = host,
+                sidecar = File(root, "vocab.json") to "vocab.json") {
+                it.prepareSynthesis().synthesize("HelLo, world!")
+            }
+            check(waveform.sampleRate == 16000)
+            check(voicePcm(waveform.samples, waveform.sampleRate).isNotEmpty())
+        }
+    }
+
+    @Test fun packageSpeech() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("speech") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File(context.cacheDir, "speech.nxrtpackage")
+        val limit = 1024L * 1024 * 1024
+        ai.nxrt.HostAdmission(1).use { host ->
+            ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
+                check(model.speech?.sampleRate == 16000)
+            }
+            val text = runBlocking { context.transcribePackage(file, null, host, limit) }
+            check(text.contains("brother", ignoreCase = true)) { text }
+        }
+    }
+
     @Test fun bundledWorkflow() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         ai.nxrt.HostAdmission(1).use { host ->
             context.withNormalizer(host) { model ->
-                val rgb = ai.nxrt.Tensor(2, longArrayOf(1, 224, 224, 3), ByteArray(224 * 224 * 3))
-                val pixels = model.run(mapOf("rgb" to rgb), listOf("input")).getValue("input")
-                check(pixels.shape.contentEquals(longArrayOf(1, 3, 224, 224)))
-                check(pixels.toFloatArray().all { it.isFinite() })
+                val plane = 224 * 224
+                val means = floatArrayOf(0.485f, 0.456f, 0.406f)
+                val scales = floatArrayOf(0.229f, 0.224f, 0.225f)
+                for (level in listOf(0, 255)) {
+                    val rgb = ai.nxrt.Tensor(2, longArrayOf(1, 224, 224, 3), ByteArray(plane * 3) { level.toByte() })
+                    val pixels = model.run(mapOf("rgb" to rgb), listOf("input")).getValue("input")
+                    check(pixels.shape.contentEquals(longArrayOf(1, 3, 224, 224)))
+                    val data = pixels.toFloatArray()
+                    check(data.all { it.isFinite() })
+                    for (channel in means.indices) {
+                        val expected = (level / 255f - means[channel]) / scales[channel]
+                        check(kotlin.math.abs(data[channel * plane] - expected) < 1e-5f)
+                    }
+                }
             }
         }
     }

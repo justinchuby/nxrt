@@ -37,24 +37,14 @@ public struct DigitModel: Decodable, Sendable {
   #if NXRT_WORKFLOW
   public func classify(_ pixels: [Float], in directory: URL, admission: HostAdmission? = nil, metadataRoot: URL? = nil) async throws -> Int {
     try checkLocal(in: directory)
-    let session = try await Stage.load("mnist", file(in: directory), admission: admission, metadataRoot: metadataRoot)
-    let result: [String: Tensor]
-    do {
-      result = try await session.run(["image": Tensor(pixels, shape: [1, 1, 28, 28])], outputs: ["scores"])
-    } catch {
-      await session.close()
-      throw error
+    return try await Stage.withModel("mnist", file(in: directory), admission: admission, metadataRoot: metadataRoot) { model in
+      let classifier = try await model.prepareClassifier()
+      let result = try await classifier.classify(Tensor(pixels, shape: [1, 1, 28, 28]))
+      guard result.indices.count == 10, let best = result.indices.first else {
+        throw Failure("Expected ten digit classes. Check the installed model.")
+      }
+      return Int(best)
     }
-    await session.close()
-    guard let logits = result["scores"], logits.shape == [1, 10] else {
-      throw Failure("Expected digit scores with shape [1, 10]. Check the installed model.")
-    }
-    let scores = try logits.floats()
-    guard scores.count == 10, scores.allSatisfy(\.isFinite),
-          let best = scores.indices.max(by: { scores[$0] < scores[$1] }) else {
-      throw Failure("Invalid digit scores. Check the input and retry.")
-    }
-    return best
   }
   #endif
 }

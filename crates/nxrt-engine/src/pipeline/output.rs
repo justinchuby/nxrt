@@ -4,6 +4,9 @@
 //! adapters receive the resulting ordered publications; they never create,
 //! reorder, or roll back semantic output state.
 
+mod receiver;
+pub use receiver::{PublicationReceiver, PublicationView, Resolution};
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -369,6 +372,7 @@ struct RevisionStreamState {
 
 /// Validates and advances typed revision envelopes atomically per logical
 /// stream. Failed validation leaves every stream cursor unchanged.
+#[derive(Clone)]
 pub struct RevisionEnvelopeValidator {
     outputs: BTreeMap<String, WorkflowOutputFamily>,
     streams: BTreeMap<(String, OutputStreamId), RevisionStreamState>,
@@ -385,6 +389,14 @@ impl RevisionEnvelopeValidator {
     pub fn validate_and_apply(
         &mut self,
         envelope: &TypedRevisionEnvelope,
+    ) -> std::result::Result<(), RevisionEnvelopeValidationError> {
+        self.apply_with_finality(envelope, OutputFinality::Provisional)
+    }
+
+    fn apply_with_finality(
+        &mut self,
+        envelope: &TypedRevisionEnvelope,
+        finality: OutputFinality,
     ) -> std::result::Result<(), RevisionEnvelopeValidationError> {
         let output = envelope.output.clone();
         let stream = envelope.stream.0.clone();
@@ -418,7 +430,7 @@ impl RevisionEnvelopeValidator {
                 output: envelope.output.clone(),
             });
         }
-        if envelope.finality != OutputFinality::Provisional {
+        if envelope.finality != finality {
             return Err(RevisionEnvelopeValidationError::Finality {
                 output,
                 stream,
@@ -654,6 +666,9 @@ pub(crate) struct OutputPublicationJournal {
     resolution: Option<OutputPublicationJournalResolution>,
     allocation_scope: crate::ProcessorAllocationScope,
     partition: Option<Box<OutputPublicationJournal>>,
+    // Logical payload credit for the entire ordered trace, including replaced
+    // chunks. The transaction resolution has a separate control slot.
+    budget: Option<(usize, usize)>,
 }
 
 impl OutputPublicationJournal {
@@ -824,6 +839,7 @@ impl OutputPublicationJournal {
             resolution: None,
             allocation_scope: allocation_scope.clone(),
             partition: None,
+            budget: None,
         })
     }
 
@@ -938,6 +954,35 @@ impl OutputPublicationJournal {
         Ok(())
     }
 
+    pub(crate) fn bound_trace(&mut self, limits: crate::application::transport::Limits) {
+        self.budget = Some((limits.items.get(), limits.bytes.get()));
+    }
+
+    fn charge(&mut self, output: &str, payload: Option<&Value>) -> Result<()> {
+        let Some((items, bytes)) = self.budget else {
+            return Ok(());
+        };
+        let size = payload
+            .map(Value::as_raw_bytes)
+            .transpose()
+            .with_context(|| {
+                format!("bounded publication {output:?} requires host tensor storage")
+            })?
+            .map_or(0, |raw| raw.len());
+        ensure!(
+            items > 0 && size <= bytes,
+            "publication {output:?} needs one record and {size} bytes before commit, only {items} records and {bytes} bytes remain, increase the journal limits"
+        );
+        // Never rely on draining invisible data to record the resolution.
+        let control =
+            usize::from(self.publication_mode == TurnPublicationMode::ProvisionalRevisions);
+        self.publications.try_reserve(1 + control).context(
+            "reserve publication and resolution slots, reduce journal capacity or free host memory",
+        )?;
+        self.budget = Some((items - 1, bytes - size));
+        Ok(())
+    }
+
     pub(crate) fn publish(
         &mut self,
         output: &str,
@@ -951,6 +996,7 @@ impl OutputPublicationJournal {
             return partition.publish(output, stream, mode, payload);
         }
         self.validate_emit(output, stream, mode)?;
+        self.charge(output, payload.as_ref())?;
         let family = self
             .outputs
             .get(output)
@@ -1122,6 +1168,13 @@ impl OutputPublicationJournal {
             self.partition.is_none(),
             "response output finalization still owns an uncommitted selected quantum; prepare and detach that exact participant before finalizing the response"
         );
+        if self.budget.is_some()
+            && self.publication_mode == TurnPublicationMode::ProvisionalRevisions
+        {
+            self.publications
+                .try_reserve(1)
+                .context("reserve the commit record before resolving the turn, free host memory")?;
+        }
         let open = self
             .revisions
             .streams
@@ -1130,6 +1183,7 @@ impl OutputPublicationJournal {
             .map(|((output, stream), _)| (output.clone(), stream.clone()))
             .collect::<Vec<_>>();
         for (output, stream) in open {
+            self.charge(&output, None)?;
             self.publish_revision(&output, stream, TypedRevisionOperation::Finalize, None)?;
         }
         if self.publication_mode == TurnPublicationMode::CommitOnly {
@@ -1526,6 +1580,219 @@ mod tests {
             serving: None,
             steps: Default::default(),
         }
+    }
+
+    fn receiver(workflow: &WorkflowSpec) -> PublicationReceiver {
+        PublicationReceiver::new(
+            workflow,
+            crate::application::transport::Limits {
+                items: 8.try_into().unwrap(),
+                bytes: 32.try_into().unwrap(),
+            },
+        )
+    }
+
+    #[test]
+    fn trace_budget_counts_replacements_and_automatic_finalization() -> Result<()> {
+        use nxrt_metadata::WorkflowPublicationMode::*;
+        for mode in [CommitOnly, ProvisionalRevisions] {
+            let workflow = revision_workflow(mode);
+            for (items, bytes) in [(3usize, 15usize), (2, 16), (3, 16)] {
+                let limits = crate::application::transport::Limits {
+                    items: items.try_into()?,
+                    bytes: bytes.try_into()?,
+                };
+                let mut turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(10));
+                let mut journal = OutputPublicationJournal::new(
+                    turn.id(),
+                    &workflow,
+                    BTreeMap::new(),
+                    &fixture_scope(),
+                )?;
+                journal.bound_trace(limits);
+                journal.publish("answer", None, &WorkflowEmitMode::Append, Some(value(1)))?;
+                let replace =
+                    journal.publish("answer", None, &WorkflowEmitMode::Replace, Some(value(2)));
+                if bytes < 16 {
+                    assert!(replace.is_err());
+                    assert_eq!(journal.publications.len(), 1);
+                    continue;
+                }
+                replace?;
+                let finish = journal.finalize_on_commit();
+                if items < 3 {
+                    assert!(finish.is_err());
+                    assert_eq!(journal.publications.len(), 2);
+                    continue;
+                }
+                finish?;
+                let mut view = PublicationReceiver::new(&workflow, limits);
+                view.stage(&journal)?;
+                let capacity = journal.publications.capacity();
+                journal.record_commit(&turn.commit_runtime_participant()?)?;
+                assert_eq!(journal.publications.capacity(), capacity);
+                let trace = journal.take();
+                assert_eq!(trace.len(), 3 + usize::from(mode == ProvisionalRevisions));
+                let mut delivered = PublicationReceiver::new(&workflow, limits);
+                delivered.deliver_committed(&trace)?;
+                for projection in [view, delivered] {
+                    let mut chunks = projection.committed().chunks("answer", "answer");
+                    assert_eq!(chunks.next().unwrap().to_vec_i64()?, [2]);
+                    assert!(chunks.next().is_none());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn receiver_reduces_real_journals_in_both_modes() -> Result<()> {
+        use nxrt_metadata::WorkflowPublicationMode::*;
+        for mode in [CommitOnly, ProvisionalRevisions] {
+            let workflow = revision_workflow(mode);
+            let mut receiver = receiver(&workflow);
+            let mut turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(10));
+            let mut journal = OutputPublicationJournal::new(
+                turn.id(),
+                &workflow,
+                BTreeMap::new(),
+                &fixture_scope(),
+            )?;
+            for (name, op, n) in [
+                ("answer", WorkflowEmitMode::Append, Some(1)),
+                ("answer", WorkflowEmitMode::Replace, Some(2)),
+                ("tool", WorkflowEmitMode::Append, Some(9)),
+                ("answer", WorkflowEmitMode::Retract, None),
+                ("answer", WorkflowEmitMode::Append, Some(3)),
+                ("answer", WorkflowEmitMode::Append, Some(4)),
+                ("answer", WorkflowEmitMode::Finalize, None),
+            ] {
+                journal.publish(name, None, &op, n.map(value))?;
+            }
+            journal.finalize_on_commit()?;
+            let mut pending = journal.take_pending_provisionals()?;
+            if mode == ProvisionalRevisions {
+                receiver.begin(turn.id(), turn.baseline_id())?;
+                receiver.receive(&pending[0])?;
+                assert!(receiver.receive(&pending[3]).is_err());
+                let WorkflowOutputPublication::Revision(ref mut r) = pending[1] else {
+                    unreachable!()
+                };
+                r.base = OutputLineage(42);
+                assert!(receiver.receive(&pending[1]).is_err());
+                assert_eq!(
+                    receiver
+                        .preview()
+                        .unwrap()
+                        .chunks("answer", "answer")
+                        .next()
+                        .unwrap()
+                        .to_vec_i64()?,
+                    [1]
+                );
+                let WorkflowOutputPublication::Revision(ref mut r) = pending[1] else {
+                    unreachable!()
+                };
+                r.base = OutputLineage(1);
+                for frame in &pending[1..] {
+                    assert_eq!(receiver.receive(frame)?, Resolution::Pending);
+                }
+            } else {
+                assert!(pending.is_empty());
+            }
+            assert_eq!(receiver.committed().chunks("answer", "answer").count(), 0);
+            journal.record_commit(&turn.commit_runtime_participant()?)?;
+            let frames = journal.take();
+            if mode == ProvisionalRevisions {
+                assert_eq!(
+                    receiver.receive(frames.last().unwrap())?,
+                    Resolution::Committed
+                );
+                assert!(receiver.receive(frames.last().unwrap()).is_err());
+            } else {
+                assert!(receiver.deliver_committed(&frames[..6]).is_err());
+                assert_eq!(receiver.committed().chunks("answer", "answer").count(), 0);
+                receiver.deliver_committed(&frames)?;
+            }
+            assert_eq!(
+                receiver
+                    .committed()
+                    .chunks("answer", "answer")
+                    .map(|v| v.to_vec_i64().unwrap()[0])
+                    .collect::<Vec<_>>(),
+                [3, 4]
+            );
+            assert_eq!(
+                receiver
+                    .committed()
+                    .chunks("tool", "tool")
+                    .next()
+                    .unwrap()
+                    .to_vec_i64()?,
+                [9]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn receiver_preserves_committed_audio_on_abort_and_failed_delivery() -> Result<()> {
+        let mut workflow =
+            revision_workflow(nxrt_metadata::WorkflowPublicationMode::ProvisionalRevisions);
+        workflow.outputs.get_mut("answer").unwrap().family = WorkflowOutputFamily::Events;
+        let mut receiver = receiver(&workflow);
+        let pcm = |i, n| WorkflowOutputPublication::Event {
+            output: "answer".into(),
+            stream: OutputStreamId("pcm".into()),
+            sequence: OutputSequence(i),
+            payload: Value::from_slice_f32(&vec![0.25; n], &[n as i64]).unwrap(),
+            finality: OutputFinality::Provisional,
+        };
+        receiver.begin(TurnTransactionId(1), TurnBaselineId(6))?;
+        receiver.receive(&pcm(1, 4))?;
+        receiver.receive(&WorkflowOutputPublication::TransactionCommitted {
+            transaction: TurnTransactionId(1),
+            baseline: TurnBaselineId(6),
+        })?;
+        let play = |r: &PublicationReceiver| {
+            r.committed()
+                .chunks("answer", "pcm")
+                .next()
+                .unwrap()
+                .to_vec_f32()
+                .unwrap()
+        };
+        receiver.begin(TurnTransactionId(2), TurnBaselineId(7))?;
+        receiver.receive(&pcm(2, 6))?;
+        assert_eq!(play(&receiver), [0.25; 4]);
+        let abort = |sequence| WorkflowOutputPublication::AbortToBaseline {
+            transaction: TurnTransactionId(2),
+            baseline: TurnBaselineId(7),
+            reason: TurnAbortReason::ExecutionFailure,
+            streams: vec![OutputStreamBaseline {
+                output: "answer".into(),
+                stream: OutputStreamId("pcm".into()),
+                sequence,
+                head: 1,
+                lineage: 1,
+                closed: false,
+            }],
+        };
+        assert!(receiver.receive(&abort(0)).is_err());
+        assert!(receiver.preview().is_some());
+        receiver.receive(&abort(1))?;
+        assert!(receiver.preview().is_none());
+        let commit = WorkflowOutputPublication::TransactionCommitted {
+            transaction: TurnTransactionId(3),
+            baseline: TurnBaselineId(8),
+        };
+        assert!(
+            receiver
+                .deliver_committed(&[pcm(2, 5), pcm(3, 5), commit])
+                .is_err()
+        );
+        assert_eq!(play(&receiver), [0.25; 4]);
+        Ok(())
     }
 
     fn revisions() -> RevisionEnvelopeValidator {

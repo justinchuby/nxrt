@@ -7,6 +7,9 @@ and [MobileNetV2](https://huggingface.co/onnxmodelzoo/mobilenetv2-12).
 
 ## What controls execution
 
+See the [contract inventory](CONTRACTS.md) for the nine scenarios, including
+which model assumptions still live in the apps.
+
 The pins in this directory select bytes. The v2 [inference metadata](workflows)
 selects graph ports, tensor contracts, emitted values and decoder vocabulary
 and stop IDs. Both apps consume the same declarations. Changes to a physical
@@ -14,7 +17,7 @@ port name belong in the corresponding Invoke step.
 
 ```text
 verified local ONNX + bundled inference_metadata.json
-    → Workflow (Swift / Kotlin) → nxrt_workflow.h → Rust Engine.run_pipeline
+    → Model.inspect → prepareTensors → nxrt_workflow.h → Rust Engine.run_pipeline
     → named application tensors
 ```
 
@@ -29,8 +32,12 @@ Swift and Kotlin supply logical names and request the outputs they consume.
 They do not parse workflow JSON. Change a graph port in one document and
 rebuild the app to ship the resource.
 
-TinyStories, Starling encoder and Nano decoder explicitly enable tensor
-feedback. A matching application input and logical output identifies a carry.
+Each finite stage inspects and prepares once. Repeated calls reuse the model
+with fresh request state. Both simulator suites check this with black and white
+RGB inputs through the same normalizer and compare channels after transposition.
+
+TinyStories and the Starling encoder use the stateful `Workflow`
+interface with explicit tensor feedback. A matching application input and logical output identifies a carry.
 Fixed dimensions start with zeros, symbolic history starts empty. Only the
 requested results cross the ABI. Reset starts a fresh utterance. Ordinary
 workflows default to no implicit feedback. The apps still own interaction,
@@ -122,13 +129,14 @@ A separate alignment tokenizer produces CTC labels. Find the highest-scoring
 path through the 80 ms frames, splitting frames in two if necessary for fast
 speech. Use boundary scores on a 10 ms grid to refine ordered spans within
 480 ms of each anchor, allowing at least 60 ms per unit. Keep CTC times when
-refinement is infeasible. Show “Timing unavailable” if CTC alignment fails.
+refinement is infeasible. A failed requested alignment currently fails that prediction.
 The displayed precision is a grid resolution, not an accuracy guarantee.
 Add the original PCM offset including skipped silence, independent of inference latency.
 
 [Swift](../apple/Playground/Cohere.swift) and [Kotlin](../android/playground/src/main/kotlin/ai/nxrt/playground/Cohere.kt)
-run the [128-bin log-mel frontend](cohere_features.onnx.textproto) without random
-dither, the audio encoder and a greedy decoder. Nano has no streaming encoder
+prepare the same [paired speech program](workflows/nanoFeatures/paired.json).
+Rust runs the 128-bin log-mel frontend without random dither, the audio
+encoder and a greedy decoder. Nano has no streaming encoder
 cache in this export. Each draft re-encodes the current utterance at 2, 5 and
 10 seconds of input and reuses decoder KV only within that prediction.
 A simple energy gate commits after 800 ms of quiet or at 15 seconds. Very short
@@ -318,9 +326,11 @@ exercise both tickets in sequence and check stale results are cleared.
    Leaving the foreground stops playback. Backgrounding discards both the
    recording and edited text.
 
-This pinned export uses character IDs. Normalize ASCII letters to lower
-case, treat sentence punctuation and whitespace as boundaries and keep
-apostrophes and hyphens. Interleave zero between characters and at both ends.
+The [Rust character driver](../../crates/nxrt-engine/src/application/synthesis.rs)
+uses the [declared vocabulary and port bindings](workflows/mms/inference_metadata.json).
+It normalizes ASCII letters to lower
+case, treats sentence punctuation and whitespace as boundaries and keeps
+apostrophes and hyphens. It interleaves zero between characters and at both ends.
 The character k itself has ID zero, so every position, even a zero, gets
 attention mask one. Feed two Int64 tensors of shape [1, sequence] named
 `input_ids` and `attention_mask`. Request only the Float32 `waveform` output.

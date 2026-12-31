@@ -11,6 +11,15 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+data class SpeechCapability(
+    val sampleRate: Int,
+    val windowSamples: Int,
+    val overlapSamples: Int,
+    val languages: List<String>,
+    val modes: List<String>,
+    val defaultMode: String
+)
+
 data class SpeechOptions(
     val sampleRate: Int,
     val maxWindowSamples: Int,
@@ -18,6 +27,7 @@ data class SpeechOptions(
     val language: String? = null,
     val mode: String? = null,
     val timing: Boolean = false,
+    val resample: Boolean = false,
     val queueItems: Int = 2,
     val inputBytes: Int = 1024 * 1024,
     val outputBytes: Int = 1024 * 1024
@@ -36,19 +46,31 @@ data class CaptionWindow(
     data class Unit(val text: String, val start: Long, val endExclusive: Long)
 }
 
+data class SpeechMetrics(
+    val input: Queue,
+    val output: Queue,
+    val firstPublicationNs: Long?,
+    val cancellationToOutcomeNs: Long?
+) {
+    data class Queue(val peakItems: Long, val peakBytes: Long, val accepted: Long, val blockedAttempts: Long)
+}
+
 /** Collect on the model's owning worker. Each collection opens a fresh run.
  * Source samples must be contiguous normalized mono PCM. Transcripts include
  * the whole context, which can overlap the preceding window.
  */
 class SpeechModel internal constructor(private val live: () -> Long) {
-    fun captions(source: Flow<FloatArray>, options: SpeechOptions): Flow<CaptionWindow> = flow {
+    fun captions(
+        source: Flow<FloatArray>, options: SpeechOptions,
+        onMetrics: ((SpeechMetrics) -> Unit)? = null
+    ): Flow<CaptionWindow> = flow {
         val run = with(options) {
             require(origin >= 0 && sampleRate > 0 && maxWindowSamples > 0 &&
                 queueItems > 0 && inputBytes > 0 && outputBytes > 0) {
                 "Choose a nonnegative origin and positive sample rate and speech limits."
             }
             SpeechNative.start(live(), origin, sampleRate, language?.utf8("Language"), mode?.utf8("Mode"),
-                timing, maxWindowSamples, queueItems, inputBytes, outputBytes)
+                timing, resample, maxWindowSamples, queueItems, inputBytes, outputBytes)
         }
         try {
             coroutineScope {
@@ -84,7 +106,16 @@ class SpeechModel internal constructor(private val live: () -> Long) {
                 }
             }
         } finally {
-            withContext(NonCancellable + Dispatchers.IO) { SpeechNative.close(run) }
+            // Keep the return to the collector non-cancellable too. A dispatcher
+            // change back to a cancelled Job would discard the settled snapshot.
+            withContext(NonCancellable) {
+                val m = withContext(Dispatchers.IO) { SpeechNative.close(run, onMetrics != null) }
+                if (m != null) onMetrics?.invoke(SpeechMetrics(
+                    SpeechMetrics.Queue(m[0], m[1], m[2], m[3]),
+                    SpeechMetrics.Queue(m[4], m[5], m[6], m[7]),
+                    m[8].takeIf { it >= 0 }, m[9].takeIf { it >= 0 }
+                ))
+            }
         }
     }
 
@@ -112,7 +143,7 @@ class SpeechModel internal constructor(private val live: () -> Long) {
 internal object SpeechNative {
     external fun prepare(model: Long)
     external fun start(model: Long, origin: Long, rate: Int, language: ByteArray?, mode: ByteArray?,
-        timing: Boolean, samples: Int, items: Int, inputBytes: Int, outputBytes: Int): Long
+        timing: Boolean, resample: Boolean, samples: Int, items: Int, inputBytes: Int, outputBytes: Int): Long
     external fun send(run: Long, position: Long, samples: FloatArray): Boolean
     external fun finish(run: Long)
     external fun cancel(run: Long)
@@ -120,5 +151,5 @@ internal object SpeechNative {
     external fun info(caption: Long): LongArray
     external fun text(caption: Long, index: Int, range: LongArray?): ByteArray
     external fun release(caption: Long)
-    external fun close(run: Long)
+    external fun close(run: Long, collect: Boolean): LongArray?
 }

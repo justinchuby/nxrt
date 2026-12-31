@@ -71,7 +71,7 @@ private func withBindings<Value, Binding, Result>(
   }
 }
 
-private func withTensors<T>(_ tensors: [String: Tensor], _ body: ([NxrtTensorInput]) throws -> T) throws -> T {
+package func withTensors<T>(_ tensors: [String: Tensor], _ body: ([NxrtTensorInput]) throws -> T) throws -> T {
   var owned: [OpaquePointer] = []
   defer { for value in owned { nxrt_release_value(value) } }
   return try withBindings(tensors, make: { name, tensor in

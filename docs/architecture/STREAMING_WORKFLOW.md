@@ -9,6 +9,10 @@ has independent input and output credit. Take an epoch before trying an operatio
 and wait on that epoch only after observing pending work or backpressure.
 Drop a lease to return its credit. Finish the sender to drain. Dropping an
 unfinished sender or the reader requests cancellation.
+`Control::metrics` takes a consistent snapshot of both queues, first
+publication and accepted cancellation to owner resolution. Item and byte
+peaks include outstanding leases. Blocked attempts count retries.
+They do not measure capture overruns or total process memory.
 
 [Paired speech](../../crates/nxrt-engine/src/transcription/paired/window.rs)
 offers windowed recognition through `SpeechModel::stream`. Supply contiguous
@@ -19,12 +23,65 @@ and `drive` with independent source and reader tasks. Each full window
 runs before EOF. Finish flushes new samples once and rejects a tail shorter
 than two feature frames including context. An empty source emits no windows.
 
+The speech contract binds one acoustic epoch per clip. With opaque state,
+declare the immutable group, append group and mask port. With
+[explicit tensor feedback](../../mobile/catalog/workflows/nanoFeatures/paired.json),
+declare `epoch.feedback` as a map from logical input/output key to zero-based
+history axis. That axis starts empty. The other dimensions must be fixed and
+agree on both sides. The encoder supplies `last_hidden_state` to the decoder
+as `encoder_hidden_states`. Each cursor owns its own feedback. A turn reads
+the final logits row whether the graph returns one row or all input positions.
+Closing the cursor releases its history without consuming the encoded clip.
+
 Each transcript and its optional aligned units describe the **whole context**.
 Display these as separate window results. Concatenating them would repeat
 overlapping speech. Only `coverage` advances the source clock. The terminal
 `published_end` records the last accepted result and does not permit replay.
-This API leaves continuous resampling and reconciliation of overlapping text
-for a higher-level caption driver.
+Set `resample` to accept a different source rate. Both rates must be
+8–192 kHz with at most 16:1 downsampling. The streaming sinc filter retains
+fractional phase across packets and clips overshoot to normalized PCM.
+The window budget counts frontend samples. Context, coverage and aligned
+units use the original source clock. Ranges round to the nearest source
+position, with the final end pinned to the exact number of submitted samples.
+Reconciliation of overlapping text remains a separate caption policy.
+
+The [publication receiver](../../crates/nxrt-engine/src/pipeline/output/receiver.rs)
+keeps committed host tensors separate from a live preview. Create one per
+session using its declared workflow and a stream, chunk and byte budget.
+Call `begin` with the admitted transaction and baseline, then `receive` in
+authored order through the engine resolution. Finalize closes a stream.
+Only commit replaces the durable view. Abort validates the original cursors
+and discards the preview. Read events once on commit for irreversible sinks.
+
+For end-only input delivery, `TensorModel::upload` reserves one fixed-size
+host tensor under a caller byte limit. Bind the other inputs and outputs
+before opening the source. Push contiguous vectors in row-major order with
+zero-based element offsets. Rejection leaves the prefix unchanged. Dropping
+the upload cancels it. Only a complete `finish` runs the graph. Symbolic
+ports require a complete tensor or a driver that knows how to frame them.
+This transfer policy has no clock, overlap, partial inference or padding.
+
+For a fresh finite tensor invocation, `TensorModel::run_published` returns
+aggregate results, the ordered journal and a reduced view. The journal
+charges every emitted record (including replacements and automatic finalize)
+and cumulative logical host tensor bytes. Transaction resolution has its own
+slot. The same limits apply separately to the reduced view. Both must fit
+before the engine commits. Neither budget covers model workspace, backing
+allocations of tensor views or the aggregate results. Each append preserves
+a chunk. Respect the declared tensor axis when folding them.
+
+For workflows with events or revisions, select `nxrt.publications` v1 and
+call `Selection::prepare_publications`. The managed journal accepts workflows
+with no external effects. It buffers provisional revisions until the
+transaction commits and preserves their typed resolution. Direct managed
+calls still require `commit_only`. The [mobile consumers](../../mobile/README.md#read-one-committed-journal)
+copy the finite batch from an owner-thread C cursor. Each payload is owned
+independently. An empty journal is a valid result. This path does not deliver
+live previews or synthesize a fold for revision streams.
+
+To consume an already committed journal, pass it whole to `deliver_committed`.
+This bounds only the receiver projection. A failed delivery cannot undo
+the commit and must not trigger another invocation.
 
 ## Start with a microphone
 

@@ -10,14 +10,27 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
                           val status: String, val field: String?, val reason: String?)
 
-    val descriptors: List<Descriptor> = JSONArray(descriptorJson).let { entries ->
-        List(entries.length()) { index ->
+    val descriptors: List<Descriptor>
+    /** Declaration only. Prepare to verify weights and memory. */
+    val speech: SpeechCapability?
+
+    init {
+        val entries = JSONArray(descriptorJson)
+        descriptors = List(entries.length()) { index ->
             val d = entries.getJSONObject(index)
             val availability = d.getJSONObject("availability")
             Descriptor(if (d.isNull("entry")) null else d.getString("entry"),
                 d.getString("contract"), d.getInt("version"), availability.getString("status"),
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null)
+        }
+        speech = descriptors.indexOfFirst {
+            it.contract == "pkg.nxrt.speech.encoder_decoder" && it.version == 1 && it.status == "needs_preparation"
+        }.takeIf { it >= 0 }?.let { index ->
+            val io = entries.getJSONObject(index).getJSONObject("availability").getJSONObject("io")
+            fun names(key: String) = io.getJSONArray(key).let { a -> List(a.length()) { a.getString(it) } }
+            SpeechCapability(io.getInt("sample_rate"), io.getInt("window_samples"), io.getInt("overlap_samples"),
+                names("languages"), names("modes"), io.getString("default_mode"))
         }
     }
 
@@ -46,8 +59,20 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return SpeechModel(::live)
     }
 
-    fun prepareTensors(entry: String? = null): TensorModel {
-        ModelNative.prepare(live(), entry?.utf8("Workflow entry"))
+    fun preparePublications(entry: String? = null): PublicationModel {
+        ModelNative.prepare(live(), entry?.utf8("Workflow entry"), "nxrt.publications".utf8("Contract"), 1)
+        return PublicationModel(::live)
+    }
+
+    fun prepareSynthesis() = Synthesizer(prepareTensors(contract = "pkg.nxrt.synthesis.characters"))
+
+    fun prepareForeground() = ForegroundModel(prepareTensors(contract = "pkg.nxrt.foreground"))
+
+    fun prepareClassifier() = ClassificationModel(prepareTensors(contract = "pkg.nxrt.classification"))
+
+    fun prepareTensors(entry: String? = null, contract: String = "nxrt.tensor", version: Int = 1): TensorModel {
+        require(version > 0 && contract.isNotEmpty()) { "Provide a contract ID and positive version." }
+        ModelNative.prepare(live(), entry?.utf8("Workflow entry"), contract.utf8("Contract"), version)
         return TensorModel(::live)
     }
 
@@ -73,7 +98,83 @@ class TensorModel internal constructor(private val live: () -> Long) {
 private object ModelNative {
     external fun inspect(path: ByteArray, limit: Long, host: Long): Long
     external fun descriptors(handle: Long): ByteArray
-    external fun prepare(handle: Long, entry: ByteArray?)
+    external fun prepare(handle: Long, entry: ByteArray?, contract: ByteArray, version: Int)
     external fun run(handle: Long, names: Array<ByteArray>, values: Array<Tensor>, outputs: Array<ByteArray>): Array<Tensor>
+    external fun publish(handle: Long, names: Array<ByteArray>, values: Array<Tensor>, items: Int, bytes: Int): Long
+    external fun next(journal: Long, header: LongArray): Array<Any?>?
+    external fun releaseJournal(journal: Long)
     external fun close(handle: Long)
+}
+
+/** Class indices in descending score order with aligned probabilities. */
+class Classification internal constructor(val indices: LongArray, val probabilities: FloatArray)
+
+class ClassificationModel internal constructor(private val tensors: TensorModel) {
+    fun classify(input: Tensor): Classification {
+        val result = tensors.run(mapOf("input" to input), listOf("indices", "probabilities"))
+        val indices = result.getValue("indices").toLongArray()
+        val probabilities = result.getValue("probabilities").toFloatArray()
+        check(indices.isNotEmpty() && indices.size == probabilities.size) {
+            "Incomplete classification ranking. Check the native SDK version."
+        }
+        return Classification(indices, probabilities)
+    }
+}
+
+/** Maps an RGB8 canvas to one aligned plane of foreground probabilities. */
+class ForegroundModel internal constructor(private val tensors: TensorModel) {
+    fun segment(rgb: Tensor) = tensors.run(mapOf("rgb" to rgb), listOf("mask")).getValue("mask")
+}
+
+/** One complete mono float32 prediction at its source sample rate. */
+class Waveform internal constructor(val samples: Tensor, val sampleRate: Int)
+
+class Synthesizer internal constructor(private val tensors: TensorModel) {
+    fun synthesize(text: String): Waveform {
+        val bytes = text.encodeToByteArray(throwOnInvalidSequence = true)
+        val input = Tensor(2, longArrayOf(bytes.size.toLong()), bytes)
+        val result = tensors.run(mapOf("text" to input), listOf("samples", "sample_rate"))
+        val rate = result.getValue("sample_rate").toLongArray().single()
+        check(rate in 1..Int.MAX_VALUE.toLong()) { "Unsupported waveform sample rate." }
+        return Waveform(result.getValue("samples"), rate.toInt())
+    }
+}
+
+/** Original envelope inside a committed journal. Zero denotes an inapplicable counter. */
+class Publication internal constructor(header: LongArray, row: Array<Any?>) {
+    enum class Kind { MATERIALIZED, EVENT, REVISION, COMMIT }
+    enum class Operation { NONE, APPEND, REPLACE, RETRACT, FINALIZE }
+
+    val kind = Kind.entries[header[0].toInt() - 1]
+    val operation = Operation.entries[header[1].toInt()]
+    val provisional = header[2] != 0L
+    val sequence = header[3].toULong()
+    val revision = header[4].toULong()
+    val lineage = header[5].toULong()
+    val base = header[6].toULong()
+    val transaction = header[7].toULong()
+    val baseline = header[8].toULong()
+    val output = (row[0] as ByteArray).decodeToString(throwOnInvalidSequence = true)
+    val stream = (row[1] as ByteArray).decodeToString(throwOnInvalidSequence = true)
+    val payload = row[2] as Tensor?
+}
+
+/** Finite, committed records. Copy on the model worker before crossing coroutine boundaries. */
+class PublicationModel internal constructor(private val live: () -> Long) {
+    fun run(inputs: Map<String, Tensor>, maxItems: Int, maxBytes: Int): List<Publication> {
+        require(maxItems > 0 && maxBytes > 0) { "Use positive publication item and byte limits." }
+        val pairs = inputs.toList()
+        val journal = ModelNative.publish(live(), Array(pairs.size) { pairs[it].first.utf8("Input name") },
+            Array(pairs.size) { pairs[it].second }, maxItems, maxBytes)
+        try {
+            val header = LongArray(9)
+            val records = mutableListOf<Publication>()
+            while (true) {
+                val row = ModelNative.next(journal, header) ?: return records
+                records.add(Publication(header, row))
+            }
+        } finally {
+            ModelNative.releaseJournal(journal)
+        }
+    }
 }

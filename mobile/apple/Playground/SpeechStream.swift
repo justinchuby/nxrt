@@ -125,29 +125,30 @@ enum SpeechStream {
 
   static func input(_ sample: [Float]?, ready: Ready, capacity: Int = 64,
                     consume: (Blocks, Int) async throws -> Void) async throws {
-    let (blocks, writer) = Blocks.makeStream(bufferingPolicy: .bufferingOldest(capacity))
-    defer { writer.finish() }
     if let pcm = sample {
-      await ready { writer.finish() }
-      let playback = Task {
-        for start in stride(from: 0, to: pcm.count, by: 1600) {
-          let end = min(start + 1600, pcm.count)
-          try await Task.sleep(for: .milliseconds((end - start) / 16))
-          switch writer.yield(Array(pcm[start..<end])) {
-          case .terminated: return
-          case .dropped:
-            writer.finish(throwing: LabError("Sample backlog exceeded. Close other tasks and retry."))
-            return
-          default: break
-          }
+      // A file can pause between reads. Use absolute deadlines so a slow
+      // prediction skips the delay without dropping any source samples.
+      let cursor = OSAllocatedUnfairLock<Int?>(initialState: 0)
+      await ready { cursor.withLock { $0 = nil } }
+      let origin = ContinuousClock.now
+      let playback = Blocks(unfolding: {
+        try Task.checkCancellation()
+        guard let start = cursor.withLock({ $0 }), start < pcm.count else { return nil }
+        let end = min(start + 1600, pcm.count)
+        try await Task.sleep(until: origin + .milliseconds(end / 16), clock: .continuous)
+        let accepted = cursor.withLock { position in
+          guard position == start else { return false }
+          position = end
+          return true
         }
-        writer.finish()
-      }
-      defer { playback.cancel() }
-      try await consume(blocks, 16_000)
+        return accepted ? Array(pcm[start..<end]) : nil
+      })
+      try await consume(playback, 16_000)
       return
     }
 
+    let (blocks, writer) = Blocks.makeStream(bufferingPolicy: .bufferingOldest(capacity))
+    defer { writer.finish() }
     try Task.checkCancellation()
     try PlaygroundAudio.acquire()
     defer { PlaygroundAudio.release() }

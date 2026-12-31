@@ -3,17 +3,203 @@ import CryptoKit
 import NXRT
 import NXRTHub
 import NXRTGenAI
+import PlaygroundKit
 import NXRTModelSource
 @testable import Playground
 import XCTest
 
 final class DownloadTests: XCTestCase {
+  #if targetEnvironment(simulator)
+  @MainActor
+  func testCatalogCaptions() async throws {
+    for _ in 0..<2 { try await checkCatalogCaptions() }
+  }
+
+  @MainActor
+  private func checkCatalogCaptions() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("q4")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the six verified caption assets.")
+    func pins(_ name: String) throws -> HubSelection {
+      try HubSelection(descriptor: Data(contentsOf: Speech.resource(name)), maxBytes: Downloads.ceiling)
+    }
+    let samples = URL.cachesDirectory.appendingPathComponent("nxrt-caption-samples")
+    for pin in try pins("starling.json").files.dropFirst(4) { _ = try pin.open(in: samples) }
+    var lines = ""
+    var text = ""
+    func rssBytes() -> String { ProcessMemory.read().residentBytes.map(String.init) ?? "unknown" }
+    let before = rssBytes()
+    var start: ContinuousClock.Instant?
+    var firstDraft: Duration?
+    var firstFinal: Duration?
+    var residentBytes: [UInt64?] = []
+    var drafts = 0
+    var finals = 0
+    try await Cohere.run(pins("cohere.json"), root: root, admission: HostAdmission(limit: 1),
+                         sample: true, timeline: { lines = $0 }, ready: { _ in start = .now }) { value, metric in
+      let elapsed = start?.duration(to: .now)
+      if metric.hasPrefix("Draft") {
+        drafts += 1
+        if firstDraft == nil && !value.isEmpty { firstDraft = elapsed }
+      }
+      if metric.hasPrefix("Final") {
+        if firstFinal == nil && !value.isEmpty { firstFinal = elapsed }
+        residentBytes.append(ProcessMemory.read().residentBytes)
+        finals += 1
+        text = value
+      }
+    }
+    func digest(_ value: String) -> String {
+      SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    let after = rssBytes()
+    let draft = try XCTUnwrap(firstDraft)
+    let final = try XCTUnwrap(firstFinal)
+    XCTAssertLessThan(draft, final)
+    let rss = residentBytes.map { $0.map(String.init) ?? "unknown" }.joined(separator: ",")
+    print("NXRT captions readyToDraftMs=\(draft / .milliseconds(1)) readyToFinalMs=\(final / .milliseconds(1)) beforeLoadRSSBytes=\(before) finalRSSBytes=\(rss) afterCloseRSSBytes=\(after)")
+    XCTAssertEqual(drafts, 7)
+    XCTAssertEqual(finals, 3)
+    // Full UTF-8 transcript and timeline from the pinned three-language run.
+    XCTAssertEqual(digest(text), "36bd8ff29312b18c68b6f1502d5b65be8f2ab4fad0032b8b05eb59927341465b")
+    XCTAssertEqual(digest(lines), "bb8efd3a4750c8c289acf9139747693537b3b472c2bd1b2fe6cf72f54444b0f0")
+    for word in ["研究", "lamps", "看板"] { XCTAssertTrue(text.contains(word), text) }
+    XCTAssertTrue(lines.contains("00:") && lines.contains("lamps"), lines)
+  }
+
+  @MainActor
+  func testCatalogTensors() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("catalog")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage verified catalog graphs in the simulator cache.")
+    let host = try HostAdmission(limit: 1)
+    func run(_ name: String, _ inputs: [String: Tensor], _ key: String, execution: Stage.Execution = .tensors) async throws -> Tensor {
+      let graph = root.appendingPathComponent(name + ".onnx")
+      let stage = try await Stage.load(name, graph, admission: host, execution: execution)
+      do {
+        let results = try await stage.run(inputs, outputs: [key])
+        await stage.close()
+        let value = try XCTUnwrap(results[key])
+        XCTAssertTrue(try value.floats().allSatisfy(\.isFinite), name)
+        return value
+      } catch {
+        await stage.close()
+        throw error
+      }
+    }
+    func zeros(_ shape: [Int64]) -> Tensor {
+      Tensor([Float](repeating: 0, count: Int(shape.reduce(1, *))), shape: shape)
+    }
+    func compare(_ name: String, _ input: Tensor, _ scores: Tensor) async throws {
+      let graph = root.appendingPathComponent(name + ".onnx")
+      let ranking = try await Stage.withModel(name, graph, admission: host) { model in
+        let classifier = try await model.prepareClassifier()
+        return try await classifier.classify(input)
+      }
+      let logits = try scores.floats()
+      XCTAssertEqual(ranking.indices.count, logits.count)
+      XCTAssertEqual(ranking.indices.first, logits.indices.max(by: { logits[$0] < logits[$1] }).map { Int64($0) })
+      XCTAssertEqual(ranking.probabilities.reduce(0, +), 1, accuracy: 0.00001)
+      let result = try await Stage.withModel(name, graph, admission: host) { model in
+        let dynamic = try await model.prepareTensors(contract: "pkg.nxrt.classification")
+        return try await dynamic.run(["input": input], outputs: ["probabilities", "indices"])
+      }
+      XCTAssertEqual(try result["indices"]?.int64s(), ranking.indices)
+      XCTAssertEqual(try result["probabilities"]?.floats(), ranking.probabilities)
+    }
+    let pixels = zeros([1, 1, 28, 28])
+    let digit = try await run("mnist", ["image": pixels], "scores")
+    try await compare("mnist", pixels, digit)
+    XCTAssertEqual(digit.shape, [1, 10])
+    let photo = try await Photo.load(nil)
+    let input = try await photo.normalized(admission: host)
+    let scores = try await run("mobilenet", ["input": input], "output")
+    XCTAssertEqual(try scores.floats().count, 1000)
+    try await compare("mobilenet", input, scores)
+    let recipe = try Speech.resource("workflows").appendingPathComponent("u2netp/input.onnx.textproto")
+    let front = try await Session.load(recipe)
+    var color = Data(count: 320 * 320 * 3)
+    color[0] = 30
+    color[1] = 60
+    color[2] = 120
+    let rgb = Tensor(dataType: 2, shape: [1, 320, 320, 3], bytes: color)
+    let normalized = try await front.run(["rgb": rgb], outputs: ["input"])
+    await front.close()
+    let planes = try XCTUnwrap(normalized["input"]).floats()
+    XCTAssertEqual(planes[0], (0.25 - 0.485) / 0.229, accuracy: 0.00001)
+    XCTAssertEqual(planes[320 * 320], (0.5 - 0.456) / 0.224, accuracy: 0.00001)
+    XCTAssertEqual(planes[2 * 320 * 320], (1 - 0.406) / 0.225, accuracy: 0.00001)
+    let graph = root.appendingPathComponent("u2netp.onnx")
+    let black = Tensor(dataType: 2, shape: [1, 320, 320, 3], bytes: Data(count: 320 * 320 * 3))
+    let mask = try await Stage.withModel("u2netp", graph, admission: host) { model in
+      let foreground = try await model.prepareForeground()
+      return try await foreground.segment(black)
+    }
+    let dynamic = try await Stage.withModel("u2netp", graph, admission: host) { model in
+      let tensors = try await model.prepareTensors(contract: "pkg.nxrt.foreground")
+      return try await tensors.run(["rgb": black], outputs: ["mask"])
+    }
+    XCTAssertEqual(mask.bytes, dynamic["mask"]?.bytes)
+    XCTAssertEqual(mask.shape, [1, 1, 320, 320])
+    XCTAssertTrue(try mask.floats().allSatisfy { (0...1).contains($0) })
+    let pattern = try await run("kolam", ["noise": zeros([1, 100])], "picture")
+    XCTAssertEqual(pattern.shape, [1, 64, 64])
+    func ids(_ values: [Int64]) throws -> Tensor {
+      try Tensor(int64: values, shape: [1, Int64(values.count)])
+    }
+    let text = try ["input_ids": ids([1, 2, 3]), "attention_mask": ids([1, 1, 1])]
+    var pair = text
+    pair["token_type_ids"] = try ids([0, 0, 1])
+    let logits = try await run("mnli", pair, "logits")
+    XCTAssertEqual(logits.shape, [1, 3])
+    let voice = root.appendingPathComponent("mms.onnx")
+    let vocabulary = root.appendingPathComponent("vocab.json")
+    let waveform = try await Stage.withModel("mms", voice, admission: host, sidecar: (vocabulary, "vocab.json")) { model in
+      let synthesizer = try await model.prepareSynthesis()
+      return try await synthesizer.synthesize("HelLo, world!")
+    }
+    XCTAssertEqual(waveform.sampleRate, 16000)
+    XCTAssertFalse(try SpeechClip(waveform.samples, rate: waveform.sampleRate).samples.isEmpty)
+  }
+
+  @MainActor
+  func testPackageSpeech() async throws {
+    let path = URL.cachesDirectory.appendingPathComponent("speech.nxrtpackage")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: path.path), "Stage the speech fixture in the simulator app cache.")
+    let limit = 1024 * 1024 * 1024
+    let host = try HostAdmission(limit: 1)
+    let inspected = try await Model.inspect(path, maxLoadBytes: limit, admission: host)
+    let capability = inspected.speech
+    await inspected.close()
+    XCTAssertEqual(capability?.sampleRate, 16000)
+    let text = try await PackageSpeech.transcribe(path, audio: Speech.resource("brother.wav"), admission: host, limit: limit)
+    XCTAssertTrue(text.localizedCaseInsensitiveContains("brother"), text)
+  }
+  #endif
+
   @MainActor
   func testBundledWorkflow() async throws {
     let photo = try await Photo.load(nil)
     let input = try await photo.normalized(admission: HostAdmission(limit: 1))
     XCTAssertEqual(input.shape, [1, 3, 224, 224])
     XCTAssertTrue(try input.floats().allSatisfy(\.isFinite))
+
+    let stage = try await Photo.normalizer(HostAdmission(limit: 1))
+    do {
+      let plane = 224 * 224
+      for level: UInt8 in [0, 255] {
+        let rgb = Tensor(dataType: 2, shape: [1, 224, 224, 3], bytes: Data(repeating: level, count: plane * 3))
+        let results = try await stage.run(["rgb": rgb], outputs: ["input"])
+        let pixels = try XCTUnwrap(results["input"]).floats()
+        for channel in 0..<3 {
+          let mean: Float = [0.485, 0.456, 0.406][channel]
+          let scale: Float = [0.229, 0.224, 0.225][channel]
+          XCTAssertEqual(pixels[channel * plane], (Float(level) / 255 - mean) / scale, accuracy: 1e-5)
+        }
+      }
+    } catch {
+      await stage.close()
+      throw error
+    }
+    await stage.close()
   }
 
   @MainActor

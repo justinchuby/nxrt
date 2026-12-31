@@ -1,0 +1,109 @@
+{
+  "schema_version": "v2",
+  "pipeline": {
+    "workflow": {
+      "publication_mode": "commit_only",
+      "inputs": {
+        "signal": {
+          "source": {
+            "kind": "application",
+            "name": "pixels"
+          },
+          "role": {
+            "kind": "opaque"
+          },
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              1,
+              4
+            ]
+          }
+        }
+      },
+      "outputs": {
+        "scores": {
+          "role": "tensor",
+          "stage": "pre_adapter",
+          "family": {
+            "kind": "materialized"
+          },
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              1,
+              4
+            ]
+          }
+        },
+        "pulse": {
+          "role": "event",
+          "stage": "pre_adapter",
+          "family": {
+            "kind": "events"
+          },
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              1,
+              4
+            ]
+          }
+        },
+        "draft": {
+          "role": "tensor",
+          "stage": "pre_adapter",
+          "family": {
+            "kind": "revisions",
+            "version": "1"
+          },
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              1,
+              4
+            ]
+          }
+        }
+      },
+      "components": {
+        "activation": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "model.onnx.textproto"
+          }
+        }
+      },
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "activation",
+          "inputs": {
+            "X": "signal"
+          },
+          "outputs": {
+            "Y": "result"
+          }
+        },
+        {
+          "kind": "emit",
+          "output": "scores",
+          "value": "result",
+          "mode": "replace"
+        },
+        {
+          "kind": "emit",
+          "output": "pulse",
+          "value": "result",
+          "mode": "event"
+        },
+        {
+          "kind": "emit",
+          "output": "draft",
+          "value": "result",
+          "mode": "append"
+        }
+      ]
+    }
+  }
+}

@@ -1,5 +1,8 @@
 //! Model-independent discovery. A finite tensor interface does not prove
 //! incremental input, even for recurrent graphs or symbolic time axes.
+use super::classification::{self, ClassificationInterface, Classifier};
+use super::foreground::{self, ForegroundInterface, ForegroundModel};
+use super::synthesis::{self, SynthesisInterface, Synthesizer};
 use super::{ApplicationIo, ApplicationSession, EngineConfig, PreparedWorkflowPackage, interface};
 use crate::transcription::paired::{SpeechContract, SpeechModel};
 use anyhow::{Context, Result, bail, ensure};
@@ -12,7 +15,16 @@ use serde::Serialize;
 #[serde(untagged)]
 pub enum Interface {
     Application(ApplicationIo),
+    Publications {
+        #[serde(flatten)]
+        ports: ApplicationIo,
+        families: std::collections::BTreeMap<String, WorkflowOutputFamily>,
+        delivery: &'static str,
+    },
     Speech(SpeechInterface),
+    Classification(ClassificationInterface),
+    Foreground(ForegroundInterface),
+    Synthesis(SynthesisInterface),
 }
 
 #[derive(Debug, Serialize)]
@@ -84,15 +96,14 @@ impl InspectedModel {
                 .as_ref()
                 .filter(|_| entry.is_none())
                 .and_then(|p| p.application.as_ref());
-            let availability = if let Some((key, _)) = workflow
+            let publications = workflow
                 .outputs
-                .iter()
-                .find(|(_, o)| !matches!(o.family, WorkflowOutputFamily::Materialized))
-            {
+                .values()
+                .any(|o| !matches!(o.family, WorkflowOutputFamily::Materialized));
+            let availability = if publications && program.is_some() {
                 Availability::Unavailable {
-                    field: format!("outputs.{key}.family"),
-                    reason: "a finite call needs materialized outputs, select a publication driver"
-                        .into(),
+                    field: "preprocessing.application".into(),
+                    reason: "publication delivery requires direct tensor inputs, select an entry without an application transform".into(),
                 }
             } else if let Some((group, slot)) =
                 workflow.slot_groups.iter().find_map(|(group, g)| {
@@ -110,6 +121,17 @@ impl InspectedModel {
                 }
             } else {
                 match interface(workflow, program) {
+                    Ok(ports) if publications => Availability::NeedsPreparation {
+                        io: Interface::Publications {
+                            ports,
+                            families: workflow
+                                .outputs
+                                .iter()
+                                .map(|(name, o)| (name.clone(), o.family.clone()))
+                                .collect(),
+                            delivery: "committed_journal",
+                        },
+                    },
                     Ok(io) => Availability::NeedsPreparation {
                         io: Interface::Application(io),
                     },
@@ -121,13 +143,54 @@ impl InspectedModel {
             };
             descriptors.push(Descriptor {
                 entry: entry.cloned(),
-                contract: if program.is_some() {
+                contract: if publications {
+                    "nxrt.publications"
+                } else if program.is_some() {
                     "nxrt.application"
                 } else {
                     "nxrt.tensor"
                 },
                 version: 1,
                 availability,
+            });
+        }
+        type Project = fn(&nxrt_metadata::InferenceMetadata, &ApplicationIo) -> Result<Interface>;
+        let drivers: &[(&str, Project)] = &[
+            (classification::ID, |m, io| {
+                ClassificationInterface::read(m, io).map(Interface::Classification)
+            }),
+            (synthesis::ID, |m, io| {
+                SynthesisInterface::read(m, io).map(Interface::Synthesis)
+            }),
+            (foreground::ID, |m, io| {
+                ForegroundInterface::read(m, io).map(Interface::Foreground)
+            }),
+        ];
+        for &(id, bind) in drivers {
+            if !metadata.extensions.contains_key(id) {
+                continue;
+            }
+            let root = &descriptors[0];
+            let result = match &root.availability {
+                Availability::NeedsPreparation {
+                    io: Interface::Application(io),
+                } if root.contract == "nxrt.tensor" => bind(metadata, io),
+                Availability::Unavailable { reason, .. } => {
+                    Err(anyhow::anyhow!("root tensor program unavailable: {reason}"))
+                }
+                _ => Err(anyhow::anyhow!("{id} v1 requires a root tensor workflow")),
+            };
+            descriptors.push(Descriptor {
+                entry: None,
+                contract: id,
+                version: 1,
+                availability: match result {
+                    Ok(io) => Availability::NeedsPreparation { io },
+                    Err(error) => Availability::Unavailable {
+                        field: format!("extensions.{id}"),
+                        reason: format!("{error:#}"),
+                    },
+                },
             });
         }
         if metadata.extensions.contains_key(paired::ID) {
@@ -224,7 +287,89 @@ impl InspectedModel {
     }
 }
 
+/// A dynamically selected finite tensor interface. It uses the same
+/// prepared drivers as the corresponding typed APIs.
+pub enum FiniteModel {
+    Tensors(TensorModel),
+    Classification(Classifier),
+    Foreground(ForegroundModel),
+    Synthesis(Synthesizer),
+}
+impl FiniteModel {
+    pub fn run(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<nxrt_session::Tensor>> {
+        match self {
+            Self::Tensors(model) => model.run(inputs, outputs),
+            Self::Classification(model) => model.run(inputs, outputs),
+            Self::Foreground(model) => model.run(inputs, outputs),
+            Self::Synthesis(model) => model.run(inputs, outputs),
+        }
+    }
+}
+
 impl Selection {
+    pub fn prepare_finite(self) -> Result<FiniteModel> {
+        match self.descriptor().contract {
+            "nxrt.tensor" => self.prepare_tensors().map(FiniteModel::Tensors),
+            classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
+            foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
+            synthesis::ID => self.prepare_synthesis().map(FiniteModel::Synthesis),
+            id => bail!("contract {id} needs a different driver, select a finite tensor contract"),
+        }
+    }
+
+    pub fn prepare_synthesis(mut self) -> Result<Synthesizer> {
+        let Availability::NeedsPreparation {
+            io: Interface::Synthesis(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select character synthesis before preparing speech output")
+        };
+        let package = &self.model.package;
+        let text = package.text_artifact(&io.vocabulary, "synthesis vocabulary")?;
+        let table: std::collections::BTreeMap<char, i64> = serde_json::from_str(&text)
+            .context("expected a JSON map of characters to token IDs")?;
+        ensure!(
+            io.alphabet
+                .chars()
+                .chain((!io.separators.is_empty()).then_some(' '))
+                .all(|c| table.get(&c).is_some_and(|&id| id >= 0)),
+            "incomplete synthesis vocabulary, supply nonnegative IDs for the alphabet and separator space"
+        );
+        let model = if io.private_nodes {
+            // The directory interpreter owns node-local state such as random operators.
+            // Recheck the installed document before graph loading and the admitted
+            // metadata before exposing this prepared executor.
+            let root = package.checked_directory()?;
+            let engine = crate::Engine::from_dir(root, self.model.config)?;
+            ensure!(
+                serde_json::to_value(engine.metadata())?
+                    == serde_json::to_value(package.metadata())?,
+                "synthesis metadata changed during preparation, inspect the installation again"
+            );
+            TensorModel(ApplicationSession::bind(engine, None)?)
+        } else {
+            self.model.prepare_tensors(None)?
+        };
+        Ok(Synthesizer { model, io, table })
+    }
+
+    pub fn prepare_foreground(mut self) -> Result<ForegroundModel> {
+        let Availability::NeedsPreparation {
+            io: Interface::Foreground(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select the foreground interface before preparing a segmentation model")
+        };
+        Ok(ForegroundModel {
+            model: self.model.prepare_tensors(None)?,
+            io,
+        })
+    }
+
     pub fn descriptor(&self) -> &Descriptor {
         &self.model.descriptors[self.index]
     }
@@ -245,6 +390,27 @@ impl Selection {
         contract.bind(self.model.package, options)
     }
 
+    pub fn prepare_tensors(self) -> Result<TensorModel> {
+        ensure!(
+            self.descriptor().contract == "nxrt.tensor",
+            "select the finite tensor interface"
+        );
+        Ok(TensorModel(self.prepare_application()?))
+    }
+
+    pub fn prepare_classifier(mut self) -> Result<Classifier> {
+        let Availability::NeedsPreparation {
+            io: Interface::Classification(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select the classification interface before preparing a classifier")
+        };
+        Ok(Classifier {
+            model: self.model.prepare_tensors(None)?,
+            io,
+        })
+    }
+
     pub fn prepare_application(self) -> Result<ApplicationSession> {
         ensure!(
             matches!(
@@ -254,6 +420,29 @@ impl Selection {
                 }
             ),
             "select a finite application or use prepare_speech for paired audio"
+        );
+        self.bind_application()
+    }
+
+    pub fn prepare_publications(self) -> Result<PublicationModel> {
+        ensure!(
+            matches!(
+                self.descriptor().availability,
+                Availability::NeedsPreparation {
+                    io: Interface::Publications { .. }
+                }
+            ),
+            "select an nxrt.publications entry with direct tensor inputs"
+        );
+        Ok(PublicationModel(TensorModel(self.bind_application()?)))
+    }
+
+    fn bind_application(self) -> Result<ApplicationSession> {
+        let journal = matches!(
+            self.descriptor().availability,
+            Availability::NeedsPreparation {
+                io: Interface::Publications { .. }
+            }
         );
         let entry = self.descriptor().entry.clone();
         let program = self
@@ -270,7 +459,14 @@ impl Selection {
             self.model.config,
         )
         .with_context(|| format!("prepare inspected workflow {entry:?}"))?;
-        ApplicationSession::bind(package.into_application_engine()?, program)
+        ApplicationSession::bind(
+            if journal {
+                package.into_journal_engine()?
+            } else {
+                package.into_application_engine()?
+            },
+            program,
+        )
     }
 }
 
@@ -286,24 +482,66 @@ impl InspectedModel {
         self.resolve(None, Some((paired::ID, 1)))?.prepare_speech()
     }
 
+    pub fn prepare_synthesis(self) -> Result<Synthesizer> {
+        self.resolve(None, Some((synthesis::ID, 1)))?
+            .prepare_synthesis()
+    }
+
+    pub fn prepare_foreground(self) -> Result<ForegroundModel> {
+        self.resolve(None, Some((foreground::ID, 1)))?
+            .prepare_foreground()
+    }
+
+    pub fn prepare_classifier(self) -> Result<Classifier> {
+        self.resolve(None, Some((classification::ID, 1)))?
+            .prepare_classifier()
+    }
+
     /// Resolve only the finite tensor contract. Transform-specific fields and
     /// streaming inputs require their own driver.
     pub fn prepare_tensors(self, entry: Option<&str>) -> Result<TensorModel> {
-        Ok(TensorModel(
-            self.resolve(entry, Some(("nxrt.tensor", 1)))?
-                .prepare_application()?,
-        ))
+        self.resolve(entry, Some(("nxrt.tensor", 1)))?
+            .prepare_tensors()
     }
 }
 
 /// Proven finite tensor interface. Independent calls have fresh private state.
-pub struct TensorModel(ApplicationSession);
+pub struct TensorModel(pub(super) ApplicationSession);
 impl TensorModel {
-    pub fn run(
+    fn arguments(&self, inputs: &[(&str, &nxrt_session::Tensor)]) -> Result<super::Inputs> {
+        let mut args = super::Inputs::new();
+        for &(key, tensor) in inputs {
+            ensure!(
+                self.0.io().inputs.contains_key(key) && !args.contains_key(key),
+                "unknown or duplicate input {key:?}, supply distinct names from {:?}",
+                self.0.io().inputs.keys()
+            );
+            args.insert(key.to_owned(), super::Argument::Tensor(tensor.try_clone()?));
+        }
+        Ok(args)
+    }
+
+    /// Execute once and deliver the ordered journal with the finite results.
+    /// Limits cover all emitted records (including automatic finalization)
+    /// and their cumulative logical host tensor bytes, separately from the
+    /// reduced view. Exceeding either bound aborts before transaction commit.
+    pub fn run_published(
         &mut self,
         inputs: &[(&str, &nxrt_session::Tensor)],
-        outputs: &[&str],
-    ) -> Result<Vec<nxrt_session::Tensor>> {
+        limits: super::transport::Limits,
+    ) -> Result<(
+        crate::pipeline::PipelineOutputs,
+        crate::pipeline::PublicationReceiver,
+    )> {
+        let args = self.arguments(inputs)?;
+        self.0.validate_args(&args)?;
+        let request = super::tensor_request(&self.0.io, args)?;
+        let plan = self.0.engine.prepare_pipeline(request)?;
+        crate::execution_metrics::uncovered_operation();
+        plan.execute_published(limits)
+    }
+
+    pub(super) fn validate_outputs(&self, outputs: &[&str]) -> Result<()> {
         ensure!(
             !outputs.is_empty(),
             "select at least one declared tensor output"
@@ -315,15 +553,16 @@ impl TensorModel {
                 self.0.io().outputs.keys()
             );
         }
-        let mut args = super::Inputs::new();
-        for &(key, tensor) in inputs {
-            ensure!(
-                self.0.io().inputs.contains_key(key) && !args.contains_key(key),
-                "unknown or duplicate input {key:?}, supply distinct names from {:?}",
-                self.0.io().inputs.keys()
-            );
-            args.insert(key.to_owned(), super::Argument::Tensor(tensor.try_clone()?));
-        }
+        Ok(())
+    }
+
+    pub fn run(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<nxrt_session::Tensor>> {
+        self.validate_outputs(outputs)?;
+        let args = self.arguments(inputs)?;
         let mut results = self.0.run(args)?;
         outputs
             .iter()
@@ -333,5 +572,20 @@ impl TensorModel {
                 })
             })
             .collect()
+    }
+}
+
+/// One independent transaction per call. Only expose the journal after commit.
+/// Event occurrences and revisions have no implicit finite tensor fold.
+pub struct PublicationModel(TensorModel);
+impl PublicationModel {
+    pub fn run(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        limits: super::transport::Limits,
+    ) -> Result<crate::pipeline::PipelineOutputs> {
+        self.0
+            .run_published(inputs, limits)
+            .map(|(outputs, _)| outputs)
     }
 }

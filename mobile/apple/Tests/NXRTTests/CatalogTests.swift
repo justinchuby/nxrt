@@ -58,16 +58,16 @@ let workflowDocuments = URL(fileURLWithPath: #filePath).deletingLastPathComponen
 func runCatalogStages() async throws {
   let path = try #require(ProcessInfo.processInfo.environment["NXRT_CATALOG_ROOT"])
   let root = URL(fileURLWithPath: path)
-  func open(_ name: String, feedback: Bool = false) async throws -> Stage {
+  func open(_ name: String, execution: Stage.Execution = .tensors) async throws -> Stage {
     let folder = root.appendingPathComponent(name)
     let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
     let graph = try #require(files.first { ["onnx", "textproto"].contains($0.pathExtension) })
-    return try await Stage.load(name, graph, feedback: feedback,
+    return try await Stage.load(name, graph, execution: execution,
                                 externalData: files.first { $0.lastPathComponent.hasSuffix("_data") }.map { ($0, $0.lastPathComponent) },
                                 metadataRoot: workflowDocuments)
   }
-  func run(_ name: String, _ outputs: [String], _ inputs: [String: Tensor]) async throws -> [String: Tensor] {
-    let session = try await open(name)
+  func run(_ name: String, _ outputs: [String], _ inputs: [String: Tensor], execution: Stage.Execution = .tensors) async throws -> [String: Tensor] {
+    let session = try await open(name, execution: execution)
     do {
       let result = try await session.run(inputs, outputs: outputs)
       await session.close()
@@ -85,16 +85,16 @@ func runCatalogStages() async throws {
   let image = try await run("normalize", ["input"], ["rgb": rgb])
   _ = try await run("mobilenet", ["output"], image)
   _ = try await run("mnist", ["scores"], ["image": zeros([1, 1, 28, 28])])
-  _ = try await run("u2netp", ["mask"], ["image": zeros([1, 3, 320, 320])])
+  _ = try await run("u2netp", ["mask"], ["canvas": Tensor(dataType: 2, shape: [1, 320, 320, 3], bytes: Data(count: 320 * 320 * 3))])
   _ = try await run("kolam", ["picture"], ["noise": zeros([1, 100])])
   let ids = try Tensor(int64: [1, 2, 3], shape: [1, 3])
   var text = try ["input_ids": ids, "attention_mask": Tensor(int64: [1, 1, 1], shape: [1, 3])]
-  _ = try await run("mms", ["waveform"], text)
+  _ = try await run("mms", ["waveform"], text, execution: .privateNodes)
   text["token_type_ids"] = try Tensor(int64: [0, 0, 1], shape: [1, 3])
   _ = try await run("mnli", ["logits"], text)
   text["token_type_ids"] = nil
   text["position_ids"] = try Tensor(int64: [0, 1, 2], shape: [1, 3])
-  let tiny = try await open("tiny", feedback: true)
+  let tiny = try await open("tiny", execution: .feedback)
   #expect(try await tiny.workflow.info(token: 50256).stop)
   #expect(try await tiny.workflow.info().vocabulary == 50257)
   let original = text
@@ -113,7 +113,7 @@ func runCatalogStages() async throws {
   let audio = try await run("nemoFeatures", ["audio_signal", "length"], pcm)
   _ = try await run("nemo", ["logprobs"], audio)
   let block = try await run("starlingFeatures", ["x"], ["pcm": zeros([7440])])
-  let encoder = try await open("starlingEncoder", feedback: true)
+  let encoder = try await open("starlingEncoder", execution: .feedback)
   for _ in 0..<2 {
     _ = try await encoder.run(block, outputs: ["encoder_out"])
   }
@@ -124,7 +124,7 @@ func runCatalogStages() async throws {
   _ = try await run("starlingJoiner", ["logit"], prediction)
   let features = try await run("nanoFeatures", ["input_features"], pcm)
   let encoded = try await run("nanoEncoder", ["last_hidden_state", "word_timestamp_logits", "word_boundary_logits"], features)
-  let nano = try await open("nanoDecoder", feedback: true)
+  let nano = try await open("nanoDecoder", execution: .feedback)
   var decoder: [String: Tensor] = [:]
   decoder["encoder_hidden_states"] = encoded["last_hidden_state"]
   decoder["input_ids"] = ids

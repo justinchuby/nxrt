@@ -10,6 +10,8 @@ extern "C" {
 
 typedef struct NxrtCaption NxrtCaption;
 
+typedef struct NxrtJournal NxrtJournal;
+
 /*
  One owner-thread handle. Preparation consumes the inspection in place.
  */
@@ -19,7 +21,33 @@ typedef struct NxrtSpeechRun NxrtSpeechRun;
 
 typedef struct NxrtSpeechWait NxrtSpeechWait;
 
+typedef struct NxrtUtterances NxrtUtterances;
+
 typedef struct NxrtWorkflow NxrtWorkflow;
+
+/*
+ kind: 0 end, 1 materialized, 2 event, 3 revision v1, 4 commit.
+ operation: 0 none, 1 append, 2 replace, 3 retract, 4 finalize.
+ Sequence applies to events and revisions. Revision, lineage and base apply
+ to revisions. Transaction applies to revisions and commits, baseline to commits.
+ A provisional record is confirmed by the later commit in this same journal.
+ */
+typedef struct NxrtPublication {
+  int32_t kind;
+  int32_t operation;
+  int32_t provisional;
+  const uint8_t *output;
+  size_t output_len;
+  const uint8_t *stream;
+  size_t stream_len;
+  uint64_t sequence;
+  uint64_t revision;
+  uint64_t lineage;
+  uint64_t base;
+  uint64_t transaction;
+  uint64_t baseline;
+  struct NxrtValue *payload;
+} NxrtPublication;
 
 typedef struct NxrtSpeechOptions {
   uint64_t origin;
@@ -27,6 +55,10 @@ typedef struct NxrtSpeechOptions {
   const char *language;
   const char *mode;
   int32_t timing;
+  /*
+   Set to one to convert continuous source PCM to the frontend rate.
+   */
+  int32_t resample;
   size_t max_window_samples;
   size_t input_items;
   size_t input_bytes;
@@ -45,6 +77,31 @@ typedef struct NxrtCaptionInfo {
   int32_t has_timing;
   size_t units;
 } NxrtCaptionInfo;
+
+/*
+ Peaks include leased payloads. Blocked counts measure attempts, including
+ retries. Times are nanoseconds, or -1 when the interval was not observed.
+ */
+typedef struct NxrtSpeechMetrics {
+  size_t input_peak_items;
+  size_t input_peak_bytes;
+  uint64_t input_accepted;
+  uint64_t input_blocked;
+  size_t output_peak_items;
+  size_t output_peak_bytes;
+  uint64_t output_accepted;
+  uint64_t output_blocked;
+  int64_t first_publication_ns;
+  int64_t cancellation_to_outcome_ns;
+} NxrtSpeechMetrics;
+
+typedef struct NxrtUtterance {
+  const float *samples;
+  size_t count;
+  uint64_t start;
+  uint64_t end;
+  int32_t is_final;
+} NxrtUtterance;
 
 /*
  Open a CPU workflow directory or package. Null entry selects the root.
@@ -125,12 +182,16 @@ struct NxrtStatus *nxrt_workflow_model_descriptors(const struct NxrtModel *model
                                                    size_t *size);
 
 /*
- Prepare a finite tensor entry once. Null requests the compatible default.
+ Prepare a tensor input contract once. A null entry selects the compatible default.
+ Select nxrt.tensor, nxrt.publications or a finite task contract advertised during inspection.
  On failure release the model and inspect again.
  # Safety
- Borrow an exclusive model and an optional UTF-8 entry key through return.
+ Borrow an exclusive model, a UTF-8 contract ID and optional UTF-8 entry key through return.
  */
-struct NxrtStatus *nxrt_prepare_tensor_model(struct NxrtModel *model, const char *entry);
+struct NxrtStatus *nxrt_prepare_tensor_model(struct NxrtModel *model,
+                                             const char *entry,
+                                             const char *contract,
+                                             uint32_t version);
 
 /*
  Execute an independent finite tensor call. Release each result with nxrt_release_value.
@@ -151,6 +212,35 @@ struct NxrtStatus *nxrt_run_tensor_model(struct NxrtModel *workflow,
  Release a live model once on the owner thread after all calls finish, or pass null.
  */
 void nxrt_release_workflow_model(struct NxrtModel *model);
+
+/*
+ Run one independent nxrt.publications call with positive item and logical
+ tensor byte limits. Success returns the committed journal in emitted order.
+ # Safety
+ Exclusively borrow a prepared model, readable inputs with UTF-8 names and
+ live tensors and a writable out slot. Use and release on the owner thread.
+ */
+struct NxrtStatus *nxrt_run_publications(struct NxrtModel *model,
+                                         const struct NxrtTensorInput *feeds,
+                                         size_t count,
+                                         size_t items,
+                                         size_t bytes,
+                                         struct NxrtJournal **out);
+
+/*
+ Read one record. Output and stream are UTF-8 borrowed until journal release.
+ Each non-null payload is independently owned. Release it with nxrt_release_value.
+ At end, subsequent reads also return kind zero.
+ # Safety
+ Exclusively borrow a live journal and provide a disjoint writable record.
+ */
+struct NxrtStatus *nxrt_next_publication(struct NxrtJournal *journal, struct NxrtPublication *out);
+
+/*
+ # Safety
+ Transfer a live journal exactly once on its owner thread, or pass null.
+ */
+void nxrt_release_journal(struct NxrtJournal *journal);
 
 /*
  Consume the inspection and load a reusable paired speech owner.
@@ -275,6 +365,48 @@ struct NxrtStatus *nxrt_speech_outcome(const struct NxrtSpeechWait *wait,
                                        int32_t *status,
                                        int32_t *has_end,
                                        uint64_t *end);
+
+/*
+ Snapshot the run without draining publications. A waiter retained across
+ run release can read the final metrics after the owner has settled.
+ # Safety
+ Borrow a live waiter and a disjoint writable metrics slot through return.
+ */
+struct NxrtStatus *nxrt_speech_metrics(const struct NxrtSpeechWait *wait,
+                                       struct NxrtSpeechMetrics *out);
+
+/*
+ Open a mono PCM segmenter from a UTF-8 JSON policy. Limit bounds the
+ utterance in samples. The extra framing buffer holds at most packet_limit.
+ # Safety
+ Supply readable bytes and two disjoint writable output slots through return.
+ Serialize use and release of the returned handle.
+ */
+struct NxrtStatus *nxrt_create_utterances(const uint8_t *policy,
+                                          size_t len,
+                                          uint32_t rate,
+                                          size_t limit,
+                                          size_t *packet_limit,
+                                          struct NxrtUtterances **out);
+
+/*
+ Pass at most packet_limit samples. Zero count seals input and flushes the
+ tail. A null output samples pointer means no utterance yet. Copy the
+ returned samples before the next call or release. End includes trimmed silence.
+ # Safety
+ Exclusively borrow a live handle and distinct output slot. Supply count
+ readable aligned floats disjoint from the segmenter, or null for EOF.
+ */
+struct NxrtStatus *nxrt_push_utterances(struct NxrtUtterances *stream,
+                                        const float *samples,
+                                        size_t count,
+                                        struct NxrtUtterance *out);
+
+/*
+ # Safety
+ Release once after all calls and borrows end. Null is accepted.
+ */
+void nxrt_release_utterances(struct NxrtUtterances *stream);
 
 #ifdef __cplusplus
 }

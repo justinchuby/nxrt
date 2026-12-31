@@ -2192,5 +2192,400 @@ fn sdk_tensor_model_checks_logical_ports_before_independent_calls() -> anyhow::R
             [5.75, 8., 5.75, 8.]
         );
     }
+    let fixed = [("increment", &delta)];
+    let one = Tensor::from_f32(&[1], &[0.])?;
+    let three = Tensor::from_f32(&[3], &[0.; 3])?;
+    assert!(prepared.upload("query", &[], &["average"], 16).is_err());
+    assert!(prepared.upload("query", &fixed, &["unknown"], 16).is_err());
+    assert!(prepared.upload("query", &fixed, &["average"], 15).is_err());
+    assert!(prepared.upload("query", &feeds, &["average"], 16).is_err());
+    let mut partial = prepared.upload("query", &fixed, &["average"], 16)?;
+    partial.push(0, &three)?;
+    assert!(partial.finish().is_err());
+    let mut upload = prepared.upload("query", &fixed, &["average"], 16)?;
+    assert!(upload.push(0, &Tensor::from_i64(&[1], &[1])?).is_err());
+    upload.push(0, &three)?;
+    assert!(upload.push(2, &one).is_err());
+    assert!(upload.push(4, &one).is_err());
+    assert!(upload.push(3, &three).is_err());
+    upload.push(3, &one)?;
+    let uploaded = upload.finish()?;
+    assert_eq!(
+        uploaded[0].to_vec_f32(),
+        prepared.run(&feeds, &["average"])?[0].to_vec_f32()
+    );
+    let limits = nxrt_engine::application::transport::Limits {
+        items: 32.try_into()?,
+        bytes: 4096.try_into()?,
+    };
+    let error = prepared
+        .run_published(
+            &feeds,
+            nxrt_engine::application::transport::Limits {
+                bytes: 1.try_into()?,
+                ..limits
+            },
+        )
+        .err()
+        .expect("oversized journal must abort");
+    assert!(format!("{error:#}").contains("before commit"), "{error:#}");
+    let (outputs, receiver) = prepared.run_published(&feeds, limits)?;
+    let reduced = receiver
+        .committed()
+        .chunks("average", "average")
+        .map(|chunk| chunk.to_vec_f32())
+        .collect::<Result<Vec<_>, _>>()?
+        .concat();
+    assert_eq!(reduced, outputs.aggregate("average").unwrap().to_vec_f32()?);
+    assert_eq!(reduced, [5.75, 8., 5.75, 8.]);
+    Ok(())
+}
+
+fn write_activation(root: &Path) -> anyhow::Result<serde_json::Value> {
+    fs::write(
+        root.join("model.onnx.textproto"),
+        r#"ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "scores"
+  node { input: "X" output: "Y" op_type: "Relu" }
+  input {
+    name: "X"
+    type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 4 } } } }
+  }
+  output {
+    name: "Y"
+    type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 4 } } } }
+  }
+}
+"#,
+    )?;
+    let doc = json!(
+    {"schema_version":"v2","pipeline":{"workflow":{
+      "publication_mode":"commit_only",
+      "inputs":{"signal":{"source":{"kind":"application","name":"pixels"},"role":{"kind":"opaque"},
+        "contract":{"dtype":"float32","shape":[1,4]}}},
+      "outputs":{"scores":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},
+        "contract":{"dtype":"float32","shape":[1,4]}}},
+      "components":{"activation":{"implementation":{"kind":"onnx","artifact":"model.onnx.textproto"}}},
+      "steps":[{"kind":"invoke","component":"activation","inputs":{"X":"signal"},"outputs":{"Y":"result"}},
+               {"kind":"emit","output":"scores","value":"result","mode":"replace"}]
+    }}}
+    );
+    Ok(doc)
+}
+
+#[test]
+fn sdk_publishes_ordered_events_and_revisions_after_commit() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, transport::Limits};
+    use nxrt_engine::pipeline::{TypedRevisionOperation as Op, WorkflowOutputPublication as Frame};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut doc = write_activation(root)?;
+    let w = &mut doc["pipeline"]["workflow"];
+    for (key, role, family, mode) in [
+        ("pulse", "event", json!({"kind":"events"}), "event"),
+        (
+            "draft",
+            "tensor",
+            json!({"kind":"revisions","version":"1"}),
+            "append",
+        ),
+    ] {
+        let mut port = w["outputs"]["scores"].clone();
+        port["family"] = family;
+        port["role"] = json!(role);
+        w["outputs"][key] = port;
+        w["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"kind":"emit","output":key,"value":"result","mode":mode}));
+    }
+    save(root, &doc)?;
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    assert!(inspect()?.prepare_tensors(None).is_err());
+    let inspected = inspect()?;
+    let desc: serde_json::Value = serde_json::from_str(&inspected.describe_json()?)?;
+    assert_eq!(
+        desc[0]["availability"]["io"]["families"]["pulse"]["kind"],
+        "events"
+    );
+    let mut model = inspected
+        .resolve(None, Some(("nxrt.publications", 1)))?
+        .prepare_publications()?;
+    let input = Tensor::from_f32(&[1, 4], &[-1., 2., 0., 3.])?;
+    let feeds = [("pixels", &input)];
+    let limits = Limits {
+        items: 5.try_into()?,
+        bytes: 48.try_into()?,
+    };
+    assert!(
+        model
+            .run(
+                &feeds,
+                Limits {
+                    bytes: 47.try_into()?,
+                    ..limits
+                }
+            )
+            .is_err()
+    );
+    for _ in 0..2 {
+        let output = model.run(&feeds, limits)?;
+        let [
+            Frame::Materialized { .. },
+            Frame::Event { payload, .. },
+            Frame::Revision(first),
+            Frame::Revision(last),
+        ] = output.publications()
+        else {
+            panic!("{:?}", output.publications())
+        };
+        assert_eq!(payload.to_vec_f32()?, [0., 2., 0., 3.]);
+        assert_eq!(first.operation, Op::Append);
+        assert_eq!(last.operation, Op::Finalize);
+        assert_eq!(last.base, first.lineage);
+        assert_eq!(last.transaction, first.transaction);
+    }
+
+    let w = &mut doc["pipeline"]["workflow"];
+    w["publication_mode"] = json!("provisional_revisions");
+    w["outputs"] = json!({"draft": w["outputs"]["draft"]});
+    w["steps"] = json!([w["steps"][0], w["steps"][3]]);
+    save(root, &doc)?;
+    assert!(inspect()?.prepare_tensors(None).is_err());
+    let finite = nxrt_engine::application::ApplicationSession::open(root, Default::default())
+        .err()
+        .expect("a direct call cannot fold revision records");
+    assert!(
+        format!("{finite:#}").contains("nxrt.publications"),
+        "{finite:#}"
+    );
+    let direct = nxrt_engine::Engine::from_workflow_package(
+        root,
+        None,
+        &Default::default(),
+        1.try_into()?,
+        None,
+    )
+    .err()
+    .expect("direct managed execution must require commit_only");
+    assert!(format!("{direct:#}").contains("commit_only"), "{direct:#}");
+    let mut model = inspect()?
+        .resolve(None, Some(("nxrt.publications", 1)))?
+        .prepare_publications()?;
+    let err = model
+        .run(
+            &feeds,
+            Limits {
+                items: 1.try_into()?,
+                ..limits
+            },
+        )
+        .err()
+        .expect("finalization needs its own record");
+    assert!(format!("{err:#}").contains("before commit"), "{err:#}");
+    let output = model.run(
+        &feeds,
+        Limits {
+            items: 2.try_into()?,
+            bytes: 16.try_into()?,
+        },
+    )?;
+    let [
+        Frame::Revision(first),
+        Frame::Revision(last),
+        Frame::TransactionCommitted { transaction, .. },
+    ] = output.publications()
+    else {
+        panic!("{:?}", output.publications())
+    };
+    assert_eq!(last.operation, Op::Finalize);
+    assert_eq!(
+        first.finality,
+        nxrt_engine::pipeline::OutputFinality::Provisional
+    );
+    assert_eq!(first.transaction, *transaction);
+    assert_eq!(last.transaction, *transaction);
+    Ok(())
+}
+
+#[test]
+fn classification_is_explicit_and_shares_the_dynamic_execution() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, classification};
+    use nxrt_session::Tensor;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut doc = write_activation(root)?;
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    save(root, &doc)?;
+    assert!(inspect()?.prepare_classifier().is_err());
+    doc["extensions"][classification::ID] = json!({"version":"1","requirement":"ignorable","config":{"input":"pixels","logits":"wrong"}});
+    save(root, &doc)?;
+    assert!(
+        inspect()?
+            .prepare_classifier()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("wrong")
+    );
+    assert!(inspect()?.prepare_tensors(None).is_ok());
+    doc["extensions"][classification::ID]["config"]["logits"] = json!("scores");
+    save(root, &doc)?;
+    let mut classifier = inspect()?.prepare_classifier()?;
+    let input = Tensor::from_f32(&[1, 4], &[-1., 2., 0., 3.])?;
+    assert!(classifier.run(&[("X", &input)], &["indices"]).is_err());
+    let mut tensors = inspect()?.prepare_tensors(None)?;
+    let mut upload = tensors.upload("pixels", &[], &["scores"], 16)?;
+    upload.push(0, &Tensor::from_f32(&[2], &[-1., 2.])?)?;
+    upload.push(2, &Tensor::from_f32(&[2], &[0., 3.])?)?;
+    assert_eq!(upload.finish()?[0].to_vec_f32(), [0., 2., 0., 3.]);
+    let result = classifier.classify(&input)?;
+    assert_eq!(result.indices, [3, 1, 0, 2]);
+    let mut dynamic = inspect()?
+        .resolve(None, Some((classification::ID, 1)))?
+        .prepare_classifier()?;
+    let values = dynamic.run(&[("input", &input)], &["probabilities", "indices"])?;
+    assert_eq!(values[0].try_as_slice_f32().unwrap(), result.probabilities);
+    assert_eq!(values[1].to_vec_i64(), result.indices);
+    Ok(())
+}
+
+#[test]
+fn foreground_requires_aligned_canvas_and_probabilities() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, foreground};
+    use nxrt_session::Tensor;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join("mask.onnx.textproto"),
+        r#"
+ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "red"
+  input {name: "canvas" type {tensor_type {elem_type: 2 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_value:2} dim {dim_value:3}}}}}
+  initializer {name:"channel" data_type:7 dims:1 int64_data:0}
+  node {input:"canvas" input:"channel" output:"red" op_type:"Gather" attribute {name:"axis" type:INT i:3}}
+  node {input:"red" output:"values" op_type:"Cast" attribute {name:"to" type:INT i:1}}
+  node {input:"values" output:"out" op_type:"Transpose" attribute {name:"perm" type:INTS ints:0 ints:3 ints:1 ints:2}}
+  output {name:"out" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_value:1} dim {dim_value:2}}}}}
+}"#,
+    )?;
+    let mut doc = json!({
+      "schema_version":"v2",
+      "extensions":{(foreground::ID):{"version":"1","requirement":"ignorable","config":{"rgb":"pixels","mask":"alpha"}}},
+      "pipeline":{"workflow":{
+        "publication_mode":"commit_only",
+        "inputs":{"canvas":{"source":{"kind":"application","name":"pixels"},"role":{"kind":"opaque"},"contract":{"dtype":"uint8","shape":[1,1,2,3]}}},
+        "outputs":{"alpha":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},"contract":{"dtype":"float32","shape":[1,1,1,2]}}},
+        "components":{"segment":{"implementation":{"kind":"onnx","artifact":"mask.onnx.textproto"}}},
+        "steps":[{"kind":"invoke","component":"segment","inputs":{"canvas":"canvas"},"outputs":{"out":"prob"}},
+            {"kind":"emit","output":"alpha","value":"prob","mode":"replace"}]
+      }}
+    });
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    save(root, &doc)?;
+    let mut typed = inspect()?.prepare_foreground()?;
+    let input = |x| {
+        Tensor::from_raw(
+            nxrt_ir::DataType::Uint8,
+            vec![1, 1, 2, 3],
+            &[0, 99, 99, x, 99, 99],
+        )
+    };
+    assert!(typed.segment(&input(2)?).is_err());
+    let rgb = input(1)?;
+    let mask = typed.segment(&rgb)?;
+    assert_eq!(mask.try_as_slice_f32().unwrap(), [0., 1.]);
+    let mut dynamic = inspect()?
+        .resolve(None, Some((foreground::ID, 1)))?
+        .prepare_finite()?;
+    assert!(dynamic.run(&[("pixels", &rgb)], &["mask"]).is_err());
+    assert_eq!(
+        dynamic.run(&[("rgb", &rgb)], &["mask"])?[0].as_bytes(),
+        mask.as_bytes()
+    );
+    doc["pipeline"]["workflow"]["outputs"]["alpha"]["contract"]["shape"] = json!([1, 1, 2, 1]);
+    save(root, &doc)?;
+    assert!(
+        inspect()?
+            .prepare_foreground()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("aligned")
+    );
+    Ok(())
+}
+
+#[test]
+fn character_synthesis_is_bound_before_running() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, synthesis};
+    use nxrt_session::Tensor;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join("voice.onnx.textproto"),
+        r#"
+ir_version: 11
+opset_import { version: 29 }
+graph {
+ name:"trace"
+ input {name:"tokens" type {tensor_type {elem_type:7 shape {dim {dim_value:1} dim {dim_param:"seq"}}}}}
+ input {name:"mask" type {tensor_type {elem_type:7 shape {dim {dim_value:1} dim {dim_param:"seq"}}}}}
+ node {input:"tokens" input:"mask" output:"valid" op_type:"Mul"}
+ node {input:"valid" output:"wave" op_type:"Cast" attribute {name:"to" type:INT i:1}}
+ output {name:"wave" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_param:"seq"}}}}}
+}"#,
+    )?;
+    let input = |name: &str| json!({"source":{"kind":"application","name":name},"role":{"kind":"opaque"},"contract":{"dtype":"int64","shape":[1,"seq"]}});
+    let mut doc = json!({
+      "schema_version":"v2",
+      "extensions":{(synthesis::ID):{"version":"1","requirement":"ignorable","config":{
+        "ids":"ids","mask":"valid","waveform":"pcm","sample_rate":22050,
+        "alphabet":"ka","lowercase_ascii":true,"separators":" ,!","blank":4,
+        "vocabulary":"symbols.json","max_utf8_bytes":10,"private_nodes":true
+      }}},
+      "pipeline":{"workflow":{
+        "publication_mode":"commit_only",
+        "inputs":{"ids":input("ids"),"valid":input("valid")},
+        "outputs":{"pcm":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},"contract":{"dtype":"float32","shape":[1,"seq"]}}},
+        "components":{"speaker":{"implementation":{"kind":"onnx","artifact":"voice.onnx.textproto"}}},
+        "steps":[{"kind":"invoke","component":"speaker","inputs":{"tokens":"ids","mask":"valid"},"outputs":{"wave":"result"}},
+            {"kind":"emit","output":"pcm","value":"result","mode":"replace"}]
+      }}
+    });
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    save(root, &doc)?;
+    assert!(inspect()?.prepare_synthesis().is_err());
+    fs::write(root.join("symbols.json"), r#"{"k":0,"a":26," ":19}"#)?;
+    let mut typed = inspect()?.prepare_synthesis()?;
+    for text in ["", "!!!", "K2", "你好", "aaaaaaaaaaa"] {
+        assert!(typed.synthesize(text).is_err());
+    }
+    let text = " K, a!";
+    let wave = typed.synthesize(text)?;
+    assert_eq!(wave.sample_rate, 22050);
+    assert_eq!(
+        wave.samples.try_as_slice_f32().unwrap(),
+        [4., 0., 4., 19., 4., 26., 4.]
+    );
+    assert_eq!(
+        typed.synthesize("a")?.samples.try_as_slice_f32().unwrap(),
+        [4., 26., 4.]
+    );
+    let old = inspect()?;
+    doc["extensions"][synthesis::ID]["config"]["private_nodes"] = json!(false);
+    save(root, &doc)?;
+    assert!(old.prepare_synthesis().is_err());
+    let mut dynamic = inspect()?
+        .resolve(None, Some((synthesis::ID, 1)))?
+        .prepare_finite()?;
+    let bytes = Tensor::from_raw(nxrt_ir::DataType::Uint8, vec![text.len()], text.as_bytes())?;
+    let values = dynamic.run(&[("text", &bytes)], &["sample_rate", "samples"])?;
+    assert_eq!(values[0].to_vec_i64(), [22050]);
+    assert_eq!(values[1].as_bytes(), wave.samples.as_bytes());
     Ok(())
 }

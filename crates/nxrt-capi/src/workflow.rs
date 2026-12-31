@@ -1,8 +1,10 @@
 //! Optional managed workflow ABI. One worker owns a sequence and its tensors.
+pub mod publications;
 pub mod speech;
+pub mod utterances;
 use super::state::{create, inputs, invalid, text};
 use super::{OrtErrorCode, OrtSessionOptions, OrtStatus, OrtValue, admission, guard};
-use nxrt_engine::application::{InspectedModel, TensorModel};
+use nxrt_engine::application::{FiniteModel, InspectedModel};
 use nxrt_engine::managed::HostWorkflow;
 use std::{ffi::c_char, num::NonZeroUsize, path::Path, ptr};
 
@@ -224,7 +226,8 @@ pub struct NxrtModel {
 }
 enum ModelState {
     Inspected(Box<InspectedModel>),
-    Prepared(Box<TensorModel>),
+    Prepared(Box<FiniteModel>),
+    Publications(Box<nxrt_engine::application::PublicationModel>),
     Speech(Box<nxrt_engine::transcription::paired::SpeechOwner>),
     Failed,
 }
@@ -233,12 +236,12 @@ impl NamedRun for NxrtModel {
         self.host.as_ref()
     }
     fn invoke(&mut self, feeds: &[(&str, &Tensor)], names: &[&str]) -> Result<Vec<Tensor>, Error> {
-        let ModelState::Prepared(model) = &mut self.state else {
-            return Err(invalid(
-                "prepare a tensor entry before running, inspect again after failed preparation",
-            ));
-        };
-        model.run(feeds, names).map_err(failed)
+        match &mut self.state {
+            ModelState::Prepared(model) => model.run(feeds, names).map_err(failed),
+            _ => Err(invalid(
+                "prepare a finite tensor contract before running, inspect again after failed preparation",
+            )),
+        }
     }
 }
 
@@ -303,16 +306,21 @@ pub unsafe extern "C" fn nxrt_workflow_model_descriptors(
     })
 }
 
-/// Prepare a finite tensor entry once. Null requests the compatible default.
+/// Prepare a tensor input contract once. A null entry selects the compatible default.
+/// Select nxrt.tensor, nxrt.publications or a finite task contract advertised during inspection.
 /// On failure release the model and inspect again.
 /// # Safety
-/// Borrow an exclusive model and an optional UTF-8 entry key through return.
+/// Borrow an exclusive model, a UTF-8 contract ID and optional UTF-8 entry key through return.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_prepare_tensor_model(
     model: *mut NxrtModel,
     entry: *const c_char,
+    contract: *const c_char,
+    version: u32,
 ) -> *mut OrtStatus {
     guard(|| {
+        // SAFETY: caller provides a UTF-8 contract ID through return.
+        let contract = unsafe { text(contract)? };
         // SAFETY: caller provides exclusive access and a valid optional key.
         let (m, key) = unsafe {
             (
@@ -335,8 +343,16 @@ pub unsafe extern "C" fn nxrt_prepare_tensor_model(
         if let ModelState::Inspected(inspected) =
             std::mem::replace(&mut m.state, ModelState::Failed)
         {
-            m.state =
-                ModelState::Prepared(Box::new(inspected.prepare_tensors(key).map_err(failed)?));
+            let selection = inspected
+                .resolve(key, Some((contract, version)))
+                .map_err(failed)?;
+            m.state = if contract == "nxrt.publications" {
+                ModelState::Publications(Box::new(
+                    selection.prepare_publications().map_err(failed)?,
+                ))
+            } else {
+                ModelState::Prepared(Box::new(selection.prepare_finite().map_err(failed)?))
+            };
         }
         Ok(())
     })

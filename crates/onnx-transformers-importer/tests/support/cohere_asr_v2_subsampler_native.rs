@@ -931,12 +931,79 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
             language: None,
             mode: None,
             timing: true,
+            resample: false,
             max_window_samples: (model.profile().frontend.max_audio_clip_s
                 * wav.sample_rate as usize)
                 .try_into()?,
         };
         let origin = 12345;
+        if std::env::var_os("NXRT_SPEECH_TRACE").is_some() {
+            let units = times
+                .iter()
+                .map(|unit| {
+                    json!({
+                        "text":unit.text, "start":origin + unit.samples.start as u64,
+                        "end":origin + unit.samples.end as u64,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let record = json!({
+                "locale":language, "text":text, "stop":"end", "units":units,
+                "origin":origin, "end":origin + wav.samples.len() as u64,
+                "rate":wav.sample_rate,
+            });
+            eprintln!("NXRT_SPEECH_TRACE {record}");
+        }
         assert!(model.stream(origin, 0, options).is_err());
+        assert!(model.stream(origin, 48000, options).is_err());
+        if language == "en" {
+            let mut pcm = wav.samples.iter().flat_map(|s| [*s; 3]).collect::<Vec<_>>();
+            pcm.push(0.);
+            let mut previous = None;
+            for width in [pcm.len(), 811] {
+                let mut stream = model.stream(
+                    origin,
+                    48000,
+                    nxrt_engine::transcription::paired::SpeechOptions {
+                        resample: true,
+                        ..options
+                    },
+                )?;
+                for (i, chunk) in pcm.chunks(width).enumerate() {
+                    stream.push(
+                        origin + (i * width) as u64,
+                        chunk,
+                        || Ok(()),
+                        |_| anyhow::bail!("early resampled output"),
+                    )?;
+                }
+                let mut windows = Vec::new();
+                stream.finish(
+                    || Ok(()),
+                    |w| {
+                        windows.push(w);
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(windows.len(), 1);
+                let window = &windows[0];
+                assert_eq!(window.sample_rate, 48000);
+                assert_eq!(window.coverage, origin..origin + pcm.len() as u64);
+                assert!(window.transcript.contains(expected));
+                assert!(
+                    window
+                        .units
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .all(|u| u.samples.start >= origin && u.samples.end <= window.coverage.end)
+                );
+                if let Some(reference) = previous {
+                    assert_eq!(windows, reference);
+                }
+                previous = Some(windows);
+            }
+        }
         assert!(
             model
                 .stream(
@@ -1038,6 +1105,9 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
     let io = &speech["availability"]["io"];
     assert_eq!(io["languages"], json!(expected_languages));
     assert_eq!(io["delivery"], "windowed");
+    if std::env::var_os("NXRT_SPEECH_TRACE").is_some() {
+        eprintln!("NXRT_SPEECH_DESCRIPTOR {speech}");
+    }
     let mut model = inspected.prepare_speech()?;
     assert_eq!(io["sample_rate"], model.profile().frontend.sampling_rate);
     // Long silence exercises first delivery before EOF and the overlap-only
@@ -1052,6 +1122,7 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
         language: None,
         mode: None,
         timing: false,
+        resample: false,
         max_window_samples: size.try_into()?,
     };
     let mut stream = model.stream(0, rate, options)?;
@@ -1105,6 +1176,7 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
         language: None,
         mode: None,
         timing: false,
+        resample: false,
         max_window_samples: options.max_window_samples,
         input: limits,
         output: limits,
@@ -1133,6 +1205,85 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
             _ => panic!("cancelled before input"),
         }
     }
+    // Keep one real publication leased across cancellation and owner reuse.
+    // Capacity one forces the tail to wait even though the FIFO looks empty.
+    use nxrt_engine::transcription::paired::PcmPacket;
+    let mut run = owner.start(make_request())?;
+    run.input
+        .try_send(PcmPacket {
+            offset: 0,
+            samples: silence[..size].to_vec().into_boxed_slice(),
+        })
+        .unwrap();
+    let held = loop {
+        let epoch = run.control.epoch();
+        match run.output.try_next() {
+            Delivery::Pending => run.control.wait(epoch),
+            Delivery::Publication(caption) => break caption,
+            _ => panic!("missing first window before EOF"),
+        }
+    };
+    assert_eq!(held.coverage, 0..size as u64);
+    let mut packet = PcmPacket {
+        offset: size as u64,
+        samples: silence[size..].to_vec().into_boxed_slice(),
+    };
+    loop {
+        let epoch = run.control.epoch();
+        match run.input.try_send(packet) {
+            Ok(()) => break,
+            Err(nxrt_engine::application::transport::Rejected::WouldBlock(p)) => {
+                packet = p;
+                run.control.wait(epoch);
+            }
+            Err(e) => panic!("unexpected tail rejection {e:?}"),
+        }
+    }
+    run.input.finish();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while run.control.metrics().output.blocked_attempts == 0 {
+        assert!(run.control.outcome().is_none(), "tail bypassed the lease");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "tail did not reach the queue"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    run.control.cancel();
+    loop {
+        let epoch = run.control.epoch();
+        match run.output.try_next() {
+            Delivery::Pending => run.control.wait(epoch),
+            Delivery::Terminal(outcome) => {
+                assert!(matches!(outcome.status, SpeechStatus::Cancelled));
+                assert_eq!(outcome.published_end, Some(size as u64));
+                break;
+            }
+            _ => panic!("unexpected publication after cancelling blocked tail"),
+        }
+    }
+    let stats = run.control.metrics();
+    eprintln!("paired speech held-lease trace {stats:?}");
+    assert_eq!(stats.input.accepted, 2);
+    assert_eq!(stats.input.peak_items, 1);
+    assert_eq!(stats.input.peak_bytes, size * 4);
+    assert_eq!(stats.output.accepted, 1);
+    assert_eq!(stats.output.peak_items, 1);
+    assert!(stats.first_publication.is_some());
+    assert!(stats.cancellation_to_outcome.is_some());
+    drop(run);
+    let mut run = owner.start(make_request())?;
+    run.input.finish();
+    loop {
+        let epoch = run.control.epoch();
+        if let Some(outcome) = run.control.outcome() {
+            assert!(matches!(outcome.status, SpeechStatus::Completed));
+            break;
+        }
+        run.control.wait(epoch);
+    }
+    assert_eq!(held.coverage.end, size as u64);
+    drop(held);
     let run = owner.start(make_request())?;
     owner.close();
     owner.close();

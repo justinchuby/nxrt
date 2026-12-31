@@ -1,6 +1,7 @@
 import PlaygroundKit
 import AVFoundation
 import NXRT
+import NXRTGenAI
 import NXRTHub
 import SwiftUI
 
@@ -20,60 +21,34 @@ struct Synthesis: Sendable {
     return try? Synthesis(model: pin("mms"), vocab: pin("mms_vocab"))
   }()
 
-  static func ids(_ text: String, table: [String: Int64]) throws -> [Int64] {
-    guard text.utf8.count <= 100,
-          text.contains(where: { $0.isASCII && $0.isLetter }),
-          text.allSatisfy({ $0.isASCII && ($0.isLetter || " '-.,?!\n".contains($0)) }) else {
-      throw LabError("Enter up to 100 English characters. Spell out numbers and use basic punctuation.")
-    }
-    let phrase = text.lowercased().split { " .,?!\n".contains($0) }.joined(separator: " ")
-    // The pinned VITS export interleaves blank ID zero, including both ends.
-    var ids: [Int64] = [0]
-    for c in phrase {
-      guard let id = table[String(c)] else { throw LabError("Missing character in MMS vocabulary. Reinstall the voice.") }
-      ids.append(id)
-      ids.append(0)
-    }
-    return ids
-  }
-
   func render(root: URL, admission: HostAdmission, text: String) async throws -> SpeechClip {
-    let table = try JSONDecoder().decode([String: Int64].self, from: Data(contentsOf: vocab.open(in: root)))
-    let ids = try Self.ids(text, table: table)
-    let shape: [Int64] = [1, Int64(ids.count)]
-    let inputs = try [
-      "input_ids": Tensor(int64: ids, shape: shape),
-      "attention_mask": Tensor(int64: Array(repeating: 1, count: ids.count), shape: shape),
-    ]
     try Task.checkCancellation()
-    let session = try await Stage.load("mms", model.open(in: root), maxLoadBytes: 128_000_000, admission: admission)
-    let outputs: [String: Tensor]
-    do {
-      outputs = try await session.run(inputs, outputs: ["waveform"])
-    } catch {
-      await session.close()
-      throw error
+    let waveform = try await Stage.withModel("mms", model.open(in: root), maxLoadBytes: 128_000_000,
+                                             admission: admission, sidecar: (vocab.open(in: root), "vocab.json")) { owner in
+      let voice = try await owner.prepareSynthesis()
+      return try await voice.synthesize(text)
     }
-    await session.close()
     try Task.checkCancellation()
-    guard let output = outputs["waveform"] else { throw LabError("Missing waveform. Reinstall the MMS voice.") }
-    return try SpeechClip(output)
+    return try SpeechClip(waveform.samples, rate: waveform.sampleRate)
   }
 }
 
 struct SpeechClip: Sendable {
   let samples: [Int16]
 
-  init(_ output: Tensor) throws {
-    guard let values = try? output.floats(),
-          output.shape == [1, Int64(values.count)], (1...480_000).contains(values.count),
+  let rate: Int
+
+  init(_ output: Tensor, rate: Int) throws {
+    self.rate = rate
+    guard (8000...192000).contains(rate), let values = try? output.floats(),
+          output.shape == [1, Int64(values.count)], (1...(rate * 30)).contains(values.count),
           values.allSatisfy(\.isFinite), values.contains(where: { abs($0) > 0.001 }) else {
       throw LabError("Expected up to 30 seconds of audible mono speech. Try a shorter English sentence.")
     }
     samples = values.map { Int16(max(-1, min(1, $0)) * 32767) }
   }
 
-  var milliseconds: Int { samples.count * 1000 / 16000 }
+  var milliseconds: Int { samples.count * 1000 / rate }
 
   // AVAudioPlayer needs a container. Keep the entire mono PCM16 WAV in memory.
   var wav: Data {
@@ -87,8 +62,8 @@ struct SpeechClip: Sendable {
     append(UInt32(16))
     append(UInt16(1))
     append(UInt16(1))
-    append(UInt32(16000))
-    append(UInt32(32000))
+    append(UInt32(rate))
+    append(UInt32(rate * 2))
     append(UInt16(2))
     append(UInt16(16))
     data.append(contentsOf: "data".utf8)
@@ -145,7 +120,8 @@ struct SynthesisLab: View {
         }
       }.disabled(playback != nil)
       if let clip {
-        Text("Speech ready · \(String(clip.milliseconds)) ms · 16 kHz mono").accessibilityIdentifier("speechReady")
+        let clock = clip.rate % 1000 == 0 ? "\(clip.rate / 1000) kHz" : "\(clip.rate) Hz"
+        Text("Speech ready · \(String(clip.milliseconds)) ms · \(clock) mono").accessibilityIdentifier("speechReady")
         if playback != nil {
           Button("Stop playback") { stop() }
         } else {

@@ -6,6 +6,7 @@ use std::{
     num::NonZeroUsize,
     ops::Deref,
     sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 /// The driver measures retained payloads, including storage behind views.
@@ -31,7 +32,28 @@ pub enum Rejected<T> {
     },
 }
 
+/// High-water marks include outstanding leases. A blocked attempt never
+/// consumes credit. Retrying the same packet can count more than once.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QueueMetrics {
+    pub peak_items: usize,
+    pub peak_bytes: usize,
+    pub blocked_attempts: u64,
+    pub accepted: u64,
+}
+
+/// Owner-side timings from opening the run. Consumer scheduling and lease
+/// release after completion are outside the measured interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunMetrics {
+    pub input: QueueMetrics,
+    pub output: QueueMetrics,
+    pub first_publication: Option<Duration>,
+    pub cancellation_to_outcome: Option<Duration>,
+}
+
 struct Queue<T> {
+    metrics: QueueMetrics,
     limits: Limits,
     pending: VecDeque<(T, usize)>,
     items: usize,
@@ -42,6 +64,7 @@ impl<T> Queue<T> {
     fn new(limits: Limits) -> Self {
         Self {
             limits,
+            metrics: QueueMetrics::default(),
             pending: VecDeque::new(),
             items: 0,
             bytes: 0,
@@ -58,6 +81,7 @@ impl<T> Queue<T> {
             });
         }
         if self.items == self.limits.items.get() || bytes > limit - self.bytes {
+            self.metrics.blocked_attempts = self.metrics.blocked_attempts.saturating_add(1);
             return Err(Rejected::WouldBlock(value));
         }
         self.pending.reserve(1);
@@ -67,6 +91,9 @@ impl<T> Queue<T> {
     fn enqueue(&mut self, value: T, bytes: usize) {
         self.items += 1;
         self.bytes += bytes;
+        self.metrics.accepted = self.metrics.accepted.saturating_add(1);
+        self.metrics.peak_bytes = self.metrics.peak_bytes.max(self.bytes);
+        self.metrics.peak_items = self.metrics.peak_items.max(self.items);
         self.pending.push_back((value, bytes));
     }
 
@@ -116,11 +143,22 @@ struct State<I, O, S> {
     input: Queue<I>,
     output: Queue<O>,
     finished: bool,
-    cancelled: bool,
+    opened: Instant,
+    cancelled_at: Option<Instant>,
+    first_publication: Option<Duration>,
+    cancellation_to_outcome: Option<Duration>,
     detached: bool,
     outcome: Option<Arc<S>>,
     epoch: Epoch,
 }
+impl<I, O, S> State<I, O, S> {
+    fn publish(&mut self, value: O, bytes: usize) {
+        self.output.enqueue(value, bytes);
+        self.first_publication
+            .get_or_insert_with(|| self.opened.elapsed());
+    }
+}
+
 struct Shared<I, O, S> {
     state: Mutex<State<I, O, S>>,
     changed: Condvar,
@@ -160,18 +198,27 @@ impl<I, O, S> Control<I, O, S> {
             })
             .unwrap_or_else(|e| e.into_inner());
     }
+    pub fn metrics(&self) -> RunMetrics {
+        let s = self.0.lock();
+        RunMetrics {
+            input: s.input.metrics,
+            output: s.output.metrics,
+            first_publication: s.first_publication,
+            cancellation_to_outcome: s.cancellation_to_outcome,
+        }
+    }
     pub fn outcome(&self) -> Option<Arc<S>> {
         self.0.lock().outcome.clone()
     }
     pub fn cancelled(&self) -> bool {
-        self.0.lock().cancelled
+        self.0.lock().cancelled_at.is_some()
     }
     pub fn cancel(&self) {
         let mut s = self.0.lock();
-        if s.cancelled || s.outcome.is_some() {
+        if s.cancelled_at.is_some() || s.outcome.is_some() {
             return;
         }
-        s.cancelled = true;
+        s.cancelled_at = Some(Instant::now());
         let discard = std::mem::take(&mut s.input.pending);
         self.0.wake(&mut s);
         drop(s);
@@ -205,7 +252,10 @@ pub fn open<I, O, S>(input: Limits, output: Limits, abandoned: S) -> Endpoints<I
             input: Queue::new(input),
             output: Queue::new(output),
             finished: false,
-            cancelled: false,
+            opened: Instant::now(),
+            cancelled_at: None,
+            first_publication: None,
+            cancellation_to_outcome: None,
             detached: false,
             outcome: None,
             epoch: Epoch(0),
@@ -236,7 +286,7 @@ impl<I, O, S> Sender<I, O, S> {
         let bytes = value.retained_bytes();
         let shared = &self.control.0;
         let mut s = shared.lock();
-        if s.finished || s.cancelled || s.outcome.is_some() {
+        if s.finished || s.cancelled_at.is_some() || s.outcome.is_some() {
             return Err(Rejected::Closed(value));
         }
         let value = s.input.admit(value, bytes)?;
@@ -279,7 +329,7 @@ impl<I: Send + 'static, O: Send + 'static, S: Send + Sync + 'static> Worker<I, O
     pub fn try_input(&mut self) -> Input<I> {
         let shared = self.control.0.clone();
         let mut s = shared.lock();
-        if s.cancelled {
+        if s.cancelled_at.is_some() {
             return Input::Cancelled;
         }
         let Some((value, bytes)) = s.input.pending.pop_front() else {
@@ -304,7 +354,7 @@ impl<I: Send + 'static, O: Send + 'static, S: Send + Sync + 'static> Worker<I, O
     {
         let bytes = value.retained_bytes();
         let mut s = self.control.0.lock();
-        if s.cancelled {
+        if s.cancelled_at.is_some() {
             return Err(Rejected::Closed(value));
         }
         let value = s.output.admit(value, bytes)?;
@@ -324,11 +374,11 @@ impl<I: Send + 'static, O: Send + 'static, S: Send + Sync + 'static> Worker<I, O
         let shared = &self.control.0;
         let bytes = value.retained_bytes();
         let mut s = shared.lock();
-        if s.cancelled {
+        if s.cancelled_at.is_some() {
             return Err(Rejected::Closed(value));
         }
         let value = s.output.admit(value, bytes)?;
-        s.output.enqueue(value, bytes);
+        s.publish(value, bytes);
         shared.wake(&mut s);
         Ok(())
     }
@@ -340,6 +390,7 @@ impl<I, O, S> Worker<I, O, S> {
     fn settle(&self, outcome: S) {
         let shared = &self.control.0;
         let mut s = shared.lock();
+        s.cancellation_to_outcome = s.cancelled_at.map(|at| at.elapsed());
         s.outcome = Some(Arc::new(outcome));
         let discard = std::mem::take(&mut s.input.pending);
         shared.wake(&mut s);
@@ -404,7 +455,7 @@ impl<I, O, S> Staged<'_, I, O, S> {
         let shared = &self.worker.control.0;
         let mut s = shared.lock();
         if !s.detached {
-            s.output.enqueue(self.value, self.bytes);
+            s.publish(self.value, self.bytes);
             shared.wake(&mut s);
         }
     }
@@ -473,6 +524,25 @@ mod tests {
         control.cancel();
         assert!(!control.cancelled());
         assert_eq!(*held, "1");
+        let metrics = control.metrics();
+        assert_eq!(
+            metrics.input,
+            QueueMetrics {
+                peak_items: 1,
+                peak_bytes: 1,
+                accepted: 2,
+                blocked_attempts: 1,
+            }
+        );
+        assert_eq!(
+            metrics.output,
+            QueueMetrics {
+                accepted: 1,
+                ..metrics.input
+            }
+        );
+        assert!(metrics.first_publication.is_some());
+        assert!(metrics.cancellation_to_outcome.is_none());
     }
 
     #[test]
@@ -617,5 +687,77 @@ mod tests {
         drop(worker);
         assert_eq!(*control.outcome().unwrap(), "failed");
         drop(reader);
+    }
+    #[test]
+    fn fixed_gain_and_finite_sum_match_all_four_delivery_shapes() {
+        // A fake executor binds the gain once. Each packet contributes a
+        // delta. Only this contract declares summation a lossless fold.
+        #[derive(Debug, Clone, Copy)]
+        struct Sample(i32);
+        impl Payload for Sample {
+            fn retained_bytes(&self) -> usize {
+                size_of::<i32>()
+            }
+        }
+        let gain = 3;
+        let source = [4, -2, 7];
+        let direct = |xs: &[i32]| xs.iter().sum::<i32>() * gain;
+        let expected = direct(&source); // direct once -> once, no endpoints
+        for (stream_input, stream_output) in [(false, true), (true, false), (true, true)] {
+            let Endpoints {
+                mut sender,
+                mut worker,
+                mut reader,
+                control,
+            } = open::<Sample, Sample, _>(limits(1), limits(1), "abandoned");
+            let mut folded = 0;
+            let mut sum = 0;
+            for fixed in source {
+                let value = if stream_input {
+                    sender.try_send(Sample(fixed)).unwrap();
+                    let Input::Packet(item) = worker.try_input() else {
+                        panic!()
+                    };
+                    item.0
+                } else {
+                    // The fixed input is already available to the executor.
+                    fixed
+                };
+                let delta = direct(&[value]);
+                if stream_output {
+                    worker.try_publish(Sample(delta)).unwrap();
+                    let Delivery::Publication(item) = reader.try_next() else {
+                        panic!()
+                    };
+                    folded += item.0;
+                } else {
+                    sum += delta;
+                    assert!(matches!(reader.try_next(), Delivery::Pending));
+                }
+            }
+            sender.finish();
+            assert!(matches!(worker.try_input(), Input::Finished));
+            if !stream_output {
+                worker.try_publish(Sample(sum)).unwrap();
+            }
+            worker.complete("committed");
+            if !stream_output {
+                let Delivery::Publication(item) = reader.try_next() else {
+                    panic!()
+                };
+                folded = item.0;
+            }
+            assert_eq!(folded, expected);
+            assert!(matches!(reader.try_next(),Delivery::Terminal(s) if *s=="committed"));
+            assert!(matches!(reader.try_next(), Delivery::End));
+            assert_eq!(
+                control.metrics().input.accepted,
+                if stream_input { 3 } else { 0 }
+            );
+            assert_eq!(
+                control.metrics().output.accepted,
+                if stream_output { 3 } else { 1 }
+            );
+        }
     }
 }

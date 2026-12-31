@@ -10,6 +10,26 @@ public final class Model: Sendable {
     public let version: UInt32
     public let availability: Availability
 
+    fileprivate let speech: SpeechCapability?
+
+    private enum Key: String, CodingKey { case entry, contract, version, availability }
+    private enum Field: String, CodingKey { case io }
+
+    public init(from decoder: Decoder) throws {
+      let data = try decoder.container(keyedBy: Key.self)
+      entry = try data.decodeIfPresent(String.self, forKey: .entry)
+      contract = try data.decode(String.self, forKey: .contract)
+      version = try data.decode(UInt32.self, forKey: .version)
+      availability = try data.decode(Availability.self, forKey: .availability)
+      if contract == "pkg.nxrt.speech.encoder_decoder", version == 1,
+         availability.status == "needs_preparation" {
+        speech = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(SpeechCapability.self, forKey: .io)
+      } else {
+        speech = nil
+      }
+    }
+
     public struct Availability: Decodable, Sendable {
       public let status: String
       public let field: String?
@@ -18,6 +38,8 @@ public final class Model: Sendable {
   }
 
   public let descriptors: [Descriptor]
+  /// Declaration only. Successful preparation still depends on weights and memory.
+  public let speech: SpeechCapability?
   /// Complete Rust projection, including logical keys, constraints and defaults.
   public let descriptorData: Data
   let worker: Worker
@@ -26,6 +48,7 @@ public final class Model: Sendable {
     self.worker = worker
     descriptorData = data
     descriptors = try JSONDecoder().decode([Descriptor].self, from: data)
+    speech = descriptors.lazy.compactMap(\.speech).first
   }
 
   public static func inspect(_ root: URL, maxLoadBytes: Int? = nil,
@@ -66,10 +89,32 @@ public final class Model: Sendable {
     }
   }
 
-  public func prepareTensors(entry: String? = nil) async throws -> TensorModel {
+  public func preparePublications(entry: String? = nil) async throws -> PublicationModel {
     guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
     try await worker.perform {
-      try check(nxrt_prepare_tensor_model($0, entry), "Preparing tensor model")
+      try check(nxrt_prepare_tensor_model($0, entry, "nxrt.publications", 1), "Preparing publications")
+    }
+    return PublicationModel(model: self)
+  }
+
+  public func prepareSynthesis() async throws -> Synthesizer {
+    Synthesizer(tensors: try await prepareTensors(contract: "pkg.nxrt.synthesis.characters"))
+  }
+
+  public func prepareForeground() async throws -> ForegroundModel {
+    ForegroundModel(tensors: try await prepareTensors(contract: "pkg.nxrt.foreground"))
+  }
+
+  public func prepareClassifier() async throws -> ClassificationModel {
+    let model = try await prepareTensors(contract: "pkg.nxrt.classification")
+    return ClassificationModel(tensors: model)
+  }
+
+  public func prepareTensors(entry: String? = nil, contract: String = "nxrt.tensor", version: UInt32 = 1) async throws -> TensorModel {
+    guard !contract.isEmpty, !contract.utf8.contains(0) else { throw NXRTError("Provide a contract ID without NUL.") }
+    guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
+    try await worker.perform {
+      try check(nxrt_prepare_tensor_model($0, entry, contract, version), "Preparing tensor model")
     }
     return TensorModel(model: self)
   }
@@ -84,6 +129,122 @@ public struct TensorModel: Sendable {
 
   public func run(_ inputs: [String: Tensor], outputs: [String]) async throws -> [String: Tensor] {
     try await model.worker.perform { try invoke($0, inputs, outputs, using: nxrt_run_tensor_model) }
+  }
+
+  public func close() async { await model.close() }
+}
+
+
+/// Class indices in descending score order with aligned probabilities.
+public struct Classification: Sendable {
+  public let indices: [Int64]
+  public let probabilities: [Float]
+}
+
+public struct ClassificationModel: Sendable {
+  fileprivate let tensors: TensorModel
+
+  public func classify(_ input: Tensor) async throws -> Classification {
+    let result = try await tensors.run(["input": input], outputs: ["indices", "probabilities"])
+    guard let indices = try result["indices"]?.int64s(), let probabilities = try result["probabilities"]?.floats(),
+          !indices.isEmpty, indices.count == probabilities.count else {
+      throw NXRTError("Incomplete classification ranking. Check the native SDK version.")
+    }
+    return Classification(indices: indices, probabilities: probabilities)
+  }
+
+  public func close() async { await tensors.close() }
+}
+
+/// Maps an RGB8 canvas to one aligned plane of foreground probabilities.
+public struct ForegroundModel: Sendable {
+  fileprivate let tensors: TensorModel
+
+  public func segment(_ rgb: Tensor) async throws -> Tensor {
+    let result = try await tensors.run(["rgb": rgb], outputs: ["mask"])
+    guard let mask = result["mask"] else { throw NXRTError("Missing foreground mask. Check the native SDK version.") }
+    return mask
+  }
+
+  public func close() async { await tensors.close() }
+}
+
+/// One complete mono float32 prediction at its source sample rate.
+public struct Waveform: Sendable {
+  public let samples: Tensor
+  public let sampleRate: Int
+}
+
+public struct Synthesizer: Sendable {
+  fileprivate let tensors: TensorModel
+
+  public func synthesize(_ text: String) async throws -> Waveform {
+    let bytes = Data(text.utf8)
+    let input = Tensor(dataType: 2, shape: [Int64(bytes.count)], bytes: bytes)
+    let result = try await tensors.run(["text": input], outputs: ["samples", "sample_rate"])
+    guard let samples = result["samples"], let rate = try result["sample_rate"]?.int64s().first, rate > 0 else {
+      throw NXRTError("Incomplete waveform. Check the native SDK version.")
+    }
+    return Waveform(samples: samples, sampleRate: Int(rate))
+  }
+
+  public func close() async { await tensors.close() }
+}
+
+/// Original envelope inside a committed journal. Inapplicable counters are zero.
+public struct Publication: Sendable {
+  public enum Kind: Int32, Sendable { case materialized = 1, event, revision, commit }
+  public enum Operation: Int32, Sendable { case none, append, replace, retract, finalize }
+  public let kind: Kind
+  public let operation: Operation
+  public let provisional: Bool
+  public let output, stream: String
+  public let sequence, revision, lineage, base, transaction, baseline: UInt64
+  public let payload: Tensor?
+
+  fileprivate init(_ row: NxrtPublication) throws {
+    guard let family = Kind(rawValue: row.kind), let op = Operation(rawValue: row.operation) else {
+      throw NXRTError("Unrecognized publication. Check the native SDK version.")
+    }
+    kind = family
+    operation = op
+    provisional = row.provisional != 0
+    output = String(decoding: UnsafeBufferPointer(start: row.output, count: row.output_len), as: UTF8.self)
+    stream = String(decoding: UnsafeBufferPointer(start: row.stream, count: row.stream_len), as: UTF8.self)
+    sequence = row.sequence
+    revision = row.revision
+    lineage = row.lineage
+    base = row.base
+    transaction = row.transaction
+    baseline = row.baseline
+    let key = output
+    payload = try row.payload.map { try Tensor(copying: $0, name: key) }
+  }
+}
+
+/// One bounded journal per call, copied on the model worker after commit.
+public struct PublicationModel: Sendable {
+  fileprivate let model: Model
+
+  public func run(_ inputs: [String: Tensor], maxItems: Int, maxBytes: Int) async throws -> [Publication] {
+    guard maxItems > 0, maxBytes > 0 else { throw NXRTError("Use positive publication item and byte limits.") }
+    try Task.checkCancellation()
+    return try await model.worker.perform { handle in
+      var journal: OpaquePointer?
+      try withTensors(inputs) { feeds in
+        try check(nxrt_run_publications(handle, feeds, feeds.count, maxItems, maxBytes, &journal),
+                  "Running publication workflow")
+      }
+      defer { nxrt_release_journal(journal) }
+      var records: [Publication] = []
+      while true {
+        var row = NxrtPublication()
+        try check(nxrt_next_publication(journal, &row), "Reading publication")
+        guard row.kind != 0 else { return records }
+        defer { nxrt_release_value(row.payload) }
+        records.append(try Publication(row))
+      }
+    }
   }
 
   public func close() async { await model.close() }

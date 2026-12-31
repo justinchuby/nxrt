@@ -122,6 +122,8 @@ jobs:
           cargo check --locked -p nxrt-genai-capi --target aarch64-linux-android
           mobile/android/stage-maven.sh :playground:assembleDebug :playground:assembleDebugAndroidTest \
             :playground:testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest --tests ai.nxrt.playground.SpeechStreamTest --tests ai.nxrt.playground.CatalogTest
+          python3 mobile/test_stage_speech.py
+          python3 mobile/test_catalog.py
           python3 mobile/test_replay.py
           python3 mobile/test_startup.py
           python3 mobile/test_drift_attention.py

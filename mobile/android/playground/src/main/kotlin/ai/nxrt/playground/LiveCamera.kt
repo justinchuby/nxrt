@@ -70,7 +70,8 @@ internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: File, host
             withContext(worker) {
                 val labels = assets.open("synset.txt").bufferedReader().use { it.readLines() }
                 withNormalizer(host) { normalizer ->
-                    Stage.open("mobilenet", model.absolutePath, maxLoadBytes = 16_000_000, admission = host).use { classifier ->
+                    Stage.withModel("mobilenet", model, maxLoadBytes = 16_000_000, admission = host) { owner ->
+                        val classifier = owner.prepareClassifier()
                         while (true) {
                             val bitmap = withTimeoutOrNull(10000) {
                                 val frame = frames.receive()
@@ -79,7 +80,7 @@ internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: File, host
                             ensureActive()
                             val input = normalizer.run(mapOf("rgb" to bitmap.input()), listOf("input"))
                             ensureActive()
-                            val scores = classifier.run(input, listOf("output")).getValue("output").toFloatArray()
+                            val scores = classifier.classify(input.getValue("input"))
                             val prediction = predictScores(scores, labels)
                             withContext(Dispatchers.Main.immediate) { show(bitmap, prediction) }
                             delay(250)

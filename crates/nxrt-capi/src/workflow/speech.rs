@@ -30,6 +30,8 @@ pub struct NxrtSpeechOptions {
     pub language: *const c_char,
     pub mode: *const c_char,
     pub timing: i32,
+    /// Set to one to convert continuous source PCM to the frontend rate.
+    pub resample: i32,
     pub max_window_samples: usize,
     pub input_items: usize,
     pub input_bytes: usize,
@@ -119,6 +121,11 @@ pub unsafe extern "C" fn nxrt_start_speech(
                     0 => false,
                     1 => true,
                     _ => return Err(invalid("speech timing must be 0 or 1")),
+                },
+                resample: match o.resample {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("speech resample must be 0 or 1")),
                 },
                 max_window_samples: positive(o.max_window_samples, "max_window_samples")?,
                 input: Limits {
@@ -462,6 +469,56 @@ pub unsafe extern "C" fn nxrt_speech_outcome(
                 *status = 5;
                 return Err(failed(e));
             }
+        };
+        Ok(())
+    })
+}
+
+/// Peaks include leased payloads. Blocked counts measure attempts, including
+/// retries. Times are nanoseconds, or -1 when the interval was not observed.
+#[repr(C)]
+pub struct NxrtSpeechMetrics {
+    pub input_peak_items: usize,
+    pub input_peak_bytes: usize,
+    pub input_accepted: u64,
+    pub input_blocked: u64,
+    pub output_peak_items: usize,
+    pub output_peak_bytes: usize,
+    pub output_accepted: u64,
+    pub output_blocked: u64,
+    pub first_publication_ns: i64,
+    pub cancellation_to_outcome_ns: i64,
+}
+
+/// Snapshot the run without draining publications. A waiter retained across
+/// run release can read the final metrics after the owner has settled.
+/// # Safety
+/// Borrow a live waiter and a disjoint writable metrics slot through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_speech_metrics(
+    wait: *const NxrtSpeechWait,
+    out: *mut NxrtSpeechMetrics,
+) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: caller keeps both slots live and disjoint.
+        let (Some(wait), Some(out)) = (unsafe { (wait.as_ref(), out.as_mut()) }) else {
+            return Err(invalid("provide a speech waiter and a metrics slot"));
+        };
+        let m = wait.control.metrics();
+        let nanos = |time: Option<std::time::Duration>| {
+            time.map_or(-1, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        };
+        *out = NxrtSpeechMetrics {
+            input_peak_items: m.input.peak_items,
+            input_peak_bytes: m.input.peak_bytes,
+            input_accepted: m.input.accepted,
+            input_blocked: m.input.blocked_attempts,
+            output_peak_items: m.output.peak_items,
+            output_peak_bytes: m.output.peak_bytes,
+            output_accepted: m.output.accepted,
+            output_blocked: m.output.blocked_attempts,
+            first_publication_ns: nanos(m.first_publication),
+            cancellation_to_outcome_ns: nanos(m.cancellation_to_outcome),
         };
         Ok(())
     })
