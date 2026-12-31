@@ -1,5 +1,9 @@
 # Build a server with the Rust API
 
+See [usage validators](architecture/decisions/usage.md) for the boundary
+between a protocol adapter and the reusable serving API, with video and chat
+conformance examples.
+
 ## Share the built-in server's runtime
 
 Use `nxrt-serving` directly or enable the `serving` feature of `nxrt` and

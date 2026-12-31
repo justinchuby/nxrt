@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-30T23:27:32-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-30T23:43:19-08:00`
 
 **Any Model, Anywhere.**
 
@@ -148,6 +148,16 @@ See [SDK design](SDK_DESIGN.md) for selection and ownership,
 [streaming workflows](STREAMING_WORKFLOW.md) for delivery and
 [the application chapter](../whitepaper/05a-applications.md) for the
 public consumer test.
+
+### Public consumers test these boundaries
+
+Playground exercises the public SDK. OpenAI-compatible and NVIDIA NIM-style
+routes exercise the public serving layer. Let protocol adapters translate
+requests, delivery and connection lifetimes. Keep reusable driver, model
+admission and execution semantics below the transport. Test the same task
+through different callers and different tasks through one loaded package.
+The [usage validation matrix](decisions/usage.md) distinguishes a router
+fixture from an independent client and a real model run.
 
 ## Language bindings and binary boundaries
 
@@ -353,9 +363,10 @@ portable graph -> required ingress and validation -> candidate regions
 ```
 
 Keep two representations at this boundary, the graph and the executable.
-Use the existing graph for progressive rewrites. An EP may directly execute
-a standard operation, introduce a private operation, compile a closed region
-or use its own internal IR. It need not implement all four. Ordinary Rust
+Use the existing graph for progressive rewrites. An EP can [choose among four routes](FUSION.md#choose-how-to-execute-a-region)
+for different regions. It can dispatch standard nodes, emit a typed private
+call, bind a source region directly to kernels without changing the graph,
+or compile a partition. A provider may use its own internal IR. Ordinary Rust
 functions can express pass order. Add an abstraction only when it removes
 more complexity than it introduces.
 

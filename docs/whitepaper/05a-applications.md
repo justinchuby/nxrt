@@ -1,6 +1,6 @@
 # 5a · From models to applications
 
-Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-30T23:08:44-08:00`
+Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-30T23:43:19-08:00`
 
 A developer ships live captions. Six months later a better recognizer comes
 along. The old model uses an encoder and a decoder. Its replacement uses a
@@ -93,10 +93,30 @@ choose a font, the SDK can leave that choice to the app.
 | --- | --- |
 | Playground | Missing task semantics or lifecycle controls in the public SDK |
 | CLI | A package that needs undocumented setup to run offline |
-| Server | Admission or batching that fails under concurrent requests |
+| OpenAI-compatible server | Stream and cancel a chat request without losing the last committed turn. |
+| NVIDIA NIM-style inference | Select a supported world-model task from one package and reject an incompatible mode. |
 | Coding agent | Expensive resume, broken forks or state lost across tool calls |
 | Multimodal app | Component ordering assumptions hidden in a demo |
 | Independent provider | A plugin contract that works only with private runtime types |
+
+## The client we did not write
+
+A client submits a video job and closes the connection. Another client
+disconnects halfway through a live answer. Should inference stop? A durable
+job can be expected to continue. An abandoned live stream may need prompt
+cancellation. A single rule tied to socket lifetime cannot serve both.
+
+That makes a protocol adapter a particularly useful usage validator. It
+translates a client's expectations into public serving operations. If it
+has to implement its own diffusion loop to deliver the video, we have
+learned something about the limits of our execution interface.
+
+NXRT's [six-route test](../../crates/nxrt-server/tests/workflow_http/world_model_routes.rs)
+drives one test package through chat, image, video, action and unified
+inference routes. The next question is whether an independent client can
+drive a real model such as Cosmos through a supported subset without a
+private shortcut. The [validation matrix](../architecture/decisions/usage.md)
+keeps these claims separate.
 
 This brings us back to software overfitting. The first recognizer helped us
 design the interface. **The second recognizer tests whether we discovered

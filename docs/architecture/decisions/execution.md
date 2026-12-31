@@ -1,10 +1,15 @@
 # From a region to a reusable call
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T23:43:19-08:00`
 
 **Decision.** Select a legal implementation of an observable region. Leave
 its internal graph, kernel count and compilation strategy to the provider.
 Reuse the preparation only while the facts used to justify it still hold.
+
+A claim can bind several unchanged source nodes directly to a handwritten
+kernel or a short sequence. A private graph rewrite and a compiled binary
+are separate options. See the [four execution routes](../FUSION.md#choose-how-to-execute-a-region)
+for ownership, invalidation and evidence specific to each representation.
 
 ## A claim is a promise about the source
 

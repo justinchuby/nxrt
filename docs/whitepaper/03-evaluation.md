@@ -1,6 +1,6 @@
 # 3 · What counts as an improvement?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:46:36-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:43:19-08:00`
 
 A laptop application loads a model, answers one question and exits. A server
 keeps the same model resident for days. Both teams ask us to make inference
@@ -108,5 +108,31 @@ An agent may discover a defect in the evaluator itself. Review that change
 independently and run both implementations under the corrected evaluation.
 Otherwise the optimizer can improve its score simply by moving the finish
 line.
+
+## Can somebody build the application?
+
+An inference engine can pass every operator test, win a latency benchmark
+and still make live captions impossible. Perhaps the only public call
+returns text after the recording ends. A faster implementation of that
+call leaves the developer stuck.
+
+```text
+candidate program ──┬─ correctness   Are the promised results valid?
+                    ├─ performance   At what cost on the target?
+                    └─ usage         Can a caller complete the task?
+                                 ↓
+                     evidence for the next experiment
+```
+
+A **usage validator** exercises the product through a public contract.
+For a promised live-caption interface, delivery before end of input on a
+qualifying trace is a feasibility condition. Time to the first useful
+caption is an objective. An unfamiliar application's unmet need may instead
+be evidence that we should revisit the contract in the outer loop.
+
+A demo we wrote can quietly adapt to our limitations. An existing client
+brings expectations we did not choose. Once we tune against its requests,
+reserve a different client or workload for the next test of generalization.
+[Chapter 5a](05a-applications.md) applies this idea to real protocols.
 
 [Contents](README.md) · [Next — Designing the optimizer](04-evolution.md)
