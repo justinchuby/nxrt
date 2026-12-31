@@ -122,6 +122,7 @@ fn batches(ctx: &mut TranslationContext, routing: &Routing) -> Option<Batches> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KernelKind {
+    GroupedN,
     Matvec,
     Tiled,
 }
@@ -147,6 +148,8 @@ pub(crate) struct Matmul<'a> {
     pub routing: Option<&'a Routing>,
     /// Load-order hint; the reader still maps every element to its source address.
     pub k_contiguous: bool,
+    /// Plain row-major activations and one integer byte per QDQ weight.
+    pub direct_int8: bool,
     pub header: &'a str,
     pub shape: &'a [i32],
     pub dtype: mlx::mlx_dtype,
@@ -167,10 +170,6 @@ impl Matmul<'_> {
         if total == 0 || self.k == 0 {
             return Ok(None);
         }
-        let mut inputs = ["x", "w", "xscale", "wscale", "xzero", "wzero"]
-            .into_iter()
-            .zip(self.operands)
-            .collect::<Vec<_>>();
         let mut templates = vec![
             ("M", self.m),
             ("K", self.k),
@@ -182,18 +181,44 @@ impl Matmul<'_> {
         let device_routes = self
             .routing
             .is_some_and(|r| matches!(r.values, RoutingValues::ProvenDevice));
-        const KERNELS: &[KernelKind] = &[KernelKind::Matvec, KernelKind::Tiled];
+        const KERNELS: &[KernelKind] =
+            &[KernelKind::Matvec, KernelKind::GroupedN, KernelKind::Tiled];
         let Some(choice) = nxrt_ep_api::registry::select_kernel(KERNELS, |kind| match kind {
             KernelKind::Matvec => {
                 self.k_contiguous
                     && (routes <= SMALL_GROUP_ROWS || device_routes)
                     && total.checked_mul(32).is_some()
             }
+            // For small routed products, read the checked IDs directly.
+            // Each route rereads K*N weight bytes. Limit that logical work
+            // to 32 MiB even for wide banks. On the 256x128 route sweep
+            // the tiled reader overtakes this path between 1024 and 2048.
+            KernelKind::GroupedN => {
+                self.direct_int8
+                    && !self.k_contiguous
+                    && self.routing.is_some()
+                    && !device_routes
+                    && routes <= 1024
+                    && i64::from(total) * i64::from(self.k) <= 32 * 1024 * 1024
+                    && self.k <= 256
+                    && self.n >= 32
+            }
             KernelKind::Tiled => true,
         }) else {
             return Ok(None);
         };
         let kind = *choice.implementation;
+        let [x, w, xscale, wscale, xzero, wzero] = self.operands;
+        let mut inputs = Vec::with_capacity(9);
+        inputs.extend([("x", x), ("w", w)]);
+        if kind != KernelKind::GroupedN {
+            inputs.extend([
+                ("xscale", xscale),
+                ("wscale", wscale),
+                ("xzero", xzero),
+                ("wzero", wzero),
+            ]);
+        }
         let (grid, group, name, source) = if kind == KernelKind::Matvec {
             let indices = self
                 .routing
@@ -205,6 +230,16 @@ impl Matmul<'_> {
                 [threads.min(256), 1, 1],
                 c"mlx_weight_matvec",
                 include_str!("../../metal/matmul/weight_matvec.metal"),
+            )
+        } else if kind == KernelKind::GroupedN {
+            let routing = self.routing.expect("selected grouped reader");
+            inputs.extend([("wscale", wscale), ("wzero", wzero)]);
+            inputs.push(("indices", routing.indices));
+            (
+                [self.n, routes, 1],
+                [128.min(self.n), 1, 1],
+                c"mlx_qdq_grouped_n",
+                include_str!("../../metal/qdq/grouped_n.metal"),
             )
         } else {
             let batches = if let Some(routing) = self.routing {

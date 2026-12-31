@@ -4802,11 +4802,12 @@ fresh compilation to reproduce the partition, target rule counts and
 output bytes. MLX compiler selectors may run again. This check proves
 public recompilation only.
 
-The separate `--strict-session` step checks that all four named tests
+The separate `--strict-session` step checks that all five named tests
 exist before running them. It directly loads independently authored
 private packed and QDQ calls without weight producers, exercises padded
 LUT4 in both orientations with three rounding modes, rejects malformed
-private contracts and checks extra affine rounding. The strict tests
+private contracts, checks extra affine rounding and retries live grouped IDs
+after rejecting negative and out-of-bank routes. The strict tests
 and the source sweep exercise distinct graphs. Neither proves persistence
 of an opaque Metal executable.
 
@@ -4977,3 +4978,51 @@ and four misses on an incompatible target. Its placement check inspects
 the compiled whole region because the public graph retains source nodes.
 These results cover correctness and process lifetime on the tested
 device. They do not establish a timing improvement.
+
+#### MLX grouped byte QDQ dispatch (#6928 P5)
+
+The shared MLX weight selector can now choose `mlx_qdq_grouped_n`.
+Each thread computes one output column in FP32, uses the validated live
+expert ID and reuses the same weight reader for dequantization, including
+scale and zero-point indexing. This avoids grouping rows on the host and
+creating three Metal inputs for the route map, expert list and offsets.
+The private ONNX call and its serialized attributes are unchanged.
+
+Only weight-only INT8 or UINT8, row-major X, N-contiguous W, N at least
+32 and K at most 256 qualify. The selector caps routes at 1024 and
+logical weight reads at 32 MiB (routes × K × N bytes). This is a bound
+on shader work, not a measurement of DRAM traffic. Device-only TopK
+proofs, packed formats and FP8 retain their existing admission rules.
+
+The grouped sweep above now includes M=33, 64, 128, 256, 512, 1024
+and 2048 with two selections and two experts. On the same macOS arm64
+host, exploratory direct-only and tiled-only builds gave the following
+medians of five active/disabled ratios (100 runs per arm). These were
+separate sweeps. Ratios below one favor the fused reader.
+
+| Routes | Direct | Tiled |
+| ---: | ---: | ---: |
+| 66 | 0.986 | 1.081 |
+| 256 | 0.987 | 1.103 |
+| 512 | 1.000 | 1.079 |
+| 1024 | 1.028 | 1.065 |
+| 2048 | 1.069 | 1.020 |
+| 4096 | 1.142 | 0.985 |
+
+With final selection, two sweeps each ran 18 shapes in five processes
+per shape and 100 runs per arm. All 180 pairs passed exact ONNX reference
+parity and public recompilation. Both arms matched the corresponding
+output digests from the tiled baseline across all shapes. On the
+original 11 shapes, 41/55 and 44/55 pairs favored fusion. The medians
+of the 11 per-shape ratios were 0.983 and 0.973. Pooling ten ratios per
+shape, all 11 medians were below one (0.965–0.991). Individual processes
+varied substantially, including a first-sweep median of 1.003 at M=16.
+The expanded sweep still showed costs relative to disabling the rule
+at 1024 and 2048 routes (pooled ratios 1.025 and 1.022). At 4096 the
+ratio was 0.989. This does not measure whole-model throughput.
+
+All nine ignored strict Metal tests passed, including INT8 and UINT8
+private reload, negative and out-of-range ID refusal and same-session
+retry with duplicate IDs. The full source gate again passed 343 paired
+cases with exact parity and public replay, 29 unsupported controls and
+three empty cases. Only the paired cases establish comparative parity.

@@ -310,6 +310,40 @@ fn encoded_consumers_reload_without_weight_producers() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a built MLX dylib and Metal GPU"]
+fn reloaded_grouped_qdq_checks_live_routes_before_every_launch() -> anyhow::Result<()> {
+    use nxrt_loader::{Model, encode_model, load_model_ir_bytes};
+    let op = "QdqGroupedMatMul";
+    for bank in [
+        weight_cases::Bank::Qdq(DataType::Int8),
+        weight_cases::Bank::Qdq(DataType::Uint8),
+    ] {
+        let bytes = {
+            let mut graph = weight_cases::graph(op, true, bank);
+            let ids = graph.node(NodeId(0)).inputs()[6].unwrap();
+            graph.remove_initializer(ids).unwrap();
+            graph.add_input(ids);
+            encode_model(&Model::new(&graph))?
+        };
+        let mut run = session(load_model_ir_bytes(&bytes, &Default::default())?)?;
+        let x = export::input(op, bank)?;
+        let mut launch = |ids: [i64; 2]| {
+            let ids = Tensor::from_i64(&[1, 2], &ids)?;
+            run.run(&[("x", &x), ("ids", &ids)])
+                .map(|y| y[0].to_vec_f32())
+        };
+        let expected = weight_cases::expected(op, bank)?;
+        assert_eq!(launch([1, 0])?, expected);
+        for bad in [[0, -1], [2, 0]] {
+            let err = launch(bad).unwrap_err();
+            assert!(format!("{err:#}").contains("group_indices"), "{err:#}");
+            assert_eq!(launch([0, 0])?, expected[32..].repeat(2));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built MLX dylib and Metal GPU"]
 fn encoded_consumers_decline_invalid_private_contracts() {
     use nxrt_ir::Attribute::{Int, Ints};
     // These are source semantics. Selecting the Metal reader and silently

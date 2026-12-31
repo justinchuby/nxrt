@@ -797,6 +797,7 @@ impl Product<'_> {
                 n: self.n,
                 routing: self.routing,
                 k_contiguous: self.trans_b,
+                direct_int8: !self.trans_a && self.w.float8.is_none(),
                 header: &header,
                 shape,
                 dtype: F32,
@@ -806,6 +807,7 @@ impl Product<'_> {
                 return Ok(Some((
                     y,
                     Some(match (kind, self.w.float8.is_some()) {
+                        (KernelKind::GroupedN, _) => "mlx_qdq_grouped_n",
                         (KernelKind::Matvec, false) => "mlx_qdq_matvec",
                         (KernelKind::Tiled, false) => "mlx_qdq_tiled_matmul",
                         (KernelKind::Matvec, true) => "mlx_fp8_matvec",

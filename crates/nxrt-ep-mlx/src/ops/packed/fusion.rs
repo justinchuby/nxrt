@@ -1070,6 +1070,7 @@ impl FusedWeight {
             n,
             routing,
             k_contiguous: self.k_contiguous(k, n, trans_b),
+            direct_int8: false,
             header: &header,
             shape,
             dtype,
@@ -1079,6 +1080,7 @@ impl FusedWeight {
             return Ok(None);
         };
         ctx.mark_fast(match kind {
+            KernelKind::GroupedN => unreachable!("direct reader requires byte QDQ weights"),
             KernelKind::Matvec => "mlx_packed_matvec",
             KernelKind::Tiled => "mlx_packed_tiled_matmul",
         });
