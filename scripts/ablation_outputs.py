@@ -44,12 +44,21 @@ def paired_timings(trials, order, expected_count=None):
 
 def reference_args(model, arrays, root):
     """Evaluate an authored ONNX graph once, independently of any optimized arm."""
-    from onnx import numpy_helper
+    import numpy as np
+    from onnx import helper, numpy_helper
     from onnx.reference import ReferenceEvaluator
 
     args = []
     outputs = ReferenceEvaluator(model).run(None, arrays)
     for index, (port, array) in enumerate(zip(model.graph.output, outputs, strict=True)):
+        tensor = port.type.tensor_type
+        shape = tuple(dim.dim_value for dim in tensor.shape.dim)
+        if (array.dtype != helper.tensor_dtype_to_np_dtype(tensor.elem_type)
+                or array.shape != shape or not np.isfinite(array).all()):
+            raise ValueError(f"{model.graph.name}: invalid reference for {port.name}, "
+                             f"expected finite {tensor.elem_type} {shape}, got {array.dtype} {array.shape}")
+        if root is None:
+            continue  # CI validates the oracle without adding files to the model directory.
         path = root / f"reference-{index}.pb"
         path.write_bytes(numpy_helper.from_array(array, port.name).SerializeToString())
         args.extend(["--reference-output", str(path)])

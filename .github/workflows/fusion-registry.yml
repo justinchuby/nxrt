@@ -77,6 +77,7 @@ jobs:
       - name: Verify Drift rewrite controls and replay without a GPU
         run: |
           set -o pipefail
+          "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_drift_ablation.py --terminal-math --fixtures "$RUNNER_TEMP/drift-terminal"
           export NXRT_DRIFT_TEST_MODELS="$RUNNER_TEMP/drift-matrix"
           "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_drift_ablation.py --fixtures "$NXRT_DRIFT_TEST_MODELS"
           cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation -- \

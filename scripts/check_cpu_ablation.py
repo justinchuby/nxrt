@@ -39,6 +39,49 @@ OTHER = {
 }
 
 
+def reference_model(model):
+    """Expand only the two packed formats authored below, without CPU EP code."""
+    if all(not node.domain for node in model.graph.node):
+        return model
+    # Preserve the original model on disk for the provider. Replace each
+    # projection in an independent copy and evaluate its consumers in ONNX.
+    reference = type(model)()
+    reference.CopyFrom(model)
+    graph = reference.graph
+    weights = {t.name: numpy_helper.to_array(t) for t in graph.initializer}
+    for node in graph.node:
+        if not node.domain:
+            continue
+        attrs = {a.name: h.get_attribute_value(a) for a in node.attribute}
+        k, n = attrs["K"], attrs["N"]
+        x, packed, *extra = node.input
+        data = weights[packed]
+        if node.domain != DOMAIN or data.dtype != np.uint8 or k % 32:
+            raise ValueError(f"unexpected projection layout for {packed}")
+        if (node.op_type == "BlockQuantizedMatMul" and not extra
+                and attrs == dict(K=k, N=n, format=b"gguf:q8_0", block_layout_version=1,
+                                  activation_arithmetic=b"float32")
+                and data.shape == (n, k // 32, 34)):
+            # Each Q8_0 block has one little-endian binary16 multiplier
+            # and 32 signed int8 coefficients, including negative values.
+            scales = data[..., :2].view("<f2").astype("<f4")
+            values = data[..., 2:].view("i1")
+        elif (node.op_type == "MatMulNBits" and len(extra) == 1
+              and attrs == dict(K=k, N=n, block_size=32, bits=4)
+              and data.shape == (n, k // 32, 16)):
+            scales = weights[extra[0]].reshape(n, k // 32, 1)
+            # Adjacent K values use low then high nibble, centered at 8.
+            pairs = np.stack((data & 15, data >> 4), axis=-1)
+            values = pairs.reshape(n, k // 32, 32).astype("i1") - 8
+        else:
+            raise ValueError(f"no independent decoder for {node.op_type} {packed}")
+        matrix = (values * scales).reshape(n, k).T
+        name = packed + "_dense"
+        graph.initializer.append(numpy_helper.from_array(matrix, name))
+        node.CopyFrom(h.make_node("MatMul", [x, name], list(node.output)))
+    return reference
+
+
 def case(kind, root):
     types = {}
     rng = np.random.default_rng(73)
@@ -56,12 +99,17 @@ def case(kind, root):
         facts[name] = dims
         return name
 
+    def block_scales(rows):
+        # Different row and block multipliers expose incorrect scale strides.
+        row, block = np.indices((rows, width // 32))
+        return ((1 + (3 * row + block) % 4) / 256).astype("<f4")
+
     def project(x, name, n=width):
         # Q8_0 blocks store an fp16 scale followed by 32 signed bytes.
         packed = rng.integers(-8, 9, size=(n, width // 32, 34), dtype=np.int8).view(
             np.uint8
         )
-        packed[:, :, :2] = np.array([0.015625], dtype="<f2").view(np.uint8)
+        packed[:, :, :2] = block_scales(n).astype("<f2").view(np.uint8).reshape(n, -1, 2)
         weight = init(name + "_weight", packed)
         return emit(
             "BlockQuantizedMatMul",
@@ -190,7 +238,7 @@ def case(kind, root):
             packed = init(
                 name + "_w", rng.integers(0, 256, (32, 8, 16), dtype=np.uint8)
             )
-            scale = init(name + "_s", np.full((32, 8), 0.015625, "<f4"))
+            scale = init(name + "_s", block_scales(32))
             return emit(
                 "MatMulNBits",
                 ["x", packed, scale],
@@ -285,8 +333,7 @@ def case(kind, root):
             arrays[name] = rng.uniform(-1, 1, dims).astype(dtype)
         arrays[name].tofile(path)
         args.extend(["--input", f"{name}={path}"])
-    if all(not node.domain for node in nodes):
-        args.extend(reference_args(proto, arrays, root))
+    args.extend(reference_args(reference_model(proto), arrays, root))
     return args
 
 
@@ -364,8 +411,7 @@ def check(args, root, kind):
     plan, disabled, outputs, _, _, error, profile = evidence
     row = dict(rule=rule_key(kind), profile=profile, plan=plan, control=disabled,
                reloaded_outputs=outputs, max_abs=error)
-    if "--reference-output" in inputs:
-        row["reference_max_abs"] = control["reference_max_abs"]
+    row["reference_max_abs"] = control["reference_max_abs"]
     if args.baseline_bench:
         if any(trace != evidence for _, trace in trials[1:]):
             raise RuntimeError("build profile, plan, rule counts, output count or maximum error changed")

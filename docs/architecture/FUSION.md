@@ -623,7 +623,7 @@ as a named TensorProto with inline raw bytes. Supply one
 name, dtype, dimensions and byte length. Each path must agree with the
 reference and with its counterpart before warm samples start.
 `reference_max_abs` reports the two independent errors. Private source
-operators need their own oracle and have no such field here.
+operators use the independent fixture expansions below.
 
 Using the commands above with ONNX 1.24.0, a debug bench based on
 9733b3f81 and virtual Metal, nine standard CPU cases with 12 outputs
@@ -645,6 +645,42 @@ Append `--baseline-library "$A/libnxrt_ep_drift.dylib"` to the spatial
 command to compare two plugins with a fixed bench. The two plugin builds
 used for the combined provider checks passed all four ABBA comparisons
 under tq with `--runs 1`. This short run tests eligibility only.
+
+#### Packed and narrow reference coverage
+
+On 79e4e8b75 plus the reference changes, the CPU check expands the
+fixture variants of Q8_0 and four-bit MatMulNBits to dense MatMul
+in a copy of the source graph. It reads signed coefficients and the
+binary16 scale header for Q8_0. It unpacks low nibbles first and
+subtracts the implicit midpoint for MatMulNBits. Scales vary by row
+and block. All 16 CPU cases passed with 21 reloaded outputs and
+maximum reference error 9.54e-7. Earlier constant-scale fixtures
+have different inputs and cannot be paired with these results.
+
+Run the [Drift check](../../scripts/check_drift_ablation.py) above
+three times, first without a filter, then with `--immutable-calls`
+and `--terminal-math`. The independent graph expands SumSquares,
+PermutedGate and Snake to standard operators. For projection pairs
+it accumulates the long FP32 products in FP64. For narrow projections
+and gates it computes Gemm and the gate in FP32, rounding back after
+each operator. This prevents overflow of the intermediate FP16
+exponential in the reference. The actual model on disk stays unchanged.
+
+On virtual Metal with ONNX 1.24.0, the three suites passed 161, 5
+and 2 controls with 89, 5 and 26 reloaded outputs respectively.
+All narrow projection and split gate controls required exact agreement
+between enabled and disabled outputs. Independent comparisons for
+those fixtures allow one adjacent finite FP16 or BF16 value. For example
+the FP16 values −341.75 and −342 are adjacent. The projected GeGLU
+reference also allows absolute error 4e-6 near the polynomial erf tail.
+This bound was selected after observing a maximum nonadjacent difference
+of 3.82e-6 on these fixtures. It is not a general model error guarantee.
+The remaining main-suite reference differences were at most 9.54e-7.
+The bench reports the explicit policy as `reference_tolerance`.
+Independent tolerances never affect the fusion comparison, exact
+reload or paired digests. CI evaluates these reference graphs and
+checks finite typed shapes during fixture generation. GPU comparisons
+still require the Metal run.
 
 ### Comparing outputs across builds (#6928)
 
