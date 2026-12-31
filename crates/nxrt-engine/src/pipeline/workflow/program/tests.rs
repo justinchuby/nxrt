@@ -246,3 +246,88 @@ fn offline_forecast_uses_the_same_program_as_direct_preparation() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn graph_owned_default_survives_overrides_and_reload() -> Result<()> {
+    use nxrt_mobius::{
+        assembly::{
+            ModelAssembly,
+            program::{direct_program, initializer_entry},
+        },
+        component::ComponentArtifact,
+    };
+    use nxrt_model_io::{ModelFormat, WeightExport, program};
+    let mut g = Graph::new();
+    g.ir_version = Some(10);
+    g.set_opset_import(String::new(), 17);
+    let d = DataType::Float32;
+    let x = g.create_named_value("x", d, static_shape([2]));
+    let prior = g.create_named_value("prior", d, static_shape([2]));
+    let y = g.create_named_value("y", d, static_shape([2]));
+    g.add_input(x);
+    g.add_input(prior);
+    g.set_initializer(
+        prior,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            d,
+            vec![2],
+            [10f32, 20.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        ))),
+    );
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(prior)],
+        vec![y],
+    ));
+    g.add_output(y);
+    let mut doc = direct_program("next", "core", "model.onnx", &g)?;
+    assert!(initializer_entry(&mut doc, &g, "next", "init", &["x".to_owned()].into()).is_err());
+    initializer_entry(&mut doc, &g, "next", "init", &["prior".to_owned()].into())?;
+    let product = ModelAssembly::new(
+        "core",
+        ComponentArtifact::from_graph(g),
+        Arc::new(nxrt_loader::WeightStore::new()),
+    )
+    .finish_program(doc.check(Limits::default())?)?;
+    let tmp = tempfile::tempdir()?;
+    let file = tmp.path().join("test.nxrtpackage");
+    program::write(&product, &file, ModelFormat::Binary, WeightExport::External)?;
+    let other = program::open(
+        &file,
+        "core",
+        Limits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
+    )?;
+    let resources = nxrt_session::ExecutionProviderOrder::new(Arc::new(
+        nxrt_ep_cpu::CpuExecutionProvider::new()?,
+    ))
+    .into();
+    for p in [&product, &other] {
+        let mut rt = ProgramRuntime::from_product(
+            p,
+            &resources,
+            &Names::new(),
+            Names::new(),
+            HostTensorAllocator::standalone(),
+        )?;
+        for (key, expected) in [
+            ("init", [11., 22.]),
+            ("next", [4., 6.]),
+            ("init", [11., 22.]),
+        ] {
+            let mut inputs = Names::from([("x".into(), Tensor::from_f32(&[2], &[1., 2.])?)]);
+            if key == "next" {
+                inputs.insert("prior".into(), Tensor::from_f32(&[2], &[3., 4.])?);
+            }
+            assert_eq!(
+                rt.run(key, inputs, BUDGET, &|| false)?.values["y"].to_vec_f32(),
+                expected
+            );
+        }
+    }
+    Ok(())
+}

@@ -48,7 +48,10 @@ A plain string in a value position references a name. Boolean and numeric
 literals require a unique scalar type from context. Use `{literal: text}`
 for string data. Input defaults follow the [fill rules](../INFERENCE_METADATA.md#values-and-components).
 Reject out-of-range values and unresolved types. Every invocation binds
-all required inputs and every ordinary output exactly once. Every call
+all required inputs and every ordinary output exactly once. A graph invocation
+may omit a port backed by an overridable initializer verified on the graph.
+The graph supplies its original tensor. A separate entry can bind the
+same port explicitly for subsequent calls. Every call
 binds all formals, publications and returns, including unused results.
 An unused result may be discarded after validation. The binding rule
 covers authored ports. [Private row selectors](PUBLICATION.md) exist only

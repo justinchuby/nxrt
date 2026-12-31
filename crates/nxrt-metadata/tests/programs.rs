@@ -269,7 +269,7 @@ mod resolution {
         else {
             panic!()
         };
-        assert_eq!(inputs[0], carry[0].dest);
+        assert_eq!(inputs[0], Some(carry[0].dest));
         let [Instruction::Branch { results, .. }] = &setup[..] else {
             panic!()
         };
