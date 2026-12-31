@@ -417,6 +417,8 @@ def check(args, root, kind):
             raise RuntimeError("build profile, plan, rule counts, output count or maximum error changed")
         row.update(paired_timings((result for result, _ in trials), order, outputs))
     elif args.runs:
+        if "kernel_cache" in control:
+            row["kernel_cache"] = control["kernel_cache"]
         for key in ("default_startup", "disabled_startup", "default_ms", "disabled_ms"):
             row[key] = control[key]
     print(json.dumps(row), flush=True)

@@ -250,6 +250,54 @@ fn measure<T>(enabled: bool, ms: &mut f64, run: impl FnOnce() -> Result<T>) -> R
     }
     Ok(value)
 }
+// Snapshot only outside the measured loop. A sweep reuses the enabled
+// session, so report per-pair deltas, never its lifetime totals as work.
+fn cache_window(start: nxrt_session::CacheStats, end: nxrt_session::CacheStats) -> Result<Value> {
+    let delta = |after: u64, before| {
+        after
+            .checked_sub(before)
+            .context("kernel cache counters reset during sampling, retry with a stable session")
+    };
+    Ok(json!({
+        "entries_before": start.entries,
+        "entries_after": end.entries,
+        "hits": delta(end.hits, start.hits)?,
+        "misses": delta(end.misses, start.misses)?,
+        "rebinds": delta(end.rebinds, start.rebinds)?,
+        "prebind_hits": delta(end.prebind_hits, start.prebind_hits)?,
+        "workspace_probes": delta(end.workspace_probes, start.workspace_probes)?,
+        "workspace_prebind_hits": delta(end.workspace_prebind_hits, start.workspace_prebind_hits)?,
+        "evictions": delta(end.evictions, start.evictions)?,
+    }))
+}
+
+#[test]
+fn cache_window_excludes_warmup_and_rejects_counter_resets() {
+    let start = nxrt_session::CacheStats {
+        entries: 2,
+        prebind_hits: 99,
+        workspace_probes: 3,
+        misses: 1,
+        ..Default::default()
+    };
+    let end = nxrt_session::CacheStats {
+        entries: 1,
+        prebind_hits: 102,
+        workspace_probes: 4,
+        misses: 2,
+        rebinds: 1,
+        evictions: 2,
+        ..Default::default()
+    };
+    let window = cache_window(start, end).unwrap();
+    assert_eq!(window["entries_after"], 1);
+    assert_eq!(window["prebind_hits"], 3);
+    assert_eq!(window["workspace_probes"], 1);
+    assert_eq!(window["misses"], 1);
+    assert_eq!(window["rebinds"], 1);
+    assert!(cache_window(end, start).is_err());
+}
+
 fn sample(s: &mut InferenceSession, inputs: &[(&str, &Tensor)]) -> Result<f64> {
     let t = Instant::now();
     std::hint::black_box(s.run(inputs)?);
@@ -454,6 +502,8 @@ impl Args {
                 sample(&mut reference, &inputs)?;
                 sample(&mut control, &inputs)?;
             }
+            let on_cache = reference.cache_stats();
+            let off_cache = control.cache_stats();
             let mut a = Vec::new();
             let mut b = Vec::new();
             for i in 0..self.runs {
@@ -466,6 +516,10 @@ impl Args {
                 }
             }
             let (x, y) = (median(&mut a), median(&mut b));
+            result["kernel_cache"] = json!({
+                "default": cache_window(on_cache, reference.cache_stats())?,
+                "disabled": cache_window(off_cache, control.cache_stats())?,
+            });
             result["status"] = json!("ok");
             result["activation_peak_bytes"] =
                 json!(control.activation_memory_plan_stats().map(|p| p.peak_bytes));

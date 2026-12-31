@@ -818,11 +818,17 @@ impl ShapeEvolutionClassifier {
 pub struct CacheStats {
     /// Distinct compiled entries currently held.
     pub entries: usize,
-    /// Lookups served from an existing entry.
+    /// Full-key lookups served from an existing entry, including preparation.
     pub hits: u64,
-    /// Lookups that compiled a new kernel.
+    /// Successful new key installations, including rebinds of live kernels.
     pub misses: u64,
-    /// Lookups served via the pre-bound fast path (zero-alloc).
+    /// Subset of misses that moved an existing instance to a new shape key.
+    pub rebinds: u64,
+    /// Workspace preparation probes, including probes that need a full lookup.
+    pub workspace_probes: u64,
+    /// Workspace probes served by the current binding without a full lookup.
+    pub workspace_prebind_hits: u64,
+    /// Dispatch lookups served via the pre-bound fast path. Excludes preparation.
     pub prebind_hits: u64,
     /// Entries dropped by the per-node variant bound (issue #1362).
     pub evictions: u64,
@@ -1167,6 +1173,9 @@ pub(crate) struct KernelCache {
     pub(super) clock: std::cell::Cell<u64>,
     pub(super) hits: u64,
     pub(super) misses: u64,
+    rebinds: u64,
+    workspace_probes: std::cell::Cell<u64>,
+    workspace_prebind_hits: std::cell::Cell<u64>,
     /// Entries dropped by the per-node bound.
     pub(super) evictions: u64,
     pub(super) prebind_hits: std::cell::Cell<u64>,
@@ -1521,38 +1530,61 @@ impl KernelCache {
             entries: self.entries.len(),
             hits: self.hits,
             misses: self.misses,
+            rebinds: self.rebinds,
+            workspace_probes: self.workspace_probes.get(),
+            workspace_prebind_hits: self.workspace_prebind_hits.get(),
             prebind_hits: self.prebind_hits.get(),
             evictions: self.evictions,
         }
     }
 
-    /// Zero-allocation kernel lookup via a pre-stored binding key.
-    ///
-    /// Returns `Some` when `binding` shapes and facts match the current inputs
-    /// and the compiled kernel is present in the cache. Returns `None` on any
-    /// mismatch — caller falls through to `get_or_create`. This is the
-    /// **pre-bound fast path**: during steady-state decode (fixed shapes), it
-    /// replaces the per-token HashMap-key allocation with a single
-    /// pointer chase + slice comparison.
+    /// A matching shape alone does not establish residency after eviction.
     #[inline]
-    pub(super) fn get_prebound<'a>(
-        &'a self,
+    fn lookup_binding(
+        &self,
         binding: &KernelKey,
         input_shapes: &[Vec<usize>],
         shape_facts: KernelShapeFacts,
-    ) -> Option<&'a CachedKernel> {
+    ) -> Option<&CachedKernel> {
         if binding.shape_facts != shape_facts || !binding.matches_shapes(input_shapes) {
             return None;
         }
         let kernel = self.entries.get(binding)?;
         self.touch_entry(kernel);
+        Some(kernel)
+    }
+
+    /// Count a planning probe even if the site has no prior binding.
+    /// A freshly installed key must never count as its own fast-path hit.
+    pub(super) fn workspace_binding(
+        &self,
+        binding: Option<&KernelKey>,
+        input_shapes: &[Vec<usize>],
+        shape_facts: KernelShapeFacts,
+    ) -> Option<&CachedKernel> {
+        self.workspace_probes.set(self.workspace_probes.get() + 1);
+        let kernel = self.lookup_binding(binding?, input_shapes, shape_facts)?;
+        self.workspace_prebind_hits
+            .set(self.workspace_prebind_hits.get() + 1);
+        Some(kernel)
+    }
+
+    /// Zero-allocation dispatch lookup. The invocation still supplies fresh buffers.
+    #[inline]
+    pub(super) fn get_prebound(
+        &self,
+        binding: &KernelKey,
+        input_shapes: &[Vec<usize>],
+        shape_facts: KernelShapeFacts,
+    ) -> Option<&CachedKernel> {
+        let kernel = self.lookup_binding(binding, input_shapes, shape_facts)?;
         self.prebind_hits.set(self.prebind_hits.get() + 1);
         #[cfg(test)]
         PREBIND_FAST_PATH_TEST_HITS.set(PREBIND_FAST_PATH_TEST_HITS.get() + 1);
         Some(kernel)
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(super) fn has_prebound(
         &self,
         binding: &KernelKey,
@@ -1645,6 +1677,7 @@ impl KernelCache {
                 *cached.workspace.get_mut() = None;
                 self.insert_entry(key.clone(), cached);
                 self.misses = next_misses;
+                self.rebinds += 1;
                 provider_artifacts.advance_to(next_readiness);
             } else {
                 let shared_constant_state = self

@@ -4037,7 +4037,9 @@ impl InferenceSession {
         &self.model_metadata
     }
 
-    /// Kernel-cache statistics; useful to observe warmup/run reuse.
+    /// Cumulative kernel-cache statistics across the current Native regions.
+    /// Dispatch prebinding excludes workspace preparation. A rebind installs
+    /// a new key and counts as a miss while reusing the compiled instance.
     pub fn cache_stats(&self) -> CacheStats {
         self.exec.cache_stats()
     }

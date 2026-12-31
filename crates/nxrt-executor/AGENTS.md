@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Count workspace probes separately from dispatch prebind hits. Count successful rebinds within key misses and guard both paths by shape facts and live entries.
 - Invoke the selected provider’s `optimize_graph` directly before capability checks, on its private candidate. Keep each transaction bound to one provider. Session retains the source before optimization or weight derivation and passes that source to a fresh transaction on fallback.
 - Provider-facing graph preparation shared by selected and mixed native execution: operator coverage facts, bounded ONNX IR function legalization, and restoration of compiled EP contexts for caller-selected providers.
 - The selected runtime's immutable graph and initializer backing. Graph-kernel preparation and rebind evidence use that exact source and its graph-owned node.

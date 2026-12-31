@@ -1230,10 +1230,13 @@ impl Executor {
         // Reuse it before resolving constants or constructing a cache key:
         // both are cold-path work when concrete metadata has not changed.
         let shape_facts = self.kernel_shape_facts[pi];
-        let prebound = self.kernel_bindings[pi]
-            .as_ref()
-            .is_some_and(|binding| self.cache.has_prebound(binding, &input_shapes, shape_facts));
-        if !prebound {
+        let compiled = if let Some(compiled) = self.cache.workspace_binding(
+            self.kernel_bindings[pi].as_ref(),
+            &input_shapes,
+            shape_facts,
+        ) {
+            compiled
+        } else {
             let constant_inputs = self.plan[pi]
                 .inputs
                 .iter()
@@ -1255,7 +1258,7 @@ impl Executor {
             // Must match what dispatch computes for this node, or prepare-only
             // planning would key a different kernel than execution uses.
             let recording = self.capture.registration_for(pi);
-            let (_, key) = self.cache.get_or_create(
+            let (compiled, key) = self.cache.get_or_create(
                 node_id,
                 node,
                 &input_shapes,
@@ -1277,18 +1280,8 @@ impl Executor {
                 None,
             )?;
             self.kernel_bindings[pi] = Some(key);
-        }
-        let kernel = self
-            .cache
-            .get_prebound(
-                self.kernel_bindings[pi]
-                    .as_ref()
-                    .expect("workspace kernel binding installed"),
-                &input_shapes,
-                shape_facts,
-            )
-            .expect("workspace kernel resolved immediately before lookup");
-        let compiled = kernel;
+            compiled
+        };
         let kernel = compiled.kernel();
         let metadata = input_shapes
             .iter()

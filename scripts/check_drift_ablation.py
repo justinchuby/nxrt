@@ -644,7 +644,7 @@ def measure(args, case, path, route):
     result = {"model": case.name, "route": route, "rule": key,
               **({"reloaded_outputs": reloads[0]["outputs"]} if reloads else {}),
               **{k: control[k] for k in ("max_abs", "default_ms", "disabled_ms",
-                                         "default_startup", "disabled_startup",
+                                         "default_startup", "disabled_startup", "kernel_cache",
                                          "default_output_sha256", "disabled_output_sha256") if k in control}}
     result["reference_max_abs"] = control["reference_max_abs"]
     result["reference_tolerance"] = control["reference_tolerance"]

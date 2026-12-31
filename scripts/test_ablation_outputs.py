@@ -23,8 +23,10 @@ class PairedTimings(unittest.TestCase):
     def test_compare_like_arms_with_distinct_outputs(self):
         base = dict(default_ms=2, disabled_ms=3,
                     default_output_sha256=["0" * 64], disabled_output_sha256=["1" * 64])
-        candidate = dict(base, default_ms=1, disabled_ms=6)
+        cache = {"default": {"prebind_hits": 3}}
+        candidate = dict(base, default_ms=1, disabled_ms=6, kernel_cache=cache)
         result = paired_timings([base, candidate, candidate, base], "ABBA")
+        self.assertEqual(result["kernel_cache"], [None, cache, cache, None])
         self.assertEqual(result["default_ms"]["ratio"], 0.5)
         self.assertEqual(result["disabled_ms"]["ratio"], 2)
 

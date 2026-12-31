@@ -1110,6 +1110,7 @@ fn graph_kernel_rekey_moves_one_instance_and_revokes_old_workspace_collection() 
     assert!(fixture.cache.entries[&new].workspace.borrow().is_none());
     assert_ne!(fixture.artifacts.checked_next_epoch().unwrap(), epoch);
     assert_eq!(fixture.cache.misses, 2);
+    assert_eq!(fixture.cache.stats().rebinds, 1);
     assert_eq!(fixture.provider.0.compiles.load(Ordering::Relaxed), 1);
     assert_eq!(fixture.provider.0.preparations.load(Ordering::Relaxed), 1);
     assert_eq!(fixture.get(1).unwrap().0, pointer);
@@ -1262,9 +1263,11 @@ fn graph_kernel_rekey_reset_failure_preserves_old_binding_and_readiness() {
     assert_eq!(fixture.cache.entries.len(), 1);
     assert!(validity.is_current());
     assert_eq!(fixture.cache.misses, misses);
+    assert_eq!(fixture.cache.stats().rebinds, 0);
     assert_eq!(fixture.artifacts.checked_next_epoch().unwrap(), epoch);
     assert_eq!(fixture.provider.0.compiles.load(Ordering::Relaxed), 1);
     assert_eq!(fixture.get(3).unwrap().0, pointer);
+    assert_eq!(fixture.cache.stats().rebinds, 1);
     assert!(!fixture.recording.as_ref().unwrap().retire().unwrap());
     assert_eq!(
         fixture.provider.0.resets.load(Ordering::Relaxed),
