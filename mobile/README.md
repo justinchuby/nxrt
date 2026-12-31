@@ -1,5 +1,10 @@
 # NXRT Mobile
 
+This guide describes the currently shipped products. The [unified Workflow
+SDK target](../docs/architecture/SDK_DESIGN.md#one-application-sdk) moves
+generation into the Workflow surface. Keep new task semantics in shared Rust
+drivers while the existing packages migrate.
+
 Track delivery in [#6381](https://github.com/justinchuby/nxrt/issues/6381).
 Both Playground apps use the public, in-process Native CPU session. The base
 SDK has no network dependency.

@@ -1,6 +1,6 @@
 # 5 · One model, many executions
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:46:52-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T13:18:51-08:00`
 
 Part II follows **NXRT**, an inference runtime that loads models and
 executes them on CPUs, GPUs and specialized accelerators. It has two roles
@@ -93,6 +93,14 @@ The body also gives an agent a reference against which to test a new plan.
 Two implementations may return identical text yet disagree about which
 token the history has consumed. Continue the conversation for one more
 turn and that hidden difference becomes visible.
+
+A function also tells us where the SDK can stop. If the package already
+selects tokens, a text client can render them. If it exports only logits,
+a generation driver can coordinate multiple calls. Both use the [same
+application SDK](../architecture/SDK_DESIGN.md#one-application-sdk). The
+distinction matters just as much for speech. A packaged loop can process
+a window, while the application driver decides when a microphone stream
+has supplied the next window.
 
 ### Read one iteration
 

@@ -1,5 +1,7 @@
 # nxrt-capi
 
+[Unified SDK target](../../docs/architecture/SDK_DESIGN.md#one-application-sdk) — Expose optional generation controls through workflow descriptors and handles. Reuse the model, cancellation and stream lifetimes. Delegate selection and feedback to Rust application drivers.
+
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns

@@ -1,6 +1,6 @@
 # One SDK for packaged inference
 
-Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T09:12:28-08:00`
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T13:18:51-08:00`
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
 
@@ -28,6 +28,47 @@ Rust         InspectedModel → Selection → prepared model
           validated metadata   registered drivers and capabilities
           or explicit bindings
 ```
+
+### One application SDK
+
+The target has one Workflow SDK. Loading a package gives the application
+one model handle. It can inspect entries, call a program, project ports or
+prepare a supported task such as generation. Adding a task does not require
+another model load. A host may share resources across many such models.
+Bare graph sessions stay independently available.
+
+```mermaid
+flowchart TD
+  A["Swift · Kotlin · Rust · Python · serving"] --> M["Inspect once, select an interface"]
+  M -->|program or projection| P["Public program invocation"]
+  M -->|optional task| D["Rust application driver"]
+  D -->|one or more public calls| P
+  P --> B["Inline steps or packaged function calls"]
+  B --> C["Graph components and trusted host steps"]
+  C --> O["Turn publication rules"]
+  O -->|direct| R["Result or bounded stream"]
+  O -->|task results| D
+  D -->|application output| R
+```
+
+A [Workflow Function](INFERENCE_METADATA.md#what-does-a-known-function-buy-us)
+factors work **inside** a program. A driver interprets application data or
+coordinates **across** public calls. These choices are independent. Either
+entry path can reach a program with or without function calls.
+
+| What the package exposes | What the application layer does |
+| --- | --- |
+| Scores from a classifier | Use the program or a projection. No task driver required. |
+| A denoising function inside an image program | Submit the request once. Leave iteration and final decoding in the program. |
+| A generation loop that publishes token IDs | Consume IDs directly or render text. Never select tokens or run the loop again. |
+| A decoder step returning logits | An optional generation driver owns feedback, selection and stopping across calls. |
+| Speech encoder and decoder programs | A speech driver can frame PCM, coordinate calls and drain on EOF. |
+| A forecast program | Tensor callers bypass physical units. A grid driver can map physical fields to and from those same ports. |
+
+Keep driver coordination in the Rust application layer of `nxrt-engine`.
+Reuse prepared execution and policy services below it. A driver registration
+grants no step-provider authority. A typed convenience delegates to the
+same resolver as dynamic calls. Delivery follows the [streaming rules](STREAMING_WORKFLOW.md#publish-with-the-engine).
 
 ### Who runs the workflow?
 
@@ -358,13 +399,21 @@ driver selection, framing, semantic validation and publication in Rust.
 Test equivalent behavior for each advertised capability. A new typed
 convenience can wrap an existing workflow operation without extending C.
 
-Use the existing workflow interpreter and managed execution paths. Reuse the paired speech driver for paired speech. Implement missing reusable streaming coordination in Rust. Keep domain-specific dependencies feature gated. Select the workflow distribution for inspection, tensor execution, speech and
-other managed drivers. Swift exposes `NXRTWorkflow` and Maven publishes
-`ai.nxrt:nxrt-workflow`. The GenAI distribution includes that surface and
-adds the generation C API and its bindings. Choose one native distribution
-per application. The workflow archive still includes the engine code needed
-by its drivers, including greedy text completion. Base graph users should
-not link speech or text dependencies.
+**Distribution cutover.** The [current mobile packages](../../mobile/README.md)
+expose separate Workflow and GenAI products. Consolidate application APIs in
+Swift `NXRTWorkflow` and Android `ai.nxrt:nxrt-workflow`. Move generation and
+chat conveniences onto the same workflow handles and native ABI. Preserve
+source import, package inspection, custom sampler ownership, cancellation
+and error reporting. Retire the separate first-party GenAI loader, bindings
+and distribution after migrating consumers. Keep any required external ABI
+obligations explicit. Ship one native library per app.
+
+Gate capabilities by build features and runtime availability. A small build
+may omit generation. Enabling it must use the shared policy compiler,
+including on mobile. Report an unsupported request before mutation.
+Test the same model with two policies, plus a build without generation
+running an independent program. Verify the packaged Swift and Kotlin
+consumers without linking a separate GenAI product.
 
 The [workflow C API](../../crates/nxrt-capi/src/workflow.rs) currently requires owner-thread serialization. Keep existing descriptor and stream operations. For independent preparations separate inspected and prepared ownership at the ABI boundary. Keep synchronous run for one-shot uses. A bounded nonblocking pump reports readiness, would-block, end and errors distinctly. Provide wakeups without polling loops. Use an independently lifetime-safe cancellation token from any thread. Never concurrently release the owner handle. No callbacks under engine locks. Retain borrowed inputs through asynchronous completion or copy before returning. Output leases live until explicit release even after the run closes. Validate sizes, shapes and lengths before use.
 

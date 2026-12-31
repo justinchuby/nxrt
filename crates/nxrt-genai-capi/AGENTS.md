@@ -1,5 +1,7 @@
 # nxrt-genai-capi
 
+[Unified SDK target](../../docs/architecture/SDK_DESIGN.md#one-application-sdk) — Move first-party clients and custom sampler ownership to the workflow surface before retiring the separate loader. Do not grow a parallel application API.
+
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns

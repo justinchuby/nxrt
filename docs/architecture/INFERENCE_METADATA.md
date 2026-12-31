@@ -1,6 +1,6 @@
 # Inference metadata and workflow design
 
-Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T12:02:11-08:00`
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T13:18:51-08:00`
 
 **Target architecture · v3** · [Specification](../../specs/INFERENCE_METADATA.md) · [Workflow Functions](../../specs/inference/FUNCTIONS.md) · [Application Interface Contract](../../specs/inference/INTERFACES.md)
 
@@ -115,6 +115,17 @@ graph. A new graph can serve an existing task. Neither requires a central
 list of architectures or a plugin per model.
 
 ## What does a known function buy us?
+
+The precedent is [ONNX model-local functions](https://onnx.ai/onnx/repo-docs/IR.html).
+An ONNX function supplies a graph body for an operator call. NXRT applies
+that idea one level up. A Workflow Function supplies a workflow body for
+a call within a program. Its arguments can include components and state
+bindings. It can advance state and forward publications under the caller's
+turn. The word “function” does not imply purity.
+
+An ordinary program can write the steps inline, call a function or mix
+both. There is no second workflow kind. The [SDK entry path](SDK_DESIGN.md#one-application-sdk)
+does not change when an author extracts steps into a function.
 
 A decoder loop contains useful information even before we know how to
 accelerate it. Its identity suggests a candidate. Its packaged body gives
