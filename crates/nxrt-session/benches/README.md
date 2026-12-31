@@ -219,3 +219,9 @@ any workspace across calls. Session includes fresh results and retirement.
 Compare revisions within each arm. The difference between arms includes
 allocation and binding costs. Report workspace requirements separately
 from peak memory. The single-worker study cannot estimate fork/join cost.
+
+For a worker sweep pass `--projection --workers=4` and set
+`RAYON_NUM_THREADS=4` in the same fresh process. Keep external BLAS at
+one thread. The harness sets the decode budget explicitly, defaulting
+to one. Check the reported pool bound before comparing samples.
+An environment-only override leaves the one-worker budget in place.

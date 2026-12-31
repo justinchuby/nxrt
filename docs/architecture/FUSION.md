@@ -3472,3 +3472,18 @@ wall ranges overlap and the direct control also moved. Keep the simpler
 miss-only lookup. There is no measured case for another interpreter or
 an additional replay cache on this projection. Worker scaling and
 application-level performance remain unverified.
+
+#### Projection worker sensitivity
+
+Use the projection protocol above and the
+[worker override](../../crates/nxrt-session/benches/README.md#cpu-projection-destination).
+On the virtual Apple machine the 1/4/4/1 run reported the requested
+pool bounds. With window zero dropped per process (ten windows per arm),
+the 1 × 64 × 256 and 16 × 64 × 256 Session medians in µs were
+2.525 → 2.447 and 4.920 → 4.960 with overlapping ranges.
+At 1 × 512 × 1024 the direct medians were 26.841 → 94.334 µs
+and Session medians 28.719 → 120.417 µs. Four-worker Session windows
+ranged from 66.824 to 6476.831 µs. Every case retained one entry, one
+miss and zero evictions. A concurrent build and extreme dispersion
+prevent isolating scheduler cost. This result warrants a quiet repeat
+before changing a production worker threshold.

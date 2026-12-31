@@ -849,8 +849,20 @@ fn main() {
             })
         })
         .unwrap_or(0);
-    nxrt_ep_cpu::kernels::matmul_nbits::set_decode_thread_budget(Some(1)).unwrap();
-    if std::env::args().any(|a| a == "--projection") {
+    let projection = std::env::args().any(|a| a == "--projection");
+    let workers = std::env::args()
+        .find_map(|arg| {
+            arg.strip_prefix("--workers=").map(|n| {
+                assert!(projection, "--workers requires --projection");
+                n.parse::<std::num::NonZeroUsize>()
+                    .expect("--workers requires a positive thread count")
+                    .get()
+            })
+        })
+        .unwrap_or(1);
+    nxrt_ep_cpu::kernels::matmul_nbits::set_decode_thread_budget(Some(workers)).unwrap();
+    if projection {
+        println!("projection requested_workers={workers}");
         return projection::run(samples, smoke);
     }
     println!("kind\tcase\tk\tn\tsample\tcalls\twall_ns\tcpu_ns");
