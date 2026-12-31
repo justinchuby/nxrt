@@ -74,6 +74,7 @@ fn signature(
     let (inputs, opaque) = ports(graph, key, graph.inputs())?;
     let (outputs, successors) = ports(graph, key, graph.outputs())?;
     let mut signature = Signature {
+        defaults: overridable_inputs(graph),
         inputs,
         outputs,
         ..Default::default()
@@ -206,6 +207,12 @@ impl<W: InitializerResolver> ModelAssembly<W> {
     }
 }
 
+pub fn overridable_inputs(graph: &Graph) -> BTreeSet<String> {
+    graph
+        .overridable_initializer_inputs()
+        .filter_map(|id| graph.value(id).name.clone())
+        .collect()
+}
 pub fn dtype_from_ir(d: DataType) -> Option<Dtype> {
     Some(match d {
         DataType::Float32 => Dtype::Float32,
@@ -320,6 +327,45 @@ pub fn direct_program(entry: &str, key: &str, path: &str, graph: &Graph) -> Resu
         groups: Names::new(),
         extensions: Names::new(),
     })
+}
+
+/// Provide two ordinary entry points over one graph. Only the initial
+/// invocation can omit the requested overridable graph inputs. The explicit
+/// entry remains available to feed any later caller-owned values.
+pub fn initializer_entry(
+    document: &mut Document,
+    graph: &Graph,
+    source: &str,
+    entry: &str,
+    names: &BTreeSet<String>,
+) -> Result<()> {
+    if document.programs.contains_key(entry) {
+        return Err(invalid(format!(
+            "program {entry} already exists, choose a fresh entry name"
+        )));
+    }
+    let mut program = document
+        .programs
+        .get(source)
+        .ok_or_else(|| invalid(format!("missing source program {source}")))?
+        .clone();
+    let Some(Step::Invoke(invoke)) = program.body.first_mut() else {
+        return Err(invalid("initializer entry requires a direct graph program"));
+    };
+    let available = overridable_inputs(graph);
+    for key in names {
+        if !available.contains(key)
+            || invoke.inputs.remove(key) != Some(Operand::Name(key.clone()))
+            || program.inputs.remove(key).is_none()
+        {
+            return Err(invalid(format!(
+                "{source}.inputs.{key} requires an overridable initializer on the matching graph input"
+            )));
+        }
+    }
+    document.programs.insert(entry.into(), program);
+    document.default = Some(entry.into());
+    Ok(())
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ pub enum Instruction {
     /// Port order is the sorted signature order, independent of graph storage.
     Invoke {
         component: ComponentIndex,
-        inputs: Vec<Register>,
+        inputs: Vec<Option<Register>>,
         outputs: Vec<Register>,
     },
     Branch {
@@ -234,11 +234,18 @@ impl Compiler<'_> {
     fn invoke(&mut self, s: &mut Scope, op: &Invoke) -> Outcome<Instruction> {
         let component = s.components[&op.component];
         let sig = self.signature(component)?.clone();
-        if !sig.inputs.keys().eq(op.inputs.keys()) || !sig.outputs.keys().eq(op.outputs.keys()) {
+        if op.inputs.keys().any(|k| !sig.inputs.contains_key(k))
+            || sig
+                .inputs
+                .keys()
+                .any(|k| !op.inputs.contains_key(k) && !sig.defaults.contains(k))
+            || !sig.outputs.keys().eq(op.outputs.keys())
+        {
             return Err(invalid(format!(
-                "component {} must bind ordinary inputs {:?} and outputs {:?} exactly",
+                "component {} must bind ordinary inputs {:?} except graph defaults {:?}, and all outputs {:?} exactly",
                 op.component,
                 sig.inputs.keys(),
+                sig.defaults,
                 sig.outputs.keys()
             )));
         }
@@ -251,8 +258,13 @@ impl Compiler<'_> {
         let mut outputs = vec![];
         for (k, t) in sig.inputs {
             inputs.push(
-                self.value(s, &op.inputs[&k], Some(&fresh(&t, scope)))
-                    .map_err(|e| e.at(&format!("{}.inputs.{k}", op.component)))?,
+                op.inputs
+                    .get(&k)
+                    .map(|o| {
+                        self.value(s, o, Some(&fresh(&t, scope)))
+                            .map_err(|e| e.at(&format!("{}.inputs.{k}", op.component)))
+                    })
+                    .transpose()?,
             );
         }
         for (k, t) in sig.outputs {

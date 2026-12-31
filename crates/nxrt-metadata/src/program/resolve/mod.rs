@@ -34,6 +34,9 @@ pub struct Transition {
 
 #[derive(Clone, Debug, Default)]
 pub struct Signature {
+    /// Public inputs with graph-proven overridable initializers. Omitted
+    /// inputs are evaluated by the graph using its original tensor bytes.
+    pub defaults: BTreeSet<String>,
     pub inputs: Names<TensorType>,
     pub outputs: Names<TensorType>,
     pub state_inputs: Names<Transition>,

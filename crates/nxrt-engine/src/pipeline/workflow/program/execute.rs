@@ -158,7 +158,7 @@ impl<'a> Frame<'a> {
     pub(super) fn invoke(
         &mut self,
         id: ComponentIndex,
-        inputs: &[Register],
+        inputs: &[Option<Register>],
         outputs: &[Register],
     ) -> Result<()> {
         let bound = self.bindings[id.0]
@@ -168,6 +168,7 @@ impl<'a> Frame<'a> {
             .inputs
             .iter()
             .zip(inputs)
+            .filter_map(|(name, r)| r.map(|r| (name, r)))
             .map(|(name, r)| {
                 Ok((
                     name.as_str(),

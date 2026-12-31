@@ -14,8 +14,10 @@ pub enum Strategy {
     Specialize,
 }
 
+type Call<'a> = (ComponentIndex, &'a [Option<Register>], &'a [Register]);
+
 pub(super) struct Pair<'a> {
-    calls: [(ComponentIndex, &'a [Register], &'a [Register]); 2],
+    calls: [Call<'a>; 2],
     output: usize,
     value: Register,
 }

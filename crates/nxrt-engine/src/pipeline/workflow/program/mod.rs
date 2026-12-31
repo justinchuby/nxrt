@@ -56,6 +56,7 @@ impl Environment for Graphs<'_> {
             Ok(result)
         };
         Ok(Signature {
+            defaults: nxrt_mobius::assembly::program::overridable_inputs(session.graph()),
             inputs: ports(session.inputs())?,
             outputs: ports(session.outputs())?,
             ..Default::default()
