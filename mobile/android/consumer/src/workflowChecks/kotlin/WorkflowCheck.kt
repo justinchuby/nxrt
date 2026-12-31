@@ -17,7 +17,43 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
+private fun checkSampling(context: Context) {
+    val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "completion").toFile()
+    try {
+        for (name in listOf("inference_metadata.json", "head.onnx.textproto", "text.json")) {
+            context.assets.open("completion/$name").use { input ->
+                root.resolve(name).outputStream().use { input.copyTo(it) }
+            }
+        }
+        Model.inspect(root.path).use { model ->
+            val decoder = model.prepareCompletion()
+            runBlocking {
+                withTimeout(15_000) {
+                    suspend fun tokens(policy: String?) = decoder.snapshots("a", 8, 4, queueItems = 1,
+                        samplingJson = policy).toList().mapIndexed { i, step ->
+                            check(step.rows == i + 1L)
+                            step.token
+                        }
+                    val greedy = tokens(null)
+                    check(greedy == listOf(1L, 1L, 1L, 1L))
+                    val policy = """{"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}"""
+                    val draw = tokens(policy)
+                    check(draw == listOf(0L, 1L, 0L, 1L) && draw == tokens(policy))
+                    try {
+                        tokens("""{"select":"greedy","stages":[{"top_k":2}]}""")
+                        error("Invalid sampling policy accepted")
+                    } catch (_: NxrtException) {}
+                    check(tokens(null) == greedy)
+                }
+            }
+        }
+    } finally {
+        root.deleteRecursively()
+    }
+}
+
 internal fun checkInspectedTensors(context: Context) {
+    checkSampling(context)
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "normalize").toFile()
     try {
         for ((asset, name) in listOf("inference_metadata.json" to "inference_metadata.json",

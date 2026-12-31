@@ -175,6 +175,23 @@ pub struct SelectionRequest {
     pub logit_bias: std::collections::BTreeMap<TokenId, crate::logits::LogitBias>,
 }
 
+impl SelectionRequest {
+    /// Replace the package policy with one complete JSON sampling object.
+    /// Contract validation runs during request binding, before decoding.
+    pub fn from_sampling_json(bytes: &[u8]) -> Result<Self> {
+        let sampling: Value =
+            serde_json::from_slice(bytes).context("supply a UTF-8 JSON sampling policy")?;
+        ensure!(
+            sampling.is_object(),
+            "supply a sampling object containing select"
+        );
+        Ok(Self {
+            sampling: Some(sampling),
+            ..Default::default()
+        })
+    }
+}
+
 /// A single request's selection stream. The driver owns token history and
 /// supplies it through ProcessorContext. Discard this stream on failure.
 pub struct TokenSelector {
@@ -217,10 +234,23 @@ impl TokenSelector {
             .context("missing generation parameters")?;
         let width = usize::deserialize(params.get("vocab_size").context("missing vocab_size")?)
             .context("vocab_size")?;
-        let vocabulary = SelectionVocabulary::for_declared_width(tokenizer, Some(width))?;
-        let inventory = tokenizer.token_id_inventory();
         let stops: Vec<u32> = Vec::deserialize(params.get("stop_ids").context("missing stop_ids")?)
             .context("stop_ids")?;
+        let default = params.get("sampling").context("missing sampling policy")?;
+        Self::for_logits(width, stops, default, tokenizer, request, scope)
+    }
+
+    /// The same request-local policy applies to all logits producers.
+    pub(crate) fn for_logits(
+        width: usize,
+        stops: Vec<u32>,
+        default: &Value,
+        tokenizer: &Tokenizer,
+        request: SelectionRequest,
+        scope: crate::ProcessorAllocationScope,
+    ) -> Result<Self> {
+        let vocabulary = SelectionVocabulary::for_declared_width(tokenizer, Some(width))?;
+        let inventory = tokenizer.token_id_inventory();
         let mut seen = std::collections::BTreeSet::new();
         for &id in &stops {
             ensure!(
@@ -228,7 +258,6 @@ impl TokenSelector {
                 "stop_ids: duplicate or undefined token {id}"
             );
         }
-        let default = params.get("sampling").context("missing sampling policy")?;
         let SelectionPlan { options, stages } = lower(default, stops, request)?;
         let mut chain = build_processor_chain(
             &options,

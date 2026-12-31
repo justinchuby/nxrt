@@ -660,8 +660,10 @@ public struct CompletionModel: Sendable {
   fileprivate let model: Model
 
   /// Each snapshot replaces the entire text, including the prompt.
+  /// A sampling JSON object replaces the package policy for this run only.
   public func withSnapshots<T: Sendable>(
     _ prompt: String, maxPromptTokens: Int, maxNewTokens: Int,
+    samplingJSON: String? = nil,
     queueItems: Int = 2, outputBytes: Int = 1024 * 1024,
     onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
     _ body: @Sendable @escaping (StreamEvents<TextSnapshot>) async throws -> T
@@ -672,7 +674,10 @@ public struct CompletionModel: Sendable {
     let run = try await model.worker.perform { model in
       var handle: OpaquePointer?
       let bytes = Array(prompt.utf8)
-      try check(nxrt_start_completion(model, bytes, bytes.count, maxPromptTokens, maxNewTokens,
+      guard samplingJSON?.isEmpty != true else { throw NXRTError("Supply a sampling JSON object.") }
+      let policy = Array((samplingJSON ?? "").utf8)
+      try check(nxrt_start_completion(model, bytes, bytes.count, policy, policy.count,
+                                      maxPromptTokens, maxNewTokens,
                                       queueItems, outputBytes, &handle), "Starting completion")
       return try StreamRun(handle: handle)
     }

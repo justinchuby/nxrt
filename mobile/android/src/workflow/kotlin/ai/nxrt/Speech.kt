@@ -172,7 +172,7 @@ internal object StreamNative {
     external fun sendTensor(run: Long, values: Array<Tensor>): Boolean
     external fun nextTensor(run: Long): Tensor?
     external fun prepareCompletion(model: Long)
-    external fun startCompletion(model: Long, prompt: ByteArray, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
+    external fun startCompletion(model: Long, prompt: ByteArray, sampling: ByteArray, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
     external fun prepareTransducer(model: Long)
     external fun startTransducer(model: Long, rate: Int, window: Int, gap: Int, items: Int, input: Int, output: Int): Long
     external fun nextStep(run: Long, header: LongArray): ByteArray?
@@ -250,10 +250,14 @@ data class TextSnapshot(val text: String, val elapsedNs: Long, val token: Long, 
                         val changed: Boolean, val rows: Long, val feedbackBytes: Long)
 
 class CompletionModel internal constructor(private val live: () -> Long) {
-    /** Each snapshot replaces all prior text, including the prompt. */
+    /** Each snapshot replaces all prior text, including the prompt.
+     * A sampling JSON object replaces the package policy for this run only. */
     fun snapshots(prompt: String, maxPromptTokens: Int, maxNewTokens: Int, queueItems: Int = 2,
-                  outputBytes: Int = 1024 * 1024, onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<TextSnapshot> = flow {
+                  outputBytes: Int = 1024 * 1024, samplingJson: String? = null,
+                  onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<TextSnapshot> = flow {
+        require(samplingJson == null || samplingJson.isNotEmpty()) { "Supply a sampling JSON object." }
         val run = StreamNative.startCompletion(live(), prompt.encodeToByteArray(throwOnInvalidSequence = true),
+            samplingJson.orEmpty().encodeToByteArray(throwOnInvalidSequence = true),
             maxPromptTokens, maxNewTokens, queueItems, outputBytes)
         stream(run, onMetrics, {}) { handle ->
             readStep(handle, 2) { text, info ->

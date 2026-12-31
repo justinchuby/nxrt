@@ -6,9 +6,10 @@
 
 The [architecture](../../docs/architecture/INFERENCE_METADATA.md#who-chooses-the-next-token)
 separates driver selection from authored selection. The tiny catalogue
-shows two optional views over one logits program. The current mobile
-completion implementation accepts only explicit greedy selection without
-stages. A reader that discovers an asset has not proved driver support.
+shows two optional views over one logits program. The mobile completion
+driver shares the Rust policy compiler and token selector with v3 programs.
+Its current workflow loader still reads a versioned extension. Discovery
+of the tokenizer alone does not establish driver support.
 
 ## Use a Rust application model
 

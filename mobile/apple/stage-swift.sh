@@ -23,13 +23,14 @@ cp ../native/tests/payload.onnx.textproto "$work/sdk/native/tests/"
 cp ../native/{relu,history,accumulator,external,integers,image_mean}.onnx.textproto "$work/sdk/native/"
 cp ../native/{external,history}.nxrtpackage ../native/external.pin.json "$work/sdk/native/"
 if [[ $suffix == -workflow ]]; then
+    mkdir "$work/sdk/native/tests/completion"
+    cp ../native/tests/completion/{head.onnx.textproto,inference_metadata.json,text.json} "$work/sdk/native/tests/completion/"
+    cp ../native/tests/{classifier,publications,revisions}.json "$work/sdk/native/tests/"
     mkdir -p "$work/sdk/catalog/workflows/normalize"
     cp ../catalog/workflows/normalize/inference_metadata.json "$work/sdk/catalog/workflows/normalize/"
-    cp ../native/tests/{classifier,publications,revisions}.json "$work/sdk/native/tests/"
 fi
 if [[ $suffix == -genai ]]; then
     python3 ../stage_playground.py apple "$work/sdk" "$version"
-    cp ../native/tests/{classifier,publications,revisions}.json "$work/sdk/native/tests/"
     cp ../native/{generation,chat}.nxrtpackage "$work/sdk/native/"
     mkdir "$work/sdk/native/tiny-llm"
     cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/sdk/native/tiny-llm/"

@@ -41,13 +41,19 @@ pub unsafe extern "C" fn nxrt_prepare_completion(model: *mut NxrtModel) -> *mut 
 }
 
 /// Start one independent completion with a fixed UTF-8 prompt.
+/// Pass a UTF-8 JSON sampling object to replace the package policy for this
+/// request, or zero sampling bytes to use the package policy. Include a seed
+/// in the sampling object for reproducible categorical selection.
 /// # Safety
-/// Exclusively borrow the prepared model, readable prompt bytes and writable out slot.
+/// Exclusively borrow the prepared model and writable out slot. Prompt and
+/// nonempty sampling buffers must be readable for their declared byte lengths.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_start_completion(
     model: *mut NxrtModel,
     prompt: *const u8,
     length: usize,
+    sampling: *const u8,
+    sampling_len: usize,
     max_prompt: usize,
     max_new: usize,
     items: usize,
@@ -68,12 +74,24 @@ pub unsafe extern "C" fn nxrt_start_completion(
             }
             let prompt = std::str::from_utf8(std::slice::from_raw_parts(prompt, length))
                 .map_err(|e| invalid(format!("supply valid UTF-8 prompt bytes: {e}")))?;
+            let selection = if sampling_len == 0 {
+                Default::default()
+            } else {
+                if sampling.is_null() || sampling_len > isize::MAX as usize {
+                    return Err(invalid("provide readable sampling policy bytes"));
+                }
+                nxrt_engine::pipeline::program::SelectionRequest::from_sampling_json(
+                    std::slice::from_raw_parts(sampling, sampling_len),
+                )
+                .map_err(|e| invalid(format!("sampling: {e:#}")))?
+            };
             let positive = |n, field: &str| {
                 NonZeroUsize::new(n)
                     .ok_or_else(|| invalid(format!("completion {field} must be positive")))
             };
             let run = runner
                 .start(Completion {
+                    selection,
                     prompt: prompt.to_owned(),
                     max_prompt_tokens: positive(max_prompt, "max_prompt")?,
                     max_new_tokens: positive(max_new, "max_new")?,

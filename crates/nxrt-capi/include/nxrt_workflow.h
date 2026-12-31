@@ -280,12 +280,18 @@ struct NxrtStatus *nxrt_prepare_completion(struct NxrtModel *model);
 
 /*
  Start one independent completion with a fixed UTF-8 prompt.
+ Pass a UTF-8 JSON sampling object to replace the package policy for this
+ request, or zero sampling bytes to use the package policy. Include a seed
+ in the sampling object for reproducible categorical selection.
  # Safety
- Exclusively borrow the prepared model, readable prompt bytes and writable out slot.
+ Exclusively borrow the prepared model and writable out slot. Prompt and
+ nonempty sampling buffers must be readable for their declared byte lengths.
  */
 struct NxrtStatus *nxrt_start_completion(struct NxrtModel *model,
                                          const uint8_t *prompt,
                                          size_t length,
+                                         const uint8_t *sampling,
+                                         size_t sampling_len,
                                          size_t max_prompt,
                                          size_t max_new,
                                          size_t items,
