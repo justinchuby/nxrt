@@ -27,3 +27,10 @@ vendor compiler internals opaque.
 Use optimizer selection for private QDQ edges. Probe packed alternatives
 through the EP API in provider order. Keep quantization and device capability
 checks local to each implementation.
+
+Submit every validated QDQ unit through the same Selection reservation.
+Use the last consumed node in the partition schedule as the dispatch and
+publish all ONNX results emitted by the unit. Preserve shared DQ producers
+until all users are accounted for. Record proposals at admission and changes
+only after successful kernel construction. Keep the source rule identity
+independent of the vendor operation name.

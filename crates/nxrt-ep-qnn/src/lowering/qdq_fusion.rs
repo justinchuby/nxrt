@@ -1620,14 +1620,14 @@ fn has_immutable_scalar_qdq_params(
 
 /// Collapse closed `DequantizeLinear -> Op -> QuantizeLinear` residual chains anchored at
 /// the trailing `QuantizeLinear` using a shared [`MatchSession`].
-pub fn try_lower_qdq_residual_at_quantize(
+pub(super) fn try_lower_qdq_residual_at_quantize(
     runtime: &QnnRuntime,
     graph: &Graph,
     session: &MatchSession<'_>,
     q_node: &Node,
     resolver: Option<&dyn InitializerResolver>,
     already_claimed: &HashSet<NodeId>,
-) -> Option<Result<LoweredUnit>> {
+) -> Option<Result<(super::QdqPath, LoweredUnit)>> {
     if !q_node.is_default_domain() || q_node.op_type != "QuantizeLinear" {
         return None;
     }
@@ -1776,15 +1776,7 @@ pub fn try_lower_qdq_residual_at_quantize(
         };
         match validate_lowered_unit(runtime, graph, resolver, &unit) {
             Ok(()) => {
-                #[cfg(feature = "fusion-ablation")]
-                if !runtime
-                    .config()
-                    .ablation
-                    .select(crate::fusion::Rules::QnnQdqActivationMatMul)
-                {
-                    return None;
-                }
-                return Some(Ok(unit));
+                return Some(Ok((super::QdqPath::ActivationMatMul, unit)));
             }
             Err(error) => tracing::trace!(?res_id, %error, "backend rejected full QDQ MatMul"),
         }
@@ -1925,16 +1917,7 @@ pub fn try_lower_qdq_residual_at_quantize(
             ops,
         };
         let checked = validate_lowered_unit(runtime, graph, resolver, &unit);
-        #[cfg(feature = "fusion-ablation")]
-        if checked.is_ok()
-            && !runtime
-                .config()
-                .ablation
-                .select(crate::fusion::Rules::QnnQdqBinary)
-        {
-            return None;
-        }
-        return Some(checked.map(|()| unit));
+        return Some(checked.map(|()| (super::QdqPath::Binary, unit)));
     }
 
     // Note: `RmsNorm` stays in native FP16/FP32 rather than `UFIXED_POINT_16` to preserve
@@ -2000,15 +1983,7 @@ pub fn try_lower_qdq_residual_at_quantize(
                 }],
             };
             if validate_lowered_unit(runtime, graph, resolver, &unit).is_ok() {
-                #[cfg(feature = "fusion-ablation")]
-                if !runtime
-                    .config()
-                    .ablation
-                    .select(crate::fusion::Rules::QnnQdqBias)
-                {
-                    return None;
-                }
-                return Some(Ok(unit));
+                return Some(Ok((super::QdqPath::Bias, unit)));
             }
         }
     }
@@ -2083,15 +2058,7 @@ pub fn try_lower_qdq_residual_at_quantize(
                 }],
             };
             if validate_lowered_unit(runtime, graph, resolver, &unit).is_ok() {
-                #[cfg(feature = "fusion-ablation")]
-                if !runtime
-                    .config()
-                    .ablation
-                    .select(crate::fusion::Rules::QnnQdqConcat)
-                {
-                    return None;
-                }
-                return Some(Ok(unit));
+                return Some(Ok((super::QdqPath::Concat, unit)));
             }
         }
     }
@@ -2191,20 +2158,16 @@ pub fn try_lower_qdq_residual_at_quantize(
             }],
         };
         let checked = validate_lowered_unit(runtime, graph, resolver, &unit);
-        #[cfg(feature = "fusion-ablation")]
-        if checked.is_ok()
-            && !runtime
-                .config()
-                .ablation
-                .select(if qnn_op_type == "Reshape" {
-                    crate::fusion::Rules::QnnQdqReshape
+        return Some(checked.map(|()| {
+            (
+                if qnn_op_type == "Reshape" {
+                    super::QdqPath::Reshape
                 } else {
-                    crate::fusion::Rules::QnnQdqUnary
-                })
-        {
-            return None;
-        }
-        return Some(checked.map(|()| unit));
+                    super::QdqPath::Unary
+                },
+                unit,
+            )
+        }));
     }
 
     None
@@ -2532,7 +2495,15 @@ mod tests {
     fn runtime_qdq_matmul_preserves_physical_rhs_in_both_layouts() {
         for perm in [None, Some(&[1, 0][..])] {
             let f = runtime_qdq_matmul_fixture(perm);
-            let (runtime, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
+            let config = QnnConfig::htp();
+            #[cfg(feature = "fusion-ablation")]
+            let config = QnnConfig {
+                ablation: config.ablation.observed(),
+                ..config
+            };
+            #[cfg(feature = "fusion-ablation")]
+            let report = config.ablation.clone();
+            let (runtime, telemetry) = mock_runtime(config, false, false, false);
             let shared = QnnSharedContext::new(runtime).unwrap();
             let partitions = partition_graph(&shared, &f.graph, None, false).unwrap();
             let [partition] = partitions.as_slice() else {
@@ -2588,6 +2559,11 @@ mod tests {
             assert_eq!(telemetry.ops_validated, 1);
             assert_eq!(telemetry.ops_added, ["MatMul"]);
             assert_eq!(telemetry.context_tensors_created, 0);
+            #[cfg(feature = "fusion-ablation")]
+            assert_eq!(
+                report.snapshot()[&crate::fusion::Rules::QnnQdqActivationMatMul].changed,
+                1
+            );
         }
     }
 
