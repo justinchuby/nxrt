@@ -17,19 +17,16 @@ class NativeHeaders(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             crate = Path(directory) / "nxrt-capi"
             shutil.copytree(abi.CRATE, crate)
-            genai = crate.parent / abi.GENAI.name
-            shutil.copytree(abi.GENAI, genai)
             shutil.copyfile(abi.ROOT / "Cargo.lock", crate.parent / "Cargo.lock")
             with (
                 patch.object(abi, "CRATE", crate),
-                patch.object(abi, "GENAI", genai),
                 patch.object(abi, "ROOT", Path(directory)),
                 patch.object(abi, "INCLUDE", crate / "include"),
                 patch.object(abi.sys, "argv", ["generate_capi.py", "--check"]),
             ):
                 for path, old, new in [
+                    ("include/nxrt_workflow.h", b"nxrt_open_decoder(", b"nxrt_wrong("),
                     ("src/workflow/decoder.rs", b"logits_len: usize", b"logits_len: u32"),
-                    ("../nxrt-genai-capi/include/onnx_genai.h", b"oge_engine_load(", b"oge_wrong("),
                     ("src/workflow/completion.rs", b"MaxTokens = 1", b"MaxTokens = 101"),
                     ("src/workflow.rs", b"capacity: usize", b"capacity: u32"),
                     ("include/nxrt_workflow.h", b"nxrt_run_workflow(", b"nxrt_run_wrong("),
@@ -78,30 +75,15 @@ class NativeHeaders(unittest.TestCase):
         ):
             abi.check_exports(headers)
 
-    def test_genai_checks_its_own_binary_and_namespace(self):
+    def test_workflow_rejects_retired_exports(self):
         headers = {
             "nxrt.h": "void nxrt_run(void);",
-            "nxrt_workflow.h": "void nxrt_run_workflow(void);",
+            "nxrt_workflow.h": "void nxrt_start_decoder(void);",
             "nxrt_text.h": "void nxrt_encode(void);",
             "nxrt_hub.h": "void nxrt_open(void);",
-            "onnx_genai.h": "void oge_engine_free(void); /* oge_ignored() */",
         }
-
-        def exports(features, crate="nxrt-capi", prefix="nxrt_"):
-            if crate == "nxrt-genai-capi":
-                self.assertEqual((features, prefix), ("", "oge_"))
-                return {"oge_extra"}
-            names = {"nxrt_run"}
-            if "workflow" in features:
-                names.add("nxrt_run_workflow")
-            if "text" in features:
-                names.add("nxrt_encode")
-            if "hub" in features:
-                names.add("nxrt_open")
-            return names
-
         with (
-            patch.object(abi, "exports", side_effect=exports),
-            self.assertRaisesRegex(SystemExit, "GenAI ABI mismatch.*oge_engine_free.*oge_extra"),
+            patch.object(abi, "exports", return_value={"nxrt_run", "nxrt_start_decoder", "oge_extra"}),
+            self.assertRaisesRegex(SystemExit, "workflow ABI mismatch.*oge_extra"),
         ):
             abi.check_exports(headers)

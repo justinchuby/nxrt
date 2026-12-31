@@ -67,7 +67,6 @@ flowchart TB
 | `nxrt-server` | 提供 HTTP 路由、鉴权、响应格式和 SSE/WebSocket 传输 |
 | `nxrt-serving` | 管理模型目录、加载与驱逐、worker、准入、会话租约和请求准备；可独立于 HTTP 使用 |
 | `nxrt-python` | Python 接口，生成入口为 `nxrt.genai` |
-| `nxrt-genai-capi` | 面向 C 的 GenAI API |
 | `nxrt-router` | 路由/模型选择支持 |
 
 ### 生成策略与状态

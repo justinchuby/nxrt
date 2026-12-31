@@ -159,7 +159,6 @@ operator, ABI or platform support. Integration limits above still apply.
 | --- | --- |
 | [`nxrt`](../../crates/nxrt/Cargo.toml) | Rust inference runtime for generative AI models on ONNX Runtime |
 | [`nxrt-bench`](../../crates/nxrt-bench/Cargo.toml) | Criterion benchmark suite for nxrt |
-| [`nxrt-genai-capi`](../../crates/nxrt-genai-capi/Cargo.toml) | C ABI for nxrt: load a model, generate, and plug in a foreign (C) sampler |
 | [`nxrt-cli`](../../crates/nxrt-cli/Cargo.toml) | Unified nxrt command-line interface (serve, generate, show, list) |
 | [`nxrt-comfyui-config`](../../crates/nxrt-comfyui-config/Cargo.toml) | One-way importer that lowers a ComfyUI API-format workflow JSON into canonical nxrt workflow inference metadata |
 | [`nxrt-cuda-version-guard`](../../crates/nxrt-cuda-version-guard/Cargo.toml) | Build-time CUDA binding version guard and shared library discovery tables for onnx-runtime/nxrt crates |
@@ -189,7 +188,7 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-symphonia-ogg`](../../crates/nxrt-symphonia-ogg/Cargo.toml) | Maintained Symphonia Ogg reader with exact Opus packet and initial granule clocks |
 | [`nxrt-toktrie-hf-tokenizers`](../../crates/nxrt-toktrie-hf-tokenizers/Cargo.toml) | HuggingFace tokenizers library support for toktrie and llguidance |
 | [`onnx-model-package`](../../crates/onnx-model-package/Cargo.toml) | Pure-Rust parsing, selection, resolution, and validation for ORT model-package directories |
-| [`nxrt-capi`](../../crates/nxrt-capi/Cargo.toml) | C ABI for the ORT 2.0 runtime: a libonnxruntime.so drop-in surface (skeleton) |
+| [`nxrt-capi`](../../crates/nxrt-capi/Cargo.toml) | Standalone NXRT graph ABI and optional Workflow, Hub and Text bindings |
 | [`nxrt-comm`](../../crates/nxrt-comm/Cargo.toml) | Runtime communicator, in-process collective oracle, ordering sequencer, and buffer leases |
 | [`nxrt-cost-model`](../../crates/nxrt-cost-model/Cargo.toml) | Placement cost model using machine-specific device/transfer rate profiles that combine with EP-reported kernel structure to estimate cost. Calibrated from hardware probes, serializable for offline planning. |
 | [`nxrt-cuda-memory`](../../crates/nxrt-cuda-memory/Cargo.toml) | CUDA device memory for the ORT 2.0 runtime: allocators, virtual memory, and governor accounting, separate from operator implementations |

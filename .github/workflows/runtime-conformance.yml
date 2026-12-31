@@ -11,7 +11,6 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/nxrt-capi/**
-      - crates/nxrt-genai-capi/**
       - crates/nxrt-engine/**
       - crates/nxrt-ep-*/**
       - crates/nxrt-memory*/**
@@ -119,11 +118,10 @@ jobs:
           cargo +nightly test --locked -Zbuild-std --target x86_64-unknown-linux-gnu \
             -p nxrt-memory-api --test deferred_release
           cargo +nightly test --locked -Zbuild-std --target x86_64-unknown-linux-gnu \
-            -p nxrt-genai-capi --lib
+            -p nxrt-engine --lib application::decoder
           cargo +nightly test --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p nxrt-capi --features workflow --lib workflow::decoder
       - name: C and C++ consumers with instrumented Rust library
         run: |
           export RUSTFLAGS="-Zsanitizer=$SANITIZER -Zexternal-clangrt -Cforce-frame-pointers=yes"
-          cargo +nightly build --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p nxrt-genai-capi
           cargo +nightly rustc --locked -Zbuild-std --target x86_64-unknown-linux-gnu -p nxrt-capi --features workflow --lib --crate-type cdylib
           bash scripts/conformance/foreign.sh target/x86_64-unknown-linux-gnu/debug

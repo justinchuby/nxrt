@@ -312,7 +312,6 @@ LINT_EXEMPT: dict[str, str] = {
 ORT_BACKED = frozenset(
     {
         "nxrt",
-        "nxrt-genai-capi",
         "nxrt-cli",
         "nxrt-engine",
         "nxrt-ort",
@@ -554,7 +553,6 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-context-compaction",
         "nxrt-decode",
         "nxrt-engine",
-        "nxrt-genai-capi",
         "nxrt-kv",
         "nxrt-metadata",
         "nxrt-mobius",

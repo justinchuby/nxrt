@@ -36,7 +36,7 @@ enum Authority {
 
 /// Single-use authority. A consumer can stop delivery after the workflow
 /// commits, even if cancellation can no longer abort the turn.
-pub struct DecoderControl {
+struct DecoderControl {
     authority: Authority,
     used: AtomicBool,
     stopped: AtomicBool,
@@ -51,7 +51,7 @@ fn cancelled(error: &anyhow::Error) -> bool {
 }
 
 impl DecoderControl {
-    pub fn new(engine: &Engine, control: GenerationControl) -> Result<Self> {
+    fn new(engine: &Engine, control: GenerationControl) -> Result<Self> {
         let authority = if engine.has_native_decode_session() {
             Authority::Native(control.into_streaming()?)
         } else {
@@ -64,7 +64,7 @@ impl DecoderControl {
         })
     }
 
-    pub fn cancel(&self) {
+    fn cancel(&self) {
         self.stopped.store(true, Ordering::Release);
         match &self.authority {
             Authority::Native(control) => {
@@ -78,7 +78,7 @@ impl DecoderControl {
 
     /// Run one independent prompt. Break stops the transfer. Preserve unrelated
     /// failures even when cancellation races an execution or delivery error.
-    pub fn deliver(
+    fn deliver(
         &self,
         engine: &mut Engine,
         request: impl FnOnce(&Engine) -> Result<GenerateRequest>,
@@ -222,6 +222,69 @@ mod tests {
                 value => return value,
             }
         }
+    }
+
+    #[test]
+    fn cancel_at_prefill_and_decode_boundaries_then_retry() -> Result<()> {
+        use crate::GenerationBoundary;
+        use std::sync::{Arc, Mutex, atomic::AtomicUsize, mpsc};
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        let mut engine = open_decoder(&path, EngineConfig::default())?;
+        assert!(engine.has_native_decode_session());
+        let turn = || {
+            let mut request = GenerateRequest::new("a");
+            request.options.max_new_tokens = 3;
+            request
+        };
+        let expected = engine.generate(turn())?.token_ids.to_vec();
+        assert_eq!(expected.len(), 3);
+        for stop in [1, 2] {
+            let (reached, boundary) = mpsc::channel();
+            let (resume, stopped) = mpsc::channel();
+            let stopped = Mutex::new(stopped);
+            let forwards = Arc::new(AtomicUsize::new(0));
+            let observed = forwards.clone();
+            let control = GenerationControl::new().with_checkpoint(move |boundary| {
+                if boundary == GenerationBoundary::AfterDecoderForward
+                    && observed.fetch_add(1, Ordering::SeqCst) + 1 == stop
+                {
+                    reached.send(())?;
+                    stopped
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))?;
+                }
+                Ok(())
+            });
+            let request = DecoderControl::new(&engine, control)?;
+            let mut ids = Vec::new();
+            std::thread::scope(|scope| -> Result<()> {
+                let cancel = &request;
+                scope.spawn(move || {
+                    boundary.recv_timeout(Duration::from_secs(10)).unwrap();
+                    cancel.cancel();
+                    resume.send(()).unwrap();
+                });
+                let outcome = request.deliver(
+                    &mut engine,
+                    |_| Ok(turn()),
+                    |token| {
+                        ids.push(token.token_id);
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )?;
+                assert!(outcome.is_break());
+                Ok(())
+            })?;
+            assert_eq!(forwards.load(Ordering::SeqCst), stop);
+            assert_eq!(ids, expected[..stop - 1]);
+            assert_eq!(
+                engine.generate(turn())?.token_ids.as_ref(),
+                expected.as_slice()
+            );
+        }
+        Ok(())
     }
 
     #[test]

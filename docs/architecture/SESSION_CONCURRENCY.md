@@ -2349,7 +2349,7 @@ rows in flight.
 - The [Workflow decoder ABI](../../crates/nxrt-capi/src/workflow/decoder.rs)
   serializes independent turns on a model worker. Keep model operations
   serialized and use the stream waiter for cross-thread cancellation.
-  The mobile callback binding stores its last error on the calling thread.
+  The caller owns each returned status and releases it after reading the error.
 - HTTP behaviour changes in exactly one visible way: a 409 with
   `kind == "conflict_error"` becomes reachable for overlapping turns on one
   session (`routes/mod.rs:523-525`). It is already documented, already typed and

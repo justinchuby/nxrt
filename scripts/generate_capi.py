@@ -12,7 +12,6 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CRATE = ROOT / "crates/nxrt-capi"
-GENAI = ROOT / "crates/nxrt-genai-capi"
 INCLUDE = CRATE / "include"
 CORE = """#include <stddef.h>
 #include <stdint.h>
@@ -40,8 +39,8 @@ def version():
     return versions[0]
 
 
-def header(guard, preamble, body, crate="nxrt-capi"):
-    return f"""/* Generated from {crate} by python3 scripts/generate_capi.py. Do not edit. */
+def header(guard, preamble, body):
+    return f"""/* Generated from nxrt-capi by python3 scripts/generate_capi.py. Do not edit. */
 #ifndef {guard}
 #define {guard}
 
@@ -100,12 +99,7 @@ def generate():
             target.append(line)
     if target is not core or not all([core, hub, text, workflow]):
         sys.exit("Incomplete C ABI output. Check the feature mappings in cbindgen.toml.")
-    genai = subprocess.check_output(
-        ["cbindgen", "--config", str(CRATE / "cbindgen.toml"), "src/lib.rs"], cwd=GENAI, text=True
-    )
     return {
-        "onnx_genai.h": header("ONNX_GENAI_H", "#include <stddef.h>\n#include <stdint.h>",
-                               genai, GENAI.name),
         "nxrt_workflow.h": header("NXRT_WORKFLOW_H", '#include "nxrt.h"', "\n".join(workflow)),
         "nxrt.h": header("NXRT_CAPI_H", CORE, "\n".join(core)),
         "nxrt_text.h": header("NXRT_TEXT_H", TEXT, "\n".join(text)),
@@ -113,13 +107,14 @@ def generate():
     }
 
 
-def declarations(text, prefix="nxrt_"):
+def declarations(text):
     # Match function names only, ignoring Rustdoc examples in generated C comments.
     code = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    return set(re.findall(rf"\b({prefix}\w+)\s*\(", code))
+    return set(re.findall(r"\b(nxrt_\w+)\s*\(", code))
 
 
-def exports(features, crate="nxrt-capi", prefix="nxrt_"):
+def exports(features):
+    crate = "nxrt-capi"
     cmd = ["cargo", "rustc", "--locked", "-p", crate, "--lib",
            "--crate-type", "cdylib", "--message-format=json-render-diagnostics"]
     if features:
@@ -134,21 +129,24 @@ def exports(features, crate="nxrt-capi", prefix="nxrt_"):
     else:
         args = ["nm", "-D", "--defined-only", "--format=just-symbols", library]
     names = subprocess.check_output(args, text=True).splitlines()
-    return {name.removeprefix("_") for name in names if name.removeprefix("_").startswith(prefix)}
+    return {name.removeprefix("_") for name in names if name.removeprefix("_").startswith(("nxrt_", "oge_"))}
 
 
 def check_exports(headers):
     required = declarations(headers["nxrt.h"])
     hub = declarations(headers["nxrt_hub.h"])
     text = declarations(headers["nxrt_text.h"])
-    if not all([required, hub, text]) or required & (hub | text) or hub & text:
-        sys.exit("Expected distinct, nonempty core, Hub and Text declarations.")
+    workflow = declarations(headers["nxrt_workflow.h"])
+    groups = [required, hub, text, workflow]
+    if not all(groups) or sum(map(len, groups)) != len(set.union(*groups)):
+        sys.exit("Expected distinct, nonempty core, Hub, Text and Workflow declarations.")
     # The archive reader adds no ABI symbols. Check both the lean package
     # configuration and the combined static library used by both mobile SDKs.
     for features, extra in [
-        ("workflow", declarations(headers["nxrt_workflow.h"])),
+        ("workflow", workflow),
         ("", set()), ("package", set()), ("hub", hub), ("text", text),
         ("hub,text", hub | text), ("package,hub,text", hub | text),
+        ("package,hub,text,workflow", hub | text | workflow),
     ]:
         expected = required | extra
         actual = exports(features)
@@ -157,13 +155,6 @@ def check_exports(headers):
             sys.exit(f"{name} ABI mismatch. Missing exports {sorted(expected - actual)}, "
                      f"undeclared exports {sorted(actual - expected)}. Check Rust cfg and no_mangle.")
         print(f"{name}: {len(expected)} declared nxrt_* symbols match the binary")
-
-    expected = declarations(headers["onnx_genai.h"], "oge_")
-    actual = exports("", GENAI.name, "oge_")
-    if not expected or actual != expected:
-        sys.exit(f"GenAI ABI mismatch. Missing exports {sorted(expected - actual)}, "
-                 f"undeclared exports {sorted(actual - expected)}.")
-    print(f"GenAI: {len(expected)} declared oge_* symbols match the binary")
 
 
 def main():
@@ -178,7 +169,7 @@ def main():
     headers = generate()
     stale = False
     for name, text in headers.items():
-        path = (GENAI / "include" if name == "onnx_genai.h" else INCLUDE) / name
+        path = INCLUDE / name
         if args.check:
             previous = path.read_bytes() if path.exists() else b""
             if previous != text.encode():

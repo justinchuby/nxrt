@@ -10,7 +10,6 @@ PRODUCTS = (
     "nxrt-server",
     "nxrt-cli",
     "nxrt-capi",
-    "nxrt-genai-capi",
     "nxrt-mobile-capi",
     "nxrt-python",
 )
@@ -51,7 +50,7 @@ def check(label, *features):
 
 
 def check_mobile():
-    for feature in ("sdk", "genai"):
+    for feature in ("sdk", "workflow"):
         tree = subprocess.check_output(
             ["cargo", "tree", "--locked", "-p", "nxrt-mobile-capi", "--features", feature,
              "--edges", "normal,build", "--prefix", "none", "--format", "{p}"],
@@ -59,11 +58,11 @@ def check_mobile():
         )
         packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
         expected = {"nxrt-capi", "nxrt-hub", "nxrt-session", "tokenizers"}
-        generation = {"nxrt-engine", "nxrt-genai-capi"}
-        if feature == "genai":
+        generation = {"nxrt-engine"}
+        if feature == "workflow":
             expected.update(generation)
         elif leaked := generation & packages:
-            raise SystemExit(f"Mobile SDK unexpectedly links {sorted(leaked)}. Gate generation with genai")
+            raise SystemExit(f"Mobile SDK unexpectedly links {sorted(leaked)}. Gate the engine with workflow")
         if missing := expected - packages:
             raise SystemExit(f"Mobile {feature} missing required packages {sorted(missing)}")
         if leaked := packages & (REFERENCE_ONLY | {CONTEXT_POLICY}):

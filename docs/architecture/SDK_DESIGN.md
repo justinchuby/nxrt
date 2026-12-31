@@ -399,14 +399,15 @@ driver selection, framing, semantic validation and publication in Rust.
 Test equivalent behavior for each advertised capability. A new typed
 convenience can wrap an existing workflow operation without extending C.
 
-**Distribution cutover.** The [current mobile packages](../../mobile/README.md)
-expose separate Workflow and GenAI products. Consolidate application APIs in
-Swift `NXRTWorkflow` and Android `ai.nxrt:nxrt-workflow`. Move generation and
-chat conveniences onto the same workflow handles and native ABI. Preserve
-source import, package inspection, custom sampler ownership, cancellation
-and error reporting. Retire the separate first-party GenAI loader, bindings
-and distribution after migrating consumers. Keep any required external ABI
-obligations explicit. Ship one native library per app.
+**Distribution cutover.** The [mobile SDKs](../../mobile/README.md) expose
+generation through Swift `NXRTWorkflow` and Android `ai.nxrt:nxrt-workflow`.
+The Swift and Kotlin `Model.withDecoder` scopes use the Workflow C ABI.
+The separate GenAI products, generation handles and callback library have
+been removed. A decoder directory or managed text package still uses an
+explicit `nxrt_open_decoder` binding. Inspected v3 programs expose their
+generation views on the prepared tensor model. Both use `NxrtModel` and
+`NxrtStreamRun`. Keep external ABI obligations explicit and ship one native
+library per app.
 
 Gate capabilities by build features and runtime availability. A small build
 may omit generation. Enabling it must use the shared policy compiler,

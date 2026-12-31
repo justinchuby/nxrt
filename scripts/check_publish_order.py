@@ -31,7 +31,6 @@ ORDER = ROOT / "scripts/crates-io-order.txt"
 # from Cargo metadata and do not need to be repeated here.
 EXCLUDED_PUBLISHABLE_PACKAGES = frozenset(
     {
-        "nxrt-genai-capi",
         "nxrt-ep-cpu-plugin",
         "nxrt-memory-abi",
         "nxrt-memory-host",
