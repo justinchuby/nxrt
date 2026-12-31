@@ -387,6 +387,7 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
     )?;
     std::fs::remove_file(path)?;
     let request = |key: &str| TokenStream {
+        render_text: false,
         interface: key.to_owned(),
         prompt: crate::application::TokenPrompt::Ids(vec![1, 0]),
         limit: 6,
@@ -403,6 +404,27 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
     let mut invalid = request("generate");
     invalid.selection.sampling = Some(json!({"select":"unknown"}));
     assert!(runner.start(invalid).is_err());
+    let mut small = request("generate");
+    small.render_text = true;
+    let mut rejected = runner.start(small)?;
+    assert!(matches!(next(&mut rejected), Delivery::Terminal(outcome)
+        if matches!(&*outcome, StreamOutcome::Failed(e) if e.to_string().contains("token event"))));
+    let mut rendered = request("generate");
+    rendered.render_text = true;
+    let peak = std::mem::size_of::<TokenEvent>() + 3;
+    rendered.output.bytes = peak.try_into()?;
+    let mut run = runner.start(rendered)?;
+    for (id, text) in [(1, "b"), (2, "b c"), (3, "b c")] {
+        let Delivery::Publication(event) = next(&mut run) else {
+            bail!("missing rendered token {id}")
+        };
+        assert_eq!(event.token, id);
+        assert_eq!(event.text.as_deref(), Some(text));
+        assert_eq!(event.stopped, id == 3);
+    }
+    assert!(matches!(next(&mut run), Delivery::Terminal(outcome)
+        if matches!(*outcome, StreamOutcome::Completed)));
+    assert_eq!(run.control.metrics().output.peak_bytes, peak);
     let mut blocked = runner.start(request("generate"))?;
     let Delivery::Publication(held) = next(&mut blocked) else {
         bail!("expected the first token")
@@ -439,6 +461,7 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
                 assert_eq!(
                     *event,
                     TokenEvent {
+                        text: None,
                         token: id,
                         consumed: i + 2,
                         stopped: answer.stopped && i + 1 == answer.selected.len()
@@ -505,6 +528,7 @@ fn inspected_finite_owner_interleaves_views_and_token_streams() -> Result<()> {
     assert_eq!(expected, [0., 2., 1., 0.]);
     for key in ["generate", "sample"] {
         let mut run = worker.start_tokens(TokenStream {
+            render_text: true,
             interface: key.into(),
             prompt: crate::application::TokenPrompt::Ids(vec![0]),
             limit: 3,

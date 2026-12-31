@@ -42,7 +42,8 @@ pub unsafe extern "C" fn nxrt_prepare_completion(model: *mut NxrtModel) -> *mut 
 
 /// Start one independent completion with a fixed UTF-8 prompt.
 /// Supply a v3 generation interface on a prepared tensor program to receive
-/// token events. Pass null on a prepared snapshot completion model.
+/// token events. Set render_text to 1 for generated UTF-8 replacement snapshots
+/// or 0 for IDs only. Pass null and 0 on a prepared snapshot completion model.
 /// Pass a UTF-8 JSON sampling object to replace the package policy for this
 /// request, or zero sampling bytes to use the package policy. Include a seed
 /// in the sampling object for reproducible categorical selection.
@@ -57,6 +58,7 @@ pub unsafe extern "C" fn nxrt_start_completion(
     length: usize,
     sampling: *const u8,
     sampling_len: usize,
+    render_text: i32,
     max_prompt: usize,
     max_new: usize,
     items: usize,
@@ -69,6 +71,11 @@ pub unsafe extern "C" fn nxrt_start_completion(
             let m = model
                 .as_mut()
                 .ok_or_else(|| invalid("provide a prepared completion model"))?;
+            if !matches!(render_text, 0 | 1) || (render_text != 0 && interface_name.is_null()) {
+                return Err(invalid(
+                    "set render_text to 0 or, for a named generation interface, 1",
+                ));
+            }
             if prompt.is_null() || length == 0 || length > isize::MAX as usize {
                 return Err(invalid("supply a nonempty UTF-8 prompt"));
             }
@@ -98,6 +105,7 @@ pub unsafe extern "C" fn nxrt_start_completion(
             let stream = match &mut m.state {
                 ModelState::Resident(runner) if !interface_name.is_null() => {
                     let request = TokenStream {
+                        render_text: render_text != 0,
                         interface: super::text(interface_name)?.to_owned(),
                         prompt: TokenPrompt::Text {
                             prompt: prompt.to_owned(),
@@ -148,7 +156,7 @@ enum Text {
 #[derive(Default)]
 pub struct NxrtStepInfo {
     /// 1 appends a transducer delta. 2 replaces the complete decoded text.
-    /// 3 delivers one token ID with empty text and rows consumed before selection.
+    /// 3 delivers an ID, consumed rows and optional generated replacement text.
     pub operation: i32,
     pub text: *const u8,
     pub text_len: usize,
@@ -166,9 +174,11 @@ impl Text {
     fn info(&self) -> NxrtStepInfo {
         let (s, elapsed, mut info) = match self {
             Self::Token(v) => {
+                let text = v.text.as_deref().unwrap_or_default();
                 return NxrtStepInfo {
                     operation: 3,
-                    text: b"".as_ptr(),
+                    text: text.as_ptr(),
+                    text_len: text.len(),
                     token: v.token,
                     stopped: i32::from(v.stopped),
                     rows: v.consumed,

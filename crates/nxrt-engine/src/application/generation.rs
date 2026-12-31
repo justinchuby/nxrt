@@ -325,7 +325,7 @@ impl TextGenerator<'_> {
     ) -> Result<GeneratedTokens> {
         ensure!(!cancelled(), "generation cancelled");
         let selector = self.prepare(prompt, limit, request)?;
-        self.drive(prompt, limit, selector, budget, cancelled, |_| Ok(()))
+        self.drive(prompt, limit, selector, budget, cancelled, |_, _, _| Ok(()))
     }
 
     fn prepare(
@@ -367,7 +367,7 @@ impl TextGenerator<'_> {
         mut selector: TokenSelector,
         budget: Budget,
         cancelled: &dyn Fn() -> bool,
-        mut publish: impl FnMut(TokenEvent) -> Result<()>,
+        mut publish: impl FnMut(TokenEvent, &Tokenizer, &[u32]) -> Result<()>,
     ) -> Result<GeneratedTokens> {
         ensure!(!cancelled(), "generation cancelled");
         let b = &self.binding.ports;
@@ -452,11 +452,17 @@ impl TextGenerator<'_> {
             result.consumed = rows;
             result.selected.push(token);
             result.stopped = stop;
-            publish(TokenEvent {
-                token,
-                consumed: rows,
-                stopped: stop,
-            })?;
+            let visible = &result.selected[..result.selected.len() - usize::from(stop)];
+            publish(
+                TokenEvent {
+                    text: None,
+                    token,
+                    consumed: rows,
+                    stopped: stop,
+                },
+                &self.tokenizer,
+                visible,
+            )?;
             if stop {
                 break;
             }
@@ -472,8 +478,11 @@ use super::{
 
 /// One selected token. Consumed counts rows already submitted to the program
 /// and excludes this selection, including when it is the stop token.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenEvent {
+    /// Complete generated text when requested. Replace the previous snapshot.
+    /// Excludes the prompt and stop ID, even if the stop ID is printable.
+    pub text: Option<Box<str>>,
     pub token: u32,
     pub consumed: usize,
     pub stopped: bool,
@@ -481,7 +490,7 @@ pub struct TokenEvent {
 
 impl Payload for TokenEvent {
     fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+        std::mem::size_of::<Self>().saturating_add(self.text.as_deref().map_or(0, str::len))
     }
 }
 
@@ -497,6 +506,8 @@ pub enum TokenPrompt {
 /// Request-local generation over a prepared logits program. Held output
 /// leases count against both bounds until the caller releases them.
 pub struct TokenStream {
+    /// Decode the generated prefix with the selected view's tokenizer per event.
+    pub render_text: bool,
     pub interface: String,
     pub prompt: TokenPrompt,
     pub limit: usize,
@@ -551,7 +562,10 @@ impl StreamRequest for TokenStream {
                 selector,
                 step,
                 &|| control.cancelled(),
-                |event| {
+                |mut event, tokenizer, visible| {
+                    if self.render_text {
+                        event.text = Some(tokenizer.decode(visible)?.into_boxed_str());
+                    }
                     ensure!(
                         worker
                             .publish_interruptible(event, "token event")?

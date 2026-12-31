@@ -683,7 +683,7 @@ public struct CompletionModel: Sendable {
 
 private func startCompletion(_ model: Model, key: String?, prompt: String, maxPromptTokens: Int,
                              maxNewTokens: Int, samplingJSON: String?, queueItems: Int,
-                             outputBytes: Int) async throws -> StreamRun {
+                             outputBytes: Int, renderText: Bool = false) async throws -> StreamRun {
   guard key?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the generation key.") }
   guard maxPromptTokens > 0, maxNewTokens > 0, queueItems > 0, outputBytes > 0 else {
     throw NXRTError("Choose positive completion token and queue limits.")
@@ -694,13 +694,15 @@ private func startCompletion(_ model: Model, key: String?, prompt: String, maxPr
     guard samplingJSON?.isEmpty != true else { throw NXRTError("Supply a sampling JSON object.") }
     let policy = Array((samplingJSON ?? "").utf8)
     try check(nxrt_start_completion(model, key, bytes, bytes.count, policy, policy.count,
-                                    maxPromptTokens, maxNewTokens,
+                                    renderText ? 1 : 0, maxPromptTokens, maxNewTokens,
                                     queueItems, outputBytes, &handle), "Starting completion")
     return try StreamRun(handle: handle)
   }
 }
 
 public struct TokenEvent: Sendable {
+  /// Complete generated replacement text, nil for ID-only streams.
+  public let text: String?
   public let token: UInt32
   /// Number of rows consumed before this selection.
   public let consumed: Int
@@ -712,15 +714,15 @@ extension TensorModel {
   public func withTokens<T: Sendable>(
     _ prompt: String, interface: String, maxPromptTokens: Int, maxNewTokens: Int,
     samplingJSON: String? = nil, queueItems: Int = 2, outputBytes: Int = 4096,
-    onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
+    renderText: Bool = false, onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
     _ body: @Sendable @escaping (StreamEvents<TokenEvent>) async throws -> T
   ) async throws -> T {
     let run = try await startCompletion(model, key: interface, prompt: prompt, maxPromptTokens: maxPromptTokens,
                                         maxNewTokens: maxNewTokens, samplingJSON: samplingJSON,
-                                        queueItems: queueItems, outputBytes: outputBytes)
+                                        queueItems: queueItems, outputBytes: outputBytes, renderText: renderText)
     return try await run.scope(onMetrics, produce: {}, read: {
-      try run.nextStep(operation: 3) { _, info in
-        TokenEvent(token: info.token, consumed: info.rows, stopped: info.stopped != 0)
+      try run.nextStep(operation: 3) { text, info in
+        TokenEvent(text: renderText ? text : nil, token: info.token, consumed: info.rows, stopped: info.stopped != 0)
       }
     }, body)
   }

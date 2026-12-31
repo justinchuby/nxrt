@@ -172,7 +172,7 @@ internal object StreamNative {
     external fun sendTensor(run: Long, values: Array<Tensor>): Boolean
     external fun nextTensor(run: Long): Tensor?
     external fun prepareCompletion(model: Long)
-    external fun startCompletion(model: Long, key: ByteArray?, prompt: ByteArray, sampling: ByteArray, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
+    external fun startCompletion(model: Long, key: ByteArray?, prompt: ByteArray, sampling: ByteArray, renderText: Boolean, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
     external fun prepareTransducer(model: Long)
     external fun startTransducer(model: Long, rate: Int, window: Int, gap: Int, items: Int, input: Int, output: Int): Long
     external fun nextStep(run: Long, header: LongArray): ByteArray?
@@ -265,21 +265,26 @@ class CompletionModel internal constructor(private val live: () -> Long) {
 }
 
 private fun startCompletion(live: () -> Long, key: String?, prompt: String, samplingJson: String?,
-                            maxPromptTokens: Int, maxNewTokens: Int, queueItems: Int, outputBytes: Int): Long {
+                            maxPromptTokens: Int, maxNewTokens: Int, queueItems: Int, outputBytes: Int,
+                            renderText: Boolean = false): Long {
     require(samplingJson == null || samplingJson.isNotEmpty()) { "Supply a sampling JSON object." }
     return StreamNative.startCompletion(live(), key?.utf8("Generation key"), prompt.encodeToByteArray(throwOnInvalidSequence = true),
         samplingJson.orEmpty().encodeToByteArray(throwOnInvalidSequence = true),
-        maxPromptTokens, maxNewTokens, queueItems, outputBytes)
+        renderText, maxPromptTokens, maxNewTokens, queueItems, outputBytes)
 }
 
 /** Consumed counts rows fed to the program before this selection. */
-data class TokenEvent(val token: Long, val consumed: Long, val stopped: Boolean)
+data class TokenEvent(val token: Long, val consumed: Long, val stopped: Boolean,
+                      /** Replacement snapshot of generated text, null for ID-only streams. */
+                      val text: String?)
 
 internal fun tokenFlow(live: () -> Long, prompt: String, key: String, maxPromptTokens: Int, maxNewTokens: Int,
                        queueItems: Int, outputBytes: Int, samplingJson: String?,
-                       onMetrics: ((StreamMetrics) -> Unit)?): Flow<TokenEvent> = flow {
-    val run = startCompletion(live, key, prompt, samplingJson, maxPromptTokens, maxNewTokens, queueItems, outputBytes)
+                       renderText: Boolean, onMetrics: ((StreamMetrics) -> Unit)?): Flow<TokenEvent> = flow {
+    val run = startCompletion(live, key, prompt, samplingJson, maxPromptTokens, maxNewTokens, queueItems, outputBytes, renderText)
     stream(run, onMetrics, {}) { handle ->
-        readStep(handle, 3) { _, info -> TokenEvent(info[4], info[7], info[5] != 0L) }
+        readStep(handle, 3) { text, info ->
+            TokenEvent(info[4], info[7], info[5] != 0L, if (renderText) text else null)
+        }
     }
 }
