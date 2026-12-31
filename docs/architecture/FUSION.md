@@ -534,6 +534,18 @@ a rejection test. Family entries need coverage of their members.
 Keep evidence with the owning provider. Shared infrastructure must have no
 private name inventory. Hardware unavailable on the test host remains unverified.
 
+### GGML required operands (P2, P4)
+
+The CPU registry reads the v1 input count from the same ordered roles as
+[normalization](../../crates/nxrt-ir/src/ai_ggml/normalization.rs) and
+[reduction](../../crates/nxrt-ir/src/ai_ggml/reduction.rs) lowering.
+RmsNormMul takes X and W, RmsNormBack takes DY and X, and CountEqual
+takes A and B. The other nine calls take X. For all twelve, the CPU
+registry test checks one through three slots with and without a trailing
+hole. The integration test `ggml_normalization_cpu` executes weighted RMS
+through the session. Run `cargo test -p nxrt-ep-drift --test ggml_projection`
+alongside the CPU and IR library suites.
+
 ### Family layout admission (P2–P4)
 
 [KernelSpec](../../crates/nxrt-ep-api/src/registry.rs) declares

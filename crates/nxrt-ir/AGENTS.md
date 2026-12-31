@@ -58,3 +58,6 @@ Keep element count, bounds and empty-tensor policy separate.
 For checked grouped replacement, disconnect all members before collecting orphan
 values. Preserve the final member's arena slot for the replacement and
 restore the previous allocation order if validation fails.
+
+Keep GGML normalization and reduction input roles in wire order on the
+operator kind. Use the same contract for lowering and provider registration.

@@ -2307,13 +2307,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     for op in nxrt_ir::ai_ggml::reduction::Reduction::ALL {
         rec.register_exact(
             OpKey::new(op.name(), nxrt_ir::RUNTIME_DOMAIN, 1),
-            fixed(
-                if op == nxrt_ir::ai_ggml::reduction::Reduction::CountEqual {
-                    2
-                } else {
-                    1
-                },
-            ),
+            fixed(op.input_names().len()),
             Exposure::PluginAndNative,
             nxrt_ep_api::WorkspacePlanning::None,
             Box::new(ggml_reduction::Factory),
@@ -2345,13 +2339,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     for kind in nxrt_ir::ai_ggml::normalization::Kind::ALL {
         rec.register_exact(
             OpKey::new(kind.name(), nxrt_ir::RUNTIME_DOMAIN, 1),
-            fixed(
-                if kind == nxrt_ir::ai_ggml::normalization::Kind::RmsNormBack {
-                    2
-                } else {
-                    1
-                },
-            ),
+            fixed(kind.input_names().len()),
             Exposure::PluginAndNative,
             nxrt_ep_api::WorkspacePlanning::None,
             Box::new(ggml_normalization::Factory),
@@ -4336,6 +4324,39 @@ mod tests {
                 reg.lookup_node(&blank, key.since_version).is_none(),
                 "{key:?}"
             );
+        }
+        // Exercise real slots as well as the blank negative controls above.
+        // A unary signature on RmsNormMul used to pass those controls.
+        use nxrt_ir::ai_ggml::{normalization::Kind, reduction::Reduction};
+        for name in Kind::ALL
+            .map(Kind::name)
+            .into_iter()
+            .chain(Reduction::ALL.map(Reduction::name))
+        {
+            let arity = if matches!(name, "RmsNormBack" | "RmsNormMul" | "CountEqual") {
+                2
+            } else {
+                1
+            };
+            for len in 1..=3 {
+                let mut node = Node::new(
+                    NodeId(0),
+                    name,
+                    vec![Some(ValueId(0)); len],
+                    vec![ValueId(1)],
+                )
+                .with_domain(RUNTIME_DOMAIN);
+                assert_eq!(
+                    reg.lookup_node(&node, 1).is_some(),
+                    len == arity,
+                    "{name} with {len} slots"
+                );
+                node.set_input(len - 1, None);
+                assert!(
+                    reg.lookup_node(&node, 1).is_none(),
+                    "{name} missing operand"
+                );
+            }
         }
         let v = ValueId(0);
         let mut call = Node::new(
