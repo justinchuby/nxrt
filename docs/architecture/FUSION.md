@@ -1855,7 +1855,7 @@ run the following command from the checkout.
 
 ```sh
 tq run python3 scripts/check_mlx_ablation.py --bench target/release/nxrt-bench \
-  --library "$PWD/target/release/libnxrt_ep_mlx.dylib" --runs 51
+  --library "$PWD/target/release/libnxrt_ep_mlx.dylib" --runs 101
 ```
 
 The regional case compares capture of DequantizePacked and Gemm against
@@ -1864,35 +1864,43 @@ arms so opaque capture cannot hide handler evidence. Each comparison
 requires the exact rule to change once, skip once on disable and match
 the output exactly. The dyadic inputs keep accumulation exact.
 
-| Fixture | Enabled µs | Disabled µs |
-| --- | ---: | ---: |
-| Regional capture | 410.92 | 396.75 |
-| Packed Gemm with bias | 397.04 | 406.46 |
-| Packed MatMul | 421.08 | 420.21 |
-| Packed pointwise Conv | 424.67 | 460.33 |
-| Packed Gather | 398.83 | 416.75 |
-| QDQ Gemm | 409.58 | 421.00 |
-| QDQ MatMul | 417.88 | 428.71 |
-| LUT4 MatMul | 367.88 | 798.79 |
-| LUT4 FP16 rounding | 350.29 | 792.46 |
-| LUT4 BF16 rounding | 348.12 | 802.42 |
-| LUT4 transposed | 356.42 | 798.75 |
-| LUT4 transposed FP16 rounding | 345.75 | 793.42 |
-| LUT4 transposed BF16 rounding | 350.38 | 801.25 |
+The table compares base f63598135 (A) with the eight-consumer change
+(B) using the same release bench, script and Apple Silicon host. Each
+entry is the median of four run medians, five warmups and 101 samples
+per arm. The default queue ran A B B A B A A B. Delta compares enabled
+B against enabled A. Lower times are better.
 
-These are medians of three local run medians with five warmups and 51
-samples per arm. All 13 comparisons returned zero maximum absolute error.
-Regional capture and packed MatMul were slower on these tiny inputs.
-Direct LUT4 ranged from 353.79 to 379.75 µs across runs, encompassing
-the previous 366.92 µs median. These measurements include invocation
-overhead and do not establish model throughput.
-The grouped case requires a tiled dispatch and a declined packed bank
-when disabled. It has no disabled timing or numerical comparison.
-The expanded matrix checks 13 numerical pairs, one mandatory grouped
-refusal and three empty-work cases. It includes tiled QDQ MatMul and
-the six layout and rounding combinations below. A zero-row lookup
-can change the schedule without launching any kernel. Its dispatch
-counter must stay zero.
+| Script fixture | A µs | B µs | B disabled µs | Delta |
+| --- | ---: | ---: | ---: | ---: |
+| regional | 399.96 | 388.54 | 385.96 | -2.9% |
+| gemm | 401.42 | 389.54 | 400.92 | -3.0% |
+| matmul | 401.31 | 408.44 | 413.85 | +1.8% |
+| conv | 406.17 | 409.44 | 448.33 | +0.8% |
+| gather | 382.71 | 381.77 | 403.44 | -0.2% |
+| qdq | 394.73 | 394.23 | 401.15 | -0.1% |
+| qdq_grouped | 433.77 | 440.23 | 418.88 | +1.5% |
+| qdq_both | 386.10 | 382.69 | 417.29 | -0.9% |
+| qdq_matmul | 409.96 | 401.17 | 407.13 | -2.1% |
+| lut4 | 343.71 | 341.06 | 748.90 | -0.8% |
+| lut4_fp16 | 341.96 | 346.27 | 788.67 | +1.3% |
+| lut4_bf16 | 342.19 | 337.88 | 762.08 | -1.3% |
+| lut4_transposed | 341.96 | 346.27 | 745.44 | +1.3% |
+| lut4_transposed_fp16 | 349.88 | 338.83 | 755.52 | -3.2% |
+| lut4_transposed_bf16 | 343.65 | 339.46 | 765.08 | -1.2% |
+
+All 15 numerical pairs returned zero maximum absolute error in every
+run. The packed grouped case requires a tiled dispatch and a declined
+packed bank when disabled. It has no disabled timing or numerical
+comparison. Three empty-work cases check Gather, Conv and LUT4 receipts.
+A zero-row lookup can change the schedule without launching a kernel.
+
+The small QDQ grouped case was slower with fusion in all four B runs.
+Regional capture was also slightly slower at the median. Packed MatMul
+had a higher B median than A, with variation across pairs (393/401,
+413/395, 397/416 and 406/470 µs rounded). These figures include
+invocation overhead. They establish neither a universal speedup nor a
+model-level regression bound. Keep workload-dependent kernel policy
+separate from replay correctness.
 
 #### MLX Lookup4MatMul v1
 
