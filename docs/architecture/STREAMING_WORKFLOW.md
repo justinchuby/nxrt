@@ -53,6 +53,14 @@ authored order through the engine resolution. Finalize closes a stream.
 Only commit replaces the durable view. Abort validates the original cursors
 and discards the preview. Read events once on commit for irreversible sinks.
 
+For end-only input delivery, `TensorModel::upload` reserves one fixed-size
+host tensor under a caller byte limit. Bind the other inputs and outputs
+before opening the source. Push contiguous vectors in row-major order with
+zero-based element offsets. Rejection leaves the prefix unchanged. Dropping
+the upload cancels it. Only a complete `finish` runs the graph. Symbolic
+ports require a complete tensor or a driver that knows how to frame them.
+This transfer policy has no clock, overlap, partial inference or padding.
+
 For a fresh finite tensor invocation, `TensorModel::run_published` returns
 aggregate results, the ordered journal and a reduced view. The journal
 charges every emitted record (including replacements and automatic finalize)

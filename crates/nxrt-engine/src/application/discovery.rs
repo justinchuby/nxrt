@@ -506,7 +506,7 @@ impl InspectedModel {
 }
 
 /// Proven finite tensor interface. Independent calls have fresh private state.
-pub struct TensorModel(ApplicationSession);
+pub struct TensorModel(pub(super) ApplicationSession);
 impl TensorModel {
     fn arguments(&self, inputs: &[(&str, &nxrt_session::Tensor)]) -> Result<super::Inputs> {
         let mut args = super::Inputs::new();
@@ -541,11 +541,7 @@ impl TensorModel {
         plan.execute_published(limits)
     }
 
-    pub fn run(
-        &mut self,
-        inputs: &[(&str, &nxrt_session::Tensor)],
-        outputs: &[&str],
-    ) -> Result<Vec<nxrt_session::Tensor>> {
+    pub(super) fn validate_outputs(&self, outputs: &[&str]) -> Result<()> {
         ensure!(
             !outputs.is_empty(),
             "select at least one declared tensor output"
@@ -557,6 +553,15 @@ impl TensorModel {
                 self.0.io().outputs.keys()
             );
         }
+        Ok(())
+    }
+
+    pub fn run(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<nxrt_session::Tensor>> {
+        self.validate_outputs(outputs)?;
         let args = self.arguments(inputs)?;
         let mut results = self.0.run(args)?;
         outputs

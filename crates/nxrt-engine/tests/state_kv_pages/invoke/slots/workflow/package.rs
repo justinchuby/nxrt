@@ -2192,6 +2192,28 @@ fn sdk_tensor_model_checks_logical_ports_before_independent_calls() -> anyhow::R
             [5.75, 8., 5.75, 8.]
         );
     }
+    let fixed = [("increment", &delta)];
+    let one = Tensor::from_f32(&[1], &[0.])?;
+    let three = Tensor::from_f32(&[3], &[0.; 3])?;
+    assert!(prepared.upload("query", &[], &["average"], 16).is_err());
+    assert!(prepared.upload("query", &fixed, &["unknown"], 16).is_err());
+    assert!(prepared.upload("query", &fixed, &["average"], 15).is_err());
+    assert!(prepared.upload("query", &feeds, &["average"], 16).is_err());
+    let mut partial = prepared.upload("query", &fixed, &["average"], 16)?;
+    partial.push(0, &three)?;
+    assert!(partial.finish().is_err());
+    let mut upload = prepared.upload("query", &fixed, &["average"], 16)?;
+    assert!(upload.push(0, &Tensor::from_i64(&[1], &[1])?).is_err());
+    upload.push(0, &three)?;
+    assert!(upload.push(2, &one).is_err());
+    assert!(upload.push(4, &one).is_err());
+    assert!(upload.push(3, &three).is_err());
+    upload.push(3, &one)?;
+    let uploaded = upload.finish()?;
+    assert_eq!(
+        uploaded[0].to_vec_f32(),
+        prepared.run(&feeds, &["average"])?[0].to_vec_f32()
+    );
     let limits = nxrt_engine::application::transport::Limits {
         items: 32.try_into()?,
         bytes: 4096.try_into()?,
@@ -2332,6 +2354,13 @@ fn sdk_publishes_ordered_events_and_revisions_after_commit() -> anyhow::Result<(
     w["steps"] = json!([w["steps"][0], w["steps"][3]]);
     save(root, &doc)?;
     assert!(inspect()?.prepare_tensors(None).is_err());
+    let finite = nxrt_engine::application::ApplicationSession::open(root, Default::default())
+        .err()
+        .expect("a direct call cannot fold revision records");
+    assert!(
+        format!("{finite:#}").contains("nxrt.publications"),
+        "{finite:#}"
+    );
     let direct = nxrt_engine::Engine::from_workflow_package(
         root,
         None,
@@ -2407,6 +2436,11 @@ fn classification_is_explicit_and_shares_the_dynamic_execution() -> anyhow::Resu
     let mut classifier = inspect()?.prepare_classifier()?;
     let input = Tensor::from_f32(&[1, 4], &[-1., 2., 0., 3.])?;
     assert!(classifier.run(&[("X", &input)], &["indices"]).is_err());
+    let mut tensors = inspect()?.prepare_tensors(None)?;
+    let mut upload = tensors.upload("pixels", &[], &["scores"], 16)?;
+    upload.push(0, &Tensor::from_f32(&[2], &[-1., 2.])?)?;
+    upload.push(2, &Tensor::from_f32(&[2], &[0., 3.])?)?;
+    assert_eq!(upload.finish()?[0].to_vec_f32(), [0., 2., 0., 3.]);
     let result = classifier.classify(&input)?;
     assert_eq!(result.indices, [3, 1, 0, 2]);
     let mut dynamic = inspect()?
