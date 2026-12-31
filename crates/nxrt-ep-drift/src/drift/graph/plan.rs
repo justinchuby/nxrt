@@ -189,6 +189,18 @@ pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
             )
             .ok()?
         }
+        ("Greater", [Some(x), Some(y)])
+            if graph.value(*x).dtype() == DataType::Int64
+                && graph.value(*y).dtype() == DataType::Int64
+                && graph.value(*out).dtype() == DataType::Bool =>
+        {
+            let dims = nxrt_ir::broadcast_shapes(
+                &logical_shape(graph, *x).ok()?,
+                &logical_shape(graph, *y).ok()?,
+            )
+            .ok()?;
+            return (dims == logical_shape(graph, *out).ok()?).then_some(());
+        }
         ("Sqrt", [Some(x)]) => shape(*x)?,
         ("Add" | "Div", [Some(x), Some(y)]) => {
             nxrt_ir::broadcast_shapes(&shape(*x)?, &shape(*y)?).ok()?
@@ -235,7 +247,7 @@ fn fixed_parameter(g: &Graph, n: &Node) -> bool {
             })
 }
 
-/// Replay typed calls and simple uncontracted arithmetic. Other standard
+/// Replay typed calls, simple arithmetic, validated cache reads and state convolution. Other standard
 /// nodes still need layout planning and source discovery. Never bypass
 /// discovery for a plain standard graph.
 pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPlan<'_>>> {
@@ -246,11 +258,20 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
     {
         return Ok(None);
     }
+    let packed = packed_attention_casts(graph);
+    let mut convs = HashSet::new();
     let mut pairs = Vec::new();
     let mut parameters = HashSet::new();
     for n in graph.nodes().values() {
-        if fixed_parameter(graph, n) {
+        if fixed_parameter(graph, n) || matches!(n.outputs(), [Some(id)] if packed.contains_key(id))
+        {
             parameters.insert(n.id());
+        } else if n.overload.is_empty()
+            && !n.has_runtime_artifact()
+            && crate::causal_conv::admits_standard(n, graph)
+        {
+            // A state result may feed the next chunk directly.
+            convs.insert(n.id());
         } else if n.is_default_domain() {
             if replay_standard(graph, n).is_none() {
                 return Ok(None);
@@ -268,6 +289,7 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         .topological_order()
         .map_err(|e| invalid(format!("Invalid lowered graph order: {e:?}")))?;
     let mut layout = Layout::new(graph, &order, subgroup)?;
+    layout.packed_cache_casts = packed;
     for op in pairs {
         layout.pair_layout(op.ports(graph)?)?;
     }
@@ -276,7 +298,9 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         .filter(|id| !parameters.contains(id))
         .map(|anchor| Step {
             anchor,
-            op: if graph.node(anchor).is_default_domain() {
+            op: if convs.contains(&anchor) {
+                Operation::CausalConv
+            } else if graph.node(anchor).is_default_domain() {
                 Operation::Standard
             } else {
                 Operation::Fixed(anchor)

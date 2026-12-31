@@ -3605,6 +3605,8 @@ fn metal_channels_last_filter_matches_reference() -> anyhow::Result<()> {
         let w: Vec<_> = (0..oc * 2 * 3 * 5)
             .map(|i| ((i * 13 % 19) as f32 - 9.) / 8.)
             .collect();
+        #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+        let g = crate::drift::graph::replay::bound(g, "Filter")?;
         let actual = run_static_metal(&g, &[&x, &w])?;
         let (oh, ow) = if transposed { (5, 11) } else { (3, 7) };
         let mut expected = vec![0f32; batch * oc * oh * ow];
@@ -4145,6 +4147,12 @@ fn metal_doubled_resize_checks_halos_and_fallback() -> anyhow::Result<()> {
         (12, DataType::Float16),
     ] {
         let g = doubled_graph(channels, 12, dtype);
+        #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+        let g = if channels == 32 && dtype == DataType::Float32 {
+            crate::drift::graph::replay::bound(g, "ResizeConv")?
+        } else {
+            g
+        };
         let gain = if dtype == DataType::Float32 {
             1. + 1. / 8192.
         } else {

@@ -39,8 +39,8 @@ pub(in crate::drift::graph) fn base(g: &Graph, n: &Node, name: &str) -> Node {
     int(&mut op, "source_schema", schema);
     op
 }
-pub(in crate::drift::graph) fn parent(n: &Node, name: &str) -> Option<(Node, u64)> {
-    if !header(n) {
+pub(in crate::drift::graph) fn parent(g: &Graph, n: &Node, name: &str) -> Option<(Node, u64)> {
+    if !header(g, n) {
         return None;
     }
     let mut p = n.clone();
@@ -123,7 +123,7 @@ impl Conv {
 }
 impl Operator<'_> for Conv {
     fn decode(g: &Graph, n: &Node) -> Option<Self> {
-        let (mut p, version) = parent(n, "CausalConvWithState")?;
+        let (mut p, version) = parent(g, n, "CausalConvWithState")?;
         let token = n.op_type == "TokenMajorConv";
         let prefix = !token
             && match take(&mut p, "input_prefix")? {
@@ -387,7 +387,7 @@ impl Operator<'_> for State {
         if n.op_type != "LinearAttention" {
             return None;
         }
-        let (mut p, version) = parent(n, "LinearAttention")?;
+        let (mut p, version) = parent(g, n, "LinearAttention")?;
         let slots = usize::try_from(take(&mut p, "operand_count")?).ok()?;
         if slots < 3 || slots > n.inputs().len() || n.outputs().is_empty() {
             return None;

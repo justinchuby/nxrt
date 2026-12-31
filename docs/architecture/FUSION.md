@@ -1453,11 +1453,11 @@ selection and the same port validation as the initial batch.
 | Rounded Gemm, bias and residual | [RoundedProjection](../../crates/nxrt-ep-drift/src/drift/graph/fixed/rounded.rs) | `metal_residual_projection_keeps_both_rounding_points` |
 | Split and projected GeGLU and SwiGLU | [GLU](../../crates/nxrt-ep-drift/src/drift/graph/math29/split/wire.rs) | `metal_projected_gate_preserves_both_rounding_points` |
 | Partial rotary and paired RMS | [Rotary](../../crates/nxrt-ep-drift/src/drift/graph/fixed/rotary.rs) | `metal_v5_whole_graph_rms_rotary_and_scatter_pair` and `metal_v5_whole_graph_swiglu_router_and_rotary_pair` |
-| Affine product and embedding, packed scores, normalized router | [Banks](../../crates/nxrt-ep-drift/src/drift/graph/fixed/banks.rs) | `metal_affine_projection`, `metal_affine_embedding`, `metal_broadcast_matmul_reads_packed_f16_rows`, `metal_v5_whole_graph_router_preserves_ties_and_denominator_floor` |
+| Affine product and embedding, packed scores, normalized router | [Banks](../../crates/nxrt-ep-drift/src/drift/graph/fixed/banks.rs) | `metal_affine_projection`, `metal_affine_embedding`, `metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference`, `metal_v5_whole_graph_router_preserves_ties_and_denominator_floor` |
 | Stream tail and writeback | [Streams](../../crates/nxrt-ep-drift/src/drift/graph/fixed/streams.rs) | `metal_v5_stream_tail_preserves_shared_projection` and `metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate` |
 | Routed experts, shared down, sparse attention | [Compound](../../crates/nxrt-ep-drift/src/drift/graph/fixed/compound.rs) | `metal_v5_whole_graph_router_packed_grouped`, `metal_v5_whole_graph_grouped_shared_down`, `metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference` |
-| Token-major convolution, channel parts, input prefix and linear attention | [State](../../crates/nxrt-ep-drift/src/drift/graph/fixed/sequence.rs) | `metal_v5_causal_conv_token_major_valid_tokens_matches_unpadded_state`, `metal_v5_causal_conv_normalizes_two_parts_and_preserves_history`, `metal_v5_whole_graph_conv_la_gated_rms` |
-| OHWI filters, doubled nearest resize and GroupSwish | [Spatial](../../crates/nxrt-ep-drift/src/drift/graph/fixed/spatial.rs) | `metal_spatial_group_matches_unfused_rounding` and the graph convolution suite. Per-winner hit evidence remains open. |
+| Token-major convolution, channel parts, input prefix and linear attention | [State](../../crates/nxrt-ep-drift/src/drift/graph/fixed/sequence.rs) | `metal_v5_causal_conv_token_major_prefill_matches_reference`, `metal_reloaded_conv_parts_preserve_slice_order`, `metal_v5_whole_graph_causal_conv_state_stays_on_device`, `metal_v5_whole_graph_conv_la_gated_rms` |
+| OHWI filters, doubled nearest resize and GroupSwish | [Spatial](../../crates/nxrt-ep-drift/src/drift/graph/fixed/spatial.rs) | `metal_spatial_group_matches_unfused_rounding`, `metal_channels_last_filter_matches_reference` and `metal_doubled_resize_checks_halos_and_fallback`. |
 
 Run the host suites with `cargo test --lib -p nxrt-optimizer -p nxrt-ep-drift --features fusion-ablation`.
 On Apple Silicon set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the trusted Metal
@@ -1471,11 +1471,22 @@ tq run cargo test --lib -p nxrt-ep-drift --features fusion-ablation -- \
 
 The first three rows exercise serialization, source destruction, reload,
 direct compilation with a discovery counter and enabled/disabled execution.
-The remaining rows list execution tests. They do not prove independent
-replay of each signature, alternate physical kernels on every device, or
-ablation of each serialized form. Mixed graphs with unsupported residual
-operators can still require planning. Late signatures need a separate
-post-binding export check.
+The last five rows cover 16 more signatures in
+[post-binding replay](../../crates/nxrt-ep-drift/src/drift/graph/replay.rs).
+With fusion-ablation enabled, the fixtures finish the revision after
+physical binding, prune dead nodes for export, encode ONNX and release
+the source and compiler state. They require the named private call in the
+decoded model and check that compilation never enters source discovery.
+Then each fixture runs the decoded graph against its numerical reference.
+Run without the feature for the original source execution controls.
+
+The private domain import supplies the schema version on reload. Only
+the decoded expert call can reconstruct its packed bank version. The
+resize call must recover the flat OIHW port from its own layout. Cache
+casts can use the existing packed reader only for compatible, exclusive
+attention inputs. Remaining unsupported mixed graphs still need planning.
+These checks do not establish ablation, speed or cross-device coverage
+for every signature. Serialization and export pruning are test-only.
 
 #### Release ablation sample
 

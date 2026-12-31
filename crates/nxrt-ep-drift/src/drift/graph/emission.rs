@@ -1,7 +1,8 @@
 //! Consume the validated schedule in topological order. Keep port-dependent
 //! upgrades local to the dispatch that can prove their physical layout.
 use super::*;
-pub(super) struct Program {
+pub(super) struct Program<'g> {
+    pub(super) revision: std::borrow::Cow<'g, Graph>,
     pub(super) builder: Builder,
     pub(super) outputs: Vec<Value>,
     pub(super) index_status: GraphIndexStatus,
@@ -40,14 +41,14 @@ struct Emitter<'g, 'env> {
     #[cfg(feature = "fusion-ablation")]
     api: &'env Api,
 }
-pub(super) fn lower(
-    plan: plan::LoweringPlan<'_>,
+pub(super) fn lower<'g>(
+    plan: plan::LoweringPlan<'g>,
     inputs: bindings::Inputs,
     builder: Builder,
     device_info: &ffi::NxrtDriftDeviceInfo,
     chunk_limit: usize,
     #[cfg(feature = "fusion-ablation")] api: &Api,
-) -> Result<Program> {
+) -> Result<Program<'g>> {
     let mut emitter = Emitter {
         revision: plan.program,
         plan: plan.layout,
@@ -67,7 +68,7 @@ pub(super) fn lower(
 }
 pub(super) mod private;
 use plan::Operation;
-impl Emitter<'_, '_> {
+impl<'g> Emitter<'g, '_> {
     fn emit(&mut self, step: plan::Step) -> Result<()> {
         let id = step.anchor;
         // Layout-dependent upgrades can claim a later step. Check ownership
@@ -151,7 +152,7 @@ impl Emitter<'_, '_> {
             Operation::Standard => self.operator(id),
         }
     }
-    fn finish(self) -> Result<Program> {
+    fn finish(self) -> Result<Program<'g>> {
         let Self {
             revision,
             plan,
@@ -161,7 +162,7 @@ impl Emitter<'_, '_> {
             device_info,
             ..
         } = self;
-        revision.finish()?;
+        let revision = revision.finish()?;
         let plan::Layout {
             graph,
             tail_layouts,
@@ -217,6 +218,7 @@ impl Emitter<'_, '_> {
             })
             .count();
         Ok(Program {
+            revision,
             builder,
             outputs,
             index_status,

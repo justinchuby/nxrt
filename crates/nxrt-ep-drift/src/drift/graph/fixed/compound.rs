@@ -10,9 +10,10 @@ pub(in crate::drift::graph) fn private(n: &Node, name: &str) -> Node {
     call.op_type = name.into();
     call
 }
-pub(in crate::drift::graph) fn header(n: &Node) -> bool {
+pub(in crate::drift::graph) fn header(g: &Graph, n: &Node) -> bool {
     n.domain() == crate::drift::DRIFT_DOMAIN
-        && n.version == Some(1)
+        && g.effective_opset(n) == Some(1)
+        && matches!(n.version, None | Some(1))
         && n.overload.is_empty()
         && !n.has_runtime_artifact()
 }
@@ -33,7 +34,7 @@ impl Sparse {
 }
 impl Operator<'_> for Sparse {
     fn decode(g: &Graph, n: &Node) -> Option<Self> {
-        if !header(n)
+        if !header(g, n)
             || n.op_type != "SparseAttention"
             || n.inputs().len() != 4
             || n.outputs().len() != 1
@@ -125,7 +126,7 @@ impl Expert {
 }
 impl Operator<'_> for Expert {
     fn decode(g: &Graph, n: &Node) -> Option<Self> {
-        if !header(n) || n.inputs().iter().any(Option::is_none) {
+        if !header(g, n) || n.inputs().iter().any(Option::is_none) {
             return None;
         }
         let [Some(out)] = n.outputs() else {
@@ -135,6 +136,9 @@ impl Operator<'_> for Expert {
             return None;
         }
         let mut bank = n.clone().with_domain(nxrt_ir::RUNTIME_DOMAIN);
+        // The private v1 contract embeds the packed expert v1 schema.
+        // Local version hints do not survive an ONNX round trip.
+        bank.version = Some(1);
         bank.op_type = nxrt_ir::quantized_grouped::PACKED_EXPERT_MLP_OP.into();
         let mut ids = n.input_values().collect::<Vec<_>>();
         let routed = match n.op_type.as_str() {

@@ -330,6 +330,12 @@ fn metal_spatial_group_matches_unfused_rounding() -> anyhow::Result<()> {
                 g.node_mut(NodeId(0))
                     .attributes_mut()
                     .insert("num_groups".into(), nxrt_ir::Attribute::Int(groups));
+                #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+                let g = if alpha == Some(1.) && shape.len() == 4 {
+                    crate::drift::graph::replay::bound(g, "GroupSwish")?
+                } else {
+                    g
+                };
                 run_static_metal(&g, &[&data, &gain, &bias])
             };
             let reference = run(&[batch, 4, h * w])?;

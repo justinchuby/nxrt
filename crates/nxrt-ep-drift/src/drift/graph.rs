@@ -310,6 +310,8 @@ macro_rules! upgrade {
 mod bindings;
 mod emission;
 mod plan;
+#[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+pub(in crate::drift) mod replay;
 fn compile_graph(
     shifted_filters: &dyn Fn(usize) -> bool,
     device: &Device,
@@ -365,6 +367,7 @@ fn compile_graph(
         row_compiler,
     )?;
     let emission::Program {
+        revision,
         builder,
         outputs,
         index_status,
@@ -380,6 +383,7 @@ fn compile_graph(
         #[cfg(feature = "fusion-ablation")]
         api,
     )?;
+    drop(revision);
     let compile_started = graph_timer();
     #[cfg(feature = "fusion-ablation")]
     let mut builder = builder;
