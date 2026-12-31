@@ -196,8 +196,15 @@ public final class Model: Sendable {
 public struct TensorModel: Sendable {
   fileprivate let model: Model
 
-  public func run(_ inputs: [String: Tensor], outputs: [String]) async throws -> [String: Tensor] {
-    try await model.worker.perform { try invoke($0, inputs, outputs, using: nxrt_run_tensor_model) }
+  /// Select a direct projection of this program for one call, or use its prepared ports.
+  public func run(_ inputs: [String: Tensor], outputs: [String],
+                  projection: String? = nil) async throws -> [String: Tensor] {
+    guard projection?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the projection key.") }
+    return try await model.worker.perform { handle in
+      try invoke(handle, inputs, outputs) { session, names, values, count, requested, size, results in
+        nxrt_run_tensor_model(session, projection, names, values, count, requested, size, results)
+      }
+    }
   }
 
   public func close() async { await model.close() }

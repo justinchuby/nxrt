@@ -87,6 +87,37 @@ struct ProgramOwner {
     resources: crate::EngineResources,
 }
 
+impl ProgramOwner {
+    fn authorize(&self, target: &TensorEntry) -> Result<()> {
+        let PublicPlan::Tensor { entry, .. } = &self.plan else {
+            bail!("use open_tensors to call a grid program directly")
+        };
+        match (entry, target) {
+            (TensorEntry::Program(selected), TensorEntry::Program(key))
+            | (TensorEntry::Projection(selected), TensorEntry::Projection(key))
+                if selected == key =>
+            {
+                Ok(())
+            }
+            (TensorEntry::Program(selected), TensorEntry::Projection(key))
+                if self.runtime.package().projection(key)?.0.program.as_ref() == Some(selected) =>
+            {
+                Ok(())
+            }
+            _ => bail!("call the selected program or an authorized projection of it"),
+        }
+    }
+
+    fn finite_budget(&self) -> crate::pipeline::program::Budget {
+        crate::pipeline::program::Budget {
+            instructions: 65536,
+            events: 0,
+            bytes: usize::try_from(self.resources.snapshot().resolved_limits.host_ram_bytes)
+                .unwrap_or(usize::MAX),
+        }
+    }
+}
+
 impl ApplicationModel {
     /// Open the root workflow. For an initially empty KV history, set
     /// `EngineConfig::context_limit` if the package does not bound the history.
@@ -307,25 +338,10 @@ impl ApplicationModel {
         let Backend::Program(owner) = &mut self.backend else {
             bail!("select a v3 tensor program")
         };
-        let PublicPlan::Tensor { entry, .. } = &owner.plan else {
-            bail!("use open_tensors to call a grid program directly")
-        };
-        let runtime = &mut owner.runtime;
-        match (entry, target) {
-            (TensorEntry::Program(selected), TensorEntry::Program(name)) if selected == name => {
-                runtime.run(name, inputs, budget, cancelled)
-            }
-            (TensorEntry::Program(selected), TensorEntry::Projection(key))
-                if runtime.package().projection(key)?.0.program.as_ref() == Some(selected) =>
-            {
-                runtime.project(key, inputs, budget, cancelled)
-            }
-            (TensorEntry::Projection(selected), TensorEntry::Projection(key))
-                if selected == key =>
-            {
-                runtime.project(key, inputs, budget, cancelled)
-            }
-            _ => bail!("call the selected program or an authorized projection of it"),
+        owner.authorize(target)?;
+        match target {
+            TensorEntry::Program(key) => owner.runtime.run(key, inputs, budget, cancelled),
+            TensorEntry::Projection(key) => owner.runtime.project(key, inputs, budget, cancelled),
         }
     }
     pub fn run(&mut self, args: Inputs) -> Result<Fields> {
@@ -336,16 +352,7 @@ impl ApplicationModel {
                 program,
             } => (engine, io, program),
             Backend::Program(owner) => {
-                // The finite convenience API caps request counts. A caller
-                // supplying its own bounds uses GridForecast directly.
-                let bytes =
-                    usize::try_from(owner.resources.snapshot().resolved_limits.host_ram_bytes)
-                        .unwrap_or(usize::MAX);
-                let step = crate::pipeline::program::Budget {
-                    instructions: 65536,
-                    events: 0,
-                    bytes,
-                };
+                let step = owner.finite_budget();
                 return match &owner.plan {
                     PublicPlan::Tensor { entry, io } => {
                         finite::run(&mut owner.runtime, entry, io, args, step)
@@ -356,7 +363,7 @@ impl ApplicationModel {
                         ForecastLimits {
                             steps: 4096,
                             rows: 4096,
-                            output_bytes: bytes,
+                            output_bytes: step.bytes,
                             step,
                         },
                         &|| false,

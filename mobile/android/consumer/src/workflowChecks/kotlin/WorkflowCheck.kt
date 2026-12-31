@@ -42,6 +42,20 @@ private fun checkProjection(context: Context) {
                     prepared.run(mapOf("X" to input), listOf(output))
                     error("Private graph input accepted")
                 } catch (_: NxrtException) {}
+                if (contract == "nxrt.tensor") {
+                    val direct = prepared.run(mapOf(key to input), listOf(output)).getValue(output)
+                    val view = model.descriptors.single { it.contract == "nxrt.projection" }
+                    val projection = checkNotNull(view.entry)
+                    val projectedPorts = checkNotNull(view.tensors)
+                    val alias = projectedPorts.inputs.keys.single()
+                    val requested = projectedPorts.outputs.keys.single()
+                    try {
+                        prepared.run(mapOf(key to input), listOf(requested), projection)
+                        error("Projection accepted the original port")
+                    } catch (_: NxrtException) {}
+                    val projected = prepared.run(mapOf(alias to input), listOf(requested), projection)
+                    check(projected.getValue(requested).toFloatArray().contentEquals(direct.toFloatArray()))
+                }
                 val values = prepared.run(mapOf(key to input), listOf(output)).getValue(output)
                 check(values.toFloatArray().contentEquals(floatArrayOf(0f, 2f, 0f, 3f)))
             }

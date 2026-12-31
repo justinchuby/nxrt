@@ -1128,9 +1128,14 @@ extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_ModelNative_prepare(
 }
 
 extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_ModelNative_run(
-    JNIEnv *env, jobject, jlong ptr, jobjectArray names, jobjectArray tensors, jobjectArray outputs) {
+    JNIEnv *env, jobject, jlong ptr, jbyteArray projection, jobjectArray names, jobjectArray tensors,
+    jobjectArray outputs) {
     return guarded<jobjectArray>(env, [&] {
-        return run(env, reinterpret_cast<NxrtModel *>(ptr), names, tensors, outputs, nxrt_run_tensor_model);
+        const auto key = projection ? utf8(env, projection) : std::string{};
+        return run(env, reinterpret_cast<NxrtModel *>(ptr), names, tensors, outputs,
+                   [&](NxrtModel *model, auto... args) {
+                       return nxrt_run_tensor_model(model, projection ? key.c_str() : nullptr, args...);
+                   });
     });
 }
 
