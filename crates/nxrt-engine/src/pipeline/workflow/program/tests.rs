@@ -268,6 +268,7 @@ fn offline_forecast_uses_the_same_program_as_direct_preparation() -> Result<()> 
     for model in [&product, &reopened] {
         let mut rt = ProgramRuntime::from_product(
             model,
+            &["forecast"],
             &resources,
             &Names::new(),
             Names::new(),
@@ -367,6 +368,7 @@ fn graph_owned_default_survives_overrides_and_reload() -> Result<()> {
     for p in [&product, &other] {
         let mut rt = ProgramRuntime::from_product(
             p,
+            &["init", "next"],
             &resources,
             &Names::new(),
             Names::new(),
@@ -625,6 +627,7 @@ mod grid_tests {
         .into();
         let mut rt = ProgramRuntime::from_product(
             &opened,
+            &["step"],
             &resources,
             &Names::new(),
             Names::new(),

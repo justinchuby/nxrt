@@ -262,17 +262,41 @@ fn offline_generation_matches_in_memory_and_retains_owner_after_drop() -> Result
     use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
     use nxrt_model_io::{ModelFormat, WeightExport, program};
     let weights = Arc::new(nxrt_loader::WeightStore::new());
-    let product = ModelAssembly::new(
-        "decoder",
-        ComponentArtifact::from_graph(decoder_graph()?),
-        weights.clone(),
-    )
-    .component(
+    let mut doc = parse(SOURCE, Limits::default())?.document().clone();
+    let selector = selector_graph()?;
+    let peer = nxrt_mobius::assembly::program::direct_program(
+        "select",
         "greedy",
-        ComponentArtifact::from_graph(selector_graph()?),
-        weights,
-    )?
-    .finish_program(parse(SOURCE, Limits::default())?)?;
+        "graphs/greedy.onnx",
+        &selector,
+    )?;
+    doc.programs.extend(peer.programs);
+    let build = |doc: Document| -> Result<_> {
+        Ok(ModelAssembly::new(
+            "decoder",
+            ComponentArtifact::from_graph(decoder_graph()?),
+            weights.clone(),
+        )
+        .component(
+            "greedy",
+            ComponentArtifact::from_graph(selector.clone()),
+            weights.clone(),
+        )?
+        .finish_program(doc.check(Limits::default())?)?)
+    };
+    let mut gated = doc.clone();
+    gated
+        .interfaces
+        .get_mut("generate_ids")
+        .unwrap()
+        .requirement = Requirement::Required;
+    let mut stale = doc.clone();
+    let Component::Graph { slots, .. } = stale.components.get_mut("decoder").unwrap() else {
+        unreachable!()
+    };
+    slots.get_mut("history").unwrap().successor = Some("stale".into());
+    assert!(build(stale).is_err());
+    let product = build(doc)?;
     let temp = tempfile::tempdir()?;
     let archive = temp.path().join("program.nxrtpackage");
     program::write(
@@ -282,10 +306,51 @@ fn offline_generation_matches_in_memory_and_retains_owner_after_drop() -> Result
         WeightExport::External,
     )?;
     let resources = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new()?)).into();
+    // The default program needs KV ownership. The independent selector
+    // should prepare one shared session even when requested more than once.
+    let select = |entries: &[&str]| {
+        ProgramRuntime::from_product(
+            &product,
+            entries,
+            &resources,
+            &Names::new(),
+            Names::new(),
+            HostTensorAllocator::standalone(),
+        )
+    };
+    let denied = ProgramRuntime::from_product(
+        &build(gated)?,
+        &["select"],
+        &resources,
+        &Names::new(),
+        Names::new(),
+        HostTensorAllocator::standalone(),
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{denied:#}").contains("components.decoder.slots.history"));
+    let small = select(&["select", "select"])?;
+    assert_eq!(small.sessions.len(), 1);
+    assert!(small.state.slots.is_none());
+    assert!(small.package().program("generate").is_err());
+    let missing = select(&["generate"]).err().unwrap();
+    assert!(format!("{missing:#}").contains("components.decoder.slots.history"));
+    use crate::application::{ApplicationModel, Argument, TensorEntry};
+    let mut app = ApplicationModel::open_tensors(
+        &archive,
+        Default::default(),
+        TensorEntry::Program("select".into()),
+    )?;
+    let logits = Tensor::from_f32(&[2], &[7., 7.])?;
+    assert_eq!(
+        app.run([("logits".into(), Argument::Tensor(logits))].into())?["token"].to_vec_i64(),
+        [8]
+    );
     let prepare = |model: &program::Product| -> Result<_> {
         let owners = Names::from([("history".into(), KvOwner::dense(16.try_into()?).into())]);
         ProgramRuntime::from_product(
             model,
+            &["generate"],
             &resources,
             &owners,
             Names::new(),

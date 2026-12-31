@@ -81,8 +81,12 @@ with the names and aggregate budget required by the selected contract.
 Only requested auxiliary assets are retained in the reopened product.
 An export with external bindings by name needs those bindings separately.
 Use `ProgramRuntime::from_product` for both in-memory and reopened products.
-It prepares graph sessions with the supplied resources and one owner per
-logical state slot. It checks the resulting signatures before running a turn.
+Supply the peer program names needed together. Preparation takes the union
+of their resolved components, including functions, possible branches and
+required interface roles. It creates one session per reachable component
+and uses one owner per reachable logical state slot. It checks the resulting
+signatures before running a turn. Assembly still validates every declared
+graph and binds its weight references, even for peers left unprepared.
 
 ## Conformance
 

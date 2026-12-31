@@ -162,8 +162,20 @@ impl ApplicationModel {
             options.mapping_admission,
             &crate::pipeline::program::NativeDrivers,
         )?;
+        let selected = match &entry {
+            TensorEntry::Program(name) => name,
+            TensorEntry::Projection(key) => product
+                .metadata()
+                .context("package needs a checked declaration")?
+                .projection(key)?
+                .0
+                .program
+                .as_ref()
+                .context("select a direct projection of one program")?,
+        };
         let runtime = crate::pipeline::program::ProgramRuntime::from_product(
             &product,
+            &[selected],
             &options.resources,
             &Default::default(),
             Default::default(),

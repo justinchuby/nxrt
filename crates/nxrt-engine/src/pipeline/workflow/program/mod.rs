@@ -100,18 +100,42 @@ pub struct ProgramRuntime {
 impl ProgramRuntime {
     /// Prepare an in-memory assembly or a reopened selection. Each session
     /// keeps its own graph and retains the original immutable weight owner.
-    /// State ownership is explicit and shared by logical slot across peers.
+    /// Prepare the union of selected programs and required interface roles.
+    /// Each reachable component is prepared once. Independent siblings have
+    /// already been checked by assembly and need no device session or owner.
     pub fn from_product(
         product: &nxrt_model_io::program::Product,
+        entries: &[&str],
         resources: &nxrt_session::SessionResources,
         owners: &Names<nxrt_session::state::StateOwner>,
         initial: Names<StateValue>,
         allocator: HostTensorAllocator,
     ) -> Result<Self> {
-        let checked = product
+        let resolved = product
             .metadata()
-            .context("program preparation requires a checked declaration")?
-            .declaration();
+            .context("program preparation requires a checked declaration")?;
+        let checked = resolved.declaration();
+        ensure!(
+            !entries.is_empty(),
+            "select at least one program to prepare"
+        );
+        let mut needed = std::collections::BTreeSet::new();
+        let required = checked
+            .document()
+            .interfaces
+            .values()
+            .filter(|view| view.requirement == Requirement::Required)
+            .flat_map(|view| {
+                view.program
+                    .iter()
+                    .chain(view.programs.iter().flat_map(|roles| roles.values()))
+            })
+            .map(String::as_str);
+        for entry in entries.iter().copied().chain(required) {
+            for id in &resolved.program(entry)?.components {
+                needed.insert(resolved.components()[id.0].0.as_str());
+            }
+        }
         let doc = checked.document();
         let mut sessions = Names::new();
         let mut stateful = Names::new();
@@ -120,6 +144,9 @@ impl ProgramRuntime {
             "supply owners only for declared slots"
         );
         for (key, entry) in product.components() {
+            if !needed.contains(key) {
+                continue;
+            }
             let Some(Component::Graph { graph, slots }) = doc.components.get(key) else {
                 bail!("components.{key}: missing graph binding, reassemble the selected product")
             };
@@ -133,13 +160,26 @@ impl ProgramRuntime {
                     .with_context(|| format!("prepare components.{key} ({graph})"))?;
                 sessions.insert(graph.clone(), session);
             } else {
-                let bindings=slots.iter().map(|(name,b)|Ok((b.input.as_str(),owners.get(name).with_context(||format!("components.{key}.slots.{name}: supply a matching state owner"))?.clone()))).collect::<Result<Vec<_>>>()?;
+                let bindings = slots
+                    .iter()
+                    .map(|(name, b)| {
+                        let owner = owners.get(name).with_context(|| {
+                            format!("components.{key}.slots.{name}: supply a matching state owner")
+                        })?;
+                        Ok((b.input.as_str(), owner.clone()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let session = InvocationSession::new(ir, weights, resources.clone(), &bindings)
                     .with_context(|| format!("prepare opaque components.{key} ({graph})"))?;
                 stateful.insert(key.to_owned(), session);
             }
         }
-        Self::bind_with_state(checked.clone(), sessions, stateful, initial, allocator)
+        let runtime =
+            Self::bind_with_state(checked.clone(), sessions, stateful, initial, allocator)?;
+        for entry in entries {
+            runtime.package().program(entry)?;
+        }
+        Ok(runtime)
     }
 
     /// Session keys are package-relative graph paths. Repeated references share a session.
