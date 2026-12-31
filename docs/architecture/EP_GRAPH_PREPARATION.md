@@ -555,6 +555,24 @@ committed partition plans. The host copies the data before releasing the
 library. An absent callback makes the experiment unsupported. Production
 plugins need no new entry point.
 
+On Linux, use a trusted first-party AMDGPU library built with
+`fusion-ablation`. List the strict Device catalog without initializing HIP.
+
+```sh
+cargo build --locked -p nxrt-ep-amdgpu --features fusion-ablation
+cargo build --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench
+target/debug/nxrt-bench ablate --ep amdgpu --plugin --library target/debug/libnxrt_ep_amdgpu.so --list
+```
+
+For a static model, replace `--list` with `--device 0 --model model.onnx
+--fusion amdgpu-fuse-swish-mul --exact --verify-only`. The default mode
+uses HIPRTC when available. Select `--amdgpu-profile masked` for region
+recording or `--amdgpu-profile aggregate` for cooperating projections,
+recurrent and shared-mask calls. Both arms must run on the same strict
+Device profile. A source graph without a supported unfused Device path
+cannot substantiate a speedup. The private partition inside the plugin
+is separate from the session graph exported by `--verify-reload`.
+
 Use `--fusion owner/name` to disambiguate names. The default disables family
 alternatives. Add `--exact` to disable just the selected sites. An explicit
 unmatched request fails validation. The all sweep uses exact selections.
@@ -601,7 +619,7 @@ Speedup is disabled median divided by default median. The activation estimate
 covers the session memory plan only. Vendor compiler internals remain opaque.
 
 The `rules` array describes the requested control. `observed_rules`
-lists disabled sites with a default change or graph proposal and a
+lists disabled sites with a committed default change and a
 corresponding skip in the control. A grouped result measures the whole
 group. It cannot attribute a speedup to each member. Empty partitions
 and blank operations contribute no compiler evidence. A control with

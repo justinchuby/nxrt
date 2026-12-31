@@ -216,7 +216,9 @@ impl Ablation {
         self.registered = registered;
         self
     }
-    fn lookup(&self, name: &str) -> Option<Fusion> {
+    /// Resolve the same descriptor used by register when a closed-region
+    /// adapter confirms which of a pass's proposals reached compilation.
+    pub fn registered_pass(&self, name: &str) -> Option<Fusion> {
         self.registered
             .iter()
             .find(|r| r.name == name)
@@ -337,7 +339,7 @@ impl Ablation {
         *passes = std::mem::take(passes)
             .into_iter()
             .filter_map(|pass| {
-                let Some(rule) = self.lookup(pass.name()) else {
+                let Some(rule) = self.registered_pass(pass.name()) else {
                     return Some(pass);
                 };
                 if !self.allows(&rule) {
@@ -361,7 +363,7 @@ impl Ablation {
         graph: &mut Graph,
         ctx: &PassContext,
     ) -> Result<()> {
-        let Some(rule) = self.lookup(pass.name()) else {
+        let Some(rule) = self.registered_pass(pass.name()) else {
             return pass.run(graph, ctx);
         };
         if !self.enter(rule.clone()) {

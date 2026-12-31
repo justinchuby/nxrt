@@ -294,6 +294,19 @@ pub(super) struct DeviceRewrite {
     pub graph: Graph,
     pub graph_kernels: HashSet<NodeId>,
     pub packed_bindings: Vec<VerifiedPackedBinding>,
+    #[cfg(feature = "fusion-ablation")]
+    accepted: Vec<nxrt_optimizer::ablation::Fusion>,
+}
+
+#[cfg(feature = "fusion-ablation")]
+impl DeviceRewrite {
+    /// Stage only after routing, graph admission and adapter shape checks.
+    /// Publication still waits for every kernel and upload in this batch.
+    pub(super) fn stage_changes(&self, stage: &nxrt_optimizer::ablation::Ablation) {
+        for rule in &self.accepted {
+            stage.changed(rule.clone());
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -468,6 +481,7 @@ fn verified_packed_members(
 /// Device compilation can change the computation but not the source of any
 /// runtime operand. Only schema shape operands with checked Host metadata can
 /// disappear from the region boundary. Nothing from the matcher graph is bound.
+#[cfg_attr(feature = "fusion-ablation", allow(clippy::too_many_arguments))]
 pub(super) fn device_initializer_rewrite(
     original: &Graph,
     metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
@@ -476,6 +490,7 @@ pub(super) fn device_initializer_rewrite(
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
+    #[cfg(feature = "fusion-ablation")] stage: Option<&nxrt_optimizer::ablation::Ablation>,
 ) -> Result<Option<DeviceRewrite>, String> {
     if !original.subgraphs().is_empty()
         || original.nodes().values().any(|node| {
@@ -519,9 +534,19 @@ pub(super) fn device_initializer_rewrite(
             graph: original.clone(),
             graph_kernels,
             packed_bindings: Vec::new(),
+            #[cfg(feature = "fusion-ablation")]
+            accepted: Vec::new(),
         }));
     }
     let passes = provider.custom_passes();
+    #[cfg(feature = "fusion-ablation")]
+    let (passes, mut accepted) = {
+        let mut passes = passes;
+        if let Some(stage) = stage {
+            stage.register(&mut passes);
+        }
+        (passes, Vec::new())
+    };
     if passes.is_empty() {
         return Ok(None);
     }
@@ -600,6 +625,10 @@ pub(super) fn device_initializer_rewrite(
             else {
                 continue;
             };
+            #[cfg(feature = "fusion-ablation")]
+            if let Some(rule) = stage.and_then(|p| p.registered_pass(pass.name())) {
+                accepted.push(rule);
+            }
             packed_bindings.extend(proved_members);
             claimed.extend(region.members.iter().copied());
             apply_replacement(
@@ -662,6 +691,8 @@ pub(super) fn device_initializer_rewrite(
         graph: rewritten,
         graph_kernels,
         packed_bindings,
+        #[cfg(feature = "fusion-ablation")]
+        accepted,
     }))
 }
 
@@ -1616,6 +1647,77 @@ mod tests {
         (source, [axes, weight], metadata)
     }
 
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn device_rewrite_reports_only_admitted_calls_in_published_batches() {
+        use nxrt_optimizer::ablation::{Ablation, Diagnostics, Fusion};
+        const RULE: Fusion = Fusion::new("probe", "device-closed-rewrite-test", "private", None);
+        static RULES: [Fusion; 1] = [RULE];
+        static DIAGNOSTICS: Diagnostics = Diagnostics::new(|| vec![RULE], &RULES);
+        let options = r#"{"id":31,"disabled":[]}"#;
+        let (registration, policy) = DIAGNOSTICS.register(options).unwrap();
+        assert!(DIAGNOSTICS.register(options).is_err());
+        let (_other, disabled) = DIAGNOSTICS
+            .register(r#"{"id":32,"disabled":[["probe","device-closed-rewrite-test"]]}"#)
+            .unwrap();
+        let (source, owned, metadata) = device_rewrite_fixture();
+        let mut probe = DeviceRewriteProbe {
+            inner: nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+            proposal: Proposal::Valid,
+            fail_upload: false,
+            events: Arc::default(),
+        };
+        let plan = |probe: &DeviceRewriteProbe, stage: &Ablation| {
+            device_initializer_rewrite(
+                &source,
+                &metadata,
+                &HashMap::new(),
+                &owned,
+                probe,
+                &[],
+                &[],
+                Some(stage),
+            )
+            .unwrap()
+        };
+        // Capability, repeated probes and a batch abandoned after an earlier
+        // successful partition must leave the live report untouched.
+        for _ in 0..2 {
+            assert!(plan(&probe, &policy.staged()).is_some());
+        }
+        {
+            let pending = policy.staged();
+            plan(&probe, &pending).unwrap().stage_changes(&pending);
+            assert_eq!(pending.snapshot()[&RULE].changed, 1);
+        }
+        assert!(policy.snapshot().is_empty());
+        let off = disabled.staged();
+        assert!(plan(&probe, &off).is_none());
+        disabled.publish(off);
+        let counts = &disabled.snapshot()[&RULE];
+        assert_eq!(
+            (counts.skipped, counts.proposals, counts.changed),
+            (1, 0, 0)
+        );
+        let pending = policy.staged();
+        probe.proposal = Proposal::ForeignRoot;
+        assert!(plan(&probe, &pending).is_none());
+        probe.proposal = Proposal::Valid;
+        let admitted = plan(&probe, &pending).unwrap();
+        admitted.stage_changes(&pending);
+        assert!(policy.snapshot().is_empty());
+        policy.publish(pending);
+        let counts = &policy.snapshot()[&RULE];
+        assert_eq!(
+            (counts.skipped, counts.proposals, counts.changed),
+            (0, 2, 1)
+        );
+        assert_eq!(disabled.snapshot()[&RULE].changed, 0);
+        drop(registration);
+        assert!(DIAGNOSTICS.payload(31).is_none());
+        assert!(DIAGNOSTICS.payload(32).is_some());
+    }
+
     #[test]
     fn device_rewrite_preserves_verified_and_routable_overloaded_sibling() {
         use crate::compute::NodeInputSource;
@@ -1652,8 +1754,18 @@ mod tests {
             events: Arc::default(),
         };
         let plan = |source: &Graph, owned: &[ValueId], probe: &DeviceRewriteProbe| {
-            device_initializer_rewrite(source, &metadata, &HashMap::new(), owned, probe, &[], &[])
-                .unwrap()
+            device_initializer_rewrite(
+                source,
+                &metadata,
+                &HashMap::new(),
+                owned,
+                probe,
+                &[],
+                &[],
+                #[cfg(feature = "fusion-ablation")]
+                None,
+            )
+            .unwrap()
         };
         let rewrite = plan(&original, &all_owned, &probe).expect("verified ordinary sibling");
         assert_eq!(rewrite.graph.num_nodes(), 2);
@@ -1737,6 +1849,8 @@ mod tests {
                         probe,
                         &[],
                         &[],
+                        #[cfg(feature = "fusion-ablation")]
+                        None,
                     )
                     .unwrap()
                     .expect("device rewrite admitted in both phases")
@@ -1838,8 +1952,18 @@ mod tests {
             events: Arc::default(),
         };
         let admit = |source: &Graph, metadata: &_, probe: &DeviceRewriteProbe| {
-            device_initializer_rewrite(source, metadata, &HashMap::new(), &owned, probe, &[], &[])
-                .unwrap()
+            device_initializer_rewrite(
+                source,
+                metadata,
+                &HashMap::new(),
+                &owned,
+                probe,
+                &[],
+                &[],
+                #[cfg(feature = "fusion-ablation")]
+                None,
+            )
+            .unwrap()
         };
         let mut escapes = source.clone();
         let unsqueeze = escapes.topological_order().unwrap()[0];
@@ -1866,8 +1990,18 @@ mod tests {
             events: Arc::default(),
         };
         let admit = |source: &Graph, probe: &DeviceRewriteProbe| {
-            device_initializer_rewrite(source, &metadata, &HashMap::new(), &owned, probe, &[], &[])
-                .unwrap()
+            device_initializer_rewrite(
+                source,
+                &metadata,
+                &HashMap::new(),
+                &owned,
+                probe,
+                &[],
+                &[],
+                #[cfg(feature = "fusion-ablation")]
+                None,
+            )
+            .unwrap()
         };
         for required in [false, true] {
             let mut source = source.clone();
