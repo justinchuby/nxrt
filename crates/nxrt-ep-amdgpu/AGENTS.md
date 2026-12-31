@@ -48,3 +48,8 @@ and the writer pair from live links. Derive literal values from checked
 geometry, preserve repeated input slots and revalidate owned operands during
 Device compilation. Do not serialize HIP handles or infer admission for the
 separate composed Q8 route from a successful writer reload.
+
+For Q8PairedRecurrentLayer derive all three packed layouts, both state
+writers and shape roles from live ports. Check the standalone boundary or
+the complete residual and FFN boundary after reload. Keep the source proof
+local to proposal generation and recheck owned bytes before recording.

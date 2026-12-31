@@ -21,3 +21,8 @@ correct instance and keep plugin-owned data within its documented lifetime.
 Read the global fusion options key only when a fresh provider explicitly
 declares it. Keep ordinary session options provider-prefixed. Never mutate
 a factory-shared device context to install session-specific controls.
+
+Require a private replacement and an unscoped graph kernel for packed
+Device rewrites, including self-contained ONNX calls. Verify every source
+overload, owned byte range and final operand route independently of any
+Rust runtime artifact.

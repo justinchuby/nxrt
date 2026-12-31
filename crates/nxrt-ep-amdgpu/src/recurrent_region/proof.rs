@@ -1,6 +1,5 @@
+use std::collections::HashSet;
 use std::sync::LazyLock;
-#[cfg(target_os = "linux")]
-use std::{collections::HashSet, sync::Arc};
 
 use nxrt_ep_api::{Result, device_recording::OwnedI64Shape};
 use nxrt_ir::{
@@ -513,8 +512,6 @@ pub(crate) fn spec(graph: &Graph, node: &Node, opset: u64) -> Result<(Spec, Vec<
     Ok((call.implementation, call.shape_operands))
 }
 
-// Scratch-only admission proof. No provider registration or Device execution.
-#[cfg(target_os = "linux")]
 mod paired_prologue {
     use nxrt_ir::{
         Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, WeightRef,
@@ -959,12 +956,13 @@ mod paired_prologue {
     }
 }
 
-// Scratch-only configured AMD proof. It must not be installed as a runtime route.
-#[cfg(target_os = "linux")]
 pub(crate) mod paired_q8 {
+    mod wire;
     use super::paired_prologue::{Anchors, Storage, prove as prove_prologue};
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::{packed_projection::Geometry, recurrent_region::paired_recording::Recorder};
+    #[cfg(target_os = "linux")]
     use nxrt_ep_api::{
         Kernel, TensorMetadata, TensorMut, TensorView,
         device_recording::{
@@ -973,22 +971,14 @@ pub(crate) mod paired_q8 {
         },
     };
     use nxrt_ir::graph_rewrite::{DeviceClosedReplacement, PackedRewriteMember};
+    #[cfg(target_os = "linux")]
     use std::num::NonZeroUsize;
 
     const OP: &str = "Q8PairedRecurrentLayer";
 
-    #[derive(Clone)]
-    struct Plan {
-        inputs: Vec<Option<ValueId>>,
-        outputs: [ValueId; 3],
-        dimensions: [usize; 5], // hidden, C, Hv, Dv, history
-        shapes: Vec<(ValueId, DataType, Vec<Dim>)>,
-        literals: Vec<OwnedI64Shape>,
-        projections: [Geometry; 3],
-        writers: [Spec; 2],
-        conv_shape: usize,
-        corridor: Option<crate::recurrent_region::corridor::Boundary>,
-    }
+    #[cfg(target_os = "linux")]
+    use wire::Plan;
+    use wire::checked;
 
     pub(crate) struct Fuse;
 
@@ -1051,19 +1041,13 @@ pub(crate) mod paired_q8 {
         let core = producer(g, get("raw_context")?)?;
         let [(conv_proof, cp), (core_proof, rp)] =
             super::prove_with_details(g, m, session, ValueOrder::Identity)?;
-        let Spec::Conv {
-            channels, history, ..
-        } = cp.implementation
-        else {
-            return None;
-        };
         let Spec::Readout {
             value_heads,
             d_k,
             d_v,
-            key_heads,
             scale,
             rms: None,
+            ..
         } = rp.implementation
         else {
             return None;
@@ -1195,25 +1179,39 @@ pub(crate) mod paired_q8 {
         ]
         .map(Some)
         .to_vec();
+        let mut slots = Vec::new();
         let mut literals: Vec<OwnedI64Shape> = Vec::new();
+        // Expand the readout role map before deduplicating across the
+        // whole layer. Its input numbers are local to the readout.
+        let readout_roles = core_proof.replacement.attr("shape_inputs")?.as_ints()?;
+        let readout_literals = readout_roles
+            .iter()
+            .map(|&slot| {
+                let input = usize::try_from(slot).ok()?;
+                let item = rp.shape_operands.iter().find(|item| item.input == input)?;
+                Some((item.value, item.expected.clone()))
+            })
+            .collect::<Option<Vec<_>>>()?;
         let checks = matched_prologue
             .literals
             .into_iter()
             .chain(
                 cp.shape_operands
                     .iter()
-                    .chain(&rp.shape_operands)
                     .map(|p| (p.value, p.expected.clone())),
             )
+            .chain(readout_literals)
             .chain([(*flat_shape, vec![0, 0, static_i64(width)?])]);
         for (value, expected) in checks {
             if let Some(prior) = literals.iter().find(|p| p.value == value) {
                 if prior.expected != expected {
                     return None;
                 }
+                slots.push(static_i64(prior.input)?);
                 continue;
             }
             let input = operands.len();
+            slots.push(static_i64(input)?);
             operands.push(Some(value));
             literals.push(OwnedI64Shape {
                 input,
@@ -1245,54 +1243,16 @@ pub(crate) mod paired_q8 {
         {
             return None;
         }
-        let shapes = operands
-            .iter()
-            .flatten()
-            .copied()
-            .chain(outputs)
-            .map(|v| (v, g.value(v).dtype(), g.value(v).shape().to_vec()))
-            .collect();
-        let projection = |id| {
-            let node = g.node(id);
-            Geometry::from_spec(
-                node,
-                g.effective_opset(node)?,
-                nxrt_ir::gguf_functions::parse_verified(node),
-            )
-            .ok()
-        };
-        let plan = Arc::new(Plan {
-            inputs: operands.clone(),
-            outputs,
-            dimensions: [hidden, channels, value_heads, d_v, history],
-            shapes,
-            literals,
-            corridor: corridor.cloned(),
-            projections: [
-                projection(qkvz.node)?,
-                projection(ba.node)?,
-                projection(out.id())?,
-            ],
-            writers: [
-                cp.implementation,
-                Spec::Readout {
-                    key_heads,
-                    value_heads,
-                    d_k,
-                    d_v,
-                    scale,
-                    rms: Some(rms_spec),
-                },
-            ],
-            conv_shape: {
-                let filter_shape = get("filter_shape")?;
-                operands.iter().position(|&id| id == Some(filter_shape))?
-            },
-        });
         let mut replacement = Node::new(out.id(), OP, operands, outputs.to_vec());
         replacement.set_domain(DOMAIN);
         replacement.version = Some(1);
-        replacement.set_required_runtime_artifact(plan);
+        replacement.attributes.extend([
+            ("scale".into(), Attribute::Float(scale)),
+            ("rms_epsilon".into(), Attribute::Float(rms_spec.epsilon)),
+            ("shape_inputs".into(), Attribute::Ints(slots)),
+        ]);
+        // Check the emitted ABI before offering any source ownership.
+        wire::decode_ports(g, &replacement)?;
         let packed_members = [
             (qkvz.node, matched_prologue.activation, wq),
             (ba.node, matched_prologue.activation, wb),
@@ -1324,46 +1284,53 @@ pub(crate) mod paired_q8 {
         node.domain() == DOMAIN && node.op_type == OP
     }
 
-    pub(crate) fn corridor(g: &Graph) -> Option<&crate::recurrent_region::corridor::Boundary> {
-        let mut proofs = g.nodes().values().filter_map(|n| {
-            if !matches(n) || !g.owns_required_runtime_artifact(n) {
-                return None;
-            }
-            n.runtime_artifact::<Plan>()?.corridor.as_ref()
-        });
-        let proof = proofs.next()?;
-        proofs.next().is_none().then_some(proof)
+    pub(crate) fn corridor(g: &Graph) -> Option<crate::recurrent_region::corridor::Boundary> {
+        let n = g.nodes().values().find(|n| matches(n))?;
+        checked(g, n, g.effective_opset(n)?).ok()?.corridor
     }
 
-    pub(crate) struct Compiled(Arc<Plan>, Recorder);
+    #[cfg(target_os = "linux")]
+    pub(crate) struct Compiled(Plan, Recorder);
 
-    fn checked<'a>(g: &Graph, node: &'a Node, opset: u64) -> Result<&'a Plan> {
-        node.runtime_artifact::<Plan>()
-            .filter(|p| {
-                matches(node)
-                    && opset == 1
-                    && g.owns_required_runtime_artifact(node)
-                    && node.inputs() == p.inputs
-                    && node.outputs() == p.outputs.map(Some)
-                    && node.inputs()[3..]
-                        .iter()
-                        .all(|v| v.is_some_and(|v| owns(g, v)))
-                    && p.shapes.iter().all(|(v, t, s)| dense(g, *v, *t, s))
-                    && p.literals
-                        .iter()
-                        .all(|l| matches_ints(g, l.value, &l.expected, true))
-            })
-            .ok_or_else(|| {
-                refuse(
-                    "needs the exact graph-owned composed Q8 plan and ordered immutable bindings",
-                )
-            })
+    #[cfg(test)]
+    pub(super) fn assert_plan(g: &Graph, n: &Node) {
+        let plan = checked(g, n, 1).unwrap();
+        assert_eq!(plan.input_count, n.inputs().len());
+        assert_eq!(plan.dimensions, [32, 96, 2, 16, 2]);
+        assert_eq!(
+            plan.projections.map(|p| (p.width, p.depth, p.bytes)),
+            [(128, 32, 4352), (4, 32, 136), (32, 32, 1088)]
+        );
+        assert_eq!(
+            plan.writers,
+            [
+                Spec::Conv {
+                    channels: 96,
+                    taps: 3,
+                    history: 2
+                },
+                Spec::Readout {
+                    key_heads: 2,
+                    value_heads: 2,
+                    d_k: 16,
+                    d_v: 16,
+                    scale: 0.5,
+                    rms: Some(rms_norm::Spec::final_axis(0.002))
+                }
+            ]
+        );
+        assert!(
+            plan.literals
+                .iter()
+                .any(|l| l.input == plan.conv_shape && l.expected == [96, 1, 3])
+        );
     }
 
     pub(crate) fn check(g: &Graph, node: &Node, opset: u64) -> Result<()> {
         checked(g, node, opset).map(|_| ())
     }
 
+    #[cfg(target_os = "linux")]
     impl Compiled {
         pub(crate) fn new(
             g: &Graph,
@@ -1376,7 +1343,7 @@ pub(crate) mod paired_q8 {
                 PairedRecurrentRouteV1,
             ) -> Result<Recorder>,
         ) -> Result<Self> {
-            let plan = Arc::new(checked(g, node, opset)?.clone());
+            let plan = checked(g, node, opset)?;
             let [hidden, channels, heads, head_width, history] = plan.dimensions;
             let route = PairedRecurrentRouteV1 {
                 hidden,
@@ -1385,11 +1352,17 @@ pub(crate) mod paired_q8 {
                 head_width,
                 history,
             };
-            let recorder = build(plan.projections, plan.writers, plan.conv_shape, route)?;
+            let recorder = build(
+                plan.projections.map(Geometry::from_q8),
+                plan.writers,
+                plan.conv_shape,
+                route,
+            )?;
             Ok(Self(plan, recorder))
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl Kernel for Compiled {
         fn uses_workspace(&self) -> bool {
             false
@@ -1402,7 +1375,7 @@ pub(crate) mod paired_q8 {
             inputs: &[TensorMetadata<'_>],
         ) -> Result<Option<Vec<Vec<usize>>>> {
             let [hidden, c, hv, d, history] = self.0.dimensions;
-            if inputs.len() != self.0.inputs.len() {
+            if inputs.len() != self.0.input_count {
                 return Err(refuse("bind every compiled Q8 operand"));
             }
             let &[1, rows, width] = inputs[0].shape else {
@@ -1438,6 +1411,7 @@ pub(crate) mod paired_q8 {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl DeviceRecordingKernel for Compiled {
         fn owned_i64_shape_inputs(&self) -> &[OwnedI64Shape] {
             &self.0.literals
@@ -1465,7 +1439,7 @@ pub(crate) mod paired_q8 {
             outputs: &mut [TensorMut<'_>],
             workspace: &mut [PairedRecurrentLoan<'_>; PairedRecurrentRouteV1::RANGES],
         ) -> Result<()> {
-            if inputs.len() != self.0.inputs.len() {
+            if inputs.len() != self.0.input_count {
                 return Err(refuse(
                     "bind every compiled packed recurrent operand before recording",
                 ));

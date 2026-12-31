@@ -11,14 +11,36 @@ fn constant(g: &mut Graph, dtype: DataType, dims: Vec<usize>, bytes: Vec<u8>) ->
     id
 }
 
-fn source(tiled: bool, rms: bool) -> Graph {
+fn emit(
+    g: &mut Graph,
+    name: &str,
+    args: &[ValueId],
+    dims: Vec<Dim>,
+    attr: Option<(&str, Attribute)>,
+) -> ValueId {
+    let out = g.create_value(F32, dims);
+    let mut node = Node::new(
+        NodeId(0),
+        name,
+        args.iter().copied().map(Some).collect(),
+        vec![out],
+    );
+    if let Some((k, v)) = attr {
+        node.attributes.insert(k.into(), v);
+    }
+    g.insert_node(node);
+    out
+}
+fn source(tiled: bool, rms: bool, dk: usize, dv: usize) -> Graph {
+    let qwidth = 2 * dk;
+    let qw = qwidth as i64;
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let s = Dim::Symbolic(g.intern_symbol("seq"));
     let hv = if tiled { 4usize } else { 2usize };
-    let c = 12 + hv * 5;
+    let c = 2 * qwidth + hv * dv;
     let ch = vec![1.into(), c.into(), s];
-    let state = static_shape([1, hv, 3, 5]);
+    let state = static_shape([1, hv, dk, dv]);
     let hist = static_shape([1, c, 2]);
     let gates = vec![1.into(), s, hv.into()];
     let x = g.create_value(F32, ch.clone());
@@ -66,35 +88,15 @@ fn source(tiled: bool, rms: bool) -> Graph {
         vec![1.into(), s, c.into()],
         Some(("perm", Attribute::Ints(vec![0, 2, 1]))),
     );
-    fn emit(
-        g: &mut Graph,
-        name: &str,
-        args: &[ValueId],
-        dims: Vec<Dim>,
-        attr: Option<(&str, Attribute)>,
-    ) -> ValueId {
-        let out = g.create_value(F32, dims);
-        let mut node = Node::new(
-            NodeId(0),
-            name,
-            args.iter().copied().map(Some).collect(),
-            vec![out],
-        );
-        if let Some((k, v)) = attr {
-            node.attributes.insert(k.into(), v);
-        }
-        g.insert_node(node);
-        out
-    }
     let mut norm = |g: &mut Graph, offset: i64| {
         let a = shape(g, &[offset]);
-        let b = shape(g, &[offset + 6]);
+        let b = shape(g, &[offset + qw]);
         let axis = shape(g, &[-1]);
-        let heads = shape(g, &[0, 0, 2, 3]);
-        let flat = shape(g, &[0, 0, 6]);
-        let row = vec![1.into(), s, 6.into()];
+        let heads = shape(g, &[0, 0, 2, dk as i64]);
+        let flat = shape(g, &[0, 0, qw]);
+        let row = vec![1.into(), s, qwidth.into()];
         let split = emit(g, "Slice", &[token, a, b, axis], row.clone(), None);
-        let dims = vec![1.into(), s, 2.into(), 3.into()];
+        let dims = vec![1.into(), s, 2.into(), dk.into()];
         let h = emit(g, "Reshape", &[split, heads], dims.clone(), None);
         let square = emit(g, "Mul", &[h, h], dims.clone(), None);
         let reduced = vec![1.into(), s, 2.into(), 1.into()];
@@ -111,11 +113,11 @@ fn source(tiled: bool, rms: bool) -> Graph {
         emit(g, "Reshape", &[unit, flat], row, None)
     };
     let q = norm(&mut g, 0);
-    let k = norm(&mut g, 6);
-    let start = shape(&mut g, &[12]);
+    let k = norm(&mut g, qw);
+    let start = shape(&mut g, &[2 * qw]);
     let end = shape(&mut g, &[c as i64]);
     let axis = shape(&mut g, &[-1]);
-    let flat = vec![1.into(), s, (hv * 5).into()];
+    let flat = vec![1.into(), s, (hv * dv).into()];
     let mut v = emit(
         &mut g,
         "Slice",
@@ -124,9 +126,9 @@ fn source(tiled: bool, rms: bool) -> Graph {
         None,
     );
     if tiled {
-        let tile = shape(&mut g, &[0, 0, 2, 2, 5]);
-        let group = shape(&mut g, &[0, 0, 20]);
-        let dims = vec![1.into(), s, 2.into(), 2.into(), 5.into()];
+        let tile = shape(&mut g, &[0, 0, 2, 2, dv as i64]);
+        let group = shape(&mut g, &[0, 0, (hv * dv) as i64]);
+        let dims = vec![1.into(), s, 2.into(), 2.into(), dv.into()];
         let vt = emit(&mut g, "Reshape", &[v, tile], dims.clone(), None);
         let vg = emit(
             &mut g,
@@ -159,8 +161,8 @@ fn source(tiled: bool, rms: bool) -> Graph {
         Attribute::String(b"gated_delta".to_vec()),
     );
     g.insert_node(core);
-    let result_shape = shape(&mut g, &[0, 0, hv as i64, 5]);
-    let dims = vec![1.into(), s, hv.into(), 5.into()];
+    let result_shape = shape(&mut g, &[0, 0, hv as i64, dv as i64]);
+    let dims = vec![1.into(), s, hv.into(), dv.into()];
     let mut y = emit(
         &mut g,
         "Reshape",
@@ -169,7 +171,7 @@ fn source(tiled: bool, rms: bool) -> Graph {
         None,
     );
     if rms {
-        let weight = constant(&mut g, F32, vec![5], vec![0; 20]);
+        let weight = constant(&mut g, F32, vec![dv], vec![0; 4 * dv]);
         y = emit(
             &mut g,
             "RMSNormalization",
@@ -187,7 +189,7 @@ fn source(tiled: bool, rms: bool) -> Graph {
 fn recurrent_writers_reconstruct_state_and_shared_literals_after_reload() {
     for tiled in [false, true] {
         for rms in [false, true] {
-            let mut graph = source(tiled, rms);
+            let mut graph = source(tiled, rms, 3, 5);
             #[cfg(feature = "fusion-ablation")]
             crate::closed::check_ablation(
                 &graph,
@@ -268,3 +270,5 @@ fn recurrent_writers_reconstruct_state_and_shared_literals_after_reload() {
         }
     }
 }
+
+mod packed;

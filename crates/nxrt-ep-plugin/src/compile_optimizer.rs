@@ -414,6 +414,23 @@ impl VerifiedPackedBinding {
     }
 }
 
+// A serialized private operator can be self-contained. Packed bindings
+// always need a graph kernel, independent of any runtime artifacts.
+fn check_packed_routes(
+    bindings: &[VerifiedPackedBinding],
+    kernels: &HashSet<NodeId>,
+) -> Result<(), String> {
+    if bindings
+        .iter()
+        .any(|binding| !kernels.contains(&binding.replacement))
+    {
+        return Err(
+            "a packed Device replacement must be claimed by an unscoped graph kernel".into(),
+        );
+    }
+    Ok(())
+}
+
 fn verified_packed_members(
     source: &Graph,
     proposal: &ClosedReplacement,
@@ -428,7 +445,7 @@ fn verified_packed_members(
         .filter(|&id| !source.node(id).overload.is_empty())
         .collect::<HashSet<_>>();
     if members.len() != declared.len()
-        || (!declared.is_empty() && !proposal.replacement.has_unbound_required_runtime_artifact())
+        || (!declared.is_empty() && proposal.replacement.is_default_domain())
     {
         return None;
     }
@@ -585,6 +602,7 @@ pub(super) fn device_initializer_rewrite(
         format!("Device closed replacement produced invalid IR: {errors:?}; fix the EP rewrite")
     })?;
     let admission = admit_routed(&rewritten, &slots, provider, entries, exclusions, false).and_then(|graph_kernels| {
+        check_packed_routes(&packed_bindings, &graph_kernels)?;
         for (id, node) in rewritten.nodes().iter() {
             if node.requires_runtime_artifact()
                 && (!rewritten.owns_required_runtime_artifact(node) || !graph_kernels.contains(&id))
@@ -1194,7 +1212,6 @@ mod tests {
         );
         replacement.set_domain("pkg.nxrt._private.test");
         replacement.version = Some(1);
-        replacement.set_required_runtime_artifact(Arc::new(()));
         let mut proposal = ClosedReplacement {
             source_nodes: ids.clone(),
             replacement,
@@ -1227,7 +1244,12 @@ mod tests {
         proposal
             .replacement
             .set_inputs(vec![Some(x), Some(owned[0]), Some(owned[1])]);
+        proposal.replacement.set_domain("");
+        assert!(prove(&proposal, &declared, &owned).is_none());
+        proposal.replacement.set_domain("pkg.nxrt._private.test");
         let proved = prove(&proposal, &declared, &owned).unwrap();
+        assert!(check_packed_routes(&proved, &HashSet::new()).is_err());
+        check_packed_routes(&proved, &HashSet::from([proposal.replacement.id()])).unwrap();
         let mut rewritten = source.clone();
         apply_replacement(&mut rewritten, proposal.replacement, &region.members, 1);
         let weights = owned

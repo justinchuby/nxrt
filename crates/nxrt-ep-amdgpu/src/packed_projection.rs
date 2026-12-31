@@ -97,6 +97,15 @@ struct Launch {
 }
 
 impl Geometry {
+    pub(crate) fn from_q8(layout: crate::recurrent_region::corridor::Q8Layout) -> Self {
+        Self {
+            encoding: Encoding::Q8,
+            width: layout.width,
+            depth: layout.depth,
+            packed_bytes: layout.bytes,
+        }
+    }
+
     pub(crate) fn from_spec(node: &Node, opset: u64, spec: Option<VerifiedGgufOp>) -> Result<Self> {
         let Some(VerifiedGgufOp::PackedMulMat(spec)) = spec else {
             return Err(EpError::KernelFailed(format!(
