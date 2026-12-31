@@ -143,6 +143,11 @@ def _by_platform(edges, convert = lambda d: d):
     for platform in ["apple", "linux"]:
         if platform in edges:
             deps += select({":" + platform: [convert(d) for d in edges[platform]], "//conditions:default": []})
+    for key, items in edges.items():
+        if key.startswith("except_"):
+            choices = {":" + platform: [] for platform in key[len("except_"):].split("_")}
+            choices["//conditions:default"] = [convert(d) for d in items]
+            deps += select(choices)
     return deps
 
 def _platform_deps(edges, config):
@@ -162,13 +167,14 @@ def requires(config):
         })
     return compatible
 
-def crate_options(name, spec, config = None):
+def crate_options(name, spec, config = None, test = False):
     """Compiler attributes shared by a package's libraries, binaries and tests.
 
     Args:
         name: Cargo package name.
         spec: The package entry from PACKAGES.
         config: Test configuration from TEST_CONFIGS, or None.
+        test: Whether crate_universe also supplies development dependencies.
     """
     path = spec["path"]
     resolved = TEST_CONFIGS[config] if config else {}
@@ -182,7 +188,12 @@ def crate_options(name, spec, config = None):
 
     # Optional dependencies that the configuration's features enable.
     enabled = _platform_deps(resolved.get("deps", {}).get(name, {}), config)
-    enabled += _by_platform(resolved.get("crates", {}).get(name, {}))
+    external = resolved.get("crates", {}).get(name, {})
+    if test:
+        # The test target already receives these through normal_dev.
+        supplied = resolved.get("also_dev", [])
+        external = {k: [d for d in values if d not in supplied] for k, values in external.items()}
+    enabled += _by_platform(external)
 
     # xtask launches Cargo at runtime from the checkout. Never bake in
     # the temporary execution root of the compiler action.
@@ -385,7 +396,7 @@ def crate_tests(name, spec, library):
     rlib = "lib" in spec.get("types", []) or "rlib" in spec.get("types", [])
 
     def options(config):
-        attrs = crate_options(name, spec, config)
+        attrs = crate_options(name, spec, config, test = True)
         attrs["deps"] = attrs["deps"] + ([label(name, config)] if rlib else [])
         return attrs
 
