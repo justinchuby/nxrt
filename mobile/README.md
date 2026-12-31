@@ -273,6 +273,18 @@ or `.bin` for the external weight files). The tests open and verify local
 files before starting. They run the same samples and caption pipeline
 as **Stream three languages** without opening a microphone.
 
+Both tests reload the model and replay the recordings twice in one process,
+checking the full transcript and timeline digests on each pass. They report
+`readyToDraftMs` and `readyToFinalMs` from source readiness to the first
+nonempty draft and finalized caption at the UI callback. These durations
+include sample pacing and endpoint detection but exclude model preparation.
+The draft is a replaceable display hypothesis. The final is an utterance
+boundary, distinct from each underlying inference commit. Compare the three
+`finalRSSBytes` checkpoints with `beforeLoadRSSBytes` and
+`afterCloseRSSBytes`. They cover the entire process. An unavailable reading
+is reported as `unknown`. Use these samples to spot growth during a run.
+Simulator timings and resident memory do not establish device performance.
+
 ## Run a workflow
 
 The optional GenAI distribution exposes `Workflow` in Swift and Kotlin.
