@@ -251,7 +251,7 @@ pub(super) fn match_gated_rms(
     })
 }
 
-fn fp32_bank(graph: &Graph, n: &Node) -> Option<nxrt_ir::dequantize_packed::Metadata> {
+pub(super) fn fp32_bank(graph: &Graph, n: &Node) -> Option<nxrt_ir::dequantize_packed::Metadata> {
     use nxrt_ir::packed_arithmetic::{ActivationArithmetic, is_attribute};
     if !n.overload.is_empty()
         || n.has_runtime_artifact()
@@ -668,16 +668,6 @@ pub(super) struct Q8SplitGate {
     pub(super) out1_flat: bool,
     pub(super) apply_sigmoid: bool,
     pub(super) skipped: Vec<NodeId>,
-}
-
-pub(super) struct Q8KvPair {
-    pub(super) activation: ValueId,
-    pub(super) proj_a: NodeId,
-    pub(super) proj_b: NodeId,
-    pub(super) weights_a: ValueId,
-    pub(super) weights_b: ValueId,
-    pub(super) out_a: ValueId,
-    pub(super) out_b: ValueId,
 }
 
 pub(super) struct Q8HalfPair {

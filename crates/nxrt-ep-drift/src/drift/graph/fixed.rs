@@ -4,6 +4,9 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+mod q8_pair;
+pub(crate) use q8_pair::FuseQ8Pair;
+pub(super) use q8_pair::Q8KvPair;
 mod q8_gate;
 pub(crate) use q8_gate::FuseQ8Gate;
 pub(super) use q8_gate::GatedProjection;
@@ -39,6 +42,7 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
 }
 
 pub(super) enum Kernel {
+    KvPair(Q8KvPair),
     ProjectionGate(GatedProjection),
     Packed(Packed),
     Routed(Routed),
@@ -56,6 +60,9 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
     match n.op_type.as_str() {
         crate::fused_matmul::OP => {
             select_typed_node(&[DenseProduct], graph, n, graph).map(|k| Kernel::Product(k.op))
+        }
+        "Q8ProjectionPair" => {
+            select_typed_node(&[q8_pair::Pair], graph, n, graph).map(|k| Kernel::KvPair(k.op))
         }
         "Q8GatedProjection" => select_typed_node(&[q8_gate::Project], graph, n, graph)
             .map(|k| Kernel::ProjectionGate(k.op)),

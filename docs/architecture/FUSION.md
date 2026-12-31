@@ -971,3 +971,62 @@ Disabling only the kernel produced zero maximum absolute difference for all
 three inputs. Times are medians of four process medians per graph with 15
 warmups and 151 measured runs on Apple Silicon Metal. These micrographs
 do not exercise grouped shared-down or establish model throughput.
+
+### Drift Q8 projection pairs
+
+`pkg.nxrt._private.drift::Q8ProjectionPair` version 1 takes one FP32
+activation row, two flat Q8_0 banks and optional FP32 channel biases A and B.
+It returns two independent FP32 products. The last activation and output
+dimensions specify K and N. Both banks must contain N × (K / 32) × 34 bytes.
+Both outputs preserve the input prefix. N is a multiple of four up to 1024.
+
+The provider specializes exactly two equal-width Q8_0 banks after the
+parallel grouping pass. A retained dependent stage stays intact. The
+whole-graph compiler can select the same call directly from two projections.
+It gives the larger QKV fusion priority and counts the pair only when its
+shader runs. Selection verifies that each proposed bias is available at
+the anchor and the raw projection has no other reader. If only the second
+bank has a bias, the builder can swap the complete bank, bias and result
+triples to keep optional inputs dense. Existing graph outputs retain their
+original order and identities.
+
+The host test `bias_selection_respects_producer_order_and_live_raw_results`
+covers an earlier bias producer, a later one and a visible raw result.
+Run the Metal regression with the backend selected as above.
+
+```sh
+tq run env NXRT_ML_DRIFT_BACKEND_LIBRARY="$METAL" cargo test -p nxrt-ep-drift \
+  --lib --features fusion-ablation -- --ignored --test-threads=1 \
+  metal_v5_whole_graph_q8_split_gate_and_kv_pair
+```
+
+That test checks one QKV change and zero separate pair changes, then
+executes a standalone pair with and without an exposed raw K result.
+It serializes the actual winner for the exposed case and runs it with
+and without pairing after discarding source state. Biased K, biased V and
+raw K must all match the scalar references within 1e-4. A bias with the
+activation shape is rejected.
+
+Use the preceding release benchmark procedure with two Q8_0 banks
+[512,1024], each decoded, transposed and multiplied by x [1,1024].
+For the biased graphs add a [512] vector to each product. Put the vector
+first for V. Declare outputs [V,K], [biased V,biased K] or
+[biased V,biased K,raw K]. Use the packed SwiGLU generation method in
+order x, wk, bk, wv, bv, omitting bk and bv in the plain case.
+Supply each array with its corresponding `--input`. Use exact selectors
+`drift/DriftQ8PairFusion`, `drift/DriftParallelPacked` and, when applicable,
+`drift/DriftPackedBias`. All eight controls changed plans. The bias controls
+skipped two and one stores respectively and matched exactly. Maximum absolute
+differences for disabling the graph and pair kernel were 3.58e-7 and 2.99e-7.
+
+| Source | Default µs | Graph rule off µs |
+| --- | ---: | ---: |
+| Plain | 688.96 | 699.83 |
+| Two biases | 590.08 | 1194.23 |
+| Two biases with raw K visible | 890.04 | 928.96 |
+
+These are medians of four process medians on Apple Silicon Metal with 15
+warmups and 151 runs each. With both biases fused all four comparisons
+favored the typed pair. Plain timings overlapped and reversed once. The
+visible case retains a separate Add. Do not infer model throughput from
+these timings.

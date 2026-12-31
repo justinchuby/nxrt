@@ -5508,7 +5508,17 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
         // Splitting Q/gate and K/V into two shaders would still pass numerical parity.
         return super::assert_single_shader(&g);
     };
+    #[cfg(feature = "fusion-ablation")]
+    let device = observe_fusions(&device)?;
     let exec = crate::drift::graph::compile(&device, &g)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let counts = device.api().ablation.snapshot();
+        assert_eq!(counts[&Rules::DriftQkv].changed, 1);
+        let member = &counts[&Rules::DriftParallelPacked];
+        assert_eq!((member.proposals, member.changed), (1, 0));
+    }
     let act = shared(&device, &input)?;
     let mut wq_buf = device.allocate(p_q.len(), true)?;
     wq_buf.host_bytes()?.copy_from_slice(&p_q);
@@ -5556,12 +5566,12 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
     }
     let exp_k: Vec<_> = q8_reference(&p_k, &input)
         .into_iter()
-        .zip(ck)
+        .zip(&ck)
         .map(|(v, b)| v + b)
         .collect();
     let exp_v: Vec<_> = q8_reference(&p_v, &input)
         .into_iter()
-        .zip(cv)
+        .zip(&cv)
         .map(|(v, b)| v + b)
         .collect();
     assert!(
@@ -5623,6 +5633,52 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
         if exposed {
             assert!(max_abs_difference(raw.host_bytes()?, &q8_reference(&p_k, &input)) < 1e-4);
         }
+    }
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        // The raw K product is public. Only V may absorb its bias. Its
+        // schema slot can move ahead of K without changing graph outputs.
+        let mut wire = crate::drift::graph::check_replay(
+            pair,
+            crate::fusion::Rules::DriftParallelPacked,
+            "Q8ProjectionPair",
+            |exe| {
+                let mut values = vec![
+                    input.clone(),
+                    bank_words(&p_k),
+                    ck.clone(),
+                    bank_words(&p_v),
+                    cv.clone(),
+                    vec![f32::NAN; kv_cols],
+                    vec![f32::NAN; kv_cols],
+                    vec![f32::NAN; kv_cols],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2, 3, 4], &[5, 6, 7])?;
+                for (actual, expected) in
+                    values[5..]
+                        .iter()
+                        .zip([&exp_k, &exp_v, &q8_reference(&p_k, &input)])
+                {
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| (a - b).abs() < 1e-4)
+                    );
+                }
+                Ok(())
+            },
+        )?;
+        let (id, n) = wire
+            .nodes()
+            .iter()
+            .find(|(_, n)| n.op_type == "Q8ProjectionPair")
+            .unwrap();
+        assert_eq!(n.inputs().len(), 4);
+        assert_eq!(n.outputs()[1], Some(wire.outputs()[2]));
+        let wrong = wire.inputs()[0];
+        wire.replace_input(id, 3, Some(wrong));
+        assert!(!crate::drift::graph::admits_source(&wire));
     }
     Ok(())
 }

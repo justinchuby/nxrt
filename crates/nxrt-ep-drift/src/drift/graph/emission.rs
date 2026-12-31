@@ -85,6 +85,7 @@ impl Emitter<'_, '_> {
                     fixed::Kernel::Product(op) => self.direct_mat_mul(call, op, selected),
                     fixed::Kernel::Pair(op) => self.paired_projection(call, op, selected),
                     fixed::Kernel::ProjectionGate(op) => self.gated_projection(op, selected),
+                    fixed::Kernel::KvPair(op) => self.kv_pair(op, selected),
                     fixed::Kernel::Packed(op) => self.packed_swi_glu(op, selected),
                     fixed::Kernel::Routed(op) => self.swi_glu_router(call, op, selected),
                     fixed::Kernel::Gated(op) => self.gated_norm(call, op, selected),
