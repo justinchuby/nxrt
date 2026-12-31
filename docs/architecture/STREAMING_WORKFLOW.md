@@ -1,6 +1,6 @@
 # Streaming workflows across SDKs
 
-Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T07:32:08-08:00`
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T13:18:51-08:00`
 
 Design proposal · companion to [the SDK design](SDK_DESIGN.md). Names in examples are proposed APIs. First ship the portable semantics in Rust. Bind them to Swift and Kotlin without requiring a mobile event loop in the engine.
 
@@ -329,6 +329,20 @@ Start with existing declarations. When two packages using the same driver requir
 - For replayable sources report a consumed position only if the driver can prove what input is covered by committed state, including pending context. A transport acknowledgment is never a checkpoint. Resume requires an actual compatible checkpoint and source cursor. No automatic retry after visible effects.
 
 ## Publish with the engine
+
+A [Workflow Function](../../specs/inference/FUNCTIONS.md) runs inside its
+caller's turn. Expanding or specializing it cannot turn each iteration into
+a commit. A commit-only loop can emit many events internally and release
+them together at commit. A stream transports those events without making
+them visible earlier.
+
+For live text, a [task driver](SDK_DESIGN.md#one-application-sdk) may instead
+coordinate committed decoder steps. For live speech it may coordinate windows
+and flush a partial tail. In either case cancellation discards outstanding
+candidates and preserves prior commits. Do not stream private intermediate
+results from a whole-request executor. Use an explicit provisional protocol
+when the consumer can handle revisions. Use the same stream machinery for
+generation and other tasks.
 
 **Two outcomes for one turn.** A provisional event must be identifiable as provisional. Commit-only consumers never see that branch.
 

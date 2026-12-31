@@ -1,5 +1,7 @@
 # nxrt-engine
 
+[Unified SDK target](../../docs/architecture/SDK_DESIGN.md#one-application-sdk) — Keep task coordination in the application layer. Use public program calls and shared selection policy. Never resample authored token IDs or duplicate a packaged loop. Keep function expansion inside the caller’s turn.
+
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
