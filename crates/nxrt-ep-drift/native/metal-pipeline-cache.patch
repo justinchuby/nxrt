@@ -662,7 +662,7 @@
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,9 +301,881 @@
+@@ -268,9 +301,951 @@
      }
    }
  #endif
@@ -926,7 +926,7 @@
 +  return ok;
 +}
 +
-+// Removes stale v1-*.metallib archives (e.g. from older OS builds) when total
++// Removes stale v1 and v2 .metallib archives (e.g. from older OS builds) when total
 +// directory archive bytes exceed kMaxArchiveBytes, keeping `active_filename`.
 +void PruneObsoleteArchivesLocked(int dir_fd, const std::string& active_filename) {
 +  const int scan_fd =
@@ -946,7 +946,8 @@
 +  off_t total_bytes = 0;
 +  for (struct dirent* ent = readdir(dir); ent != nullptr; ent = readdir(dir)) {
 +    const std::string name(ent->d_name);
-+    if (name.size() <= 12 || name.compare(0, 3, "v1-") != 0 ||
++    if (name.size() <= 12 || (name.compare(0, 3, "v1-") != 0 &&
++                             name.compare(0, 3, "v2-") != 0) ||
 +        name.compare(name.size() - 9, 9, ".metallib") != 0) {
 +      continue;
 +    }
@@ -1126,10 +1127,65 @@
 +static_assert(!PromoteDeferredHit(1, 1, 0));
 +static_assert(!PromoteDeferredHit(4, 0, 64));
 +
++// An unrelated lookup can leave a Metal binary entry that crashes on
++// release, even when the archive returns no pipeline. Filter before
++// submitting a descriptor. This key is a hint only: a hit still requires
++// Metal to match the actual descriptor with FailOnBinaryArchiveMiss.
++static uint64_t PipelineKey(const std::string& code, const std::string& name,
++                            const std::map<std::string, std::string>& macros,
++                            bool indirect = false) {
++  uint64_t key = 14695981039346656037ULL;
++  auto add = [&](const std::string& text) {
++    key = (key ^ text.size()) * 1099511628211ULL;
++    for (unsigned char c : text) key = (key ^ c) * 1099511628211ULL;
++  };
++  add(code);
++  add(name);
++  for (const auto& [k, v] : macros) { add(k); add(v); }
++  return (key ^ indirect) * 1099511628211ULL;
++}
++
++// Keep the index in the same atomic file as the Metal payload so a
++// packaged copy needs no sidecars or filesystem-specific metadata.
++using PipelineKeys = std::vector<uint64_t>;
++constexpr uint64_t kIndexTag = 0x325844495452584eULL;
++
++static bool ReadIndex(int fd, Snapshot expected, PipelineKeys& keys) {
++  struct stat st {};
++  uint64_t footer[2] = {};
++  if (fstat(fd, &st) || !expected.Matches(Snapshot::From(st)) ||
++      st.st_size <= static_cast<off_t>(sizeof(footer))) return false;
++  const off_t end = st.st_size - static_cast<off_t>(sizeof(footer));
++  if (pread(fd, footer, sizeof(footer), end) != sizeof(footer) ||
++      footer[1] != kIndexTag || !footer[0] || footer[0] > kMaxArchivePipelines)
++    return false;
++  const off_t bytes = static_cast<off_t>(footer[0] * sizeof(uint64_t));
++  if (bytes >= end) return false;
++  keys.resize(footer[0]);
++  return pread(fd, keys.data(), static_cast<size_t>(bytes), end - bytes) == bytes;
++}
++
++static bool AppendIndex(int fd, struct stat& st, const PipelineKeys& keys) {
++  struct stat opened {};
++  if (keys.empty() || keys.size() > kMaxArchivePipelines ||
++      fstat(fd, &opened) || !Snapshot::From(st).Matches(Snapshot::From(opened)) ||
++      opened.st_nlink != 1 || opened.st_uid != geteuid() || !HasNoAllowAclOnFd(fd))
++    return false;
++  const uint64_t footer[] = {keys.size(), kIndexTag};
++  const size_t bytes = keys.size() * sizeof(uint64_t);
++  return st.st_size <= kMaxArchiveBytes - static_cast<off_t>(bytes + sizeof(footer)) &&
++         write(fd, keys.data(), bytes) == static_cast<ssize_t>(bytes) &&
++         write(fd, footer, sizeof(footer)) == sizeof(footer) && fstat(fd, &st) == 0 &&
++         st.st_size == opened.st_size + static_cast<off_t>(bytes + sizeof(footer));
++}
++
 +struct BinaryArchiveEntry {
 +  void Flush(bool closing);
 +  NSArray* lookup = nil;
-+  NSArray* compact = nil;
++  // One index per lookup slot. Slot zero starts as the empty writer.
++  std::vector<PipelineKeys> keys{PipelineKeys{}};
++  size_t writer_index = 0;
++  size_t first_deferred = 0;
 +  std::string base;
 +  std::mutex mutex;
 +  id archive = nil;  // id<MTLBinaryArchive> on macOS 11+ / iOS 14+ (guarded by mutex)
@@ -1157,11 +1213,19 @@
 +  // Caller holds the file lock. Only successful opens qualify for rotation.
 +  bool OpenSnapshot(id<MTLDevice> device, size_t i, Snapshot identity,
 +                    NSMutableArray* archives) API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) {
-+    auto file = dir + "/" + ArchiveSlot(base, i);
++    const auto name = ArchiveSlot(base, i);
++    const int fd = openat(dir_fd, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++    if (fd < 0) return false;
++    PipelineKeys index;
++    const bool valid = ReadIndex(fd, identity, index);
++    close(fd);
++    if (!valid) return false;
++    auto file = dir + "/" + name;
 +    MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
 +    desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:file.c_str()]];
 +    auto snapshot = [device newBinaryArchiveWithDescriptor:desc error:nullptr];
 +    if (!snapshot) return false;
++    keys.push_back(std::move(index));
 +    opened[i] = identity;
 +    [archives addObject:snapshot];
 +    return true;
@@ -1184,7 +1248,7 @@
 +        OpenSnapshot(device, i, deferred[i], archives);
 +    }
 +    if (archives.count == lookup.count) return false;
-+    compact = lookup;
++    first_deferred = lookup.count;
 +    lookup = [archives copy];
 +    loaded_from_disk = true;
 +    return true;
@@ -1199,11 +1263,12 @@
 +  size_t pending = 0;
 +  size_t promoted = 0;
 +
-+  bool AddPipeline(MTLComputePipelineDescriptor* desc)
++  bool AddPipeline(MTLComputePipelineDescriptor* desc, uint64_t key)
 +      API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) {
 +    if (!archive || frozen || added_count >= kMaxArchivePipelines) return false;
 +    id<MTLBinaryArchive> writer = static_cast<id<MTLBinaryArchive>>(archive);
 +    if (![writer addComputePipelineFunctionsWithDescriptor:desc error:nullptr]) return false;
++    keys[writer_index].push_back(key);
 +    ++added_count;
 +    ++pending;
 +    return true;
@@ -1232,6 +1297,8 @@
 +                                                                      error:nullptr];
 +    if (!next) return;
 +    lookup = [lookup arrayByAddingObject:next];
++    writer_index = keys.size();
++    keys.emplace_back();
 +    archive = next;
 +    checkpoint = {};
 +    sealed_count = added_count;
@@ -1269,9 +1336,12 @@
 +  }
 +
 +  ~BinaryArchiveEntry() {
-+    // The registry can be tearing down. Use the retained entry directly.
-+    if (pending != 0) {
-+      @autoreleasepool { Flush(true); }
++    @autoreleasepool {
++      if (pending != 0) Flush(true);
++      lookup = nil;
++      archive = nil;
++      if (std::getenv("NXRT_DRIFT_METAL_TIMING"))
++        std::fprintf(stderr, "drift-metal-archive-closed hits=%zu misses=%zu\n", hits, misses);
 +    }
 +    if (dir_fd >= 0) close(dir_fd);
 +  }
@@ -1286,7 +1356,7 @@
 +  const unsigned long lang_ver =
 +      static_cast<unsigned long>(GetMaxSupportedMTLLanguageVersion(device));
 +  char filename[256];
-+  std::snprintf(filename, sizeof(filename), "v1-%s-%llx-%s-%lx.metallib",
++  std::snprintf(filename, sizeof(filename), "v2-%s-%llx-%s-%lx.metallib",
 +                dev_tag.c_str(), static_cast<unsigned long long>(device.registryID),
 +                os_tag.c_str(), lang_ver);
 +  return filename;
@@ -1365,7 +1435,7 @@
 +
 +absl::Status CreatePipelineStateWithArchive(id<MTLDevice> device,
 +                                            MTLComputePipelineDescriptor* pipeline_desc,
-+                                            id<MTLComputePipelineState>* program) {
++                                            id<MTLComputePipelineState>* program, uint64_t key) {
 +  if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
 +    if (auto entry = GetBinaryArchiveEntry(device)) {
 +      bool has_archive = false;
@@ -1373,29 +1443,29 @@
 +        std::lock_guard<std::mutex> lock(entry->mutex);
 +        if (entry->archive) {
 +          has_archive = true;
-+          // Keep probing the small set first while collecting late hits.
-+          // Once the budget runs out, probe the combined archives directly.
-+          const bool probe = entry->compact && PromoteDeferredHit(
-+              entry->hits, entry->misses, entry->promoted);
-+          bool retry = false;
++          size_t begin = 0;
 +          do {
-+            pipeline_desc.binaryArchives = probe && !retry ? entry->compact : entry->lookup;
-+            NSError* miss_err = nil;
-+            *program = [device newComputePipelineStateWithDescriptor:pipeline_desc
-+                                                             options:MTLPipelineOptionFailOnBinaryArchiveMiss
-+                                                          reflection:nullptr
-+                                                               error:&miss_err];
-+            if (*program) {
-+              if (retry && PromoteDeferredHit(entry->hits, entry->misses, entry->promoted)) {
-+                pipeline_desc.binaryArchives = nil;
-+                if (entry->AddPipeline(pipeline_desc)) ++entry->promoted;
++            const size_t end = entry->keys.size();
++            for (size_t i = begin; i < end; ++i) {
++              const auto& index = entry->keys[i];
++              if (std::find(index.begin(), index.end(), key) == index.end()) continue;
++              pipeline_desc.binaryArchives = @[entry->lookup[i]];
++              *program = [device newComputePipelineStateWithDescriptor:pipeline_desc
++                                                               options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                                            reflection:nullptr
++                                                                 error:nullptr];
++              pipeline_desc.binaryArchives = nil;
++              if (*program) {
++                if (entry->first_deferred && i >= entry->first_deferred &&
++                    i != entry->writer_index &&
++                    PromoteDeferredHit(entry->hits, entry->misses, entry->promoted) &&
++                    entry->AddPipeline(pipeline_desc, key)) ++entry->promoted;
++                ++entry->hits;
++                return absl::OkStatus();
 +              }
-+              ++entry->hits;
-+              return absl::OkStatus();
 +            }
-+            retry = !retry && (probe || entry->LoadDeferred(device));
-+          } while (retry);
-+          pipeline_desc.binaryArchives = nil;
++            begin = end;
++          } while (entry->LoadDeferred(device));
 +        }
 +      }
 +      if (has_archive) {
@@ -1413,7 +1483,7 @@
 +        {
 +          std::lock_guard<std::mutex> lock(entry->mutex);
 +          ++entry->misses;
-+          entry->AddPipeline(pipeline_desc);
++          entry->AddPipeline(pipeline_desc, key);
 +        }
 +        return absl::OkStatus();
 +      }
@@ -1485,9 +1555,9 @@
 +          (void)fchmodat(entry->dir_fd, tmp_name.c_str(), 0600, AT_SYMLINK_NOFOLLOW);
 +          bool file_synced = false;
 +          const int sfd = openat(entry->dir_fd, tmp_name.c_str(),
-+                                 O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++                                 O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 +          if (sfd >= 0) {
-+            file_synced = (fsync(sfd) == 0);
++            file_synced = AppendIndex(sfd, st, keys[writer_index]) && fsync(sfd) == 0;
 +            close(sfd);
 +          }
 +          ScopedFileLock file_lock(entry->dir_fd);
@@ -1544,7 +1614,7 @@
  absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                    const std::string& function_name,
                                    const std::map<std::string, std::string>& macros,
-@@ -278,15 +1183,9 @@
+@@ -278,15 +1253,10 @@
    id<MTLFunction> function;
    ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
  
@@ -1559,11 +1629,12 @@
 -  return absl::OkStatus();
 +  MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
 +  pipeline_desc.computeFunction = function;
-+  return CreatePipelineStateWithArchive(device, pipeline_desc, program);
++  return CreatePipelineStateWithArchive(device, pipeline_desc, program,
++                                          PipelineKey(code, function_name, macros));
  }
  
  absl::Status CreateComputeProgramWithArgumentBuffer(
-@@ -302,18 +1201,7 @@
+@@ -302,18 +1272,8 @@
      }
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
@@ -1579,11 +1650,12 @@
 -      return absl::InternalError([error_string UTF8String]);
 -    }
 -    return absl::OkStatus();
-+    return CreatePipelineStateWithArchive(device, pipeline_desc, program);
++    return CreatePipelineStateWithArchive(device, pipeline_desc, program,
++                                          PipelineKey(code, "ComputeFunction", macros));
    } else {
      return absl::InternalError("Metal argument buffers available since ios 11, tvos 11 or macos "
                                 "10.13.");
-@@ -335,18 +1223,7 @@
+@@ -335,18 +1295,8 @@
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
      pipeline_desc.supportIndirectCommandBuffers = TRUE;
@@ -1599,7 +1671,8 @@
 -      return absl::InternalError([error_string UTF8String]);
 -    }
 -    return absl::OkStatus();
-+    return CreatePipelineStateWithArchive(device, pipeline_desc, program);
++    return CreatePipelineStateWithArchive(device, pipeline_desc, program,
++                                          PipelineKey(code, "ComputeFunction", macros, true));
    } else {
      return absl::InternalError("Indirect compute command buffer available since ios 13, tvos 13 "
                                 "or macos 11.00");

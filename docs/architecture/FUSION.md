@@ -1318,7 +1318,7 @@ work. These timings measure the Snake toggle, not a chain replay speedup.
 The 15-output extension passed on Apple Silicon Metal with a fresh
 `NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR`. The direct test exited cleanly
 cold and warm. A prior run with the existing archive passed assertions
-then crashed in Metal binary archive teardown. That failure remains open.
+then crashed in Metal binary archive teardown. See the indexed archive follow-up below.
 With a debug bench and 51 runs per arm, the two Native graphs each
 reloaded 15 results with zero error between arms. Maximum absolute
 errors against the independent reference were 4.77e-7 and 7.16e-7 or
@@ -4911,4 +4911,69 @@ successful rewrite replay. The process exited with SIGBUS while
 process. With `NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=0`, the full 64-model
 matrix passed (64 rewrite, 56 compiler and 56 plugin checks, maximum
 absolute difference 9.54e-7). These short runs validate the harness.
-The default archive teardown failure remains open.
+The following archive change addresses this failure.
+
+#### Drift Metal archive lifetime (#6928 P7–P8)
+
+The default-cache failure in the preceding sweep occurred after the
+TensorScatterPair-linear rewrite had reproduced both outputs. macOS
+reported SIGBUS in Objective-C release while Metal deallocated binary
+archive containers from the static registry destructor. The stack
+locates the failure but does not identify the exact driver object.
+
+Changing destructor order alone failed 12 routes. Isolating each
+snapshot in a separate descriptor fixed the SplitGLU reproducer but
+still failed nine TensorScatter routes. Bisection isolated one snapshot
+from a DenseSwiGLU compilation. Querying it during a linear scatter run
+gave zero hits, seven misses and a crash on release. This reproducer
+rules out treating a successful output or an archive miss as proof
+that teardown is safe.
+
+Version 2 records a bounded list of pipeline keys after the serialized
+Metal payload. Each key covers source, function, ordered macro pairs
+and indirect mode. Only the matching snapshots are submitted to Metal,
+one per descriptor. A key never authorizes execution. Metal still has
+to return a pipeline for the real descriptor with
+`MTLPipelineOptionFailOnBinaryArchiveMiss`. No match takes ordinary
+compilation. Snapshot and writer references are released inside the
+teardown autorelease pool. The per-device process writer still spans
+sequential graphs and retains its original checkpoint budget.
+
+The index and payload publish as a single atomic file. The last 16 bytes
+hold a little-endian 64-bit count and `NXRTIDX2`, preceded by that many
+64-bit keys (at most 4096). Missing and oversized indexes are rejected.
+Staging must preserve all bytes. Existing v1 files are ignored for lookup
+and still count toward directory pruning. The bridge ABI is unchanged.
+Drivers that reject the indexed file fall back to compilation. Reuse on
+other OS and GPU versions still requires device validation.
+
+Build the backend with `crates/nxrt-ep-drift/native/build-backend.sh`
+at the pinned ML Drift checkout. Set `NXRT_ML_DRIFT_BACKEND_LIBRARY`
+to the resulting library. Under the default queue run
+
+```sh
+tq run python3 .github/scripts/check_drift_metal_archive.py "$DRIFT_TEST_BINARY"
+tq run python scripts/check_drift_ablation.py --bench "$B/nxrt-bench" \
+  --library "$B/libnxrt_ep_drift.dylib" --runs 10 --repeat 2
+```
+
+The Metal CI gate checks child exit status, one archive open and close,
+matching final counters, cold publication, extensions, full-slot reuse
+and rotation. On macOS arm64 the warm full-slot run had 31 hits and
+zero misses. Three warm TensorScatterPair processes each had 12 hits
+and zero misses. A separate replay of the original linear fixture
+used 12 processes in a fresh directory (6 cold misses, 66 subsequent
+hits) and 80 with default placement. All 92
+exited cleanly with both replayed outputs and balanced open/close logs.
+
+The default-cache sweep passed all 176 routes (64 rewrite, 56 compiler,
+56 plugin), each in two processes. For both the active and disabled
+arms all 176 output digests matched the cache-off sweep. Maximum
+absolute error was 9.54e-7. The lock probe acquired the lock in all
+six staging samples. The Engine state_kv_pages test
+`replica::dispatch::probe::prepared::metal_pipeline_distribution`
+verified four cold misses, four package replay hits with zero misses,
+and four misses on an incompatible target. Its placement check inspects
+the compiled whole region because the public graph retains source nodes.
+These results cover correctness and process lifetime on the tested
+device. They do not establish a timing improvement.

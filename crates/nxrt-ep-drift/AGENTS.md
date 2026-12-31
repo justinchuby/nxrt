@@ -276,3 +276,11 @@ For a standalone GraphOp with a source rewrite, extend the host fixture
 matrix and verify the entire active plan and its reload in nxrt-bench.
 Require exact source disable. Only partitioned implementations can claim
 a compiler partition or a separate physical selector.
+
+For Metal archive changes, keep one process writer per device across
+sequential graphs. Filter each snapshot by its own pipeline index before
+asking Metal for a descriptor match. Never probe unrelated snapshots on
+an index miss. Keep the index and payload in one atomic file and test
+byte-copy deployment. Run `.github/scripts/check_drift_metal_archive.py`
+and require clean child exits after warm reuse. Rust assertions alone
+miss teardown failures.

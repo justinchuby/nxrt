@@ -209,13 +209,22 @@ fn run_dense(
     start: Instant,
 ) -> anyhow::Result<Samples> {
     let n = work.prefix.len();
+    // Routed sessions retain the source graph for public port IDs. Only
+    // the compiled graph can prove that no CPU operators remain.
+    let graph = if gpu {
+        session
+            .whole_native_graph()
+            .expect("one compiled Metal region")
+    } else {
+        session.graph()
+    };
     let mut samples = Samples {
         setup: start.elapsed(),
-        nodes: session.graph().num_nodes(),
+        nodes: graph.num_nodes(),
         ..Default::default()
     };
     if gpu {
-        assert!(samples.nodes > 0 && session.graph().nodes().values().all(is_plugin_fused_node));
+        assert!(samples.nodes > 0 && graph.nodes().values().all(is_plugin_fused_node));
     }
     let seed = Oracle::new(&work.prefix);
     // Construct the initial immutable state. No prefix inference is timed here.
