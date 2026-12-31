@@ -568,6 +568,36 @@ mod grid_tests {
         );
         use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
         use nxrt_model_io::{ModelFormat, WeightExport, program};
+        let folder = tempfile::tempdir()?;
+        let mut required = doc.clone();
+        required.interfaces.get_mut("physical").unwrap().requirement = Requirement::Required;
+        let required = required.check(Limits::default())?;
+        let build = || {
+            ModelAssembly::new(
+                "graph",
+                ComponentArtifact::from_graph(g.clone()),
+                Arc::new(nxrt_loader::WeightStore::new()),
+            )
+        };
+        assert!(build().finish_program(required.clone()).is_err());
+        let admitted = build().finish_program_in(required, &NativeDrivers)?;
+        assert!(admitted.metadata().unwrap().interfaces()["physical"].is_ok());
+        let archive = folder.path().join("required.nxrtpackage");
+        program::write(
+            &admitted,
+            &archive,
+            ModelFormat::Binary,
+            WeightExport::External,
+        )?;
+        let unavailable = program::open(&archive, "graph", Limits::default(), &Default::default())
+            .err()
+            .unwrap();
+        assert!(format!("{unavailable:#}").contains(nxrt_metadata::application::REGULAR_GRID));
+        let mut model = crate::application::ApplicationModel::open(&archive, Default::default())?;
+        assert_eq!(
+            model.run(fields()?)?["field"].to_vec_f32(),
+            [6., 6., 12., 12.]
+        );
         let product = ModelAssembly::new(
             "graph",
             ComponentArtifact::from_graph(g),
@@ -580,7 +610,6 @@ mod grid_tests {
             passive.interfaces()["physical"],
             Err(Issue::Unavailable(_))
         ));
-        let folder = tempfile::tempdir()?;
         let file = folder.path().join("grid.nxrtpackage");
         program::write(&product, &file, ModelFormat::Binary, WeightExport::External)?;
         let mut model = crate::application::ApplicationModel::open(&file, Default::default())?;

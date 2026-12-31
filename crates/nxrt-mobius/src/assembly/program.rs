@@ -5,8 +5,21 @@ use nxrt_ir::{DataType, Graph, ValueId, graph_rewrite::InitializerResolver};
 use nxrt_metadata::program::{resolve::*, *};
 use std::collections::BTreeSet;
 
-struct Facts(Names<Signature>);
-impl Environment for Facts {
+struct Facts<'a>(Names<Signature>, &'a dyn Environment);
+impl Environment for Facts<'_> {
+    fn driver(&self, id: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
+        self.1.driver(id, view, programs)
+    }
+    fn host(&self, id: &str, parameters: &Parameters) -> Outcome<Signature> {
+        self.1.host(id, parameters)
+    }
+    fn extension(&self, id: &str, parameters: &Parameters) -> Outcome<()> {
+        self.1.extension(id, parameters)
+    }
+    fn protocol(&self, id: &str, output: &Output) -> Outcome<()> {
+        self.1.protocol(id, output)
+    }
+
     fn graph(&self, key: &str, path: &str) -> Outcome<Signature> {
         self.0.get(key).cloned().ok_or_else(|| {
             Issue::Invalid(format!("supply graph {key} at {path} before publication"))
@@ -163,6 +176,16 @@ impl<W: InitializerResolver> ModelAssembly<W> {
         self,
         checked: CheckedDocument,
     ) -> Result<ModelArtifact<W, ResolvedPackage>> {
+        self.finish_program_in(checked, &EmptyEnvironment)
+    }
+
+    /// Resolve host capabilities in the caller's environment. Graph facts
+    /// always come from the supplied final components, including peer entries.
+    pub fn finish_program_in(
+        self,
+        checked: CheckedDocument,
+        environment: &dyn Environment,
+    ) -> Result<ModelArtifact<W, ResolvedPackage>> {
         if self.metadata.is_some() {
             return Err(invalid(
                 "conflicting metadata declarations, supply one checked program document",
@@ -199,7 +222,9 @@ impl<W: InitializerResolver> ModelAssembly<W> {
             entry.component.validate_local_contract(id)?;
             signatures.insert(id.into(), signature(id, graph, c, doc, &mut bundles)?);
         }
-        let metadata = checked.resolve(&Facts(signatures)).map_err(invalid)?;
+        let metadata = checked
+            .resolve(&Facts(signatures, environment))
+            .map_err(invalid)?;
         Ok(ModelArtifact {
             metadata: Some(metadata),
             ..product

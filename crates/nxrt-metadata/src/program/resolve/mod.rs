@@ -50,7 +50,11 @@ pub struct ComponentIndex(pub usize);
 /// Return Invalid for a malformed known binding, even if the caller could
 /// omit it. Unavailable denotes a missing provider in the current environment.
 pub trait Environment {
-    fn graph(&self, name: &str, artifact: &str) -> Outcome<Signature>;
+    fn graph(&self, name: &str, artifact: &str) -> Outcome<Signature> {
+        Err(Issue::Unavailable(format!(
+            "provide graph {name} at {artifact}"
+        )))
+    }
     fn host(&self, contract: &str, _parameters: &Parameters) -> Outcome<Signature> {
         Err(Issue::Unavailable(format!(
             "register a workflow step implementing {contract}"
@@ -70,6 +74,10 @@ pub trait Environment {
         )))
     }
 }
+
+/// No external capabilities. Assembly supplies its own authoritative graph facts.
+pub struct EmptyEnvironment;
+impl Environment for EmptyEnvironment {}
 
 #[derive(Debug)]
 pub struct ResolvedPackage {

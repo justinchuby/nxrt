@@ -34,12 +34,19 @@ use nxrt_mobius::assembly::program::tensor_type;
 use nxrt_session::state::{InvocationSession, StateSlots, StateValue};
 pub use recovery::{BranchState, Checkpoint};
 struct Graphs<'a>(&'a Names<InferenceSession>, &'a Names<Signature>);
-impl Environment for Graphs<'_> {
+/// Native application drivers available during assembly and session binding.
+pub struct NativeDrivers;
+impl Environment for NativeDrivers {
     fn driver(&self, contract: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
         if contract == nxrt_metadata::application::REGULAR_GRID {
             return Ok(());
         }
         tensor_feedback::support(contract, view, programs)
+    }
+}
+impl Environment for Graphs<'_> {
+    fn driver(&self, contract: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
+        NativeDrivers.driver(contract, view, programs)
     }
     fn graph(&self, key: &str, path: &str) -> Outcome<Signature> {
         if let Some(sig) = self.1.get(key) {
