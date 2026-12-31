@@ -197,6 +197,13 @@ impl<W: InitializerResolver> ModelAssembly<W> {
             metadata: None::<ResolvedPackage>,
             assets: self.assets,
         };
+        for (name, field) in checked.assets() {
+            if !product.assets.contains_key(name) {
+                return Err(invalid(format!(
+                    "{field}: bind required asset {name:?} before assembly"
+                )));
+            }
+        }
         let mut members = BTreeSet::new();
         for name in product.assets.keys() {
             if !nxrt_metadata::schema::is_package_artifact_path(name) {

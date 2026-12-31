@@ -1,0 +1,115 @@
+//! Only a recognized contract gives a parameter the meaning of a file.
+//! These projections read its resource fields independently of driver availability.
+use super::{check::error, *};
+use crate::MetadataError;
+use serde::de::value::MapDeserializer;
+
+#[derive(Deserialize)]
+struct Tokenizer {
+    tokenizer: String,
+}
+#[derive(Deserialize)]
+struct Speech {
+    alignment: Option<Tokenizer>,
+}
+#[derive(Deserialize)]
+struct TokenPolicy {
+    tokenizer: TokenizerFiles,
+}
+#[derive(Deserialize)]
+struct TokenizerFiles {
+    artifacts: Vec<File>,
+}
+#[derive(Deserialize)]
+struct File {
+    location: String,
+}
+#[derive(Deserialize)]
+struct Overlay {
+    artifacts: Names<Adapter>,
+}
+#[derive(Deserialize)]
+struct Adapter {
+    weights: Vec<Weight>,
+}
+#[derive(Deserialize)]
+struct Weight {
+    location: String,
+    config_location: Option<String>,
+}
+
+fn decode<T: serde::de::DeserializeOwned>(p: &Parameters, field: &str) -> Result<T, MetadataError> {
+    T::deserialize(MapDeserializer::<_, serde_json::Error>::new(
+        p.iter().map(|(k, v)| (k.as_str(), v)),
+    ))
+    .map_err(|e| {
+        error(format!(
+            "{field}: supply the contract's asset parameters ({e})"
+        ))
+    })
+}
+
+pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
+    let mut files = Names::new();
+    let mut add = |name: String, field: String| -> Result<(), MetadataError> {
+        if !crate::schema::is_package_artifact_path(&name) {
+            return Err(error(format!(
+                "{field}: use a package-relative asset path without traversal, got {name:?}"
+            )));
+        }
+        files.entry(name).or_insert(field);
+        Ok(())
+    };
+    let empty = Parameters::new();
+    for (key, view) in &doc.interfaces {
+        let p = view.parameters.as_ref().unwrap_or(&empty);
+        let field = format!("interfaces.{key}.parameters");
+        match view.contract.as_deref() {
+            Some("pkg.nxrt.text.greedy@1" | "pkg.nxrt.text.entailment@1") => {
+                add(
+                    decode::<Tokenizer>(p, &field)?.tokenizer,
+                    format!("{field}.tokenizer"),
+                )?;
+            }
+            Some("pkg.nxrt.speech.encoder_decoder@1") => {
+                if let Some(alignment) = decode::<Speech>(p, &field)?.alignment {
+                    add(alignment.tokenizer, format!("{field}.alignment.tokenizer"))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    for (key, component) in &doc.components {
+        let Component::Host {
+            host, parameters, ..
+        } = component
+        else {
+            continue;
+        };
+        let field = format!("components.{key}.parameters");
+        match host.as_str() {
+            "onnx-genai.token-policy@1.0" => {
+                let policy = decode::<TokenPolicy>(parameters, &field)?;
+                for (i, file) in policy.tokenizer.artifacts.into_iter().enumerate() {
+                    add(
+                        file.location,
+                        format!("{field}.tokenizer.artifacts[{i}].location"),
+                    )?;
+                }
+            }
+            "pkg.nxrt.adapter_overlay@1" => {
+                for (id, adapter) in decode::<Overlay>(parameters, &field)?.artifacts {
+                    for (i, w) in adapter.weights.into_iter().enumerate() {
+                        let path = format!("{field}.artifacts.{id}.weights[{i}]");
+                        add(w.location, format!("{path}.location"))?;
+                        if let Some(config) = w.config_location {
+                            add(config, format!("{path}.config_location"))?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(files)
+}

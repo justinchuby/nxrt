@@ -158,7 +158,7 @@ impl ApplicationModel {
         let product = inspection.prepare_in(
             None,
             &[],
-            0,
+            config.onnx_load_limits.text_bytes.get(),
             options.mapping_admission,
             &crate::pipeline::program::NativeDrivers,
         )?;

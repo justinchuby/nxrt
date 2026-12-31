@@ -76,9 +76,18 @@ for all peer programs. Independent model variants may have different documents.
 Use [program I/O](../../crates/nxrt-model-io/src/package_writer/program.rs)
 to publish a checked product. `write` projects graph names from their
 component identities. `open` loads every graph and its weights from one
-mapping scope. Pass the primary component explicitly. Use `open_with_assets`
-with the names and aggregate budget required by the selected contract.
-Only requested auxiliary assets are retained in the reopened product.
+mapping scope. Pass the primary component explicitly. The reader includes
+resources declared by known contracts on every entry. The default aggregate
+resource budget uses `OnnxLoadLimits::text_bytes`. Use `open_with_assets`
+to set a different budget or supply additional member names. Repeated names
+share one payload and one budget charge. An unknown optional contract cannot
+request files by placing path-like strings in its parameters.
+
+`CheckedDocument::assets()` reports document-relative names and their first
+declaring field. Current resource projections cover greedy text, entailment,
+speech alignment, token policy and adapter overlays. Assembly requires a
+binding for each name. Contract implementations still validate decoded content
+and model-specific constraints before using an asset.
 An export with external bindings by name needs those bindings separately.
 Use `ProgramRuntime::from_product` for both in-memory and reopened products.
 Supply the peer program names needed together. Preparation takes the union
