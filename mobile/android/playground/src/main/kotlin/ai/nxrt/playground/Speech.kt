@@ -65,12 +65,12 @@ internal suspend fun Context.waveform(uri: Uri?, sample: File? = null): Tensor {
 internal class SpeechTiming(
     frames: Long,
     val inputNs: Long,
-    val featuresNs: Long,
+    val preparationNs: Long,
     val recognitionNs: Long,
-    val decodingNs: Long
+    val cleanupNs: Long
 ) {
     val audioSeconds = frames / 16_000.0
-    val elapsedNs = inputNs + featuresNs + recognitionNs + decodingNs
+    val elapsedNs = inputNs + preparationNs + recognitionNs + cleanupNs
     val realTimeFactor = elapsedNs / 1e9 / audioSeconds
 
     fun summary(): String {
@@ -78,8 +78,8 @@ internal class SpeechTiming(
         val ratio = "%.3f".format(realTimeFactor)
         return """
             Audio ${(audioSeconds * 1000).roundToInt()} ms · total ${ms(elapsedNs)} ms · RTF $ratio
-            Input and verification ${ms(inputNs)} ms · features ${ms(featuresNs)} ms
-            Recognition ${ms(recognitionNs)} ms · decoding ${ms(decodingNs)} ms
+            Input and verification ${ms(inputNs)} ms · preparation ${ms(preparationNs)} ms
+            Recognition ${ms(recognitionNs)} ms · cleanup ${ms(cleanupNs)} ms
         """.trimIndent()
     }
 }
@@ -92,21 +92,31 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
     val model = pin.open(root)
     val ready = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
-    val features = withFeatures(host) { it.run(mapOf("pcm" to signal), listOf("audio_signal", "length")) }
-    val prepared = elapsedRealtimeNanos()
-    currentCoroutineContext().ensureActive()
-    val logits = Stage.open("nemo", model.absolutePath, maxLoadBytes = 30_000_000, admission = host).use {
-        it.run(features, listOf("logprobs")).getValue("logprobs")
+    val (text, prepared, recognized) = withCTC(model, host) { recognizer ->
+        val prepared = elapsedRealtimeNanos()
+        currentCoroutineContext().ensureActive()
+        val text = recognizer.transcribe(signal, 16000)
+        Triple(text, prepared, elapsedRealtimeNanos())
     }
-    val recognized = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
-    val decoded = decodeSpeech(logits, speechTokens())
-    val end = elapsedRealtimeNanos()
-    return Transcript(decoded, SpeechTiming(signal.shape[1], ready - start, prepared - ready,
-        recognized - prepared, end - recognized))
+    return Transcript(text, SpeechTiming(signal.shape[1], ready - start, prepared - ready,
+        recognized - prepared, elapsedRealtimeNanos() - recognized))
 }
 
-internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, stage: String = "nemoFeatures", asset: String = "nemo_features.onnx.textproto", block: (Stage) -> T): T {
+internal inline fun <T> Context.withCTC(graph: File, host: ai.nxrt.HostAdmission, block: (ai.nxrt.CTCModel) -> T): T {
+    val folder = Stage.assemble("nemo/ctc.json", listOf(graph to "model.onnx"))
+    try {
+        for ((asset, name) in listOf("nemo_features.onnx.textproto" to "features.onnx.textproto",
+                                     "nemo_tokens.txt" to "tokens.txt")) {
+            assets.open(asset).use { java.nio.file.Files.copy(it, folder.resolve(name).toPath()) }
+        }
+        return ai.nxrt.Model.inspect(folder.absolutePath, 30_000_000, host).use { block(it.prepareCTC()) }
+    } finally {
+        folder.deleteRecursively()
+    }
+}
+
+internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, stage: String, asset: String, block: (Stage) -> T): T {
     val graph = File.createTempFile("features", ".onnx.textproto", cacheDir)
     return try {
         assets.open(asset).use { input ->
@@ -116,27 +126,6 @@ internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, stage:
     } finally {
         graph.delete()
     }
-}
-
-internal fun Context.speechTokens() = assets.open("nemo_tokens.txt").bufferedReader().use { reader ->
-    reader.readLines().map { it.substringBeforeLast(' ') }
-}
-
-internal fun decodeSpeech(logits: Tensor, tokens: List<String>): String {
-    require(tokens.size == 1025 && tokens.last() == "<blk>" &&
-        logits.shape.size == 3 && logits.shape[0] == 1L && logits.shape[2] == tokens.size.toLong()) {
-        "Expected NeMo English CTC scores and matching token list."
-    }
-    val values = logits.toFloatArray()
-    require(values.size % tokens.size == 0 && values.all { it.isFinite() }) { "Invalid CTC scores." }
-    var previous = tokens.lastIndex
-    return buildString {
-        for (offset in values.indices step tokens.size) {
-            val best = tokens.indices.maxBy { values[offset + it] }
-            if (best != previous && best != tokens.lastIndex) append(tokens[best])
-            previous = best
-        }
-    }.replace('▁', ' ').trim()
 }
 
 @Composable

@@ -626,7 +626,7 @@ interaction designs and acceptance tests.
    clears the transcript and timing when backgrounded. The real-time factor
    (RTF) divides elapsed time by decoded frames / 16,000. A value below 1
    means the pipeline finished faster than the recording plays. Timing starts
-   when reading the WAV and ends after text decoding. It includes local model
+   when reading the WAV and ends after SDK cleanup. It includes local model
    verification, feature extraction and recognition with fresh sessions,
    and CTC decoding. It excludes selection, download and display. The timing
    stays on screen only and is independent of the Models diagnostics export.
@@ -644,7 +644,7 @@ interaction designs and acceptance tests.
    This runs locally. No ticket is submitted. Switching models or putting
    the app in the background resets the ticket to the sample.
 
-   NeMo exposes no streaming state here. The app reuses the two sessions and
+   NeMo exposes no streaming state here. The app reuses one prepared CTC workflow and
    reprocesses the utterance so far each second, replacing the draft. Under
    load it skips stale drafts and keeps the full audio for the final pass.
    The 10-second cap bounds memory and repeated work. Reported duration for

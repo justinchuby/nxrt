@@ -4,6 +4,7 @@ use super::classification::{self, ClassificationInterface, Classifier};
 use super::foreground::{self, ForegroundInterface, ForegroundModel};
 use super::synthesis::{self, SynthesisInterface, Synthesizer};
 use super::{ApplicationIo, ApplicationSession, EngineConfig, PreparedWorkflowPackage, interface};
+use crate::transcription::acoustic::{self, AcousticInterface, AcousticModel};
 use crate::transcription::paired::{SpeechContract, SpeechModel};
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_metadata::transcription::paired;
@@ -24,6 +25,7 @@ pub enum Interface {
         delivery: &'static str,
     },
     Speech(SpeechInterface),
+    Acoustic(AcousticInterface),
     Classification(ClassificationInterface),
     Foreground(ForegroundInterface),
     Synthesis(SynthesisInterface),
@@ -169,6 +171,9 @@ impl InspectedModel {
         }
         type Project = fn(&nxrt_metadata::InferenceMetadata, &ApplicationIo) -> Result<Interface>;
         let drivers: &[(&str, Project)] = &[
+            (acoustic::ID, |m, io| {
+                AcousticInterface::read(m, io).map(Interface::Acoustic)
+            }),
             (classification::ID, |m, io| {
                 ClassificationInterface::read(m, io).map(Interface::Classification)
             }),
@@ -328,6 +333,7 @@ impl InspectedModel {
 pub enum FiniteModel {
     Tensors(TensorModel),
     Registered(Box<dyn super::TensorExecutor>),
+    Acoustic(AcousticModel),
     Classification(Classifier),
     Foreground(ForegroundModel),
     Synthesis(Synthesizer),
@@ -341,6 +347,7 @@ impl FiniteModel {
         match self {
             Self::Registered(model) => model.run(inputs, outputs),
             Self::Tensors(model) => model.run(inputs, outputs),
+            Self::Acoustic(model) => model.run(inputs, outputs),
             Self::Classification(model) => model.run(inputs, outputs),
             Self::Foreground(model) => model.run(inputs, outputs),
             Self::Synthesis(model) => model.run(inputs, outputs),
@@ -358,11 +365,26 @@ impl Selection {
         }
         match self.descriptor().contract {
             "nxrt.tensor" => self.prepare_tensors().map(FiniteModel::Tensors),
+            acoustic::ID => self.prepare_acoustic().map(FiniteModel::Acoustic),
             classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
             foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
             synthesis::ID => self.prepare_synthesis().map(FiniteModel::Synthesis),
             id => bail!("contract {id} needs a different driver, select a finite tensor contract"),
         }
+    }
+
+    pub fn prepare_acoustic(mut self) -> Result<AcousticModel> {
+        let Availability::NeedsPreparation {
+            io: Interface::Acoustic(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select the PCM transcription interface before preparing an acoustic model")
+        };
+        let text = self
+            .model
+            .package
+            .text_artifact(&io.tokens, "acoustic vocabulary")?;
+        io.bind(&text, || self.model.prepare_tensors(None))
     }
 
     pub fn prepare_synthesis(mut self) -> Result<Synthesizer> {
@@ -538,6 +560,11 @@ impl InspectedModel {
 
     pub fn prepare_speech(self) -> Result<SpeechModel> {
         self.resolve(None, Some((paired::ID, 1)))?.prepare_speech()
+    }
+
+    pub fn prepare_acoustic(self) -> Result<AcousticModel> {
+        self.resolve(None, Some((acoustic::ID, 1)))?
+            .prepare_acoustic()
     }
 
     pub fn prepare_synthesis(self) -> Result<Synthesizer> {

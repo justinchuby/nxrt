@@ -104,6 +104,20 @@ class PlaygroundTest {
         check("00:" in lines && "lamps" in lines) { lines }
     }
 
+    @Test fun acousticWorkflow() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val graph = File(context.cacheDir, "catalog/nemo.onnx")
+        val samples = runBlocking { context.waveform(null) }
+        ai.nxrt.HostAdmission(1).use { host ->
+            context.withCTC(graph, host) { recognizer ->
+                val prefix = Tensor.floats(longArrayOf(1, 16000), samples.toFloatArray().copyOf(16000))
+                recognizer.transcribe(prefix, 16000)
+                check(recognizer.transcribe(samples, 16000) == "where is my brother now")
+            }
+        }
+    }
+
     @Test fun catalogTensors() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val root = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "catalog")
