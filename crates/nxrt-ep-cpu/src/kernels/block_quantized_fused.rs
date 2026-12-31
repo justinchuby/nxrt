@@ -1057,12 +1057,17 @@ impl BlockQuantizedMultiMatMulKernel {
         #[cfg(target_arch = "aarch64")]
         for b in 0..num_banks {
             let weight_slot = 1 + 2 * b;
-            let standalone_uses_neon = workspace.is_none()
-                || !constant_slot(&self.constant_inputs, weight_slot)
-                || self.k.saturating_mul(self.ns[b]) >= 16 * 1024;
+            let constant = workspace.is_some() && constant_slot(&self.constant_inputs, weight_slot);
             neon_bank[b] = self.integer[b].is_none()
-                && standalone_uses_neon
-                && super::block_quantized_matmul::uses_q8_0_f32_neon(self.formats[b], self.k);
+                && if constant {
+                    super::block_quantized_matmul::direct_q8_bank(
+                        self.formats[b],
+                        self.k,
+                        self.ns[b],
+                    )
+                } else {
+                    super::block_quantized_matmul::uses_q8_0_f32_neon(self.formats[b], self.k)
+                };
         }
 
         // Reserve staging first for outputs that cannot be written directly.
