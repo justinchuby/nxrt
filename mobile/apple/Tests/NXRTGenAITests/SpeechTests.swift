@@ -15,7 +15,12 @@ func speechWindows() async throws {
   options.timing = true
   options.queueItems = 1
   let idle = AsyncStream<[Float]> { _ in }
-  try await speech.withCaptions(idle, options: options) { _ in }
+  let (traces, sink) = AsyncStream<SpeechMetrics>.makeStream(bufferingPolicy: .bufferingNewest(1))
+  var metrics = traces.makeAsyncIterator()
+  try await speech.withCaptions(idle, options: options, onMetrics: { sink.yield($0) }) { _ in }
+  let cancelled = await metrics.next()
+  #expect(cancelled?.cancellationToOutcomeNs != nil)
+  #expect(cancelled?.firstPublicationNs == nil)
   for (locale, phrase, first) in [
     ("en", "yellow lamps", UInt64(18585)), ("zh", "研究", 17465), ("ja", "看板", 41785)
   ] {
@@ -27,11 +32,18 @@ func speechWindows() async throws {
       }
       sink.finish()
     }
-    let windows = try await speech.withCaptions(source, options: options) { captions in
+    let windows = try await speech.withCaptions(source, options: options, onMetrics: { sink.yield($0) }) { captions in
       var result = [CaptionWindow]()
       for try await window in captions { result.append(window) }
       return result
     }
+    let trace = await metrics.next()
+    #expect(trace?.input.accepted == UInt64((pcm.count + 271) / 272))
+    #expect(trace?.input.peakItems == 1)
+    #expect(trace?.output.accepted == 1)
+    #expect(trace?.output.peakItems == 1)
+    #expect(trace?.firstPublicationNs != nil)
+    #expect(trace?.cancellationToOutcomeNs == nil)
     #expect(windows.count == 1)
     let window = try #require(windows.first)
     #expect(window.transcript.contains(phrase))

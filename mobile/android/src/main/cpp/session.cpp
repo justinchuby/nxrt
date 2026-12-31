@@ -839,8 +839,27 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_SpeechNative_text(
 extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_release(JNIEnv *, jobject, jlong ptr) {
     nxrt_release_caption(reinterpret_cast<NxrtCaption *>(ptr));
 }
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_close(JNIEnv *, jobject, jlong ptr) {
-    delete reinterpret_cast<SpeechRun *>(ptr);
+extern "C" JNIEXPORT jlongArray JNICALL Java_ai_nxrt_SpeechNative_close(
+        JNIEnv *env, jobject, jlong ptr, jboolean collect) {
+    std::unique_ptr<SpeechRun> holder(reinterpret_cast<SpeechRun *>(ptr));
+    if (!collect) return nullptr;
+    return guarded<jlongArray>(env, [&] {
+        nxrt_release_speech_run(holder->run);
+        holder->run = nullptr;
+        NxrtSpeechMetrics m{};
+        check(env, nxrt_speech_metrics(holder->output, &m));
+        const auto count = [](uint64_t n) {
+            return n > INT64_MAX ? INT64_MAX : static_cast<jlong>(n);
+        };
+        const jlong values[] = {
+            count(m.input_peak_items), count(m.input_peak_bytes), count(m.input_accepted), count(m.input_blocked),
+            count(m.output_peak_items), count(m.output_peak_bytes), count(m.output_accepted), count(m.output_blocked),
+            m.first_publication_ns, m.cancellation_to_outcome_ns};
+        auto array = required(env->NewLongArray(10));
+        env->SetLongArrayRegion(array, 0, 10, values);
+        checked(env);
+        return array;
+    });
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_ModelNative_inspect(

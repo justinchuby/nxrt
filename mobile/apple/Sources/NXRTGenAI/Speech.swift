@@ -19,6 +19,24 @@ public struct SpeechCapability: Sendable, Decodable {
   }
 }
 
+public struct SpeechMetrics: Sendable {
+  public struct Queue: Sendable {
+    public let peakItems, peakBytes: Int
+    public let accepted, blockedAttempts: UInt64
+  }
+  public let input, output: Queue
+  public let firstPublicationNs, cancellationToOutcomeNs: Int64?
+
+  fileprivate init(_ m: NxrtSpeechMetrics) {
+    input = Queue(peakItems: m.input_peak_items, peakBytes: m.input_peak_bytes,
+                  accepted: m.input_accepted, blockedAttempts: m.input_blocked)
+    output = Queue(peakItems: m.output_peak_items, peakBytes: m.output_peak_bytes,
+                   accepted: m.output_accepted, blockedAttempts: m.output_blocked)
+    firstPublicationNs = m.first_publication_ns < 0 ? nil : m.first_publication_ns
+    cancellationToOutcomeNs = m.cancellation_to_outcome_ns < 0 ? nil : m.cancellation_to_outcome_ns
+  }
+}
+
 public struct CaptionWindow: Sendable, Equatable {
   public struct Unit: Sendable, Equatable {
     public let text: String
@@ -82,9 +100,13 @@ public struct SpeechModel: Sendable {
   /// Each transcript includes the full window context, possibly overlapping.
   public func withCaptions<Source: AsyncSequence & Sendable, T: Sendable>(
     _ source: Source, options: Options,
+    onMetrics: (@Sendable (SpeechMetrics) -> Void)? = nil,
     _ body: @Sendable @escaping (Captions) async throws -> T
   ) async throws -> T where Source.Element == [Float] {
     let run = try await model.worker.perform { try CaptionRun($0, options) }
+    defer {
+      if let onMetrics, let metrics = try? run.metrics() { onMetrics(metrics) }
+    }
     return try await withTaskCancellationHandler {
       do {
         let result = try await withThrowingTaskGroup(of: T?.self, returning: T.self) { group in
@@ -217,6 +239,12 @@ private final class CaptionRun: @unchecked Sendable {
       if status != 0 { return nil }
       try check(nxrt_speech_wait(consumer), "Waiting for captions")
     }
+  }
+
+  func metrics() throws -> SpeechMetrics {
+    var value = NxrtSpeechMetrics()
+    try check(nxrt_speech_metrics(consumer, &value), "Reading speech metrics")
+    return SpeechMetrics(value)
   }
 
   func cancel() { nxrt_release_status(nxrt_speech_cancel(consumer)) }

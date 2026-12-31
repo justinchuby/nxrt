@@ -1185,6 +1185,85 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
             _ => panic!("cancelled before input"),
         }
     }
+    // Keep one real publication leased across cancellation and owner reuse.
+    // Capacity one forces the tail to wait even though the FIFO looks empty.
+    use nxrt_engine::transcription::paired::PcmPacket;
+    let mut run = owner.start(make_request())?;
+    run.input
+        .try_send(PcmPacket {
+            offset: 0,
+            samples: silence[..size].to_vec().into_boxed_slice(),
+        })
+        .unwrap();
+    let held = loop {
+        let epoch = run.control.epoch();
+        match run.output.try_next() {
+            Delivery::Pending => run.control.wait(epoch),
+            Delivery::Publication(caption) => break caption,
+            _ => panic!("missing first window before EOF"),
+        }
+    };
+    assert_eq!(held.coverage, 0..size as u64);
+    let mut packet = PcmPacket {
+        offset: size as u64,
+        samples: silence[size..].to_vec().into_boxed_slice(),
+    };
+    loop {
+        let epoch = run.control.epoch();
+        match run.input.try_send(packet) {
+            Ok(()) => break,
+            Err(nxrt_engine::application::transport::Rejected::WouldBlock(p)) => {
+                packet = p;
+                run.control.wait(epoch);
+            }
+            Err(e) => panic!("unexpected tail rejection {e:?}"),
+        }
+    }
+    run.input.finish();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while run.control.metrics().output.blocked_attempts == 0 {
+        assert!(run.control.outcome().is_none(), "tail bypassed the lease");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "tail did not reach the queue"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    run.control.cancel();
+    loop {
+        let epoch = run.control.epoch();
+        match run.output.try_next() {
+            Delivery::Pending => run.control.wait(epoch),
+            Delivery::Terminal(outcome) => {
+                assert!(matches!(outcome.status, SpeechStatus::Cancelled));
+                assert_eq!(outcome.published_end, Some(size as u64));
+                break;
+            }
+            _ => panic!("unexpected publication after cancelling blocked tail"),
+        }
+    }
+    let stats = run.control.metrics();
+    eprintln!("paired speech held-lease trace {stats:?}");
+    assert_eq!(stats.input.accepted, 2);
+    assert_eq!(stats.input.peak_items, 1);
+    assert_eq!(stats.input.peak_bytes, size * 4);
+    assert_eq!(stats.output.accepted, 1);
+    assert_eq!(stats.output.peak_items, 1);
+    assert!(stats.first_publication.is_some());
+    assert!(stats.cancellation_to_outcome.is_some());
+    drop(run);
+    let mut run = owner.start(make_request())?;
+    run.input.finish();
+    loop {
+        let epoch = run.control.epoch();
+        if let Some(outcome) = run.control.outcome() {
+            assert!(matches!(outcome.status, SpeechStatus::Completed));
+            break;
+        }
+        run.control.wait(epoch);
+    }
+    assert_eq!(held.coverage.end, size as u64);
+    drop(held);
     let run = owner.start(make_request())?;
     owner.close();
     owner.close();

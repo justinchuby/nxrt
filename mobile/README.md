@@ -105,6 +105,16 @@ covers all context, including overlap. Display windows independently.
 Only coverage intervals partition the stream. Timing uses absolute, half-open
 sample ranges starting from the configured origin.
 
+Supply the optional `onMetrics` closure to `withCaptions` or `captions`
+to observe each run after shutdown, including cancellation. Keep it brief
+and nonthrowing. Both platforms read Rust's queue counters. Peak items and
+payload bytes include leased packets. Blocked attempts count retries, so a
+nonzero value indicates backpressure and does not imply lost audio.
+`firstPublicationNs` measures from opening the stream to enqueueing its
+first committed window, including source delays. `cancellationToOutcomeNs`
+measures from accepted cancellation to worker resolution. Missing intervals
+are nil or null. Neither interval measures display latency.
+
 In Playground, install an imported paired speech package under **Models**
 and choose **Inspect model**. **Transcribe bundled WAV** runs the local
 sample. **Choose WAV** accepts mono PCM16 at 16 kHz for 0.1–10 seconds.
