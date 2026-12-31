@@ -10,6 +10,35 @@ public final class Model: Sendable {
     public let version: UInt32
     public let availability: Availability
     public let execution: Execution
+    /// Declared ports of a finite tensor program or direct projection.
+    public let tensors: TensorPorts?
+
+    public struct TensorPorts: Decodable, Sendable {
+      public let inputs, outputs: [String: Port]
+    }
+
+    public struct Port: Decodable, Sendable {
+      public let dtype: String
+      public let shape: [Dimension]
+      /// Only inputs declare whether a caller must supply a value.
+      public let required: Bool?
+    }
+
+    public enum Dimension: Decodable, Equatable, Sendable {
+      case fixed(Int64)
+      case symbol(String)
+      case any
+
+      public init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if let size = try? value.decode(Int64.self) {
+          self = .fixed(size)
+        } else {
+          let name = try value.decode(String.self)
+          self = name == "Any" ? .any : .symbol(name)
+        }
+      }
+    }
 
     public struct Execution: Decodable, Sendable {
       public let provider, device: String
@@ -39,6 +68,13 @@ public final class Model: Sendable {
       version = try data.decode(UInt32.self, forKey: .version)
       execution = try data.decode(Execution.self, forKey: .execution)
       availability = try data.decode(Availability.self, forKey: .availability)
+      if (contract == "nxrt.tensor" || contract == "nxrt.projection"),
+         version == 1, availability.status == "needs_preparation" {
+        tensors = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(TensorPorts.self, forKey: .io)
+      } else {
+        tensors = nil
+      }
       if contract == "pkg.nxrt.speech.transducer", version == 1, availability.status == "needs_preparation" {
         transducer = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
           .decode(TransducerCapability.self, forKey: .io)

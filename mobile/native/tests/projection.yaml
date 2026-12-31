@@ -1,0 +1,39 @@
+schema_version: v3
+default: evaluate
+components:
+  transform: {graph: model.onnx.textproto}
+functions:
+  org.example.transform@1:
+    components:
+      op:
+        inputs:
+          X: {dtype: float32, shape: [1, 4]}
+        outputs:
+          Y: {dtype: float32, shape: [1, 4]}
+    inputs:
+      data: {dtype: float32, shape: [1, 4]}
+    outputs:
+      result: {dtype: float32, shape: [1, 4]}
+    body:
+      - invoke:
+          component: op
+          inputs: {X: data}
+          outputs: {Y: positive}
+      - emit: {value: positive, output: result}
+programs:
+  evaluate:
+    inputs:
+      features: {dtype: float32, shape: [1, 4]}
+    outputs:
+      scores: {dtype: float32, shape: [1, 4]}
+    body:
+      - call:
+          function: org.example.transform@1
+          components: {op: transform}
+          inputs: {data: features}
+          outputs: {result: scores}
+interfaces:
+  evaluate:
+    program: evaluate
+    inputs: {sample: features}
+    outputs: {confidence: scores}

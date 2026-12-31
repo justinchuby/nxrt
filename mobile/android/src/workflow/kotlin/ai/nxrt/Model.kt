@@ -2,6 +2,7 @@ package ai.nxrt
 
 import java.io.Closeable
 import org.json.JSONArray
+import org.json.JSONObject
 
 /** Inspect, prepare, run and close on one worker. Each call starts with fresh state. */
 class Model private constructor(private var handle: Long, val descriptorJson: String) : Closeable {
@@ -10,8 +11,34 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     data class Execution(val provider: String, val device: String, val fallback: String?, val exclusion: String?,
                          val binaryLimitBytes: Long, val workflowIOBytes: Long?, val estimateSource: String)
 
+    sealed interface Dimension {
+        data class Fixed(val size: Long) : Dimension
+        data class Symbol(val name: String) : Dimension
+        data object Any : Dimension
+    }
+
+    /** Only inputs declare whether a caller must supply a value. */
+    data class Port(val dtype: String, val shape: List<Dimension>, val required: Boolean?)
+    data class TensorPorts(val inputs: Map<String, Port>, val outputs: Map<String, Port>)
+
+    private fun ports(entries: JSONObject): Map<String, Port> = entries.keys().asSequence().associateWith { key ->
+        val port = entries.getJSONObject(key)
+        val shape = port.getJSONArray("shape")
+        val dimensions = List(shape.length()) { i ->
+            when (val dim = shape.get(i)) {
+                is Int -> Dimension.Fixed(dim.toLong())
+                is Long -> Dimension.Fixed(dim)
+                "Any" -> Dimension.Any
+                is String -> Dimension.Symbol(dim)
+                else -> throw org.json.JSONException("Expected a fixed or symbolic dimension at $key.shape[$i]")
+            }
+        }
+        Port(port.getString("dtype"), dimensions, if (port.has("required")) port.getBoolean("required") else null)
+    }
+
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
-                          val status: String, val field: String?, val reason: String?, val execution: Execution)
+                          val status: String, val field: String?, val reason: String?, val execution: Execution,
+                          val tensors: TensorPorts?)
 
     val descriptors: List<Descriptor>
     /** Declaration only. Prepare to verify weights and memory. */
@@ -30,10 +57,18 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 if (e.isNull("exclusion")) null else e.getString("exclusion"),
                 e.getLong("binary_limit_bytes"), if (e.isNull("workflow_io_bytes")) null else e.getLong("workflow_io_bytes"),
                 e.getString("estimate_source"))
+            val contract = d.getString("contract")
+            val version = d.getInt("version")
+            val status = availability.getString("status")
+            val tensors = if ((contract == "nxrt.tensor" || contract == "nxrt.projection") &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                TensorPorts(ports(io.getJSONObject("inputs")), ports(io.getJSONObject("outputs")))
+            } else null
             Descriptor(if (d.isNull("entry")) null else d.getString("entry"),
-                d.getString("contract"), d.getInt("version"), availability.getString("status"),
+                contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
-                if (availability.has("reason")) availability.getString("reason") else null, execution)
+                if (availability.has("reason")) availability.getString("reason") else null, execution, tensors)
         }
         transducer = descriptors.indexOfFirst {
             it.contract == "pkg.nxrt.speech.transducer" && it.version == 1 && it.status == "needs_preparation"
