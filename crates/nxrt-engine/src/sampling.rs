@@ -193,7 +193,12 @@ pub fn sample_categorical(logits: &[f32], rng_value: f32) -> u32 {
         }
     }
 
-    (logits.len() - 1) as u32
+    // The f32 cumulative sum can finish below the largest valid draw.
+    // Rounding residue belongs to the last selectable token, never padding.
+    logits
+        .iter()
+        .rposition(|&v| (v - max_logit).exp() / exp_sum > 0.0)
+        .unwrap_or_default() as u32
 }
 
 #[cfg(test)]
@@ -203,6 +208,14 @@ mod tests {
     #[test]
     fn greedy_chooses_lowest_id_for_ties() {
         assert_eq!(sample_greedy(&[1.0, 3.0, 3.0]), 1);
+    }
+
+    #[test]
+    fn rounding_residue_cannot_select_a_masked_or_underflowed_tail() {
+        let mut row = [0.; 14];
+        row[12] = -1000.;
+        row[13] = f32::NEG_INFINITY;
+        assert_eq!(sample_categorical(&row, 0.99999994), 11);
     }
 
     #[test]

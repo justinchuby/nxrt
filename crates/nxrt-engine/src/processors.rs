@@ -1,5 +1,6 @@
 //! Request logit processor construction and token selection helpers.
 
+pub(crate) mod policy;
 use crate::FimConfig;
 use crate::config::{
     FinishReason, GenerateConstraint, GenerateOptions, SamplerSequence, SamplerStage,

@@ -4,6 +4,7 @@ use nxrt_ir::DataType;
 use nxrt_metadata::program::{resolve::*, *};
 use nxrt_session::{HostTensorAllocator, InferenceSession, IoMeta, Tensor};
 use std::sync::Arc;
+pub use crate::processors::policy::{TokenSelector,SelectionRequest};
 mod execute;
 mod projection;
 pub use projection::RetainedProjection;
