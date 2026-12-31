@@ -1,0 +1,236 @@
+//! Optional explicit tensor feedback, independent of any importer or session.
+use super::{check::error, *};
+use crate::{
+    BatchLayout, MetadataError, ShapeRecurrence, StateAliasing, StateKind, StatePortRole,
+    StateUpdate,
+};
+pub const CONTRACT: &str = "pkg.nxrt.tensor_feedback@1";
+
+/// Optional constraints on an explicit tensor pair.
+#[derive(Debug, Clone, Default, PartialEq, JsonSchema, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateHint {
+    /// State service group name (defaults to `"model_state"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Semantic kind (defaults to [`StateKind::Recurrent`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<StateKind>,
+    /// Aliasing contract (defaults to [`StateAliasing::Forbidden`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aliasing: Option<StateAliasing>,
+    /// Layout label (defaults to `"contiguous"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    /// Sequence axis when the state varies along a sequence dimension.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence_axis: Option<usize>,
+    /// Shape recurrence across steps (defaults to [`ShapeRecurrence::Invariant`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recurrence: Option<ShapeRecurrence>,
+    /// State update discipline (defaults to [`StateUpdate::Replace`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<StateUpdate>,
+    /// Optional split-attention role (`Key` / `Value` / `Combined` / ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<StatePortRole>,
+    /// Optional zero-based layer index for multi-layer state groups.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<usize>,
+    /// Optional explicit batch layout (defaults to `RequestAligned { axis: 0 }` for rank >= 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_layout: Option<BatchLayout>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    pub output: String,
+    pub graph_default: bool,
+    pub hints: StateHint,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Feedback {
+    pub bindings: Names<Binding>,
+}
+impl Feedback {
+    pub fn interface(&self, initial: &str, advance: &str) -> Result<Interface, MetadataError> {
+        Ok(Interface {
+            program: None,
+            programs: Some(
+                [
+                    ("initial".into(), initial.into()),
+                    ("advance".into(), advance.into()),
+                ]
+                .into(),
+            ),
+            inputs: None,
+            outputs: None,
+            contract: Some(CONTRACT.into()),
+            parameters: Some(
+                [(
+                    "bindings".into(),
+                    serde_json::to_value(&self.bindings).map_err(|e| error(e.to_string()))?,
+                )]
+                .into(),
+            ),
+            requirement: Requirement::Optional,
+        })
+    }
+
+    /// Check both roles and the direct call that supplies the default.
+    /// Graph resolution separately proves each omitted initializer.
+    pub fn decode(view: &Interface, programs: &Names<Program>) -> Result<Self, MetadataError> {
+        let roles = view
+            .programs
+            .as_ref()
+            .filter(|roles| {
+                roles.len() == 2 && roles.contains_key("initial") && roles.contains_key("advance")
+            })
+            .ok_or_else(|| error("bind exactly initial and advance roles for tensor feedback"))?;
+        if view.contract.as_deref() != Some(CONTRACT)
+            || view.inputs.is_some()
+            || view.outputs.is_some()
+            || view.program.is_some()
+        {
+            return Err(error(
+                "bind tensor feedback by its two program roles and explicit parameter bindings only",
+            ));
+        }
+        let get = |name: &str| {
+            programs
+                .get(&roles[name])
+                .ok_or_else(|| error(format!("declare the {name} program {}", roles[name])))
+        };
+        let first = get("initial")?;
+        let p = get("advance")?;
+        let value = serde_json::to_value(&view.parameters).map_err(|e| error(e.to_string()))?;
+        let feedback: Self = serde_json::from_value(value)
+            .map_err(|e| error(format!("parameters: supply tensor feedback bindings, {e}")))?;
+        if feedback.bindings.is_empty() {
+            return Err(error("supply at least one tensor feedback binding"));
+        }
+        if p.publication != Publication::CommitOnly
+            || p.body.iter().skip(1).any(|step| {
+                !matches!(
+                    step,
+                    Step::Emit(Emit {
+                        mode: Mode::Replace,
+                        ..
+                    })
+                )
+            })
+        {
+            return Err(error(
+                "tensor feedback requires one direct call followed by committed replacement outputs",
+            ));
+        }
+        let mut expected = p.clone();
+        let Some(Step::Invoke(call)) = expected.body.first_mut() else {
+            return Err(error("use a direct invocation for tensor feedback"));
+        };
+        let mut groups = Names::new();
+        let mut outputs = std::collections::BTreeSet::new();
+        for (input, binding) in &feedback.bindings {
+            let output = &binding.output;
+            let hint = &binding.hints;
+            if !outputs.insert(output) {
+                return Err(error(format!(
+                    "bindings.{input}: choose a unique successor instead of {output}"
+                )));
+            }
+            if !call
+                .inputs
+                .values()
+                .any(|operand| matches!(operand,Operand::Name(name) if name==input))
+            {
+                return Err(error(format!(
+                    "bindings.{input}: feed the declared input to the graph"
+                )));
+            }
+            if binding.graph_default {
+                if call.inputs.remove(input) != Some(Operand::Name(input.clone())) {
+                    return Err(error(format!(
+                        "bindings.{input}: bind the graph input directly to use its initializer"
+                    )));
+                }
+                expected.inputs.remove(input);
+            }
+            let group = hint.group.as_deref().unwrap_or("model_state");
+
+            let (Some(x), Some(y)) = (p.inputs.get(input), p.outputs.get(output)) else {
+                return Err(error(format!(
+                    "restore mutation {input} -> {output} on the final graph"
+                )));
+            };
+            let rank = x.shape.len();
+            let varying = match &hint.recurrence {
+                Some(
+                    ShapeRecurrence::Bounded { axis, .. } | ShapeRecurrence::Growing { axis, .. },
+                ) => Some(*axis),
+                _ => None,
+            };
+            if y.family != Family::Materialized
+                || y.optional
+                || y.protocol.is_some()
+                || x.default.is_some()
+            {
+                return Err(error(format!(
+                    "bindings.{input}: bind a required input and a materialized successor {output}"
+                )));
+            }
+            if x.dtype != y.dtype
+                || rank != y.shape.len()
+                || x.shape
+                    .iter()
+                    .zip(&y.shape)
+                    .enumerate()
+                    .any(|(i, (a, b))| Some(i) != varying && a != b)
+                || [
+                    varying,
+                    hint.sequence_axis,
+                    hint.batch_layout
+                        .as_ref()
+                        .and_then(BatchLayout::request_axis),
+                    hint.batch_layout
+                        .as_ref()
+                        .and_then(BatchLayout::packed_axis),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|axis| axis >= rank)
+            {
+                return Err(error(format!(
+                    "bindings.{input} must match dtype, invariant dimensions and axes for {output} at rank {rank}"
+                )));
+            }
+            if group.trim().is_empty() || hint.aliasing == Some(StateAliasing::Required) {
+                return Err(error(format!(
+                    "bindings.{input} needs a named group and must allow separate feedback storage"
+                )));
+            }
+            let policy = (
+                hint.kind.unwrap_or(StateKind::Recurrent),
+                hint.aliasing.unwrap_or_default(),
+                hint.layout.as_deref().unwrap_or("contiguous").to_owned(),
+                hint.sequence_axis,
+                hint.update.clone().unwrap_or(StateUpdate::Replace),
+            );
+            if groups
+                .insert(group.to_owned(), policy.clone())
+                .is_some_and(|old| old != policy)
+            {
+                return Err(error(format!(
+                    "bindings.{input} conflicts with group {group}, align group policies or separate the mutations"
+                )));
+            }
+        }
+        if &expected != first {
+            return Err(error(
+                "initial must equal advance with only the declared graph defaults omitted",
+            ));
+        }
+        Ok(feedback)
+    }
+}

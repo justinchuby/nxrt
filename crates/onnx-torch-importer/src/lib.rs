@@ -2,7 +2,7 @@
 //!
 //! Pure, safe Rust importer for PyTorch 2.15 PT2 archives (`.pt2`) directly into
 //! [`nxrt_ir::Graph`], [`nxrt_loader::WeightStore`], and optional
-//! [`nxrt_metadata::InferenceMetadata`], without depending on an execution
+//! [`nxrt_metadata::program::CheckedDocument`], without depending on an execution
 //! runtime, Python, or `libtorch`.
 //!
 //! ## Pipeline
@@ -48,7 +48,7 @@ use std::sync::Arc;
 use nxrt_ir::graph_rewrite::PassContext;
 use nxrt_ir::{Graph, TensorData, WeightRef};
 use nxrt_loader::{Model, ModelMetadata, WeightStore, write_model};
-use nxrt_metadata::InferenceMetadata;
+use nxrt_metadata::program::CheckedDocument;
 use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
 use nxrt_optimizer::{default_passes, run_passes, standard_fusion_passes};
 use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
@@ -71,12 +71,12 @@ pub use signature::{
 /// Controls when [`ImportedProgram::inference_metadata`] is synthesized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MetadataPolicy {
-    /// Emit `InferenceMetadata` automatically whenever the imported program has stateful I/O.
+    /// Emit `CheckedDocument` automatically whenever the imported program has stateful I/O.
     #[default]
     Auto,
-    /// Always emit `InferenceMetadata`, even for stateless models.
+    /// Always emit `CheckedDocument`, even for stateless models.
     Always,
-    /// Never emit `InferenceMetadata`.
+    /// Never emit `CheckedDocument`.
     Never,
 }
 
@@ -96,9 +96,9 @@ pub struct ImportOptions {
     /// so imported graphs and converted `.onnx` files emit fused opset-29 standard operators
     /// directly (default: `true`).
     pub fuse_standard_ops: bool,
-    /// When to synthesize [`InferenceMetadata`] (default: [`MetadataPolicy::Auto`]).
+    /// When to synthesize [`CheckedDocument`] (default: [`MetadataPolicy::Auto`]).
     pub metadata_policy: MetadataPolicy,
-    /// Optional ONNX artifact path recorded inside synthesized `InferenceMetadata`
+    /// Optional ONNX artifact path recorded inside synthesized `CheckedDocument`
     /// (defaults to `<model_name>.onnx`).
     pub artifact_name: Option<String>,
     /// Optional per-state metadata hints keyed by PyTorch FQN or state port name.
@@ -140,13 +140,36 @@ pub struct ImportedProgram {
     pub signature: ProgramSignature,
     /// Paired `(state_input, state_output)` ports for mutated buffers, parameters, and user inputs.
     pub stateful_io: Vec<StatePortPair>,
-    /// Synthesized, validated `InferenceMetadata` (populated for stateful models or `MetadataPolicy::Always`).
-    pub inference_metadata: Option<InferenceMetadata>,
+    /// Synthesized, validated `CheckedDocument` (populated for stateful models or `MetadataPolicy::Always`).
+    pub inference_metadata: Option<CheckedDocument>,
     /// Canonical pretty-printed JSON of `inference_metadata`, when present.
     pub metadata_json: Option<String>,
 }
 
 impl ImportedProgram {
+    /// Transfer the final graph and its original weight owner to the package writer.
+    pub fn into_product(
+        self,
+    ) -> Result<
+        nxrt_mobius::assembly::ModelArtifact<
+            WeightStore,
+            nxrt_metadata::program::resolve::ResolvedPackage,
+        >,
+    > {
+        let doc = self.inference_metadata.ok_or_else(|| {
+            ImportError::MetadataSynthesis(
+                "package needs a declaration, select MetadataPolicy::Always".into(),
+            )
+        })?;
+        ModelAssembly::new(
+            signature::sanitize_ident(&self.model_name),
+            ComponentArtifact::from_graph(self.graph),
+            self.weights,
+        )
+        .finish_program(doc)
+        .map_err(|e| ImportError::MetadataSynthesis(e.to_string()))
+    }
+
     /// Borrow this imported program as an [`nxrt_loader::Model`] ready for serialization.
     pub fn to_onnx_model(&self) -> Model<'_> {
         let mut meta = ModelMetadata {
@@ -169,7 +192,7 @@ impl ImportedProgram {
     pub fn write_onnx(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         let mut model = self.to_onnx_model();
-        if let Some(mut metadata) = self.inference_metadata.clone() {
+        if let Some(metadata) = &self.inference_metadata {
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -179,23 +202,10 @@ impl ImportedProgram {
                         path.display()
                     ))
                 })?;
-            let component = metadata
-                .pipeline
-                .as_mut()
-                .and_then(|p| p.workflow.components.values_mut().next());
-            let Some(nxrt_metadata::ComponentImplementation::Onnx { artifact }) =
-                component.map(|c| &mut c.implementation)
-            else {
-                return Err(ImportError::Encode(
-                    "expected the imported ONNX workflow component".into(),
-                ));
-            };
-            if artifact != name {
-                name.clone_into(artifact);
-                let json = serde_json::to_string_pretty(&metadata)
-                    .map_err(|e| ImportError::MetadataSynthesis(e.to_string()))?;
-                model.metadata.metadata_props = vec![("nxrt.inference_metadata".into(), json)];
-            }
+            let json = metadata
+                .single_graph_json(&signature::sanitize_ident(&self.model_name), name)
+                .map_err(|e| ImportError::Encode(e.to_string()))?;
+            model.metadata.metadata_props = vec![("nxrt.inference_metadata".into(), json)];
         }
         write_model(&model, path)
             .map_err(|err| ImportError::Encode(format!("write {}: {err}", path.display())))
@@ -232,7 +242,7 @@ pub fn list_pt2_models_bytes(bytes: &[u8]) -> Result<Vec<String>> {
     Ok(archive.model_names().to_vec())
 }
 
-/// Import a `.pt2` archive from disk into ONNX IR (and optional `InferenceMetadata`).
+/// Import a `.pt2` archive from disk into ONNX IR (and optional `CheckedDocument`).
 pub fn import_pt2(path: impl AsRef<Path>, options: &ImportOptions) -> Result<ImportedProgram> {
     let path_ref = path.as_ref();
     if options.zero_copy_mmap {
@@ -264,7 +274,7 @@ pub fn import_pt2(path: impl AsRef<Path>, options: &ImportOptions) -> Result<Imp
     import_from_archive(&mut archive, options, WeightStore::new(), false, None)
 }
 
-/// Import a `.pt2` archive from in-memory bytes into ONNX IR (and optional `InferenceMetadata`).
+/// Import a `.pt2` archive from in-memory bytes into ONNX IR (and optional `CheckedDocument`).
 pub fn import_pt2_bytes(bytes: &[u8], options: &ImportOptions) -> Result<ImportedProgram> {
     let mut archive = Pt2Archive::from_bytes(bytes)?;
     import_from_archive(&mut archive, options, WeightStore::new(), false, None)
@@ -343,11 +353,11 @@ fn import_from_archive<R: Read + Seek>(
     let mut sig = prepared.signature;
     sig.bind_final_graph(&graph)?;
 
-    // Stage 6: Synthesize InferenceMetadata when stateful or explicitly requested.
+    // Stage 6: Synthesize CheckedDocument when stateful or explicitly requested.
     let should_emit_metadata = match options.metadata_policy {
         MetadataPolicy::Always => true,
         MetadataPolicy::Never => false,
-        MetadataPolicy::Auto => metadata::has_stateful_io(&sig.state_pairs),
+        MetadataPolicy::Auto => !sig.state_pairs.is_empty(),
     };
 
     let declaration = if should_emit_metadata {
@@ -367,23 +377,32 @@ fn import_from_archive<R: Read + Seek>(
     };
     let assembly_error =
         |error: nxrt_mobius::MobiusError| ImportError::MetadataSynthesis(error.to_string());
-    let mut assembly = ModelAssembly::new(
+    let assembly = ModelAssembly::new(
         signature::sanitize_ident(&model_name),
         ComponentArtifact::from_graph(graph),
         Arc::new(prepared.weights),
     );
-    if let Some(declaration) = declaration {
-        assembly = assembly.metadata(declaration).map_err(assembly_error)?;
-    }
-    let (component, inference_metadata) = assembly
-        .finish()
-        .and_then(|model| model.into_single())
-        .map_err(assembly_error)?;
+    let (component, inference_metadata) = if let Some(doc) = declaration {
+        let (component, plan) = assembly
+            .finish_program(doc)
+            .and_then(|m| m.into_single())
+            .map_err(assembly_error)?;
+        (component, plan.map(|p| p.declaration().clone()))
+    } else {
+        (
+            assembly
+                .finish()
+                .and_then(|m| m.into_single())
+                .map_err(assembly_error)?
+                .0,
+            None,
+        )
+    };
     let (component, weights) = component.into_parts();
     let (graph, _) = component.into_parts();
     let metadata_json = inference_metadata
         .as_ref()
-        .map(serde_json::to_string_pretty)
+        .map(|doc| serde_json::to_string_pretty(doc.document()))
         .transpose()
         .map_err(|error| {
             ImportError::MetadataSynthesis(format!("serialize canonical workflow: {error}"))

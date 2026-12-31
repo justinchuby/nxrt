@@ -1,13 +1,13 @@
 # `onnx-torch-importer` Architecture
 
-**Authoritative for:** Pure-Rust ingestion of PyTorch 2.15 PT2 archives (`.pt2`) into ONNX IR, weights, and `InferenceMetadata`.
+**Authoritative for:** Pure-Rust ingestion of PyTorch 2.15 PT2 archives (`.pt2`) into ONNX IR, weights, and v3 inference programs.
 
 ## 1. Goals and Boundaries
 
 `crates/onnx-torch-importer` imports [PyTorch 2.15 PT2 Archive](https://docs.pytorch.org/docs/2.15/user_guide/torch_compiler/export/pt2_archive.html#export-pt2-archive) packages directly into native ONNX IR without Python or `libtorch` at runtime (`#![forbid(unsafe_code)]`).
 
 - **Library and CLI boundary:**
-  - The importer returns a `Graph`, its `WeightStore`, and optional `InferenceMetadata`. Its production dependencies include neither `nxrt-session` nor `clap`.
+  - The importer returns a `Graph`, its `WeightStore`, and an optional `nxrt_metadata::program::CheckedDocument`. Its production dependencies include neither `nxrt-session` nor `clap`.
   - The standalone `onnx-torch-importer` CLI (`inspect`, `convert`, `run`) is built from `nxrt-cli` with the `pt2` feature. Callers that execute an imported graph build their own session.
 - **Runtime opset 29 and ONNX IR 14 export:**
   - The importer builds runtime graphs at **`ai.onnx` opset 29** (`DEFAULT_IMPORT_OPSET_VERSION`), matching `nxrt-mobius`. New graphs have no ONNX IR header; ONNX export defaults to **IR 14** (`DEFAULT_IMPORT_IR_VERSION`).
@@ -71,9 +71,9 @@
   │      `LayerNormalization`, `Attention`, `Gelu`, and `Swish` into standard `ai.onnx` opset 17–29 ops
   │    • Post-fusion shape inference & final `Graph::validate()` check
   │
-  └─ Stage 6: Stateful I/O -> InferenceMetadata (src/metadata.rs)
-       • Preserves nonzero state initializer defaults losslessly (`Scalar` for uniform, `Elements` for nonuniform)
-       • Emits canonical `InferenceMetadata` validated via `parse_metadata_json`
+  └─ Stage 6: Optional v3 program assembly (src/metadata.rs)
+       • Keep initializer bytes on the final graph
+       • Resolve the program against the actual ports and weight owner
 ```
 
 ### PyTorch ZIP Compatibility Note
@@ -93,16 +93,24 @@ For each mutated buffer or mutated parameter `fqn`:
    - `nxrt_session` (`executor/initializer_defaults.rs`) automatically restores the immutable initial tensor when a caller omits `state_in_<fqn>` on **step 0**, and uses the caller's override (step `t`'s `state_out_<fqn>`) on **steps 1..N**.
 3. Callers can also read initial state tensors programmatically via `ImportedProgram::initial_state_tensors()`.
 
-## 4. Stateful I/O to `InferenceMetadata` Synthesis
+## 4. Stateful I/O and program assembly
 
-When `stateful_io` is non-empty (or `ImportOptions::metadata_policy == MetadataPolicy::Always`), `src/metadata.rs` synthesizes a canonical `nxrt_metadata::InferenceMetadata` document and validates it through `nxrt_metadata::parse_metadata_json`:
+`MetadataPolicy::Auto` emits a declaration for mutating graphs.
+`Always` also emits a direct `run` entry for a stateless graph.
+`Never` keeps the bare graph, all mutation ports and overridable initializers.
 
-- **Single component:** `pipeline.workflow.components.<model_name>` with `ComponentImplementation::Onnx { artifact }` and exact `ComponentPorts` (`TensorContract` dtype, fixed/symbolic dimensions, and `BatchLayout`).
-- **State cells (`workflow.state`):** Each `StatePortPair` becomes a `WorkflowStateCell` with:
-  - `class: Semantic`, `scope: Session`, `management: Runtime`, `release_boundary: Some(Session)`
-  - `session: Some(SessionLeaseContract { policy: Exclusive, .. })`
-  - `recurrence`: `ShapeRecurrence::Invariant` by default (or `Bounded`/`Growing` via `ImportOptions::state_hints`). Generated inference metadata uses [schema v2](../genai/AUTHORING_GUIDE.md#rebuilding-a-v1-document). The PyTorch archive has its own version.
-- **Serving state service (`workflow.serving.state_service.groups`):** Rank `>= 1` state cells bind a `TensorStateGroup` through its `binding` (default group `"model_state"`, `StateKind::Recurrent`, `StateAliasing::Forbidden`, `StateUpdate::Replace`) with `StatePortAlias { input: state_in_*, output: Some(state_out_*), access: ReadWrite }`. Callers can override group, kind, aliasing, layout, sequence axis, recurrence, role, and layer index via `ImportOptions::state_hints`.
+For mutations, call `advance` with all inputs. When the graph owns initial
+tensors, the default entry `initial` omits just those inputs. A mutated
+caller input without a graph default remains required on both entries.
+Feed committed successors back on the next step using the optional
+[tensor feedback contract](../../specs/contracts/TENSOR_STATE_BINDING.md).
+Both entries remain callable without a driver. State hints can use the
+source FQN or the final input name. Conflicting hints fail import.
+
+Use `write_onnx` for a loose graph. For a directory or archive, select
+`Always` and pass `into_product()?` to `nxrt_model_io::program::write`.
+The writer binds the destination by component identity. The declaration
+contains no copy of the initial tensor.
 
 ## 5. ATen Lowering Coverage
 

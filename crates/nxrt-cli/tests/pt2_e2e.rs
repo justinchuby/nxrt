@@ -216,17 +216,28 @@ fn unified_import_writes_readable_files_and_packages() {
             serde_json::from_slice(&std::fs::read(package.join("manifest.json")).unwrap()).unwrap();
         let executor =
             &manifest["components"]["model"]["variants"]["portable"]["executor_info"]["nxrt"];
-        let name = format!("model.{suffix}");
+        let name = format!("graph-0.{suffix}");
         assert_eq!(executor["model_file"], name);
         assert_eq!(executor["inference_metadata"], "inference_metadata.json");
-        nxrt_model_io::open_package_graph(
-            &package,
-            None,
-            &Default::default(),
-            &Default::default(),
-            None,
-        )
-        .unwrap();
+        let archive = format!("archive-{suffix}.nxrtpackage");
+        let result = import(&["--package", &archive, "--model-format", format]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        for source in [&package, &root.join(&archive), &root.join(&file)] {
+            let product = nxrt_model_io::program::open(
+                source,
+                "accumulator",
+                Default::default(),
+                &Default::default(),
+            )
+            .unwrap();
+            let doc = product.metadata().unwrap().declaration().document();
+            assert_eq!(doc.default.as_deref(), Some("initial"));
+            assert!(doc.programs["advance"].inputs.contains_key("state_in_acc"));
+        }
         let variant = package.join("portable");
         for (graph, sidecar) in [
             (root.join(&file), root.join("sidecar.json")),
@@ -235,12 +246,13 @@ fn unified_import_writes_readable_files_and_packages() {
             let mut session = nxrt_session::InferenceSession::load(&graph).unwrap();
             let json = std::fs::read_to_string(sidecar).unwrap();
             assert!(json.contains(graph.file_name().unwrap().to_str().unwrap()));
-            assert!(
+            assert_eq!(
                 session
                     .model_metadata()
                     .metadata_props
                     .iter()
-                    .any(|(k, v)| k == "nxrt.inference_metadata" && v == &json)
+                    .any(|(k, v)| k == "nxrt.inference_metadata" && v == &json),
+                graph == root.join(&file)
             );
             let x = nxrt_session::Tensor::from_f32(&[1], &[2.0]).unwrap();
             let outputs = session.run(&[("x", &x)]).unwrap();
