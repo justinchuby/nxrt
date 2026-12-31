@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 from onnx import helper as h, save
 
+from ablation_outputs import paired_timings, reference_args
+
 
 def cases():
     n = h.make_node
@@ -49,36 +51,75 @@ def check(args, root, rule, feeds, mid, output, nodes, init):
                          [value("y", output)], init, value_info=[value("z", mid)])
     model = root / f"{rule}-{nodes[-1].op_type}.onnx"
     # export-precision: synthetic convolution probes pin the selected spatial dtype
-    save(h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=10), model)
+    proto = h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=10)
+    save(proto, model)
     key = f"drift/{rule}"
-    cmd = [args.bench, "ablate", "--ep", "ml_drift", "--plugin", "--library", args.library,
-           "--model", model, "--fusion", key, "--exact", "--atol", "1e-5", "--rtol", "0"]
+    cmd = ["--model", model, "--fusion", key, "--exact", "--verify-reload",
+           "--atol", "1e-5", "--rtol", "0"]
     if args.runs:
         cmd.extend(["--runs", str(args.runs), "--warmup", "5"])
     else:
         cmd.append("--verify-only")
+    if args.baseline_library:
+        cmd.append("--output-digest")
+    arrays = {}
     for name, shape in feeds.items():
         data = root / name
-        ((np.arange(np.prod(shape)) % 19 - 9) / 16).astype("<f4").tofile(data)
+        arrays[name] = ((np.arange(np.prod(shape)) % 19 - 9) / 16).astype("<f4").reshape(shape)
+        arrays[name].tofile(data)
         cmd.extend(["--input", f"{name}={data}"])
+    # Run the public graph independently, before either plugin is loaded.
+    cmd.extend(reference_args(proto, arrays, root))
+    source = ["::" + node.op_type for node in nodes]
+    order = "ABBA" if args.baseline_library else "B"
+    trials = [measure(args, args.baseline_library if arm == "A" else args.library,
+                      cmd, key, source) for arm in order]
+    control, evidence = trials[0]
+    result = dict(model=model.name, rule=key, max_abs=control["max_abs"],
+                  reference_max_abs=control["reference_max_abs"], reloaded_outputs=1)
+    if args.baseline_library:
+        if any(trace != evidence for _, trace in trials[1:]):
+            raise RuntimeError(f"{model.name} changed plans, rule counts or numerical errors")
+        result.update(paired_timings((row for row, _ in trials), order, 1))
+    elif args.runs:
+        for metric in ("default_ms", "disabled_ms"):
+            result[metric] = control[metric]
+    print(json.dumps(result), flush=True)
+
+
+def measure(args, library, cmd, key, source):
     env = os.environ.copy()
     env.pop("NXRT_DRIFT_COMPILE_PARTITION", None)
-    active, control = map(json.loads, subprocess.check_output(cmd, env=env, text=True).splitlines())
-    plans = [[p for p in row["plan"] if p.startswith("partition ")] for row in (active, control)]
+    command = [args.bench, "ablate", "--ep", "ml_drift", "--plugin", "--library", library, *cmd]
+    run = subprocess.run(command, env=env, text=True, capture_output=True, check=False)
+    if run.returncode:
+        raise RuntimeError(f"{key}: {run.stderr} {run.stdout}")
+    active, control, replay = map(json.loads, run.stdout.splitlines())
+    rows = active, control, replay
+    stats = [row["stats"][key] for row in rows]
+    # These are physical choices. Both nodes survive, including on fresh reload.
     if (control["status"] != ("ok" if args.runs else "verified")
-            or len(plans[0]) != 1 or len(plans[1]) != 1 or plans[0] == plans[1]
-            or [(r["stats"][key]["changed"], r["stats"][key]["skipped"])
-                for r in (active, control)] != [(1, 0), (0, 1)]):
-        raise SystemExit(f"{model.name} failed compiler ablation: {active} {control}")
-    print(model.name, {k: control[k] for k in ("max_abs", "default_ms", "disabled_ms") if k in control})
+            or control["rules"] != [key] or control["observed_rules"] != [key]
+            or replay["status"] != "reloaded" or replay["outputs"] != 1
+            or replay["plan"] != active["plan"] or active["plan"] == control["plan"]
+            or any(row["plan"][:-1] != source or not row["plan"][-1].startswith("partition ")
+                   for row in rows)
+            or [(s["proposals"], s["changed"], s["skipped"]) for s in stats]
+            != [(1, 1, 0), (1, 0, 1), (1, 1, 0)]):
+        raise RuntimeError(f"{key} failed compiler ablation: {run.stdout}")
+    return control, (active["plan"], control["plan"], stats, control["max_abs"],
+                     control["reference_max_abs"])
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench", required=True)
     parser.add_argument("--library", required=True, help="Drift plugin built with fusion-ablation")
+    parser.add_argument("--baseline-library", help="compare plugin A to --library B in ABBA order")
     parser.add_argument("--runs", type=int, default=0, help="time each arm after verification")
     with tempfile.TemporaryDirectory() as tmp:
         options = parser.parse_args()
+        if options.baseline_library and options.runs <= 0:
+            parser.error("paired timings require positive --runs")
         for fixture in cases():
             check(options, Path(tmp), *fixture)

@@ -40,3 +40,17 @@ def paired_timings(trials, order, expected_count=None):
                 for arm in "AB")
         result[key] = {"samples": samples, "baseline": a, "candidate": b, "ratio": b / a}
     return result
+
+
+def reference_args(model, arrays, root):
+    """Evaluate an authored ONNX graph once, independently of any optimized arm."""
+    from onnx import numpy_helper
+    from onnx.reference import ReferenceEvaluator
+
+    args = []
+    outputs = ReferenceEvaluator(model).run(None, arrays)
+    for index, (port, array) in enumerate(zip(model.graph.output, outputs, strict=True)):
+        path = root / f"reference-{index}.pb"
+        path.write_bytes(numpy_helper.from_array(array, port.name).SerializeToString())
+        args.extend(["--reference-output", str(path)])
+    return args

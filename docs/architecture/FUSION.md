@@ -611,6 +611,41 @@ overlapped between arms. These controls verify placement and arithmetic
 on small images. They do not establish a speedup or measure a full
 image generation pipeline.
 
+### Independent numerical references (#6928)
+
+The [CPU](../../scripts/check_cpu_ablation.py) and [Drift spatial](../../scripts/check_drift_spatial_ablation.py)
+checks evaluate public ONNX graphs using ONNX ReferenceEvaluator on
+the same input arrays that go to the bench. The
+[helper](../../scripts/ablation_outputs.py) serializes each reference
+as a named TensorProto with inline raw bytes. Supply one
+`--reference-output file.pb` per output in graph order. The
+[bench](../../crates/nxrt-bench/src/bin/ablate/inputs.rs) checks the
+name, dtype, dimensions and byte length. Each path must agree with the
+reference and with its counterpart before warm samples start.
+`reference_max_abs` reports the two independent errors. Private source
+operators need their own oracle and have no such field here.
+
+Using the commands above with ONNX 1.24.0, a debug bench based on
+9733b3f81 and virtual Metal, nine standard CPU cases with 12 outputs
+had maximum absolute error 9.54e-7. Seven CPU cases with custom source
+operators retained their differential and reload checks. The CPU
+verification command also rejects incomplete or reordered references,
+conflicting encodings and a wrong second output.
+
+For Drift the three convolution cases matched exactly. GroupNormalization
+followed by Swish differed by at most 1.64e-7 in each arm. The four
+public node pairs survive in both plans. Each physical selection commits
+once in a single partition, skips once in the disabled control, and
+commits once again after serialization and fresh compilation. Replay
+checks the original plan and output bytes. This exercises recompilation
+of a public graph. It does not establish private-call reload or reuse of
+a compiled device artifact.
+
+Append `--baseline-library "$A/libnxrt_ep_drift.dylib"` to the spatial
+command to compare two plugins with a fixed bench. The two plugin builds
+used for the combined provider checks passed all four ABBA comparisons
+under tq with `--runs 1`. This short run tests eligibility only.
+
 ### Comparing outputs across builds (#6928)
 
 Two builds can both report zero error against their own disabled paths

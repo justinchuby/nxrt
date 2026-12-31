@@ -121,3 +121,96 @@ impl Args {
         Ok((max, ok))
     }
 }
+
+impl Args {
+    /// Only accept complete, ordered, inline ONNX references. Use the live
+    /// output geometry before allocating so a file cannot dictate its shape.
+    pub(super) fn references(
+        &self,
+        session: &InferenceSession,
+        actual: &[Tensor],
+    ) -> Result<Option<Vec<Tensor>>> {
+        use nxrt_loader::proto::onnx::TensorProto;
+        use prost::Message;
+        if self.reference_output.is_empty() {
+            return Ok(None);
+        }
+        ensure!(
+            self.reference_output.len() == actual.len() && session.outputs().len() == actual.len(),
+            "provide one --reference-output TensorProto per model output in order, expected {}, got {}",
+            actual.len(),
+            self.reference_output.len()
+        );
+        let mut tensors = Vec::with_capacity(actual.len());
+        for ((path, meta), live) in self
+            .reference_output
+            .iter()
+            .zip(session.outputs())
+            .zip(actual)
+        {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("reading reference {}", path.display()))?;
+            let file = TensorProto::decode(bytes.as_slice())
+                .with_context(|| format!("decoding reference {}", path.display()))?;
+            ensure!(
+                file.name == meta.name
+                    && file.data_type == live.dtype.to_onnx()
+                    && file
+                        .dims
+                        .iter()
+                        .copied()
+                        .eq(live.shape.iter().map(|&n| n as i64))
+                    && file.data_location == 0
+                    && file.external_data.is_empty()
+                    && file.segment.is_none()
+                    && file.float_data.is_empty()
+                    && file.double_data.is_empty()
+                    && file.int32_data.is_empty()
+                    && file.int64_data.is_empty()
+                    && file.uint64_data.is_empty()
+                    && file.string_data.is_empty()
+                    && file.raw_data.len() == live.try_as_host_bytes()?.len(),
+                "reference {} must contain inline raw_data for output {:?} with dtype {:?} and shape {:?}",
+                path.display(),
+                meta.name,
+                live.dtype,
+                live.shape
+            );
+            tensors.push(Tensor::from_raw(
+                live.dtype,
+                live.shape.clone(),
+                &file.raw_data,
+            )?);
+        }
+        Ok(Some(tensors))
+    }
+
+    pub(super) fn compare_reference(
+        &self,
+        reference: Option<&[Tensor]>,
+        actual: &[Tensor],
+        arm: &str,
+    ) -> Result<Option<f64>> {
+        let Some(reference) = reference else {
+            return Ok(None);
+        };
+        ensure!(
+            reference.len() == actual.len(),
+            "{arm} output count differs from --reference-output"
+        );
+        let mut max = 0.0_f64;
+        for (index, (expected, output)) in reference.iter().zip(actual).enumerate() {
+            let path = self.reference_output[index].display();
+            let (error, ok) = self
+                .compare(std::slice::from_ref(expected), std::slice::from_ref(output))
+                .with_context(|| format!("checking {arm} output {index} against {path}"))?;
+            ensure!(
+                ok,
+                "{arm} differs from --reference-output {path} at output {index} ({:?}), max absolute float error {error}, check inputs and tolerances",
+                expected.dtype
+            );
+            max = max.max(error);
+        }
+        Ok(Some(max))
+    }
+}

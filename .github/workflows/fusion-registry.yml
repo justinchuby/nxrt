@@ -15,6 +15,7 @@ on:
       - 'crates/onnx-gguf-importer/tests/fixtures/*_f32.gguf'
       - 'crates/onnx-gguf-importer/tests/fixtures/*_f32_golden.json'
       - 'scripts/check_drift_ablation.py'
+      - 'scripts/check_drift_spatial_ablation.py'
       - 'scripts/check_mlx_ablation.py'
       - 'scripts/test_step.sh'
       - 'crates/nxrt-ep-mlx/tests/**'

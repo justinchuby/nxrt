@@ -68,3 +68,9 @@ For paired build comparisons, qualify enabled and disabled outputs
 independently across every trial. Compare ordered dtype, shape and byte
 digests outside the timed region. Equal within-build errors alone can
 hide a change shared by both arms. Withhold ratios if evidence is missing.
+
+For independently executable standard graphs, qualify both enabled
+and disabled outputs against the authored model before timing. Supply
+all named TensorProto references in output order. Keep the evaluator
+outside the benchmark process and distinguish public graph recompilation
+from direct reload of private calls.

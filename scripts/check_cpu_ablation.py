@@ -7,11 +7,11 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from ablation_outputs import paired_timings
+from ablation_outputs import paired_timings, reference_args
 
 import numpy as np
 from onnx import helper as h
-from onnx import numpy_helper, save
+from onnx import TensorProto, numpy_helper, save
 
 DOMAIN = "pkg.nxrt._private"
 MATMUL = "BlockQuantizedMatMul"
@@ -266,25 +266,27 @@ def case(kind, root):
     )
     model = root / f"{kind}.onnx"
     # export-precision: synthetic operator probes require the original operand dtypes
-    save(
-        h.make_model(
-            graph,
-            opset_imports=[h.make_opsetid("", 29), h.make_opsetid(DOMAIN, 1)],
-            ir_version=10,
-        ),
-        model,
+    proto = h.make_model(
+        graph,
+        opset_imports=[h.make_opsetid("", 29), h.make_opsetid(DOMAIN, 1)],
+        ir_version=10,
     )
+    save(proto, model)
     args = ["--model", str(model)]
+    arrays = {}
     for name, dims in feeds.items():
         path = root / name
         if name == "idx":
-            np.array([2, 1, 5], dtype="<i8").tofile(path)
+            arrays[name] = np.array([2, 1, 5], dtype="<i8")
         elif name == "cu":
-            np.array([0, 2, 4], dtype="<i4").tofile(path)
+            arrays[name] = np.array([0, 2, 4], dtype="<i4")
         else:
             dtype = {10: "<f2", 11: "<f8"}.get(types.get(name), "<f4")
-            rng.uniform(-1, 1, dims).astype(dtype).tofile(path)
+            arrays[name] = rng.uniform(-1, 1, dims).astype(dtype)
+        arrays[name].tofile(path)
         args.extend(["--input", f"{name}={path}"])
+    if all(not node.domain for node in nodes):
+        args.extend(reference_args(proto, arrays, root))
     return args
 
 
@@ -362,6 +364,8 @@ def check(args, root, kind):
     plan, disabled, outputs, _, _, error, profile = evidence
     row = dict(rule=rule_key(kind), profile=profile, plan=plan, control=disabled,
                reloaded_outputs=outputs, max_abs=error)
+    if "--reference-output" in inputs:
+        row["reference_max_abs"] = control["reference_max_abs"]
     if args.baseline_bench:
         if any(trace != evidence for _, trace in trials[1:]):
             raise RuntimeError("build profile, plan, rule counts, output count or maximum error changed")
@@ -370,6 +374,33 @@ def check(args, root, kind):
         for key in ("default_startup", "disabled_startup", "default_ms", "disabled_ms"):
             row[key] = control[key]
     print(json.dumps(row), flush=True)
+
+
+def reject_bad_references(bench, root):
+    # Both outputs have the same shape. Names must catch swaps even before
+    # arithmetic, and a bad second output must prevent timing either arm.
+    kind = "ResidualNormalization"
+    args = case(kind, root)
+    cmd = [bench, "ablate", "--ep", "cpu", "--fusion", rule_key(kind),
+           "--exact", "--runs", "1", *args[:-4]]
+    first, second = args[-3], args[-1]
+
+    def reject(paths, expected):
+        flags = [arg for path in paths for arg in ("--reference-output", path)]
+        run = subprocess.run(cmd + flags, capture_output=True, text=True)
+        if run.returncode == 0 or expected not in run.stderr or '"default_ms"' in run.stdout:
+            raise SystemExit(f"invalid reference was not rejected as expected: {run.stderr} {run.stdout}")
+
+    reject([first], "one --reference-output")
+    reject([second, first], "inline raw_data")
+    wrong = TensorProto.FromString(Path(second).read_bytes())
+    wrong.float_data.append(0.)
+    Path(second).write_bytes(wrong.SerializeToString())
+    reject([first, second], "inline raw_data")
+    wrong.ClearField("float_data")
+    wrong.raw_data = bytes(len(wrong.raw_data))
+    Path(second).write_bytes(wrong.SerializeToString())
+    reject([first, second], "enabled path differs from --reference-output")
 
 
 if __name__ == "__main__":
@@ -392,6 +423,8 @@ if __name__ == "__main__":
     if registered != cases:
         raise SystemExit(f"CPU private fixture mismatch {sorted(registered ^ cases)}")
     with tempfile.TemporaryDirectory() as directory:
+        if not options.runs:
+            reject_bad_references(options.bench, Path(directory))
         failures = []
         for rule in (*PACKED, *OTHER):
             try:
