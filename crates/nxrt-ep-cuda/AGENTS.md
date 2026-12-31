@@ -63,10 +63,18 @@ layout and live bindings during graph selection. Keep ORT plugin checkpoints
 separate. A tagged standard or contrib node whose arithmetic differs from
 its public schema must stay runtime-only until it has its own wire operator.
 
+Declare each native arithmetic signature once in optimizer/private.rs.
+Bind the typed variant to its factory in kernels/mod.rs. Match the exact
+wire revision and test registry lookup from a reloaded source fixture.
+Keep the public ORT registry free of these private factories.
+
 Use SiluMul and GateUpQ4 for native SwiGLU. Preserve round_sigmoid across
 both rewrites. Keep gamma at slot 5 and the paired zero points at 6 and 7.
 Check layout and immutable backing before selection. Test dynamic sizing,
 ordinary and narrow rounding, exact disable and downstream RMS folding.
+An ORT Mul can select SwiGLU only through its transient artifact. Keep
+each activation stage on a single immutable selection snapshot. Rebuild
+the snapshot between stages and test downstream behavior on exact disable.
 
 Use the shared storage-attention and NBits bias selectors. Keep physical
 extent, capture safety, group-index and dtype restrictions inside CUDA

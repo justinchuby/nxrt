@@ -5,23 +5,60 @@ use crate::kernels::{half_weight_matmul, normalization::FP32_RESIDUAL_RMS_OP};
 use nxrt_ep_api::registry::{KernelSpec, select_typed_node};
 use nxrt_ir::Shape;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StandaloneCudaRewrite {
-    RoundedRsqrt,
-    RoundedL2,
-    NarrowSilu,
-    SiluMul,
-    GateUpQ4,
-    Projection,
-    GatedLinear,
-    HalfWeight,
-    MatMulBias,
-    GemmRelu,
-    NarrowRms,
-    SkipRms,
-    ResidualRms,
-    BiasGelu,
-    FastGelu,
+// Each row declares the wire name, required input prefix, serialized
+// slot range (including holes), output count and workspace policy. The
+// decoder and exact registry share this list. Factory binding is exhaustive.
+macro_rules! arithmetic_calls {
+    ($($op:ident, $name:expr, $prefix:literal, $min:literal ..= $max:literal, $outputs:literal, $workspace:ident;)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum StandaloneCudaRewrite { $($op,)* }
+
+        impl StandaloneCudaRewrite {
+            pub(crate) fn register(
+                reg: &mut nxrt_ep_api::OpRegistry,
+                mut factory: impl FnMut(Self) -> Box<dyn nxrt_ep_api::KernelFactory>,
+            ) {
+                use nxrt_ep_api::registry::{CallSignature, Exposure};
+                $(reg.register_exact(
+                    nxrt_ep_api::OpKey::new($name, CUDA_DOMAIN, 1),
+                    CallSignature::new($prefix..=$max, $outputs..=$outputs)
+                        .min_input_slots($min)
+                        .checked(Self::matches),
+                    Exposure::Native,
+                    nxrt_ep_api::WorkspacePlanning::$workspace,
+                    factory(Self::$op),
+                );)*
+            }
+
+            fn signature(n: &Node) -> Option<Self> {
+                match n.op_type.as_str() {
+                    $(name if name == $name
+                        && ($min..=$max).contains(&n.inputs().len())
+                        && n.inputs()[..$prefix].iter().all(Option::is_some)
+                        && n.outputs().len() == $outputs => Some(Self::$op),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+arithmetic_calls! {
+    RoundedRsqrt, RSQRT_OP, 1, 1..=1, 1, None;
+    RoundedL2, L2_OP, 1, 1..=1, 1, None;
+    NarrowSilu, DECOMPOSED_SILU_OP, 1, 1..=1, 1, None;
+    SiluMul, SILU_MUL_OP, 2, 2..=2, 1, None;
+    GateUpQ4, GATE_UP_OP, 5, 5..=8, 1, Metadata;
+    Projection, projection::OP, 3, 6..=7, 1, Metadata;
+    GatedLinear, gates::OP, 3, 6..=8, 2, Metadata;
+    HalfWeight, half_weight_matmul::OP, 2, 2..=2, 1, Metadata;
+    MatMulBias, "FusedMatMulBias", 3, 3..=3, 1, Metadata;
+    GemmRelu, "FusedGemm", 3, 3..=3, 1, Metadata;
+    NarrowRms, "SimplifiedLayerNormalization", 2, 2..=2, 1, None;
+    SkipRms, "SkipSimplifiedLayerNormalization", 3, 3..=3, 4, Metadata;
+    ResidualRms, FP32_RESIDUAL_RMS_OP, 3, 3..=3, 2, None;
+    BiasGelu, "BiasGelu", 2, 2..=2, 1, None;
+    FastGelu, "FastGelu", 2, 2..=2, 1, None;
 }
 
 // Input metadata may omit the reserved gamma hole. The final two
@@ -134,31 +171,9 @@ impl StandaloneCudaRewrite {
         {
             return None;
         }
-        let (op, inputs, outputs) = match n.op_type.as_str() {
-            RSQRT_OP => (Self::RoundedRsqrt, 1, 1),
-            L2_OP => (Self::RoundedL2, 1, 1),
-            SILU_MUL_OP => (Self::SiluMul, 2, 1),
-            gates::OP => (Self::GatedLinear, n.inputs().len(), 2),
-            projection::OP => (Self::Projection, n.inputs().len(), 1),
-            GATE_UP_OP => (Self::GateUpQ4, n.inputs().len(), 1),
-            DECOMPOSED_SILU_OP => (Self::NarrowSilu, 1, 1),
-            half_weight_matmul::OP => (Self::HalfWeight, 2, 1),
-            "FusedMatMulBias" => (Self::MatMulBias, 3, 1),
-            "FusedGemm" => (Self::GemmRelu, 3, 1),
-            "SimplifiedLayerNormalization" => (Self::NarrowRms, 2, 1),
-            "SkipSimplifiedLayerNormalization" => (Self::SkipRms, 3, 4),
-            FP32_RESIDUAL_RMS_OP => (Self::ResidualRms, 3, 2),
-            "BiasGelu" => (Self::BiasGelu, 2, 1),
-            "FastGelu" => (Self::FastGelu, 2, 1),
-            _ => return None,
-        };
-        if n.inputs().len() != inputs
-            || n.outputs().len() != outputs
-            || n.inputs().iter().enumerate().any(|(i, v)| {
-                v.is_none()
-                    && !matches!(op, Self::Projection | Self::GatedLinear)
-                    && !(op == Self::GateUpQ4 && inputs == 8 && i == 5)
-            })
+        let op = Self::signature(n)?;
+        let inputs = n.inputs().len();
+        if (op == Self::GateUpQ4 && inputs == 8 && n.inputs()[6..].contains(&None))
             || n.outputs().contains(&None)
             || n.outputs()
                 .iter()
@@ -201,6 +216,9 @@ impl StandaloneCudaRewrite {
             }
             gate_shape(n)?;
             let gamma = n.inputs().get(5).is_some_and(Option::is_some);
+            if inputs == 6 && !gamma {
+                return None;
+            }
             if gamma {
                 Self::epsilon(n)?;
             }

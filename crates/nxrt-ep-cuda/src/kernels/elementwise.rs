@@ -29,11 +29,11 @@ use nxrt_ep_api::{
     TensorMetadata, TensorMut, TensorView,
 };
 use nxrt_ir::standard_math::Math;
-use nxrt_ir::{Attribute, DataType, Graph, Node, Shape};
+use nxrt_ir::{DataType, Graph, Node, Shape};
 
 use crate::device_metadata::{DeviceMetadataCache, WarmMetadata, publish_metadata_candidate};
 use crate::error::{driver_err, not_implemented};
-use crate::optimizer::{OrtDecomposedSilu, SILU_MUL_FUSION_ATTR, StandaloneCudaRewrite};
+use crate::optimizer::{OrtDecomposedSilu, StandaloneCudaRewrite};
 use crate::runtime::{CudaRuntime, cuptr};
 
 /// Threads per block for the 1-D pointwise grids (a full warp-multiple block).
@@ -848,14 +848,13 @@ pub struct BinaryFactory {
 
 impl KernelFactory for BinaryFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        StandaloneCudaRewrite::validate(node)?;
         if self.op == BinaryOp::Mul
-            && ((node.domain() == crate::CUDA_DOMAIN
-                && node.op_type == crate::optimizer::SILU_MUL_OP)
-                || node.attr(SILU_MUL_FUSION_ATTR).and_then(Attribute::as_int) == Some(1))
+            && let Some(decomposed) = crate::optimizer::silu_mul(node)
         {
             return Ok(Box::new(SiluMulKernel {
                 runtime: self.runtime.clone(),
-                decomposed: crate::optimizer::round_sigmoid(node),
+                decomposed,
                 last_capture_safe_signature: Mutex::new(None),
                 capture_seq_independent: false,
             }));
@@ -1349,7 +1348,7 @@ mod tests {
     use super::*;
     use half::{bf16, f16};
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
-    use nxrt_ir::DeviceId;
+    use nxrt_ir::{Attribute, DeviceId};
 
     #[test]
     fn lowered_unary_work_separates_storage_and_arithmetic() {
@@ -1488,10 +1487,9 @@ mod tests {
     fn decomposed_silu_ort_dispatch_requires_the_internal_artifact() {
         let mut contrib =
             Node::new(nxrt_ir::NodeId(0), "Silu", vec![], vec![]).with_domain("com.microsoft");
-        contrib.attributes.insert(
-            crate::optimizer::DECOMPOSED_SILU_ATTR.into(),
-            Attribute::Int(1),
-        );
+        contrib
+            .attributes
+            .insert("_cuda_decomposed_silu".into(), Attribute::Int(1));
         assert_eq!(UnaryOp::Silu.for_node(&contrib), UnaryOp::Silu);
         contrib.attributes.clear();
         contrib.set_runtime_artifact(Arc::new(OrtDecomposedSilu));

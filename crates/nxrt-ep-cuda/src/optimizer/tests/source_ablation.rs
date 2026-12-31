@@ -67,7 +67,13 @@ fn ops(g: &Graph) -> Vec<(String, String)> {
     result
 }
 
-fn check(rule: Fusion, source: Graph, native: usize) {
+fn check(
+    registry: &nxrt_ep_api::OpRegistry,
+    rule: Fusion,
+    source: Graph,
+    native: usize,
+) -> BTreeSet<String> {
+    let mut replayed = BTreeSet::new();
     let name = rule.key().1;
     let before = ops(&source);
     for requested_off in [false, true] {
@@ -131,17 +137,32 @@ fn check(rule: Fusion, source: Graph, native: usize) {
                 assert_eq!(a.shape(), b.shape(), "{name} shape");
             }
         }
-        let selected = fresh
-            .nodes()
-            .values()
-            .filter(|n| StandaloneCudaRewrite::selected(&fresh, n))
-            .count();
+        let mut selected = 0;
+        for node in fresh.nodes().values().filter(|n| n.domain() == CUDA_DOMAIN) {
+            assert!(
+                StandaloneCudaRewrite::selected(&fresh, node),
+                "{name} failed typed selection for {}",
+                node.op_type
+            );
+            assert!(
+                registry.lookup_node(node, 1).is_some(),
+                "{name} missing registry entry for {}",
+                node.op_type
+            );
+            assert!(registry.lookup_node(node, 2).is_none());
+            let mut wrong = node.clone();
+            wrong.set_input(0, None);
+            assert!(registry.lookup_node(&wrong, 1).is_none());
+            replayed.insert(node.op_type.clone());
+            selected += 1;
+        }
         assert_eq!(
             selected,
             if enabled { native } else { 0 },
             "{name} native selections"
         );
     }
+    replayed
 }
 
 #[test]
@@ -162,6 +183,24 @@ fn cuda_graph_passes_respect_policy_and_reload() {
     ] {
         env.unset(name);
     }
+    struct HostProbe;
+    impl nxrt_ep_api::KernelFactory for HostProbe {
+        fn create(
+            &self,
+            _: &Node,
+            _: &[Vec<usize>],
+        ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
+            unreachable!("host registry probes must never construct CUDA kernels")
+        }
+    }
+    let mut registry = nxrt_ep_api::OpRegistry::new();
+    StandaloneCudaRewrite::register(&mut registry, |_| Box::new(HostProbe));
+    let mut replayed = check(
+        &registry,
+        Rules::CudaDropNormalizationCasts,
+        cast_wrapped_rms_norm_graph_bf16(128).0,
+        1,
+    );
     let mut covered = BTreeSet::new();
     let mut probe = |rule: Fusion, source: Graph, native| {
         assert!(covered.insert(rule.clone()));
@@ -175,9 +214,9 @@ fn cuda_graph_passes_respect_policy_and_reload() {
         {
             let mut private = source.clone();
             private_projections(&mut private, 1);
-            check(rule.clone(), private, native);
+            replayed.extend(check(&registry, rule.clone(), private, native));
         }
-        check(rule, source, native);
+        replayed.extend(check(&registry, rule, source, native));
     };
     use super::super::half_weight_matmul_tests::{graph_with, matmul_of_transposed_cast};
     probe(
@@ -223,12 +262,6 @@ fn cuda_graph_passes_respect_policy_and_reload() {
         gated_delta_la_graph(4, true),
         1,
     );
-    // Additional input form for the same cleanup registration.
-    check(
-        Rules::CudaDropNormalizationCasts,
-        cast_wrapped_rms_norm_graph_bf16(128).0,
-        1,
-    );
     probe(
         Rules::CudaDropNormalizationCasts,
         cast_wrapped_skip_norm_graph(128).0,
@@ -272,6 +305,14 @@ fn cuda_graph_passes_respect_policy_and_reload() {
     probe(Rules::CudaGgufPackedArithmetic, packed, 0);
     // Fixed-pair attention uses closed replacements, tested separately
     // by recorded_profiles_select_from_wire_and_recheck_ports.
+    let inventory = registry
+        .keys()
+        .map(|k| k.op_type.clone())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        inventory, replayed,
+        "every typed arithmetic call needs a source and replay fixture"
+    );
     let registered = Rules::RULES
         .iter()
         .filter(|r| r.key().0 == "cuda" && **r != Rules::CudaFixedPairRecordedAttention)
@@ -279,4 +320,45 @@ fn cuda_graph_passes_respect_policy_and_reload() {
         .collect::<BTreeSet<_>>();
     assert_eq!(covered, registered);
     assert_eq!(covered.iter().filter(|r| r.optional()).count(), 15);
+}
+
+#[test]
+fn disabling_each_stage_stops_the_decomposed_gate_chain_at_its_input() {
+    for (off, expected) in [
+        (Rules::CudaSiluFusion, "Mul"),
+        (Rules::CudaSwiGluFusion, "Mul"),
+        (Rules::CudaGateUpSwiGluFusion, SILU_MUL_OP),
+    ] {
+        let mut g = decomposed_gate_up_graph();
+        let policy = Ablation::default()
+            .observed()
+            .with_registry(Rules::RULES)
+            .without_exact([off.clone()]);
+        let mut passes = cuda_optimization_passes(None, CudaRewriteTarget::Standalone);
+        policy.register(&mut passes);
+        for p in passes {
+            p.run(&mut g, &PassContext::new()).unwrap()
+        }
+        let counts = policy.snapshot();
+        assert_eq!(counts[&off].skipped, 1);
+        assert_eq!(counts[&Rules::CudaGateUpSwiGluFusion].changed, 0);
+        let g = reload(g);
+        let result = node_producing(&g, g.outputs()[0]);
+        assert_eq!(result.op_type, expected, "{off:?}");
+        assert_eq!(
+            g.nodes()
+                .values()
+                .filter(|n| n.op_type == "MatMulNBits")
+                .count(),
+            2
+        );
+        let expected_gate = if off == Rules::CudaSiluFusion {
+            "Sigmoid"
+        } else if off == Rules::CudaSwiGluFusion {
+            DECOMPOSED_SILU_OP
+        } else {
+            SILU_MUL_OP
+        };
+        assert!(g.nodes().values().any(|n| n.op_type == expected_gate));
+    }
 }

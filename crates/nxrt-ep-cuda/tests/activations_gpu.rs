@@ -329,17 +329,29 @@ fn private_decomposed_silu_dispatch_matches_unfused_narrow_kernels() {
         let mut activated = x.clone();
         activated.bytes.clone_from(&private[0]);
         let unfused = run_cuda(&ep, "Mul", "", 22, &[activated, up.clone()], &output, &[]);
-        let fused = run_cuda(
+        let operands = [x, up];
+        let plain = run_cuda(&ep, "Mul", "", 22, &operands, &output, &[]);
+        let tagged = run_cuda(
             &ep,
             "Mul",
             "",
             22,
-            &[x, up],
+            &operands,
             &output,
             &[
                 ("_cuda_silu_mul", Attribute::Int(1)),
                 ("_cuda_decomposed_silu", Attribute::Int(1)),
             ],
+        );
+        assert_eq!(tagged, plain);
+        let fused = run_cuda(
+            &ep,
+            "SiluMul",
+            "pkg.nxrt._private.cuda",
+            1,
+            &operands,
+            &output,
+            &[("round_sigmoid", Attribute::Int(1))],
         );
         assert_eq!(
             fused, unfused,
