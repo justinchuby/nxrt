@@ -54,6 +54,10 @@ interfaces:
 ```
 
 Use a single direct invocation with committed replacement outputs.
+Publish each feedback successor exactly once from a distinct result of
+that invocation. Returning an input unchanged through an emit or publishing
+one graph result under two feedback names cannot establish independent
+successors.
 The two programs must agree except for the listed defaulted inputs and
 their feeds. The graph owner must prove each omitted initializer. Without
 defaults the roles may reference the same entry. The caller supplies all
@@ -63,8 +67,9 @@ values intact. A missing driver leaves the ordinary programs usable.
 
 The [typed parameters](../../crates/nxrt-metadata/src/program/feedback.rs)
 reject unknown fields. Check dtype, rank, invariant axes and group policy
-before use. Hints can constrain group, kind, aliasing, layout, sequence
-axis, recurrence, update, role, layer and batch layout. Reject an unsupported
+before use. Hints can constrain group, aliasing, layout, sequence axis, recurrence,
+update and batch layout. Bind feedback by public ports. Algorithm kind,
+attention role and layer number have no place in the v3 binding. Reject an unsupported
 constraint before advertising the driver. This revision requires a legal
 separate-storage path. Hints alone never prove alias safety, graph write
 semantics or a recovery strategy.

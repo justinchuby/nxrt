@@ -1,9 +1,6 @@
 //! Optional explicit tensor feedback, independent of any importer or session.
 use super::{check::error, *};
-use crate::{
-    BatchLayout, MetadataError, ShapeRecurrence, StateAliasing, StateKind, StatePortRole,
-    StateUpdate,
-};
+use crate::{BatchLayout, MetadataError, ShapeRecurrence, StateAliasing, StateUpdate};
 pub const CONTRACT: &str = "pkg.nxrt.tensor_feedback@1";
 
 /// Optional constraints on an explicit tensor pair.
@@ -13,9 +10,6 @@ pub struct StateHint {
     /// State service group name (defaults to `"model_state"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// Semantic kind (defaults to [`StateKind::Recurrent`]).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<StateKind>,
     /// Aliasing contract (defaults to [`StateAliasing::Forbidden`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aliasing: Option<StateAliasing>,
@@ -31,12 +25,6 @@ pub struct StateHint {
     /// State update discipline (defaults to [`StateUpdate::Replace`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<StateUpdate>,
-    /// Optional split-attention role (`Key` / `Value` / `Combined` / ...).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<StatePortRole>,
-    /// Optional zero-based layer index for multi-layer state groups.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub layer: Option<usize>,
     /// Optional explicit batch layout (defaults to `RequestAligned { axis: 0 }` for rank >= 1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_layout: Option<BatchLayout>,
@@ -130,12 +118,36 @@ impl Feedback {
         let Some(Step::Invoke(call)) = expected.body.first_mut() else {
             return Err(error("use a direct invocation for tensor feedback"));
         };
+        // Only a graph result can advance a feedback binding. Matching dtype
+        // and shape alone would also accept re-emitting the previous input.
+        let results = call
+            .outputs
+            .values()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut sources = std::collections::BTreeMap::new();
+        for step in &p.body[1..] {
+            if let Step::Emit(emit) = step {
+                let result = match &emit.value {
+                    Some(Operand::Name(value)) if results.contains(value) => Some(value),
+                    _ => None,
+                };
+                sources
+                    .entry(&emit.output)
+                    .and_modify(|source| *source = None)
+                    .or_insert(result);
+            }
+        }
         let mut groups = Names::new();
         let mut outputs = std::collections::BTreeSet::new();
         for (input, binding) in &feedback.bindings {
             let output = &binding.output;
             let hint = &binding.hints;
-            if !outputs.insert(output) {
+            let Some(Some(source)) = sources.get(output) else {
+                return Err(error(format!(
+                    "bindings.{input}: publish {output} exactly once from a graph result"
+                )));
+            };
+            if !outputs.insert(source) {
                 return Err(error(format!(
                     "bindings.{input}: choose a unique successor instead of {output}"
                 )));
@@ -211,7 +223,6 @@ impl Feedback {
                 )));
             }
             let policy = (
-                hint.kind.unwrap_or(StateKind::Recurrent),
                 hint.aliasing.unwrap_or_default(),
                 hint.layout.as_deref().unwrap_or("contiguous").to_owned(),
                 hint.sequence_axis,
