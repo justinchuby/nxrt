@@ -14,21 +14,25 @@ pub trait StreamRequest: Sized + Send + 'static {
     type Outcome: Send + Sync + 'static;
     type Model: 'static;
 
-    /// Validate before returning. The session runs the closure only after
+    /// Validate before returning. The runner runs the closure only after
     /// handing both endpoints to the caller.
-    fn open<'a>(&'a self, model: &'a mut Self::Model) -> Result<(Run<Self>, impl FnOnce() + 'a)>;
+    fn open<'a>(
+        &'a self,
+        model: &'a mut Self::Model,
+    ) -> Result<(StreamRun<Self>, impl FnOnce() + 'a)>;
 }
 type RunControl<R> = Control<
     <R as StreamRequest>::Input,
     <R as StreamRequest>::Output,
     <R as StreamRequest>::Outcome,
 >;
-pub struct Run<R: StreamRequest> {
+/// Caller endpoints for one invocation.
+pub struct StreamRun<R: StreamRequest> {
     pub input: Sender<R::Input, R::Output, R::Outcome>,
     pub output: Reader<R::Input, R::Output, R::Outcome>,
     pub control: RunControl<R>,
 }
-impl<R: StreamRequest> Run<R> {
+impl<R: StreamRequest> StreamRun<R> {
     pub fn bind<'a>(
         ports: Endpoints<R::Input, R::Output, R::Outcome>,
         drive: impl FnOnce(Worker<R::Input, R::Output, R::Outcome>) + 'a,
@@ -45,18 +49,22 @@ impl<R: StreamRequest> Run<R> {
 }
 struct Command<R: StreamRequest> {
     request: R,
-    reply: SyncSender<Result<Run<R>>>,
+    reply: SyncSender<Result<StreamRun<R>>>,
 }
 
-/// Exclusive writer. Dropping the owner requests cooperative cancellation,
-/// waits for the running kernel and releases the model on its own thread.
-pub struct Session<R: StreamRequest> {
-    commands: Option<SyncSender<Command<R>>>,
-    thread: Option<JoinHandle<()>>,
+/// Prepares one thread-affine model and executes one stream at a time.
+/// Closing or dropping the runner cancels the active run and joins the thread.
+pub struct StreamRunner<R: StreamRequest> {
+    worker: Option<RunnerThread<R>>,
+}
+
+struct RunnerThread<R: StreamRequest> {
+    commands: SyncSender<Command<R>>,
+    thread: JoinHandle<()>,
     active: Option<RunControl<R>>,
 }
 
-impl<R: StreamRequest> Session<R> {
+impl<R: StreamRequest> StreamRunner<R> {
     pub fn prepare(
         prepare: impl FnOnce() -> Result<R::Model> + Send + 'static,
         admission: Option<Admission>,
@@ -67,52 +75,59 @@ impl<R: StreamRequest> Session<R> {
             .name("nxrt-stream".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || serve::<R>(prepare, admission, ready, work))
-            .context("start stream owner thread, check worker and memory limits")?;
-        let mut owner = Self {
-            commands: Some(commands),
-            thread: Some(thread),
-            active: None,
+            .context("start stream runner thread, check worker and memory limits")?;
+        let mut runner = Self {
+            worker: Some(RunnerThread {
+                commands,
+                thread,
+                active: None,
+            }),
         };
         if let Err(e) = opened
             .recv()
-            .context("stream owner exited during preparation, reopen the package")
+            .context("stream runner exited during preparation, reopen the package")
             .and_then(|r| r)
         {
-            owner.close();
+            runner.close();
             return Err(e);
         }
-        Ok(owner)
+        Ok(runner)
     }
 
-    pub fn start(&mut self, request: R) -> Result<Run<R>> {
+    pub fn start(&mut self, request: R) -> Result<StreamRun<R>> {
+        let worker = self
+            .worker
+            .as_mut()
+            .context("stream runner closed, prepare a new runner")?;
         ensure!(
-            self.active.as_ref().is_none_or(|a| a.outcome().is_some()),
-            "stream owner busy, finish or cancel the active run before starting another"
+            worker.active.as_ref().is_none_or(|a| a.outcome().is_some()),
+            "stream runner busy, finish or cancel the active run before starting another"
         );
         let (reply, receive) = sync_channel(0);
-        self.commands
-            .as_ref()
-            .context("stream owner closed, prepare a new model")?
+        worker
+            .commands
             .send(Command { request, reply })
             .map_err(|_| anyhow::anyhow!("stream worker stopped, reopen the package"))?;
         let run = receive
             .recv()
             .context("stream worker exited while starting a run, reopen the package")??;
-        self.active = Some(run.control.clone());
+        worker.active = Some(run.control.clone());
         Ok(run)
     }
 
     pub fn close(&mut self) {
-        if let Some(control) = self.active.take() {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        if let Some(control) = worker.active {
             control.cancel();
         }
-        self.commands.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // Disconnect before joining so an idle worker wakes up.
+        drop(worker.commands);
+        let _ = worker.thread.join();
     }
 }
-impl<R: StreamRequest> Drop for Session<R> {
+impl<R: StreamRequest> Drop for StreamRunner<R> {
     fn drop(&mut self) {
         self.close();
     }

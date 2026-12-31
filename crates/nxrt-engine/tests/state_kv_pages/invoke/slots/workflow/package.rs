@@ -145,7 +145,7 @@ fn inputs(delta: f32) -> anyhow::Result<nxrt_engine::PipelineTensors> {
 
 #[test]
 fn application_runs_opaque_loop_from_directory_and_archive() -> anyhow::Result<()> {
-    use nxrt_engine::application::{ApplicationSession, Argument, Inputs};
+    use nxrt_engine::application::{ApplicationModel, Argument, Inputs};
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("loop");
     let mut doc = write_package(&root)?;
@@ -153,7 +153,7 @@ fn application_runs_opaque_loop_from_directory_and_archive() -> anyhow::Result<(
     save(&root, &doc)?;
     let archive = tmp.path().join("loop.nxrtpackage");
     pack(&root, &archive)?;
-    let run = |app: &mut ApplicationSession| -> anyhow::Result<Vec<f32>> {
+    let run = |app: &mut ApplicationModel| -> anyhow::Result<Vec<f32>> {
         let args = Inputs::from([
             (
                 "increment".into(),
@@ -167,7 +167,7 @@ fn application_runs_opaque_loop_from_directory_and_archive() -> anyhow::Result<(
         Ok(app.run(args)?["average"].to_vec_f32())
     };
     for path in [&archive, &root] {
-        let mut app = ApplicationSession::open(path, Default::default())?;
+        let mut app = ApplicationModel::open(path, Default::default())?;
         let mut inspected =
             nxrt_engine::application::InspectedModel::inspect(path, Default::default())?
                 .resolve(None, None)?
@@ -2229,14 +2229,14 @@ fn sdk_tensor_model_checks_logical_ports_before_independent_calls() -> anyhow::R
     assert!(upload.push(3, &three).is_err());
     upload.push(3, &one)?;
     use nxrt_engine::application::{
-        Session, StreamOutcome, TensorChunk, TensorPacket, UploadRequest,
+        StreamOutcome, StreamRunner, TensorChunk, TensorPacket, UploadRequest,
         transport::{Delivery, Limits},
     };
     let inspected = InspectedModel::inspect(&root, Default::default())?;
-    let mut session =
-        Session::<UploadRequest>::prepare(move || inspected.prepare_tensors(None), None)?;
+    let mut runner =
+        StreamRunner::<UploadRequest>::prepare(move || inspected.prepare_tensors(None), None)?;
     for (offset, budget) in [(2, 16usize), (3, 15), (3, 16)] {
-        let mut run = session.start(UploadRequest {
+        let mut run = runner.start(UploadRequest {
             fixed: vec![("increment".into(), TensorPacket::copy(&delta)?)],
             input: "query".into(),
             outputs: vec!["average".into()],
@@ -2447,7 +2447,7 @@ fn sdk_publishes_ordered_events_and_revisions_after_commit() -> anyhow::Result<(
     w["steps"] = json!([w["steps"][0], w["steps"][3]]);
     save(root, &doc)?;
     assert!(inspect()?.prepare_tensors(None).is_err());
-    let finite = nxrt_engine::application::ApplicationSession::open(root, Default::default())
+    let finite = nxrt_engine::application::ApplicationModel::open(root, Default::default())
         .err()
         .expect("a direct call cannot fold revision records");
     assert!(
@@ -2502,10 +2502,11 @@ fn sdk_publishes_ordered_events_and_revisions_after_commit() -> anyhow::Result<(
     assert_eq!(last.transaction, *transaction);
 
     use nxrt_engine::application::{
-        Preview, PreviewOutcome, Revision, Run, Session, TensorPacket, transport::Delivery,
+        Preview, PreviewOutcome, Revision, StreamRun, StreamRunner, TensorPacket,
+        transport::Delivery,
     };
     use nxrt_engine::pipeline::{TurnAbortReason, TurnTransactionOutcome as Decision};
-    fn next(run: &mut Run<Preview>) -> Delivery<Revision, PreviewOutcome> {
+    fn next(run: &mut StreamRun<Preview>) -> Delivery<Revision, PreviewOutcome> {
         loop {
             let epoch = run.control.epoch();
             match run.output.try_next() {
@@ -2515,7 +2516,7 @@ fn sdk_publishes_ordered_events_and_revisions_after_commit() -> anyhow::Result<(
         }
     }
     let inspected = inspect()?;
-    let mut session = Session::<Preview>::prepare(
+    let mut runner = StreamRunner::<Preview>::prepare(
         move || {
             inspected
                 .resolve(None, Some(("nxrt.publications", 1)))?
@@ -2523,7 +2524,7 @@ fn sdk_publishes_ordered_events_and_revisions_after_commit() -> anyhow::Result<(
         },
         None,
     )?;
-    let mut too_small = session.start(Preview {
+    let mut too_small = runner.start(Preview {
         inputs: vec![("pixels".into(), TensorPacket::copy(&input)?)],
         queue: Limits {
             bytes: 15.try_into()?,
@@ -2540,7 +2541,7 @@ fn sdk_publishes_ordered_events_and_revisions_after_commit() -> anyhow::Result<(
     ));
     assert!(format!("{:#}", t.error.as_ref().unwrap()).contains("16 bytes"));
     for cancel in [true, false] {
-        let mut run = session.start(Preview {
+        let mut run = runner.start(Preview {
             inputs: vec![("pixels".into(), TensorPacket::copy(&input)?)],
             queue: Limits {
                 items: 1.try_into()?,
@@ -2874,12 +2875,12 @@ fn host_tensor_adapters_are_local_versioned_and_bound_once() -> anyhow::Result<(
 #[test]
 fn tensor_map_streams_before_eof_and_recovers_after_backpressure() -> anyhow::Result<()> {
     use nxrt_engine::application::{
-        InspectedModel, Run, Session, StreamOutcome, TensorMap, TensorPacket,
+        InspectedModel, StreamOutcome, StreamRun, StreamRunner, TensorMap, TensorPacket,
         transport::{Delivery, Limits},
     };
     use nxrt_session::Tensor;
     use std::time::{Duration, Instant};
-    fn next(run: &mut Run<TensorMap>) -> Delivery<TensorPacket, StreamOutcome> {
+    fn next(run: &mut StreamRun<TensorMap>) -> Delivery<TensorPacket, StreamOutcome> {
         loop {
             let epoch = run.control.epoch();
             match run.output.try_next() {
@@ -2892,7 +2893,8 @@ fn tensor_map_streams_before_eof_and_recovers_after_backpressure() -> anyhow::Re
     let root = tmp.path();
     save(root, &write_activation(root)?)?;
     let inspected = InspectedModel::inspect(root, Default::default())?;
-    let mut session = Session::<TensorMap>::prepare(move || inspected.prepare_tensors(None), None)?;
+    let mut runner =
+        StreamRunner::<TensorMap>::prepare(move || inspected.prepare_tensors(None), None)?;
     let limits = Limits {
         items: 1usize.try_into()?,
         bytes: 16usize.try_into()?,
@@ -2904,7 +2906,7 @@ fn tensor_map_streams_before_eof_and_recovers_after_backpressure() -> anyhow::Re
         outgoing: limits,
     };
     assert!(
-        session
+        runner
             .start(TensorMap {
                 output: "missing".into(),
                 ..request()
@@ -2912,8 +2914,8 @@ fn tensor_map_streams_before_eof_and_recovers_after_backpressure() -> anyhow::Re
             .is_err()
     );
     let packet = || TensorPacket::copy(&Tensor::from_f32(&[1, 4], &[-1., 2., 0., 3.])?);
-    let mut run = session.start(request())?;
-    assert!(session.start(request()).is_err());
+    let mut run = runner.start(request())?;
+    assert!(runner.start(request()).is_err());
     run.input.try_send(packet()?).unwrap();
     let Delivery::Publication(held) = next(&mut run) else {
         panic!("expected live output")
@@ -2931,7 +2933,7 @@ fn tensor_map_streams_before_eof_and_recovers_after_backpressure() -> anyhow::Re
     );
     drop(held);
     for bytes in [15usize, 16] {
-        let mut run = session.start(TensorMap {
+        let mut run = runner.start(TensorMap {
             outgoing: Limits {
                 bytes: bytes.try_into()?,
                 ..limits
@@ -2951,6 +2953,13 @@ fn tensor_map_streams_before_eof_and_recovers_after_backpressure() -> anyhow::Re
             );
         }
     }
+    let mut pending = runner.start(request())?;
+    runner.close();
+    runner.close();
+    assert!(
+        matches!(next(&mut pending), Delivery::Terminal(s) if matches!(*s, StreamOutcome::Cancelled))
+    );
+    assert!(runner.start(request()).is_err());
     Ok(())
 }
 
@@ -3036,7 +3045,7 @@ graph {
 fn transducer_packet_parity() -> anyhow::Result<()> {
     use nxrt_engine::{
         application::{
-            InspectedModel, Session, StreamOutcome,
+            InspectedModel, StreamOutcome, StreamRunner,
             transport::{Delivery, Limits},
         },
         transcription::{paired::PcmPacket, transducer::Request},
@@ -3052,13 +3061,13 @@ fn transducer_packet_parity() -> anyhow::Result<()> {
         );
         audio.extend(std::iter::repeat_n(0., 32000));
     }
-    let mut session = Session::<Request>::prepare(
+    let mut runner = StreamRunner::<Request>::prepare(
         move || InspectedModel::inspect(&root, Default::default())?.prepare_transducer(),
         None,
     )?;
     let mut reference = None;
     for size in [1600, 4093] {
-        let mut run = session.start(Request {
+        let mut run = runner.start(Request {
             sample_rate: 16000,
             max_window_samples: 32000.try_into()?,
             line_break_after: Some(30.try_into()?),
@@ -3111,12 +3120,12 @@ fn transducer_packet_parity() -> anyhow::Result<()> {
 #[ignore = "requires NXRT_GREEDY_TEXT with a staged catalog decoder and tokenizer"]
 fn greedy_text_restarts_after_early_close() -> anyhow::Result<()> {
     use nxrt_engine::application::{
-        InspectedModel, Session, StreamOutcome,
+        InspectedModel, StreamOutcome, StreamRunner,
         completion::Completion,
         transport::{Delivery, Limits},
     };
     let root = std::path::PathBuf::from(std::env::var("NXRT_GREEDY_TEXT")?);
-    let mut model = Session::<Completion>::prepare(
+    let mut runner = StreamRunner::<Completion>::prepare(
         move || InspectedModel::inspect(&root, Default::default())?.prepare_completion(),
         None,
     )?;
@@ -3129,10 +3138,10 @@ fn greedy_text_restarts_after_early_close() -> anyhow::Result<()> {
             bytes: 4096.try_into().unwrap(),
         },
     };
-    assert!(model.start(request(94)).is_err());
+    assert!(runner.start(request(94)).is_err());
     let mut first = None;
     for cancel in [true, false] {
-        let mut run = model.start(request(6))?;
+        let mut run = runner.start(request(6))?;
         let mut count = 0;
         let mut text = String::new();
         loop {

@@ -338,7 +338,7 @@ pipeline:
 
 #[test]
 fn application_empty_bundle_needs_no_kv_limit() -> anyhow::Result<()> {
-    use nxrt_engine::application::{ApplicationSession, Argument, Inputs};
+    use nxrt_engine::application::{ApplicationModel, Argument, Inputs};
     let root = tempfile::tempdir()?;
     let graph = super::super::super::coordinates::features_graph(false, true)?;
     fs::write(
@@ -353,7 +353,7 @@ fn application_empty_bundle_needs_no_kv_limit() -> anyhow::Result<()> {
     workflow["steps"][0]["inputs"] = json!({"features":"x"});
     workflow["steps"][0]["outputs"] = json!({"also_visible":"result"});
     save(root.path(), &doc)?;
-    let mut app = ApplicationSession::open(root.path(), Default::default())?;
+    let mut app = ApplicationModel::open(root.path(), Default::default())?;
     let frames = [1., 2., 3., 4., 5., 6.];
     let input = Argument::Tensor(Tensor::from_f32(&[3, 2], &frames)?);
     let out = app.run(Inputs::from([("x".into(), input)]))?;

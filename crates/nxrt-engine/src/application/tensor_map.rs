@@ -1,7 +1,7 @@
 //! Explicitly map independent complete tensor calls over a stream. This
 //! host-selected operation never assumes that an axis is a temporal one.
 use super::{
-    Run, StreamRequest, TensorModel,
+    StreamRequest, StreamRun, TensorModel,
     transport::{self, Input, Limits, Payload, Rejected, Worker},
 };
 use anyhow::{Result, ensure};
@@ -53,7 +53,10 @@ impl StreamRequest for TensorMap {
     type Output = TensorPacket;
     type Outcome = StreamOutcome;
 
-    fn open<'a>(&'a self, model: &'a mut TensorModel) -> Result<(Run<Self>, impl FnOnce() + 'a)> {
+    fn open<'a>(
+        &'a self,
+        model: &'a mut TensorModel,
+    ) -> Result<(StreamRun<Self>, impl FnOnce() + 'a)> {
         let ports = &model.0.io().inputs;
         ensure!(
             ports.len() == 1 && ports.contains_key(&self.input),
@@ -67,7 +70,7 @@ impl StreamRequest for TensorMap {
             self.outgoing,
             StreamOutcome::Failed(anyhow::anyhow!("tensor worker stopped, reopen the model")),
         );
-        Ok(Run::bind(endpoints, move |mut worker| {
+        Ok(StreamRun::bind(endpoints, move |mut worker| {
             let outcome = self
                 .drive(model, &mut worker)
                 .unwrap_or_else(StreamOutcome::Failed);

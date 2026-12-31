@@ -5,7 +5,7 @@ use super::completion::{self, CompletionInterface, CompletionModel};
 use super::entailment::{self, EntailmentInterface, EntailmentModel};
 use super::foreground::{self, ForegroundInterface, ForegroundModel};
 use super::synthesis::{self, SynthesisInterface, Synthesizer};
-use super::{ApplicationIo, ApplicationSession, EngineConfig, PreparedWorkflowPackage, interface};
+use super::{ApplicationIo, ApplicationModel, EngineConfig, PreparedWorkflowPackage, interface};
 use crate::transcription::acoustic::{self, AcousticInterface, AcousticModel};
 use crate::transcription::paired::{SpeechContract, SpeechModel};
 use crate::transcription::transducer::{self, Profile, Transducer};
@@ -509,7 +509,7 @@ impl Selection {
                     == serde_json::to_value(package.metadata())?,
                 "synthesis metadata changed during preparation, inspect the installation again"
             );
-            TensorModel(ApplicationSession::bind(engine, None)?)
+            TensorModel(ApplicationModel::bind(engine, None)?)
         } else {
             self.model.prepare_tensors(None)?
         };
@@ -581,7 +581,7 @@ impl Selection {
         })
     }
 
-    pub fn prepare_application(self) -> Result<ApplicationSession> {
+    pub fn prepare_application(self) -> Result<ApplicationModel> {
         ensure!(
             matches!(
                 self.descriptor().availability,
@@ -621,7 +621,7 @@ impl Selection {
         Ok(PublicationModel(TensorModel(self.bind_application()?)))
     }
 
-    fn bind_application(self) -> Result<ApplicationSession> {
+    fn bind_application(self) -> Result<ApplicationModel> {
         let journal = matches!(
             self.descriptor().availability,
             Availability::NeedsPreparation {
@@ -643,7 +643,7 @@ impl Selection {
             self.model.config,
         )
         .with_context(|| format!("prepare inspected workflow {entry:?}"))?;
-        ApplicationSession::bind(
+        ApplicationModel::bind(
             if journal {
                 package.into_journal_engine()?
             } else {
@@ -710,7 +710,7 @@ impl InspectedModel {
 }
 
 /// Proven finite tensor interface. Independent calls have fresh private state.
-pub struct TensorModel(pub(super) ApplicationSession);
+pub struct TensorModel(pub(super) ApplicationModel);
 impl TensorModel {
     fn arguments(&self, inputs: &[(&str, &nxrt_session::Tensor)]) -> Result<super::Inputs> {
         let mut args = super::Inputs::new();

@@ -1,7 +1,7 @@
 //! Greedy text snapshots for causal tensor programs with explicit feedback.
 //! Every run gets its own history. Tokens and logits stay on the owner.
 use super::{
-    ApplicationIo, Input, NoInput, Run, StreamOutcome, StreamRequest,
+    ApplicationIo, Input, NoInput, StreamOutcome, StreamRequest, StreamRun,
     transport::{self, Limits, Payload, Rejected, Worker},
 };
 use crate::managed::{ManagedEntrypoint, ManagedLoadOptions, ManagedWorkflow};
@@ -182,7 +182,7 @@ impl StreamRequest for Completion {
     fn open<'a>(
         &'a self,
         model: &'a mut CompletionModel,
-    ) -> Result<(Run<Self>, impl FnOnce() + 'a)> {
+    ) -> Result<(StreamRun<Self>, impl FnOnce() + 'a)> {
         let b = &model.io;
         let sequence = model.tokenizer.encode_with_options(
             &self.prompt,
@@ -214,7 +214,7 @@ impl StreamRequest for Completion {
             StreamOutcome::Failed(anyhow::anyhow!("text worker stopped, reopen the model")),
         );
         ports.sender.finish();
-        Ok(Run::bind(ports, move |mut worker| {
+        Ok(StreamRun::bind(ports, move |mut worker| {
             let result = self
                 .drive(model, sequence, &mut worker)
                 .unwrap_or_else(StreamOutcome::Failed);

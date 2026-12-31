@@ -1619,7 +1619,7 @@ and continue independently.
 
 For a tensor-driven application with private state, use
 [`nxrt.load`](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history)
-or Rust's `nxrt_engine::application::ApplicationSession::open`. The same
+or Rust's `nxrt_engine::application::ApplicationModel::open`. The same
 root workflow runs from a directory or a `.nxrtpackage` archive. Bind
 only the [application inputs](genai/AUTHORING_GUIDE.md#application-inputs).
 In Rust, set `EngineConfig::context_limit` to a positive row count if the

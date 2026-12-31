@@ -1163,9 +1163,12 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
     }
     drop(model);
     use nxrt_engine::application::transport::{Delivery, Limits};
-    use nxrt_engine::transcription::paired::{SpeechOwner, SpeechRequest, SpeechStatus};
+    use nxrt_engine::transcription::paired::{SpeechRequest, SpeechStatus};
     let inspected = nxrt_engine::application::InspectedModel::inspect(&path, Default::default())?;
-    let mut owner = SpeechOwner::prepare(move || inspected.prepare_speech(), None)?;
+    let mut runner = nxrt_engine::application::StreamRunner::<SpeechRequest>::prepare(
+        move || inspected.prepare_speech(),
+        None,
+    )?;
     let limits = Limits {
         items: 1.try_into()?,
         bytes: (size * 4).try_into()?,
@@ -1183,10 +1186,10 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
     };
     let mut bad = make_request();
     bad.sample_rate = 0;
-    assert!(owner.start(bad).is_err());
-    let mut run = owner.start(make_request())?;
+    assert!(runner.start(bad).is_err());
+    let mut run = runner.start(make_request())?;
     assert!(
-        owner
+        runner
             .start(make_request())
             .err()
             .unwrap()
@@ -1205,10 +1208,10 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
             _ => panic!("cancelled before input"),
         }
     }
-    // Keep one real publication leased across cancellation and owner reuse.
+    // Keep one real publication leased across cancellation and runner reuse.
     // Capacity one forces the tail to wait even though the FIFO looks empty.
     use nxrt_engine::transcription::paired::PcmPacket;
-    let mut run = owner.start(make_request())?;
+    let mut run = runner.start(make_request())?;
     run.input
         .try_send(PcmPacket {
             offset: 0,
@@ -1272,7 +1275,7 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
     assert!(stats.first_publication.is_some());
     assert!(stats.cancellation_to_outcome.is_some());
     drop(run);
-    let mut run = owner.start(make_request())?;
+    let mut run = runner.start(make_request())?;
     run.input.finish();
     loop {
         let epoch = run.control.epoch();
@@ -1284,13 +1287,13 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
     }
     assert_eq!(held.coverage.end, size as u64);
     drop(held);
-    let run = owner.start(make_request())?;
-    owner.close();
-    owner.close();
+    let run = runner.start(make_request())?;
+    runner.close();
+    runner.close();
     assert!(matches!(
         run.control.outcome().unwrap().status,
         SpeechStatus::Cancelled
     ));
-    assert!(owner.start(make_request()).is_err());
+    assert!(runner.start(make_request()).is_err());
     Ok(())
 }

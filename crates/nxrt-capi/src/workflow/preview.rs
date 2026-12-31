@@ -9,7 +9,7 @@ use super::{
 use crate::state::NxrtTensorInput;
 use nxrt_engine::{
     application::{
-        Preview, PreviewOutcome, Revision, Session, TensorPacket,
+        Preview, PreviewOutcome, Revision, StreamRunner, TensorPacket,
         transport::{Delivery, Lease, Limits},
     },
     pipeline::{TurnAbortReason, TurnTransactionOutcome as Decision},
@@ -56,7 +56,7 @@ pub unsafe extern "C" fn nxrt_prepare_preview(
         if let ModelState::Inspected(inspected) =
             std::mem::replace(&mut m.state, ModelState::Failed)
         {
-            let owner = Session::<Preview>::prepare(
+            let runner = StreamRunner::<Preview>::prepare(
                 move || {
                     inspected
                         .resolve(entry.as_deref(), Some(("nxrt.publications", 1)))?
@@ -65,7 +65,7 @@ pub unsafe extern "C" fn nxrt_prepare_preview(
                 m.host.clone(),
             )
             .map_err(failed)?;
-            m.state = ModelState::Preview(Box::new(owner));
+            m.state = ModelState::Preview(Box::new(runner));
         }
         Ok(())
     })
@@ -92,7 +92,7 @@ pub unsafe extern "C" fn nxrt_start_preview(
             let m = model
                 .as_mut()
                 .ok_or_else(|| invalid("provide a prepared preview model"))?;
-            let ModelState::Preview(owner) = &mut m.state else {
+            let ModelState::Preview(runner) = &mut m.state else {
                 return Err(invalid("call nxrt_prepare_preview before starting"));
             };
             let limits = |items: usize, bytes: usize, field: &str| -> Result<Limits, Error> {
@@ -118,7 +118,7 @@ pub unsafe extern "C" fn nxrt_start_preview(
                     Ok((name, TensorPacket::copy(&value.inner).map_err(failed)?))
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
-            let run = owner
+            let run = runner
                 .start(Preview {
                     inputs: args,
                     journal,

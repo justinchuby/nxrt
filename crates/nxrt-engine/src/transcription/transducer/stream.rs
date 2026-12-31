@@ -1,7 +1,7 @@
 //! Each run owns a fresh private cursor. Never retain the entire transcript.
 use super::{Cursor, Transducer};
 use crate::application::{
-    Run, StreamOutcome, StreamRequest,
+    StreamOutcome, StreamRequest, StreamRun,
     transport::{self, Input, Limits, Payload, Rejected, Worker},
 };
 use crate::transcription::paired::PcmPacket;
@@ -36,7 +36,10 @@ impl StreamRequest for Request {
     type Input = PcmPacket;
     type Output = Step;
     type Outcome = StreamOutcome;
-    fn open<'a>(&'a self, model: &'a mut Transducer) -> Result<(Run<Self>, impl FnOnce() + 'a)> {
+    fn open<'a>(
+        &'a self,
+        model: &'a mut Transducer,
+    ) -> Result<(StreamRun<Self>, impl FnOnce() + 'a)> {
         let p = model.profile();
         ensure!(
             self.sample_rate == p.sample_rate
@@ -60,7 +63,7 @@ impl StreamRequest for Request {
                 "transducer worker stopped, reopen the model"
             )),
         );
-        Ok(Run::bind(ports, move |mut worker| {
+        Ok(StreamRun::bind(ports, move |mut worker| {
             let outcome = self
                 .drive(model, cursor, pcm, &mut worker)
                 .unwrap_or_else(StreamOutcome::Failed);

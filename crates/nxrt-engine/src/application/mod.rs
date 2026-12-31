@@ -17,10 +17,10 @@ mod grid;
 mod preview;
 pub use preview::{NoInput, Preview, PreviewOutcome, Revision};
 mod registry;
-mod session;
+mod runner;
 mod tensor_map;
 pub use registry::{TensorContract, TensorExecutor, TensorRegistry};
-pub use session::{Run, Session, StreamRequest};
+pub use runner::{StreamRequest, StreamRun, StreamRunner};
 pub use tensor_map::{StreamOutcome, TensorMap, TensorPacket};
 pub mod synthesis;
 pub mod transport;
@@ -50,13 +50,15 @@ pub enum Argument {
 }
 pub type Inputs = BTreeMap<String, Argument>;
 
-pub struct ApplicationSession {
+/// A prepared engine with package-defined input bindings. Each call to [Self::run]
+/// starts a fresh workflow invocation.
+pub struct ApplicationModel {
     engine: Engine,
     io: ApplicationIo,
     program: Option<ApplicationProgram>,
 }
 
-impl ApplicationSession {
+impl ApplicationModel {
     /// Open the root workflow. For an initially empty KV history, set
     /// `EngineConfig::context_limit` if the package does not bound the history.
     /// Each `run` starts a fresh invocation, including its private state.
@@ -114,7 +116,7 @@ impl ApplicationSession {
         for name in args.keys() {
             ensure!(
                 self.io.inputs.contains_key(name),
-                "unknown application input {name:?}, inspect session.inputs"
+                "unknown application input {name:?}, inspect ApplicationModel::io()"
             );
         }
         for group in &self.io.exactly_one {
@@ -245,7 +247,7 @@ impl<'a> BoundInputs<'a> {
             };
             ensure!(
                 valid,
-                "wrong type for {name:?} ({:?}), inspect session.inputs",
+                "wrong type for {name:?} ({:?}), inspect ApplicationModel::io()",
                 b.usage()
             );
             bound.insert(b.usage(), (name.as_str(), b, arg));

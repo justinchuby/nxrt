@@ -4,12 +4,10 @@ use super::stream::{NxrtStreamLimits, NxrtStreamRun, Ports, Stream};
 use super::{ModelState, NxrtModel, OrtStatus, admission, create, failed, guard, invalid, text};
 use nxrt_engine::{
     application::transport::{Delivery, Lease, Limits, Rejected},
-    transcription::paired::{
-        CaptionWindow, PcmPacket, SpeechOwner, SpeechRequest, SpeechStatus, Stop,
-    },
+    transcription::paired::{CaptionWindow, PcmPacket, SpeechRequest, SpeechStatus, Stop},
 };
 use nxrt_engine::{
-    application::{Session, StreamRequest},
+    application::{StreamRequest, StreamRunner},
     transcription::transducer::Request,
 };
 use std::{ffi::c_char, num::NonZeroUsize, ptr};
@@ -61,8 +59,11 @@ pub unsafe extern "C" fn nxrt_prepare_speech(model: *mut NxrtModel) -> *mut OrtS
             std::mem::replace(&mut model.state, ModelState::Failed)
         {
             model.state = ModelState::Speech(Box::new(
-                SpeechOwner::prepare(move || inspection.prepare_speech(), model.host.clone())
-                    .map_err(failed)?,
+                StreamRunner::<SpeechRequest>::prepare(
+                    move || inspection.prepare_speech(),
+                    model.host.clone(),
+                )
+                .map_err(failed)?,
             ));
         }
         Ok(())
@@ -86,7 +87,7 @@ pub unsafe extern "C" fn nxrt_start_speech(
             let m = model
                 .as_mut()
                 .ok_or_else(|| invalid("prepare a speech model before starting"))?;
-            let ModelState::Speech(owner) = &mut m.state else {
+            let ModelState::Speech(runner) = &mut m.state else {
                 return Err(invalid(
                     "call nxrt_prepare_speech before starting a speech run",
                 ));
@@ -130,7 +131,7 @@ pub unsafe extern "C" fn nxrt_start_speech(
                     bytes: positive(o.output_bytes, "output_bytes")?,
                 },
             };
-            let run = owner.start(request).map_err(failed)?;
+            let run = runner.start(request).map_err(failed)?;
             Ok(NxrtStreamRun(Stream::Speech(Ports::new(
                 run,
                 o.input_bytes,
@@ -352,7 +353,7 @@ pub unsafe extern "C" fn nxrt_prepare_transducer(model: *mut NxrtModel) -> *mut 
             std::mem::replace(&mut m.state, ModelState::Failed)
         {
             m.state = ModelState::Transducer(Box::new(
-                Session::prepare(move || inspection.prepare_transducer(), m.host.clone())
+                StreamRunner::prepare(move || inspection.prepare_transducer(), m.host.clone())
                     .map_err(failed)?,
             ));
         }
@@ -379,7 +380,7 @@ pub unsafe extern "C" fn nxrt_start_transducer(
             let m = model
                 .as_mut()
                 .ok_or_else(|| invalid("provide a prepared transducer model"))?;
-            let ModelState::Transducer(owner) = &mut m.state else {
+            let ModelState::Transducer(runner) = &mut m.state else {
                 return Err(invalid("call nxrt_prepare_transducer before starting"));
             };
             let l = limits
@@ -389,7 +390,7 @@ pub unsafe extern "C" fn nxrt_start_transducer(
                 NonZeroUsize::new(n)
                     .ok_or_else(|| invalid(format!("transducer {field} must be positive")))
             };
-            let run = owner
+            let run = runner
                 .start(Request {
                     sample_rate: rate,
                     max_window_samples: positive(max_window, "max_window")?,
