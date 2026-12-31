@@ -334,6 +334,9 @@ impl<I: Send + 'static, O: Send + 'static, S: Send + Sync + 'static> Worker<I, O
     }
 }
 impl<I, O, S> Worker<I, O, S> {
+    pub fn control(&self) -> Control<I, O, S> {
+        self.control.clone()
+    }
     fn settle(&self, outcome: S) {
         let shared = &self.control.0;
         let mut s = shared.lock();

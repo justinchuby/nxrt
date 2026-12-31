@@ -7,6 +7,8 @@ pub struct TimedUnit {
     pub text: String,
     /// Half-open interval from the beginning of this clip.
     pub milliseconds: Range<usize>,
+    /// Exact sample interval at the declared frontend rate, before millisecond rounding.
+    pub samples: Range<usize>,
 }
 impl SpeechModel {
     /// Word times, or tokenizer-piece times for Chinese and Japanese. If there
@@ -93,6 +95,7 @@ impl SpeechModel {
             .map(|((text, _), t)| TimedUnit {
                 text,
                 milliseconds: ms(t[0])..ms(t[1]),
+                samples: t[0] * f.hop_length..t[1] * f.hop_length,
             })
             .collect())
     }
