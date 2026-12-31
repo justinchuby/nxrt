@@ -55,7 +55,7 @@ SHA-256 of `video/inference_metadata.yaml`:
 ## Metadata redesign migration
 
 The `inference_metadata.yaml` documents were regenerated in-tree against the
-[inference metadata specification](../../../specs/INFERENCE_METADATA.md).
+[inference metadata specification](../../../specs/INFERENCE_METADATA_V2.md).
 The producer script in the Mobius repository still emits the previous shape and
 must be updated before the next regeneration; until then these documents are the
 normative conformance expectation.

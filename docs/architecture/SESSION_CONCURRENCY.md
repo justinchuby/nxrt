@@ -36,7 +36,7 @@ serving contract described above.
 Related: [`DESIGN.md`](DESIGN.md) for the execution architecture,
 [host scheduling](decisions/host.md) for inter-session scheduling
 policy, [`../genai/PIPELINE.md`](../genai/PIPELINE.md) for the workflow
-interpreter, the [inference metadata specification](../../specs/INFERENCE_METADATA.md#125-sessions) for the normative session-lease contract, and
+interpreter, the [inference metadata specification](../../specs/INFERENCE_METADATA_V2.md#125-sessions) for the normative session-lease contract, and
 [`ERROR_AND_LOGGING_CONVENTIONS.md`](ERROR_AND_LOGGING_CONVENTIONS.md) for how
 the refusals below must be typed.
 
@@ -126,7 +126,7 @@ pool. This is a serving guarantee, not a claim that the low-level
 > kept, unpromoted, and still narrow — read it that way rather than as a
 > statement about the runtime today.
 
-The [session contract](../../specs/INFERENCE_METADATA.md#125-sessions)
+The [session contract](../../specs/INFERENCE_METADATA_V2.md#125-sessions)
 separates concurrency from transaction commit. A session-scoped cell's
 [`SessionLeaseContract`](../../crates/nxrt-metadata/src/schema/ir.rs) defaults
 to `exclusive`. Under that policy a second overlapping turn on the same

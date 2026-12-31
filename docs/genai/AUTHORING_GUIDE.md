@@ -7,9 +7,9 @@ sliding-window + attention sinks, SSM/recurrent, compressed attention, quantized
 KV), edge/static-shape accelerators, multimodal/audio/video/diffusion pipelines,
 and speculative decoding.
 
-See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the v2 architecture.
+See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the target architecture. This guide covers the v2 implementation.
 
-See the [inference metadata specification](../../specs/INFERENCE_METADATA.md).
+See the [inference metadata specification](../../specs/INFERENCE_METADATA_V2.md).
 For the JSON Schema, see
 [`schema/inference_metadata.schema.json`](../../schema/inference_metadata.schema.json).
 
@@ -168,7 +168,7 @@ pipeline:
 
 A slot names one logical value across calls. Use `input` alone for a reader
 and add `successor` for a writer. Leave `kind`, `access`, `layout` and `update`
-off the opaque binding. See the [complete workflow example](../../specs/INFERENCE_METADATA.md#121-state-groups-and-opaque-slots).
+off the opaque binding. See the [complete workflow example](../../specs/INFERENCE_METADATA_V2.md#121-state-groups-and-opaque-slots).
 This fragment belongs under `pipeline.workflow`. The caller supplies the three
 graph sessions. Only their ordinary tensor arguments appear in invocation feeds.
 

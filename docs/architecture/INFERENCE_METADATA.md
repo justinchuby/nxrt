@@ -1,8 +1,12 @@
 # Inference metadata and workflow design
 
-Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T08:37:19-08:00`
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T08:47:48-08:00`
 
-**Current wire contract · `schema_version: v2`** · [Normative details](../../specs/INFERENCE_METADATA.md) · [Authoring guide](../genai/AUTHORING_GUIDE.md) · [Generated schema](../../schema/inference_metadata.schema.json)
+**Target architecture · v3** · [Specification](../../specs/INFERENCE_METADATA.md) · [Workflow Functions](../../specs/inference/FUNCTIONS.md) · [Application Interface Contract](../../specs/inference/INTERFACES.md)
+
+For the running reader, use the [v2 reference](../../specs/INFERENCE_METADATA_V2.md)
+and [authoring guide](../genai/AUTHORING_GUIDE.md). The design below defines
+the next contract. It does not imply current reader or provider support.
 
 Give a host a text encoder, a denoiser and an image decoder. It can load
 all three and still have no idea how many times to invoke the denoiser,
@@ -19,45 +23,79 @@ a bare graph and own the loop in code. That path needs no metadata.
 
 ```mermaid
 flowchart TD
-  A["Author or importer"] --> G["Component graphs and weights"]
-  A --> M["Inference metadata v2"]
-  M --> W["Workflow programs and shared component registry"]
-  M --> B["Assets, profiles and optional contracts"]
-  W --> V["Validate and resolve a selected program"]
-  B --> V
-  V --> I["Discover compatible interfaces"]
-  V --> C["Compile control flow, state and effects"]
-  G --> P["Prepare component sessions"]
-  C --> P
-  D["Available providers and budgets"] --> P
-  I --> R["Run an admitted turn"]
-  P --> R
-  R --> O["Publish outputs under the turn contract"]
+  A["Application or server"] --> I["Optional interface or driver"]
+  I --> P["Named program"]
+  A -->|direct typed call| P
+  P --> F["Calls with packaged function bodies"]
+  P --> W["Sequence, invoke, branch, loop, emit"]
+  F -->|expand or specialize| W
+  W --> G["Graph components"]
+  W --> H["Trusted host capabilities"]
+  G --> E["Execution providers"]
+  W --> T["Candidate state and publications"]
+  T --> C["Commit or abort one turn"]
 ```
 
-The arrows show dependencies. A host can inspect the interface before
-loading weights. It can defer session preparation until a component is
-needed. A resolved interface can still fail preparation.
+A program describes how values become a result. Every entry is a peer.
+The package declares its components once. A host can prepare a subset,
+share immutable weights and choose different placements for different
+calls. Sharing a component does not share a conversation. The caller
+selects the state bundle. The scheduler and Resource Manager retain
+authority over execution and memory.
 
-| Question | Authority |
+| Change | Where it belongs |
 | --- | --- |
-| What does a component compute? | The graph and its operator imports, or the registered implementation contract. `graph_weights` locates keyed containers. `model` and `quantization` supply facts and intent. |
-| What can the caller supply and observe? | Workflow `inputs` and `outputs`, typed roles, sources, stages and publication families. `package`, `preprocessing`, `generation` and `profiles` describe assets, transformations, defaults and task interfaces where applicable. |
-| Which calls make up a result? | `pipeline.workflow` is the root program. `pipeline.additional_workflows` holds programs selected by exact name. They share the root `components` registry and omit local component definitions. |
-| What else is required? | Optional `adapters`, `speculative`, `extensions` and `hardware_requirements` declare contracts or matching constraints. Required capabilities must be understood. A declaration cannot install a driver. |
-| Which device executes each call? | The host and execution providers choose legal implementations, transfers, batching, residency and replay under current limits. These choices can change between requests. |
+| New model architecture or solver equation | Graph supplied by the author or importer |
+| Reusable control flow | Package-local function with typed parameters and a body |
+| New public method over existing tensor ports | Declarative application interface |
+| New interaction or external protocol | Independently versioned application driver |
+| A step needing a trusted service | Host component with explicit effects |
+| Better kernels, residency or replay | Provider and runtime plans |
 
-The workflow `manifest` records facts that cannot be read off a call.
-For example, `streaming_program` names an additional program for incremental
-delivery. A `resident_programs` entry can borrow the root worker’s sessions
-without running concurrently with the root. `exact_cache_components` and
-`prefill_cache_components` declare reuse eligibility under different input
-conditions. Neither reserves memory. See the [manifest fields](../../crates/nxrt-metadata/src/schema/ir.rs).
+The boundaries follow what needs to change. A new task can use a familiar
+graph. A new graph can serve an existing task. Neither requires a central
+list of architectures or a plugin per model.
 
-A program name selects a workflow. An application verb such as transcribe
-requires a compatible driver and delivery contract. An encoder that emits
-logits alone cannot promise live captions. See [SDK discovery](SDK_DESIGN.md)
-and the [Rust resolver](../../crates/nxrt-engine/src/application/discovery.rs).
+## What does a known function buy us?
+
+A decoder loop contains useful information even before we know how to
+accelerate it. Its identity suggests a candidate. Its packaged body gives
+a compatible reader an executable reference. A template in Mobius can
+generate this definition, then disappear. No template engine is required
+at deployment.
+
+```mermaid
+flowchart TD
+  A["Resolve function, slots and component arguments"] --> B["Validate executable body and effects"]
+  B --> C{"Can a candidate preserve the whole call?"}
+  C -->|yes| D["Prepared loop executor"]
+  C -->|no| E{"Can it specialize a child region?"}
+  E -->|yes| F["Fast decoder and authored selector"]
+  E -->|no| G["Expand into primitive steps"]
+  D --> R["Recheck guards and resource grants"]
+  F --> R
+  G --> R
+  R --> T["Run inside the caller's turn"]
+```
+
+Consider the [worked generation loop](../../specs/inference/examples/generate.yaml).
+It takes a decoder and selector as component arguments. A GPU can replay
+the decoder while the caller's custom selector runs as a graph. If the
+selector adds a stop condition, a whole-loop executor must preserve it
+or decline the match. The same rule applies to an extra publication,
+a change in random draws or an unconsumed last token.
+
+The planner can also recognize a hand-authored region after proving the
+same semantics. Keep the original call boundary and the expanded view
+available during planning. Avoid making authors reverse-engineer a fusion
+pattern just to reach an optimized kernel.
+
+The [existing decoder builder](../../crates/nxrt-metadata/src/decoder_workflow.rs)
+already supports several iteration policies. These are candidates for
+specialization when their preconditions hold. The target reader has no
+required list of generation algorithms. A draft verifier needs its own
+proof of equivalent selection, state, delivery and effects. Batching
+requires row independence and a reversible mapping back to callers.
 
 ## Why keep explicit control flow?
 
@@ -74,50 +112,23 @@ the reader would also need to reconstruct firing, termination and visibility
 rules. We keep those decisions explicit and let the compiler derive internal
 dependencies. There is one authored language.
 
-| Authored `kind` | What the reader can determine |
-| --- | --- |
-| `sequence` | Which child steps run in order. |
-| `invoke` | Which component runs, which values bind its input ports and which fresh names receive results. |
-| `branch` | Which case runs for a predicate and how declared case results join at the exit. Local names stay local. |
-| `loop` | Which `setup` runs once even for zero trips, what `continue_when` and `max_iterations` bound, and which `carried` values feed the next iteration. |
-| `emit` | Which declared output receives an operation, with optional guard, valid length and logical stream. |
-
-### Follow one value
-
-This excerpt is the entire step list from the [protein encoder](../../examples/inference_metadata/catalogue/12-esm2-protein-encoder.yaml).
-The full file declares tensor types, shapes and the component artifact.
-
-```yaml
-steps:
-- kind: invoke
-  component: encoder
-  inputs:
-    input_ids: request.residue_ids
-    attention_mask: request.attention_mask
-  outputs:
-    last_hidden_state: protein.embeddings
-- kind: emit
-  value: protein.embeddings
-  output: embeddings
-  mode: replace
-```
-
-Read the three names from left to right.
+A function can group these choices without hiding them. A reader expands
+the call to inspect the exact steps. For a one-pass classifier, the
+[entire program](../../specs/inference/examples/classify.yaml) needs just
+`invoke` and `emit`.
 
 ```text
-component output port       workflow value             public output
-last_hidden_state  ──────►  protein.embeddings  ──────► embeddings
-                    invoke                       emit
+graph output        program value       published result      application
+     y ──invoke──► predictions ──emit──► scores ──mapping──► confidence
 ```
 
-The workflow uses single static assignment (SSA). A produced name has one
-definition and can have many readers. A second component could consume
-`protein.embeddings` without exposing it. Removing the emit would remove
-the publication and leave the declared result unsatisfied.
+The application name creates no new numerical guarantee. If a score must
+be normalized, express the transformation in the graph or bind a contract
+that actually performs it.
 
 ### Follow a value across iterations
 
-The [converted image workflow](../../tests/fixtures/comfyui_workflows/txt2img_sd15/inference_metadata.yaml#L582-L700)
+The existing [v2 image workflow](../../tests/fixtures/comfyui_workflows/txt2img_sd15/inference_metadata.yaml#L582-L700)
 calls one denoiser with two different conditioning inputs. Guidance combines
 the predictions. The solver produces a fresh `latent.body`. A carry gives
 that value the role of `latent_state` on the next trip and at loop exit.
@@ -139,112 +150,72 @@ The same structure can advance [weather forecasts](../../examples/inference_meta
 A scheduler may anticipate the final decoder and prepare its weights early.
 It must still respect the selected branch, state dependencies and output order.
 
-## Does cross-attention need its own state kind?
-
-Take a speech decoder. The audio stays fixed while the generated text
-changes. Rewinding three tokens must leave the audio intact. Replacing
-the recording invalidates cached projections even if both recordings have
-the same number of frames. These are dependencies a runtime must preserve.
+## What persists across calls?
 
 ```text
-What crosses the call boundary?
-  │
-  ├─ A value used only inside the program
-  │    encoder ──► hidden states ──► decoder       ordinary SSA value
-  │
-  ├─ A managed opaque value
-  │    graph input ──► ops ──► successor          slot_groups
-  │    graph input ──► read only                   no successor
-  │
-  └─ Managed explicit tensors
-       K/V ports, axes, update and access          serving.state_service
-                         │
-                  v2 tensor binding
+inside a program        value ───────────► one or many readers
+across iterations       initial ──► carry ──► next
+across invocations      slot v7 ──► graph ──► candidate v8
+                         │                       │
+                         └── abort keeps v7      └── commit publishes v8
 ```
 
-The operator defines attention and its visibility rules. A provider can
-choose a compatible paged or contiguous backing for an opaque cache. Seeing
-a sliding mask does not by itself authorize discarding history needed by a
-fork or a second reader. A state group coordinates management independently
-of either binding. A single turn can commit changes across groups.
+Use the shortest lifetime that expresses the dependency. A speech decoder
+can use the encoder result throughout a loop without allocating a permanent
+slot. If a later turn must reuse a projection, bind it explicitly and
+retain its source identity. A new recording invalidates cached projections
+even when it has the same length. Rewinding generated text must preserve
+the original recording.
 
-**Why the v2 tensor tags remain.** The
-[resolved plan](../../crates/nxrt-metadata/src/state_plan.rs) maps
-`encoder` and `cross_attention` to the same source coordinates. The
-[decoder projection](../../crates/nxrt-metadata/src/decoder_abi.rs)
-still needs to distinguish explicit cross K/V pairs. A shape cannot tell
-a key from a value or an audio frame from a generated token. See the
-[opaque](../../specs/INFERENCE_METADATA.md#121-state-groups-and-opaque-slots)
-and [tensor](../../specs/INFERENCE_METADATA.md#122-explicit-tensor-bindings)
-contracts for the exact fields.
+Graph types and operators establish the transition. An input port without
+a successor is a reader. The same slot may have differently named ports
+on two graphs. The provider chooses a physical representation. A visibility
+rule alone grants no permission to discard history needed by another reader.
+A caller can initialize an opaque value directly or ask a compatible host
+to construct one. Ordinary tensor feedback remains expressible through
+typed values and carries.
 
-**Simplification target, outside the v2 wire contract.** Derive a common
-plan from proven graph facts and the binding. Keep source identity,
-coordinate domain, read and successor relationships, retention and recovery
-explicit wherever inference would be ambiguous. Limit pair roles, axes,
-write cursors and aliasing to tensor adapters. Retire a tag only when all
-consumers can recover its meaning without guessing from names or shapes.
-Check a source change, a text rewind, a K/V swap and a mixed opaque/tensor
-commit against the same reference. A new algorithm with an existing
-feedback contract should require no additional workflow kind.
+Groups declare management relationships. Permission to fork does not
+establish that a particular cut is available. Check all dependencies
+before moving a single member. A turn can publish changes across several
+groups. Output operations have their own semantics. A read and an event
+can happen together without advancing the state version. See
+[state and transactions](../../specs/INFERENCE_METADATA.md#state-and-transactions).
 
-## What persists and what becomes visible?
+## How does an application discover the model?
 
-| Need | v2 representation | Responsibility at execution |
-| --- | --- | --- |
-| Carry a tensor | `workflow.state` declares its contract, scope, initializer and recurrence. A loop identifies its next value. | Check shape evolution and preserve active rows. |
-| Manage explicit tensor ports together | `workflow.serving.state_service.groups.<id>.binding` owns their axes, aliases and port templates. | Honor the observable tensor interface. |
-| Share opaque graph state | `workflow.slot_groups.<id>.binding.slots` binds typed slots to component ports independently of serving. | The caller owns the bundle. A provider chooses physical storage. A managed port cannot also receive an ordinary tensor binding. |
-| Coordinate recovery | Group `recovery.branch_access` authorizes branching and `coordinate_with` declares dependencies. | Resolve the dependency closure and check live recoverable positions before changing any member. |
-| Order external effects | `workflow.effects` declares retry and speculation safety. Components name the domains they touch. | Lowering orders accesses and joins. Retrying an irreversible action requires an explicit safe contract. |
-
-For example, a prefill call may produce a successor for a cache slot and
-a decoder may read that slot through a differently named port. The group
-can coordinate it with a recurrent slot. Reading orders the access without
-creating a new committed version. A request to rewind both must fail if
-either lacks the required history. No static rollback depth or page size
-is implied. See [state operators](STATE_OPERATORS.md) and [ownership](decisions/state.md).
-
-An `emit` records an output operation. Its visibility depends on the turn.
-
-- `materialized` is the default family. Replace a value or append along a growth axis. `events` delivers ordered occurrences. Versioned `revisions` supports append, replace, retract and finalize.
-- `publication_mode` defaults to `commit_only`. A failed turn publishes none of its pending outputs. An earlier committed turn stays visible.
-- `provisional_revisions` requires revision outputs throughout and a consumer that can reconcile commit or abort to the recorded baseline. Closing a stream with `finalize` does not commit the turn.
-
-A transport decides framing and backpressure. An output operation alone
-does not guarantee incremental delivery. See [streaming](STREAMING_WORKFLOW.md).
-
-## From a document to execution
-
-1. **Read.** The [version gate](../../crates/nxrt-metadata/src/version.rs) requires the literal `v2` in JSON or YAML. Core syntax, ONNX opsets, package container and optional ABI versions evolve independently.
-2. **Expand.** The [parser](../../crates/nxrt-metadata/src/parser.rs) expands compact tensor group wiring such as `port_templates`, invoke `state_groups` and loop `carried_groups`. This avoids repeating every layer's ports in the authored file.
-3. **Check.** JSON Schema checks document structure. Semantic validation checks references, types, shapes, effects and state relationships. Package validation also checks artifacts. A session must still verify actual graph bindings and provider support.
-4. **Resolve and lower.** [Select a program](../../crates/nxrt-metadata/src/schema/pipeline.rs) and [compile it](../../crates/nxrt-metadata/src/lowering.rs). The compiler derives effect transitions, branch joins, loop dependencies and the resolved state plan. Authors do not serialize effect tokens, device transfers or a second decoder ABI.
-5. **Execute.** The [interpreter](../../crates/nxrt-engine/src/pipeline/workflow/mod.rs) drives component calls and turn publication. A specialized path must preserve setup, carried values, effects and observable outputs. If a shortcut cannot prove equivalence, retain the generic path when supported.
-
-## Keeping the contract current
-
-The [schema simplification](https://github.com/justinchuby/nxrt/pull/3592)
-removed the ladder of minor-version gates and introduced compact state
-wiring. The [operator and state separation](https://github.com/justinchuby/nxrt/pull/4492)
-removed `StateGroupProperties`, including per-algorithm variants for
-recurrent cells and convolution. The [binding split](https://github.com/justinchuby/nxrt/pull/4816)
-moved `StateKind` into `TensorStateBinding`. [Native slots](https://github.com/justinchuby/nxrt/pull/4819)
-use the same management contract without those tensor fields.
-The [v2 revision](https://github.com/justinchuby/nxrt/pull/5269)
-separated group management from typed bindings and recovery. Rebuild old
-documents from source using the [migration table](../genai/AUTHORING_GUIDE.md#rebuilding-a-v1-document).
-Changing a version string cannot supply missing semantics.
-
-When changing the contract, update the [Rust types](../../crates/nxrt-metadata/src/schema/),
-[generated schema and registry](../../schema/README.md), normative rules,
-affected examples and validation tests together. Keep this page focused
-on decisions that change how a reader understands or executes a package.
-
-From the repository root, validate both documents without loading weights.
-
-```sh
-cargo run -p nxrt-metadata --bin validate_metadata -- --metadata-only \
-  examples/inference_metadata/catalogue/12-esm2-protein-encoder.yaml \
-  tests/fixtures/comfyui_workflows/txt2img_sd15/inference_metadata.yaml
+```mermaid
+flowchart TD
+  A["Inspect program signatures"] --> B["Direct typed invocation"]
+  A --> C["Resolve declared public port mappings"]
+  A --> D["Match versioned interface contracts"]
+  H["Trusted application drivers"] --> D
+  B --> I["Describe each entry and its availability"]
+  C --> I
+  D --> I
+  I --> P["Prepare the selected program and check resources"]
 ```
+
+In the generation package, a generic client can exchange token IDs.
+A text client needs a tokenizer and the declared completion contract.
+An optional driver can be absent without taking away the token program.
+A microphone, a network socket or an authenticated service still needs
+host approval. A package cannot grant itself authority.
+
+Keep three decisions separate. A driver interprets a task. A component
+provider resolves an executable step. An execution provider runs a graph
+region. Each can use the same identity and diagnostic conventions without
+sharing privileges. Bind actual calls once during preparation. A registered
+name that cannot run on the requested path should produce a reason before
+the turn begins.
+
+## What demonstrates portability?
+
+Freeze a reader and its providers. Give another author the core
+specification. Load a novel composition offline and compare it to a direct
+reference. Disable every specialized function executor and repeat. Then
+substitute one component, change a termination rule and remove an optional
+driver. The results should follow the new definitions, with only the
+dependent interface unavailable. Compare the next turn as well as the first
+output. See the [function cases](../../specs/inference/FUNCTIONS.md#conformance)
+and [application cases](../../specs/inference/INTERFACES.md#conformance).

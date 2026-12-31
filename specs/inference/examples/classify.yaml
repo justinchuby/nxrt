@@ -1,0 +1,21 @@
+schema_version: v3
+default: predict
+components:
+  score: {graph: graphs/classifier.onnx}
+programs:
+  predict:
+    inputs:
+      features: {dtype: float32, shape: [1, 16]}
+    outputs:
+      scores: {dtype: float32, shape: [1, 4]}
+    body:
+      - invoke:
+          component: score
+          inputs: {x: features}
+          outputs: {y: predictions}
+      - emit: {value: predictions, output: scores}
+interfaces:
+  classify:
+    program: predict
+    inputs: {sample: features}
+    outputs: {confidence: scores}
