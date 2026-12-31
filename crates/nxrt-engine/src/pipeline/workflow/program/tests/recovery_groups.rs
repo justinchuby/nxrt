@@ -209,3 +209,54 @@ fn initial_state_requires_the_declared_mode_and_all_consumers_agree() -> Result<
     assert_eq!(run(&mut rt, "projection", 2.)?, [6.; 4]);
     Ok(())
 }
+
+#[test]
+fn retained_projection_tracks_source_snapshots_across_decoder_recovery() -> Result<()> {
+    let mut rt = bind(document()?, sessions()?, Names::new())?;
+    let mut foreign = bind(document()?, sessions()?, Names::new())?;
+    let root = rt.checkpoint("decoder")?;
+    run(&mut rt, "encoder", 1.)?;
+    assert!(
+        rt.retain_projection("encoder", arguments(9.)?, BUDGET, &|| false)
+            .is_err()
+    );
+    assert_eq!(matrix(rt.state("encoder")?)?, [1.; 4]);
+    let project = |rt: &mut ProgramRuntime| {
+        rt.retain_projection("projection", arguments(2.)?, BUDGET, &|| false)
+    };
+    let consume = |rt: &mut ProgramRuntime, pin: &RetainedProjection| -> Result<Vec<f32>> {
+        let result =
+            rt.run_with_projection("decoder", Names::new(), pin, &[("y", "x")], BUDGET, &|| {
+                false
+            })?;
+        assert_eq!(result.invocations.iter().sum::<usize>(), 1);
+        Ok(result.values["y"].to_vec_f32())
+    };
+    let pin = project(&mut rt)?;
+    assert!(consume(&mut foreign, &pin).is_err());
+    assert!(
+        rt.run_with_projection(
+            "decoder",
+            arguments(8.)?,
+            &pin,
+            &[("y", "x")],
+            BUDGET,
+            &|| false
+        )
+        .is_err()
+    );
+    assert_eq!(consume(&mut rt, &pin)?, [3.; 4]);
+    assert_eq!(consume(&mut rt, &pin)?, [6.; 4]);
+    rt.restore(&root)?;
+    assert_eq!(consume(&mut rt, &pin)?, [3.; 4]);
+    run(&mut rt, "encoder", 0.)?;
+    assert!(consume(&mut rt, &pin).is_err());
+    let fresh = project(&mut rt)?;
+    run(&mut rt, "encoder", 5.)?;
+    let error = consume(&mut rt, &fresh).unwrap_err();
+    assert!(error.to_string().contains("state.encoder"), "{error:#}");
+    assert_eq!(matrix(rt.state("decoder")?)?, [3.; 4]);
+    let fresh = project(&mut rt)?;
+    assert_eq!(consume(&mut rt, &fresh)?, [11.; 4]);
+    Ok(())
+}

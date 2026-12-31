@@ -5,6 +5,8 @@ use nxrt_metadata::program::{resolve::*, *};
 use nxrt_session::{HostTensorAllocator, InferenceSession, IoMeta, Tensor};
 use std::sync::Arc;
 mod execute;
+mod projection;
+pub use projection::RetainedProjection;
 mod steps;
 pub use steps::{
     PreparedStep, StepBindings, StepCandidate, StepCompletion, StepEvent, StepProvider,

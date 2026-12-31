@@ -51,7 +51,7 @@ pub use invoke::{
     KvAppendFootprint, KvBlocks, KvDirect, KvExport, KvImport, KvOwner, KvRowAccess, KvRowStore,
     KvTransfer, PendingAppendChunk, PendingInvocation, ProjectedKv, RowAppend, RowRead,
     RowReplacement, SharedStateInput, SlotBinding, SlotFrame, SlotRecovery, SlotResults,
-    SlotTrajectory, StateMigration, StateOwner, StateRequirements, StateSlots,
+    SlotTrajectory, SnapshotIdentity, StateMigration, StateOwner, StateRequirements, StateSlots,
     StateStorageRetention, StateStorageUnits, StateStorageUsage, StateUnitBytes, StateValue,
     StoredKv, TensorKvBinding, TensorLink,
 };
