@@ -35,3 +35,9 @@ ports and scalar attributes for ResidualRms and SwishMul. Validate the
 live graph after reload and the actual operand order before replay.
 Count closed proposals separately from applied rewrites. Keep standard
 single-node SwiGLU on its native admission path.
+
+Use one closed::Planner per pass for alternative patterns and grouped
+replacements. Reserve a shared mask conversion with all its readers and
+a recurrent convolution with its readout. Keep packed member validation
+in the Device adapter. Decode RotaryPhase with typed positions, frequency,
+cosine and sine ports, then validate live layout and retained consumers.

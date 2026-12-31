@@ -84,3 +84,7 @@ provider catalog. Exercise the shared catalog through nxrt-bench validation.
 Keep the optional diagnostic report store safe Rust. Each provider supplies
 its catalog and owns the store and registration lifetimes. Do not add a
 global provider list or put ABI pointer handling in the optimizer.
+
+Use Selection::commit_group for cooperating new dispatches. Check each
+member against earlier reservations and restore the original owners and
+skipped set on rejection. Keep upgrades of existing regions separate.

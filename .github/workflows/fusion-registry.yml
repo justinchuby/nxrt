@@ -44,6 +44,7 @@ jobs:
           cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation silu
           cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation local_swish
           cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu
+          cargo test --locked -p nxrt-ep-amdgpu --lib --features fusion-ablation -- cache_attention:: rotary_phase:: residual_rms:: swiglu:: recurrent_region::
           cargo test --locked -p nxrt-ep-qnn --features fusion-ablation --lib
           cargo test --locked -p nxrt-session --features fusion-ablation --test packed_fusion_perf --test affine_moe
       - name: Verify actual CPU plans and outputs

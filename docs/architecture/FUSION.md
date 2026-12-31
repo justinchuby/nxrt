@@ -1635,3 +1635,32 @@ Run `cargo test -p nxrt-ep-qnn --features fusion-ablation` for mock coverage.
 The six matrix cases check exact disable, failed preflight and successful
 retry. Mock compilation does not verify QAIRT numerical parity or latency on
 HTP or Adreno. Vendor-internal rewrites remain opaque.
+
+### AMDGPU cooperating dispatches
+
+All seven private passes use [closed::Planner](../../crates/nxrt-ep-amdgpu/src/closed.rs).
+One immutable graph schedule covers each pass. The optimizer's
+`Selection::commit_group` reserves fresh dispatches in order. A conflict
+releases only members of that group, preserving previously accepted plans.
+This decision covers proposal ownership. The Device adapter still checks
+the actual partition and reports applied changes separately.
+
+| AMD rule | Reservation and validation |
+| --- | --- |
+| ResidualRms and SwishMul | Single typed replacements with explicit result ports |
+| RotaryPhase | Two typed results ordered cosine then sine even when graph outputs are reversed. DensePhase checks live INT64 positions, FP32 frequency and dense result shapes. Retained execution additionally checks immutable frequency and ordered consumers |
+| F16CacheAttention | Publish context, key and value at the attention dispatch |
+| GraphMaskedF16CacheAttention | Reserve the raw mask region or the conversion and every converted reader together |
+| RecurrentRegion | Reserve convolution and readout together, including the optional terminal normalization |
+| PairedRecurrentQ8 | Check the compound dispatch before handing the three packed members to the adapter |
+
+Run `cargo test -p nxrt-optimizer -p nxrt-ep-amdgpu --lib --features fusion-ablation`.
+The optimizer test `cooperating_dispatches_rollback_only_the_current_group`
+covers overlap with a previous anchor, an earlier member and a skipped node.
+The Apple Silicon host subset exercises ResidualRms, SwishMul and RotaryPhase.
+The rotary wire test drops the source graph, loads ONNX, validates the
+reversed public order and rejects detached, wrong-version and malformed calls.
+Linux CI also selects cache attention and recurrent host tests. The cache and
+recurrent calls still require provider artifacts. Linux type checks alone do
+not establish successful compilation of a real region, GPU parity, ablation
+hits or throughput on ROCm.

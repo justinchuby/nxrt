@@ -652,17 +652,17 @@ impl<'a> Selection<'a> {
             return false;
         };
         let inside = |n| n == anchor || region.consumed.contains(&n);
-        if region
-            .published
-            .iter()
-            .any(|&v| !g.value(v).producer().is_some_and(inside))
-        {
+        if region.published.iter().any(|&v| {
+            !g.try_value(v)
+                .and_then(|value| value.producer())
+                .is_some_and(inside)
+        }) {
             return false;
         }
         for id in std::iter::once(anchor).chain(region.consumed.iter().copied()) {
             if (skipped.contains(&id)
                 && !(upgrading && self.owner.get(&id).is_some_and(|&parent| inside(parent))))
-                || (!upgrading && self.regions.contains_key(&id))
+                || (!upgrading && (self.regions.contains_key(&id) || self.owner.contains_key(&id)))
                 || !self.positions.contains_key(&id)
             {
                 return false;
@@ -775,6 +775,39 @@ impl<'a> Selection<'a> {
         enabled: impl FnOnce() -> bool,
     ) -> bool {
         self.reserve(region, skipped, false, enabled)
+    }
+
+    /// Reserve cooperating, disjoint dispatches or leave all of them available.
+    /// Each check sees the effective dispatch locations of earlier members.
+    /// This accepts fresh candidates only, so rollback needs just their anchors
+    /// and never has to reconstruct a previous plan or clone the graph index.
+    pub fn commit_group(
+        &mut self,
+        regions: impl IntoIterator<Item = Candidate>,
+        skipped: &mut HashSet<NodeId>,
+    ) -> bool {
+        let mut regions = regions.into_iter();
+        if regions.size_hint().1 == Some(1) {
+            return regions
+                .next()
+                .is_some_and(|r| self.commit(r, skipped, || true));
+        }
+        let mut added = Vec::new();
+        for region in regions {
+            let anchor = region.anchor;
+            if !self.commit(region, skipped, || true) {
+                for id in added {
+                    let previous = self.regions.remove(&id).expect("fresh group dispatch");
+                    for source in previous.consumed {
+                        self.owner.remove(&source);
+                        skipped.remove(&source);
+                    }
+                }
+                return false;
+            }
+            added.push(anchor);
+        }
+        !added.is_empty()
     }
 
     /// Only an explicit compound match may absorb a previous anchor.
@@ -1009,6 +1042,32 @@ mod tests {
             None
         );
         assert_eq!(left[&a], 10);
+    }
+
+    #[test]
+    fn cooperating_dispatches_rollback_only_the_current_group() {
+        let mut graph = Graph::new();
+        let [x, a, b, c, d, e, f] =
+            std::array::from_fn(|_| graph.create_value(DataType::Float32, static_shape([1])));
+        graph.add_input(x);
+        let order = [(x, a), (a, b), (b, c), (c, d), (d, e), (e, f)].map(|(i, o)| {
+            graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(i)], vec![o]))
+        });
+        graph.add_output(f);
+        let [n0, n1, n2, n3, n4, n5] = order;
+        let mut plan = Selection::new(&graph, &order);
+        let mut skipped = HashSet::new();
+        assert!(plan.commit(Candidate::new(n1, [n0]), &mut skipped, || true));
+        let pair = || Candidate::new(n3, [n2]);
+        for conflict in [n1, n2, n3] {
+            assert!(!plan.commit_group([pair(), Candidate::new(n5, [conflict, n4])], &mut skipped));
+            assert_eq!(skipped, HashSet::from([n0]));
+            assert_eq!(plan.owner, HashMap::from([(n0, n1)]));
+            assert_eq!(plan.regions.len(), 1);
+        }
+        assert!(plan.commit_group([pair(), Candidate::new(n5, [n4])], &mut skipped));
+        assert_eq!(skipped, HashSet::from([n0, n2, n4]));
+        assert_eq!(plan.regions.len(), 3);
     }
 
     #[test]
