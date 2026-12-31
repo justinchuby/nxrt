@@ -109,10 +109,7 @@ fn build_fused_matmul_bias(
     k: usize,
     n: usize,
 ) -> Box<dyn Kernel> {
-    let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
-    // The fusion lives in `com.microsoft`, not the default domain -- a plain
-    // `Node::new` gets `NoEpForOp` here, which is itself a small piece of
-    // evidence that nothing had ever built this kernel from a bench.
+    let mut node = common::test_call("FusedMatMulBias", 3);
     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     let mut kernel = provider
         .get_kernel(&node, &[vec![m, k], vec![k, n], vec![n]], 1)

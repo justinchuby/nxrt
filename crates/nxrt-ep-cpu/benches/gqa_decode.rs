@@ -211,7 +211,16 @@ fn gqa_kernel(
     kv_num_heads: usize,
     input_shapes: &[Vec<usize>],
 ) -> Box<dyn Kernel> {
-    let mut node = Node::new(NodeId(0), "GroupQueryAttention", vec![], vec![]);
+    let mut node = Node::new(
+        NodeId(0),
+        "GroupQueryAttention",
+        (0..7).map(|i| Some(nxrt_ir::ValueId(i))).collect(),
+        vec![
+            nxrt_ir::ValueId(7),
+            nxrt_ir::ValueId(8),
+            nxrt_ir::ValueId(9),
+        ],
+    );
     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     node.attributes
         .insert("num_heads".into(), Attribute::Int(num_heads as i64));

@@ -82,7 +82,7 @@ fn run_at_revision(
     cpu: &CpuExecutionProvider,
     opset: u64,
 ) -> nxrt_ep_api::Result<Vec<f32>> {
-    let mut node = Node::new(NodeId(0), case.op, vec![], vec![]);
+    let mut node = common::test_call(case.op, case.inputs.len());
     node.set_domain(case.domain);
     for (name, value) in &case.attrs {
         node.attributes.insert((*name).into(), value.clone());

@@ -30,13 +30,18 @@ fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_unt
     .with_workspace_pool(pool.clone())
     .unwrap();
     let provider = CpuExecutionProvider::initialized_with_resources(resources).unwrap();
-    let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
+    let mut node = Node::new(
+        NodeId(0),
+        "MatMulNBits",
+        (0..6).map(|i| Some(nxrt_ir::ValueId(i))).collect(),
+        vec![nxrt_ir::ValueId(6)],
+    );
     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [("K", 16), ("N", 4), ("bits", 4), ("block_size", 16)] {
         node.attributes.insert(name.into(), Attribute::Int(value));
     }
     let mut kernel = provider.get_kernel(&node, &[vec![1, 16]], 1).unwrap();
-    kernel.set_constant_inputs(&[false, true, true, true, true]);
+    kernel.set_constant_inputs(&[false, true, true, true, true, false]);
     let mut activation = [0.5f32; 16];
     let packed: [u8; 64] = std::array::from_fn(|i| if i % 2 == 0 { 0x99 } else { 0xab });
     let scales = [half::f16::from_f32(1.); 4];

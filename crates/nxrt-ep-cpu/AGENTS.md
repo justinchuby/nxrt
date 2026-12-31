@@ -56,7 +56,9 @@ pattern recovery and register its private results with `register_exact` and
 `Exposure::Native`. Keep existing plugin-visible calls explicitly visible.
 Use `lookup_node` for executable calls including preparation and metadata
 hooks. Pass the effective private revision and actual positional slots in
-direct provider tests. Use catalog lookup for name-only queries.
+direct provider tests and benchmarks. Use `common::test_call` for dense
+single-output fixtures in the benchmark harness. Spell out missing inputs
+and extra outputs explicitly. Use catalog lookup for name-only queries.
 Test observed intermediates as well as the fused case. Preserve cache alias
 checks and lazy weight delivery when replacing a kernel boundary.
 
