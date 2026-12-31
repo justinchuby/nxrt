@@ -326,9 +326,11 @@ exercise both tickets in sequence and check stale results are cleared.
    Leaving the foreground stops playback. Backgrounding discards both the
    recording and edited text.
 
-This pinned export uses character IDs. Normalize ASCII letters to lower
-case, treat sentence punctuation and whitespace as boundaries and keep
-apostrophes and hyphens. Interleave zero between characters and at both ends.
+The [Rust character driver](../../crates/nxrt-engine/src/application/synthesis.rs)
+uses the [declared vocabulary and port bindings](workflows/mms/inference_metadata.json).
+It normalizes ASCII letters to lower
+case, treats sentence punctuation and whitespace as boundaries and keeps
+apostrophes and hyphens. It interleaves zero between characters and at both ends.
 The character k itself has ID zero, so every position, even a zero, gets
 attention mask one. Feed two Int64 tensors of shape [1, sequence] named
 `input_ids` and `attention_mask`. Request only the Float32 `waveform` output.

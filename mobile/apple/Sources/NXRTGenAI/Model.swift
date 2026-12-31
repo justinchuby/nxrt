@@ -89,6 +89,10 @@ public final class Model: Sendable {
     }
   }
 
+  public func prepareSynthesis() async throws -> Synthesizer {
+    Synthesizer(tensors: try await prepareTensors(contract: "pkg.nxrt.synthesis.characters"))
+  }
+
   public func prepareForeground() async throws -> ForegroundModel {
     ForegroundModel(tensors: try await prepareTensors(contract: "pkg.nxrt.foreground"))
   }
@@ -152,6 +156,28 @@ public struct ForegroundModel: Sendable {
     let result = try await tensors.run(["rgb": rgb], outputs: ["mask"])
     guard let mask = result["mask"] else { throw NXRTError("Missing foreground mask. Check the native SDK version.") }
     return mask
+  }
+
+  public func close() async { await tensors.close() }
+}
+
+/// One complete mono float32 prediction at its source sample rate.
+public struct Waveform: Sendable {
+  public let samples: Tensor
+  public let sampleRate: Int
+}
+
+public struct Synthesizer: Sendable {
+  fileprivate let tensors: TensorModel
+
+  public func synthesize(_ text: String) async throws -> Waveform {
+    let bytes = Data(text.utf8)
+    let input = Tensor(dataType: 2, shape: [Int64(bytes.count)], bytes: bytes)
+    let result = try await tensors.run(["text": input], outputs: ["samples", "sample_rate"])
+    guard let samples = result["samples"], let rate = try result["sample_rate"]?.int64s().first, rate > 0 else {
+      throw NXRTError("Incomplete waveform. Check the native SDK version.")
+    }
+    return Waveform(samples: samples, sampleRate: Int(rate))
   }
 
   public func close() async { await tensors.close() }

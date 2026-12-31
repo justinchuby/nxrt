@@ -52,8 +52,9 @@ internal class Stage private constructor(
         }
 
         inline fun <T> withModel(name: String, graph: File, maxLoadBytes: Long? = null,
-                                 admission: HostAdmission? = null, body: (Model) -> T): T {
-            val folder = assemble("$name/inference_metadata.json", listOf(graph to "model.onnx"))
+                                 admission: HostAdmission? = null, sidecar: Pair<File, String>? = null,
+                                 body: (Model) -> T): T {
+            val folder = assemble("$name/inference_metadata.json", listOfNotNull(graph to "model.onnx", sidecar))
             try {
                 return Model.inspect(folder.absolutePath, maxLoadBytes, admission).use(body)
             } finally {

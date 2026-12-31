@@ -2,6 +2,7 @@
 //! incremental input, even for recurrent graphs or symbolic time axes.
 use super::classification::{self, ClassificationInterface, Classifier};
 use super::foreground::{self, ForegroundInterface, ForegroundModel};
+use super::synthesis::{self, SynthesisInterface, Synthesizer};
 use super::{ApplicationIo, ApplicationSession, EngineConfig, PreparedWorkflowPackage, interface};
 use crate::transcription::paired::{SpeechContract, SpeechModel};
 use anyhow::{Context, Result, bail, ensure};
@@ -17,6 +18,7 @@ pub enum Interface {
     Speech(SpeechInterface),
     Classification(ClassificationInterface),
     Foreground(ForegroundInterface),
+    Synthesis(SynthesisInterface),
 }
 
 #[derive(Debug, Serialize)]
@@ -138,6 +140,9 @@ impl InspectedModel {
         let drivers: &[(&str, Project)] = &[
             (classification::ID, |m, io| {
                 ClassificationInterface::read(m, io).map(Interface::Classification)
+            }),
+            (synthesis::ID, |m, io| {
+                SynthesisInterface::read(m, io).map(Interface::Synthesis)
             }),
             (foreground::ID, |m, io| {
                 ForegroundInterface::read(m, io).map(Interface::Foreground)
@@ -270,6 +275,7 @@ pub enum FiniteModel {
     Tensors(TensorModel),
     Classification(Classifier),
     Foreground(ForegroundModel),
+    Synthesis(Synthesizer),
 }
 impl FiniteModel {
     pub fn run(
@@ -281,6 +287,7 @@ impl FiniteModel {
             Self::Tensors(model) => model.run(inputs, outputs),
             Self::Classification(model) => model.run(inputs, outputs),
             Self::Foreground(model) => model.run(inputs, outputs),
+            Self::Synthesis(model) => model.run(inputs, outputs),
         }
     }
 }
@@ -291,8 +298,45 @@ impl Selection {
             "nxrt.tensor" => self.prepare_tensors().map(FiniteModel::Tensors),
             classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
             foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
+            synthesis::ID => self.prepare_synthesis().map(FiniteModel::Synthesis),
             id => bail!("contract {id} needs a different driver, select a finite tensor contract"),
         }
+    }
+
+    pub fn prepare_synthesis(mut self) -> Result<Synthesizer> {
+        let Availability::NeedsPreparation {
+            io: Interface::Synthesis(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select character synthesis before preparing speech output")
+        };
+        let package = &self.model.package;
+        let text = package.text_artifact(&io.vocabulary, "synthesis vocabulary")?;
+        let table: std::collections::BTreeMap<char, i64> = serde_json::from_str(&text)
+            .context("expected a JSON map of characters to token IDs")?;
+        ensure!(
+            io.alphabet
+                .chars()
+                .chain((!io.separators.is_empty()).then_some(' '))
+                .all(|c| table.get(&c).is_some_and(|&id| id >= 0)),
+            "incomplete synthesis vocabulary, supply nonnegative IDs for the alphabet and separator space"
+        );
+        let model = if io.private_nodes {
+            // The directory interpreter owns node-local state such as random operators.
+            // Recheck the installed document before graph loading and the admitted
+            // metadata before exposing this prepared executor.
+            let root = package.checked_directory()?;
+            let engine = crate::Engine::from_dir(root, self.model.config)?;
+            ensure!(
+                serde_json::to_value(engine.metadata())?
+                    == serde_json::to_value(package.metadata())?,
+                "synthesis metadata changed during preparation, inspect the installation again"
+            );
+            TensorModel(ApplicationSession::bind(engine, None)?)
+        } else {
+            self.model.prepare_tensors(None)?
+        };
+        Ok(Synthesizer { model, io, table })
     }
 
     pub fn prepare_foreground(mut self) -> Result<ForegroundModel> {
@@ -388,6 +432,11 @@ impl InspectedModel {
 
     pub fn prepare_speech(self) -> Result<SpeechModel> {
         self.resolve(None, Some((paired::ID, 1)))?.prepare_speech()
+    }
+
+    pub fn prepare_synthesis(self) -> Result<Synthesizer> {
+        self.resolve(None, Some((synthesis::ID, 1)))?
+            .prepare_synthesis()
     }
 
     pub fn prepare_foreground(self) -> Result<ForegroundModel> {
