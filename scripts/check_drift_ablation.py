@@ -16,6 +16,8 @@ from onnx import TensorProto as T, helper as h, save
 
 # Wire name, source rewrite, physical selector. ProjectedGLU shares SplitGLU's controls.
 RULES = {
+    "PairwiseDistance": ("DriftPairwiseDistance", None),
+    "PackedRows": ("DriftPackedRows", None),
     "SumSquares": (None, "DriftL2Square"),
     "PermutedGate": (None, "DriftPermutedGate"),
     "Snake": (None, "DriftSnake"),
@@ -111,6 +113,40 @@ class Case:
             imports.append(h.make_opsetid("pkg.nxrt._private.drift", 1))
         # export-precision: Synthetic ablations require the exact typed ports of each kernel.
         save(h.make_model(graph, opset_imports=imports, ir_version=12), path)
+
+
+def source_calls():
+    for op in ("ReduceL2", "ReduceSumSquare"):
+        c = Case("PairwiseDistance", op)
+        x = c.fp("x", [3, 5])
+        y = c.fp("y", [4, 5])
+        a = c.emit("Unsqueeze", [x, c.constant([1])], "a", [3, 1, 5], T.FLOAT)
+        b = c.emit("Unsqueeze", [y, c.constant([0])], "b", [1, 4, 5], T.FLOAT)
+        diff = c.emit("Sub", [a, b], "diff", [3, 4, 5], T.FLOAT)
+        c.emit(op, [diff, c.constant([2])], "out", [3, 4], T.FLOAT, keepdims=0, result=True)
+        yield c
+    for bits in (2, 4, 8):
+        for explicit in (True, False):
+            c = Case("PackedRows", f"{bits}-{'explicit' if explicit else 'midpoint'}")
+            idx = c.feed("indices", [3], T.INT64, [2, 0, 2])
+
+            def rows(name, count):
+                size = (count * bits + 7) // 8
+                c.constants.append(h.make_tensor(name, T.UINT8, [3, size], c.rng.randbytes(3 * size), raw=True))
+                data = c.emit("Gather", [name, idx], name + "_rows", [3, size], T.UINT8)
+                return c.emit("Unpack", [data, c.constant(count)], name + "_unpacked", [3, count], T.UINT8, bits=bits)
+
+            values = rows("packed", 36)
+            c.constants.append(h.make_tensor("scales", T.FLOAT, [3, 3], [0.125, 0.25, 0.5, 0.25, 0.5, 1., 0.5, 1., 2.]))
+            scale = c.emit("Gather", ["scales", idx], "scale", [3, 3], T.FLOAT)
+            if explicit:
+                zero = rows("zeros", 3)
+            else:
+                c.constants.append(h.make_tensor("mid", T.UINT8, [], [1 << (bits - 1)]))
+                shape = c.emit("Shape", [scale], "size", [2], T.INT64)
+                zero = c.emit("Expand", ["mid", shape], "zeros", [3, 3], T.UINT8)
+            c.emit("DequantizeLinear", [values, scale, zero], "out", [3, 36], T.FLOAT, axis=-1, block_size=16, result=True)
+            yield c
 
 
 def immutable_calls():
@@ -473,7 +509,7 @@ def measure(args, case, path, route):
     source, physical = case.source, case.physical
     key = "drift/" + (source if route == "rewrite" else physical)
     cmd = [args.bench, "ablate", "--model", path, "--fusion", key, "--exact",
-           "--atol", "0" if case.op in {"RoundedProjection", "SplitGLU", "ProjectedGLU", "ScatterElementsPair", "TensorScatterPair", "NgramIndex"} else "1e-6", "--rtol", "0"]
+           "--atol", "0" if case.op in {"PackedRows", "RoundedProjection", "SplitGLU", "ProjectedGLU", "ScatterElementsPair", "TensorScatterPair", "NgramIndex"} else "1e-6", "--rtol", "0"]
     verify = route == "rewrite" or case.source is None
     if verify:
         cmd.append("--verify-reload")
@@ -514,9 +550,14 @@ def measure(args, case, path, route):
             or control["rules"] != [key] or control["observed_rules"] != [key]
             or not math.isfinite(control["max_abs"])
             or [(s["changed"], s["skipped"]) for s in counts] != [(1, 0), (0, skips)]
-            or not partitions[0]):
+            or (case.physical is not None and not partitions[0])):
         raise RuntimeError(f"missing evidence: {run.stdout}")
-    if route == "rewrite":
+    if case.physical is None:
+        # Standalone GraphOp dispatch has no compiled partition. Require the
+        # entire executable plan to be this one call, even after reload.
+        valid = (route == "rewrite" and active["plan"] == [wire]
+                 and bool(graphs[1]) and wire not in graphs[1])
+    elif route == "rewrite":
         # A disabled source pass can legitimately fall back to individual operators.
         valid = graphs[0] == [wire, *case.tail] and wire not in graphs[1] and bool(graphs[1])
     else:
@@ -573,9 +614,14 @@ def run_suite(args, root):
     elif args.immutable_calls:
         cases = list(immutable_calls())
     else:
-        cases = [*projections(), *scatters(), *packed_projections(), *gates(), *rotations(), *streams(), *indices()]
-        if len({c.name for c in cases}) != 51 or len(cases) != 51:
-            raise RuntimeError("Expected 51 distinct Drift fixtures")
+        cases = [*source_calls(), *projections(), *scatters(), *packed_projections(),
+                 *gates(), *rotations(), *streams(), *indices()]
+        if len({c.name for c in cases}) != 59 or len(cases) != 59:
+            raise RuntimeError("Expected 59 distinct Drift fixtures")
+        if args.partitioned_only:
+            cases = [c for c in cases if c.physical is not None]
+            if len(cases) != 51:
+                raise RuntimeError("Expected 51 partitioned fixtures")
     failures = []
     for case in cases:
         path = root / (case.name + ".onnx")
@@ -583,6 +629,9 @@ def run_suite(args, root):
         if args.fixtures:
             continue
         routes = ("compiler",) if case.source is None else ("rewrite", "compiler", "plugin")
+        if case.physical is None:
+            # A standalone graph kernel only has a source rewrite control.
+            routes = ("rewrite",)
         for route in routes:
             try:
                 check(args, case, path, route)
@@ -636,6 +685,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     family = parser.add_mutually_exclusive_group()
     family.add_argument("--replay-log", type=Path, help="summarize a complete serial Metal replay timing log")
+    family.add_argument("--partitioned-only", action="store_true",
+                        help="compare the 51 common cases with builds predating standalone calls")
     family.add_argument("--immutable-calls", action="store_true",
                         help="check private reductions and gates with fixed parameter inputs")
     family.add_argument("--terminal-math", action="store_true",

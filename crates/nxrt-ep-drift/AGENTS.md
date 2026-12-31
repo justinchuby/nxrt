@@ -241,3 +241,8 @@ the physical key extent before graph submission. A cached shape does not
 certify the next request's lengths. Keep observable score stages separate.
 Test masked scores, empty rows and nonfinite gradients with verified model
 functions through the selected Host compilation path.
+
+For a standalone GraphOp with a source rewrite, extend the host fixture
+matrix and verify the entire active plan and its reload in nxrt-bench.
+Require exact source disable. Only partitioned implementations can claim
+a compiler partition or a separate physical selector.

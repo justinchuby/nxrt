@@ -682,6 +682,8 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
     use nxrt_optimizer::ablation::Ablation;
     let root = std::env::var_os("NXRT_DRIFT_TEST_MODELS").expect("set NXRT_DRIFT_TEST_MODELS");
     let expected = [
+        ("PackedRows", "DriftPackedRows", 6),
+        ("PairwiseDistance", "DriftPairwiseDistance", 2),
         ("RoundedProjection", FuseRounded.name(), 4),
         ("SplitGLU", super::FuseSplitGlu.name(), 4),
         ("ProjectedGLU", super::FuseSplitGlu.name(), 4),
@@ -769,7 +771,10 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
                 .collect::<Vec<_>>();
             if enabled {
                 assert_eq!(winners.len(), 1, "{path:?}");
-                assert!(select(&graph, winners[0]).is_some(), "{path:?}");
+                let standalone = matches!(name, "PackedRows" | "PairwiseDistance");
+                if !standalone {
+                    assert!(select(&graph, winners[0]).is_some(), "{path:?}");
+                }
                 let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?;
                 drop(graph);
                 let mut reloaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
@@ -779,8 +784,22 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
                     .find(|n| n.domain() == crate::drift::DRIFT_DOMAIN && n.op_type == name)
                     .unwrap()
                     .id();
-                check_dense_ports(&mut reloaded, id);
-                assert!(plan::lowered(&reloaded, true)?.is_some(), "{path:?}");
+                if standalone {
+                    let n = reloaded.node(id);
+                    assert!(
+                        crate::registry::GraphOp::resolve(
+                            &reloaded,
+                            n,
+                            reloaded.effective_opset(n).unwrap(),
+                            || panic!("standalone call unexpectedly requested hardware"),
+                        )
+                        .is_some(),
+                        "{path:?}"
+                    );
+                } else {
+                    check_dense_ports(&mut reloaded, id);
+                    assert!(plan::lowered(&reloaded, true)?.is_some(), "{path:?}");
+                }
             } else {
                 assert!(winners.is_empty(), "{path:?}");
                 assert_eq!(
