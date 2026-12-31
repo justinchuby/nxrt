@@ -210,6 +210,7 @@ macro_rules! register {
  impl nxrt_ep_api::registry::KernelSpec for $name{
     type Op<'g>=$op;
     type Context=Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] = &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self,op:&$op,g:&Graph)->bool{($validate)(*op,g)}
  }
  )+};

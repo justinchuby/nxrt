@@ -55,3 +55,7 @@ measurements separate from actual device dispatch.
 Route reconstructed standard nodes through the shared single-node converter
 before calling a current-only Host kernel. Test masked Attention on Host
 independently of device availability.
+
+Declare shared layout requirements on prefill families through
+`KernelSpec::PORT_LAYOUT`. Recheck placement, immutable bank geometry
+and the ANE profile on the chosen boundary.

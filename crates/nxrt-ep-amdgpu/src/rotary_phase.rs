@@ -48,6 +48,8 @@ struct DensePhase;
 impl nxrt_ep_api::registry::KernelSpec for DensePhase {
     type Op<'g> = PhaseCall;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &PhaseCall, graph: &Graph) -> bool {
         let Some(expected) = phase_shape(graph.value(op.positions), graph.value(op.frequency))
         else {

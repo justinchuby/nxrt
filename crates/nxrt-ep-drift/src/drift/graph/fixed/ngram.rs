@@ -74,6 +74,8 @@ pub(super) struct Kernel;
 impl nxrt_ep_api::registry::KernelSpec for Kernel {
     type Op<'g> = Gate;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Gate, g: &Graph) -> bool {
         op.width(g).is_some()
     }

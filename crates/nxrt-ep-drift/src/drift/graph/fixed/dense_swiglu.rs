@@ -56,6 +56,8 @@ pub(super) struct Kernel;
 impl nxrt_ep_api::registry::KernelSpec for Kernel {
     type Op<'g> = Dense;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Dense, g: &Graph) -> bool {
         op.bank(g).is_some()
     }

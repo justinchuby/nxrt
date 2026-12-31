@@ -22,6 +22,8 @@ pub(super) struct Broadcast;
 impl nxrt_ep_api::registry::KernelSpec for Broadcast {
     type Op<'g> = Snake;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Snake, graph: &Graph) -> bool {
         let layout = nxrt_optimizer::layout::LayoutAnalysis::new(graph);
         [op.x, op.alpha, op.gain, op.output].into_iter().all(|v| {

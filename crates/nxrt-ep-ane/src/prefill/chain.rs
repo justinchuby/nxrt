@@ -84,11 +84,7 @@ impl<'g> Operator<'g> for Pair<'g> {
         {
             return None;
         }
-        let layouts = nxrt_optimizer::layout::LayoutAnalysis::new(g);
-        let dims = |id| {
-            layouts.select(id, &[nxrt_ir::LayoutConstraint::Contiguous])?;
-            nxrt_ir::as_static_shape(g.try_value(id)?.tensor_shape()?)
-        };
+        let dims = |id| nxrt_ir::as_static_shape(g.try_value(id)?.tensor_shape()?);
         let mut d = Vec::new();
         let mut shapes = Vec::new();
         for (slot, id) in node.inputs().iter().enumerate() {
@@ -128,6 +124,8 @@ struct PairKernel;
 impl KernelSpec for PairKernel {
     type Op<'g> = Pair<'g>;
     type Context = Profile;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Pair<'_>, p: &Profile) -> bool {
         p.min_rows.get() > 1 && p.select(op.node, &op.region)
     }

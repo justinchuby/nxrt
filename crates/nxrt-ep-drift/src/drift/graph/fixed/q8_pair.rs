@@ -208,6 +208,8 @@ pub(super) struct Pair;
 impl nxrt_ep_api::registry::KernelSpec for Pair {
     type Op<'g> = Q8KvPair;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Q8KvPair, g: &Graph) -> bool {
         op.matrix(g).is_some()
     }

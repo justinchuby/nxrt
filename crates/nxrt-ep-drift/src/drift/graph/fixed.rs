@@ -282,21 +282,21 @@ nxrt_ir::define_operator!(pub(super) SumSquares,crate::drift::DRIFT_DOMAIN,"SumS
 
 impl SumSquares {
     pub(super) fn admitted(&self, g: &Graph) -> bool {
-        nxrt_ep_api::registry::KernelSpec::admits(&HeadReduction, self, g)
+        // Source proposals have no private opset import yet.
+        nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, &self.into_node())
+            && nxrt_ep_api::registry::KernelSpec::admits(&HeadReduction, self, g)
     }
 }
 struct HeadReduction;
 impl nxrt_ep_api::registry::KernelSpec for HeadReduction {
     type Op<'g> = SumSquares;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &SumSquares, g: &Graph) -> bool {
-        let layout = nxrt_optimizer::layout::LayoutAnalysis::new(g);
         if [op.x, op.sum].into_iter().any(|v| {
             g.try_value(v)
                 .is_none_or(|x| x.dtype() != DataType::Float32)
-                || layout
-                    .select(v, &[nxrt_ir::LayoutConstraint::Contiguous])
-                    .is_none()
         }) || g
             .try_value(op.axes)
             .is_none_or(|x| x.dtype() != DataType::Int64 || x.shape() != [nxrt_ir::Dim::Static(1)])
@@ -323,6 +323,36 @@ mod tests;
 mod view_tests;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 pub(in crate::drift) use tests::check_replay;
+
+/// Only the individual layout changes. A declaration must be rechecked
+/// on the live graph even after a successful selection on the same IDs.
+#[cfg(test)]
+fn check_dense_ports(g: &mut Graph, id: NodeId) {
+    let admitted = |graph: &Graph| {
+        let n = graph.node(id);
+        if n.is_default_domain() {
+            plan::replay_standard(graph, n).is_some()
+        } else {
+            select(graph, n).is_some()
+        }
+    };
+    assert!(admitted(g), "{}", g.node(id).op_type);
+    let n = g.node(id);
+    let ports: Vec<_> = n.input_values().chain(n.output_values()).collect();
+    for port in ports {
+        let old = g.value(port).layout.clone();
+        let rank = g.value(port).shape().len();
+        g.value_mut(port)
+            .set_layout(nxrt_ir::TensorLayout::strided(vec![0; rank.max(1)]));
+        assert!(
+            !admitted(g),
+            "{} accepted invalid strides on {port:?}",
+            g.node(id).op_type
+        );
+        g.value_mut(port).set_layout(old);
+    }
+    assert!(admitted(g), "{}", g.node(id).op_type);
+}
 
 #[cfg(test)]
 const POINTWISE: &[(&str, bool)] = &[
@@ -386,7 +416,8 @@ fn replay_checks_pointwise_ports_and_keeps_source_candidates() -> anyhow::Result
         };
         let mut n = Node::new(NodeId(0), name, args, vec![z]);
         let mut candidate = g.clone();
-        candidate.insert_node(n.clone());
+        let id = candidate.insert_node(n.clone());
+        check_dense_ports(&mut candidate, id);
         assert!(plan::lowered(&candidate, true)?.is_some(), "{name}");
         for output in [wrong_shape, wrong_type] {
             n.set_output(0, Some(output));
@@ -433,7 +464,14 @@ fn replay_checks_reduction_axis_and_arithmetic_ports() -> anyhow::Result<()> {
     g.set_initializer(axes, axis(3));
     g.add_input(x);
     g.add_output(y);
-    g.insert_node(SumSquares { x, axes, sum }.into_node());
+    let call = SumSquares { x, axes, sum };
+    let id = g.insert_node(call.into_node());
+    check_dense_ports(&mut g, id);
+    g.value_mut(axes)
+        .set_layout(nxrt_ir::TensorLayout::strided(vec![2]));
+    assert!(!call.admitted(&g));
+    g.value_mut(axes)
+        .set_layout(nxrt_ir::TensorLayout::contiguous());
     g.insert_node(Node::new(
         NodeId(0),
         "Div",
@@ -530,6 +568,8 @@ struct PairedProduct;
 impl nxrt_ep_api::registry::KernelSpec for PairedProduct {
     type Op<'g> = ProjectionPair;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &ProjectionPair, g: &Graph) -> bool {
         let layout = nxrt_optimizer::layout::LayoutAnalysis::new(g);
         if [op.x, op.router, op.gate_weights, op.scores, op.gate]
@@ -730,7 +770,14 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
                 assert!(select(&graph, winners[0]).is_some(), "{path:?}");
                 let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?;
                 drop(graph);
-                let reloaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+                let mut reloaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+                let id = reloaded
+                    .nodes()
+                    .values()
+                    .find(|n| n.domain() == crate::drift::DRIFT_DOMAIN && n.op_type == name)
+                    .unwrap()
+                    .id();
+                check_dense_ports(&mut reloaded, id);
                 assert!(plan::lowered(&reloaded, true)?.is_some(), "{path:?}");
             } else {
                 assert!(winners.is_empty(), "{path:?}");

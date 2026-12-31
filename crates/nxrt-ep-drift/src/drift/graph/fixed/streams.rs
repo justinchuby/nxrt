@@ -185,6 +185,8 @@ struct Project;
 impl nxrt_ep_api::registry::KernelSpec for Project {
     type Op<'g> = Tail;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, p: &Tail, g: &Graph) -> bool {
         p.decode(g).is_some()
     }
@@ -193,6 +195,8 @@ struct Update;
 impl nxrt_ep_api::registry::KernelSpec for Update {
     type Op<'g> = Write;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, p: &Write, g: &Graph) -> bool {
         p.valid(g).is_some()
     }
@@ -224,6 +228,8 @@ struct SliceKernel;
 impl nxrt_ep_api::registry::KernelSpec for SliceKernel {
     type Op<'g> = Slices;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, p: &Slices, g: &Graph) -> bool {
         let Some(div) = divisor(p.divisor_bits) else {
             return false;
@@ -252,6 +258,8 @@ struct MixKernel;
 impl nxrt_ep_api::registry::KernelSpec for MixKernel {
     type Op<'g> = Mix;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, p: &Mix, g: &Graph) -> bool {
         let (Some(input), Some(output)) = (activation(g, p.input), activation(g, p.output)) else {
             return false;
@@ -292,6 +300,8 @@ struct PlainUpdate;
 impl nxrt_ep_api::registry::KernelSpec for PlainUpdate {
     type Op<'g> = UpdatePorts;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, p: &UpdatePorts, g: &Graph) -> bool {
         if p.write().valid(g).is_none() {
             return false;
@@ -314,6 +324,8 @@ struct VisibilityKernel;
 impl nxrt_ep_api::registry::KernelSpec for VisibilityKernel {
     type Op<'g> = Visibility;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, p: &Visibility, g: &Graph) -> bool {
         g.value(p.indices).dtype() == DataType::Int64
             && g.value(p.mask).dtype() == DataType::Bool
@@ -323,9 +335,6 @@ impl nxrt_ep_api::registry::KernelSpec for VisibilityKernel {
 }
 
 pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
-    if !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, n) {
-        return None;
-    }
     match n.op_type.as_str() {
         "StreamProjectionSlices" => {
             select_typed_node(&[SliceKernel], g, n, g).map(|k| Kernel::Slices(k.op))

@@ -120,6 +120,8 @@ pub(super) struct Pair;
 impl nxrt_ep_api::registry::KernelSpec for Pair {
     type Op<'g> = Mixed;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Mixed, g: &Graph) -> bool {
         g.try_value(op.weights_b).is_some() && op.q8_first(g).matrices(g).is_some()
     }

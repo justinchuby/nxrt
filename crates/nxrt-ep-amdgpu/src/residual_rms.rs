@@ -129,6 +129,8 @@ struct DenseResidual;
 impl nxrt_ep_api::registry::KernelSpec for DenseResidual {
     type Op<'g> = ResidualCall;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &ResidualCall, g: &Graph) -> bool {
         let slots = Slots {
             inputs: [op.lhs, op.rhs, op.scale],
