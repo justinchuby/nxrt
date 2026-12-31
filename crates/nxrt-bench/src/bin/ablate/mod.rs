@@ -25,6 +25,9 @@ pub struct Args {
     /// Verify selection and output parity without timing.
     #[arg(long)]
     verify_only: bool,
+    /// Compare both arms with named ONNX TensorProto files (inline raw_data, model output order).
+    #[arg(long)]
+    reference_output: Vec<PathBuf>,
     /// Include exact qualification output fingerprints for paired timing comparisons.
     #[arg(long, conflicts_with = "verify_only")]
     output_digest: bool,
@@ -320,6 +323,8 @@ impl Args {
         // A dynamic provider may defer final selection until its first Compute.
         catalog.import(&on, reference_id)?;
         let original = plan(&reference, &on)?;
+        let golden = self.references(&reference, &expected)?;
+        let active_error = self.compare_reference(golden.as_deref(), &expected, "enabled path")?;
         let stats = on.snapshot();
         println!(
             "{}",
@@ -410,6 +415,8 @@ impl Args {
                 failures += usize::from(!sweep);
                 continue;
             }
+            let control_error =
+                self.compare_reference(golden.as_deref(), &actual, "disabled path")?;
             let (max_error, ok) = self.compare(&expected, &actual)?;
             if !ok {
                 failures += 1;
@@ -419,11 +426,12 @@ impl Args {
                 );
                 continue;
             }
+            let mut result = json!({"rules":names,"status":"verified","observed_rules":observed_rules,"max_abs":max_error,"stats":report(&off),"plan":other});
+            if let (Some(enabled), Some(disabled)) = (active_error, control_error) {
+                result["reference_max_abs"] = json!({"default": enabled, "disabled": disabled});
+            }
             if self.verify_only {
-                println!(
-                    "{}",
-                    json!({"rules":names,"status":"verified","observed_rules":observed_rules,"max_abs":max_error,"stats":report(&off),"plan":other})
-                );
+                println!("{result}");
                 continue;
             }
             for _ in 0..self.warmup {
@@ -442,15 +450,16 @@ impl Args {
                 }
             }
             let (x, y) = (median(&mut a), median(&mut b));
-            let mut result = json!({
-                "rules":names,"observed_rules":observed_rules,"status":"ok","plan":other,
-                "stats":report(&off),"max_abs":max_error,
-                "activation_peak_bytes":control.activation_memory_plan_stats().map(|p|p.peak_bytes),
-                "default_startup":default_startup.report(),
-                "disabled_startup":disabled_startup.report(),
-                "default_ms":x,"disabled_ms":y,"speedup":y/x,
-                "warmup":self.warmup,"runs":self.runs
-            });
+            result["status"] = json!("ok");
+            result["activation_peak_bytes"] =
+                json!(control.activation_memory_plan_stats().map(|p| p.peak_bytes));
+            result["default_startup"] = default_startup.report();
+            result["disabled_startup"] = disabled_startup.report();
+            result["default_ms"] = json!(x);
+            result["disabled_ms"] = json!(y);
+            result["speedup"] = json!(y / x);
+            result["warmup"] = json!(self.warmup);
+            result["runs"] = json!(self.runs);
             // Hash the two qualifying runs only after the timed samples.
             if self.output_digest {
                 result["default_output_sha256"] = json!(output_digests(&expected)?);
