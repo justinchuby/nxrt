@@ -261,6 +261,12 @@ impl LayerNormKernel {
         }
         let mut writes = [false; 4];
         for (i, output) in outputs.iter().enumerate() {
+            // A two-output residual call publishes Y and sum without statistics.
+            let i = if skip && outputs.len() == 2 && i == 1 {
+                3
+            } else {
+                i
+            };
             let (dtype, output_shape) = match output {
                 OutputMetadata::Absent if i > 0 => continue,
                 OutputMetadata::Absent => {
@@ -564,7 +570,8 @@ impl LayerNormKernel {
                         write_dense_f32_narrow(op, &mut outputs[2], invs)?;
                     }
                     if geometry.writes[3] {
-                        write_dense_f32_narrow(op, &mut outputs[3], sum)?;
+                        let slot = outputs.len() - 1;
+                        write_dense_f32_narrow(op, &mut outputs[slot], sum)?;
                     }
                     Ok(())
                 })

@@ -1079,7 +1079,7 @@ fn simplified_norm_stash_type_10_does_not_overflow_fp32_inputs() {
     ));
 
     let mut session = InferenceSession::from_graph(g).unwrap();
-    assert_eq!(count_msft(session.graph()), 1);
+    assert_eq!(count_msft(session.graph()), 0);
     let x_t = Tensor::from_f32(&[1, 2], &[256.0, 256.0]).unwrap();
     let s_t = Tensor::from_f32(&[2], &[1.0, 1.0]).unwrap();
     let out = session.run(&[("x", &x_t), ("s", &s_t)]).unwrap();
@@ -1189,4 +1189,43 @@ fn imported_attention_preserves_key_order_mask_and_scale() {
         // Scores [1,2,3] become uniform only after the mask.
         assert!((result[0].to_vec_f32()[0] - 4.).abs() < 1e-6);
     }
+}
+
+#[test]
+fn residual_rms_exposes_zero_mean_inverse_and_sum_separately() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    g.set_opset_import(MICROSOFT_DOMAIN, 1);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2]));
+    let skip = g.create_named_value("skip", DataType::Float32, static_shape([1, 2]));
+    let scale = g.create_named_value("scale", DataType::Float32, static_shape([2]));
+    for input in [x, skip, scale] {
+        g.add_input(input);
+    }
+    let outputs = [("y", 2), ("zero", 1), ("inv", 1), ("sum", 2)].map(|(name, width)| {
+        let v = g.create_named_value(name, DataType::Float32, static_shape([1, width]));
+        g.add_output(v);
+        Some(v)
+    });
+    g.insert_node(contrib_node(
+        "SkipSimplifiedLayerNormalization",
+        vec![Some(x), Some(skip), Some(scale)],
+        outputs.to_vec(),
+        HashMap::from([("epsilon".into(), Attribute::Float(0.))]),
+    ));
+    let mut s = InferenceSession::from_graph(g).unwrap();
+    assert_eq!(count_msft(s.graph()), 0);
+    let x = Tensor::from_f32(&[1, 2], &[1., 3.]).unwrap();
+    let skip = Tensor::from_f32(&[1, 2], &[1., -1.]).unwrap();
+    let scale = Tensor::from_f32(&[2], &[2., 3.]).unwrap();
+    let got = s
+        .run(&[("x", &x), ("skip", &skip), ("scale", &scale)])
+        .unwrap();
+    for (t, want) in got
+        .iter()
+        .zip([vec![2., 3.], vec![0.], vec![0.5], vec![2., 2.]])
+    {
+        assert_eq!(t.to_vec_f32(), want);
+    }
+    assert_eq!(got.len(), 4);
 }

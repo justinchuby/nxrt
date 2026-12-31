@@ -741,9 +741,8 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         | ("GroupQueryAttention", "com.microsoft")
         | ("MultiHeadAttention", "com.microsoft")
         | ("Attention", "com.microsoft")
-        | ("SkipLayerNormalization", "com.microsoft")
-        | ("SimplifiedLayerNormalization", "com.microsoft")
-        | ("SkipSimplifiedLayerNormalization", "com.microsoft")
+        | ("ResidualLayerNormalization", nxrt_ir::RUNTIME_DOMAIN)
+        | ("ResidualRmsNormalization", nxrt_ir::RUNTIME_DOMAIN)
         | ("GatherBlockQuantized", "com.microsoft") => FLOAT_DTYPES,
 
         ("ChannelGelu" | "ChannelTanhGelu" | "GuardedSwish", nxrt_ir::RUNTIME_DOMAIN) => F32_ONLY,
@@ -1830,14 +1829,9 @@ pub(crate) fn build_cpu_registry_with_resources(
         Box::new(contrib_fused::GuardedSwishFactory),
     );
     rec.register(
-        OpKey::new("SkipLayerNormalization", "com.microsoft", 1),
+        OpKey::new("ResidualLayerNormalization", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(contrib_fused::SkipLayerNormFactory),
-    );
-    rec.register(
-        OpKey::new("SimplifiedLayerNormalization", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(contrib_fused::SimplifiedLayerNormFactory),
     );
     rec.register(
         OpKey::new("SimplifiedLayerNormalization", "", 1),
@@ -1845,7 +1839,7 @@ pub(crate) fn build_cpu_registry_with_resources(
         Box::new(contrib_fused::SimplifiedLayerNormFactory),
     );
     rec.register(
-        OpKey::new("SkipSimplifiedLayerNormalization", "com.microsoft", 1),
+        OpKey::new("ResidualRmsNormalization", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(skip_simplified_layernorm::SkipSimplifiedLayerNormFactory),
     );
@@ -4383,13 +4377,10 @@ mod tests {
         assert!(reg.supports("MoE", "com.microsoft", 1));
         for op in [
             "SkipLayerNormalization",
-            "SimplifiedLayerNormalization",
             "SkipSimplifiedLayerNormalization",
+            "SimplifiedLayerNormalization",
         ] {
-            assert!(
-                reg.lookup(op, "com.microsoft", 1).is_some(),
-                "missing contrib factory for {op}"
-            );
+            assert!(reg.lookup(op, "com.microsoft", 1).is_none());
         }
         for op in [
             "BatchNormalization",

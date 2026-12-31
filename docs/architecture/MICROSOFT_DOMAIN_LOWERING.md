@@ -48,7 +48,7 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
 
 4. **Phased retirement of legacy EP-side `com.microsoft` kernels.**
    Existing EP kernels for non-trivial contrib ops (`MatMulNBits`,
-   `GroupQueryAttention`, `PagedAttention`, `QMoE`, `SkipLayerNormalization`,
+   `GroupQueryAttention`, `PagedAttention`, `QMoE`,
    etc.) remain supported while models still carry them and are phased out only
    once equivalent standard-ONNX lowering plus EP-side fusion achieves verified
    numerical parity with no performance regression. Lowerable ops are lowered
@@ -84,9 +84,9 @@ when `allow_opset_bump = false`):
 | `ScaledSiLU(X[, scale], alpha=1.0)` | `[Cast(f32) →] Mul(X, factor) [→ Cast] → Swish(·, alpha=1.0)` | `""` @ 24 | Preserves exact FP32 multiply precision before rounding `z` to `X`'s dtype for narrow FP16/BF16 inputs with FP32 scale or `alpha != 1.0`. Drift's narrow Swish executes the standard function's storage rounding at `CastLike`, `Mul`, and `Sigmoid` before the final multiply. |
 | `BiasAdd(X, bias, skip)` | `Add(Add(X, bias), skip)` | `""` @ 13 | Requires exact `[N, S, C]` / `[C]` / `[N, S, C]` geometry (`bias[0] == X[2]`, `skip.shape == X.shape`) so invalid broadcasts are not silently accepted |
 | `LayerNormalization(X, scale[, B])` | `ai.onnx::LayerNormalization` | `""` @ 17 | Requires absent or `FLOAT` (`1`) `stash_type` and matching `Float32` stats outputs |
-| `SimplifiedLayerNormalization(X, scale)` | `ai.onnx::RMSNormalization` | `""` @ 23 | Only when `inv_std_var` output 1 is absent/unused (including recursive lexical captures) and `stash_type` is absent or `FLOAT` (`1`) |
-| `SkipLayerNormalization(X, skip, gamma[, beta[, bias]])` | `sum = Add(Add(X, skip), bias)` (or `Add(X, skip)`) → `ai.onnx::LayerNormalization(sum, gamma[, beta])` | `""` @ 17 | Requires explicit `epsilon` (avoiding CPU `1e-12` vs CUDA `1e-5` default drift) and `Float32`/`Float64` (keeps narrow FP16/BF16 intact to preserve FP32 accumulation precision); preserves lexically captured outputs |
-| `SkipSimplifiedLayerNormalization(X, skip, gamma[, bias])` | `sum = Add(Add(X, skip), bias)` (or `Add(X, skip)`) → `ai.onnx::RMSNormalization(sum, gamma)` | `""` @ 23 | Requires unused `mean`/`inv_std_var` (including recursive lexical captures) and `Float32`/`Float64` (keeps narrow FP16/BF16 intact); CUDA also re-fuses standard `Add → RMSNormalization` via `CudaSkipRmsNormFusion` (BF16, 1-D `[hidden]` scale) and `CudaSkipRmsNormMatMulFusion` (FP16, slot-0 activation consumers) |
+| `SimplifiedLayerNormalization(X, scale)` | RMSNormalization | 23 | Use FP32 statistics. Emit a separate reciprocal RMS branch for live statistics, including lexical captures. |
+| `SkipLayerNormalization` | residual Add, optional bias Add, LayerNormalization | 17 | Use the original CPU default epsilon 1e-12. Preserve mean, inverse standard deviation and residual outputs independently. |
+| `SkipSimplifiedLayerNormalization` | residual Add, optional bias Add, RMSNormalization | 23 | Use default epsilon 1e-5. The optional mean is zero. |
 | `RotaryEmbedding(X, pos, cos, sin)` | `ai.onnx::RotaryEmbedding(X, cos, sin, pos)` | `""` @ 23 | Reorders inputs and widens INT32 positions to INT64. Proves opset-23 geometry (rank-2 `[B, S]` positions with rank-2 caches, or absent positions with rank-3 caches, and `num_heads > 0` for 3-D `X`); declines 1-D scalar-start positions and non-standard `scale` / `is_packed_batching` |
 | `LinearAttention(...)` | `ai.onnx::LinearAttention(...)` | `""` @ 29 | Strip ignored `v_num_heads` and repeat each query head over its contiguous group of state heads for inverse GQA. Require proven packed-key geometry. |
 | `FusedMatMul(A, B)` | `[Transpose]` → `ai.onnx::MatMul` [→ `Mul(·, alpha)`] | `""` @ 13 | Uses `nxrt_ir::matmul::fused_operand_axes`; requires known operand ranks when transposing. For non-unit FP16/BF16 scaling, encode the scale as FP32 after rounding to the original dtype, widen operands, then narrow once after scaling the FP32 product |
@@ -108,6 +108,13 @@ shared shape contracts. A failed proof leaves the standard expression intact.
 The distance rule avoids materializing the broadcast difference when its
 intermediates have no other readers. The FP64 LU implementation now serves
 `pkg.torch.aten::linalg_inv`.
+
+CPU residual calls use dense output slots. Two outputs always mean the
+normalized value and residual sum. Three outputs carry both statistics,
+and four add the sum last. A request for a single statistic keeps the
+standard expression. For FP16 and BF16, the residual sum stays in FP32
+until normalization has consumed it. The independently published sum
+narrows separately.
 
 Verify with `cargo test -p nxrt-session --test microsoft_lowering_parity
 --test host_matrix_fp64 --test graph_execution --test bert_toy_optimized_parity`.

@@ -1,6 +1,7 @@
 mod activation;
 mod distance;
 mod normalizer;
+mod residual;
 
 use nxrt_ir::graph_rewrite::Result as OptimizerResult;
 use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
@@ -228,6 +229,7 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
     if standalone {
         passes.push(Box::new(activation::Fusion));
         passes.push(Box::new(distance::Fusion));
+        passes.push(Box::new(residual::Fusion));
     }
     // Let compute fusions inspect original edges before moving conversions
     // across broadcasts. CPU Expand can lend the converted row as a view.

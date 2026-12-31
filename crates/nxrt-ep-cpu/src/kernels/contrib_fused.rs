@@ -195,12 +195,9 @@ impl KernelFactory for SimplifiedLayerNormFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CpuExecutionProvider;
     use crate::kernels::elementwise::erf;
     use crate::kernels::testutil::{Owned, PreparedTestKernel};
-    use nxrt_ep_api::ExecutionProvider;
-    use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
-    use nxrt_loader::{Model, encode_model_proto};
+    use nxrt_ir::DataType;
 
     fn assert_close(got: &[f32], want: &[f32]) {
         for (&g, &w) in got.iter().zip(want) {
@@ -566,53 +563,6 @@ mod tests {
         }
     }
 
-    fn simplified_layer_norm_kernel(domain: &str, opset: u64) -> Box<dyn Kernel> {
-        let mut graph = Graph::new();
-        graph.set_opset_import(domain, opset);
-        let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
-        let scale = graph.create_named_value("scale", DataType::Float32, static_shape([4]));
-        let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 4]));
-        graph.add_input(x);
-        graph.add_input(scale);
-        let mut node = Node::new(
-            NodeId(0),
-            "SimplifiedLayerNormalization",
-            vec![Some(x), Some(scale)],
-            vec![output],
-        );
-        node.set_domain(domain);
-        node.attributes
-            .insert("epsilon".into(), Attribute::Float(1e-5));
-        let node_id = graph.insert_node(node);
-        graph.add_output(output);
-        let model = Model::new(&graph);
-        let proto = encode_model_proto(&model).unwrap();
-        assert_eq!(
-            proto.graph.as_ref().unwrap().node[0].domain,
-            domain,
-            "IR-to-proto conversion must preserve the operator domain"
-        );
-        CpuExecutionProvider::new()
-            .unwrap()
-            .get_kernel(model.graph.node(node_id), &[], opset)
-            .unwrap()
-    }
-
-    #[test]
-    fn standard_simplified_layer_norm_matches_contrib_variant() {
-        let x = Owned::f32(&[2, 4], &[1., 2., 3., 4., -2., 0., 2., 4.]);
-        let scale = Owned::f32(&[4], &[1., 2., 0.5, 1.5]);
-        let mut standard = Owned::zeros_f32(&[2, 4]);
-        let mut contrib = Owned::zeros_f32(&[2, 4]);
-        simplified_layer_norm_kernel("", 29)
-            .execute_prepared(&[x.view(), scale.view()], &mut [standard.view_mut()])
-            .unwrap();
-        simplified_layer_norm_kernel("com.microsoft", 1)
-            .execute_prepared(&[x.view(), scale.view()], &mut [contrib.view_mut()])
-            .unwrap();
-        assert_close(&standard.to_f32(), &contrib.to_f32());
-    }
-
     /// A valid output-only SkipLayerNorm node (single output) must succeed:
     /// previously `check_arity` required ≥3 outputs and rejected it.
     #[test]
@@ -699,10 +649,11 @@ mod tests {
         let gamma = Owned::bf16(&[4], &[1., 2., 0.5, 1.5]);
         let mut y = Owned::zeros(DataType::BFloat16, &[2, 4]);
         let mut mean = Owned::zeros(DataType::Float16, &[2, 1]);
+        let mut inv = Owned::zeros(DataType::Float32, &[2, 1]);
         let error = LayerNormKernel::skip(1e-5)
             .execute_prepared(
                 &[x.view(), skip.view(), gamma.view()],
-                &mut [y.view_mut(), mean.view_mut()],
+                &mut [y.view_mut(), mean.view_mut(), inv.view_mut()],
             )
             .unwrap_err();
         assert!(

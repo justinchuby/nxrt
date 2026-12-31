@@ -1234,14 +1234,9 @@ fn lower_simplified_layer_norm(
         return false;
     };
     let (x, scale) = (*x, *scale);
-    let (y, dropped_inv) = match node.outputs() {
+    let (y, inv) = match node.outputs() {
         [Some(y)] | [Some(y), None] => (*y, None),
-        [Some(y), Some(inv)] => {
-            if is_value_used(graph, captured, *inv) {
-                return false;
-            }
-            (*y, Some(*inv))
-        }
+        [Some(y), Some(inv)] => (*y, Some(*inv)),
         _ => return false,
     };
 
@@ -1257,9 +1252,9 @@ fn lower_simplified_layer_norm(
     }
     // Legacy CPU SimplifiedLayerNormalization ignores non-FLOAT stash_type,
     // whereas standard RMSNormalization honors `stash_type=10` (FP16) and can
-    // overflow on FP32 inputs. Only lower absent or FLOAT (1) stash_type.
+    // overflow on FP32 inputs. Preserve the source accumulator.
     if let Some(attr) = node.attr("stash_type")
-        && attr.as_int() != Some(1)
+        && !matches!(attr.as_int(), Some(1 | 10 | 16))
     {
         return false;
     }
@@ -1272,7 +1267,24 @@ fn lower_simplified_layer_norm(
         return false;
     }
 
-    let attrs = node.attributes.clone();
+    let mut attrs = node.attributes.clone();
+    attrs.remove("stash_type");
+    let stats = if let Some(v) = inv.filter(|&v| is_value_used(graph, captured, v)) {
+        let rank = graph.value(x).shape().len() as i64;
+        let axis = node.attr("axis").and_then(Attribute::as_int).unwrap_or(-1);
+        if axis < -rank || axis >= rank || !is_standard_compute_float(graph.value(v).dtype()) {
+            return false;
+        }
+        Some((
+            v,
+            axis.rem_euclid(rank) as usize,
+            node.attr("epsilon")
+                .and_then(Attribute::as_float)
+                .unwrap_or(1e-5),
+        ))
+    } else {
+        None
+    };
     let name = node.name.clone();
     let replacement = make_default_node(
         "RMSNormalization",
@@ -1283,268 +1295,281 @@ fn lower_simplified_layer_norm(
     );
     let new_id = graph.replace_node(id, replacement);
     emitted.insert(new_id);
-    if let Some(inv) = dropped_inv {
+    if let Some((v, axis, eps)) = stats {
+        inverse_rms(graph, x, v, axis, eps, emitted);
+    } else if let Some(inv) = inv {
         graph.gc_value_if_orphan(inv);
     }
     true
 }
 
-fn lower_skip_layer_norm(
-    graph: &mut Graph,
-    id: NodeId,
-    captured: &HashSet<ValueId>,
+/// RMSNormalization has no statistics port. Only construct this extra branch
+/// when a graph output, local consumer or nested capture observes the statistic.
+fn inverse_rms(
+    g: &mut Graph,
+    x: ValueId,
+    inv: ValueId,
+    axis: usize,
+    eps: f32,
     emitted: &mut HashSet<NodeId>,
-) -> bool {
-    let node = graph.node(id);
-    if node.attributes.keys().any(|k| k != "epsilon") {
-        return false;
-    }
-    // CPU defaulted SkipLayerNormalization `epsilon` to 1e-12 while CUDA
-    // defaulted to 1e-5; require an explicit `epsilon` so lowering never
-    // changes provider-specific defaults.
-    let Some(Attribute::Float(epsilon)) = node.attr("epsilon") else {
-        return false;
-    };
-    let epsilon = *epsilon;
-    if !(3..=5).contains(&node.inputs().len()) {
-        return false;
-    }
-    let (Some(input), Some(skip), Some(gamma)) =
-        (node.inputs()[0], node.inputs()[1], node.inputs()[2])
-    else {
-        return false;
-    };
-    let beta = node.inputs().get(3).copied().flatten();
-    let bias = node.inputs().get(4).copied().flatten();
-
-    if !(1..=4).contains(&node.outputs().len()) || node.outputs()[0].is_none() {
-        return false;
-    }
-    let output = node.outputs()[0].unwrap();
-    let mean_out = node.outputs().get(1).copied().flatten();
-    let inv_std_out = node.outputs().get(2).copied().flatten();
-    let sum_out = node.outputs().get(3).copied().flatten();
-
-    // Legacy SkipLayerNormalization accumulates `input + skip + bias` in FP32
-    // before normalizing and narrowing `sum`. Keep narrow FP16/BF16 intact so
-    // intermediate residual precision is not lost.
-    let dtype = graph.value(input).dtype();
-    if !is_full_precision_float(dtype) {
-        return false;
-    }
-    for v in [skip, gamma].into_iter().chain(beta).chain(bias) {
-        if graph.value(v).dtype() != dtype {
-            return false;
-        }
-    }
-    for stats_out in [mean_out, inv_std_out].into_iter().flatten() {
-        if is_value_used(graph, captured, stats_out) {
-            let sd = graph.value(stats_out).dtype();
-            if sd != DataType::Undefined && sd != DataType::Float32 {
-                return false;
-            }
-        }
-    }
-
-    let name = node.name.clone();
-    let keep_mean = mean_out.filter(|&v| is_value_used(graph, captured, v));
-    let keep_inv = inv_std_out.filter(|&v| is_value_used(graph, captured, v));
-    let keep_sum = sum_out.filter(|&v| is_value_used(graph, captured, v));
-
-    let dropped: Vec<ValueId> = [mean_out, inv_std_out, sum_out]
-        .into_iter()
-        .flatten()
-        .filter(|&v| !is_value_used(graph, captured, v))
-        .collect();
-
-    let sum_val = keep_sum.unwrap_or_else(|| create_value_like(graph, input));
-
-    let mut ln_inputs = vec![Some(sum_val), Some(gamma)];
-    if let Some(b) = beta {
-        ln_inputs.push(Some(b));
-    }
-    let ln_outputs = trim_trailing_none(vec![Some(output), keep_mean, keep_inv]);
-    let mut ln_attrs = HashMap::new();
-    ln_attrs.insert("axis".into(), Attribute::Int(-1));
-    ln_attrs.insert("epsilon".into(), Attribute::Float(epsilon));
-
-    // Replace the skip node first so `keep_sum` (if present as output 3) has
-    // its old producer cleared without GC before the Add node claims it.
-    let ln = make_default_node(
-        "LayerNormalization",
-        ln_inputs,
-        ln_outputs,
-        ln_attrs,
-        name.clone(),
+) {
+    let mut reduced = g.value(x).shape().to_vec();
+    let axes: Vec<_> = (axis..reduced.len()).map(|d| d as i64).collect();
+    reduced[axis..].fill(Dim::Static(1));
+    let a = g.create_value(DataType::Int64, vec![Dim::Static(axes.len())]);
+    g.set_initializer(
+        a,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![axes.len()],
+                axes.iter().flat_map(|n| n.to_le_bytes()).collect(),
+            )
+            .into(),
+        ),
     );
-    let ln_id = graph.replace_node(id, ln);
-    emitted.insert(ln_id);
-
-    if let Some(b) = bias {
-        let partial = create_value_like(graph, input);
-        let add1 = make_default_node(
-            "Add",
-            vec![Some(input), Some(skip)],
-            vec![Some(partial)],
-            HashMap::new(),
-            helper_name(&name, "skip_add"),
-        );
-        let add1_id = graph.insert_node(add1);
-        emitted.insert(add1_id);
-
-        let add2 = make_default_node(
-            "Add",
-            vec![Some(partial), Some(b)],
-            vec![Some(sum_val)],
-            HashMap::new(),
-            helper_name(&name, "bias_add"),
-        );
-        let add2_id = graph.insert_node(add2);
-        emitted.insert(add2_id);
+    let e = create_scalar_float_initializer(g, DataType::Float32, eps).expect("FP32 constant");
+    let x = widen_norm(g, x, emitted);
+    let sq = create_value_like(g, x);
+    let avg = g.create_value(DataType::Float32, reduced.clone());
+    let shifted = g.create_value(DataType::Float32, reduced.clone());
+    let root = g.create_value(DataType::Float32, reduced);
+    let dtype = g.value(inv).dtype();
+    let out = if dtype == DataType::Float32 {
+        inv
     } else {
-        let add = make_default_node(
-            "Add",
-            vec![Some(input), Some(skip)],
-            vec![Some(sum_val)],
+        create_value_like(g, root)
+    };
+    for (op, inputs, y) in [
+        ("Mul", vec![x, x], sq),
+        ("ReduceMean", vec![sq, a], avg),
+        ("Add", vec![avg, e], shifted),
+        ("Sqrt", vec![shifted], root),
+        ("Reciprocal", vec![root], out),
+    ] {
+        emitted.insert(g.insert_node(make_default_node(
+            op,
+            inputs.into_iter().map(Some).collect(),
+            vec![Some(y)],
             HashMap::new(),
-            helper_name(&name, "skip_add"),
-        );
-        let add_id = graph.insert_node(add);
-        emitted.insert(add_id);
+            String::new(),
+        )));
     }
-
-    for v in dropped {
-        graph.gc_value_if_orphan(v);
+    if out != inv {
+        emitted.insert(g.insert_node(cast_node(out, inv, dtype, String::new())));
     }
-    true
 }
 
-fn lower_skip_simplified_layer_norm(
-    graph: &mut Graph,
+fn widen_norm(g: &mut Graph, x: ValueId, emitted: &mut HashSet<NodeId>) -> ValueId {
+    if matches!(g.value(x).dtype(), DataType::Float16 | DataType::BFloat16) {
+        emit_cast(g, x, DataType::Float32, String::new(), emitted)
+    } else {
+        x
+    }
+}
+
+fn lower_skip_layer_norm(
+    g: &mut Graph,
     id: NodeId,
     captured: &HashSet<ValueId>,
     emitted: &mut HashSet<NodeId>,
 ) -> bool {
-    let node = graph.node(id);
-    if node.attributes.keys().any(|k| k != "epsilon") {
+    lower_residual_norm(g, id, captured, emitted, false)
+}
+fn lower_skip_simplified_layer_norm(
+    g: &mut Graph,
+    id: NodeId,
+    captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
+    lower_residual_norm(g, id, captured, emitted, true)
+}
+
+/// Both residual forms accumulate in FP32 for half inputs. Publish a rounded
+/// copy of the sum independently, so normalization consumes the full sum.
+fn lower_residual_norm(
+    g: &mut Graph,
+    id: NodeId,
+    captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+    rms: bool,
+) -> bool {
+    let n = g.node(id);
+    if n.attributes.keys().any(|k| k != "epsilon") || !(1..=4).contains(&n.outputs().len()) {
         return false;
     }
-    let epsilon = match node.attr("epsilon") {
-        None => 1e-5f32,
+    let eps = match n.attr("epsilon") {
+        None if rms => 1e-5,
+        None => 1e-12,
         Some(Attribute::Float(v)) => *v,
         _ => return false,
     };
-    if !(3..=4).contains(&node.inputs().len()) {
-        return false;
-    }
-    let (Some(input), Some(skip), Some(gamma)) =
-        (node.inputs()[0], node.inputs()[1], node.inputs()[2])
-    else {
+    let [Some(x), Some(skip), Some(scale), tail @ ..] = n.inputs() else {
         return false;
     };
-    let bias = node.inputs().get(3).copied().flatten();
-
-    if !(1..=4).contains(&node.outputs().len()) || node.outputs()[0].is_none() {
+    let Some(_) = n.outputs()[0] else {
         return false;
-    }
-    let output = node.outputs()[0].unwrap();
-    let mean_out = node.outputs().get(1).copied().flatten();
-    let inv_std_out = node.outputs().get(2).copied().flatten();
-    let sum_out = node.outputs().get(3).copied().flatten();
-
-    // `ai.onnx::RMSNormalization` does not emit `mean` or `inv_std_var`.
-    if mean_out.is_some_and(|v| is_value_used(graph, captured, v))
-        || inv_std_out.is_some_and(|v| is_value_used(graph, captured, v))
+    };
+    let (x, skip, scale) = (*x, *skip, *scale);
+    let (beta, bias) = match (rms, tail) {
+        (_, []) => (None, None),
+        (true, [b]) => (None, *b),
+        (false, [b]) => (*b, None),
+        (false, [b, c]) => (*b, *c),
+        _ => return false,
+    };
+    let dtype = g.value(x).dtype();
+    if !is_float_dtype(dtype)
+        || n.inputs()
+            .iter()
+            .flatten()
+            .any(|&v| g.value(v).dtype() != dtype)
     {
         return false;
     }
-
-    // Legacy SkipSimplifiedLayerNormalization accumulates `input + skip + bias`
-    // in FP32 on CPU (and on CUDA's bias path) and feeds CUDA's FP16
-    // `SkipSimplifiedLayerNormalization -> MatMulNBits` prologue fusion. Only
-    // lower full-precision float tensors here so narrow precision is preserved.
-    let dtype = graph.value(input).dtype();
-    if !is_full_precision_float(dtype) {
-        return false;
-    }
-    for v in [skip, gamma].into_iter().chain(bias) {
-        if graph.value(v).dtype() != dtype {
-            return false;
+    let mut outputs = [None; 4];
+    let mut dropped = Vec::new();
+    for (i, &v) in n.outputs().iter().enumerate() {
+        if let Some(v) = v {
+            if i != 0 && !is_value_used(g, captured, v) {
+                dropped.push(v);
+                continue;
+            }
+            let dt = g.value(v).dtype();
+            if matches!(i, 1 | 2) {
+                if !matches!(
+                    dt,
+                    DataType::Float32
+                        | DataType::Float16
+                        | DataType::BFloat16
+                        | DataType::Undefined
+                ) {
+                    return false;
+                }
+            } else if !dtypes_compatible(dt, dtype) {
+                return false;
+            }
+            outputs[i] = Some(v);
         }
     }
-    let gamma_dtype = graph.value(gamma).dtype();
-    let out_dtype = graph.value(output).dtype();
-    if gamma_dtype != DataType::Undefined
-        && out_dtype != DataType::Undefined
-        && gamma_dtype != out_dtype
+    let rank = g.value(x).shape().len();
+    if rms
+        && (outputs[1].is_some() || outputs[2].is_some())
+        && (rank == 0 || !is_standard_compute_float(dtype))
     {
         return false;
     }
-
-    let name = node.name.clone();
-    let keep_sum = sum_out.filter(|&v| is_value_used(graph, captured, v));
-    let dropped: Vec<ValueId> = [mean_out, inv_std_out, sum_out]
-        .into_iter()
-        .flatten()
-        .filter(|&v| !is_value_used(graph, captured, v))
-        .collect();
-
-    let sum_val = keep_sum.unwrap_or_else(|| create_value_like(graph, input));
-
-    let mut rms_attrs = HashMap::new();
-    rms_attrs.insert("axis".into(), Attribute::Int(-1));
-    rms_attrs.insert("epsilon".into(), Attribute::Float(epsilon));
-
-    let rms = make_default_node(
-        "RMSNormalization",
-        vec![Some(sum_val), Some(gamma)],
-        vec![Some(output)],
-        rms_attrs,
+    let name = n.name.clone();
+    let mut casts = vec![];
+    for (i, v) in outputs.iter_mut().enumerate() {
+        let Some(target) = *v else { continue };
+        let dt = g.value(target).dtype();
+        if matches!(dt, DataType::Float16 | DataType::BFloat16)
+            || (matches!(i, 0 | 3) && !is_full_precision_float(dtype))
+        {
+            let temp = create_typed_value_like(g, target, DataType::Float32);
+            let to = if dt == DataType::Undefined { dtype } else { dt };
+            casts.push(cast_node(temp, target, to, String::new()));
+            *v = Some(temp);
+        }
+    }
+    let x = widen_norm(g, x, emitted);
+    let skip = widen_norm(g, skip, emitted);
+    let scale = widen_norm(g, scale, emitted);
+    let sum = outputs[3].unwrap_or_else(|| create_value_like(g, x));
+    let mut inputs = vec![Some(sum), Some(scale)];
+    if let Some(b) = beta {
+        inputs.push(Some(widen_norm(g, b, emitted)));
+    }
+    let op = if rms {
+        "RMSNormalization"
+    } else {
+        "LayerNormalization"
+    };
+    let rms_stats = if rms {
+        (outputs[1].take(), outputs[2].take())
+    } else {
+        (None, None)
+    };
+    let norm = make_default_node(
+        op,
+        inputs,
+        trim_trailing_none(outputs[..3].to_vec()),
+        HashMap::from([
+            ("axis".into(), Attribute::Int(-1)),
+            ("epsilon".into(), Attribute::Float(eps)),
+        ]),
         name.clone(),
     );
-    let rms_id = graph.replace_node(id, rms);
-    emitted.insert(rms_id);
-
+    emitted.insert(g.replace_node(id, norm));
+    let partial = if bias.is_some() {
+        create_value_like(g, x)
+    } else {
+        sum
+    };
+    emitted.insert(g.insert_node(make_default_node(
+        "Add",
+        vec![Some(x), Some(skip)],
+        vec![Some(partial)],
+        HashMap::new(),
+        helper_name(&name, "skip_add"),
+    )));
     if let Some(b) = bias {
-        let partial = create_value_like(graph, input);
-        let add1 = make_default_node(
-            "Add",
-            vec![Some(input), Some(skip)],
-            vec![Some(partial)],
-            HashMap::new(),
-            helper_name(&name, "skip_add"),
-        );
-        let add1_id = graph.insert_node(add1);
-        emitted.insert(add1_id);
-
-        let add2 = make_default_node(
+        let b = widen_norm(g, b, emitted);
+        emitted.insert(g.insert_node(make_default_node(
             "Add",
             vec![Some(partial), Some(b)],
-            vec![Some(sum_val)],
+            vec![Some(sum)],
             HashMap::new(),
             helper_name(&name, "bias_add"),
-        );
-        let add2_id = graph.insert_node(add2);
-        emitted.insert(add2_id);
-    } else {
-        let add = make_default_node(
-            "Add",
-            vec![Some(input), Some(skip)],
-            vec![Some(sum_val)],
-            HashMap::new(),
-            helper_name(&name, "skip_add"),
-        );
-        let add_id = graph.insert_node(add);
-        emitted.insert(add_id);
+        )));
     }
-
+    if let Some(inv) = rms_stats.1 {
+        inverse_rms(g, sum, inv, rank - 1, eps, emitted);
+    }
+    if let Some(mean) = rms_stats.0 {
+        // RMS centering is identically zero, even for nonfinite input.
+        // Shape omits the feature axis, then Concat + ConstantOfShape
+        // creates one zero per row without reading the activation values.
+        let prefix = g.create_value(DataType::Int64, vec![Dim::Static(rank - 1)]);
+        let shape = g.create_value(DataType::Int64, vec![Dim::Static(rank)]);
+        let one = g.create_value(DataType::Int64, vec![Dim::Static(1)]);
+        g.set_initializer(
+            one,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], 1i64.to_le_bytes().to_vec()).into(),
+            ),
+        );
+        emitted.insert(g.insert_node(make_default_node(
+            "Shape",
+            vec![Some(sum)],
+            vec![Some(prefix)],
+            HashMap::from([("end".into(), Attribute::Int(-1))]),
+            String::new(),
+        )));
+        emitted.insert(g.insert_node(make_default_node(
+            "Concat",
+            vec![Some(prefix), Some(one)],
+            vec![Some(shape)],
+            HashMap::from([("axis".into(), Attribute::Int(0))]),
+            String::new(),
+        )));
+        emitted.insert(g.insert_node(make_default_node(
+            "ConstantOfShape",
+            vec![Some(shape)],
+            vec![Some(mean)],
+            HashMap::new(),
+            String::new(),
+        )));
+    }
+    for cast in casts {
+        emitted.insert(g.insert_node(cast));
+    }
     for v in dropped {
-        graph.gc_value_if_orphan(v);
+        g.gc_value_if_orphan(v);
     }
     true
 }
-
-// ─── Attention / Positional ──────────────────────────────────────────────────
 
 fn dims_compatible(a: Dim, b: Dim) -> bool {
     match (a, b) {
@@ -2715,7 +2740,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_simplified_norm_when_inv_std_var_is_used() {
+    fn preserves_simplified_norm_when_inv_std_var_is_used() {
         let mut g = Graph::new();
         g.set_opset_import("", 23);
         g.set_opset_import(MICROSOFT_DOMAIN, 1);
@@ -2735,7 +2760,11 @@ mod tests {
         g.add_output(inv);
 
         run(&mut g);
-        assert_eq!(count_domain(&g, MICROSOFT_DOMAIN), 1);
+        assert_eq!(count_domain(&g, MICROSOFT_DOMAIN), 0);
+        assert_eq!(
+            g.node(g.value(inv).producer().unwrap()).op_type,
+            "Reciprocal"
+        );
     }
 
     #[test]
@@ -3165,7 +3194,7 @@ mod tests {
     }
 
     #[test]
-    fn lexical_captures_preserve_skip_sum_and_block_simplified_norm_lowering() {
+    fn lexical_captures_preserve_skip_sum_and_inverse_rms() {
         let mut g = Graph::new();
         g.set_opset_import("", 23);
         g.set_opset_import(MICROSOFT_DOMAIN, 1);
@@ -3191,7 +3220,7 @@ mod tests {
         ));
 
         // SimplifiedLayerNormalization whose inv_std_var is ONLY consumed via
-        // lexical capture inside an If branch — must NOT lower to RMSNormalization.
+        // lexical capture inside an If branch — must keep an explicit statistic producer.
         let y_rms = g.create_named_value("y_rms", DataType::Float32, static_shape([2, 4]));
         let captured_inv =
             g.create_named_value("captured_inv", DataType::Float32, static_shape([2, 1]));
@@ -3263,13 +3292,11 @@ mod tests {
             g.value(captured_sum).producer().is_some(),
             "lexically captured residual sum must still have its Add producer"
         );
-        // SimplifiedLayerNormalization stayed unlowered because `captured_inv` is captured!
-        assert_eq!(count_domain(&g, MICROSOFT_DOMAIN), 1);
-        assert!(
-            g.nodes()
-                .values()
-                .any(|n| n.domain() == MICROSOFT_DOMAIN
-                    && n.op_type == "SimplifiedLayerNormalization")
+        // Preserve the captured statistic independently of the normalized value.
+        assert_eq!(count_domain(&g, MICROSOFT_DOMAIN), 0);
+        assert_eq!(
+            g.node(g.value(captured_inv).producer().unwrap()).op_type,
+            "Reciprocal"
         );
     }
 
@@ -3307,7 +3334,7 @@ mod tests {
             HashMap::new(),
         ));
 
-        // 2. SkipLayerNormalization without explicit epsilon -> declined.
+        // 2. SkipLayerNormalization without explicit epsilon uses the source default.
         let y_sln = g.create_value(DataType::Float32, static_shape([2, 4]));
         g.insert_node(contrib_node(
             "SkipLayerNormalization",
@@ -3316,7 +3343,7 @@ mod tests {
             HashMap::new(),
         ));
 
-        // 3. SimplifiedLayerNormalization with non-FLOAT stash_type=10 -> declined.
+        // 3. SimplifiedLayerNormalization ignores stash_type=10.
         let y_simp = g.create_value(DataType::Float32, static_shape([2, 4]));
         let mut simp_attrs = HashMap::new();
         simp_attrs.insert("stash_type".into(), Attribute::Int(10));
@@ -3388,13 +3415,13 @@ mod tests {
 
         assert_eq!(
             count_domain(&g, MICROSOFT_DOMAIN),
-            4,
-            "all 4 guarded non-standard / unsafe contrib nodes must remain unlowered"
+            2,
+            "all 2 guarded non-standard / unsafe contrib nodes must remain unlowered"
         );
     }
 
     #[test]
-    fn nested_inline_graph_attribute_captures_preserve_sum_and_block_norm_lowering() {
+    fn nested_inline_graph_attribute_captures_preserve_sum_and_inverse_rms() {
         let mut g = Graph::new();
         g.set_opset_import("", 23);
         g.set_opset_import(MICROSOFT_DOMAIN, 1);
@@ -3493,12 +3520,10 @@ mod tests {
             g.values().contains(gc_sum) && g.value(gc_sum).producer().is_some(),
             "grandchild inline-graph capture must preserve residual sum ValueId and producer"
         );
-        assert_eq!(count_domain(&g, MICROSOFT_DOMAIN), 1);
-        assert!(
-            g.nodes()
-                .values()
-                .any(|n| n.domain() == MICROSOFT_DOMAIN
-                    && n.op_type == "SimplifiedLayerNormalization")
+        assert_eq!(count_domain(&g, MICROSOFT_DOMAIN), 0);
+        assert_eq!(
+            g.node(g.value(gc_inv).producer().unwrap()).op_type,
+            "Reciprocal"
         );
     }
 

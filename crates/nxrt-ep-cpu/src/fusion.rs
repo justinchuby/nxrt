@@ -10,6 +10,7 @@ nxrt_optimizer::fusion_rules! {
     ];
     CpuChannelGeluAndGuardedSwishFusion, "CpuChannelGeluAndGuardedSwishFusion", "private";
     CpuPairwiseDistanceFusion, "CpuPairwiseDistanceFusion", "private";
+    CpuResidualNormalizationFusion, "CpuResidualNormalizationFusion", "private";
     CpuAttentionLogNormalizerFusion, "CpuAttentionLogNormalizerFusion", "private";
     CpuProjectionFusion, "CpuProjectionFusion", "private", ("shared", "Projection");
     CpuMatMulNBitsBiasFusion, "CpuMatMulNBitsBiasFusion", "private";
