@@ -157,6 +157,9 @@ pub(super) fn check_replay_with_aliases(
     drop(source);
     let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
     assert!(admits_source(&graph));
+    if matches!(name, "SumSquares" | "PermutedGate") {
+        check_parameter_call(base.api().clone(), &graph, name)?;
+    }
     let run = |policy: Ablation, enabled: bool| -> anyhow::Result<_> {
         let mut api = base.api().clone();
         api.ablation = policy.observed();
@@ -662,5 +665,104 @@ fn metal_reloaded_snake_with_standard_pointwise_consumers() -> anyhow::Result<()
         }
         Ok(())
     })?;
+    Ok(())
+}
+
+// Run the single-node ABI in addition to the partition replay above. Changing
+// either recipe must fail before publication, then the same kernel can retry.
+fn check_parameter_call(api: Api, graph: &Graph, name: &str) -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    let n = graph.nodes().values().find(|n| n.op_type == name).unwrap();
+    assert!(standalone_graph_op(graph, n));
+    let live = if name == "SumSquares" { 1 } else { 2 };
+    let mut params = (live..n.input_values().count())
+        .map(|slot| constant_i64(graph, n, slot))
+        .collect::<Result<Vec<_>>>()?;
+    let layouts = n
+        .input_values()
+        .chain(n.output_values())
+        .map(|id| {
+            let shape = logical_shape(graph, id)?;
+            let strides = compute_contiguous_strides(&shape)?;
+            Ok((shape, strides))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let kernel = prepare_graph_op(api, graph, n)?;
+    let (out, inputs) = layouts.split_last().unwrap();
+    let mut meta: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, (shape, _))| {
+            TensorMetadata::new(
+                if i < live {
+                    DataType::Float32
+                } else {
+                    DataType::Int64
+                },
+                shape,
+                true,
+            )
+        })
+        .collect();
+    let omitted = n.inputs().last() == Some(&None);
+    if omitted {
+        meta.push(TensorMetadata::new(DataType::Int64, &[], false));
+    }
+    assert_eq!(
+        kernel.resolve_output_shapes(&meta)?,
+        Some(vec![out.0.clone()])
+    );
+    assert!(kernel.resolve_output_shapes(&meta[..live]).is_err());
+    let x = vec![if live == 1 { 0.5f32 } else { 0. }; inputs[0].0.iter().product()];
+    let data = vec![2f32; x.len()];
+    let mut result = vec![f32::NAN; out.0.iter().product()];
+    let run = |params: &[Vec<i64>], result: &mut [f32]| {
+        let mut views = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, (shape, strides))| {
+                let ptr = if i >= live {
+                    params[i - live].as_ptr().cast()
+                } else if i == 0 {
+                    x.as_ptr().cast()
+                } else {
+                    data.as_ptr().cast()
+                };
+                TensorView::new(
+                    DevicePtr(ptr),
+                    meta[i].dtype,
+                    shape,
+                    strides,
+                    DeviceId::cpu(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if omitted {
+            views.push(TensorView::absent(DataType::Int64));
+        }
+        kernel.execute(
+            &views,
+            &mut [TensorMut::new(
+                DevicePtrMut(result.as_mut_ptr().cast()),
+                DataType::Float32,
+                &out.0,
+                &out.1,
+                DeviceId::cpu(),
+            )],
+        )
+    };
+    for i in 0..params.len() {
+        params[i][0] ^= 1;
+        assert!(run(&params, &mut result).is_err());
+        assert!(result.iter().all(|v| v.is_nan()));
+        params[i][0] ^= 1;
+    }
+    run(&params, &mut result)?;
+    assert!(
+        result
+            .iter()
+            .all(|&v| v == if live == 1 { 32. } else { 1. })
+    );
     Ok(())
 }

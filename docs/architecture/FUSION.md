@@ -799,10 +799,44 @@ and [partition admission](../../crates/nxrt-ep-drift/src/drift/graph/admission.r
 consult the same typed private selector as replay. This removes a second
 list of operator names that omitted Snake. A valid private kernel can
 anchor a partition even when no standard matrix operation remains.
-FusedMatMul retains its dedicated implementation. SumSquares and
-PermutedGate need immutable axes or reshape targets. Keep them out of
-single-node preparation, which turns every argument into a live input.
-The standalone ABI also requires distinct, present input slots.
+FusedMatMul retains its dedicated implementation. For SumSquares and
+PermutedGate the [standalone adapter](../../crates/nxrt-ep-drift/src/drift/graph/standalone.rs)
+copies only immutable INT64 recipes from inline initializers or Constant
+outputs into the isolated graph. The original ABI includes these slots,
+but only the distinct live tensor prefix reaches the inner kernel.
+Validate parameter presence, dtype, rank, length, dense host storage and
+contents before dispatch. A different binding fails before publication.
+An omitted final gate target can be absent or explicitly empty.
+Overridable initializer inputs do not establish immutable geometry.
+
+The five independently authored fixtures use axes -1 and 3, and direct,
+empty-slot and two-stage gate views. The registry workflow checks their
+private selection without hardware, including rejection of dynamic
+parameters and non-dense layouts. The Metal replay tests additionally
+change each recipe, check untouched outputs and retry the original binding.
+
+```sh
+tq run python3 scripts/check_drift_ablation.py --immutable-calls --runs 51 \
+    --bench "$B/nxrt-bench" --library "$B/libnxrt_ep_drift.dylib"
+```
+
+Apple Silicon Native session results in milliseconds (five warmups,
+51 measured runs per arm, release). Each enabled control committed once,
+each disabled control skipped once, and all five calls retained their
+wire signature with distinct execution plans. Maximum absolute difference
+was zero and all five reloaded outputs matched byte for byte.
+
+| Standalone call | Enabled median | Disabled median |
+| --- | ---: | ---: |
+| SumSquares negative axis | 0.303875 | 0.308541 |
+| SumSquares positive axis | 0.295750 | 0.295583 |
+| PermutedGate direct | 0.304333 | 0.311792 |
+| PermutedGate explicit empty | 0.299916 | 0.302750 |
+| PermutedGate flat | 0.290709 | 0.295916 |
+
+These short measurements compare physical choices within this build.
+The earlier standalone path declined the private reduction, so there
+is no equivalent before/after latency comparison.
 
 [Terminal math](../../crates/nxrt-ep-drift/src/drift/graph/plan/terminal_math.rs)
 accepts graph results with no readers when the primary operand comes

@@ -185,10 +185,12 @@ the Metal numerical reference and the exact replay list in drift-ep.yml
 together.
 
 Resolve private standalone calls and compute anchors with `fixed::select`.
-Keep ABI restrictions after selection. Standalone graph preparation clears
-initializers, so a signature that reads immutable axes or view targets
-requires a whole partition. Test independently authored calls through the
-Native session as well as directly through the compiler.
+Keep ABI restrictions after selection. Preserve runtime binding of weights.
+For immutable trailing INT64 recipes, prove the parameter from the typed
+call, retain its value during isolation and validate every binding before
+dispatch. Preserve explicit optional holes. Never bake overridable inputs.
+Cover both the direct kernel and an independently authored Native session
+in the immutable-call matrix, including changed bindings and retry.
 
 For terminal reductions, scans and normalization, share geometry and
 attribute decoders with emission. Preserve ordinary producers for possible
