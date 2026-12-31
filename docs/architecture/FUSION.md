@@ -2254,6 +2254,79 @@ with the fusion-ablation release build and Metal backend. The CI gate
 checks the executed test count. These checks do not measure throughput
 or demonstrate cross-device support.
 
+#### Post-binding Metal timings
+
+Use the [test-only timing harness](../../crates/nxrt-ep-drift/src/drift/graph/replay/controls/timing.rs)
+with the exact CI list. Run from the workspace root with a trusted
+`NXRT_ML_DRIFT_BACKEND_LIBRARY` and Python with numpy and onnx installed.
+The following Bash command assumes the shared machine queue is available.
+
+```bash
+set -eo pipefail
+tests=()
+while read -r name; do tests+=("$name"); done < <(
+  sed -n '/^          replay_tests=(/,/^          )/p' .github/workflows/drift-ep.yml | grep 'drift::'
+)
+export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR="$(mktemp -d)"
+for runs in 50 200; do
+  tq run env NXRT_DRIFT_REPLAY_RUNS="$runs" cargo test --locked --release \
+    -p nxrt-ep-drift --lib --features fusion-ablation -- --ignored --nocapture \
+    --exact --test-threads=1 "${tests[@]}" 2>&1 | tee "replay-$runs.log"
+  python3 scripts/check_drift_ablation.py --replay-log "replay-$runs.log"
+done
+```
+
+Each row in the raw log records the call, control, arm, sample count,
+compile time, first call, warm median and nearest-rank p95 in nanoseconds.
+The synchronous host call includes host transfers. Preparing input data,
+allocating pointer arrays, resetting outputs and checking results are
+outside that interval. Check each invocation against the original output.
+After the first invocation use five warmups, then alternate which arm goes
+first on each iteration. Run reload separately after dropping the original
+graph and executables. Compile time includes planning and backend compilation
+but excludes device opening, ONNX encoding and loading. Source compiles
+also collect diagnostics. The first arm can populate caches for later arms.
+These startup samples do not isolate the cost of matching.
+
+Apple Silicon release sample with 200 measured runs per arm following a
+50-run sweep. The 29 tests passed in both runs. The 15 optional calls give
+32 fixture variants and 40 exact disablements across 19 rules. Entries
+are medians over variants in microseconds, in enabled / disabled / reload
+order. Each variant reuses its enabled compile, first call and reload
+across applicable controls. The last column shows the range of per-variant
+warm median ratios (enabled divided by disabled).
+
+| Rule | Cases | Compile µs | First µs | Warm µs | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DriftChannelsLastFilter | 4 | 970.5 / 733.9 / 244.5 | 431.2 / 381.2 / 417.0 | 276.2 / 278.0 / 271.2 | 0.98–1.07 |
+| DriftConvChannelParts | 1 | 800.8 / 795.8 / 217.3 | 530.0 / 436.1 / 464.2 | 292.9 / 301.8 / 290.4 | 0.97–0.97 |
+| DriftConvInputPrefix | 1 | 267.0 / 226.8 / 238.2 | 399.8 / 435.6 / 445.4 | 260.0 / 262.1 / 258.0 | 0.99–0.99 |
+| DriftConvLa | 2 | 1454.5 / 1217.7 / 941.0 | 729.7 / 672.5 / 1162.3 | 311.2 / 321.7 / 341.4 | 0.97–0.97 |
+| DriftConvNorm | 2 | 1454.5 / 1248.1 / 941.0 | 729.7 / 829.0 / 1162.3 | 313.6 / 338.1 / 341.4 | 0.93–0.93 |
+| DriftGroupSwish | 8 | 450.8 / 511.0 / 400.2 | 1065.7 / 649.5 / 660.8 | 327.8 / 332.0 / 324.9 | 0.98–1.00 |
+| DriftGroupedSharedDown | 1 | 2111.8 / 1854.5 / 591.7 | 1284.3 / 724.2 / 1239.3 | 294.7 / 298.2 / 293.9 | 0.99–0.99 |
+| DriftL2Square | 2 | 1454.5 / 1774.7 / 941.0 | 729.7 / 794.7 / 1162.3 | 315.3 / 348.2 / 341.4 | 0.90–0.91 |
+| DriftLaGatedRms | 2 | 1454.5 / 1243.2 / 941.0 | 729.7 / 733.9 / 1162.3 | 314.3 / 326.6 / 341.4 | 0.96–0.96 |
+| DriftPackedRhsMatMul | 1 | 1341.8 / 1980.7 / 237.5 | 441.1 / 479.3 / 820.2 | 269.2 / 292.1 / 260.7 | 0.92–0.92 |
+| DriftResizeConv | 1 | 716.1 / 782.6 / 208.1 | 473.3 / 447.4 / 454.1 | 308.4 / 310.4 / 307.4 | 0.99–0.99 |
+| DriftRouter | 4 | 759.4 / 530.2 / 144.7 | 370.8 / 406.9 / 378.5 | 244.2 / 276.9 / 249.5 | 0.84–0.89 |
+| DriftRouterGrouped | 1 | 804.8 / 461.8 / 402.2 | 3173.6 / 2824.8 / 3678.8 | 485.0 / 488.6 / 490.8 | 0.99–0.99 |
+| DriftSparseIndices | 2 | 1659.0 / 1661.9 / 559.8 | 4968.3 / 6168.5 / 8338.1 | 1847.2 / 2995.1 / 1803.9 | 0.57–0.94 |
+| DriftStreamTail | 3 | 911.2 / 584.6 / 231.5 | 443.2 / 445.7 / 1120.2 | 252.0 / 252.3 / 250.0 | 0.97–1.00 |
+| DriftTokenMajorConv | 1 | 1041.2 / 1180.8 / 298.5 | 511.1 / 401.7 / 434.6 | 259.7 / 282.3 / 270.0 | 0.92–0.92 |
+| DriftWritebackRms | 1 | 916.5 / 668.7 / 242.6 | 441.2 / 393.5 / 408.6 | 245.2 / 254.7 / 247.8 | 0.96–0.96 |
+| IndexVisibility | 2 | 1659.0 / 7165.7 / 559.8 | 4968.3 / 11025.7 / 8338.1 | 1949.9 / 4338.7 / 1803.9 | 0.43–0.55 |
+| StreamProjectionSlices | 1 | 729.4 / 1421.8 / 139.8 | 391.5 / 1311.5 / 352.2 | 244.6 / 257.4 / 247.7 | 0.95–0.95 |
+
+The first Filter fixture (ordinary Conv, batch 2, five input and three
+output channels, 2×3 filter) was slower with channels-last fusion in
+both sweeps. Three additional 500-run pairs gave 267.6 / 259.0,
+305.1 / 288.5 and 275.5 / 269.8 µs. The other three filter variants
+had lower enabled medians in all three repeats. This identifies a small
+shape where the existing optimization costs time. It does not establish
+a migration regression or justify a general layout cutoff. These fixtures
+do not measure model throughput.
+
 #### Stream and visibility replay
 
 [Typed stream calls](../../crates/nxrt-ep-drift/src/drift/graph/fixed/streams.rs)

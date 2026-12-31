@@ -215,3 +215,8 @@ optional call across enabled, individually disabled and reloaded plans.
 Pass mixed inputs via bound_with_inputs in logical port order. Rebuild
 physical spans for each plan and validate any private status output
 before comparing public ports. Keep independent numerical references.
+
+Keep post-binding timing opt-in and test-only. Update the exact Metal
+replay list and the replay log inventory together. Time synchronous
+execution separately from input preparation and validate every sample.
+Report the timing scope and slower variants alongside summaries.

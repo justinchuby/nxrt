@@ -123,6 +123,17 @@ pub(in crate::drift) fn host_run(
     input: &[usize],
     output: &[usize],
 ) -> Result<()> {
+    host_run_elapsed(executable, values, input, output).map(|_| ())
+}
+
+// Keep pointer validation and vector allocation outside the synchronous
+// backend interval. As with host_run, completion includes host transfers.
+pub(in crate::drift) fn host_run_elapsed(
+    executable: &Executable,
+    values: &mut [Vec<f32>],
+    input: &[usize],
+    output: &[usize],
+) -> Result<std::time::Duration> {
     assert_eq!(input.len(), executable.inputs.len());
     assert_eq!(output.len(), executable.outputs.len());
     let ptr = values.as_mut_ptr();
@@ -146,6 +157,7 @@ pub(in crate::drift) fn host_run(
         })
         .collect();
     let run = entry(executable.device.table().run_host, "run_host")?;
+    let started = Instant::now();
     call("execute decoder block probe", |error| {
         // SAFETY: each live, disjoint output and live input covers its validated port.
         unsafe {
@@ -157,7 +169,8 @@ pub(in crate::drift) fn host_run(
                 error.capacity,
             )
         }
-    })
+    })?;
+    Ok(started.elapsed())
 }
 
 fn shared(device: &Device, values: &[f32]) -> Result<Buffer<'static>> {
