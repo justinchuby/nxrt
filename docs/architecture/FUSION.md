@@ -3791,6 +3791,31 @@ miss-only lookup. There is no measured case for another interpreter or
 an additional replay cache on this projection. Worker scaling and
 application-level performance remain unverified.
 
+#### Measuring guarded reuse
+
+The historical prebind totals above include workspace preparation. Current
+`prebind_hits` counts successful dispatch lookups only. A workspace probe
+can use a live binding (`workspace_prebind_hits`), resolve a full key or
+install a new one. A memoized plan skips the probe entirely. Full-key
+`hits` and `misses` include preparation. Successful `rebinds` are a subset
+of misses, so a miss alone does not prove compilation. A dispatch lookup
+does not establish successful execution or device residency.
+
+Run `cargo test -p nxrt-session --test executor shape_keyed_cache_is_reused_across_runs`
+to check the first two dispatches and one workspace probe, then repeated
+dispatch without further probes. Run the CPU, Drift, Drift spatial and MLX
+ablation scripts with `--runs 3` to inspect `kernel_cache`. Each timed arm
+reports deltas after warmup and entry counts at both boundaries. Paired
+reports preserve trial order with null for missing legacy observations.
+These are Native counters. Provider-private caches need their own evidence.
+
+On Apple Silicon the debug counter check used the same CPU binary on
+both sides of ABBA (16 cases), MLX (15 timed and four verification only),
+Drift (161) and Drift spatial (four). All 488 timed arms held their entry
+counts with zero full-key hits, misses, rebinds, workspace probes and
+evictions. Each arm had three dispatch prebind hits per live entry
+(2,577 total). This checks attribution on those fixed fixtures only.
+
 #### Projection worker sensitivity
 
 Use the projection protocol above and the

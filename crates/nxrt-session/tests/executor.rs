@@ -2178,17 +2178,20 @@ fn shape_keyed_cache_is_reused_across_runs() {
     // its existing binding; that lookup must not recur on stable Runs.
     assert_eq!(
         after_run1.hits + after_run1.prebind_hits,
-        3,
-        "two dispatch lookups plus one initial workspace metadata lookup"
+        2,
+        "only dispatch lookups"
     );
 
+    assert_eq!(after_run1.workspace_probes, 1);
+    assert_eq!(after_run1.workspace_prebind_hits, 1);
     let out2 = session.run(&[("X", &x_tensor)]).unwrap();
     let after_run2 = session.cache_stats();
+    assert_eq!(after_run2.workspace_probes, 1);
     assert_eq!(after_run2.entries, 2);
     assert_eq!(after_run2.misses, 2);
     assert_eq!(
         after_run2.hits + after_run2.prebind_hits,
-        5,
+        4,
         "second run hit the cache again"
     );
 
@@ -2197,6 +2200,7 @@ fn shape_keyed_cache_is_reused_across_runs() {
         let output = session.run(&[("X", &x_tensor)]).unwrap();
         let after = session.cache_stats();
         assert_eq!(after.entries, before.entries);
+        assert_eq!(after.workspace_probes, 1);
         assert_eq!(after.misses, before.misses, "stable Runs never recompile");
         assert_eq!(
             after.hits + after.prebind_hits - before.hits - before.prebind_hits,

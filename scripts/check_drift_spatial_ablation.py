@@ -82,6 +82,8 @@ def check(args, root, rule, feeds, mid, output, nodes, init):
             raise RuntimeError(f"{model.name} changed plans, rule counts or numerical errors")
         result.update(paired_timings((row for row, _ in trials), order, 1))
     elif args.runs:
+        if "kernel_cache" in control:
+            result["kernel_cache"] = control["kernel_cache"]
         for metric in ("default_ms", "disabled_ms"):
             result[metric] = control[metric]
     print(json.dumps(result), flush=True)

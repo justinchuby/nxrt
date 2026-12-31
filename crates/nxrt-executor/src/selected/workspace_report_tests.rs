@@ -299,7 +299,12 @@ fn complete_metadata_memo_reacquires_storage_and_failed_growth_preserves_signatu
             .require_complete()
             .unwrap();
         assert_eq!(requirement.step().capacity.minimum(), 24);
-        if iteration > 0 {
+        let prepared = executor.cache.stats();
+        assert_eq!(prepared.prebind_hits, cache_before.prebind_hits);
+        if iteration == 0 {
+            assert_eq!(prepared.workspace_probes, cache_before.workspace_probes + 1);
+            assert_eq!(prepared.workspace_prebind_hits, cache_before.workspace_prebind_hits);
+        } else {
             assert_eq!(
                 executor.cache.stats(),
                 cache_before,
@@ -315,7 +320,20 @@ fn complete_metadata_memo_reacquires_storage_and_failed_growth_preserves_signatu
             executor.run(&[("input", &input)]).unwrap()[0].as_bytes(),
             &[0x5a; 12]
         );
+        assert_eq!(executor.cache.stats().prebind_hits, prepared.prebind_hits + 1);
     }
+    // Forget only the collection. A fresh workspace walk can reuse the
+    // existing shape binding, but cannot claim a dispatch for doing so.
+    executor.workspace_collection_memo = None;
+    let warm = executor.cache.stats();
+    executor.prepare_with_device_bindings(&[("input", &input)], &mut []).unwrap().require_complete().unwrap();
+    let planned = executor.cache.stats();
+    assert_eq!(planned.workspace_probes, warm.workspace_probes + 1);
+    assert_eq!(planned.workspace_prebind_hits, warm.workspace_prebind_hits + 1);
+    assert_eq!(planned.prebind_hits, warm.prebind_hits);
+    assert_eq!(planned.misses, warm.misses);
+    // Consume the reservation before checking that idle storage can retire.
+    executor.run(&[("input", &input)]).unwrap();
     pool.trim_idle(24).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
     let before = ep.plans.lock().unwrap().len();
@@ -1442,9 +1460,16 @@ fn dirty_preparation_patches_only_changed_nodes_and_preserves_transaction_failur
             );
         }
         assert_eq!(
-            executor.cache.stats().prebind_hits - stats.prebind_hits,
+            executor.cache.stats().workspace_probes - stats.workspace_probes,
             1,
             "unchanged nodes must not even perform metadata cache lookups"
+        );
+        assert_eq!(executor.cache.stats().prebind_hits, stats.prebind_hits);
+        // The failed publication above staged width two. Its kernel is
+        // still resident even though the complete memo still says one.
+        assert_eq!(
+            executor.cache.stats().workspace_prebind_hits - stats.workspace_prebind_hits,
+            u64::from(count == 2)
         );
         assert!(ep.plans.lock().unwrap().len() <= queries + 1);
         assert_eq!(
@@ -1635,7 +1660,7 @@ fn dirty_patch_uses_recorded_plan_position_across_nodes_without_workspace() {
         .require_complete()
         .unwrap();
     assert_eq!(known.step().capacity.minimum(), 16);
-    assert_eq!(executor.cache.stats().prebind_hits - stats.prebind_hits, 1);
+    assert_eq!(executor.cache.stats().workspace_probes - stats.workspace_probes, 1);
     assert_eq!(
         executor
             .workspace_collection_memo

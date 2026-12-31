@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Aggregate native cache counters across regions without mixing workspace preparation with dispatch or inferring provider-internal reuse.
 - Run required Microsoft ingress conversion before placement, including sessions with optional fusions disabled. Compare converted models against independent numerical references. Do not route around ingress to invoke retired provider kernels.
 - Test fusion performance on cloned graphs with tests/support/ablation.rs. Check final plans and parity before timing. Never insert graph barriers to defeat optimization.
 - Use loader admission for named binary, TextFormat and ProtoJSON model sources. Keep unnamed buffers binary and execution format-independent.

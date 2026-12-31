@@ -380,6 +380,9 @@ impl SessionPlan {
             total.hits += stats.hits;
             total.misses += stats.misses;
             total.prebind_hits += stats.prebind_hits;
+            total.workspace_probes += stats.workspace_probes;
+            total.workspace_prebind_hits += stats.workspace_prebind_hits;
+            total.rebinds += stats.rebinds;
             total.evictions += stats.evictions;
         }
         total

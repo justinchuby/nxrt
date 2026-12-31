@@ -32,6 +32,8 @@ def paired_timings(trials, order, expected_count=None):
     if len(rows) != len(order) or set(order) != {"A", "B"}:
         raise RuntimeError("paired timing needs a baseline and candidate label for every trial")
     result = dict(order=order, **paired_outputs(rows, expected_count))
+    if any("kernel_cache" in row for row in rows):
+        result["kernel_cache"] = [row.get("kernel_cache") for row in rows]
     for key in ("default_ms", "disabled_ms"):
         samples = [row[key] for row in rows]
         if not all(math.isfinite(x) and x > 0 for x in samples):

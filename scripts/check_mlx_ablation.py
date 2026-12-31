@@ -265,6 +265,8 @@ def measure(args, kind, rule, kernel, library, label, path, feeds):
     row = {"case": label, "rule": key, "kernel": kernel, "max_abs": off["max_abs"],
            "reference_max_abs": off["reference_max_abs"]}
     if args.runs:
+        if "kernel_cache" in off:
+            row["kernel_cache"] = off["kernel_cache"]
         for metric in ("default_ms", "disabled_ms"):
             value = off[metric]
             if not math.isfinite(value) or value <= 0:
