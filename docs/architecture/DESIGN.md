@@ -126,7 +126,7 @@ Linear effect tokens order state and output effects.
 Each ONNX artifact declares its own operator imports. The metadata revision
 versions the workflow. The manifest carries additional requirements such as
 adapter ABI versions. Validate the selected program against the available
-capabilities. See [metadata versioning](../../specs/INFERENCE_METADATA.md#43-versioning-and-forward-evolution).
+capabilities. See [metadata versioning](../../specs/INFERENCE_METADATA_V2.md#43-versioning-and-forward-evolution).
 Policy graphs use only standard ONNX operators. Wide last-axis `ArgMax`/`ArgMin`
 nodes run directly when the loaded CUDA runtime includes the upstream parallel
 reduction capability; older or unknown runtimes receive an equivalent tiled

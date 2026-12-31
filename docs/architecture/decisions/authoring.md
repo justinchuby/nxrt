@@ -1,6 +1,6 @@
 # Building a portable model
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T07:33:42-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T08:46:52-08:00`
 
 **Decision.** Resolve each fact where the evidence for it exists. A weight
 file can tell us the stored shape of a matrix. It cannot tell us which
@@ -105,9 +105,10 @@ this contract. A parallel list of port names would drift after a rewrite.
 A direct caller can inspect graph ports, initialize state, select a successor
 and drive a loop without inference metadata. A self-contained distribution
 must supply enough information to make those decisions for a selected
-entrypoint. In v2, `pipeline.workflow` supplies control flow and bindings.
-Tensor carries and opaque slots have different contracts. A group can bind
-different port names in different components.
+entrypoint. The [target contract](../../../specs/INFERENCE_METADATA.md)
+gives peer programs a shared component library. Package every referenced
+function body so a host can expand unfamiliar calls. State ports connect
+through logical slots. Public task interfaces project the same programs.
 
 For chat, the application renders messages with the declared template.
 Rendered text, raw text and token IDs can converge on the same generation

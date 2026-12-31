@@ -72,7 +72,7 @@ begin at generation 0 ── stage cache, RNG, recurrence ── publish togethe
 Restoring equal data cannot revive stale write authority. A rewind leaves
 previously committed output history intact. A provisional stream belongs
 to its turn until commit or abort. The model assumes an enabled writer
-eventually commits or aborts. Compare [session semantics](../INFERENCE_METADATA.md#125-sessions)
+eventually commits or aborts. Compare [session semantics](../INFERENCE_METADATA.md#state-and-transactions)
 and [the turn implementation](../../crates/nxrt-engine/src/pipeline/turn_transaction.rs).
 
 ### Placement and failure

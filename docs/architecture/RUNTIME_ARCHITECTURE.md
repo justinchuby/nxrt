@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T08:35:25-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T08:46:52-08:00`
 
 **Any Model, Anywhere.**
 
@@ -410,6 +410,16 @@ A transfer is explicit in the lowered execution plan. Never serialize the
 current machine's transfers, memory budget, page geometry or queue order as
 portable workflow semantics. See [inference metadata and workflow design](INFERENCE_METADATA.md) and
 [workflow policy components](../genai/WORKFLOW_POLICY_COMPONENTS.md).
+
+### A reusable loop can be an optimization boundary
+
+In the [target workflow design](INFERENCE_METADATA.md), a program can
+call a [Workflow Function](../../specs/inference/FUNCTIONS.md). Preserve the
+call and its executable body through preparation. A compatible runtime
+can specialize a loop, optimize selected children or expand it completely.
+An unfamiliar selector need not cost the decoder its optimized kernel.
+The scheduler still admits work under current budgets. A function call
+creates no implicit session, transaction or resource reservation.
 
 ## How much compiler does a provider need?
 

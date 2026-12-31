@@ -1,6 +1,6 @@
 # Inference metadata
 
-See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the v2 architecture.
+See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the target architecture. This guide covers the v2 implementation.
 
 A bare graph can run directly without inference metadata. For a managed
 package, `pipeline.workflow` is the serialized source of component roles,
@@ -99,7 +99,7 @@ any serialized row identity. Groups declare reuse and recovery constraints.
 The runtime checks live store support for a requested cut across all coupled
 groups. Tensor bindings describe observable geometry and aliasing. Storage
 choice, chunk size and lease duration remain runtime decisions.
-Only explicit tensor bindings use `StateKind`. See the [binding decision](../architecture/INFERENCE_METADATA.md#does-cross-attention-need-its-own-state-kind).
+Only explicit tensor bindings use `StateKind`. See the [binding decision](../../specs/INFERENCE_METADATA_V2.md#122-explicit-tensor-bindings).
 A compressed tensor group declares `compression.ratio` as a
 positive integer alongside `compression.record_format` and `compression.indexed`.
 Sliding groups can declare `retention` when the graph guarantees a bounded window.
@@ -126,7 +126,7 @@ ignorable extensions follow the extension admission rules.
 
 Policy artifact port contracts and minimal workflows are specified in
 [WORKFLOW_POLICY_COMPONENTS.md](WORKFLOW_POLICY_COMPONENTS.md). The normative contract
-is the [inference metadata specification](../../specs/INFERENCE_METADATA.md), and the
+is the [inference metadata specification](../../specs/INFERENCE_METADATA_V2.md), and the
 practical model-author & builder guide is [AUTHORING_GUIDE.md](AUTHORING_GUIDE.md).
 
 ## Non-generative decision profiles
