@@ -1,7 +1,7 @@
 //! Clip-conditioned speech inference. Audio snapshots can serve multiple
 //! independent prompts. A text cursor cannot swap its mask or acoustic memory.
 mod owner;
-pub use owner::{SpeechControl, SpeechOwner, SpeechRequest, SpeechRun};
+pub use owner::{SpeechControl, SpeechOwner, SpeechRequest};
 mod pump;
 mod source;
 mod timing;
