@@ -4,6 +4,9 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+mod dense_swiglu;
+pub(super) use dense_swiglu::Dense;
+pub(crate) use dense_swiglu::FuseDense;
 mod ngram_index;
 pub(crate) use ngram_index::FuseIndex;
 pub(in crate::drift) use ngram_index::{NgramIndex, encoded as index_parameter};
@@ -90,6 +93,7 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
 }
 
 pub(super) enum Kernel {
+    Dense(Dense),
     Index(NgramIndex),
     Ngram(Ngram),
     Flat(Flat),
@@ -121,6 +125,9 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         }
         "Q8QKVGatedProjection" => {
             select_typed_node(&[qkv::JointKernel], graph, n, graph).map(|k| Kernel::Qkv(k.op))
+        }
+        "DenseSwiGLU" => {
+            select_typed_node(&[dense_swiglu::Kernel], graph, n, graph).map(|k| Kernel::Dense(k.op))
         }
         "NgramIndex" => {
             select_typed_node(&[ngram_index::Lookup], graph, n, graph).map(|k| Kernel::Index(k.op))

@@ -194,11 +194,6 @@ operators! {
     PackedRhs((packed::Match, Option<ValueId>, Option<packed::MaskedScores>)) => |ep, id, value| ep.packed_rhs(id, value);
     BiasedProjection(half_projection::Biased) => |ep, _id, value| ep.biased_projection(value);
     SplitGate(math29::split::Gate) => |ep, _id, value| ep.split_gate(value);
-    FlatPair(flat_swiglu::Pair) => |ep, id, value| ep.flat_pair(id, value);
-
-
-
-
 
     ScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.scatter_pair(value);
     TensorScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.tensor_scatter_pair(value);

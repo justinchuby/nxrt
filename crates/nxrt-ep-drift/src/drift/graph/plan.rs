@@ -108,6 +108,28 @@ impl<'g> Layout<'g> {
         let selection = selection::Selection::new(graph, order);
         let matcher = MatchSession::new(graph)
             .map_err(|error| invalid(format!("indexing Drift whole-graph IR patterns: {error}")))?;
+        // A mixed partition can contain a lowered pair alongside ordinary
+        // nodes. Reconstruct direct bank bindings on both compiler entries.
+        let mut ordered_weight_layouts = HashMap::new();
+        for node in graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "DenseSwiGLU")
+        {
+            let Some(fixed::Kernel::Dense(op)) = fixed::select(graph, node) else {
+                continue;
+            };
+            if let Some(bank) = op.bank(graph) {
+                for w in [op.gate, op.up] {
+                    if graph.inputs().contains(&w)
+                        && graph.num_uses(w) == 1
+                        && !selection::observable(graph, w)
+                    {
+                        ordered_weight_layouts.insert(w, bank);
+                    }
+                }
+            }
+        }
         Ok(Self {
             l2_sources: Default::default(),
             fused_visibility_bound: Default::default(),
@@ -123,7 +145,7 @@ impl<'g> Layout<'g> {
             skipped_views: Default::default(),
             selection,
             conv_norm_pairs: Default::default(),
-            ordered_weight_layouts: Default::default(),
+            ordered_weight_layouts,
             bounded_decode_keys: Default::default(),
             parallel_mask_bounds: Default::default(),
             aliased_inputs: Default::default(),
@@ -612,7 +634,9 @@ impl<'g> Discovery<'g> {
             Proof::BiasedProjection,
         );
         schedule.place(&mut self.terminal.split_gates, Proof::SplitGate);
-        schedule.place(&mut self.terminal.flat_pairs, Proof::FlatPair);
+        for (id, op) in self.terminal.flat_pairs.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
         for (id, spec) in self.terminal.fused_ngram_gates.drain() {
             let expose = spec
                 .raw_out

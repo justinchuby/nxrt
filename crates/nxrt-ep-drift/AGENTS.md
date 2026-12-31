@@ -118,3 +118,8 @@ Keep NgramIndex table validation shared between compact host row lookup
 and Metal dispatch. Reject overridable constants during specialization.
 Count a combined history/index kernel only when history is requested.
 Test EOS boundaries and wrapping integer arithmetic after reload.
+
+For DenseSwiGLU, store logical K × N operands. Reconstruct flat bindings
+for private inputs in mixed and fully lowered partitions. Probe subgroup
+and lane limits before consulting the tile policy. Keep graph selection
+and physical dispatch independently measurable.
