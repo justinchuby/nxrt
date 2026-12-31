@@ -52,3 +52,9 @@ Keep this stage outside warm and startup timing.
 Require committed changes for each credited rule, including grouped
 controls. A proposal can be rejected even when a sibling changes the plan.
 Keep strict Device plugin profiles exclusive in both arms.
+
+For checkpoint comparisons, identify the requested plugin and report the
+actual compiled partition count separately. Preserve the plan for inspection.
+A nonempty claim alone cannot establish full-device execution. Compare every
+logit on identical histories and record cross-reference failures even when
+the selected tokens agree.
