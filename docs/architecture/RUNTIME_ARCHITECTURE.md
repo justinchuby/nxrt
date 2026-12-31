@@ -11,6 +11,10 @@ joint compilation. See [implementation boundaries](#implementation-boundaries)
 for current paths. This document introduces no API, wire fields or mandatory
 compiler dependency.
 
+For concrete examples, read the [design decisions](decisions/README.md).
+They trace a request across import, preparation, state, scheduling and
+placement, including what can go wrong at each boundary.
+
 ## Start with two users
 
 One user calls a classifier on a sensor sample. The useful work may be a few
@@ -370,9 +374,5 @@ and precision to isolate scheduling overhead. Check the next invocation
 after recovery to expose hidden state drift. Require a measurable benefit
 on the target before making a more complex path the default.
 
-Follow [shared resources](https://github.com/justinchuby/nxrt/issues/4186),
-[host integration](https://github.com/justinchuby/nxrt/issues/4204),
-[regions](https://github.com/justinchuby/nxrt/issues/4363),
-[executor lifetimes](https://github.com/justinchuby/nxrt/issues/4476),
-[decoder specialization](https://github.com/justinchuby/nxrt/issues/6098)
-and [workspace retention](https://github.com/justinchuby/nxrt/issues/6836).
+See [how much runtime a deployment needs](decisions/future.md) for the
+trade-off between ahead-of-time specialization and live scheduling.

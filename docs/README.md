@@ -9,6 +9,7 @@ dated performance evidence.
 | If you want | Read |
 |---|---|
 | Why architecture matters for agent-driven development | [White paper · Designing for continuous optimization](whitepaper/README.md) |
+| How NXRT handles concrete design trade-offs and failures | [Runtime design decisions](architecture/decisions/README.md) |
 | How computation, workflows, scheduling and resources fit together | [Runtime architecture and design principles](architecture/RUNTIME_ARCHITECTURE.md) |
 | How providers share fusion rules and expose optional diagnostics | [Fusion target architecture](architecture/FUSION.md) |
 | What Native inference and state management support | [`architecture/DESIGN.md`](architecture/DESIGN.md) |

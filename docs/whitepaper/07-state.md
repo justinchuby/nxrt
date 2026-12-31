@@ -56,4 +56,16 @@ needs a precise way to carry state across calls.
 Try the [streaming sum](../STATEFUL_INFERENCE.md#run-a-streaming-sum).
 For the exact limits of each store, see [functional state operators](../architecture/STATE_OPERATORS.md).
 
+## What did the assistant actually save?
+
+In a [Native CPU trace](../validation/state-kv/delta.md), a mock tool
+returned eight token IDs per turn for 100 turns after a 32,768-token prompt.
+Resending the entire prompt with prefix reuse and sending versioned deltas
+both evaluated **900 rows**. Each turn also had to materialize the previous
+sample. The delta path reduced the input payload at the Rust API from
+13,289,000 to 3,200 bytes. The first optimization saved model work. The
+second saved communication. Neither counter alone establishes user latency.
+
+[Technical note · State families, forks, consistent recovery and KV compression](../architecture/decisions/state.md)
+
 [Contents](README.md) · [Next — Scheduling](08-scheduling.md)

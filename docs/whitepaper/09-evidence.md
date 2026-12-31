@@ -6,7 +6,8 @@ answer the first question while leaving the second open.
 
 ## A speedup with the wrong explanation
 
-In a [CPU dispatch investigation](https://github.com/justinchuby/nxrt/issues/1077#issuecomment-5421007812),
+In a CPU dispatch investigation of inline shape and stride storage (commit
+`607dba714`),
 the reported instruction count at graph depth 100 fell from 2,518.4 to
 2,309.2 per node. The initial explanation said a stride calculation had
 disappeared. A later check found that its own instruction count had risen
@@ -24,19 +25,23 @@ the mechanism. Instruction counts alone do not establish elapsed time.
 
 ## A local optimization exposes a second lifetime
 
-In [the CUDA handle-pool report](https://github.com/justinchuby/nxrt/issues/5787),
-a contributor compared two output lengths from the same prompt to estimate
+On build `4cd8f83f1`, a contributor compared 64 and 256 generated tokens
+from the same 512-token prompt to estimate
 marginal driver calls per token. On Windows 11 ARM64 under WDDM, serving
 Qwen2.5-3B-Instruct Q4_K_M, a 1 GiB physical-handle pool brought the reported
 create and release counts from about 42 each to zero. Mapping and unmapping
 still occurred about 43 times each per token.
 
 The result separates physical backing from address mappings. It motivates
-[a follow-up design](https://github.com/justinchuby/nxrt/issues/6836) for
+[a follow-up design](../architecture/decisions/execution.md#cuda-change-storage-at-the-right-timescale) for
 retaining mapped workspace. It cannot tell us how much time that change
 will save or whether the same policy helps on Linux. A useful next trial
 holds kernel selection and scratch placement constant, varies mapping
 retention, and measures both latency and recovery under pressure.
+
+The original [CPU correction](https://github.com/justinchuby/nxrt/issues/1077#issuecomment-5421007812)
+and [CUDA measurements](https://github.com/justinchuby/nxrt/issues/5787)
+provide the experiment records. These observations belong to those builds.
 
 ## Test the development method directly
 
@@ -60,6 +65,14 @@ If the second condition only wins on visible benchmarks, loses its gains
 after integration, or costs more to keep current than it saves, the thesis
 needs revision. If it helps, vary one part of the method at a time to learn
 which part earned its cost.
+
+## What if code generation becomes almost free?
+
+A fixed appliance may need only a verified native function. A browser still
+has to arbitrate resources when two tabs and a voice call compete. The
+[longer thought experiment](../architecture/decisions/future.md) suggests
+a test for the architecture. Can a known deployment eliminate a decision
+that a shared host must keep open, while both preserve the same result?
 
 Return to the three proposals from the opening chapter. Test the new kernel
 on unseen shapes. Check cache ownership across users. Measure the work moved

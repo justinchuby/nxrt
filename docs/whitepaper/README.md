@@ -45,6 +45,11 @@ can the runtime select?
 9. [What would convince us?](09-evidence.md) — What do two engineering
    investigations establish, and how could the development thesis fail?
 
+For a worked example that crosses all five product chapters, follow
+[a coding assistant from package selection to a resumed call](../architecture/decisions/README.md#one-request-across-all-six-decisions).
+The [technical notes](../architecture/decisions/README.md) explain the
+alternatives, failure paths and evidence behind each decision.
+
 Each chapter stands on its own. For a product-first reading, start with
 [chapter 5](05-portability.md). For implementation boundaries, see the
 [runtime architecture](../architecture/RUNTIME_ARCHITECTURE.md). The paper

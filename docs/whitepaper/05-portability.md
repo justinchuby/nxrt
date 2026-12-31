@@ -47,6 +47,13 @@ tokenizer, templates and other required assets. A packaged entrypoint tells
 a compatible host how to run the model without custom application code.
 Both routes should reach the same underlying computation.
 
+Consider a text-only request to a multimodal package. A seekable
+`.nxrtpackage` archive can expose a stored weight range without unpacking
+the vision encoder. Opening the archive, authenticating what will be used
+and admitting executable code are different decisions. A template formats
+a conversation. It gives the package no authority to install a new worker
+or bypass the host's limits.
+
 ```text
                      model package
        ┌───────────────────┼────────────────────┐
@@ -80,5 +87,7 @@ immutable weight storage while accounting for device replicas and packing.
 
 A new backend can now improve the experience of a model author who has
 never heard of it. That is also the test of generalization from Part I.
+
+[Technical note · Import paths, extension points and package access](../architecture/decisions/authoring.md)
 
 [Contents](README.md) · [Next — Prepared execution](06-execution.md)

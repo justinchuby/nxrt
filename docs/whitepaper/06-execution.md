@@ -63,4 +63,16 @@ guards and safe retirement. Cache compatible artifacts on demand, or ship
 targeted ahead-of-time variants. A mismatch should trigger an authorized
 alternative or a precise refusal.
 
+## The same question on different accelerators
+
+A four-bit checkpoint tells us how the publisher stored weights. It cannot
+tell us whether an Apple Neural Engine program reads four-bit values or
+expands them before execution. A CUDA allocation trace can show that
+physical handles are reused while the driver still remaps their addresses
+on every step. In both cases, a claim about one layer is a poor proxy for
+the work at the next. Probe the actual route and count the conversions,
+transfers and waits that the user pays for.
+
+[Technical note · Region selection, replay and provider experiments](../architecture/decisions/execution.md)
+
 [Contents](README.md) · [Next — State](07-state.md)

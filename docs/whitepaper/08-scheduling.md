@@ -57,4 +57,17 @@ depends on the profile's owner and concurrency capabilities. A system that
 can run two workloads separately has yet to demonstrate that it can migrate
 either one safely under contention. That requires a separate test.
 
+## When the model outgrows a device
+
+A machine can have enough aggregate memory and still spend most of its
+time moving data. For a cold expert in a sparse model, compare transferring
+its weights to the GPU with sending a small activation to the CPU. For a
+model split across machines, account for each dependency on the path to
+the next token. A pipeline can admit a larger model yet slow down one
+conversation. Capacity, response time and aggregate throughput deserve
+separate answers.
+
+[Technical notes · Host cooperation](../architecture/decisions/host.md) ·
+[Multiple devices and offload](../architecture/decisions/placement.md)
+
 [Contents](README.md) · [Next — Evidence](09-evidence.md)
