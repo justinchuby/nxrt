@@ -167,7 +167,7 @@ impl Stage {
 }
 
 /// Overrides replace the whole policy. Constraints apply to either choice.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SelectionRequest {
     pub sampling: Option<Value>,
     pub seed: Option<u64>,

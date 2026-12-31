@@ -267,6 +267,17 @@ impl TextGenerator<'_> {
         budget: Budget,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<GeneratedTokens> {
+        ensure!(!cancelled(), "generation cancelled");
+        let selector = self.prepare(prompt, limit, request)?;
+        self.drive(prompt, limit, selector, budget, cancelled, |_| Ok(()))
+    }
+
+    fn prepare(
+        &self,
+        prompt: &[u32],
+        limit: usize,
+        request: SelectionRequest,
+    ) -> Result<TokenSelector> {
         let b = &self.binding.ports;
         ensure!(
             !prompt.is_empty()
@@ -284,11 +295,29 @@ impl TextGenerator<'_> {
             "prompt contains an undefined token"
         );
         let view = &self.runtime.package().declaration().document().interfaces[&self.key];
+        TokenSelector::bind(
+            &self.key,
+            view,
+            &self.tokenizer,
+            request,
+            self.scope.clone(),
+        )
+    }
+
+    fn drive(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        mut selector: TokenSelector,
+        budget: Budget,
+        cancelled: &dyn Fn() -> bool,
+        mut publish: impl FnMut(TokenEvent) -> Result<()>,
+    ) -> Result<GeneratedTokens> {
         ensure!(!cancelled(), "generation cancelled");
-        let scope = self.scope.clone();
-        let mut scores =
-            scope.allocate::<f32>(b.vocab_size, crate::ProcessorAllocationRole::Scratch)?;
-        let mut selector = TokenSelector::bind(&self.key, view, &self.tokenizer, request, scope)?;
+        let b = &self.binding.ports;
+        let mut scores = self
+            .scope
+            .allocate::<f32>(b.vocab_size, crate::ProcessorAllocationRole::Scratch)?;
         let allocator = self.runtime.allocator();
         let mut carry = Names::new();
         for (k, x) in &self.binding.history {
@@ -350,6 +379,7 @@ impl TextGenerator<'_> {
             scores
                 .as_mut_slice()
                 .copy_from_slice(&data[data.len() - b.vocab_size..]);
+            drop(values); // Release logits before waiting on the reader.
             let text = if selector.needs_text() {
                 self.tokenizer.decode(&result.selected)?
             } else {
@@ -366,10 +396,94 @@ impl TextGenerator<'_> {
             result.consumed = rows;
             result.selected.push(token);
             result.stopped = stop;
+            publish(TokenEvent {
+                token,
+                consumed: rows,
+                stopped: stop,
+            })?;
             if stop {
                 break;
             }
         }
         Ok(result)
+    }
+}
+
+use super::{
+    ApplicationModel, NoInput, StreamOutcome, StreamRequest, StreamRun,
+    transport::{self, Limits as QueueLimits, Payload},
+};
+
+/// One selected token. Consumed counts rows already submitted to the program
+/// and excludes this selection, including when it is the stop token.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct TokenEvent {
+    pub token: u32,
+    pub consumed: usize,
+    pub stopped: bool,
+}
+
+impl Payload for TokenEvent {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+/// Request-local generation over a prepared logits program. Held output
+/// leases count against both bounds until the caller releases them.
+pub struct TokenStream {
+    pub interface: String,
+    pub prompt: Vec<u32>,
+    pub limit: usize,
+    pub selection: SelectionRequest,
+    pub step: Budget,
+    pub output: QueueLimits,
+}
+impl StreamRequest for TokenStream {
+    type Model = ApplicationModel;
+    type Input = NoInput;
+    type Output = TokenEvent;
+    type Outcome = StreamOutcome;
+    fn open<'a>(
+        &'a self,
+        model: &'a mut ApplicationModel,
+    ) -> Result<(StreamRun<Self>, impl FnOnce() + 'a)> {
+        ensure!(
+            self.output.bytes.get() >= std::mem::size_of::<TokenEvent>(),
+            "allow at least {} bytes for a token event",
+            std::mem::size_of::<TokenEvent>()
+        );
+        let mut generator = model.generator(&self.interface)?;
+        let selector = generator.prepare(&self.prompt, self.limit, self.selection.clone())?;
+        let mut ports = transport::open(
+            self.output,
+            self.output,
+            StreamOutcome::Failed(anyhow::anyhow!("token worker stopped, reopen the model")),
+        );
+        ports.sender.finish();
+        Ok(StreamRun::bind(ports, move |mut worker| {
+            let control = worker.control();
+            let result = generator.drive(
+                &self.prompt,
+                self.limit,
+                selector,
+                self.step,
+                &|| control.cancelled(),
+                |event| {
+                    ensure!(
+                        worker
+                            .publish_interruptible(event, "token event")?
+                            .is_continue(),
+                        "token stream cancelled"
+                    );
+                    Ok(())
+                },
+            );
+            worker.complete(match result {
+                Ok(_) => StreamOutcome::Completed,
+                Err(_) if control.cancelled() => StreamOutcome::Cancelled,
+                Err(e) => StreamOutcome::Failed(e),
+            });
+        }))
     }
 }

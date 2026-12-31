@@ -365,6 +365,33 @@ impl<I: Send + 'static, O: Send + 'static, S: Send + Sync + 'static> Worker<I, O
             bytes,
         })
     }
+    /// Sleep while the reader holds queue credit. Cancellation interrupts
+    /// delivery. Irreversible publications must use stage before commit.
+    pub(super) fn publish_interruptible(
+        &mut self,
+        mut value: O,
+        label: impl std::fmt::Display,
+    ) -> anyhow::Result<std::ops::ControlFlow<()>>
+    where
+        O: Payload,
+    {
+        use std::ops::ControlFlow;
+        loop {
+            let epoch = self.control.epoch();
+            match self.try_publish(value) {
+                Ok(()) => return Ok(ControlFlow::Continue(())),
+                Err(Rejected::Closed(_)) => return Ok(ControlFlow::Break(())),
+                Err(Rejected::WouldBlock(v)) => {
+                    value = v;
+                    self.control.wait(epoch);
+                }
+                Err(Rejected::Oversized { bytes, limit, .. }) => anyhow::bail!(
+                    "{label} needs {bytes} bytes, increase output capacity from {limit}"
+                ),
+            }
+        }
+    }
+
     /// For interruptible delivery only. Reserve irreversible output before
     /// committing the engine turn. Never wait inside an engine lock.
     pub fn try_publish(&mut self, value: O) -> Result<(), Rejected<O>>
