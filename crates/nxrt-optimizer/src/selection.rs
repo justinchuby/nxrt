@@ -1,5 +1,8 @@
 //! Schedule a closed region at one existing dispatch. Keep the graph borrowed
 //! so neither a stale node ID nor a partially rewritten graph can be admitted.
+mod replacements;
+pub use replacements::{Replacements, can_materialize, rewrite_batch};
+
 use nxrt_ir::{Graph, NodeId, ValueId};
 use std::collections::HashMap;
 use std::collections::HashSet;

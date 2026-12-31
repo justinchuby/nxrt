@@ -6,6 +6,7 @@ on:
       - 'crates/*/Cargo.toml'
       - 'crates/nxrt-session/tests/**'
       - 'scripts/check_fusion_registry.py'
+      - 'scripts/check_cpu_ablation.py'
       - 'scripts/fusion_probe.c'
       - 'scripts/check_fusion_patterns.py'
       - '.github/workflows/fusion-registry.yml'
@@ -33,7 +34,7 @@ jobs:
         run: |
           python3 scripts/check_fusion_registry.py
           python3 -m venv "$RUNNER_TEMP/fusion-audit"
-          "$RUNNER_TEMP/fusion-audit/bin/python" -m pip install tree-sitter==0.25.2 tree-sitter-rust==0.24.0
+          "$RUNNER_TEMP/fusion-audit/bin/python" -m pip install tree-sitter==0.25.2 tree-sitter-rust==0.24.0 numpy onnx
           "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_fusion_patterns.py
       - name: Check registry invariants and session isolation
         run: |
@@ -42,7 +43,7 @@ jobs:
           cargo test --locked -p nxrt-optimizer --features fusion-ablation --lib
           cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation
           cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation silu
-          cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation local_swish
+          cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation -- local_swish packed_fp32_fusion:: optimizer::normalizer::
           cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu optimizer::private::
           cargo test --locked -p nxrt-ep-plugin --lib -- verified_packed_members_require_exact_declarations_and_final_routes
           cargo test --locked -p nxrt-ep-amdgpu --lib --features fusion-ablation -- cache_attention:: rotary_phase:: residual_rms:: swiglu:: recurrent_region::
@@ -52,8 +53,21 @@ jobs:
         run: |
           cargo build --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench
           cargo build --locked -p nxrt-ep-drift --no-default-features --features fusion-ablation
+          "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_cpu_ablation.py --bench target/debug/nxrt-bench
           python3 scripts/check_fusion_registry.py --bench target/debug/nxrt-bench --drift-library target/debug/libnxrt_ep_drift.so
       - name: Type-check Linux provider adapters without GPU hardware
         run: |
           cargo check --locked -p nxrt-ep-amdgpu -p nxrt-ep-cpu -p nxrt-ep-drift -p nxrt-ep-cuda
           cargo check --locked -p nxrt-bench --features ablate-amdgpu,ablate-cuda,ablate-drift --bin nxrt-bench
+
+  ane-host:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      RUST_MIN_STACK: 16777216
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check ANE projection boundaries and host reloads
+        run: cargo test --locked -p nxrt-ep-ane --features fusion-ablation --lib prefill::

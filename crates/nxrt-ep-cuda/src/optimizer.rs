@@ -32,45 +32,31 @@ impl OptimizationPass for CudaStorageAttentionFusion {
     }
 
     fn run(&self, graph: &mut Graph, _: &PassContext) -> OptimizerResult<()> {
-        use nxrt_ir::storage_attention::{KvComputePrecision, Recognition, recognize};
-
-        let session = MatchSession::new(graph)?;
-        let mut regions = Vec::new();
-        for (id, node) in graph.nodes().iter() {
-            if !node.is_default_domain() || node.op_type != "Attention" {
-                continue;
-            }
-            let Recognition::Matched(region) =
-                recognize(graph, &session, id, KvComputePrecision::Storage)?
-            else {
-                continue;
-            };
-            // A KV-shared layer may consume the stored present directly. It
-            // reads the same bound capacity buffer after lowering, and the
-            // executor keys such consumers on that physical extent.
-            if region.has_present_shape_observers() {
-                continue;
-            }
-            let node = region.replacement();
-            let dtypes = node
-                .inputs()
-                .iter()
-                .map(|value| value.map_or(DataType::Undefined, |value| graph.value(value).dtype()))
-                .collect::<Vec<_>>();
-            let q_rank = node.inputs()[0].map(|value| graph.value(value).shape().len());
-            if crate::kernels::standard_attention::validate_logical_storage_attention(
-                node, q_rank, &dtypes,
-            )
-            .is_ok()
-            {
-                regions.push(region);
-            }
-        }
-        drop(session);
-        for region in regions {
-            region.apply(graph)?;
-        }
-        Ok(())
+        nxrt_optimizer::recognition::rewrite_storage_attention(
+            graph,
+            nxrt_ir::storage_attention::KvComputePrecision::Storage,
+            |graph, region| {
+                // A KV-shared layer may consume the stored present directly. It
+                // reads the same bound capacity buffer after lowering, and the
+                // executor keys such consumers on that physical extent.
+                if region.has_present_shape_observers() {
+                    return false;
+                }
+                let node = region.replacement();
+                let dtypes = node
+                    .inputs()
+                    .iter()
+                    .map(|value| {
+                        value.map_or(DataType::Undefined, |value| graph.value(value).dtype())
+                    })
+                    .collect::<Vec<_>>();
+                let q_rank = node.inputs()[0].map(|value| graph.value(value).shape().len());
+                crate::kernels::standard_attention::validate_logical_storage_attention(
+                    node, q_rank, &dtypes,
+                )
+                .is_ok()
+            },
+        )
     }
 }
 
@@ -2652,6 +2638,7 @@ impl OptimizationPass for CudaMatMulNBitsBiasFusion {
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
         rewrite_matmul_nbits_bias(
             "com.microsoft",
+            None,
             graph,
             |g, op| {
                 // Group indices have no fused launch. Capture requires a persistent bank.

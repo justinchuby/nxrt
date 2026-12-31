@@ -1,7 +1,6 @@
 //! Recover CPU vector kernels from portable expressions after larger packed
 //! epilogues have had the first opportunity to consume them.
 use super::*;
-use nxrt_optimizer::selection::{Candidate, Selection};
 
 pub(super) struct Fusion;
 
@@ -102,34 +101,6 @@ impl OptimizationPass for Fusion {
         "CpuChannelGeluAndGuardedSwishFusion"
     }
     fn run(&self, g: &mut Graph, _: &PassContext) -> OptimizerResult<()> {
-        if g.opset_import(nxrt_ir::RUNTIME_DOMAIN)
-            .is_some_and(|v| v != 1)
-        {
-            return Ok(());
-        }
-        let mut groups = Vec::new();
-        let mut skipped = std::collections::HashSet::new();
-        let order = g
-            .topological_order()
-            .map_err(|e| OptimizerError::from(vec![e]))?;
-        let mut selection = Selection::new(g, &order);
-        for &id in &order {
-            if let Some((mut ids, node)) = recognize(g, g.node(id))
-                && selection.commit(
-                    Candidate::new(id, ids.iter().copied()),
-                    &mut skipped,
-                    || true,
-                )
-            {
-                ids.push(id);
-                groups.push((ids, node));
-            }
-        }
-        if !groups.is_empty() {
-            g.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
-            g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
-            g.validate().map_err(OptimizerError::from)?;
-        }
-        Ok(())
+        rewrite_closed(g, |g, id| recognize(g, g.node(id)))
     }
 }

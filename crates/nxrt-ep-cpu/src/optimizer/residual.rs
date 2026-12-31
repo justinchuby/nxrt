@@ -1,7 +1,6 @@
 //! Select a residual normalization only after proving the final axis, operand
 //! order and published sum. A shared *partial* sum blocks bias absorption.
 use super::*;
-use nxrt_optimizer::selection::{Candidate, Selection};
 
 pub(super) struct Fusion;
 
@@ -28,7 +27,7 @@ fn recognize(
     g: &Graph,
     n: &Node,
     boundary: &std::collections::HashSet<ValueId>,
-) -> Option<(Vec<NodeId>, ValueId, Node)> {
+) -> Option<(Vec<NodeId>, Node)> {
     let rms = match n.op_type.as_str() {
         "LayerNormalization" => false,
         "RMSNormalization" => true,
@@ -115,7 +114,7 @@ fn recognize(
     fused
         .attributes
         .insert("epsilon".into(), Attribute::Float(eps));
-    Some((ids, *sum, fused))
+    Some((ids, fused))
 }
 
 impl OptimizationPass for Fusion {
@@ -123,43 +122,7 @@ impl OptimizationPass for Fusion {
         "CpuResidualNormalizationFusion"
     }
     fn run(&self, g: &mut Graph, _: &PassContext) -> OptimizerResult<()> {
-        if g.opset_import(nxrt_ir::RUNTIME_DOMAIN)
-            .is_some_and(|v| v != 1)
-        {
-            return Ok(());
-        }
         let boundary = nxrt_optimizer::selection::exposed_values(g);
-        let mut selection = None;
-        let mut groups = vec![];
-        let mut skipped = std::collections::HashSet::new();
-        for id in g.nodes().keys() {
-            let Some((mut ids, sum, node)) = recognize(g, g.node(id), &boundary) else {
-                continue;
-            };
-            if selection.is_none() {
-                let order = g
-                    .topological_order()
-                    .map_err(|e| OptimizerError::from(vec![e]))?;
-                selection = Some(Selection::new(g, &order));
-            }
-            let mut candidate = Candidate::new(id, ids.iter().copied());
-            if matches!(node.outputs().len(), 2 | 4) {
-                candidate = candidate.publish([sum]);
-            }
-            if selection.as_mut().expect("initialized above").commit(
-                candidate,
-                &mut skipped,
-                || true,
-            ) {
-                ids.push(id);
-                groups.push((ids, node));
-            }
-        }
-        if !groups.is_empty() {
-            g.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
-            g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
-            g.validate().map_err(OptimizerError::from)?;
-        }
-        Ok(())
+        rewrite_closed(g, |g, id| recognize(g, g.node(id), &boundary))
     }
 }

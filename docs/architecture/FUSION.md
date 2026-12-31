@@ -1772,3 +1772,99 @@ On CUDA hardware run `cuda_dynamic_decomposed_silu_executes_and_round_trips_port
 in the session executor tests to compare native reload, portable reload
 and direct execution at two dynamic lengths. Hardware parity, applied
 ablation hits and timings are still pending.
+
+### CPU selection boundaries
+
+All 16 private entries in `nxrt-ep-cpu/src/fusion.rs` use optimizer
+selection. The provider still owns recognition details, policy and kernels.
+There are three distinct ways to apply a selected region.
+
+| CPU rule family | Path | Boundary |
+| --- | --- | --- |
+| ChannelGeluAndGuardedSwish, PairwiseDistance, Embedding, SegmentedAttention, ResidualNormalization | `optimizer::rewrite_closed` → `selection::rewrite_batch` | CPU prepares an ordered private call including any live residual |
+| AttentionLogNormalizer | `optimizer/normalizer.rs` → `rewrite_batch` | Publish Y and log normalizer together, reject escaping scores and present tensors |
+| BlockQuantized Bias, Epilogue, Sibling, SwiGlu, ShortConv | `packed_fp32_fusion.rs` → `rewrite_batch` | Preserve bias order, sibling port order, optional down projection and convolution state |
+| MatMulNBitsBias | `recognition::rewrite_matmul_nbits_bias` → `rewrite_batch` | CPU selects its own domain. CUDA keeps its capture and group index checks |
+| Projection, SiblingProjectionMerge, ConvBatchNormActivation | `optimizer.rs` → `selection::can_materialize` | Check the immediate boundary before creating new weights or Split nodes. Recompute after each mutation |
+| StorageAttention | `recognition::rewrite_storage_attention` → `Selection::commit` | Reserve Attention with its narrowing stores. Shared load casts live through their last use. CUDA separately declines present shape observers |
+
+A batch borrows a single graph revision. The provider offers complete
+calls with explicit inputs and outputs. The selector checks provenance,
+external readers, lexical captures, ownership, ordering and immutable
+literals. It tries the latest legal producing anchor first. Member removal
+order is independent of schema port order. Preparation errors discard the
+batch before mutation. The final graph validation is a postcondition and
+does not roll back a provider bug. The immediate materialization path
+reuses the boundary checks and leaves allocation and arithmetic to CPU.
+Storage attention separately proves and redirects shape readers. CPU
+can still fold an exact sliding window and prune orphaned mask nodes.
+
+Run the CPU, CUDA host and optimizer library suites with and without
+`--features fusion-ablation`. The packed reload test checks registry
+controls, serialized port order and CPU kernel construction. The CI script
+also constructs a seeded model for each registered CPU rule and compares every output across
+two native sessions. It checks the expected calls in the active plan,
+a distinct disabled plan and exact change/skip counts. Run it with NumPy
+and ONNX installed. Omit `--runs` for verification alone.
+
+```sh
+cargo build --locked --release -p nxrt-bench --features fusion-ablation --bin nxrt-bench
+tq run python3 scripts/check_cpu_ablation.py --bench target/release/nxrt-bench --runs 1001
+```
+
+Release sample on Apple M5 Ultra (Virtual), default global tq queue,
+order A B B A, A = 2193f8391 and B = this selection change. Each entry
+reports two run medians, 15 warmups and 1,001 alternating measurements
+per arm. Disabled means B with exactly the named rule disabled.
+ProjectionFusion and SiblingProjectionMerge are enabled only for their
+respective tests. The default policies are unchanged. All four runs
+produced identical plan pairs and identical maximum active versus
+disabled errors. Relative tolerance is zero. Q8 SwiGLU exceeds 1e-5
+on both revisions and uses the CLI absolute default of 1e-4. Other
+cases use 1e-5.
+
+| CPU fixture | Previous µs | Candidate µs | Disabled µs | Max absolute difference |
+| --- | ---: | ---: | ---: | ---: |
+| BlockQuantizedBiasFusion | 6.00 / 5.96 | 5.83 / 6.00 | 5.96 / 6.12 | 0 |
+| BlockQuantizedEpilogueFusion | 6.25 / 6.00 | 5.83 / 5.54 | 7.21 / 6.92 | 0 |
+| BlockQuantizedSiblingFusion | 11.21 / 9.96 | 10.21 / 10.58 | 10.88 / 11.29 | 0 |
+| BlockQuantizedSwiGluFusion | 18.79 / 18.29 | 18.12 / 18.62 | 16.04 / 16.33 | 3.08e-05 |
+| BlockQuantizedShortConvFusion | 5.63 / 5.54 | 5.58 / 5.58 | 11.46 / 11.38 | 1.49e-08 |
+| ChannelGeluAndGuardedSwishFusion | 1.54 / 1.54 | 1.50 / 1.54 | 1.83 / 1.83 | 0 |
+| ResidualNormalizationFusion | 1.62 / 1.62 | 1.58 / 1.58 | 1.88 / 1.88 | 0 |
+| PairwiseDistanceFusion | 1.29 / 1.25 | 1.21 / 1.17 | 3.08 / 3.00 | 0 |
+| AttentionLogNormalizerFusion | 1.92 / 1.88 | 1.83 / 2.00 | 2.96 / 3.25 | 0 |
+| StorageAttentionFusion | 1.79 / 1.75 | 1.75 / 1.79 | 2.29 / 2.29 | 5.96e-08 |
+| SegmentedAttentionFusion | 2.29 / 2.25 | 2.12 / 2.17 | 10.04 / 10.21 | 5.96e-08 |
+| EmbeddingFusion | 1.46 / 1.50 | 1.58 / 1.50 | 4.04 / 3.75 | 0 |
+| ConvBatchNormActivationFusion | 3.12 / 3.08 | 3.17 / 3.21 | 4.79 / 4.75 | 4.77e-07 |
+| MatMulNBitsBiasFusion | 2.46 / 2.62 | 2.50 / 2.46 | 2.79 / 2.75 | 0 |
+| ProjectionFusion | 4.50 / 4.58 | 4.58 / 4.54 | 4.46 / 4.50 | 0 |
+| SiblingProjectionMerge | 4.00 / 4.08 | 3.96 / 3.96 | 3.79 / 3.79 | 0 |
+
+Median session construction across these fixtures in run order was
+4.570, 4.530, 4.581 and 4.594 ms. First runs were 91, 94, 87 and 91 µs.
+A shorter 151-sample sweep also found no consistent migration slowdown.
+The Q8 SwiGLU fixture at width 256 is slower than its disabled path
+which retains sibling fusion. Both optional projection merges also cost
+more on these small shapes. Do not infer model throughput or general
+profitability from these fixtures.
+
+### ANE projection selection
+
+Both private ANE entries use the optimizer boundary checks. In
+`prefill/chain.rs`, FuseActivatedProjectionPair offers the activated
+projection and FP16 consumer to the batch after profile and layout
+admission. In `prefill/residual.rs`, FusePackedProjectionBoundaries
+checks the residual and normalization steps separately because the
+following views depend on the result. The boundary includes a post
+scale before that scale is attached. The input and output head passes
+check the view chain and preserve gate and rotary operands before
+creating dimensions. Each output bank can still decline independently.
+
+On Apple Silicon run
+`cargo test --locked -p nxrt-ep-ane --features fusion-ablation --lib prefill::`.
+The host cases cover private residuals, reload versus the disabled host
+path, bank layout and sibling-dependent rotary cache rejection. Device
+parity and performance require a separate ANE run, including the ignored
+`reloaded_pair_matches_unfused_ane` test.
