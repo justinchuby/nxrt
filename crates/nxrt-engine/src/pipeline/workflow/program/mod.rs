@@ -41,6 +41,11 @@ impl Environment for NativeDrivers {
         if contract == nxrt_metadata::application::REGULAR_GRID {
             return Ok(());
         }
+        if contract == audio::CONTRACT {
+            return audio::Audio::from_interface(view, programs)
+                .map(|_| ())
+                .map_err(|e| Issue::Invalid(e.to_string()));
+        }
         tensor_feedback::support(contract, view, programs)
     }
 }
@@ -262,6 +267,17 @@ impl ProgramRuntime {
     pub(crate) fn allocator(&self) -> HostTensorAllocator {
         self.allocator.clone()
     }
+    /// Bind the encoder only after the selected producer and driver resolve.
+    pub fn audio(&self, key: &str) -> Result<crate::pipeline::ProgramAudio> {
+        self.resolved
+            .interfaces()
+            .get(key)
+            .with_context(|| format!("interfaces.{key}: select a declared audio interface"))?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        crate::pipeline::ProgramAudio::bind(self.resolved.declaration(), key)
+    }
+
     pub fn package(&self) -> &ResolvedPackage {
         &self.resolved
     }

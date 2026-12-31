@@ -185,6 +185,9 @@ impl Document {
     }
 
     fn check_view(&self, view: &Interface) -> ResultOf<()> {
+        if view.contract.as_deref() == Some(audio::CONTRACT) {
+            audio::Audio::from_interface(view, &self.programs)?;
+        }
         if view.contract.as_deref() == Some(crate::application::REGULAR_GRID) {
             crate::application::ApplicationProgram::from_interface(view, &self.programs)
                 .map_err(error)?;
