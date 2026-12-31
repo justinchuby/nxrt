@@ -755,6 +755,13 @@ impl OptimizationPass for ConvBatchNormActivationFusion {
                             && [x, output].into_iter().all(|v| {
                                 graph.value(v).tensor_shape().is_some_and(|s| s.len() == 4)
                             })
+                            // Private ConvRelu has no standard Conv shape inference.
+                            // Every dynamic result extent must be bound by the caller.
+                            && graph.value(output).shape().iter().all(|dim| {
+                                dim.as_static().is_some() || graph.inputs().iter().any(|&input| {
+                                    graph.value(input).tensor_shape().is_some_and(|shape|shape.contains(dim))
+                                })
+                            })
                             && node.attributes.is_empty()
                             && node.overload.is_empty()
                             && !node.has_runtime_artifact()
@@ -2181,6 +2188,37 @@ mod tests {
             assert_eq!(count(&g, "BatchNormalization"), 0);
             assert!(g.node(id).attr("activation").is_none());
             assert_eq!(g.opset_import(super::CPU_DOMAIN), (!portable).then_some(2));
+        }
+    }
+
+    #[cfg(feature = "ops-cnn")]
+    #[test]
+    fn conv_relu_requires_bound_output_extents() {
+        for bound in [true, false] {
+            let (mut g, _) = conv_bn_graph(
+                &[1.; 27],
+                &[1, 3, 3, 3],
+                None,
+                &[1.],
+                &[0.],
+                &[0.],
+                &[1.],
+                1e-5,
+                true,
+            );
+            let input = g.inputs()[0];
+            let output = g.outputs()[0];
+            let batch = nxrt_ir::Dim::Symbolic(g.intern_symbol("batch"));
+            g.value_mut(input).set_dim(0, batch);
+            g.value_mut(output).set_dim(0, batch);
+            if !bound {
+                let spatial = nxrt_ir::Dim::Symbolic(g.intern_symbol("derived"));
+                g.value_mut(output).set_dim(2, spatial);
+            }
+            run_conv_bn_pass(&mut g);
+            assert_eq!(count(&g, "BatchNormalization"), 0);
+            assert_eq!(count(&g, super::CONV_RELU), usize::from(bound));
+            assert_eq!(count(&g, "Relu"), usize::from(!bound));
         }
     }
 
