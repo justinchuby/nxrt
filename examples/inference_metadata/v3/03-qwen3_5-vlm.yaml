@@ -1,0 +1,28 @@
+# Source: examples/inference_metadata/catalogue/03-qwen3_5-vlm.yaml
+schema_version: v3
+default: main
+components:
+  vision_encoder: {graph: qwen3_5_vlm/vision_encoder.onnx.textproto}
+  embedding_projector: {graph: qwen3_5_vlm/embedding_projector.onnx.textproto}
+  decoder: {graph: qwen3_5_vlm/decoder.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.pixel_values: {dtype: float32, shape: [batch, 3, height, width]}
+      request.input_ids: {dtype: int64, shape: [batch, sequence]}
+    outputs:
+      logits: {dtype: float16, shape: [batch, sequence, vocab]}
+    body:
+    - invoke:
+        component: vision_encoder
+        inputs: {pixel_values: request.pixel_values}
+        outputs: {image_features: vision.features}
+    - invoke:
+        component: embedding_projector
+        inputs: {input_ids: request.input_ids, image_features: vision.features}
+        outputs: {inputs_embeds: multimodal.embeds}
+    - invoke:
+        component: decoder
+        inputs: {inputs_embeds: multimodal.embeds}
+        outputs: {logits: decoder.logits}
+    - {emit: {output: logits, value: decoder.logits}}

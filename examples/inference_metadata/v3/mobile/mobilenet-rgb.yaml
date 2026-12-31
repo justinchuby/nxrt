@@ -1,0 +1,31 @@
+# Source: mobile/catalog/workflows/mobilenet/rgb.json
+schema_version: v3
+default: main
+components:
+  normalize: {graph: input.onnx.textproto}
+  mobilenet: {graph: model.onnx}
+programs:
+  main:
+    inputs:
+      rgb: {dtype: uint8, shape: [1, 224, 224, 3]}
+    outputs:
+      output: {dtype: float32, shape: [1, 1000]}
+    body:
+    - invoke:
+        component: normalize
+        inputs: {rgb: rgb}
+        outputs: {input: image}
+    - invoke:
+        component: mobilenet
+        inputs: {input: image}
+        outputs: {output: r.output}
+    - {emit: {output: output, value: r.output}}
+interfaces:
+  classification:
+    program: main
+    contract: pkg.nxrt.classification@1
+    parameters:
+      input: rgb
+      logits: output
+      canvas: {mode: center_crop}
+      labels: {format: wordnet, path: synset.txt}

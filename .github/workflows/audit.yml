@@ -10,12 +10,16 @@ on:
     # so schedule and workflow_dispatch runs below are unaffected.
     paths:
       - "Cargo.lock"
+      - "crates/nxrt-ir/fuzz/Cargo.lock"
+      - "crates/nxrt-ep-api/tests/fixtures/authority-unification/Cargo.lock"
       - ".cargo/audit.toml"
       - ".github/workflows/audit.yml"
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
       - "Cargo.lock"
+      - "crates/nxrt-ir/fuzz/Cargo.lock"
+      - "crates/nxrt-ep-api/tests/fixtures/authority-unification/Cargo.lock"
       - ".cargo/audit.toml"
       - ".github/workflows/audit.yml"
   workflow_dispatch:
@@ -33,7 +37,9 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       # Keep audit on Rust stable deliberately: this follows Rust's stability promise
       # without freezing security fixes.
       - name: Install Rust stable toolchain
@@ -42,8 +48,11 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --version =0.23.0 --locked
       - name: Check RustSec advisories
         # Default cargo-audit policy fails on vulnerabilities but allows
         # informational warnings such as unmaintained transitive crates.
-        run: cargo audit
+        run: |
+          cargo audit
+          cargo audit --no-fetch --file crates/nxrt-ir/fuzz/Cargo.lock
+          cargo audit --no-fetch --file crates/nxrt-ep-api/tests/fixtures/authority-unification/Cargo.lock

@@ -1,0 +1,23 @@
+# Source: examples/inference_metadata/catalogue/04-whisper-encoder-decoder.yaml
+schema_version: v3
+default: main
+components:
+  encoder: {graph: whisper/encoder.onnx.textproto}
+  decoder: {graph: whisper/decoder.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.input_features: {dtype: float32, shape: [batch, 80, frames]}
+      request.decoder_input_ids: {dtype: int64, shape: [batch, text_sequence]}
+    outputs:
+      logits: {dtype: float16, shape: [batch, sequence, vocab]}
+    body:
+    - invoke:
+        component: encoder
+        inputs: {input_features: request.input_features}
+        outputs: {encoder_hidden_states: audio.encoded}
+    - invoke:
+        component: decoder
+        inputs: {input_ids: request.decoder_input_ids, encoder_hidden_states: audio.encoded}
+        outputs: {logits: decoder.logits}
+    - {emit: {output: logits, value: decoder.logits}}

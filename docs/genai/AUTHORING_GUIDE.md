@@ -7,9 +7,9 @@ sliding-window + attention sinks, SSM/recurrent, compressed attention, quantized
 KV), edge/static-shape accelerators, multimodal/audio/video/diffusion pipelines,
 and speculative decoding.
 
-See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the v2 architecture.
+See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the target architecture. This guide covers the v2 implementation.
 
-See the [inference metadata specification](../../specs/INFERENCE_METADATA.md).
+See the [inference metadata specification](../../specs/INFERENCE_METADATA_V2.md).
 For the JSON Schema, see
 [`schema/inference_metadata.schema.json`](../../schema/inference_metadata.schema.json).
 
@@ -166,7 +166,9 @@ pipeline:
 
 ### Opaque slots shared by graph components
 
-For direct component execution, a slot names one logical value across calls.
+A slot names one logical value across calls. Use `input` alone for a reader
+and add `successor` for a writer. Leave `kind`, `access`, `layout` and `update`
+off the opaque binding. See the [complete workflow example](../../specs/INFERENCE_METADATA_V2.md#121-state-groups-and-opaque-slots).
 This fragment belongs under `pipeline.workflow`. The caller supplies the three
 graph sessions. Only their ordinary tensor arguments appear in invocation feeds.
 
@@ -196,7 +198,8 @@ slot_groups:
   of a slot must share one explicit owner and compatible logical dimensions.
   An `empty` slot needs dimensions proven across the graphs and a component
   that can start empty. For `required`, supply the initial immutable value
-  to `start`. Neither mode serializes a handle or prescribes physical storage.
+  to `start`. Use `zero` for zero-bit initialization of a supported
+  fixed-shape tensor bundle. No initializer serializes a handle or selects storage.
 - The caller owns the bundle returned by `start` and selects the order of
   `run` calls. Reads observe one committed version. A writer publishes all
   selected successors atomically. `fork` shares the complete committed cut
@@ -472,10 +475,12 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
 
 ### State groups and graph bindings
 
+This section describes **explicit tensor feedback**. See [opaque slots](#opaque-slots-shared-by-graph-components) for native state ports.
+
 A group describes what its owner must preserve across invocations. A binding
 describes what the graph exchanges. For example, the same retention policy
-can apply to caches whose head widths differ. Group membership comes from
-each slot's `service_group`. It does not authorize a write, imply shared
+can apply to caches whose head widths differ. A tensor cell names its group through
+`service_group`. An opaque slot belongs to its enclosing slot group. It does not authorize a write, imply shared
 storage or define which updates commit together.
 
 | Fact | Where to declare it |
@@ -488,8 +493,11 @@ The Rust type `StateGroupContract<B>` keeps the management fields independent
 of the port contract. The tensor workflow uses `TensorStateGroup` with
 `B = TensorStateBinding`. Only the tensor binding needs a layout. Rebuild
 flat declarations with this nesting. Mixing flat and nested fields is an
-error even if the values agree. A per-component read-only alias has an
-input and no successor. A writable alias must bind its own output.
+error even if the values agree. A tensor port alias with `access: read_only`
+may omit its output. If the graph requires an output, discard it without
+updating the input. A writable alias must bind its own output.
+`binding.update` describes the tensor transition. An `emit` with
+`mode: replace` or `mode: append` controls the public result independently.
 
 
 

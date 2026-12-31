@@ -60,8 +60,12 @@ else:
     from tiny_graph_workflows import write_stages
 
 import numpy as np
-import onnx
 from onnxscript import ir
+
+if __package__:
+    from .tiny_onnx import save_model, textproto_bytes
+else:
+    from tiny_onnx import save_model, textproto_bytes
 
 HIDDEN = 8
 VOCAB = 8
@@ -123,11 +127,6 @@ def constant(name: str, array: np.ndarray) -> ir.Node:
         name,
         attributes=[ir.AttrTensor("value", ir.Tensor(array, name=f"{name}_value"))],
     )
-
-
-def save_model(model: ir.Model, path: Path) -> None:
-    ir.save(model, path, format="textproto")
-    onnx.checker.check_model(ir.to_proto(model))
 
 
 def build_embedding(path: Path) -> None:
@@ -313,19 +312,15 @@ def ids_ignored(prompt: list[int], max_new_tokens: int) -> list[int]:
     return generated
 
 
-def _textproto_bytes(path) -> bytes:
-    return ir.to_proto(ir.load(str(path), format="textproto")).SerializeToString()
-
-
 def validate_with_ort(output_dir: Path, prompt: list[int], max_new_tokens: int) -> list[int]:
     import onnxruntime as ort
 
     embedding = ort.InferenceSession(
-        _textproto_bytes(output_dir / "embedding.onnx.textproto"),
+        textproto_bytes(output_dir / "embedding.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     decoder = ort.InferenceSession(
-        _textproto_bytes(output_dir / "decoder.onnx.textproto"),
+        textproto_bytes(output_dir / "decoder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
 

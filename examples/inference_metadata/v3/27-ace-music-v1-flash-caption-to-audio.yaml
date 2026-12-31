@@ -1,0 +1,356 @@
+# Source: examples/inference_metadata/catalogue/27-ace-music-v1-flash-caption-to-audio.yaml
+schema_version: v3
+default: main
+components:
+  condition: {graph: condition.onnx}
+  lm_prelude:
+    graph: opaque/lm_prelude.onnx
+    slots:
+      prelude_kv: {input: past_kv, successor: next_kv}
+      prelude_ssm: {input: past_ssm, successor: next_ssm}
+      prelude_conv: {input: past_conv, successor: next_conv}
+  lm_recurrent_block_pass0:
+    graph: opaque/lm_recurrent_block.onnx
+    slots:
+      recur_pass0_kv: {input: past_kv, successor: next_kv}
+      recur_pass0_ssm: {input: past_ssm, successor: next_ssm}
+      recur_pass0_conv: {input: past_conv, successor: next_conv}
+  lm_recurrent_block_pass1:
+    graph: opaque/lm_recurrent_block.onnx
+    slots:
+      recur_pass1_kv: {input: past_kv, successor: next_kv}
+      recur_pass1_ssm: {input: past_ssm, successor: next_ssm}
+      recur_pass1_conv: {input: past_conv, successor: next_conv}
+  lm_coda:
+    graph: opaque/lm_coda.onnx
+    slots:
+      coda_kv: {input: past_kv, successor: next_kv}
+      coda_ssm: {input: past_ssm, successor: next_ssm}
+      coda_conv: {input: past_conv, successor: next_conv}
+  token_policy: {graph: token_policy.onnx}
+  prompt_encoder: {graph: prompt_encoder.onnx}
+  lyrics_encoder: {graph: lyrics_encoder.onnx}
+  audio_plan: {graph: audio_plan.onnx}
+  open_denoise_window: {graph: open_denoise_window.onnx}
+  dit_prepare: {graph: dit_prepare.onnx}
+  flow_input: {graph: flow_input.onnx}
+  dit_step: {graph: dit_step.onnx}
+  flow_update: {graph: flow_update.onnx}
+  commit_denoise_window: {graph: commit_denoise_window.onnx}
+  open_codec_window: {graph: open_codec_window.onnx}
+  audio_decoder: {graph: audio_decoder.onnx}
+  trim_codec_output: {graph: trim_codec_output.onnx}
+programs:
+  main:
+    inputs:
+      request.input_ids: {dtype: int64, shape: [1, caption_length]}
+      request.max_iterations: {dtype: int64, shape: [1], default: 150}
+    outputs:
+      tokens: {dtype: int64, shape: [1, published_tokens]}
+      audio: {dtype: float32, shape: [1, 2, published_audio]}
+    constants:
+      empty.tokens: {dtype: int64, shape: [1, 0], fill: 0}
+      empty.audio: {dtype: float32, shape: [1, 2, 0], fill: 0}
+      package.sequence_capacity: {dtype: int64, shape: [1], fill: 2048}
+      package.active: {dtype: bool, shape: [1], fill: true}
+      package.done: {dtype: bool, shape: [1], fill: false}
+      package.accepted_len: {dtype: int64, shape: [1], fill: 0}
+      package.run: {dtype: bool, shape: [], fill: true}
+      package.solver_evaluations: {dtype: int64, shape: [1], fill: 8}
+    body:
+    - {emit: {output: tokens, value: empty.tokens}}
+    - {emit: {output: audio, value: empty.audio}}
+    - invoke:
+        component: condition
+        inputs: {tokens: request.input_ids, frames: request.max_iterations}
+        outputs:
+          prefix: prefix
+          prompt_ids: prompt_ids
+          lyric_ids: lyric_ids
+          noise: noise
+          draws: draws
+          empty_codes: empty_codes
+    - loop:
+        limit: request.max_iterations
+        while: active
+        index: sample.index
+        carry:
+          sequence:
+            initial: prefix
+            next: step.token
+            bound: {axis: 1, max: package.sequence_capacity}
+          music_codes: {initial: empty_codes, next: sample.updated}
+          active: {initial: package.active, next: body.active}
+          done: {initial: package.done, next: body.done}
+          accepted_len: {initial: package.accepted_len, next: body.accepted_len}
+        body:
+        - invoke:
+            component: lm_prelude
+            inputs: {input_ids: sequence}
+            outputs: {hidden: step.prelude_h, init_state: step.init_state}
+        - invoke:
+            component: lm_recurrent_block_pass0
+            inputs: {state_in: step.init_state, prelude_write: step.prelude_h}
+            outputs: {hidden: step.recur0_h}
+        - invoke:
+            component: lm_recurrent_block_pass1
+            inputs: {state_in: step.recur0_h, prelude_write: step.prelude_h}
+            outputs: {hidden: step.recur1_h}
+        - invoke:
+            component: lm_coda
+            inputs: {hidden: step.recur1_h}
+            outputs: {logits: step.logits}
+        - invoke:
+            component: token_policy
+            inputs: {logits: step.logits, codes: music_codes, index: sample.index, draws: draws}
+            outputs:
+              updated: sample.updated
+              token: step.token
+              active: body.active
+              done: body.done
+              accepted_len: body.accepted_len
+        - branch:
+            when: active
+            then:
+            - {emit: {output: tokens, value: step.token, mode: append, axis: 1}}
+            else: []
+    - invoke:
+        component: prompt_encoder
+        inputs: {input_ids: prompt_ids}
+        outputs: {hidden: text.prompt}
+    - invoke:
+        component: lyrics_encoder
+        inputs: {input_ids: lyric_ids}
+        outputs: {hidden: text.lyrics}
+    - invoke:
+        component: audio_plan
+        inputs: {noise: noise}
+        outputs: {initial: plan.initial, windows: plan.windows, chunks: plan.chunks}
+    - loop:
+        limit: plan.windows
+        while: package.run
+        index: window.index
+        carry:
+          song: {initial: plan.initial, next: window.next}
+        body:
+        - invoke:
+            component: open_denoise_window
+            inputs: {codes: music_codes, noise: noise, song: song, index: window.index}
+            outputs:
+              codes_window: window.codes
+              noise_window: window.noise
+              reference: window.reference
+              rows: window.rows
+              mask: window.mask
+              seed: window.seed
+        - invoke:
+            component: dit_prepare
+            inputs: {prompt_h: text.prompt, lyric_h: text.lyrics, music_tokens: window.codes}
+            outputs: {prefix_h: condition.prefix, static_tail: condition.tail, music_h: condition.music}
+        - loop:
+            limit: package.solver_evaluations
+            while: package.run
+            index: flow.index
+            carry:
+              solver: {initial: window.seed, next: flow.next}
+            body:
+            - invoke:
+                component: flow_input
+                inputs:
+                  state: solver
+                  reference: window.reference
+                  noise: window.noise
+                  mask: window.mask
+                  index: flow.index
+                outputs: {value: flow.value, time: flow.time, weights: flow.weights, advance: flow.advance}
+            - invoke:
+                component: dit_step
+                inputs:
+                  value: flow.value
+                  time: flow.time
+                  prefix_h: condition.prefix
+                  static_tail: condition.tail
+                  music_h: condition.music
+                outputs: {velocity: flow.velocity}
+            - invoke:
+                component: flow_update
+                inputs: {state: solver, velocity: flow.velocity, weights: flow.weights, advance: flow.advance}
+                outputs: {next_state: flow.next}
+        - invoke:
+            component: commit_denoise_window
+            inputs:
+              song: song
+              state: solver
+              reference: window.reference
+              rows: window.rows
+              mask: window.mask
+            outputs: {next_song: window.next}
+    - loop:
+        limit: plan.chunks
+        while: package.run
+        index: codec.index
+        body:
+        - invoke:
+            component: open_codec_window
+            inputs: {song: song, index: codec.index}
+            outputs: {latent: codec.latent, start: codec.start, end: codec.end}
+        - invoke:
+            component: audio_decoder
+            inputs: {latent: codec.latent}
+            outputs: {pcm: codec.pcm}
+        - invoke:
+            component: trim_codec_output
+            inputs: {pcm: codec.pcm, start: codec.start, end: codec.end}
+            outputs: {chunk: codec.chunk}
+        - {emit: {output: audio, value: codec.chunk, mode: append, axis: 2}}
+  render_audio:
+    inputs:
+      prompt_ids: {dtype: int64, shape: [1, prompt_seq]}
+      lyric_ids: {dtype: int64, shape: [1, lyric_seq]}
+      music_codes: {dtype: int64, shape: [frames]}
+      noise: {dtype: float32, shape: [frames, 128]}
+    outputs:
+      audio: {dtype: float32, shape: [1, 2, published_audio]}
+    constants:
+      empty.audio: {dtype: float32, shape: [1, 2, 0], fill: 0}
+      package.run: {dtype: bool, shape: [], fill: true}
+      package.solver_evaluations: {dtype: int64, shape: [1], fill: 8}
+    body:
+    - {emit: {output: audio, value: empty.audio}}
+    - invoke:
+        component: prompt_encoder
+        inputs: {input_ids: prompt_ids}
+        outputs: {hidden: text.prompt}
+    - invoke:
+        component: lyrics_encoder
+        inputs: {input_ids: lyric_ids}
+        outputs: {hidden: text.lyrics}
+    - invoke:
+        component: audio_plan
+        inputs: {noise: noise}
+        outputs: {initial: plan.initial, windows: plan.windows, chunks: plan.chunks}
+    - loop:
+        limit: plan.windows
+        while: package.run
+        index: window.index
+        carry:
+          song: {initial: plan.initial, next: window.next}
+        body:
+        - invoke:
+            component: open_denoise_window
+            inputs: {codes: music_codes, noise: noise, song: song, index: window.index}
+            outputs:
+              codes_window: window.codes
+              noise_window: window.noise
+              reference: window.reference
+              rows: window.rows
+              mask: window.mask
+              seed: window.seed
+        - invoke:
+            component: dit_prepare
+            inputs: {prompt_h: text.prompt, lyric_h: text.lyrics, music_tokens: window.codes}
+            outputs: {prefix_h: condition.prefix, static_tail: condition.tail, music_h: condition.music}
+        - loop:
+            limit: package.solver_evaluations
+            while: package.run
+            index: flow.index
+            carry:
+              solver: {initial: window.seed, next: flow.next}
+            body:
+            - invoke:
+                component: flow_input
+                inputs:
+                  state: solver
+                  reference: window.reference
+                  noise: window.noise
+                  mask: window.mask
+                  index: flow.index
+                outputs: {value: flow.value, time: flow.time, weights: flow.weights, advance: flow.advance}
+            - invoke:
+                component: dit_step
+                inputs:
+                  value: flow.value
+                  time: flow.time
+                  prefix_h: condition.prefix
+                  static_tail: condition.tail
+                  music_h: condition.music
+                outputs: {velocity: flow.velocity}
+            - invoke:
+                component: flow_update
+                inputs: {state: solver, velocity: flow.velocity, weights: flow.weights, advance: flow.advance}
+                outputs: {next_state: flow.next}
+        - invoke:
+            component: commit_denoise_window
+            inputs:
+              song: song
+              state: solver
+              reference: window.reference
+              rows: window.rows
+              mask: window.mask
+            outputs: {next_song: window.next}
+    - loop:
+        limit: plan.chunks
+        while: package.run
+        index: codec.index
+        body:
+        - invoke:
+            component: open_codec_window
+            inputs: {song: song, index: codec.index}
+            outputs: {latent: codec.latent, start: codec.start, end: codec.end}
+        - invoke:
+            component: audio_decoder
+            inputs: {latent: codec.latent}
+            outputs: {pcm: codec.pcm}
+        - invoke:
+            component: trim_codec_output
+            inputs: {pcm: codec.pcm, start: codec.start, end: codec.end}
+            outputs: {chunk: codec.chunk}
+        - {emit: {output: audio, value: codec.chunk, mode: append, axis: 2}}
+state:
+  prelude_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
+  prelude_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
+  prelude_conv: {type: pkg.nxrt.state.History, initial: empty}
+  recur_pass0_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
+  recur_pass0_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
+  recur_pass0_conv: {type: pkg.nxrt.state.History, initial: empty}
+  recur_pass1_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
+  recur_pass1_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
+  recur_pass1_conv: {type: pkg.nxrt.state.History, initial: empty}
+  coda_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
+  coda_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
+  coda_conv: {type: pkg.nxrt.state.History, initial: empty}
+groups:
+  prelude_kv: {members: [prelude_kv]}
+  prelude_ssm: {members: [prelude_ssm]}
+  prelude_conv: {members: [prelude_conv]}
+  recur_pass0_kv: {members: [recur_pass0_kv]}
+  recur_pass0_ssm: {members: [recur_pass0_ssm]}
+  recur_pass0_conv: {members: [recur_pass0_conv]}
+  recur_pass1_kv: {members: [recur_pass1_kv]}
+  recur_pass1_ssm: {members: [recur_pass1_ssm]}
+  recur_pass1_conv: {members: [recur_pass1_conv]}
+  coda_kv: {members: [coda_kv]}
+  coda_ssm: {members: [coda_ssm]}
+  coda_conv: {members: [coda_conv]}
+interfaces:
+  listen_main:
+    program: main
+    contract: pkg.nxrt.audio@1
+    parameters:
+      output: audio
+      container: wav
+      encoding: pcm_s16_le
+      sample_rate_hz: 48000
+      channels: 2
+      delivery: buffered
+      prevent_clipping: true
+  listen_render_audio:
+    program: render_audio
+    contract: pkg.nxrt.audio@1
+    parameters:
+      output: audio
+      container: raw
+      encoding: pcm_f32_le
+      sample_rate_hz: 48000
+      channels: 2
+      delivery: buffered

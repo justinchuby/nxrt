@@ -220,9 +220,8 @@ across runs (verified by comparing serialized event streams).
 
 ### 5.5 TLC gate
 
-The TLC model gate (`BufferOwnership.tla` / `.cfg`) may be CI-deferred (no Java
-on host). The Rust conformance campaigns are the impl-side gate, identical in
-role to the slice-1a pressure conformance.
+[Protocol CI](../../.github/workflows/protocol-models.yml) checks
+`BufferOwnership`, a premature-free mutation and the Rust campaigns.
 
 ---
 

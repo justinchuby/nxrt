@@ -1,0 +1,17 @@
+# Source: mobile/catalog/workflows/nanoFeatures/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  nanoFeatures: {graph: model.onnx.textproto}
+programs:
+  main:
+    inputs:
+      pcm: {dtype: float32, shape: [1, samples]}
+    outputs:
+      input_features: {dtype: float32, shape: [1, frames, 128]}
+    body:
+    - invoke:
+        component: nanoFeatures
+        inputs: {pcm: pcm}
+        outputs: {input_features: r.input_features}
+    - {emit: {output: input_features, value: r.input_features}}

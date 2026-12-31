@@ -6,9 +6,9 @@ generic interpreter for typed SSA values and recursive `invoke`, `sequence`, `lo
 implementation. `transfer` is internal lowered IR the planner introduces when it
 assigns placement; it is never serialized in metadata.
 
-See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the v2 architecture.
+See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the target architecture. This guide covers the v2 implementation.
 
-See the [inference metadata specification](../../specs/INFERENCE_METADATA.md).
+See the [inference metadata specification](../../specs/INFERENCE_METADATA_V2.md).
 
 Components perform tensor and policy math. A component may be ONNX, native, or a
 runtime binding; each contract declares an equivalence class

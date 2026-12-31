@@ -21,11 +21,14 @@ jobs:
     # producer-side failures that must be fixed upstream in Mobius.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           repository: onnxruntime/mobius
           # Intentionally track the Mobius default branch. This
           # producer-conformance workflow is a manual diagnostic (see the
@@ -35,7 +38,7 @@ jobs:
           # `main` is deliberate and is not a reproducibility bug.
           ref: main
           path: validation/mobius
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install Mobius dependencies

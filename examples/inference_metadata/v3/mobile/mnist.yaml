@@ -1,0 +1,26 @@
+# Source: mobile/catalog/workflows/mnist/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  mnist: {graph: model.onnx}
+programs:
+  main:
+    inputs:
+      image: {dtype: float32, shape: [1, 1, 28, 28]}
+    outputs:
+      scores: {dtype: float32, shape: [1, 10]}
+    body:
+    - invoke:
+        component: mnist
+        inputs: {Input3: image}
+        outputs: {Plus214_Output_0: r.scores}
+    - {emit: {output: scores, value: r.scores}}
+interfaces:
+  classification:
+    program: main
+    contract: pkg.nxrt.classification@1
+    parameters: {input: image, logits: scores}
+  scores:
+    program: main
+    inputs: {image: image}
+    outputs: {scores: scores}

@@ -1,0 +1,101 @@
+# Source: mobile/catalog/workflows/nanoDecoder/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  nanoDecoder: {graph: model.onnx}
+programs:
+  main:
+    inputs:
+      input_ids: {dtype: int64, shape: [1, decoder_sequence_length]}
+      encoder_hidden_states: {dtype: float32, shape: [1, encoder_sequence_length, 1024]}
+      cache0: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache1: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache2: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache3: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache4: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache5: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache6: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache7: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache8: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache9: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache10: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache11: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache12: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache13: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache14: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache15: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+    outputs:
+      logits: {dtype: float32, shape: [MatMullogits_dim_0, MatMullogits_dim_1, 16384]}
+      cache0: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache1: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache2: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache3: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache4: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache5: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache6: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache7: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache8: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache9: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache10: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache11: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache12: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache13: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache14: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache15: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+    body:
+    - invoke:
+        component: nanoDecoder
+        inputs:
+          input_ids: input_ids
+          encoder_hidden_states: encoder_hidden_states
+          past_key_values.0.decoder.key: cache0
+          past_key_values.0.decoder.value: cache1
+          past_key_values.0.encoder.key: cache2
+          past_key_values.0.encoder.value: cache3
+          past_key_values.1.decoder.key: cache4
+          past_key_values.1.decoder.value: cache5
+          past_key_values.1.encoder.key: cache6
+          past_key_values.1.encoder.value: cache7
+          past_key_values.2.decoder.key: cache8
+          past_key_values.2.decoder.value: cache9
+          past_key_values.2.encoder.key: cache10
+          past_key_values.2.encoder.value: cache11
+          past_key_values.3.decoder.key: cache12
+          past_key_values.3.decoder.value: cache13
+          past_key_values.3.encoder.key: cache14
+          past_key_values.3.encoder.value: cache15
+        outputs:
+          logits: r.logits
+          present.0.decoder.key: r.cache0
+          present.0.decoder.value: r.cache1
+          present.0.encoder.key: r.cache2
+          present.0.encoder.value: r.cache3
+          present.1.decoder.key: r.cache4
+          present.1.decoder.value: r.cache5
+          present.1.encoder.key: r.cache6
+          present.1.encoder.value: r.cache7
+          present.2.decoder.key: r.cache8
+          present.2.decoder.value: r.cache9
+          present.2.encoder.key: r.cache10
+          present.2.encoder.value: r.cache11
+          present.3.decoder.key: r.cache12
+          present.3.decoder.value: r.cache13
+          present.3.encoder.key: r.cache14
+          present.3.encoder.value: r.cache15
+    - {emit: {output: logits, value: r.logits}}
+    - {emit: {output: cache0, value: r.cache0}}
+    - {emit: {output: cache1, value: r.cache1}}
+    - {emit: {output: cache2, value: r.cache2}}
+    - {emit: {output: cache3, value: r.cache3}}
+    - {emit: {output: cache4, value: r.cache4}}
+    - {emit: {output: cache5, value: r.cache5}}
+    - {emit: {output: cache6, value: r.cache6}}
+    - {emit: {output: cache7, value: r.cache7}}
+    - {emit: {output: cache8, value: r.cache8}}
+    - {emit: {output: cache9, value: r.cache9}}
+    - {emit: {output: cache10, value: r.cache10}}
+    - {emit: {output: cache11, value: r.cache11}}
+    - {emit: {output: cache12, value: r.cache12}}
+    - {emit: {output: cache13, value: r.cache13}}
+    - {emit: {output: cache14, value: r.cache14}}
+    - {emit: {output: cache15, value: r.cache15}}

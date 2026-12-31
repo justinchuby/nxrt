@@ -15,9 +15,8 @@
 \* anything has to redo that work, and a device that keeps doing so runs
 \* forever without completing a request.
 \*
-\* This is a safety model. Which model the device chooses next, and how
-\* transfers overlap compute, are scheduler obligations covered by
-\* deterministic conformance campaigns.
+\* Finite work drains under weak fairness of Next. No latency bound or
+\* service policy for an open stream of arrivals is assumed.
 
 EXTENDS Naturals, FiniteSets
 
@@ -130,7 +129,8 @@ Serve(model) ==
 Next ==
     \E model \in Models: Load(model) \/ Evict(model) \/ Serve(model)
 
-Spec == Init /\ [][Next]_vars
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Drains == <>(Pending = {})
 
 \* ---------------------------------------------------------------------------
 \* Invariants
@@ -139,24 +139,17 @@ Spec == Init /\ [][Next]_vars
 \* The device never holds more than it has.
 CapacityRespected == Used <= Capacity
 
-\* A pinned model is never evicted, so once loaded it stays.
+\* Compare successive states. A counter can remain nonnegative even when
+\* a load was skipped or a pinned model was evicted.
 PinnedStaysResident ==
-    \A model \in PinnedModels: servedSince[model] >= 0
+    [][(resident \cap PinnedModels) \subseteq resident']_vars
 
-\* The device only ever computes for a model it is currently holding.
 ServedOnlyWhenResident ==
-    \A model \in Models: retired[model] > 0 => servedSince[model] >= 0
+    [][\A m \in Models: retired'[m] > retired[m] => m \in resident]_vars
 
-\* Every model that still has work can be made resident, either because it
-\* already is, because it fits now, or because evicting unpinned models that
-\* are not it would free enough room. This is the residency obligation: no
-\* reachable state strands a model that still has requests to answer.
-ProgressPossible ==
-    \A model \in Pending:
-        \/ model \in resident
-        \/ Footprint(model) <= Free
-        \/ Footprint(model)
-             <= Capacity - SumFootprint(resident \cap PinnedModels)
+\* Admissible already implies that each model fits beside the pinned set.
+\* Check actual enabled transitions with the eviction guard in force.
+ProgressPossible == Pending = {} \/ ENABLED Next
 
 \* Eviction never discards a residency that achieved nothing, so every
 \* residency makes monotone progress and the device cannot load and evict a

@@ -1,0 +1,67 @@
+# Source: examples/inference_metadata/catalogue/22-qwen3-chained-speculative-decoding.yaml
+schema_version: v3
+components:
+  proposer: {graph: exports/propose_with_embedding.onnx}
+  verifier: {graph: exports/verify_with_hidden.onnx}
+programs:
+  propose:
+    inputs:
+      fused_hidden: {dtype: float16, shape: [batch, sequence, fused_hidden]}
+      recycled_hidden: {dtype: float16, shape: [batch, sequence, hidden]}
+      past_key_values: {dtype: float16, shape: [batch, kv_heads, history, head_dim]}
+      token_ids: {dtype: int64, shape: [batch, sequence]}
+    outputs:
+      draft_logits: {dtype: float16, shape: [batch, sequence, draft_vocab]}
+      next_hidden: {dtype: float16, shape: [batch, sequence, hidden]}
+      present_key_values: {dtype: float16, shape: [batch, kv_heads, next_history, head_dim]}
+    body:
+    - invoke:
+        component: proposer
+        inputs:
+          fused_hidden: fused_hidden
+          recycled_hidden: recycled_hidden
+          past_key_values: past_key_values
+          token_ids: token_ids
+        outputs:
+          draft_logits: result.draft_logits
+          next_hidden: result.next_hidden
+          present_key_values: result.present_key_values
+    - {emit: {output: draft_logits, value: result.draft_logits}}
+    - {emit: {output: next_hidden, value: result.next_hidden}}
+    - {emit: {output: present_key_values, value: result.present_key_values}}
+  verify:
+    inputs:
+      input_ids: {dtype: int64, shape: [batch, proposal]}
+      past_key_values: {dtype: float16, shape: [batch, kv_heads, sequence, head_dim]}
+    outputs:
+      logits: {dtype: float16, shape: [batch, proposal, target_vocab]}
+      present_key_values: {dtype: float16, shape: [batch, kv_heads, next_history, head_dim]}
+      hidden: {dtype: float16, shape: [batch, proposal, fused_hidden]}
+    body:
+    - invoke:
+        component: verifier
+        inputs: {input_ids: input_ids, past_key_values: past_key_values}
+        outputs:
+          logits: result.logits
+          present_key_values: result.present_key_values
+          hidden: result.hidden
+    - {emit: {output: logits, value: result.logits}}
+    - {emit: {output: present_key_values, value: result.present_key_values}}
+    - {emit: {output: hidden, value: result.hidden}}
+interfaces:
+  speculate:
+    programs: {propose: propose, verify: verify}
+    contract: pkg.nxrt.speculation@1
+    parameters:
+      max_proposal_width: 6
+      vocabulary: {kind: mapped, artifact: draft_to_target.i64}
+      selection: greedy
+      alignment: next_token
+      draft: draft_logits
+      feedback:
+        target_cache: {role: verify, input: past_key_values, output: present_key_values}
+        draft_cache: {role: propose, input: past_key_values, output: present_key_values}
+        recycled_hidden: {role: propose, input: recycled_hidden, output: next_hidden}
+      context: {seed: hidden, input: fused_hidden}
+      shared_weight: target_embedding.f32
+      initial_recycled: zero

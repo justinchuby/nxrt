@@ -1,5 +1,7 @@
 # Inference-metadata model catalogue
 
+[Matching v3 examples and coverage notes](../v3/README.md)
+
 These **config-only examples** of `pipeline.workflow` parse and pass
 `nxrt_metadata::validate_metadata`. Examples 1–26 reference illustrative
 `*.onnx.textproto` graphs. Example 27 preserves the binary `*.onnx` paths

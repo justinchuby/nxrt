@@ -9,7 +9,7 @@ preprocessors, scheduler, and backend-readiness work needed to assemble and run
 groups are not shipped.
 
 The normative schema rules also appear in
-the [inference metadata specification](../../specs/INFERENCE_METADATA.md), especially
+the [inference metadata specification](../../specs/INFERENCE_METADATA_V2.md), especially
 §8 and §10. [`PIPELINE.md`](PIPELINE.md) summarizes the runtime boundary.
 
 ## 1. Compact conceptual model

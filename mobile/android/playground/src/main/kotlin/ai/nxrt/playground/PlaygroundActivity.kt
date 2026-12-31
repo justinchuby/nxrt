@@ -7,6 +7,7 @@ import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.viewModels
+import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.activity.compose.setContent
@@ -65,11 +66,12 @@ class PlaygroundActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         val host = try {
             PlaygroundHost(this, gate.paused) { gate.update(true) }
         } catch (error: NxrtLibraryException) {
             setContent {
-                MaterialTheme {
+                PlaygroundTheme {
                     Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text("NXRT unavailable", style = MaterialTheme.typography.headlineMedium)
@@ -82,7 +84,7 @@ class PlaygroundActivity : ComponentActivity() {
         activeHost = host
         addOnTrimMemoryListener { host.trim(it) }
         setContent {
-            MaterialTheme {
+            PlaygroundTheme {
                 if (gate.paused) {
                     Column(Modifier.safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text("Inference paused", style = MaterialTheme.typography.headlineMedium)
@@ -98,23 +100,23 @@ class PlaygroundActivity : ComponentActivity() {
 
     @Composable
     private fun Tabs() {
-        var tab by remember { mutableIntStateOf(0) }
+        var tab by remember { mutableStateOf(PlaygroundTab.Explore) }
         Scaffold(
             bottomBar = {
-                NavigationBar {
-                    NavigationBarItem(tab == 0, { tab = 0 }, { Text("✎", Modifier.clearAndSetSemantics {}) }, label = { Text("Digits") })
-                    NavigationBarItem(tab == 1, { tab = 1 }, { Text("□", Modifier.clearAndSetSemantics {}) }, label = { Text("Models") })
-                    NavigationBarItem(tab == 2, { tab = 2 }, { Text("⑂", Modifier.clearAndSetSemantics {}) }, label = { Text("State Lab") })
-                    NavigationBarItem(tab == 3, { tab = 3 }, { Text("∑", Modifier.clearAndSetSemantics {}) }, label = { Text("Tensor Lab") })
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                    PlaygroundTab.entries.forEach { item ->
+                        NavigationBarItem(tab == item, { tab = item }, { TabIcon(item) },
+                            label = { Text(item.label) })
+                    }
                 }
             }
         ) { insets ->
             Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
                 when (tab) {
-                    0 -> Handwriting(lifecycle)
-                    1 -> Models(this@PlaygroundActivity.lifecycle)
-                    2 -> StateLab(this@PlaygroundActivity.lifecycle)
-                    else -> TensorLab(lifecycle)
+                    PlaygroundTab.Explore -> Explore(lifecycle)
+                    PlaygroundTab.Models -> Models(this@PlaygroundActivity.lifecycle)
+                    PlaygroundTab.State -> StateLab(this@PlaygroundActivity.lifecycle)
+                    PlaygroundTab.Tensor -> TensorLab(lifecycle)
                 }
             }
         }

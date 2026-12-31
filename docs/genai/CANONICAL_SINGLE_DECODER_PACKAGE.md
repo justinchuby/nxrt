@@ -212,7 +212,7 @@ starts from empty state needs no new graph to continue one. The `recurrence`
 bound is the package's context limit and is enforced: a turn that would carry the
 conversation past it is refused, naming the bound, rather than failing inside the
 decoder graph. The cell's `session` field declares the lease and continuation.
-See [session semantics](../../specs/INFERENCE_METADATA.md#125-sessions).
+See [session semantics](../../specs/INFERENCE_METADATA_V2.md#125-sessions).
 
 **Which packages need it.** Only those the interpreter drives. A package
 declaring the `binding` token policy of rule 4 is executed by the fused decode
@@ -380,7 +380,7 @@ the package ships an artifact for — an `onnx` component or an `adapter`; a
 
 ## Reference material
 
-- [Metadata migration](../../specs/INFERENCE_METADATA.md#18-migration) — why the block was
+- [Metadata migration](../../specs/INFERENCE_METADATA_V2.md#18-migration) — why the block was
   removed and what replaced each key.
 - `examples/inference_metadata/catalogue/` — 20 worked examples covering text
   decoders, VLMs, encoder-decoder, diffusion, hybrid state and speculative

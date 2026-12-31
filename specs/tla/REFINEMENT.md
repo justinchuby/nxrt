@@ -9,6 +9,30 @@ checker.
 Passing TLC alone is not evidence that Rust, CUDA, or a transport backend
 implements the model.
 
+## Coverage and ownership
+
+The [model inventory](README.md) distinguishes implementation evidence
+from design targets. The revision below covers pressure, collective order
+and buffer leases. The additional models do not change existing event
+meanings. Their implementation mappings are obligations for future claims,
+not extra event variants silently added to revision 2.
+
+| Protocol | Observable transition to map | Counterexample to replay |
+| --- | --- | --- |
+| StateTransaction | Snapshot generation at admission, staged member identities, publication of the complete write set or abort outcome, fork base and recovery cut | Two writers read generation 0, one commits, rewind restores equal data, stale writer publishes |
+| ResourceAdmission | Commit each device grant against the same reservation decision and observe the released vector after checkpoint | Clients hold opposite devices and neither can finish |
+| KvAdmission and CoResidency | Attribute KV growth, retirement and release to the owning request and residency interval | A grant strands all requests or eviction loses pinned storage |
+| HeterogeneousDispatch | Freeze capability and replica facts, reserve lanes, assign and return the original contribution ID | Two replicas both contribute the same token slot |
+| PlacementMigration | Record source and destination leases, promotion, completion, table publication and final reader retirement | A cancelled prefetch discards a joined demand |
+| DistributedEpoch | Close old admission and publication, classify each submitted operation and separately record completion or hardware isolation | A late old result publishes after a retry or a timer releases a live buffer |
+
+Existing [turn tests](../../crates/nxrt-engine/src/pipeline/turn_transaction.rs)
+and [workflow tests](../../crates/nxrt-engine/src/pipeline/workflow/tests.rs)
+exercise transaction behavior directly. They are not independent replay
+of the new state machine. Before claiming trace coverage, supply lossless
+owner events, an independent mapping and adversarial implementation tests.
+Keep test instrumentation outside normal execution where possible.
+
 ## Contract Revision
 
 The current protocol contract revision is `2`.
@@ -188,10 +212,11 @@ No protocol implementation is complete until all of these pass:
 6. **Backend assumption gate:** each backend has a smoke test for the completion,
    stream-order, abort, and buffer-lifetime assumptions it claims.
 
-Small bounded models and deterministic conformance campaigns run on every
-protocol-changing PR. Larger constants, more schedules, and hardware backend
-campaigns run nightly. A flaky protocol test is a correctness failure and may
-not be silently retried to green.
+The [protocol workflow](../../.github/workflows/protocol-models.yml)
+checks bounded models and Rust campaigns on matching pull requests and
+nightly. It supplies no hardware evidence. Run the corresponding backend
+campaigns before claiming a physical completion or isolation guarantee.
+A flaky protocol test must be investigated.
 
 ## Explicit Proof Boundary
 

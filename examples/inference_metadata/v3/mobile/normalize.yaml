@@ -1,0 +1,17 @@
+# Source: mobile/catalog/workflows/normalize/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  normalize: {graph: model.onnx.textproto}
+programs:
+  main:
+    inputs:
+      rgb: {dtype: uint8, shape: [1, 224, 224, 3]}
+    outputs:
+      input: {dtype: float32, shape: [1, 3, 224, 224]}
+    body:
+    - invoke:
+        component: normalize
+        inputs: {rgb: rgb}
+        outputs: {input: r.input}
+    - {emit: {output: input, value: r.input}}

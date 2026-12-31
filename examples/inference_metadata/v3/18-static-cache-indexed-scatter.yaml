@@ -1,0 +1,26 @@
+# Source: examples/inference_metadata/catalogue/18-static-cache-indexed-scatter.yaml
+schema_version: v3
+default: main
+components:
+  decoder: {graph: static_cache/decoder.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.input_ids: {dtype: int64, shape: [batch, 1]}
+      request.cache: {dtype: float16, shape: [batch, heads, capacity, head_dim]}
+      request.write_indices: {dtype: int64, shape: [batch]}
+      request.cache_lengths: {dtype: int64, shape: [batch]}
+    outputs:
+      logits: {dtype: float16, shape: [batch, sequence, vocab]}
+      next_cache: {dtype: float16, shape: [batch, heads, capacity, head_dim]}
+    body:
+    - invoke:
+        component: decoder
+        inputs:
+          input_ids: request.input_ids
+          past_cache: request.cache
+          write_indices: request.write_indices
+          cache_lengths: request.cache_lengths
+        outputs: {logits: decoder.logits, present_cache: decoder.cache}
+    - {emit: {output: logits, value: decoder.logits}}
+    - {emit: {output: next_cache, value: decoder.cache}}

@@ -1,0 +1,37 @@
+# Source: examples/inference_metadata/catalogue/02-cosmos3-edge-rollout.yaml
+schema_version: v3
+default: main
+components:
+  model: {graph: cosmos3-edge/world_step.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.observation: {dtype: float32, shape: [batch, 3, height, width]}
+      request.action: {dtype: float32, shape: [batch, action_dim]}
+      request.world_state: {dtype: float32, shape: [batch, latent_dim]}
+      request.max_iterations: {dtype: int64, shape: [1], default: 8}
+    outputs:
+      predicted_observation: {dtype: float32, shape: [batch, 3, height, width]}
+      latent: {dtype: float32, shape: [batch, latent_dim]}
+      next_world_state: {dtype: float32, shape: [batch, latent_dim]}
+    constants:
+      package.continue: {dtype: bool, shape: [1], fill: true}
+    body:
+    - loop:
+        limit: request.max_iterations
+        while: package.continue
+        carry:
+          world_state: {initial: request.world_state, next: body.world_state}
+          predicted_observation: {initial: request.observation, next: body.predicted_observation}
+          latent: {initial: request.world_state, next: body.latent}
+        body:
+        - invoke:
+            component: model
+            inputs: {world_state: world_state, observation: request.observation, action: request.action}
+            outputs:
+              next_world_state: body.world_state
+              predicted_observation: body.predicted_observation
+              latent: body.latent
+    - {emit: {output: predicted_observation, value: predicted_observation}}
+    - {emit: {output: latent, value: latent}}
+    - {emit: {output: next_world_state, value: world_state}}

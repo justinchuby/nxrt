@@ -487,6 +487,14 @@ sequences and after an execution error. The optional `feedback` setting for
 [explicit tensor caches](catalog/README.md#what-controls-execution) defaults
 to off. Use the generation API for packaged text generation.
 
+For a small offline integration example, see the [Swift consumer](apple/consumer/Sources/Check/main.swift)
+and [Kotlin consumer](android/consumer/src/genai/kotlin/Variant.kt). Both use the
+[same metadata](native/tests/workflow/inference_metadata.json) with the bundled
+[ReLU graph](native/relu.onnx.textproto) copied as `model.onnx.textproto`.
+The application sends `pixels` and requests `scores`. The graph's internal names
+`X` and `Y` stay behind the workflow boundary. Both consumers run again after
+reset and check that a closed workflow rejects further calls.
+
 ## Platform coverage
 
 Use the [Swift](apple/README.md) or [Kotlin](android/README.md) guide to
@@ -534,7 +542,13 @@ interaction designs and acceptance tests.
 
 ### Explore the tools
 
-1. **Digits** uses a [pinned MNIST model](https://huggingface.co/onnxmodelzoo/mnist-12/tree/1cd752f4a3d818fa215aa621c78b8a10a4a1a3a5)
+Start in **Explore** and choose a scenario. Live captions, art generation,
+speech synthesis, segmentation, photo classification, story completion,
+decision making, audio transcription and handwriting recognition each have
+a dedicated entry. Choosing a task does not start a download. Review the
+model and size first, then choose whether to install it.
+
+1. **Explore → Recognize digits** uses a [pinned MNIST model](https://huggingface.co/onnxmodelzoo/mnist-12/tree/1cd752f4a3d818fa215aa621c78b8a10a4a1a3a5)
    from Hugging Face. Check the repository, license and download size.
    Draw a digit in the center and tap **Download from Hugging Face**.
    The app verifies the byte count and SHA-256 in the [bundled descriptor](catalog/mnist.json)
@@ -723,7 +737,7 @@ versions. These examples use the public SDK and known graph contracts for
 [KVCache](native/history.onnx.textproto). They do not infer a state mapping
 for an arbitrary import or persist state to disk.
 
-The curated Digits example loads one tiny, self-contained ONNX file. The descriptor
+The curated handwriting example loads one tiny, self-contained ONNX file. The descriptor
 is trusted application data. It supplies the revision, hash and typed example's
 port names. The optional Hub SDK can resolve an exact public repository file
 with LFS SHA-256 metadata, or use an app-supplied pin. Transport streams to
