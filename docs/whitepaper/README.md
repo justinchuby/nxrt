@@ -1,6 +1,6 @@
 # Designing for continuous optimization
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:45:29-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:08:44-08:00`
 
 *A white paper on agent-driven software engineering and the architecture of NXRT*
 
@@ -50,6 +50,8 @@ choices we can afford to settle early.
 
 5. [One model, many executions](05-portability.md) — What should a model
    author be able to take from one machine to another?
+   - [5a · From models to applications](05a-applications.md) — Can we swap a
+     recognizer without rewriting the caption app?
 6. [The cost of a prepared call](06-execution.md) — What can we settle
    before a request arrives, without imposing a compiler on every backend?
 7. [State outlives a call](07-state.md) — What must remain true when a
@@ -59,7 +61,7 @@ choices we can afford to settle early.
 9. [What would convince us?](09-evidence.md) — What do two engineering
    investigations establish, and how could the development thesis fail?
 
-For a worked example that crosses all five product chapters, follow
+For a worked example that connects the product chapters, follow
 [a coding assistant from package selection to a resumed call](../architecture/decisions/README.md#one-request-across-all-six-decisions).
 The [technical notes](../architecture/decisions/README.md) explain the
 alternatives, failure paths and evidence behind each decision.

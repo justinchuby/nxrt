@@ -1,5 +1,7 @@
 # Streaming workflows across SDKs
 
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-30T23:09:47-08:00`
+
 Design proposal · companion to [the SDK design](SDK_DESIGN.md). Names in examples are proposed APIs. First ship the portable semantics in Rust. Bind them to Swift and Kotlin without requiring a mobile event loop in the engine.
 
 ## Rust implementation status
@@ -151,6 +153,54 @@ A recorder sends 20 ms buffers. A recognizer needs context spanning many buffers
 
 These are five independent boundaries: transport packet, model window, engine transaction, display refresh and lifetime of the run. Equating any two makes a particular model's buffering choices part of every application's API. In particular, stopping capture must let the recognizer flush its tail. Closing the screen can instead cancel work. Neither action should rewind already committed text.
 
+## Three independent questions
+
+The [Mobile conformance plan](https://github.com/justinchuby/nxrt/issues/6926) tests these dimensions separately.
+
+1. **Transport.** Can the caller send or receive values in pieces?
+2. **Computation.** Can useful work or a result occur before the source ends?
+3. **History.** Can committed state survive the invocation for an authorized caller?
+
+| Example | Delivery | Computation | History across calls |
+| --- | --- | --- | --- |
+| Upload a large image for classification | Chunks → one result | After complete upload | None needed |
+| Classify independent frames | Frames → labels | Per frame | None needed |
+| Generate text from one prompt | Fixed → snapshots | Per decode step | Optional |
+| Resume a coding agent after a tool call | Either | Per turn | Explicit history or reconstruction |
+| Live speech | PCM → captions | Driver windows or native increments | Depends on the contract |
+| Update a daily forecast | One observation → one forecast | Once per day | Explicit recurrent state if needed |
+
+A stateless direct call needs no transport queues. Temporary state inside a
+run, such as an encoder window, need not survive it. A typed task can offer
+several delivery shapes only when the underlying driver supports them.
+
+### What a runner guarantees
+
+```text
+StreamRunner<R>  owns R::Model and serializes access
+     start(request) → StreamRun<R>   input | output | control
+                        turn 1  → commit
+                        turn 2  → abort
+                        terminal outcome
+     start(request) → new StreamRun<R> with fresh endpoints
+```
+
+The current worker thread implements affinity and serialization. Future
+shared executors or schedulers may substitute only where the provider's
+affinity permits. Preserve admission before input consumption, ordering,
+bounded credit including leases, cancellation independent of queue space,
+one outcome, and safe shutdown. Do not impose a thread per invocation on
+every host. Reusing a runner preserves setup. Only an explicit history
+binding carries committed state between runs.
+
+For captions, a provisional “good” becomes “good morning”. Finalize closes
+that output. Commit makes it durable. The next turn previews “how are” and
+the user cancels. On abort remove only the second preview. If the second
+commit won the race, retain both. Reconcile against the engine's resolution
+even when the UI stops reading. If resolution is unavailable, report the
+uncertain outcome and invalidate the affected preview. Never infer commit
+or rollback from a callback, packet boundary or cancellation request.
+
 ## Four shapes, one optional execution path
 
 | Input | Output | Example | Completion |
@@ -215,7 +265,7 @@ speech.stream(recorder.frames, options).collect { update ->
 For custom sources, interactive requests and multiplexed inputs, offer a scoped duplex operation. Both children start together. Input completion closes only that input. When output ends early, stop the source and unblock pending sends. An exception in either child cancels its sibling, reconciles the active turn and joins cleanup before returning.
 
 ```text
-prepared.withStream(fixed, session?, limits) { run →
+prepared.withStream(fixed, history?, limits) { run →
     concurrently {
         for packet in source:
             await run.send(port, packet)
@@ -228,13 +278,13 @@ prepared.withStream(fixed, session?, limits) { run →
 }
 ```
 
-The SDK implements this orchestration for ordinary calls. A scoped stream has one reader. Fan-out is an explicit application operation with its own buffering. Breaking out of iteration must release the scope even if an iterator remains referenced. A second collector on an active session gets Busy. A one-use input cannot be replayed implicitly. Make scope exit deterministic on Swift with an async scoped helper and cancellation handler, and on Kotlin with structured coroutines and finally.
+The SDK implements this orchestration for ordinary calls. A scoped stream has one reader. Fan-out is an explicit application operation with its own buffering. Breaking out of iteration must release the scope even if an iterator remains referenced. Reject a second start on a busy runner. Separately enforce one writer per history session across runners. A one-use input cannot be replayed implicitly. Make scope exit deterministic on Swift with an async scoped helper and cancellation handler, and on Kotlin with structured coroutines and finally.
 
 ### Advanced run contract
 
 | Operation | Guarantee |
 |---|---|
-| start(fixed, session?, limits) | Validate fixed inputs and selected ports. Claim the writer before consuming the source. |
+| start(fixed, history?, limits) | Validate fixed inputs and selected ports. Claim the writer before consuming the source. |
 | send(port, value, timing?) | Await admission. Success accepts ownership, without promising execution or commit. Serialize sends per port. |
 | trySend(...) | Accepted, wouldBlock, closed or error. A rejected send consumes nothing. |
 | finish(port) | Idempotent ordered half-close after admitted packets. Future sends fail. Does not wait for output. |
@@ -328,6 +378,13 @@ A microphone callback cannot block. Use a bounded capture ring and schedule send
 - Reject requested rollback guarantees that the state owner cannot satisfy. A failed restoration invalidates the session. Reset or reopen explicitly. A cancelled run never poisons a separate session sharing weights.
 
 ## Native implementation
+
+See [entry ownership](SDK_DESIGN.md#inspection-preparation-and-ownership)
+and the [binding map](RUNTIME_ARCHITECTURE.md#language-bindings-and-binary-boundaries).
+The bridge below is a logical protocol. Swift scopes and Kotlin coroutine
+cancellation translate to the same request and owner resolution. A binding
+must not implement its own rollback or treat a language exception as proof
+that no state changed.
 
 Keep the interpreter, state ownership and driver algorithms in Rust. Extend the optional workflow surface in nxrt-capi. The distribution crate only composes features. Do not reinterpret generation-only finish reasons as universal status codes.
 

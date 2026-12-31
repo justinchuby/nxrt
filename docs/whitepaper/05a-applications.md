@@ -1,0 +1,108 @@
+# 5a · From models to applications
+
+Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-30T23:08:44-08:00`
+
+A developer ships live captions. Six months later a better recognizer comes
+along. The old model uses an encoder and a decoder. Its replacement uses a
+transducer. **Which lines of the application should have to change?**
+
+If both models satisfy the same caption contract, choosing the new package
+might be the entire change. If the replacement produces text only after the
+recording ends, the developer deserves to know that *before* opening the
+microphone. Both models can transcribe. Only one meets this application's
+deadline for useful feedback, and even that requires a fast enough device.
+
+## Three promises
+
+- **Authoring.** Describe the computation and its application interface once.
+- **Execution.** Run it wherever the requirements can be met.
+- **Application.** Let a caller use the model without learning its implementation.
+
+The last promise changes what we mean by portability. A file can load on
+every phone and still force every app to reimplement resampling, tokenization
+and the rules for turning overlapping windows into text. Moving those rules
+to a reusable driver lets the app keep the decisions it actually owns,
+such as microphone access and when a subtitle should fade.
+
+## A verb is a useful interface
+
+Consider two calls in a prospective SDK.
+
+```swift
+let speech = try await model.prepare(.transcription)
+let text = try await speech.transcribe(recording)
+```
+
+```swift
+// Only when the selected interface supports incremental delivery.
+for try await update in speech.stream(microphone.frames) {
+    subtitles.apply(update)
+}
+```
+
+What happens when a factory wants a verb we have never heard of? A vibration
+sensor feeds a model that estimates the risk of a bearing failing. Waiting
+for an SDK release to add another task to an enum would put a human approval
+queue in the path of every new application.
+
+```text
+  transcribe(audio)       run(inputs)       vendor.predictRisk(samples)
+    typed SDK             dynamic API           third-party facade
+          \                    |                    /
+            selected entry + versioned contract
+                              |
+              trusted driver and prepared resources
+                              |
+                 direct call or streaming run
+```
+
+**Every typed API should project a contract.** A caller with the required
+driver should also be able to discover and use that contract dynamically.
+A new spelling in Swift should cost no new inference algorithm in Kotlin.
+A new algorithm may require a trusted driver. A package cannot grant itself
+permission to install code.
+
+## Can we change our minds halfway through a sentence?
+
+A caption appears as “good”, becomes “good morning”, then commits. The
+next caption says “how are” when the user stops the recording. Suppose the
+engine aborts the second turn. Keep “good morning” and remove “how are”.
+If the second commit won the race, keep both. The same tap can produce
+either outcome. Only the engine knows which state it published.
+
+One run can span many turns. A microphone packet might complete no turn
+at all. A display update can combine several committed windows. A useful
+SDK preserves those distinctions even when its entire public interface
+fits in a few lines.
+
+## Let applications test the architecture
+
+Imagine the demo looks perfect because it calls a private decoder that
+outside developers cannot reach. What did we just test?
+
+> Every first-party product should exercise the same contracts available
+> to third parties.
+
+The [Mobile project](https://github.com/justinchuby/nxrt/issues/6381) gives
+this principle a concrete test. Rebuild a Playground scenario in a small
+external app using only distributed artifacts. If it needs private knowledge
+of graph names, the public contract is missing something. If it needs to
+choose a font, the SDK can leave that choice to the app.
+
+| Consumer | What it can expose |
+| --- | --- |
+| Playground | Missing task semantics or lifecycle controls in the public SDK |
+| CLI | A package that needs undocumented setup to run offline |
+| Server | Admission or batching that fails under concurrent requests |
+| Coding agent | Expensive resume, broken forks or state lost across tool calls |
+| Multimodal app | Component ordering assumptions hidden in a demo |
+| Independent provider | A plugin contract that works only with private runtime types |
+
+This brings us back to software overfitting. The first recognizer helped us
+design the interface. **The second recognizer tests whether we discovered
+the contract or merely described the first model.** Try an incompatible
+third one too. A good interface can explain why the swap would fail.
+
+[SDK design](../architecture/SDK_DESIGN.md) · [Streaming semantics](../architecture/STREAMING_WORKFLOW.md) · [Binding boundaries](../architecture/RUNTIME_ARCHITECTURE.md#language-bindings-and-binary-boundaries)
+
+[Contents](README.md) · [Next — Prepared execution](06-execution.md)
