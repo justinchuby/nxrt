@@ -1200,11 +1200,8 @@ impl ExecutionProvider for CpuExecutionProvider {
         if let Some(reason) = self.direct_revision_error(op, opset) {
             return KernelMatch::unsupported(reason);
         }
-        // Keyed on (op_type, domain, opset) via the registry — the single source
-        // of truth for "is this operator version supported". This
-        // accepts standard default-domain (`""`/`ai.onnx`) ops and any contrib
-        // ops (e.g. fused `com.microsoft` ops) the registry knows, without a
-        // hardcoded op/domain whitelist.
+        // Use the registry for both standard and private operators. Legacy
+        // source names must have been expanded before provider selection.
         let domain = if op.domain().is_empty() {
             "ai.onnx"
         } else {

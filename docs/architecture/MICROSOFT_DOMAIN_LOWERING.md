@@ -26,6 +26,8 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
    exists (such as linear algebra decompositions and matrix inversion).
 
    Ingress is required even when optional provider rewrites are disabled.
+   Visit the parent before indexed and inline control-flow bodies, including
+   branches whose only legacy operator reads a captured outer value.
    A pinned interchange export can decline a rewrite that needs a newer
    standard opset.
 

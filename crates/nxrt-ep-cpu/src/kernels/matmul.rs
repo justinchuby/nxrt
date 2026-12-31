@@ -203,13 +203,8 @@ fn constant_b_numel(node: &Node, graph: &Graph) -> Option<(u64, DataType)> {
 /// Per-node contribution to [`weight_transpose_cache_predicted_bytes`]. Mirrors
 /// exactly the kernel call sites documented there.
 fn node_weight_transpose_cache_bytes(node: &Node, graph: &Graph) -> u64 {
-    // Domain gate. `Gemm`/`MatMul` are default-domain ops; `FusedMatMulBias` is
-    // emitted by the optimizer's `MatMul + Add` fusion into the *private*
-    // domain (`optimizer.rs`, `MICROSOFT_DOMAIN`) and its kernel is registered
-    // there (`kernels/mod.rs`). A blanket `!node.is_default_domain()` bail
-    // therefore silently zeroed every fused projection -- the node this
-    // predictor most needs to account for after #1702 was the one node it
-    // could never see. Each op below states the domain it actually ships in.
+    // Include CPU-private fused projections when predicting cache demand.
+    // Counting only standard MatMul and Gemm misses weights after recovery.
     let private = node.domain() == nxrt_ir::RUNTIME_DOMAIN;
     if !node.is_default_domain() && !private {
         return 0;

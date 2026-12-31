@@ -1780,3 +1780,47 @@ fn packed_grouped_attention_preserves_sinks_and_declines_visible_scores() {
         assert_close("one token window with sink", &out[..1], &[want], 1e-6);
     }
 }
+
+#[test]
+fn legacy_ops_in_control_flow_bodies_use_the_same_ingress() {
+    let mut branch = Graph::new();
+    branch.set_opset_import("", 17);
+    branch.set_opset_import(MICROSOFT_DOMAIN, 1);
+    let x = branch.create_named_value("captured", DataType::Float32, static_shape([1]));
+    let y = branch.create_named_value("activated", DataType::Float32, static_shape([1]));
+    branch.insert_node(contrib_node(
+        "Silu",
+        vec![Some(x)],
+        vec![Some(y)],
+        HashMap::new(),
+    ));
+    branch.add_output(y);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    graph.set_opset_import(MICROSOFT_DOMAIN, 1);
+    let c = graph.create_named_value("cond", DataType::Bool, static_shape([]));
+    let x = graph.create_named_value("captured", DataType::Float32, static_shape([1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    graph.add_input(c);
+    graph.add_input(x);
+    graph.add_output(y);
+    let id = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(c)], vec![y]));
+    graph.set_subgraph(id, "then_branch", branch.clone());
+    graph.set_subgraph(id, "else_branch", branch);
+    let mut session = InferenceSession::from_graph(graph).unwrap();
+    assert_eq!(session.graph().subgraphs().len(), 2);
+    for body in session.graph().subgraphs().values() {
+        assert_eq!(count_msft(body), 0);
+    }
+    let x = Tensor::from_f32(&[1], &[1.]).unwrap();
+    for bit in [0, 1] {
+        let cond = Tensor::from_raw(DataType::Bool, vec![], &[bit]).unwrap();
+        let out = session.run(&[("cond", &cond), ("captured", &x)]).unwrap();
+        assert_close(
+            "captured activation",
+            &out,
+            &[Tensor::from_f32(&[1], &[1. / (1. + (-1f32).exp())]).unwrap()],
+            1e-6,
+        );
+    }
+}

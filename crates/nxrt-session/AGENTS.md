@@ -56,3 +56,7 @@ Apply KV storage conversions only on explicit execution copies with declared bin
 Keep rule discovery and fusion ordering outside session orchestration. Preserve
 the original graph for other providers and retain the last admitted candidate
 on decline. Never require diagnostics for placement or execution.
+
+Apply source-domain lowering before placement in the root graph and each
+control-flow body. Preserve the parent's opset constraints and lexical captures.
+Leave recognition and kernel recovery to the provider.
