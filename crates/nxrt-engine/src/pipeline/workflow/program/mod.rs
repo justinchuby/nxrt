@@ -7,9 +7,11 @@ use std::sync::Arc;
 mod execute;
 mod specialize;
 pub use specialize::Strategy;
+mod tensor_feedback;
 #[cfg(test)]
 mod tests;
 mod values;
+pub use tensor_feedback::TensorFeedback;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -33,6 +35,9 @@ use nxrt_session::state::{InvocationSession, StateSlots, StateValue};
 pub use recovery::{BranchState, Checkpoint};
 struct Graphs<'a>(&'a Names<InferenceSession>, &'a Names<Signature>);
 impl Environment for Graphs<'_> {
+    fn driver(&self, contract: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
+        tensor_feedback::support(contract, view, programs)
+    }
     fn graph(&self, key: &str, path: &str) -> Outcome<Signature> {
         if let Some(sig) = self.1.get(key) {
             return Ok(sig.clone());
@@ -228,11 +233,11 @@ impl ProgramRuntime {
         let view = view.clone();
         self.execute(&entry, Some(&view), inputs, budget, cancelled, None)
     }
-    fn execute(
+    fn execute<T: Into<Arc<Tensor>>>(
         &mut self,
         key: &str,
         view: Option<&Interface>,
-        inputs: Names<Tensor>,
+        inputs: Names<T>,
         budget: Budget,
         cancelled: &dyn Fn() -> bool,
         branch: Option<&mut BranchState>,

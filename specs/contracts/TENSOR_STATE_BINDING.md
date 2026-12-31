@@ -69,6 +69,14 @@ constraint before advertising the driver. This revision requires a legal
 separate-storage path. Hints alone never prove alias safety, graph write
 semantics or a recovery strategy.
 
+The Native Rust driver `ProgramRuntime::tensor_feedback` supports invariant
+contiguous replacements on tensor-only graphs without a batching override.
+It holds one set of committed tensor references. A fresh sequence starts
+from the initial role. A caller cannot replace a managed input during a
+sequence. Use the explicit entry to take control of individual feeds.
+Other recurrence and update constraints leave the optional driver
+unavailable. They do not prevent direct execution of a valid program.
+
 ## Lifetime and recovery
 
 An encoder result used once can remain a local value, as in

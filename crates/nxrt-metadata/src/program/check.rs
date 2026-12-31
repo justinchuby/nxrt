@@ -179,6 +179,17 @@ impl Document {
     fn check_view(&self, view: &Interface) -> ResultOf<()> {
         if view.contract.as_deref() == Some(feedback::CONTRACT) {
             feedback::Feedback::decode(view, &self.programs)?;
+            if let Some(roles) = &view.programs {
+                for role in roles.values() {
+                    if let Some(Step::Invoke(call)) = self.entry(role)?.body.first()
+                        && !matches!(self.components.get(&call.component),Some(Component::Graph{slots,..}) if slots.is_empty())
+                    {
+                        return Err(error(format!(
+                            "program {role}: bind a tensor-only graph for direct feedback"
+                        )));
+                    }
+                }
+            }
         }
         if let Some(id) = &view.contract {
             contract(id)?

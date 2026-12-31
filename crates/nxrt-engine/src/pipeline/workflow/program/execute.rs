@@ -74,14 +74,15 @@ impl<'a> Frame<'a> {
             .fill(self.allocator, &self.plan.types[r.0], x, &self.symbols)?;
         self.set(r, Arc::new(value))
     }
-    pub(super) fn run(
+    pub(super) fn run<T: Into<Arc<Tensor>>>(
         &mut self,
         program: &Program,
         view: Option<&Interface>,
-        inputs: Names<Tensor>,
+        inputs: Names<T>,
     ) -> Result<Committed> {
         self.live()?;
         for (k, t) in inputs {
+            let t = t.into();
             let key = match view.and_then(|v| v.inputs.as_ref()) {
                 Some(map) => map.get(&k).with_context(|| {
                     format!("unknown projection input {k}, supply a declared alias")
@@ -94,8 +95,7 @@ impl<'a> Frame<'a> {
                 .get(key)
                 .with_context(|| format!("unknown input {key}, supply a declared input"))?;
             self.budget.charge(t.try_as_host_bytes()?.len())?;
-            self.set(r, Arc::new(t))
-                .with_context(|| format!("inputs.{k}"))?;
+            self.set(r, t).with_context(|| format!("inputs.{k}"))?;
         }
         for (k, &r) in &self.plan.inputs {
             let supplied = self.registers[r.0].is_some();
