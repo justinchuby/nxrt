@@ -192,8 +192,7 @@ fn carry(graph: &Graph, node: &Node, before: ValueId, after: ValueId) -> bool {
     before != after
         && graph.inputs().contains(&before)
         && !graph.is_initializer(before)
-        && !graph.outputs().contains(&before)
-        && graph.uses(before) == [(node.id(), 3)]
+        && nxrt_optimizer::selection::private_use(graph, before) == Some((node.id(), 3))
         && graph.outputs().contains(&after)
         && graph.uses(after).is_empty()
 }
@@ -1156,11 +1155,8 @@ pub(crate) mod paired_q8 {
     }
 
     fn sole(g: &Graph, value: ValueId, input: u32) -> Option<&Node> {
-        let uses = g.uses(value);
-        let &[(consumer, slot)] = uses.as_slice() else {
-            return None;
-        };
-        (slot == input && !g.outputs().contains(&value)).then(|| g.node(consumer))
+        let (consumer, slot) = nxrt_optimizer::selection::private_use(g, value)?;
+        (slot == input).then(|| g.node(consumer))
     }
 
     fn nominate(

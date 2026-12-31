@@ -43,3 +43,9 @@ alongside the target architecture.
 Own graph selection legality, private edge proofs and atomic upgrades in
 `selection`. Keep schedules caller-supplied. Never register provider rules,
 score kernels, or allocate backend objects here.
+
+## Typed lowering
+
+Use `private_use` for a single slot and `private_reader` for a whole reader.
+Freeze region ports on the selected revision. Drop selections and layout
+alternatives before changing a graph and recompute them on the new revision.

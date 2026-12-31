@@ -24,8 +24,7 @@ struct Pattern {
 pub(super) fn private(g: &Graph, id: ValueId, op: &str) -> Option<NodeId> {
     let producer = g.value(id).producer()?;
     let n = g.node(producer);
-    (g.num_uses(id) == 1
-        && !g.outputs().contains(&id)
+    (nxrt_optimizer::selection::private_use(g, id).is_some()
         && g.value(id).dtype() == DataType::Float32
         && n.is_default_domain()
         && n.op_type == op

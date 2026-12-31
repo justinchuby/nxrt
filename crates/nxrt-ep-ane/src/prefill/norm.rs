@@ -37,8 +37,7 @@ fn pattern(g: &Graph, y: &nxrt_ir::ValueId) -> Option<Pattern> {
         || !norm.overload.is_empty()
         || g.effective_opset(norm)? < 23
         || norm.outputs() != [Some(*y)]
-        || g.num_uses(*y) != 1
-        || g.outputs().contains(y)
+        || nxrt_optimizer::selection::private_use(g, *y).is_none()
         || shape != g.value(*y).shape()
         || k == 0
         || g.value(*scale).shape() != [nxrt_ir::Dim::Static(k)]

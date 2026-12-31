@@ -14,6 +14,141 @@ use crate::kernel::{Kernel, WorkspacePlanning};
 use crate::provider::EpConfig;
 use crate::provider::{EpId, ExecutionProvider};
 
+/// Provider-local registrations. A returned index is stable for the lifetime
+/// of this table. Schema lookup can maintain a secondary revision index.
+pub struct KernelTable<T> {
+    entries: Vec<T>,
+}
+
+impl<T> Default for KernelTable<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> KernelTable<T> {
+    pub fn register(&mut self, entry: T) -> usize {
+        let index = self.entries.len();
+        self.entries.push(entry);
+        index
+    }
+
+    pub fn entries(&self) -> &[T] {
+        &self.entries
+    }
+
+    pub fn select(&self, accepts: impl FnMut(&T) -> bool) -> Option<KernelChoice<'_, T>> {
+        select_kernel(self.entries(), accepts)
+    }
+}
+
+/// A choice borrows the exact implementation whose admission succeeded.
+/// Keep construction fallible and outside the probe. Errors after selection
+/// must propagate instead of retrying a different numerical policy.
+#[derive(Debug)]
+pub struct KernelChoice<'a, T> {
+    pub index: usize,
+    pub implementation: &'a T,
+}
+
+/// Static tables and dynamically registered implementations share the
+/// provider's priority order. Resolve the schema revision first. Ineligible
+/// implementations do not acquire resources or publish diagnostics.
+pub fn select_kernel<T>(
+    entries: &[T],
+    mut accepts: impl FnMut(&T) -> bool,
+) -> Option<KernelChoice<'_, T>> {
+    let Ok(choice) = try_select_kernel(entries, |entry| {
+        Ok::<_, std::convert::Infallible>(accepts(entry))
+    });
+    choice
+}
+
+/// Ordered alternatives whose admission constructs the lowering itself.
+/// Only a clean decline advances. Use a Result payload for terminal errors.
+pub fn probe_kernel<T, R>(implementations: &[T], probe: impl FnMut(&T) -> Option<R>) -> Option<R> {
+    implementations.iter().find_map(probe)
+}
+
+/// A failed device query must not look like an unsupported implementation.
+pub fn try_select_kernel<T, E>(
+    entries: &[T],
+    mut accepts: impl FnMut(&T) -> std::result::Result<bool, E>,
+) -> std::result::Result<Option<KernelChoice<'_, T>>, E> {
+    for (index, implementation) in entries.iter().enumerate() {
+        if accepts(implementation)? {
+            return Ok(Some(KernelChoice {
+                index,
+                implementation,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+#[test]
+fn implementation_priority_is_local_and_declines_do_not_claim() {
+    let mut table = KernelTable::default();
+    table.register(8);
+    table.register(4);
+    assert_eq!(table.select(|&width| width <= 8).unwrap().index, 0);
+    assert_eq!(
+        *table.select(|&width| width <= 6).unwrap().implementation,
+        4
+    );
+    assert!(table.select(|&width| width <= 2).is_none());
+    assert_eq!(
+        try_select_kernel(table.entries(), |&w| if w == 8 {
+            Err("probe")
+        } else {
+            Ok(true)
+        })
+        .unwrap_err(),
+        "probe"
+    );
+}
+
+/// A family binds its registrations to one decoded operator and its own
+/// device facts. Decoding precedes the capability probes and happens once.
+pub trait KernelSpec {
+    type Op<'g>: nxrt_ir::operator::Operator<'g>;
+    type Context: ?Sized;
+    fn admits(&self, op: &Self::Op<'_>, context: &Self::Context) -> bool;
+}
+
+pub struct SelectedKernel<'k, 'g, T: KernelSpec> {
+    pub implementation: &'k T,
+    pub op: T::Op<'g>,
+}
+
+pub fn select_typed<'k, 'g, T: KernelSpec>(
+    entries: &'k [T],
+    graph: &'g nxrt_ir::Graph,
+    id: nxrt_ir::NodeId,
+    context: &T::Context,
+) -> Option<SelectedKernel<'k, 'g, T>> {
+    use nxrt_ir::operator::Operator;
+    let op = T::Op::decode(graph, graph.try_node(id)?)?;
+    let selected = select_kernel(entries, |k| k.admits(&op, context))?;
+    Some(SelectedKernel {
+        implementation: selected.implementation,
+        op,
+    })
+}
+
+impl<T: KernelSpec> KernelTable<T> {
+    pub fn resolve<'k, 'g>(
+        &'k self,
+        graph: &'g nxrt_ir::Graph,
+        id: nxrt_ir::NodeId,
+        context: &T::Context,
+    ) -> Option<SelectedKernel<'k, 'g, T>> {
+        select_typed(self.entries(), graph, id, context)
+    }
+}
+
 /// Registry key: an operator identity plus the opset version it was introduced.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct OpKey {
@@ -161,7 +296,7 @@ struct Registration {
 /// Maps `(op_type, domain, opset)` → kernel factory.
 #[derive(Default)]
 pub struct OpRegistry {
-    entries: Vec<Registration>,
+    factories: KernelTable<Registration>,
     /// Normalized domain → op type → entry indices sorted by since_version.
     /// Probing a node borrows both names without constructing an owned key.
     by_op: HashMap<String, HashMap<String, Vec<usize>>>,
@@ -177,18 +312,18 @@ impl OpRegistry {
     /// registration never exposes a shadowed older implementation.
     pub fn into_domain_revision(self, domain: &str, revision: u64) -> Self {
         let domain = norm_domain(domain);
-        let mut selected = vec![false; self.entries.len()];
+        let mut selected = vec![false; self.factories.entries().len()];
         if let Some(ops) = self.by_op.get(domain) {
             for revisions in ops.values() {
-                let end =
-                    revisions.partition_point(|&i| self.entries[i].key.since_version <= revision);
+                let end = revisions
+                    .partition_point(|&i| self.factories.entries[i].key.since_version <= revision);
                 if let Some(&i) = revisions[..end].last() {
-                    selected[i] = revision <= self.entries[i].end_version;
+                    selected[i] = revision <= self.factories.entries[i].end_version;
                 }
             }
         }
         let mut result = Self::new();
-        for (mut entry, keep) in self.entries.into_iter().zip(selected) {
+        for (mut entry, keep) in self.factories.entries.into_iter().zip(selected) {
             if entry.key.domain == domain {
                 if !keep {
                     continue;
@@ -255,17 +390,16 @@ impl OpRegistry {
             .entry(key.op_type.clone())
             .or_default();
         match revisions.binary_search_by_key(&key.since_version, |&idx| {
-            self.entries[idx].key.since_version
+            self.factories.entries[idx].key.since_version
         }) {
             Ok(pos) => {
-                let previous = &mut self.entries[revisions[pos]];
+                let previous = &mut self.factories.entries[revisions[pos]];
                 // A factory replacement cannot opt an excluded schema into the plugin ABI.
                 entry.native_only |= previous.native_only;
                 *previous = entry;
             }
             Err(pos) => {
-                revisions.insert(pos, self.entries.len());
-                self.entries.push(entry);
+                revisions.insert(pos, self.factories.register(entry));
             }
         }
     }
@@ -290,8 +424,9 @@ impl OpRegistry {
 
     fn lookup_entry(&self, op_type: &str, domain: &str, opset: u64) -> Option<&Registration> {
         let revisions = self.by_op.get(norm_domain(domain))?.get(op_type)?;
-        let end = revisions.partition_point(|&idx| self.entries[idx].key.since_version <= opset);
-        let entry = &self.entries[revisions[end.checked_sub(1)?]];
+        let end = revisions
+            .partition_point(|&idx| self.factories.entries[idx].key.since_version <= opset);
+        let entry = &self.factories.entries[revisions[end.checked_sub(1)?]];
         (opset <= entry.end_version).then_some(entry)
     }
 
@@ -308,10 +443,10 @@ impl OpRegistry {
             .and_then(|revisions| {
                 let pos = revisions
                     .binary_search_by_key(&key.since_version, |&idx| {
-                        self.entries[idx].key.since_version
+                        self.factories.entries[idx].key.since_version
                     })
                     .ok()?;
-                Some(self.entries[revisions[pos]].end_version)
+                Some(self.factories.entries[revisions[pos]].end_version)
             })
             .unwrap_or(u64::MAX)
     }
@@ -321,7 +456,7 @@ impl OpRegistry {
     pub fn earliest_since_version(&self, op_type: &str, domain: &str) -> Option<u64> {
         let domain = norm_domain(domain);
         let &first = self.by_op.get(domain)?.get(op_type)?.first()?;
-        Some(self.entries[first].key.since_version)
+        Some(self.factories.entries[first].key.since_version)
     }
 
     /// Iterate over every registered key `(op_type, domain, since_version)`.
@@ -331,12 +466,13 @@ impl OpRegistry {
     /// EP should advertise to ORT. Used to derive kernel-registry entries from
     /// the real registry rather than a hand-maintained parallel list.
     pub fn keys(&self) -> impl Iterator<Item = &OpKey> {
-        self.entries.iter().map(|entry| &entry.key)
+        self.factories.entries().iter().map(|entry| &entry.key)
     }
 
     /// Registrations eligible for the shipped ORT plugin ABI.
     pub fn plugin_keys(&self) -> impl Iterator<Item = &OpKey> {
-        self.entries
+        self.factories
+            .entries()
             .iter()
             .filter(|entry| !entry.native_only)
             .map(|entry| &entry.key)
@@ -344,12 +480,12 @@ impl OpRegistry {
 
     /// Number of registered entries.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.factories.entries().len()
     }
 
     /// Whether the registry is empty.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.factories.entries().is_empty()
     }
 }
 
@@ -441,7 +577,8 @@ mod tests {
             let domain = norm_domain(domain);
 
             let linear_lookup = registry
-                .entries
+                .factories
+                .entries()
                 .iter()
                 .filter(|entry| {
                     let key = &entry.key;

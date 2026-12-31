@@ -52,9 +52,7 @@ impl Fuse {
         let [Some(mid), Some(w)] = down.inputs() else {
             return None;
         };
-        if g.num_uses(*mid) != 1 || g.outputs().contains(mid) {
-            return None;
-        }
+        nxrt_optimizer::selection::private_use(g, *mid)?;
         let up = g.node(g.value(*mid).producer()?);
         if !packed::prefill_candidate(g, up) || up.has_runtime_artifact() {
             return None;

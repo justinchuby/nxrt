@@ -1,7 +1,7 @@
+use nxrt_ir::Graph;
 use nxrt_ir::graph_rewrite::{ClosedReplacement, OptimizationPass, PassContext, Result};
-use nxrt_ir::{Attribute, Graph};
 
-use super::rewrite::{apply_closed_replacements, drift_node};
+use super::rewrite::apply_closed_replacements;
 use crate::fused_matmul;
 
 pub(crate) struct Fuse;
@@ -15,18 +15,17 @@ impl OptimizationPass for Fuse {
         Ok(nxrt_optimizer::transpose_matmul::closed_matches(graph)?
             .into_iter()
             .map(|matched| {
-                let mut replacement = drift_node(
-                    matched.matmul,
-                    fused_matmul::OP,
-                    vec![Some(matched.left), Some(matched.right)],
-                    vec![matched.output],
-                );
+                let mut replacement = fused_matmul::TransposedProduct {
+                    left: matched.left,
+                    right: matched.right,
+                    output: matched.output,
+                    trans_b: 1,
+                }
+                .into_node();
+                replacement.set_id(matched.matmul);
                 replacement
                     .name
                     .clone_from(&graph.node(matched.matmul).name);
-                replacement
-                    .attributes
-                    .insert("transB".into(), Attribute::Int(1));
                 ClosedReplacement {
                     source_nodes: vec![matched.transpose, matched.matmul],
                     replacement,
@@ -46,7 +45,7 @@ impl OptimizationPass for Fuse {
 mod tests {
     use super::*;
     use crate::drift::DRIFT_DOMAIN;
-    use nxrt_ir::{DataType, Dim, Node, NodeId, static_shape};
+    use nxrt_ir::{Attribute, DataType, Dim, Node, NodeId, static_shape};
 
     #[test]
     fn transpose_matmul_emits_a_claimable_private_graph_operator() {

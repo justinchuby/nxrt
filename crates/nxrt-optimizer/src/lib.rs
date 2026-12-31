@@ -40,6 +40,7 @@ pub mod dequantize_packed_gather;
 pub mod expression;
 mod fusion;
 pub mod grouped_matmul;
+pub mod layout;
 pub mod linear_attention_readout;
 pub mod microsoft_lowering;
 pub mod packed_matmul;

@@ -301,270 +301,363 @@ pub(crate) fn emit_graph_with_gate(
         (builder.reshape(activation, activation_wire)?, None)
     };
     if matrix.weights != DataType::Uint8 {
-        let result = if rows == 1 && depth.is_multiple_of(8) && subgroup {
-            // Single-dispatch subgroup-parallel BF16/F16 GEMV: each 32-lane
-            // simdgroup computes four output columns (one float4 slice) while
-            // reading x once and loading 16-byte (8-element) weight vectors.
-            let slices = columns.div_ceil(4);
-            let vec8 = depth / 8;
-            let sg_per_slice = if slices >= 512 || vec8 < 64 {
-                1usize
-            } else if slices < 128 && vec8 >= 256 && builder.supports_x_workgroup(256)? {
-                8
-            } else if slices < 128 && vec8 >= 128 && builder.supports_x_workgroup(128)? {
-                4
-            } else if builder.supports_x_workgroup(64)? {
-                2
-            } else {
-                1
-            };
-            let (launch, group, source) = if sg_per_slice == 1 {
-                let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
-                    4usize
-                } else {
+        use nxrt_ep_api::registry::try_select_kernel;
+        enum Half {
+            Vector8,
+            Partial4,
+            Verify8,
+            Short4,
+            WideTile,
+            NarrowTile,
+            General,
+        }
+        // Keep the reduction and intermediate precision of each implementation.
+        // Check device limits lazily, in priority order.
+        const KERNELS: &[Half] = &[
+            Half::Vector8,
+            Half::Partial4,
+            Half::Verify8,
+            Half::Short4,
+            Half::WideTile,
+            Half::NarrowTile,
+            Half::General,
+        ];
+        let choice = try_select_kernel(KERNELS, |kind| -> Result<bool> {
+            Ok(match kind {
+                Half::Vector8 => rows == 1 && depth.is_multiple_of(8) && subgroup,
+                Half::Partial4 => rows == 1 && depth.is_multiple_of(4),
+                Half::Verify8 => {
+                    subgroup
+                        && (2..=8).contains(&rows)
+                        && depth.is_multiple_of(8)
+                        && builder.supports_x_workgroup(32)?
+                }
+                Half::Short4 => {
+                    subgroup
+                        && (2..=3).contains(&rows)
+                        && depth.is_multiple_of(4)
+                        && builder.supports_x_workgroup(32)?
+                }
+                Half::WideTile => {
+                    subgroup
+                        && rows >= 4
+                        && depth.is_multiple_of(32)
+                        && columns >= 8
+                        && builder.supports_x_workgroup(128)?
+                }
+                Half::NarrowTile => {
+                    subgroup
+                        && rows >= 4
+                        && depth.is_multiple_of(8)
+                        && columns < 8
+                        && builder.supports_x_workgroup(128)?
+                }
+                Half::General => true,
+            })
+        })?;
+        let result = match choice.expect("unconditional general kernel").implementation {
+            Half::Vector8 => {
+                // Single-dispatch subgroup-parallel BF16/F16 GEMV: each 32-lane
+                // simdgroup computes four output columns (one float4 slice) while
+                // reading x once and loading 16-byte (8-element) weight vectors.
+                let slices = columns.div_ceil(4);
+                let vec8 = depth / 8;
+                let sg_per_slice = if slices >= 512 || vec8 < 64 {
                     1usize
-                };
-                let wg_threads = (sg_per_wg * 32) as u32;
-                let groups_z = slices.div_ceil(sg_per_wg) as u32;
-                (
-                    Some([wg_threads, 1, groups_z]),
-                    Some([wg_threads, 1, 1]),
-                    metal_half_gemv_4col(matrix.weights, columns, depth, sg_per_wg),
-                )
-            } else {
-                let wg_threads = (sg_per_slice * 32) as u32;
-                (
-                    Some([wg_threads, 1, slices as u32]),
-                    Some([wg_threads, 1, 1]),
-                    metal_half_gemv_4col_split(matrix.weights, columns, depth, sg_per_slice),
-                )
-            };
-            // SAFETY: metal_half_gemv reads one activation row and indexes only
-            // validated word-aligned packed BF16/F16 weight extents.
-            unsafe {
-                builder.shader(
-                    &source,
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    launch,
-                    group,
-                )
-            }?[0]
-                .clone()
-        } else if rows == 1 && depth.is_multiple_of(4) {
-            let partials = depth.div_ceil(HALF_VALUES_PER_PARTIAL).min(MAX_PARTIALS);
-            // The native sum combines sixteen partials in increasing order.
-            // Keep those partials local for narrow, otherwise dispatch-bound projections.
-            let fused = partials == 16
-                && columns.div_ceil(4) <= 32
-                && subgroup
-                && builder.supports_x_workgroup(16)?;
-            let partial_shape = [
-                1,
-                if fused { 1 } else { partials as i32 },
-                1,
-                columns as i32,
-            ];
-            let launch = fused.then_some([16, 1, columns.div_ceil(4) as u32]);
-            let group = fused.then_some([16, 1, 1]);
-            // SAFETY: half_dot reads one row and indexes only validated packed words.
-            let partial = unsafe {
-                builder.shader(
-                    &half_dot(matrix.weights, columns, depth, partials, fused, subgroup),
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(partial_shape, Scalar::F32)?)],
-                    launch,
-                    group,
-                )
-            }?;
-            if fused || partials == 1 {
-                partial[0].clone()
-            } else {
-                builder.reduce(crate::drift::builder::Reduction::Sum, &partial[0], 1 << 1)?
-            }
-        } else if subgroup
-            && (2..=8).contains(&rows)
-            && depth.is_multiple_of(8)
-            && builder.supports_x_workgroup(32)?
-        {
-            // Small-M BF16/F16 weight-reusing GEMM (for speculative verify S=2..8):
-            // each 32-lane simdgroup owns 4 columns and reuses every 16-byte weight
-            // load across all `rows` tokens, with K-split for narrow matrices.
-            let slices = columns.div_ceil(4);
-            let vec8 = depth / 8;
-            let sg_per_slice = if slices >= 256 || vec8 < 32 {
-                1usize
-            } else if slices < 128 && vec8 >= 256 && builder.supports_x_workgroup(256)? {
-                8
-            } else if slices <= 128 && vec8 >= 128 && builder.supports_x_workgroup(128)? {
-                4
-            } else if builder.supports_x_workgroup(64)? {
-                2
-            } else {
-                1
-            };
-            let (launch, group, source) = if sg_per_slice == 1 {
-                let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
-                    4usize
-                } else {
-                    1usize
-                };
-                let wg_threads = (sg_per_wg * 32) as u32;
-                (
-                    Some([wg_threads, 1, slices.div_ceil(sg_per_wg) as u32]),
-                    Some([wg_threads, 1, 1]),
-                    metal_half_gemm_small_m(matrix.weights, rows, columns, depth, sg_per_wg, 1),
-                )
-            } else {
-                let wg_threads = (sg_per_slice * 32) as u32;
-                (
-                    Some([wg_threads, 1, slices as u32]),
-                    Some([wg_threads, 1, 1]),
-                    metal_half_gemm_small_m(matrix.weights, rows, columns, depth, 1, sg_per_slice),
-                )
-            };
-            // SAFETY: validated packed BF16/F16 weight layout and 8-aligned depth.
-            unsafe {
-                builder.shader(
-                    &source,
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    launch,
-                    group,
-                )
-            }?[0]
-                .clone()
-        } else if subgroup
-            && (2..=3).contains(&rows)
-            && depth.is_multiple_of(4)
-            && builder.supports_x_workgroup(32)?
-        {
-            // Reuse each weight vector across the short row tile while
-            // accumulating in the order of the native F32 convolution.
-            // SAFETY: every workgroup owns output slices across all input
-            // rows, and the aligned packed weight layout was validated above.
-            unsafe {
-                builder.shader(
-                    &half_short_prefill(matrix.weights, columns, depth, rows),
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    Some([32, 1, columns.div_ceil(32) as u32]),
-                    Some([32, 1, 1]),
-                )
-            }?[0]
-                .clone()
-        } else if subgroup
-            && rows >= 4
-            && depth.is_multiple_of(32)
-            && columns >= 8
-            && builder.supports_x_workgroup(128)?
-        {
-            // Both tensor paths stage the activation in the filter dtype.
-            // An FP32 input may only take this path after a matching widening cast.
-            let tensor_ops = activation_matches_weights && builder.supports_tensor_ops()?;
-            if tensor_ops
-                && let Some(x_packed) =
-                    builder.pack_half_rowmajor(&activation, matrix.weights, rows, depth)?
-            {
-                let split_k: usize = if depth >= 8192
-                    && rows <= 64
-                    && columns >= 32
-                    && columns.is_multiple_of(32)
-                    && (rows.div_ceil(64) * columns.div_ceil(32)) <= 256
-                {
-                    if depth.is_multiple_of(3072) {
-                        3
-                    } else if depth.is_multiple_of(4096) {
-                        4
-                    } else if depth.is_multiple_of(2048) {
-                        2
-                    } else {
-                        1
-                    }
+                } else if slices < 128 && vec8 >= 256 && builder.supports_x_workgroup(256)? {
+                    8
+                } else if slices < 128 && vec8 >= 128 && builder.supports_x_workgroup(128)? {
+                    4
+                } else if builder.supports_x_workgroup(64)? {
+                    2
                 } else {
                     1
                 };
-                let split_words = if split_k > 1 {
-                    split_k
-                        .checked_mul(rows)
-                        .and_then(|v| v.checked_mul(columns))
-                        .and_then(|v| i32::try_from(v).ok())
+                let (launch, group, source) = if sg_per_slice == 1 {
+                    let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
+                        4usize
+                    } else {
+                        1usize
+                    };
+                    let wg_threads = (sg_per_wg * 32) as u32;
+                    let groups_z = slices.div_ceil(sg_per_wg) as u32;
+                    (
+                        Some([wg_threads, 1, groups_z]),
+                        Some([wg_threads, 1, 1]),
+                        metal_half_gemv_4col(matrix.weights, columns, depth, sg_per_wg),
+                    )
                 } else {
-                    None
+                    let wg_threads = (sg_per_slice * 32) as u32;
+                    (
+                        Some([wg_threads, 1, slices as u32]),
+                        Some([wg_threads, 1, 1]),
+                        metal_half_gemv_4col_split(matrix.weights, columns, depth, sg_per_slice),
+                    )
                 };
-                if let Some(partial_words) = split_words {
-                    let tile_m = if rows >= 48 { 64 } else { 32 };
-                    let row_tiles = rows.div_ceil(tile_m);
-                    let col_tiles = columns.div_ceil(32);
-                    let k_chunk = depth / split_k;
-                    let mm_source = metal_half_gemm_m4_direct_splitk(
-                        matrix.weights,
-                        rows,
-                        columns,
-                        depth,
-                        tile_m,
-                        row_tiles,
-                        k_chunk,
-                    );
-                    // SAFETY: `x_packed`, `weights`, and `partial` are contiguous
-                    // flat buffers covering `[rows, depth]`, `[columns, depth]`,
-                    // and `[split_k, rows, columns]` respectively (`columns % 32 == 0`).
-                    let partial = unsafe {
-                        builder.shader(
-                            &mm_source,
-                            &[(c"x", &x_packed), (c"weights", weights)],
-                            &[(
-                                c"output",
-                                Tensor::new([1, 1, 1, partial_words], Scalar::F32)?,
-                            )],
-                            Some([128, (split_k * row_tiles) as u32, col_tiles as u32]),
-                            Some([128, 1, 1]),
-                        )
-                    }?[0]
-                        .clone();
-                    let slices = columns / 4;
-                    let red_wg = if slices >= 256 && builder.supports_x_workgroup(256)? {
-                        256usize
-                    } else {
-                        128usize
-                    };
-                    let red_source = metal_half_gemm_splitk_reduce(rows, slices, split_k, red_wg);
-                    // SAFETY: reduces `split_k` contiguous `[rows, slices]` float4
-                    // slices from `partial` into `args.output` `[1, 1, rows, columns]`.
-                    unsafe {
-                        builder.shader(
-                            &red_source,
-                            &[(c"partial", &partial)],
-                            &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                            Some([red_wg as u32, rows as u32, slices.div_ceil(red_wg) as u32]),
-                            Some([red_wg as u32, 1, 1]),
-                        )
-                    }?[0]
-                        .clone()
+                // SAFETY: metal_half_gemv reads one activation row and indexes only
+                // validated word-aligned packed BF16/F16 weight extents.
+                unsafe {
+                    builder.shader(
+                        &source,
+                        &[(c"x", &activation), (c"weights", weights)],
+                        &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                        launch,
+                        group,
+                    )
+                }?[0]
+                    .clone()
+            }
+            Half::Partial4 => {
+                let partials = depth.div_ceil(HALF_VALUES_PER_PARTIAL).min(MAX_PARTIALS);
+                // The native sum combines sixteen partials in increasing order.
+                // Keep those partials local for narrow, otherwise dispatch-bound projections.
+                let fused = partials == 16
+                    && columns.div_ceil(4) <= 32
+                    && subgroup
+                    && builder.supports_x_workgroup(16)?;
+                let partial_shape = [
+                    1,
+                    if fused { 1 } else { partials as i32 },
+                    1,
+                    columns as i32,
+                ];
+                let launch = fused.then_some([16, 1, columns.div_ceil(4) as u32]);
+                let group = fused.then_some([16, 1, 1]);
+                // SAFETY: half_dot reads one row and indexes only validated packed words.
+                let partial = unsafe {
+                    builder.shader(
+                        &half_dot(matrix.weights, columns, depth, partials, fused, subgroup),
+                        &[(c"x", &activation), (c"weights", weights)],
+                        &[(c"output", Tensor::new(partial_shape, Scalar::F32)?)],
+                        launch,
+                        group,
+                    )
+                }?;
+                if fused || partials == 1 {
+                    partial[0].clone()
                 } else {
-                    let (tile_m, tile_n) = if rows >= 128 && columns >= 64 {
-                        (64usize, 64usize)
-                    } else if rows >= 48 && columns >= 32 {
-                        (64usize, 32usize)
+                    builder.reduce(crate::drift::builder::Reduction::Sum, &partial[0], 1 << 1)?
+                }
+            }
+            Half::Verify8 => {
+                // Small-M BF16/F16 weight-reusing GEMM (for speculative verify S=2..8):
+                // each 32-lane simdgroup owns 4 columns and reuses every 16-byte weight
+                // load across all `rows` tokens, with K-split for narrow matrices.
+                let slices = columns.div_ceil(4);
+                let vec8 = depth / 8;
+                let sg_per_slice = if slices >= 256 || vec8 < 32 {
+                    1usize
+                } else if slices < 128 && vec8 >= 256 && builder.supports_x_workgroup(256)? {
+                    8
+                } else if slices <= 128 && vec8 >= 128 && builder.supports_x_workgroup(128)? {
+                    4
+                } else if builder.supports_x_workgroup(64)? {
+                    2
+                } else {
+                    1
+                };
+                let (launch, group, source) = if sg_per_slice == 1 {
+                    let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
+                        4usize
                     } else {
-                        (32usize, 32usize)
+                        1usize
                     };
-                    let row_tiles = rows.div_ceil(tile_m) as u32;
-                    let col_tiles = columns.div_ceil(tile_n) as u32;
-                    let source = metal_half_gemm_m4_direct(
-                        matrix.weights,
-                        rows,
-                        columns,
-                        depth,
-                        tile_m,
-                        tile_n,
-                    );
-                    // SAFETY: `x_packed` and `weights` are contiguous row-major
-                    // BF16/FP16 buffers with bounds clamped via `dextents`.
+                    let wg_threads = (sg_per_wg * 32) as u32;
+                    (
+                        Some([wg_threads, 1, slices.div_ceil(sg_per_wg) as u32]),
+                        Some([wg_threads, 1, 1]),
+                        metal_half_gemm_small_m(matrix.weights, rows, columns, depth, sg_per_wg, 1),
+                    )
+                } else {
+                    let wg_threads = (sg_per_slice * 32) as u32;
+                    (
+                        Some([wg_threads, 1, slices as u32]),
+                        Some([wg_threads, 1, 1]),
+                        metal_half_gemm_small_m(
+                            matrix.weights,
+                            rows,
+                            columns,
+                            depth,
+                            1,
+                            sg_per_slice,
+                        ),
+                    )
+                };
+                // SAFETY: validated packed BF16/F16 weight layout and 8-aligned depth.
+                unsafe {
+                    builder.shader(
+                        &source,
+                        &[(c"x", &activation), (c"weights", weights)],
+                        &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                        launch,
+                        group,
+                    )
+                }?[0]
+                    .clone()
+            }
+            Half::Short4 => {
+                // Reuse each weight vector across the short row tile while
+                // accumulating in the order of the native F32 convolution.
+                // SAFETY: every workgroup owns output slices across all input
+                // rows, and the aligned packed weight layout was validated above.
+                unsafe {
+                    builder.shader(
+                        &half_short_prefill(matrix.weights, columns, depth, rows),
+                        &[(c"x", &activation), (c"weights", weights)],
+                        &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                        Some([32, 1, columns.div_ceil(32) as u32]),
+                        Some([32, 1, 1]),
+                    )
+                }?[0]
+                    .clone()
+            }
+            Half::WideTile => {
+                // Both tensor paths stage the activation in the filter dtype.
+                // An FP32 input may only take this path after a matching widening cast.
+                let tensor_ops = activation_matches_weights && builder.supports_tensor_ops()?;
+                if tensor_ops
+                    && let Some(x_packed) =
+                        builder.pack_half_rowmajor(&activation, matrix.weights, rows, depth)?
+                {
+                    let split_k: usize = if depth >= 8192
+                        && rows <= 64
+                        && columns >= 32
+                        && columns.is_multiple_of(32)
+                        && (rows.div_ceil(64) * columns.div_ceil(32)) <= 256
+                    {
+                        if depth.is_multiple_of(3072) {
+                            3
+                        } else if depth.is_multiple_of(4096) {
+                            4
+                        } else if depth.is_multiple_of(2048) {
+                            2
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
+                    let split_words = if split_k > 1 {
+                        split_k
+                            .checked_mul(rows)
+                            .and_then(|v| v.checked_mul(columns))
+                            .and_then(|v| i32::try_from(v).ok())
+                    } else {
+                        None
+                    };
+                    if let Some(partial_words) = split_words {
+                        let tile_m = if rows >= 48 { 64 } else { 32 };
+                        let row_tiles = rows.div_ceil(tile_m);
+                        let col_tiles = columns.div_ceil(32);
+                        let k_chunk = depth / split_k;
+                        let mm_source = metal_half_gemm_m4_direct_splitk(
+                            matrix.weights,
+                            rows,
+                            columns,
+                            depth,
+                            tile_m,
+                            row_tiles,
+                            k_chunk,
+                        );
+                        // SAFETY: `x_packed`, `weights`, and `partial` are contiguous
+                        // flat buffers covering `[rows, depth]`, `[columns, depth]`,
+                        // and `[split_k, rows, columns]` respectively (`columns % 32 == 0`).
+                        let partial = unsafe {
+                            builder.shader(
+                                &mm_source,
+                                &[(c"x", &x_packed), (c"weights", weights)],
+                                &[(
+                                    c"output",
+                                    Tensor::new([1, 1, 1, partial_words], Scalar::F32)?,
+                                )],
+                                Some([128, (split_k * row_tiles) as u32, col_tiles as u32]),
+                                Some([128, 1, 1]),
+                            )
+                        }?[0]
+                            .clone();
+                        let slices = columns / 4;
+                        let red_wg = if slices >= 256 && builder.supports_x_workgroup(256)? {
+                            256usize
+                        } else {
+                            128usize
+                        };
+                        let red_source =
+                            metal_half_gemm_splitk_reduce(rows, slices, split_k, red_wg);
+                        // SAFETY: reduces `split_k` contiguous `[rows, slices]` float4
+                        // slices from `partial` into `args.output` `[1, 1, rows, columns]`.
+                        unsafe {
+                            builder.shader(
+                                &red_source,
+                                &[(c"partial", &partial)],
+                                &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                                Some([red_wg as u32, rows as u32, slices.div_ceil(red_wg) as u32]),
+                                Some([red_wg as u32, 1, 1]),
+                            )
+                        }?[0]
+                            .clone()
+                    } else {
+                        let (tile_m, tile_n) = if rows >= 128 && columns >= 64 {
+                            (64usize, 64usize)
+                        } else if rows >= 48 && columns >= 32 {
+                            (64usize, 32usize)
+                        } else {
+                            (32usize, 32usize)
+                        };
+                        let row_tiles = rows.div_ceil(tile_m) as u32;
+                        let col_tiles = columns.div_ceil(tile_n) as u32;
+                        let source = metal_half_gemm_m4_direct(
+                            matrix.weights,
+                            rows,
+                            columns,
+                            depth,
+                            tile_m,
+                            tile_n,
+                        );
+                        // SAFETY: `x_packed` and `weights` are contiguous row-major
+                        // BF16/FP16 buffers with bounds clamped via `dextents`.
+                        unsafe {
+                            builder.shader(
+                                &source,
+                                &[(c"x", &x_packed), (c"weights", weights)],
+                                &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                                Some([128, row_tiles, col_tiles]),
+                                Some([128, 1, 1]),
+                            )
+                        }?[0]
+                            .clone()
+                    }
+                } else {
+                    let use_m4_32x32 =
+                        tensor_ops && (rows.div_ceil(64) * columns.div_ceil(64)) < 256;
+                    let (row_tiles, col_tiles, source) = if use_m4_32x32 {
+                        (
+                            rows.div_ceil(32) as u32,
+                            columns.div_ceil(32) as u32,
+                            metal_half_gemm_m4_32x32(matrix.weights, rows, columns, depth / 32),
+                        )
+                    } else if tensor_ops {
+                        (
+                            rows.div_ceil(64) as u32,
+                            columns.div_ceil(64) as u32,
+                            metal_half_gemm_m4_64x64(matrix.weights, rows, columns, depth / 32),
+                        )
+                    } else {
+                        (
+                            rows.div_ceil(64) as u32,
+                            columns.div_ceil(32) as u32,
+                            metal_half_gemm_simdgroup_64x32(
+                                matrix.weights,
+                                rows,
+                                columns,
+                                depth / 32,
+                            ),
+                        )
+                    };
+                    // SAFETY: validated packed BF16/F16 weight layout and aligned depth.
                     unsafe {
                         builder.shader(
                             &source,
-                            &[(c"x", &x_packed), (c"weights", weights)],
+                            &[(c"x", &activation), (c"weights", weights)],
                             &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
                             Some([128, row_tiles, col_tiles]),
                             Some([128, 1, 1]),
@@ -572,73 +665,38 @@ pub(crate) fn emit_graph_with_gate(
                     }?[0]
                         .clone()
                 }
-            } else {
-                let use_m4_32x32 = tensor_ops && (rows.div_ceil(64) * columns.div_ceil(64)) < 256;
-                let (row_tiles, col_tiles, source) = if use_m4_32x32 {
-                    (
-                        rows.div_ceil(32) as u32,
-                        columns.div_ceil(32) as u32,
-                        metal_half_gemm_m4_32x32(matrix.weights, rows, columns, depth / 32),
-                    )
-                } else if tensor_ops {
-                    (
-                        rows.div_ceil(64) as u32,
-                        columns.div_ceil(64) as u32,
-                        metal_half_gemm_m4_64x64(matrix.weights, rows, columns, depth / 32),
-                    )
-                } else {
-                    (
-                        rows.div_ceil(64) as u32,
-                        columns.div_ceil(32) as u32,
-                        metal_half_gemm_simdgroup_64x32(matrix.weights, rows, columns, depth / 32),
-                    )
-                };
+            }
+            Half::NarrowTile => {
+                let row_groups = rows.div_ceil(4) as u32;
+                let source = metal_half_gemm_narrow(matrix.weights, rows, columns, depth);
                 // SAFETY: validated packed BF16/F16 weight layout and aligned depth.
                 unsafe {
                     builder.shader(
                         &source,
                         &[(c"x", &activation), (c"weights", weights)],
                         &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                        Some([128, row_tiles, col_tiles]),
+                        Some([128, row_groups, 1]),
                         Some([128, 1, 1]),
                     )
                 }?[0]
                     .clone()
             }
-        } else if subgroup
-            && rows >= 4
-            && depth.is_multiple_of(8)
-            && columns < 8
-            && builder.supports_x_workgroup(128)?
-        {
-            let row_groups = rows.div_ceil(4) as u32;
-            let source = metal_half_gemm_narrow(matrix.weights, rows, columns, depth);
-            // SAFETY: validated packed BF16/F16 weight layout and aligned depth.
-            unsafe {
-                builder.shader(
-                    &source,
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    Some([128, row_groups, 1]),
-                    Some([128, 1, 1]),
-                )
-            }?[0]
-                .clone()
-        } else {
-            // SAFETY: half_transpose emits a checked [K,N] matrix from the validated packed words.
-            let rhs = unsafe {
-                builder.shader(
-                    &half_transpose(matrix.weights, depth),
-                    &[(c"weights", weights)],
-                    &[(
-                        c"output",
-                        Tensor::new([1, 1, depth as i32, columns as i32], Scalar::F32)?,
-                    )],
-                    None,
-                    None,
-                )
-            }?;
-            builder.matmul(&activation, &rhs[0])?
+            Half::General => {
+                // SAFETY: half_transpose emits a checked [K,N] matrix from the validated packed words.
+                let rhs = unsafe {
+                    builder.shader(
+                        &half_transpose(matrix.weights, depth),
+                        &[(c"weights", weights)],
+                        &[(
+                            c"output",
+                            Tensor::new([1, 1, depth as i32, columns as i32], Scalar::F32)?,
+                        )],
+                        None,
+                        None,
+                    )
+                }?;
+                builder.matmul(&activation, &rhs[0])?
+            }
         };
         return builder.reshape(&result, output_shape);
     }

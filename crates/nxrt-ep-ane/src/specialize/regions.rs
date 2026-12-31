@@ -428,7 +428,7 @@ impl Region {
                     )
                     && [scores, id]
                         .iter()
-                        .all(|&v| !g.outputs().contains(&v) && g.consumers(v).len() == 1)
+                        .all(|&v| nxrt_optimizer::selection::private_reader(g, v).is_some())
                     && let [q, k, v] = [input(mm, 0)?, input(mm, 1)?, input(n, 1)?]
                     && let [batch, heads, rows, width] = dims(g, q)?[..]
                     && let [kb, kh, kw, keys] = dims(g, k)?[..]

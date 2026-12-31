@@ -21,3 +21,9 @@ Declare private rules locally and expose them only in diagnostic builds.
 Register both weight and activation QDQ paths, including matches anchored at
 the trailing quantizer. Validate the candidate before claiming producers. Keep
 vendor compiler internals opaque.
+
+## Typed lowering
+
+Use optimizer selection for private QDQ edges. Probe packed alternatives
+through the EP API in provider order. Keep quantization and device capability
+checks local to each implementation.

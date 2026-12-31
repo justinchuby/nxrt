@@ -30,11 +30,12 @@ pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain() == "com.microsoft" && node.op_type == OP && opset == 1
 }
 
+nxrt_ir::define_operator!(pub(crate) TransposedProduct,crate::drift::DRIFT_DOMAIN,OP,1,
+    inputs [left,right], optional [], outputs [output], optional [],
+    attributes [trans_b:i64="transB"=>0]);
+
 fn is_private(node: &Node, opset: u64) -> bool {
-    opset == 1
-        && crate::drift::rewrite::is_drift_op(node, OP)
-        && node.attributes.len() == 1
-        && node.attr("transB").and_then(Attribute::as_int) == Some(1)
+    TransposedProduct::parse(node, opset).is_some_and(|op| op.trans_b == 1)
 }
 
 pub(super) fn claims_private(graph: &Graph, node: &Node) -> bool {

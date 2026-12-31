@@ -33,3 +33,9 @@ and epilogues. Test both authored and decomposed activation paths.
 
 Use optimizer Selection for multi-output contractions such as Attention with
 a log normalizer. Prove graph visibility and scheduling before replacement.
+
+## Typed lowering
+
+Share private-reader proofs with optimizer selection. Preserve protected
+values and explicit graph outputs. Register alternative packed dot products
+in priority order with a portable scalar fallback.

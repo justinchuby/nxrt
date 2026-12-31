@@ -4352,35 +4352,38 @@ impl DotKernel {
 }
 
 fn selected_dot_kernel() -> DotKernel {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if crate::isa::avx512_vnni() {
-            return DotKernel::Avx512Vnni;
-        }
-        if crate::isa::avx_vnni() {
-            return DotKernel::AvxVnni;
-        }
-        // AVX2 without any VNNI: still far faster than scalar for the int8
-        // decode dot. Covers the large pre-VNNI installed base instead of
-        // silently falling back to `Scalar`.
-        if std::arch::is_x86_feature_detected!("avx2") {
-            return DotKernel::Avx2;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return DotKernel::NeonDot;
-        }
-        // NEON/AdvSIMD is baseline on aarch64, so the SIMD int8 dot is always
-        // available — never fall back to the slow scalar path on ARM. The
-        // kernel uses the widen-`vmlal` baseline, bit-exact vs scalar.
-        DotKernel::Neon
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        DotKernel::Scalar
-    }
+    use DotKernel::*;
+    // Keep the order explicit. AVX2 without VNNI consumes natural activation
+    // rows. AArch64 always has the baseline widening NEON implementation.
+    const KERNELS: &[DotKernel] = &[
+        #[cfg(target_arch = "x86_64")]
+        Avx512Vnni,
+        #[cfg(target_arch = "x86_64")]
+        AvxVnni,
+        #[cfg(target_arch = "x86_64")]
+        Avx2,
+        #[cfg(target_arch = "aarch64")]
+        NeonDot,
+        #[cfg(target_arch = "aarch64")]
+        Neon,
+        #[cfg(not(target_arch = "aarch64"))]
+        Scalar,
+    ];
+    *nxrt_ep_api::registry::select_kernel(KERNELS, |kind| match kind {
+        #[cfg(target_arch = "x86_64")]
+        Avx512Vnni => crate::isa::avx512_vnni(),
+        #[cfg(target_arch = "x86_64")]
+        AvxVnni => crate::isa::avx_vnni(),
+        #[cfg(target_arch = "x86_64")]
+        Avx2 => std::arch::is_x86_feature_detected!("avx2"),
+        #[cfg(target_arch = "aarch64")]
+        NeonDot => std::arch::is_aarch64_feature_detected!("dotprod"),
+        #[cfg(target_arch = "aarch64")]
+        Neon => true,
+        Scalar => true,
+    })
+    .expect("the target baseline dot implementation must be registered")
+    .implementation
 }
 
 /// Symmetric int8 activation quantization, per K-block, matching ORT/MLAS's

@@ -30,3 +30,9 @@ Keep fusion diagnostics a separately discoverable, optional contract. Keep the
 base `ExecutionProvider` trait usable without it. Third-party providers can
 use their own compiler. Ordinary execution must work without optimizer
 types, a fusion registry, observers or diagnostic callbacks.
+
+## Typed lowering
+
+Keep ordered implementation probes in `registry`. Use `KernelSpec` for
+typed IR families. Decode once, in provider order probe capabilities without
+side effects, then construct the winner. Propagate construction failures.

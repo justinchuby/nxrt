@@ -75,28 +75,8 @@ fn is_parameter_overlay_base_name(name: &str) -> bool {
 /// outputs, outer values captured by subgraphs/functions, and LoRA parameter
 /// overlay `StreamingBase` outputs).
 fn collect_protected_values(graph: &Graph) -> HashSet<ValueId> {
-    let mut protected: HashSet<ValueId> = graph.outputs().iter().copied().collect();
-    for values in graph.captured_inputs_by_node().values() {
-        protected.extend(values.iter().copied());
-    }
-    let captured_names: HashSet<String> = graph
-        .subgraphs()
-        .values()
-        .flat_map(Graph::required_outer_names)
-        .chain(
-            graph
-                .model_functions
-                .values()
-                .flat_map(|func| func.body.required_outer_names()),
-        )
-        .collect();
-    for (vid, info) in graph.values().iter() {
-        if let Some(name) = info.name.as_deref()
-            && (is_parameter_overlay_base_name(name) || captured_names.contains(name))
-        {
-            protected.insert(vid);
-        }
-    }
+    let mut protected = collect_overlay_or_captured_values(graph);
+    protected.extend(graph.outputs());
     protected
 }
 

@@ -1230,7 +1230,7 @@ pub fn try_lower_qdq_matmul(
     let (act_tensor, act_is_qdq) = if let Some(pair) = qdq_map.get(act_vid)
         && !already_claimed.contains(&pair.dq_node)
     {
-        if graph.num_uses(*act_vid) == 1 && !graph.value(*act_vid).is_graph_output() {
+        if nxrt_optimizer::selection::private_use(graph, *act_vid).is_some() {
             consumed.push(pair.dq_node);
         }
         (
@@ -1271,9 +1271,7 @@ pub fn try_lower_qdq_matmul(
 
     // Check optional full-QDQ output wrapper: `MatMul -> QuantizeLinear`.
     let out_tensor = if act_is_qdq
-        && graph.num_uses(*out_vid) == 1
-        && !graph.value(*out_vid).is_graph_output()
-        && let Some(&consumer_id) = graph.consumers(*out_vid).first()
+        && let Some((consumer_id, _)) = nxrt_optimizer::selection::private_use(graph, *out_vid)
         && !already_claimed.contains(&consumer_id)
         && graph.node(consumer_id).is_default_domain()
         && graph.node(consumer_id).op_type == "QuantizeLinear"
@@ -1486,9 +1484,20 @@ pub fn try_lower_qdq_matmul(
     }
 
     // Signed INT4 retains exact LPBQ (MatMul or FullyConnected) ahead of the FP16 path.
+    enum Int4 {
+        BlockMatMul,
+        FullyConnected,
+    }
     if let Some(unit) =
-        try_bw_float_block(BwFloatBlockCodes::Int4(&final_weight_bytes)).or_else(|| {
-            fallback_fc.filter(|unit| validate_lowered_unit(runtime, graph, resolver, unit).is_ok())
+        nxrt_ep_api::registry::probe_kernel(&[Int4::BlockMatMul, Int4::FullyConnected], |kind| {
+            match kind {
+                Int4::BlockMatMul => {
+                    try_bw_float_block(BwFloatBlockCodes::Int4(&final_weight_bytes))
+                }
+                Int4::FullyConnected => fallback_fc
+                    .take()
+                    .filter(|unit| validate_lowered_unit(runtime, graph, resolver, unit).is_ok()),
+            }
         })
     {
         return Some(Ok(unit));
@@ -1630,13 +1639,13 @@ pub fn try_lower_qdq_residual_at_quantize(
         let Some(res_out) = graph.node(res_id).outputs().first().copied().flatten() else {
             return false;
         };
-        !graph.value(res_out).is_graph_output() && graph.num_uses(res_out) == 1
+        nxrt_optimizer::selection::private_use(graph, res_out).is_some()
     };
     let dq_is_private = |dq_id: NodeId| -> bool {
         let Some(dq_out) = graph.node(dq_id).outputs().first().copied().flatten() else {
             return false;
         };
-        !graph.value(dq_out).is_graph_output() && graph.num_uses(dq_out) == 1
+        nxrt_optimizer::selection::private_use(graph, dq_out).is_some()
     };
 
     if let Ok(Some(matched)) = session.match_at(&QDQ_ACTIVATION_MATMUL_PATTERN, q_node.id(), opts)
@@ -2259,8 +2268,7 @@ pub fn try_lower_qdq_split(
     let x_dims = require_static_dims(backend, graph, x_q).ok()?;
 
     let mut consumed = vec![split_node.id()];
-    if !graph.value(x_fp).is_graph_output()
-        && graph.num_uses(x_fp) == 1
+    if nxrt_optimizer::selection::private_use(graph, x_fp).is_some()
         && !already_claimed.contains(&x_dq_id)
     {
         consumed.push(x_dq_id);
@@ -2291,10 +2299,7 @@ pub fn try_lower_qdq_split(
     let num_outs = split_node.outputs().len();
     for (i, out_slot) in split_node.outputs().iter().enumerate() {
         let out_fp = (*out_slot)?;
-        if graph.value(out_fp).is_graph_output() || graph.num_uses(out_fp) != 1 {
-            return None;
-        }
-        let &q_id = graph.consumers(out_fp).first()?;
+        let (q_id, _) = nxrt_optimizer::selection::private_use(graph, out_fp)?;
         if already_claimed.contains(&q_id) {
             return None;
         }

@@ -235,8 +235,6 @@ impl Emitter<'_, '_> {
         (sg, kv, q_proj_id): (Q8SplitGate, Q8KvPair, NodeId),
     ) -> Result<()> {
         let graph = self.plan.graph;
-        #[cfg(feature = "fusion-ablation")]
-        let api = self.api;
         let input_shape = logical_shape(graph, sg.activation)?;
         let activation = bind_value(
             graph,
@@ -266,21 +264,7 @@ impl Emitter<'_, '_> {
         let out_g_shape = tensor(graph, sg.out1)?.shape();
         let out_k_shape = tensor(graph, kv.out_a)?.shape();
         let out_v_shape = tensor(graph, kv.out_b)?.shape();
-        let ([a, b], biases) = bind_packed_bias(
-            |add, result, skipped| {
-                self.plan.selection.upgrade(
-                    selection::Candidate::new(id, [add]).publish([result]),
-                    skipped,
-                    || dispatch!(DriftPackedBias, api),
-                )
-            },
-            graph,
-            &self.plan.matcher,
-            &mut self.builder,
-            &mut self.plan.skipped_views,
-            &mut self.inputs.values,
-            [kv.out_a, kv.out_b],
-        )?;
+        let ([a, b], biases) = self.packed_bias(id, [kv.out_a, kv.out_b])?;
         let (vq, vg, vk, vv) = crate::packed_matmul::emit_graph_q8_qkv_gate(
             &mut self.builder,
             graph.node(q_proj_id),

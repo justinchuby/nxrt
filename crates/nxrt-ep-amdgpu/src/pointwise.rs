@@ -98,15 +98,22 @@ fn fast_add<'a, T: PartialEq>(
     if !matches!(kind, Kind::AddF32) {
         return None;
     }
-    if left == right {
-        Some((Kind::DenseAddF32, left))
-    } else if left.len() == 1 && right.len() > 1 && left.last() == right.last() {
-        Some((Kind::AddF32LeftVector, right))
-    } else if right.len() == 1 && left.len() > 1 && left.last() == right.last() {
-        Some((Kind::AddF32RightVector, left))
-    } else {
-        None
+    enum Add {
+        Dense,
+        LeftVector,
+        RightVector,
     }
+    use Add::*;
+    nxrt_ep_api::registry::probe_kernel(&[Dense, LeftVector, RightVector], |kind| match kind {
+        Dense if left == right => Some((Kind::DenseAddF32, left)),
+        LeftVector if left.len() == 1 && right.len() > 1 && left.last() == right.last() => {
+            Some((Kind::AddF32LeftVector, right))
+        }
+        RightVector if right.len() == 1 && left.len() > 1 && left.last() == right.last() => {
+            Some((Kind::AddF32RightVector, left))
+        }
+        _ => None,
+    })
 }
 
 impl Module {
@@ -238,8 +245,9 @@ fn replay_bias_width(graph: &Graph, node: &Node, opset: u64) -> Result<usize> {
     )?;
     if x.dtype() != DataType::Float32
         || y.dtype() != DataType::Float32
-        || !(y.layout.strides.is_none()
-            || nxrt_ir::as_static_shape(y.shape()).is_some_and(|s| y.layout.is_contiguous(&s)))
+        || nxrt_optimizer::layout::LayoutAnalysis::new(graph)
+            .select(y.id(), &[nxrt_ir::LayoutConstraint::Contiguous])
+            .is_none()
     {
         return Err(invalid(
             "retained Add needs dense FP32 activation, bias and output",
@@ -448,9 +456,7 @@ impl Op {
             return Err(invalid("supply shape and layout metadata for each input"));
         }
         for (shape, layout) in shapes.iter().zip(layouts) {
-            if layout.strides.is_some()
-                && !nxrt_ir::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
-            {
+            if !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape) {
                 return Err(invalid("materialize noncontiguous inputs before binding"));
             }
         }

@@ -48,3 +48,10 @@ Resolve competing candidates in discovery. Freeze ordered typed steps before
 binding. Keep operation-specific emission beside its rule family and reserve
 late contractions through optimizer Selection. Preserve fallbacks when a
 larger proposal is disabled. Check plan parity and actual emitted dispatches.
+
+## Typed lowering
+
+Register semantic contractions in `drift/graph/emission/private.rs` or
+provide a fixed private schema. Keep operands and definitions in ONNX. On
+reopen, rederive device facts and ownership. Late upgrades must update the
+independent body. Never persist a match, storage view or source arena ID.
