@@ -1,4 +1,5 @@
 //! Optional managed workflow ABI. One worker owns a sequence and its tensors.
+pub mod preview;
 pub mod publications;
 pub mod speech;
 pub mod stream;
@@ -229,6 +230,7 @@ enum ModelState {
     Inspected(Box<InspectedModel>),
     Prepared(Box<FiniteModel>),
     Publications(Box<nxrt_engine::application::PublicationModel>),
+    Preview(Box<nxrt_engine::application::Session<nxrt_engine::application::Preview>>),
     TensorStream(Box<nxrt_engine::application::Session<nxrt_engine::application::TensorMap>>),
     Speech(Box<nxrt_engine::transcription::paired::SpeechOwner>),
     Failed,

@@ -100,6 +100,40 @@ engine rejects the turn before committing. After success the records survive
 model close. Apply revisions by output, stream, base and lineage in order.
 A finalize operation closes a stream. It is not a new tensor.
 
+## Preview a revision transaction
+
+When the `nxrt.publications` descriptor has `preview: true`, a fresh inspection
+can prepare live delivery. The [revision fixture](native/tests/revisions.json)
+emits one draft and a finalize. Both are provisional. The callback holds
+one queue slot until it returns. Return false to request cancellation.
+
+```swift
+let live = try await model.preparePreview()
+let decision = try await live.preview(["pixels": pixels], maxItems: 2, maxBytes: 16,
+                                      queueBytes: 16) { row in
+  print(row.transaction, row.operation)
+  return true
+}
+await live.close()
+```
+
+```kotlin
+val live = model.preparePreview()
+val decision = live.preview(mapOf("pixels" to pixels), maxItems = 2, maxBytes = 16,
+                            queueBytes = 16) { row ->
+    println(row.operation)
+    true
+}
+```
+
+Swift dispatches the callback to a background queue. Kotlin executes the
+call on the owning worker. Always reconcile `decision.outcome` before making
+a preview permanent. A commit can win a cancellation race. On abort restore
+the saved content of each named stream at its baseline head, sequence,
+lineage and closed flag. If no decision was available, discard the local
+preview and reopen the model. Journal limits cover the complete transaction
+even when a consumer releases every queue slot immediately.
+
 ## Classify one example
 
 [Handwriting](catalog/workflows/mnist/inference_metadata.json) and

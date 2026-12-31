@@ -17,6 +17,8 @@ typedef struct NxrtJournal NxrtJournal;
  */
 typedef struct NxrtModel NxrtModel;
 
+typedef struct NxrtPreviewLease NxrtPreviewLease;
+
 typedef struct NxrtStreamRun NxrtStreamRun;
 
 typedef struct NxrtStreamWait NxrtStreamWait;
@@ -48,6 +50,29 @@ typedef struct NxrtPublication {
   uint64_t baseline;
   struct NxrtValue *payload;
 } NxrtPublication;
+
+/*
+ Kind 0 pending, 1 committed, 2 aborted. Reason 1 execution, 2 cancellation,
+ 3 commit failure. For a failed operation retrieve the cause via nxrt_stream_outcome.
+ */
+typedef struct NxrtDecision {
+  int32_t kind;
+  int32_t reason;
+  uint64_t transaction;
+  uint64_t baseline;
+  size_t streams;
+} NxrtDecision;
+
+typedef struct NxrtBaselineCursor {
+  const uint8_t *output;
+  size_t output_len;
+  const uint8_t *stream;
+  size_t stream_len;
+  uint64_t head;
+  uint64_t sequence;
+  uint64_t lineage;
+  int32_t closed;
+} NxrtBaselineCursor;
 
 typedef struct NxrtSpeechOptions {
   uint64_t origin;
@@ -219,6 +244,61 @@ struct NxrtStatus *nxrt_run_tensor_model(struct NxrtModel *workflow,
  Release a live model once on the owner thread after all calls finish, or pass null.
  */
 void nxrt_release_workflow_model(struct NxrtModel *model);
+
+/*
+ Prepare an entry that declares provisional revisions.
+ # Safety
+ Exclusively borrow the inspection on its owner thread. Entry is null or a live UTF-8 key.
+ */
+struct NxrtStatus *nxrt_prepare_preview(struct NxrtModel *model, const char *entry);
+
+/*
+ Start with complete fixed arguments. Journal and output queue limits are independent.
+ # Safety
+ Exclusively borrow the prepared model on its owner thread. Provide counted live
+ tensor bindings with UTF-8 names and a disjoint writable output slot.
+ */
+struct NxrtStatus *nxrt_start_preview(struct NxrtModel *model,
+                                      const struct NxrtTensorInput *feeds,
+                                      size_t count,
+                                      size_t journal_items,
+                                      size_t journal_bytes,
+                                      size_t queue_items,
+                                      size_t queue_bytes,
+                                      struct NxrtStreamRun **out);
+
+/*
+ Status 0 pending, 1 revision, 2 terminal. On terminal read nxrt_preview_decision.
+ Names are borrowed from the lease. Release the payload separately with nxrt_release_value.
+ # Safety
+ Use one reader with a live run and three disjoint writable output slots.
+ */
+struct NxrtStatus *nxrt_preview_next(const struct NxrtStreamRun *run,
+                                     struct NxrtPreviewLease **lease,
+                                     struct NxrtPublication *out,
+                                     int32_t *status);
+
+/*
+ # Safety
+ Release a returned lease once after reading its borrowed names.
+ */
+void nxrt_release_preview_lease(struct NxrtPreviewLease *lease);
+
+/*
+ Read the authoritative decision even after cancelling with an outstanding lease.
+ # Safety
+ Borrow a live preview run and disjoint writable decision slot.
+ */
+struct NxrtStatus *nxrt_preview_decision(const struct NxrtStreamRun *run, struct NxrtDecision *out);
+
+/*
+ Read a zero-based rollback cursor. The run owns both names until release.
+ # Safety
+ Borrow a live preview run and independent writable cursor.
+ */
+struct NxrtStatus *nxrt_preview_cursor(const struct NxrtStreamRun *run,
+                                       size_t index,
+                                       struct NxrtBaselineCursor *out);
 
 /*
  Run one independent nxrt.publications call with positive item and logical

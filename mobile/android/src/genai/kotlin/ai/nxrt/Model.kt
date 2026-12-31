@@ -54,6 +54,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return handle
     }
 
+    fun preparePreview(entry: String? = null): PreviewModel {
+        StreamNative.preparePreview(live(), entry?.utf8("Entry"))
+        return PreviewModel(::live)
+    }
+
     fun prepareTensorStream(entry: String? = null): TensorStreamModel {
         StreamNative.prepareMap(live(), entry?.utf8("Entry"))
         return TensorStreamModel(::live)
@@ -180,6 +185,49 @@ class PublicationModel internal constructor(private val live: () -> Long) {
             }
         } finally {
             ModelNative.releaseJournal(journal)
+        }
+    }
+}
+
+data class BaselineCursor(val output: String, val stream: String, val head: ULong,
+                          val sequence: ULong, val lineage: ULong, val closed: Boolean)
+
+data class PreviewDecision(val transaction: ULong, val baseline: ULong, val outcome: Outcome) {
+    enum class Reason { EXECUTION, CANCELLATION, COMMIT }
+    sealed interface Outcome
+    object Committed : Outcome
+    data class Aborted(val reason: Reason, val cursors: List<BaselineCursor>, val diagnostic: String?) : Outcome
+}
+
+/** Call on the owning worker. Return false to cancel and always reconcile the decision. */
+class PreviewModel internal constructor(private val live: () -> Long) {
+    fun preview(inputs: Map<String, Tensor>, maxItems: Int, maxBytes: Int, queueBytes: Int,
+                queueItems: Int = 1, receive: (Publication) -> Boolean): PreviewDecision {
+        val pairs = inputs.toList()
+        val run = StreamNative.startPreview(live(), Array(pairs.size) { pairs[it].first.utf8("Input name") },
+            Array(pairs.size) { pairs[it].second }, maxItems, maxBytes, queueItems, queueBytes)
+        try {
+            val header = LongArray(9)
+            while (true) {
+                val row = StreamNative.previewNext(run, header) ?: break
+                if (!receive(Publication(header, row))) {
+                    StreamNative.cancel(run)
+                    break
+                }
+            }
+            val diagnostic = StreamNative.decision(run, header)?.decodeToString()
+            val result = if (header[0] == 1L) PreviewDecision.Committed else {
+                val fields = LongArray(4)
+                val cursors = List(header[4].toInt()) { index ->
+                    val names = StreamNative.cursor(run, index, fields)
+                    BaselineCursor(names[0].decodeToString(), names[1].decodeToString(),
+                        fields[0].toULong(), fields[1].toULong(), fields[2].toULong(), fields[3] != 0L)
+                }
+                PreviewDecision.Aborted(PreviewDecision.Reason.entries[header[1].toInt() - 1], cursors, diagnostic)
+            }
+            return PreviewDecision(header[2].toULong(), header[3].toULong(), result)
+        } finally {
+            StreamNative.close(run, false)
         }
     }
 }

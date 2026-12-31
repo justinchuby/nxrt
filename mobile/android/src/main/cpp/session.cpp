@@ -725,7 +725,9 @@ namespace {
 struct StreamRun {
     NxrtStreamRun *run = nullptr;
     NxrtStreamWait *input = nullptr, *output = nullptr;
+    NxrtPreviewLease *lease = nullptr;
     ~StreamRun() {
+        nxrt_release_preview_lease(lease);
         nxrt_release_stream_run(run);
         nxrt_release_stream_waiter(input);
         nxrt_release_stream_waiter(output);
@@ -1020,12 +1022,8 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_ModelNative_publish(
     });
 }
 
-extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_ModelNative_next(
-    JNIEnv *env, jobject, jlong ptr, jlongArray header) {
-    return guarded<jobjectArray>(env, [&]() -> jobjectArray {
+static jobjectArray copyPublication(JNIEnv *env, jlongArray header, const NxrtPublication &row) {
         Outputs payload(1);
-        NxrtPublication row{};
-        check(env, nxrt_next_publication(reinterpret_cast<NxrtJournal *>(ptr), &row));
         payload.values[0] = row.payload;
         if (row.kind == 0) return nullptr;
         const jlong fields[] = {row.kind, row.operation, row.provisional,
@@ -1044,6 +1042,97 @@ extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_ModelNative_next(
             env->SetObjectArrayElement(result, 2, tensor);
             checked(env);
         }
+        return result;
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_ModelNative_next(
+    JNIEnv *env, jobject, jlong ptr, jlongArray header) {
+    return guarded<jobjectArray>(env, [&] {
+        NxrtPublication row{};
+        check(env, nxrt_next_publication(reinterpret_cast<NxrtJournal *>(ptr), &row));
+        return copyPublication(env, header, row);
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_preparePreview(
+        JNIEnv *env, jobject, jlong ptr, jbyteArray key) {
+    guarded<int>(env, [&] {
+        const auto entry = key ? utf8(env, key) : std::string();
+        check(env, nxrt_prepare_preview(reinterpret_cast<NxrtModel *>(ptr), key ? entry.c_str() : nullptr));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startPreview(
+        JNIEnv *env, jobject, jlong ptr, jobjectArray names, jobjectArray values,
+        jint items, jint limit, jint queueItems, jint queueBytes) {
+    return guarded<jlong>(env, [&] {
+        if (items <= 0 || limit <= 0 || queueItems <= 0 || queueBytes <= 0)
+            throw std::length_error("Use positive preview queue and journal limits");
+        TensorBindings inputs(env, names, values);
+        auto holder = std::make_unique<StreamRun>();
+        check(env, nxrt_start_preview(reinterpret_cast<NxrtModel *>(ptr), inputs.feeds.data(),
+              inputs.feeds.size(), items, limit, queueItems, queueBytes, &holder->run));
+        check(env, nxrt_stream_waiter(holder->run, &holder->output));
+        return reinterpret_cast<jlong>(holder.release());
+    });
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_StreamNative_previewNext(
+        JNIEnv *env, jobject, jlong ptr, jlongArray header) {
+    return guarded<jobjectArray>(env, [&]() -> jobjectArray {
+        auto &r = *reinterpret_cast<StreamRun *>(ptr);
+        nxrt_release_preview_lease(r.lease);
+        r.lease = nullptr;
+        for (;;) {
+            NxrtPublication row{};
+            int32_t status = 0;
+            check(env, nxrt_preview_next(r.run, &r.lease, &row, &status));
+            if (status == 1) return copyPublication(env, header, row);
+            if (status == 2) return nullptr;
+            check(env, nxrt_stream_wait(r.output));
+        }
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_StreamNative_decision(
+        JNIEnv *env, jobject, jlong ptr, jlongArray header) {
+    return guarded<jbyteArray>(env, [&]() -> jbyteArray {
+        auto &r = *reinterpret_cast<StreamRun *>(ptr);
+        NxrtDecision d{};
+        for (;;) {
+            check(env, nxrt_preview_decision(r.run, &d));
+            if (d.kind) break;
+            check(env, nxrt_stream_wait(r.output));
+        }
+        const jlong fields[] = {d.kind, d.reason, static_cast<jlong>(d.transaction),
+            static_cast<jlong>(d.baseline), arraySize(d.streams)};
+        env->SetLongArrayRegion(required(header), 0, 5, fields);
+        checked(env);
+        int32_t status, hasEnd;
+        uint64_t end;
+        std::unique_ptr<NxrtStatus, decltype(&nxrt_release_status)> error(
+            nxrt_stream_outcome(r.output, &status, &hasEnd, &end), nxrt_release_status);
+        if (!error) return nullptr;
+        auto message = nxrt_get_error_message(error.get());
+        return bytes(env, message, std::strlen(message));
+    });
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_StreamNative_cursor(
+        JNIEnv *env, jobject, jlong ptr, jint index, jlongArray header) {
+    return guarded<jobjectArray>(env, [&] {
+        NxrtBaselineCursor c{};
+        check(env, nxrt_preview_cursor(reinterpret_cast<StreamRun *>(ptr)->run, index, &c));
+        const jlong fields[] = {static_cast<jlong>(c.head), static_cast<jlong>(c.sequence),
+            static_cast<jlong>(c.lineage), c.closed};
+        env->SetLongArrayRegion(required(header), 0, 4, fields);
+        checked(env);
+        auto result = required(env->NewObjectArray(2, required(env->FindClass("[B")), nullptr));
+        env->SetObjectArrayElement(result, 0, bytes(env, c.output, c.output_len));
+        checked(env);
+        env->SetObjectArrayElement(result, 1, bytes(env, c.stream, c.stream_len));
+        checked(env);
         return result;
     });
 }

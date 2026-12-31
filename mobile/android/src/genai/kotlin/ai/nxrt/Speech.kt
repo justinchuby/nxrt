@@ -163,6 +163,12 @@ private suspend fun <T : Any> kotlinx.coroutines.flow.FlowCollector<T>.stream(
 private class InputClosed : Exception()
 
 internal object StreamNative {
+    external fun preparePreview(model: Long, entry: ByteArray?)
+    external fun startPreview(model: Long, names: Array<ByteArray>, values: Array<Tensor>, items: Int, limit: Int,
+                              queueItems: Int, queueBytes: Int): Long
+    external fun previewNext(run: Long, header: LongArray): Array<Any?>?
+    external fun decision(run: Long, header: LongArray): ByteArray?
+    external fun cursor(run: Long, index: Int, header: LongArray): Array<ByteArray>
     external fun prepareMap(model: Long, entry: ByteArray?)
     external fun startMap(model: Long, input: ByteArray, output: ByteArray, items: Int, inputBytes: Int, outputBytes: Int): Long
     external fun sendTensor(run: Long, values: Array<Tensor>): Boolean

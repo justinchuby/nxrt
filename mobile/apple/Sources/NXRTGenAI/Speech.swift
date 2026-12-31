@@ -359,3 +359,108 @@ private final class StreamRun: @unchecked Sendable {
     nxrt_release_stream_waiter(producer)
   }
 }
+
+/// One stream's cursor at transaction admission.
+public struct BaselineCursor: Sendable {
+  public let output, stream: String
+  public let head, sequence, lineage: UInt64
+  public let closed: Bool
+}
+
+public struct PreviewDecision: Sendable {
+  public enum Reason: Int32, Sendable { case execution = 1, cancellation, commit }
+  public enum Outcome: Sendable {
+    case committed
+    case aborted(Reason, [BaselineCursor], diagnostic: String?)
+  }
+  public let transaction, baseline: UInt64
+  public let outcome: Outcome
+}
+
+extension Model {
+  public func preparePreview(entry: String? = nil) async throws -> PreviewModel {
+    guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
+    try await worker.perform { try check(nxrt_prepare_preview($0, entry), "Preparing live preview") }
+    return PreviewModel(model: self)
+  }
+}
+
+public struct PreviewModel: Sendable {
+  fileprivate let model: Model
+
+  /// The callback runs on a background queue. Return false to request cancellation.
+  /// Always reconcile the returned decision, including when cancellation raced a commit.
+  public func preview(_ inputs: [String: Tensor], maxItems: Int, maxBytes: Int,
+                      queueItems: Int = 1, queueBytes: Int,
+                      receive: @escaping @Sendable (Publication) -> Bool) async throws -> PreviewDecision {
+    guard min(maxItems, maxBytes, queueItems, queueBytes) > 0 else {
+      throw NXRTError("Use positive preview queue and journal limits.")
+    }
+    let session = try await model.worker.perform { model in
+      var handle: OpaquePointer?
+      try withTensors(inputs) { feeds in
+        try check(nxrt_start_preview(model, feeds, feeds.count, maxItems, maxBytes, queueItems,
+                                     queueBytes, &handle), "Starting live preview")
+      }
+      return try StreamRun(handle: handle)
+    }
+    return try await withTaskCancellationHandler {
+      try await blocking { try session.preview(receive) }
+    } onCancel: { session.cancel() }
+  }
+
+  public func close() async { await model.close() }
+}
+
+private extension StreamRun {
+  func preview(_ receive: (Publication) -> Bool) throws -> PreviewDecision {
+    defer { close() }
+    var reading = true
+    while reading {
+      var lease: OpaquePointer?, row = NxrtPublication(), status: Int32 = 0
+      try check(nxrt_preview_next(run, &lease, &row, &status), "Reading live preview")
+      defer {
+        nxrt_release_value(row.payload)
+        nxrt_release_preview_lease(lease)
+      }
+      switch status {
+      case 0: try check(nxrt_stream_wait(consumer), "Waiting for revision")
+      case 1:
+        if !receive(try Publication(row)) {
+          cancel()
+          reading = false
+        }
+      default: reading = false
+      }
+    }
+    var decision = NxrtDecision()
+    while true {
+      try check(nxrt_preview_decision(run, &decision), "Resolving preview")
+      if decision.kind != 0 { break }
+      try check(nxrt_stream_wait(consumer), "Waiting for preview decision")
+    }
+    let outcome: PreviewDecision.Outcome
+    if decision.kind == 1 {
+      outcome = .committed
+    } else {
+      guard let reason = PreviewDecision.Reason(rawValue: decision.reason) else {
+        throw NXRTError("Unknown abort reason. Check the native SDK version.")
+      }
+      let cursors = try (0..<decision.streams).map { index in
+        var c = NxrtBaselineCursor()
+        try check(nxrt_preview_cursor(run, index, &c), "Reading rollback cursor")
+        return BaselineCursor(
+          output: String(decoding: UnsafeBufferPointer(start: c.output, count: c.output_len), as: UTF8.self),
+          stream: String(decoding: UnsafeBufferPointer(start: c.stream, count: c.stream_len), as: UTF8.self),
+          head: c.head, sequence: c.sequence, lineage: c.lineage, closed: c.closed != 0)
+      }
+      var diagnostic: String?
+      var status: Int32 = 0, hasEnd: Int32 = 0, end: UInt64 = 0
+      do {
+        try check(nxrt_stream_outcome(consumer, &status, &hasEnd, &end), "Executing preview")
+      } catch { diagnostic = error.localizedDescription }
+      outcome = .aborted(reason, cursors, diagnostic: diagnostic)
+    }
+    return PreviewDecision(transaction: decision.transaction, baseline: decision.baseline, outcome: outcome)
+  }
+}
