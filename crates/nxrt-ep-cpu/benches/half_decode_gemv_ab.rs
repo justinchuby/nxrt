@@ -113,7 +113,7 @@ fn build_fused_matmul_bias(
     // The fusion lives in `com.microsoft`, not the default domain -- a plain
     // `Node::new` gets `NoEpForOp` here, which is itself a small piece of
     // evidence that nothing had ever built this kernel from a bench.
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     let mut kernel = provider
         .get_kernel(&node, &[vec![m, k], vec![k, n], vec![n]], 1)
         .expect("CPU EP must register FusedMatMulBias");

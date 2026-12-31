@@ -69,7 +69,7 @@ fn build_kernel(
     // 8 bits is one byte per weight, so the blob is the block itself.
     let shapes = vec![vec![m, k], vec![n, blocks, block_size], vec![n, blocks]];
     let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [
         ("K", Attribute::Int(k as i64)),
         ("N", Attribute::Int(n as i64)),

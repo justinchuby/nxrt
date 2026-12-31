@@ -5122,7 +5122,7 @@ mod tests {
         for (domain, revision, allowed) in [
             ("", Some(27), true),
             ("ai.onnx", Some(28), true),
-            ("com.microsoft", Some(1), true),
+            ("com.microsoft", Some(1), false),
             ("", Some(29), false),
             ("ai.onnx", Some(29), false),
             ("", None, false),
@@ -5153,14 +5153,21 @@ mod tests {
 
             let standalone =
                 super::query_plugin_capabilities(&view, &provider, &[], &[], |_, _| true).unwrap();
-            assert_eq!(standalone[0].node_ids, [id], "{domain:?} {revision:?}");
+            if domain == "com.microsoft" {
+                assert!(standalone.is_empty(), "ingress must lower contrib nodes");
+            } else {
+                assert_eq!(standalone[0].node_ids, [id], "{domain:?} {revision:?}");
+            }
             let claims = super::query_plugin_capabilities(
                 &view,
                 &provider,
                 &[],
                 super::STANDALONE_CAUSAL_CONV,
                 |_, _| {
-                    assert!(allowed, "{domain:?} {revision:?} reached plugin admission");
+                    assert!(
+                        domain == "com.microsoft" || allowed,
+                        "{domain:?} {revision:?} reached plugin admission"
+                    );
                     true
                 },
             )

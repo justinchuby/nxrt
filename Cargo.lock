@@ -2757,6 +2757,7 @@ dependencies = [
  "nxrt-operator-selection",
  "nxrt-optimizer",
  "nxrt-quantization",
+ "nxrt-session",
  "nxrt-tracer",
  "rayon",
  "regex",

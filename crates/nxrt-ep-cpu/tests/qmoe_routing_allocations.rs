@@ -59,7 +59,7 @@ fn qmoe_topk_and_softmax_storage_reuse_the_admitted_arena() {
             for k in [3, E] {
                 let mut node = Node::new(
                     NodeId(0),
-                    "QMoE",
+                    "SelectedQuantizedExperts",
                     vec![
                         Some(ValueId(0)),
                         Some(ValueId(1)),
@@ -71,7 +71,7 @@ fn qmoe_topk_and_softmax_storage_reuse_the_admitted_arena() {
                     ],
                     vec![ValueId(7)],
                 );
-                node.set_domain("com.microsoft");
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 for (name, value) in [
                     ("expert_weight_bits", Attribute::Int(8)),
                     ("block_size", Attribute::Int(16)),

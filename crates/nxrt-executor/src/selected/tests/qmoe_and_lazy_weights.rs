@@ -10,7 +10,7 @@ fn two_node_weight_delivery_fixture() -> (Graph, Arc<WeightStore>, std::path::Pa
     std::fs::write(&path, [1u8, 2, 3, 4, 5, 6, 7, 8]).unwrap();
 
     let mut graph = Graph::new();
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let first_weight = graph.create_named_value("first_weight", DataType::Uint8, static_shape([4]));
     let second_weight =
         graph.create_named_value("second_weight", DataType::Uint8, static_shape([4]));
@@ -42,7 +42,7 @@ fn two_node_weight_delivery_fixture() -> (Graph, Arc<WeightStore>, std::path::Pa
         vec![Some(first_weight)],
         vec![first_output],
     );
-    first.set_domain("com.microsoft");
+    first.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     graph.insert_node(first);
     let mut second = Node::new(
         NodeId(1),
@@ -50,7 +50,7 @@ fn two_node_weight_delivery_fixture() -> (Graph, Arc<WeightStore>, std::path::Pa
         vec![Some(second_weight), Some(first_output)],
         vec![final_output],
     );
-    second.set_domain("com.microsoft");
+    second.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     graph.insert_node(second);
     graph.add_output(final_output);
 
@@ -142,32 +142,34 @@ fn qmoe_expert_region_diagnostic_fixture() -> (Graph, Arc<WeightStore>, std::pat
 fn complete_qmoe_weight_delivery_fixture() -> (Graph, Arc<WeightStore>) {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../nxrt-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto");
-    let (graph, weights) = nxrt_loader::load_model_with_weights(
-        &fixture,
-        &nxrt_loader::OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let (mut graph, weights) =
+        nxrt_loader::load_model_with_weights(&fixture, &nxrt_loader::OnnxLoadLimits::default())
+            .unwrap();
     assert_eq!(graph.initializers().len(), 4);
     assert!(graph.initializers().values().all(|weight| {
         matches!(weight, WeightRef::External { .. })
             && weights.external_mmap_provenance(weight).is_some()
     }));
+    // This executor fixture starts after provider selection. Preserve mapped bank views.
+    let id = graph
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "QMoE")
+        .unwrap()
+        .id();
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    graph.node_mut(id).set_domain(nxrt_ir::RUNTIME_DOMAIN);
+    graph.node_mut(id).set_op_type("SelectedQuantizedExperts");
     (graph, weights)
 }
 
 #[test]
 fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_cpu() {
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../nxrt-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto");
-    let (mut graph, weights) = nxrt_loader::load_model_with_weights(
-        &fixture,
-        &nxrt_loader::OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let (mut graph, weights) = complete_qmoe_weight_delivery_fixture();
     let qmoe = graph
         .nodes()
         .values()
-        .find(|node| node.op_type == "QMoE")
+        .find(|node| node.op_type == "SelectedQuantizedExperts")
         .unwrap()
         .clone();
     let x = qmoe.inputs()[0].unwrap();
@@ -272,17 +274,11 @@ fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_
 /// execution is a separate mandatory graph_kernel_tests acceptance boundary.
 #[test]
 fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../nxrt-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto");
-    let (flat, weights) = nxrt_loader::load_model_with_weights(
-        &fixture,
-        &nxrt_loader::OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let (flat, weights) = complete_qmoe_weight_delivery_fixture();
     let original = flat
         .nodes()
         .values()
-        .find(|node| node.op_type == "QMoE")
+        .find(|node| node.op_type == "SelectedQuantizedExperts")
         .unwrap()
         .clone();
     let scales = original.inputs()[3].unwrap();
@@ -297,7 +293,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
     graph.ir_version = flat.ir_version;
     graph.set_opset_imports(flat.opset_imports().clone());
     graph.set_opset_import(String::new(), 29);
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let condition = graph.create_named_value("condition", DataType::Bool, vec![]);
     let x = graph.create_named_value("X", DataType::Float32, static_shape([4, 16]));
     let router = graph.create_named_value("router", DataType::Float32, static_shape([4, 4]));
@@ -336,7 +332,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
         body.clear_initializers();
         let qmoe = body.nodes().keys().next().unwrap();
         assert_eq!(qmoe, owner, "overlapping local NodeIds must not mix scopes");
-        body.node_mut(qmoe).set_version(None); // inherit real com.microsoft revision 1
+        body.node_mut(qmoe).set_version(None); // inherit private revision 1
         let source_y = body.node(qmoe).outputs()[0].unwrap();
         let scale_echo = body.create_named_value(
             "nested_scale_echo_value",
@@ -448,7 +444,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
             let child_exec = compiled.direct();
             assert!(Arc::ptr_eq(child_exec.weights(), &weights));
             assert_eq!(child_exec.graph.opset_imports()[""], 29);
-            assert_eq!(child_exec.graph.opset_imports()["com.microsoft"], 1);
+            assert_eq!(child_exec.graph.opset_imports()[nxrt_ir::RUNTIME_DOMAIN], 1);
             assert_eq!(
                 child_exec.graph.initializers().len(),
                 root_banks.len(),
@@ -523,7 +519,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
     assert!(
         queries
             .iter()
-            .any(|(_, op, version, _)| op == "QMoE" && *version == 1)
+            .any(|(_, op, version, _)| op == "SelectedQuantizedExperts" && *version == 1)
     );
 }
 
@@ -1306,8 +1302,7 @@ fn public_block_moe_accepts_preserved_trailing_optional_inputs() {
     for prepared in [false, true] {
         for trailing in [0, 2, 4, 5] {
             let mut graph = Graph::new();
-            graph
-                .set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+            graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
             let data = graph.create_named_value("data", DataType::Float32, static_shape([1, H]));
             let router =
                 graph.create_named_value("router", DataType::Float32, static_shape([1, 2]));
@@ -6870,8 +6865,6 @@ fn unaligned_external_qmoe_keeps_route_first_enabled_and_matches_legacy() {
     }
 
     let _restore = RestoreEnv(std::env::var_os(nxrt_ep_cpu::WEIGHT_OFFLOAD_ENV));
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../nxrt-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto");
     let input_values: Vec<f32> = (0..64).map(|index| index as f32 * 0.03125 - 1.0).collect();
     let router_values = vec![
         9.0, 0.0, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 9.0,
@@ -6881,11 +6874,7 @@ fn unaligned_external_qmoe_keeps_route_first_enabled_and_matches_legacy() {
 
     // SAFETY: guarded above; both executors compile synchronously here.
     unsafe { std::env::set_var(nxrt_ep_cpu::WEIGHT_OFFLOAD_ENV, "0") };
-    let (legacy_graph, legacy_weights) = nxrt_loader::load_model_with_weights(
-        &fixture,
-        &nxrt_loader::OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let (legacy_graph, legacy_weights) = complete_qmoe_weight_delivery_fixture();
     let mut legacy = crate::session_build::build(
         legacy_graph,
         legacy_weights,
@@ -6900,11 +6889,7 @@ fn unaligned_external_qmoe_keeps_route_first_enabled_and_matches_legacy() {
     // SAFETY: guarded above; the offload kernel captures the flag at build.
     unsafe { std::env::set_var(nxrt_ep_cpu::WEIGHT_OFFLOAD_ENV, "1") };
     let before = nxrt_ep_cpu::weight_offload_stats();
-    let (offload_graph, offload_weights) = nxrt_loader::load_model_with_weights(
-        &fixture,
-        &nxrt_loader::OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let (offload_graph, offload_weights) = complete_qmoe_weight_delivery_fixture();
     let mut offload = crate::session_build::build(
         offload_graph,
         offload_weights,

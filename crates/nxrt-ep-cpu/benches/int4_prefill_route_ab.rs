@@ -134,7 +134,7 @@ fn build_kernel(
     let blob = block_size / (8 / bits as usize);
     let shapes = vec![vec![m, k], vec![n, blocks, blob], vec![n, blocks]];
     let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [
         ("K", Attribute::Int(k as i64)),
         ("N", Attribute::Int(n as i64)),

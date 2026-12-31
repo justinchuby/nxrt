@@ -739,7 +739,7 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
     };
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 24);
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let rows = graph.create_symbol(None);
     let a = graph.create_named_value(
         "a",
@@ -773,7 +773,7 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
         vec![Some(a), Some(b), Some(scales)],
         vec![y],
     );
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [("K", 33), ("N", 3), ("bits", 2), ("block_size", 16)] {
         node.attributes
             .insert(name.into(), nxrt_ir::Attribute::Int(value));
@@ -1128,7 +1128,7 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
     };
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 24);
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let a = graph.create_named_value("a", DataType::Float32, vec![]);
     let y = graph.create_named_value("y", DataType::Float32, vec![]);
     // Unknown-rank ONNX inputs allow vector/matrix/batched-vector shapes. All
@@ -1162,7 +1162,7 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
         vec![Some(a), Some(b), Some(scales), None, Some(groups)],
         vec![y],
     );
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [("K", 33), ("N", 3), ("bits", 4), ("block_size", 16)] {
         node.attributes
             .insert(name.into(), nxrt_ir::Attribute::Int(value));
@@ -1265,7 +1265,7 @@ fn nbits_native_shape_variants_borrow_wire_weights_without_retained_packs() {
     };
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 24);
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let a = graph.create_named_value("a", DataType::Float32, vec![]);
     let y = graph.create_named_value("y", DataType::Float32, vec![]);
     // Dynamic rows compile distinct shape variants of one native wire-weight node.
@@ -1292,7 +1292,7 @@ fn nbits_native_shape_variants_borrow_wire_weights_without_retained_packs() {
         vec![Some(a), Some(b), Some(scales)],
         vec![y],
     );
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [("K", 128), ("N", 16), ("bits", 4), ("block_size", 32)] {
         node.attributes
             .insert(name.into(), nxrt_ir::Attribute::Int(value));
@@ -1407,7 +1407,7 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
     };
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 24);
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let rows = graph.create_symbol(None);
     let a = graph.create_named_value(
         "a",
@@ -1446,7 +1446,7 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
         vec![Some(a), Some(b), Some(scales), None, Some(groups)],
         vec![y],
     );
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [("K", 33), ("N", 3), ("bits", 4), ("block_size", 16)] {
         node.attributes
             .insert(name.into(), nxrt_ir::Attribute::Int(value));
@@ -1549,8 +1549,7 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
 fn streamed_workspace_graph() -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 24);
-    graph
-        .set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let rows = graph.create_symbol(None);
     let a = graph.create_named_value(
         "a",
@@ -1699,8 +1698,7 @@ fn streamed_moe_deferred_prepare_and_live_admission_reuse_workspace_across_shape
     };
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 24);
-    graph
-        .set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let rows = graph.create_symbol(None);
     let a = graph.create_named_value(
         "a",

@@ -293,7 +293,7 @@ fn append_affine_projection(
     }
     let output = graph.create_value(DataType::Float32, vec![rows, Dim::Static(width)]);
     let mut projection = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
-    projection.domain = "com.microsoft".into();
+    projection.domain = crate::RUNTIME_DOMAIN.into();
     projection.version = Some(1);
     for (name, value) in [
         ("K", depth),
@@ -547,7 +547,7 @@ impl ExpertTensorProgram {
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
         graph.set_opset_import(String::new(), crate::TARGET_ONNX_OPSET);
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(crate::RUNTIME_DOMAIN, 1);
         let rows = graph.intern_symbol("expert_rows");
         let activation = graph.create_named_value(
             "expert_input",
@@ -861,7 +861,7 @@ impl SelectedExpertBody {
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
         graph.set_opset_import(String::new(), crate::TARGET_ONNX_OPSET);
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(crate::RUNTIME_DOMAIN, 1);
         let rows = graph.intern_symbol("expert_rows");
         let activation = graph.create_named_value(
             "expert_input",
@@ -1353,7 +1353,7 @@ mod tests {
             assert_eq!(order.len(), 1);
             let mm = program.graph().node(order[0]);
             assert_eq!(mm.op_type, "MatMulNBits");
-            assert_eq!(mm.domain, "com.microsoft");
+            assert_eq!(mm.domain, crate::RUNTIME_DOMAIN);
             assert_eq!(mm.attr("K").and_then(Attribute::as_int), Some(48));
             assert_eq!(mm.attr("N").and_then(Attribute::as_int), Some(5));
             assert_eq!(mm.inputs[3].is_some(), explicit_zero);
