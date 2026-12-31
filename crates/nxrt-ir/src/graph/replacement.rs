@@ -8,6 +8,8 @@ impl Graph {
     /// returned error the original nodes, edges, bodies and arena allocation
     /// order remain intact. The optional import is published only on success.
     /// Empty batches have no effect. The caller proves operator semantics.
+    /// Each replacement reuses the final member's node slot. Port closure
+    /// and orphan collection are independent of the supplied member order.
     pub fn try_replace_node_groups(
         &mut self,
         groups: Vec<(Vec<NodeId>, Node)>,
@@ -135,8 +137,20 @@ impl Graph {
             if CHECK {
                 starts.push(nodes.len());
             }
+            // A provider may keep a consumer's slot for a placement plan.
+            // Detach the whole group before collecting intermediate values,
+            // even when a producer is removed before its final reader.
+            if CHECK {
+                for &id in &ids {
+                    self.disconnect_edges(id);
+                }
+            }
             for id in ids {
-                self.disconnect_edges(id);
+                // The unchecked API promises exact sequential removal,
+                // including values still read at each individual removal.
+                if !CHECK {
+                    self.disconnect_edges(id);
+                }
                 let node = self.nodes.remove(id).expect("preflighted group");
                 for v in node.output_values() {
                     if !ports.contains(&v) {

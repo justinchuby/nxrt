@@ -9,7 +9,32 @@ pub(super) const LINEAR: &str = "BlockQuantizedMatMulResidual";
 /// Projection arguments precede any rotation caches, residual or input
 /// scale, and optional output RMS scale.
 pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
-    if n.domain() != nxrt_ir::RUNTIME_DOMAIN {
+    if !is_boundary(n) {
+        return None;
+    }
+    // Reject attributes that plain() would erase on an unrelated variant.
+    let multi = n.op_type == norm::MULTI;
+    let normalized = !matches!(n.op_type.as_str(), OP | LINEAR);
+    if normalized != n.attr(norm::EPS).is_some()
+        || n.attr(norm::EPS).is_some_and(|a| a.as_float().is_none())
+        || n.attr(norm::POST).is_some_and(|a| a.as_float().is_none())
+        || n.attr(heads::HEADS)
+            .is_some_and(|a| n.op_type != LINEAR || !matches!(a.as_int(), Some(1..)))
+        || n.attr(context::OPSET).is_some_and(|a| {
+            a.as_int()
+                .and_then(|v| u64::try_from(v).ok())
+                .is_none_or(|v| !(23..=nxrt_ir::TARGET_ONNX_OPSET).contains(&v))
+        })
+        || n.attr(output_heads::ATTR).is_some_and(|a| {
+            !multi
+                || a.as_ints()
+                    .is_none_or(|h| h.len() != n.outputs().len() || h.iter().any(|&v| v <= 0))
+        })
+        || n.attr(rotary::ATTR).is_some_and(|a| {
+            n.attr(output_heads::ATTR).is_none()
+                || a.as_ints().is_none_or(|m| m.len() != n.outputs().len())
+        })
+    {
         return None;
     }
     let caches = rotary::cache_inputs(n);
@@ -69,12 +94,36 @@ impl<'g> nxrt_ir::operator::Operator<'g> for Boundary<'g> {
             || n.has_runtime_artifact()
             || n.version.is_some_and(|v| v != 1)
             || g.effective_opset(n) != Some(1)
+            || g.opset_import(nxrt_ir::RUNTIME_DOMAIN)
+                .is_some_and(|v| v != 1)
+            || !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, n)
+            || n.output_values().any(|v| n.inputs().contains(&Some(v)))
         {
             return None;
         }
         let count = projection_inputs(n)?;
         let suffix = n.inputs().get(count..)?;
-        let scale = |id| g.is_constant_initializer(id) && g.value(id).dtype() == DataType::Float32;
+        let input = g.try_value(n.inputs()[0]?)?.tensor_shape()?;
+        let output = g.try_value((*n.outputs().first()?)?)?.tensor_shape()?;
+        let scale = |id, width: nxrt_ir::Dim| {
+            g.is_constant_initializer(id)
+                && width.as_static().is_some_and(|k| {
+                    k != 0
+                        && g.initializer(id)
+                            .is_some_and(|w| w.dtype() == DataType::Float32 && w.dims() == [k])
+                })
+                && g.value(id).shape() == [width]
+        };
+        // Normalized residuals read the original activation as their skip.
+        // Other residuals have an explicit skip ahead of any gate or mask.
+        let skip = match n.op_type.as_str() {
+            OP | LINEAR => Some(suffix[0]?),
+            norm::OP => Some(n.inputs()[0]?),
+            _ => None,
+        };
+        if skip.is_some_and(|id| g.try_value(id).and_then(|v| v.tensor_shape()) != Some(output)) {
+            return None;
+        }
         let mask = n.attr(context::OPSET).is_some();
         for (i, id) in suffix.iter().enumerate() {
             let dtype = if mask && i + 1 == suffix.len() {
@@ -88,13 +137,13 @@ impl<'g> nxrt_ir::operator::Operator<'g> for Boundary<'g> {
         }
         if let Some(post) = n.attr(norm::POST) {
             post.as_float()?;
-            if !scale((*suffix.last()?)?) {
+            if !scale((*suffix.last()?)?, *output.last()?) {
                 return None;
             }
         }
         if !matches!(n.op_type.as_str(), OP | LINEAR) {
             n.attr(norm::EPS)?.as_float()?;
-            if !scale(suffix[rotary::cache_inputs(n)]?) {
+            if !scale(suffix[rotary::cache_inputs(n)]?, *input.last()?) {
                 return None;
             }
         }
@@ -125,6 +174,13 @@ pub(super) fn select(g: &Graph, n: &Node, p: Profile) -> bool {
     nxrt_ep_api::registry::select_typed_node(&[BoundaryKernel], g, n, &p).is_some()
 }
 
+pub(super) fn dense_inputs(g: &Graph, inputs: &[Option<nxrt_ir::ValueId>]) -> bool {
+    inputs.iter().flatten().all(|&id| {
+        g.try_value(id)
+            .is_some_and(|v| nxrt_ir::LayoutConstraint::Contiguous.accepts_value(v))
+    })
+}
+
 pub(super) struct Fuse {
     pub profile: Profile,
     pub packed: Option<PackedTarget>,
@@ -145,102 +201,83 @@ impl OptimizationPass for Fuse {
         {
             return Ok(());
         }
-        let ids: Vec<_> = g
-            .nodes()
-            .iter()
-            .filter_map(|(id, n)| {
-                (!n.has_runtime_artifact()
-                    && ((n.op_type == "BlockQuantizedSwiGLU" && candidate(g, n))
-                        || (self.profile.linear_prefill && packed::candidate(g, n))
+        // Plan the complete call, including both RMS scales, on one
+        // revision. Retain only the placement slots promised by offer_at.
+        let mut views = Vec::new();
+        nxrt_optimizer::selection::rewrite_batch(g, nxrt_ir::RUNTIME_DOMAIN, 1, |g, batch| {
+            for (id, n) in g.nodes().iter() {
+                let linear = self.profile.linear_prefill && packed::candidate(g, n);
+                if n.has_runtime_artifact()
+                    || !(linear
+                        || candidate(g, n)
                         || (self.direct_normalization
                             && self.profile.linear_prefill
-                            && multi::candidate(g, n))))
-                .then_some(id)
-            })
-            .collect();
-        for id in ids {
-            let n = g.node(id);
-            let linear = n.op_type == "BlockQuantizedMatMul";
-            if linear
-                && self
-                    .packed
-                    .as_ref()
-                    .is_some_and(|peer| peer.preserve_boundary(g, n))
-            {
-                continue;
-            }
-            let mut post = None;
-            if n.op_type != multi::OP
-                && let Some(raw) = n.outputs()[0]
-            {
-                let normalized = self
-                    .direct_normalization
-                    .then(|| norm::after(g, n, raw))
-                    .flatten();
-                let y = normalized.as_ref().map_or(raw, |(y, _)| *y);
-                if let Some((fused, consumer)) = with_residual(g, n, linear, y)
-                    && (normalized.is_none() || self.profile.can_accelerate_group(g, &fused))
+                            && multi::candidate(g, n)))
+                    || (linear
+                        && self
+                            .packed
+                            .as_ref()
+                            .is_some_and(|peer| peer.preserve_boundary(g, n)))
                 {
-                    // The post scale is appended after layout selection. Include
-                    // it now in the declared boundary so a live input cannot vanish.
-                    let mut members = vec![id, consumer];
-                    let mut inputs = fused.inputs().to_vec();
-                    if let Some((_, pattern)) = &normalized {
-                        members.push(pattern.id);
-                        inputs.push(Some(pattern.scale));
-                    }
-                    if !nxrt_optimizer::selection::can_materialize(
-                        g,
-                        members,
-                        &inputs,
-                        &fused.output_values().collect::<Vec<_>>(),
-                    ) {
-                        continue;
-                    }
-                    g.set_node_outputs(consumer, vec![]);
-                    g.remove_node(consumer);
-                    if let Some((_, pattern)) = normalized {
-                        g.remove_node(pattern.id);
-                        post = Some(pattern);
-                    }
-                    g.replace_node(id, fused);
-                    g.gc_value_if_orphan(y);
-                    if raw != y {
-                        g.gc_value_if_orphan(raw);
+                    continue;
+                }
+                let mut members = vec![id];
+                let mut replacement = None;
+                let mut post = None;
+                if n.op_type != multi::OP
+                    && let Some(raw) = n.outputs()[0]
+                {
+                    let normalized = self
+                        .direct_normalization
+                        .then(|| norm::after(g, n, raw))
+                        .flatten();
+                    let y = normalized.as_ref().map_or(raw, |(y, _)| *y);
+                    if let Some((fused, consumer)) = with_residual(g, n, linear, y)
+                        && (normalized.is_none() || self.profile.can_accelerate_group(g, &fused))
+                    {
+                        members.push(consumer);
+                        if let Some((_, pattern)) = normalized {
+                            members.push(pattern.id);
+                            post = Some(pattern);
+                        }
+                        replacement = Some(fused);
                     }
                 }
-            }
-            let n = g.node(id);
-            if self.direct_normalization
-                && let Some((normalized, producer)) = norm::fold(g, n)
-                && (n.op_type == OP || self.profile.can_accelerate_group(g, &normalized))
-                && nxrt_optimizer::selection::can_materialize(
-                    g,
-                    vec![id, producer],
-                    normalized.inputs(),
-                    &normalized.output_values().collect::<Vec<_>>(),
-                )
-            {
-                let old = n.inputs()[0];
-                g.replace_node(id, normalized);
-                g.remove_node(producer);
-                if let Some(y) = old {
-                    g.gc_value_if_orphan(y);
+                let staged = replacement.as_ref().unwrap_or(n);
+                if self.direct_normalization
+                    && let Some((normalized, producer)) = norm::fold(g, staged)
+                    && (staged.op_type == OP || self.profile.can_accelerate_group(g, &normalized))
+                {
+                    members.push(producer);
+                    replacement = Some(normalized);
+                }
+                let Some(mut fused) = replacement else {
+                    continue;
+                };
+                if let Some(pattern) = post {
+                    fused.extend_inputs([Some(pattern.scale)]);
+                    fused
+                        .attributes
+                        .insert(norm::POST.into(), Attribute::Float(pattern.epsilon));
+                }
+                if !select(g, &fused, self.profile) {
+                    continue;
+                }
+                let check_views = self.direct_normalization
+                    && matches!(fused.op_type.as_str(), LINEAR | norm::MULTI);
+                if batch.offer_at(id, members, fused)? && check_views {
+                    views.push(id);
                 }
             }
-            if self.direct_normalization && linear {
-                heads::fold(g, id, self.profile, post.is_none());
-            }
-            if g.node(id).op_type == norm::MULTI {
-                output_heads::fold(g, id);
-            }
-            if let Some(pattern) = post {
-                let mut fused = g.node(id).clone();
-                fused.extend_inputs([Some(pattern.scale)]);
-                fused
-                    .attributes
-                    .insert(norm::POST.into(), Attribute::Float(pattern.epsilon));
-                g.replace_node(id, fused);
+            Ok(())
+        })?;
+        // View transformations create new shape constants and need a fresh
+        // closure check against the committed graph, including sibling banks.
+        for id in views {
+            match g.node(id).op_type.as_str() {
+                LINEAR => heads::fold(g, id, self.profile, g.node(id).attr(norm::POST).is_none()),
+                norm::MULTI => output_heads::fold(g, id),
+                _ => {}
             }
         }
         g.validate()?;
@@ -811,17 +848,11 @@ mod tests {
             if !enabled {
                 policy = policy.without_exact([rule.clone()]);
             }
-            let provider = Arc::new(
-                MixedPrecisionProvider::from_host(
-                    Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
-                    Profile {
-                        linear_prefill: true,
-                        ..super::super::tests::profile()
-                    },
-                    false,
-                )
-                .with_ablation(policy.clone()),
-            );
+            let profile = Profile {
+                linear_prefill: true,
+                ..super::super::tests::profile()
+            };
+            let provider = super::super::replay::provider(profile, policy.clone());
             for pass in provider
                 .custom_passes()
                 .into_iter()
@@ -835,6 +866,9 @@ mod tests {
                 if enabled { (1, 0) } else { (0, 1) }
             );
             let wire = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap();
+            drop(provider);
+            drop(policy);
+            let provider = super::super::replay::reopen(profile);
             drop(g);
             let graph = nxrt_loader::load_model_ir_bytes(&wire, &Default::default()).unwrap();
             let mut session = InferenceSession::builder()

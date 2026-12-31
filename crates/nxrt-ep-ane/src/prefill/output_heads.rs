@@ -214,7 +214,9 @@ pub(super) fn fold(g: &mut Graph, id: NodeId) {
             members.push(rotary);
             inputs.extend_from_slice(&g.node(rotary).inputs()[1..]);
         }
-        if !nxrt_optimizer::selection::can_materialize(g, members, &inputs, &[p.result]) {
+        if !residual::dense_inputs(g, &inputs)
+            || !nxrt_optimizer::selection::can_materialize(g, members, &inputs, &[p.result])
+        {
             continue;
         }
         let shape = g.create_value(DataType::Int64, static_shape([4]));

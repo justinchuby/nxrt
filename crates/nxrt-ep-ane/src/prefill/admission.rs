@@ -1126,14 +1126,8 @@ mod tests {
             if !enabled {
                 policy = policy.without_exact([rule.clone()]);
             }
-            let provider = Arc::new(
-                MixedPrecisionProvider::from_host(
-                    Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
-                    pair_profile(),
-                    false,
-                )
-                .with_ablation(policy.clone()),
-            );
+            let profile = pair_profile();
+            let provider = super::super::replay::provider(profile, policy.clone());
             for pass in provider
                 .custom_passes()
                 .into_iter()
@@ -1148,6 +1142,9 @@ mod tests {
                 if enabled { (1, 0) } else { (0, 1) }
             );
             let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap();
+            drop(provider);
+            drop(policy);
+            let provider = super::super::replay::reopen(profile);
             drop(g);
             let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
             assert_eq!(graph.num_nodes(), if enabled { 1 } else { 2 });

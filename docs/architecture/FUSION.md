@@ -696,6 +696,14 @@ the same graph. A nested reader keeps its captured input live even after
 the ordinary edge moves. The sequential controls check successful removal,
 orphan collection and ports shared by replacement groups.
 
+The checked edit detaches every member of a group before collecting
+orphan values. The unchecked edit preserves the sequential behavior
+above. Run `cargo test --locked -p nxrt-optimizer --lib batch_preserves_live_ports`
+to check that an unrelated slot is refused without consuming a reservation
+and that a consumer can keep its slot while the group's two intermediate
+values disappear. ANE tests also check the original placement IDs after
+absorbing an upstream normalization.
+
 Validation tracks written arena slots directly. For valid edges it checks
 the consumer set without allocating a sorted list. Sort only a defective
 set when emitting the complete diagnostics. The regression
@@ -719,6 +727,17 @@ arm in microseconds.
 These results apply to previously validated batches. They do not measure
 passes that formerly skipped structural validation, model startup, or
 steady-state inference.
+
+The placement-slot follow-up compared checked installation against
+1e69f3fc8 in the same release process. A chain of Sigmoid and Mul pairs
+was replaced by Swish calls using every pair or a fixed interval. Three
+runs of 31 measured ABBA rounds after four warmups yielded median
+candidate/control time ratios of 1.041 for 128 nodes and 64 groups,
+1.006 for 2,048 nodes and 64 groups, 1.001 for 2,048 nodes and 1,024
+groups, and 0.974 for 8,192 nodes and 1,024 groups. The first case
+cost about 0.8 µs more at installation. Each result was validated outside
+the timed interval. The check exercises ordinary removal order, while
+the ANE and optimizer tests exercise a retained consumer slot.
 
 ### Drift TransposeMatMulFusion evidence
 
@@ -2457,22 +2476,69 @@ profitability from these fixtures.
 
 ### ANE projection selection
 
-Both private ANE entries use the optimizer boundary checks. In
-`prefill/chain.rs`, FuseActivatedProjectionPair offers the activated
-projection and FP16 consumer to the batch after profile and layout
-admission. In `prefill/residual.rs`, FusePackedProjectionBoundaries
-checks the residual and normalization steps separately because the
-following views depend on the result. The boundary includes a post
-scale before that scale is attached. The input and output head passes
-check the view chain and preserve gate and rotary operands before
-creating dimensions. Each output bank can still decline independently.
+Both ANE passes use [rewrite_batch](../../crates/nxrt-optimizer/src/selection/replacements.rs).
+`FuseActivatedProjectionPair` offers the activated projection with its
+FP16 consumer. [FusePackedProjectionBoundaries](../../crates/nxrt-ep-ane/src/prefill/residual.rs)
+offers each complete projection with its eligible input RMS, output RMS
+and residual. Selection sees both scales before committing any edit.
+A one-row Host binding and an accelerated prefill share these signatures.
+
+The estimated ANE bank budget is keyed by the original projection ID.
+`offer_at` rejects a slot outside the group and retains that projection's
+slot by placing it last in the removal order. The IR detaches all edges
+before discarding intermediate values, including those produced by an
+earlier RMS node. A reused ID conveys no permission to reuse stale analysis.
+Head layout passes check closure again on the committed graph before
+constructing view shapes. Each output bank can decline independently.
+
+[Replay tests](../../crates/nxrt-ep-ane/src/prefill/replay.rs) compare
+six revision-1 signatures after dropping the source graph, policy and
+provider. The replacement provider disables both ANE passes. Each case
+requires the registered pass to change the enabled source and skip the
+disabled one. Invalid layouts on every present port, a conflicting
+attribute, changed input extents and a wrong binding revision must fail.
+The multi-bank fixture preserves the omitted bias between opposite Q4_0
+banks. Its two outputs are checked separately.
 
 On Apple Silicon run
 `cargo test --locked -p nxrt-ep-ane --features fusion-ablation --lib prefill::`.
 The host cases cover private residuals, reload versus the disabled host
 path, bank layout and sibling-dependent rotary cache rejection. Device
 parity and performance require a separate ANE run, including the ignored
-`reloaded_pair_matches_unfused_ane` test.
+`reloaded_pair_matches_unfused_ane` test. At 1e69f3fc8 the masked context fixture
+failed before device compilation because it requested Attention-24
+directly from a current-only host. The [context compiler](../../crates/nxrt-ep-ane/src/prefill/context.rs)
+now restores the recorded revision through the shared single-node
+converter. `host_attention_replays_masked_rows_for_each_saved_revision`
+checks alternating mask rows in four heads for every opset from 23 to 29.
+The device rerun returned seven absent-engine probe errors and eight
+hardware-unavailable compilation errors. Device parity remains open.
+
+For the one-row Host path run
+
+```sh
+tq run cargo test --locked --release -p nxrt-ep-ane --features fusion-ablation --lib -- --ignored --exact prefill::replay::time_projection_boundaries --nocapture --test-threads=1
+```
+
+This compares sessions built from the two serialized graphs. Each input
+is FP32 of shape `[1,32]` with Q4_0 diagonal weights. First check all
+seven outputs at absolute tolerance 1e-6. Then interleave off/on/on/off
+batches of 256 calls, discard one warmup round and take the median of
+16 batch means per path. Timing excludes startup and includes the session
+call and output allocation. Both paths require zero ANE dispatches.
+
+Three Apple Silicon runs at 1abeba4cc produced
+the following medians of the three per-run results. Both arms use the
+same new binary. These timings measure one-row Host fusion only.
+
+| Reopened projection | Pass off, ns | Pass on, ns |
+| --- | ---: | ---: |
+| `BlockQuantizedMatMulResidual` | 1553 | 1410 |
+| `BlockQuantizedSwiGLUResidual` | 2841 | 2605 |
+| `RmsNormalizedBlockQuantizedMatMul` | 1681 | 1560 |
+| `RmsNormalizedBlockQuantizedSwiGLU` | 2969 | 2851 |
+| `RmsNormalizedBlockQuantizedSwiGLUResidual` | 3261 | 2874 |
+| `RmsNormalizedBlockQuantizedMultiMatMul` | 2645 | 2520 |
 
 ### CUDA rounded unary and reduction chains
 

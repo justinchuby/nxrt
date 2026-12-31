@@ -18,7 +18,7 @@ pub(super) fn match_input(
         return None;
     };
     let opset = g.effective_opset(n)?;
-    if opset < 23
+    if !(23..=nxrt_ir::TARGET_ONNX_OPSET).contains(&opset)
         || n.attributes
             .iter()
             .any(|(key, a)| key != "is_causal" || a.as_int() != Some(0))
@@ -84,7 +84,8 @@ impl Attention {
         let version = n
             .attr(OPSET)
             .and_then(Attribute::as_int)
-            .filter(|&v| v >= 23)
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|v| (23..=nxrt_ir::TARGET_ONNX_OPSET).contains(v))
             .ok_or_else(invalid)?;
         if k != v
             || !matches!(
@@ -105,11 +106,15 @@ impl Attention {
             vec![Some(*q), Some(*key), Some(*value), Some(*attn_mask)],
             n.output_values().collect(),
         );
-        let kernel = host.get_kernel(
-            &node,
-            &[shape.to_vec(), k.clone(), v.clone(), mask.clone()],
-            version as u64,
-        )?;
+        // The projection records the incoming Attention revision. Restore
+        // the equivalent current node before calling the native host kernel.
+        // Decline conversions that would need extra nodes or different ports.
+        let inputs = [shape.to_vec(), k.clone(), v.clone(), mask.clone()];
+        let bind = |node: &Node, revision| host.get_kernel(node, &inputs, revision);
+        let kernel = route(&node, version, host.name(), bind, |reason| {
+            Err(error(reason))
+        })
+        .unwrap_or_else(|| bind(&node, version))?;
         if kernel.uses_workspace() {
             return Err(error(
                 "attention projection requires a workspace-free host Attention kernel",
@@ -191,6 +196,62 @@ impl Attention {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_attention_replays_masked_rows_for_each_saved_revision() -> Result<()> {
+        let cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
+        let mut n = Node::new(
+            NodeId(0),
+            residual::LINEAR,
+            (0..6).map(|i| Some(ValueId(i))).collect(),
+            vec![ValueId(6)],
+        )
+        .with_domain(nxrt_ir::RUNTIME_DOMAIN);
+        n.attributes.insert(heads::HEADS.into(), Attribute::Int(4));
+        let shapes = [
+            vec![1, 2, 32],
+            vec![32, 1, 34],
+            vec![1, 2, 32],
+            vec![1, 4, 2, 8],
+            vec![1, 4, 2, 8],
+            vec![2, 2],
+        ];
+        let strides = shapes
+            .each_ref()
+            .map(|s| nxrt_ir::compute_contiguous_strides(s).unwrap());
+        let input = |i: usize, p, dtype| {
+            TensorView::new(
+                ep::DevicePtr(p),
+                dtype,
+                &shapes[i],
+                &strides[i],
+                DeviceId::cpu(),
+            )
+        };
+        let zeros = [0f32; 64];
+        let values = std::array::from_fn::<_, 64, _>(|i| i as f32);
+        let mask = [0u8, 1, 1, 0];
+        let x = input(0, zeros.as_ptr().cast(), DataType::Float32);
+        let k = input(3, zeros.as_ptr().cast(), DataType::Float32);
+        let v = input(4, values.as_ptr().cast(), DataType::Float32);
+        let m = input(5, mask.as_ptr().cast(), DataType::Bool);
+        for revision in 23..=nxrt_ir::TARGET_ONNX_OPSET {
+            n.attributes
+                .insert(OPSET.into(), Attribute::Int(revision as i64));
+            let kernel = Attention::compile(&cpu, &n, &shapes)?;
+            let mut out = [f32::NAN; 64];
+            kernel.run(&x, &[k, v, m], ep::DevicePtrMut(out.as_mut_ptr().cast()))?;
+            for (i, &value) in out.iter().enumerate() {
+                let (row, head) = (i / 32, (i / 8) % 4);
+                assert_eq!(
+                    value,
+                    values[head * 16 + (1 - row) * 8 + i % 8],
+                    "revision {revision}, index {i}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires Apple Neural Engine and IOSurface access"]

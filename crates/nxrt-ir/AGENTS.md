@@ -54,3 +54,7 @@ Do not clone unrelated graphs or initializer data for recovery.
 For explicit row-major strides, prove each stored suffix product without
 allocating a concrete shape. A leading symbol does not affect a stride.
 Keep element count, bounds and empty-tensor policy separate.
+
+For checked grouped replacement, disconnect all members before collecting orphan
+values. Preserve the final member's arena slot for the replacement and
+restore the previous allocation order if validation fails.

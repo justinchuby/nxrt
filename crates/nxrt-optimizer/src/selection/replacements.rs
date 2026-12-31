@@ -48,7 +48,31 @@ impl Replacements<'_> {
     /// Reserve every member or none. A provider can try a smaller region
     /// immediately on decline. Retain schema port order even when members
     /// occur in a different topological order.
-    pub fn offer(&mut self, mut members: Vec<NodeId>, replacement: Node) -> Result<bool> {
+    pub fn offer(&mut self, members: Vec<NodeId>, replacement: Node) -> Result<bool> {
+        self.reserve(members, replacement, None)
+    }
+
+    /// Retain an existing member's slot when external placement is keyed by
+    /// that definition. This does not preserve any analysis of the old node.
+    /// The caller must prove the placement still applies to the replacement.
+    pub fn offer_at(
+        &mut self,
+        slot: NodeId,
+        members: Vec<NodeId>,
+        replacement: Node,
+    ) -> Result<bool> {
+        if !members.contains(&slot) {
+            return Ok(false);
+        }
+        self.reserve(members, replacement, Some(slot))
+    }
+
+    fn reserve(
+        &mut self,
+        mut members: Vec<NodeId>,
+        replacement: Node,
+        slot: Option<NodeId>,
+    ) -> Result<bool> {
         let g = self.graph;
         if members.is_empty()
             || replacement.domain() != self.domain
@@ -75,6 +99,13 @@ impl Replacements<'_> {
             &mut self.skipped,
         ) {
             return Ok(false);
+        }
+        if let Some(slot) = slot {
+            let index = members
+                .iter()
+                .position(|&id| id == slot)
+                .expect("checked member");
+            members[index..].rotate_left(1);
         }
         self.groups.push((members, replacement));
         Ok(true)
@@ -113,7 +144,7 @@ impl Selection<'_> {
         if members.is_empty() || members.iter().any(|id| !self.positions.contains_key(id)) {
             return false;
         }
-        // Disconnect readers before producers to collect orphan intermediates.
+        // Use a deterministic order for validation and duplicate detection.
         members.sort_unstable_by_key(|id| std::cmp::Reverse(self.positions[id]));
         if members.windows(2).any(|ids| ids[0] == ids[1]) {
             return false;
@@ -213,7 +244,12 @@ mod tests {
             for (input, outputs) in [(a, vec![y, z]), (x, vec![y, y]), (x, vec![y, x])] {
                 assert!(!batch.offer(vec![left, right, split], pair(vec![Some(input)], outputs))?);
             }
-            assert!(offer(batch)?);
+            assert!(!batch.offer_at(right, vec![left], pair(vec![Some(a)], vec![y]))?);
+            assert!(batch.offer_at(
+                left,
+                vec![left, right, split],
+                pair(vec![Some(x)], vec![y, z])
+            )?);
             assert!(!offer(batch)?);
             Ok(())
         })
@@ -221,6 +257,8 @@ mod tests {
         assert_eq!(hits, 1);
         assert_eq!(g.num_nodes(), 1);
         assert_eq!(g.outputs(), [z, y]);
+        assert_eq!(g.value(y).producer(), Some(left));
+        assert_eq!(g.value(z).producer(), Some(left));
         assert_eq!(
             g.nodes().values().next().unwrap().outputs(),
             [Some(y), Some(z)]

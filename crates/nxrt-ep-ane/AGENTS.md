@@ -40,10 +40,18 @@ after reload. Keep program handles and device placement outside the graph.
 Test registration and round trips without hardware. Verify execution on
 an ANE separately before making numerical or performance claims.
 
-Use `selection::rewrite_batch` for the activated projection pair. Check
-residual, RMS and head-view materializations with `can_materialize`
-before allocating shapes or modifying edges. Declare post scales and
-rotary cache inputs even when their final binding is delayed.
+Use `selection::rewrite_batch` for both projection passes. For packed
+boundaries, use `offer_at` with the original projection slot, because the
+bank budget is keyed by that slot. Include pre-RMS, residual and post-RMS
+ports in the same proposal. Recheck the committed graph with
+`can_materialize` before allocating shape constants or attaching rotary
+caches. A gate precedes the trailing post scale.
 
-Check dense prefill ports with the IR layout constraint. Require concrete
-bucket geometry separately before planning a surface.
+Check dense ports at proposal and reload. Validate concrete shapes at
+binding. Extend `prefill/replay.rs` when adding a projection signature.
+Use a fresh provider with both passes disabled for replay. Keep Host
+measurements separate from actual device dispatch.
+
+Route reconstructed standard nodes through the shared single-node converter
+before calling a current-only Host kernel. Test masked Attention on Host
+independently of device availability.
