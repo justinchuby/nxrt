@@ -112,3 +112,7 @@ Check constraints in destination axis order. Leave symbols unresolved.
 Use `Replacements::offer_at` only for an existing member whose placement
 the provider proves remains valid. Preserve closure checks and rerun
 analysis after committing even when a node ID stays the same.
+
+## [Prepared execution](../../docs/architecture/FUSION.md#execution-roadmap-after-lowering)
+
+Keep direct binding proofs tied to an immutable source revision, ordered boundaries, effects and complete coverage. Reject stale IDs after mutation. Leave kernel, storage and replay policy to consumers.
