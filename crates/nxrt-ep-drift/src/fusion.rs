@@ -5,6 +5,7 @@ nxrt_optimizer::fusion_rules! {
         ParallelPacked, PackedGroupedSwiGlu, RankHistogramLookup, ChannelBias,
         LinearAttentionReadout, StreamAttention,
     ];
+    DriftNgramIndexFusion,"DriftNgramIndexFusion","private";
     DriftNgramGateFusion,"DriftNgramGateFusion","private";
     DriftStreamRmsFusion,"DriftStreamRmsFusion","private";
     DriftComputePrefix, "DriftComputePrefix", "private";

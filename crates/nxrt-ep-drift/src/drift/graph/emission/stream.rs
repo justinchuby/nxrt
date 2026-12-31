@@ -189,38 +189,39 @@ impl Emitter<'_, '_> {
         self.inputs.values.insert(op.output, y);
         Ok(())
     }
-    pub(super) fn ngram_hash(
-        &mut self,
-        spec: crate::drift::prologue_fusion::FusedNgramHash,
-    ) -> Result<()> {
-        let graph = self.plan.graph;
+    pub(super) fn ngram_hash(&mut self, op: fixed::NgramIndex, selected: bool) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let g = self.revision.graph();
         let past = bind_value(
-            graph,
+            g,
             &mut self.builder,
             &mut self.inputs.values,
-            spec.past_tokens,
+            op.past_tokens,
         )?;
-        let toks = bind_value(
-            graph,
+        let token = bind_value(g, &mut self.builder, &mut self.inputs.values, op.token_ids)?;
+        // Indices alone need one dispatch under either policy.
+        let fused = op.present_tokens.is_some() && (selected || enabled!(DriftNgramHash, api));
+        let (present, indices) = crate::drift::prologue_fusion::emit_ngram_hash(
             &mut self.builder,
-            &mut self.inputs.values,
-            spec.token_ids,
-        )?;
-        let pres_t = tensor(graph, spec.present_tokens)?;
-        let idx_t = tensor(graph, spec.indices)?;
-        let (pres_v, idx_v) = crate::drift::prologue_fusion::emit_ngram_hash(
-            &mut self.builder,
-            &spec,
+            &op,
+            fused,
             &past,
-            &toks,
-            pres_t,
-            idx_t,
+            &token,
+            tensor(g, op.past_tokens)?,
+            tensor(g, op.indices)?,
         )?;
-        self.inputs.values.insert(spec.present_tokens, pres_v);
-        self.inputs.values.insert(spec.indices, idx_v);
+        if fused {
+            committed!(DriftNgramHash, api);
+        }
+        if let Some(id) = op.present_tokens {
+            self.inputs
+                .values
+                .insert(id, present.expect("requested history"));
+        }
+        self.inputs.values.insert(op.indices, indices);
         Ok(())
     }
-
     pub(super) fn flat_norm(&mut self, op: fixed::Flat, selected: bool) -> Result<()> {
         let g = self.revision.graph();
         let geo = op

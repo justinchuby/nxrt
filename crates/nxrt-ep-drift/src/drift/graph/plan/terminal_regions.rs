@@ -5,7 +5,7 @@ pub(super) struct Candidates {
     pub(super) fused_ngram_gates: HashMap<NodeId, fixed::Ngram>,
     pub(super) fused_residual_add_rms:
         HashMap<NodeId, crate::drift::prologue_fusion::FusedResidualAddRms>,
-    pub(super) fused_ngram_hashes: HashMap<NodeId, crate::drift::prologue_fusion::FusedNgramHash>,
+    pub(super) fused_ngram_hashes: HashMap<NodeId, fixed::NgramIndex>,
     pub(super) scatter_pairs: HashMap<NodeId, (NodeId, NodeId)>,
     pub(super) tensor_scatter_pairs: HashMap<NodeId, (NodeId, NodeId)>,
     pub(super) sparse_attention_indices: HashMap<NodeId, (ValueId, usize)>,
@@ -77,19 +77,19 @@ impl Discovery<'_> {
                 &order_pos,
                 &self.layout.skipped_views,
             ) {
-                if !admit!(
-                    DriftNgramHash,
-                    api,
-                    self.layout.selection,
-                    self.layout.skipped_views,
-                    anchor,
-                    spec.skipped.iter().copied(),
-                    [spec.present_tokens, spec.indices]
+                let Some(present) = spec.op.present_tokens else {
+                    continue;
+                };
+                if !self.layout.selection.commit(
+                    selection::Candidate::new(anchor, spec.skipped)
+                        .publish([present, spec.op.indices]),
+                    &mut self.layout.skipped_views,
+                    || enabled!(DriftNgramHash, api),
                 ) {
                     continue;
                 }
 
-                self.terminal.fused_ngram_hashes.insert(anchor, spec);
+                self.terminal.fused_ngram_hashes.insert(anchor, spec.op);
             }
             if graph_timer().is_some() {
                 eprintln!(

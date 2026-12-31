@@ -113,3 +113,8 @@ For conditioned n-gram gates, distinguish raw and normalized queries by
 the optional scale operand. Keep the gated value available to subsequent
 residual readers. Check scale, divisor, floor and axis ownership before
 specialization. Verify that only fallback normalization dispatches count.
+
+Keep NgramIndex table validation shared between compact host row lookup
+and Metal dispatch. Reject overridable constants during specialization.
+Count a combined history/index kernel only when history is requested.
+Test EOS boundaries and wrapping integer arithmetic after reload.

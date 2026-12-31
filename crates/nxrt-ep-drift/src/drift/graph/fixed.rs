@@ -4,6 +4,9 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+mod ngram_index;
+pub(crate) use ngram_index::FuseIndex;
+pub(in crate::drift) use ngram_index::{NgramIndex, encoded as index_parameter};
 mod ngram;
 pub(crate) use ngram::FuseNgram;
 pub(in crate::drift) use ngram::Gate as Ngram;
@@ -57,6 +60,9 @@ fn unique_inputs(n: &Node) -> bool {
 // The source matcher verified each view and slice. Only their shape
 // parameters are represented by the serialized head mapping and range.
 pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool {
+    if call.op_type == "NgramIndex" {
+        return index_parameter(source, slot);
+    }
     if call.op_type == "ConditionedNgramGate" {
         return source.is_default_domain()
             && matches!(
@@ -84,6 +90,7 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
 }
 
 pub(super) enum Kernel {
+    Index(NgramIndex),
     Ngram(Ngram),
     Flat(Flat),
     Residual(Residual),
@@ -114,6 +121,9 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         }
         "Q8QKVGatedProjection" => {
             select_typed_node(&[qkv::JointKernel], graph, n, graph).map(|k| Kernel::Qkv(k.op))
+        }
+        "NgramIndex" => {
+            select_typed_node(&[ngram_index::Lookup], graph, n, graph).map(|k| Kernel::Index(k.op))
         }
         "ConditionedNgramGate" => {
             select_typed_node(&[ngram::Kernel], graph, n, graph).map(|k| Kernel::Ngram(k.op))

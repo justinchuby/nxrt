@@ -632,7 +632,9 @@ impl<'g> Discovery<'g> {
                 fixed::Residual::from_match(&spec).call(expose),
             );
         }
-        schedule.place(&mut self.terminal.fused_ngram_hashes, Proof::NgramHash);
+        for (id, op) in self.terminal.fused_ngram_hashes.drain() {
+            schedule.fixed(&mut signatures, id, op.call(&self.layout.selection, id));
+        }
         for (id, spec) in self.terminal.flat_norms.drain() {
             let op = fixed::Flat::from_match(self.layout.graph, &spec)
                 .ok_or_else(|| invalid("lost grouped RMS geometry"))?;

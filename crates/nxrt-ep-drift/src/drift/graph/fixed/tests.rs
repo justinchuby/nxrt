@@ -58,6 +58,9 @@ pub(in crate::drift) fn check_replay(
 ) -> anyhow::Result<Graph> {
     use crate::fusion::Rules;
     match name {
+        "NgramIndex" => check_provider(&source, Rules::DriftNgramIndexFusion, name, |ops| {
+            assert!(!ops.contains(&name))
+        })?,
         "ConditionedNgramGate" => {
             check_provider(&source, Rules::DriftNgramGateFusion, name, |ops| {
                 assert!(!ops.contains(&name))
