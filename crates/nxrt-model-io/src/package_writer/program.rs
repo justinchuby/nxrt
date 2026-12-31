@@ -9,10 +9,43 @@ use nxrt_mobius::{
     component::ComponentArtifact,
 };
 use onnx_model_package::{ModelPackage, SelectionRequest};
-use std::{fs, io::Read, path::Path};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub type Product = ModelArtifact<WeightStore, ResolvedPackage>;
 const PROPERTY: &str = "nxrt.inference_metadata";
+
+/// Write one external-weight ONNX file with the exact relocated declaration.
+/// Return those same bytes to callers publishing a sidecar.
+pub fn write_loose(product: &Product, path: &Path, mode: WeightExport) -> Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("choose a UTF-8 graph filename")?;
+    ensure!(
+        product.assets().is_empty(),
+        "a loose graph cannot carry auxiliary assets, write a package"
+    );
+    let graph = product
+        .single()
+        .context("multiple graphs require a package, select a directory or archive")?;
+    let doc = product
+        .metadata()
+        .context("supply a checked inference declaration")?
+        .declaration();
+    let json = doc.single_graph_json(product.primary_id(), name)?;
+    let mut model = Model::new(graph.component().graph()).with_weights(graph.weights());
+    model
+        .metadata
+        .metadata_props
+        .push((PROPERTY.into(), json.clone()));
+    super::write_external_graph(path, &model, mode)?;
+    Ok(json)
+}
 
 pub fn write(
     product: &Product,
@@ -144,171 +177,301 @@ pub fn open_with_assets(
     limits: Limits,
     onnx: &OnnxLoadLimits,
     assets: &[&str],
-    mut remaining: usize,
+    remaining: usize,
 ) -> Result<Product> {
-    let path = path.canonicalize()?;
-    let mut selected = None;
-    let mut declaration = None;
-    let mut loose = None;
-    let archive = if path.is_file() && nxrt_loader::archive::is_archive_path(&path) {
-        Some(std::sync::Arc::new(nxrt_loader::archive::Members::open(
-            &path,
-        )?))
-    } else {
-        None
-    };
-    let root = if archive.is_some() {
-        path.clone()
-    } else if path.is_file() {
-        loose = Some(path.clone());
-        path.parent()
-            .context("loose model needs a parent")?
-            .to_path_buf()
-    } else if path.join("manifest.json").try_exists()? {
-        let package = ModelPackage::open_bounded(&path, onnx.text_bytes.get() as u64)?;
-        let index = package.select_index(
-            package.manifest().model_component_name()?,
-            &SelectionRequest::default(),
-        )?;
-        selected = Some(index.model_path()?);
-        let file = index
-            .inference_metadata_path()?
-            .context("manifest needs an explicit inference_metadata path")?;
-        declaration = Some(file.clone());
-        file.parent()
-            .context("missing metadata directory")?
-            .to_path_buf()
-    } else {
-        path.clone()
-    };
-    let mut doc: Option<(String, CheckedDocument)> = None;
-    let mut accept = |name: String, checked: CheckedDocument| -> Result<()> {
-        if let Some((prior, existing)) = &doc {
-            compare(existing.document(), checked.document(), prior, &name)?
-        } else {
-            doc = Some((name, checked))
+    Source::read(path, limits, onnx, false)?.load(Some(primary), assets, remaining, None)
+}
+
+/// Resolve the graph by the selected manifest or loose file, or by unique
+/// identity in a flat package. A default entry is never a graph selector.
+pub fn open_unambiguous(path: &Path, limits: Limits, onnx: &OnnxLoadLimits) -> Result<Product> {
+    Source::read(path, limits, onnx, false)?.load(None, &[], 0, None)
+}
+
+/// A bounded declaration inspection. A pinned archive stays open until
+/// preparation. As for directory imports, installed files must stay immutable.
+pub struct Inspection(Source);
+
+impl Inspection {
+    /// Discover a program sidecar without opening graph or weight payloads.
+    /// Loose files with embedded properties use open_unambiguous instead.
+    pub fn discover(path: &Path, limits: Limits, onnx: &OnnxLoadLimits) -> Result<Option<Self>> {
+        if !path.is_dir() && !nxrt_loader::archive::is_archive_path(path) {
+            return Ok(None);
         }
-        Ok(())
-    };
-    for name in nxrt_metadata::METADATA_FILE_NAMES {
-        let source = root.join(name);
-        let data = if let Some(a) = &archive {
-            if !a.contains(name)? {
-                continue;
-            }
-            a.read(Path::new(name), limits.source_bytes as u64)?
+        let source = Source::read(path, limits, onnx, true)?;
+        Ok(source.doc.is_some().then_some(Self(source)))
+    }
+
+    pub fn declaration(&self) -> &CheckedDocument {
+        &self.0.doc.as_ref().expect("discovery requires a sidecar").1
+    }
+
+    /// Use the same selected files, limits and declaration. Admit physical
+    /// mappings through the caller's resource owner before opening any graph.
+    pub fn prepare(
+        self,
+        primary: Option<&str>,
+        assets: &[&str],
+        asset_bytes: usize,
+        admission: Option<Arc<dyn nxrt_loader::ExternalMappingAdmission>>,
+    ) -> Result<Product> {
+        self.0.load(primary, assets, asset_bytes, admission)
+    }
+}
+
+struct Source {
+    root: PathBuf,
+    archive: Option<Arc<nxrt_loader::archive::Members>>,
+    selected: Option<PathBuf>,
+    loose: Option<PathBuf>,
+    limits: Limits,
+    onnx: OnnxLoadLimits,
+    doc: Option<(String, CheckedDocument)>,
+}
+
+fn accept(
+    doc: &mut Option<(String, CheckedDocument)>,
+    name: String,
+    checked: CheckedDocument,
+) -> Result<()> {
+    if let Some((prior, existing)) = doc {
+        compare(existing.document(), checked.document(), prior, &name)?;
+    } else {
+        *doc = Some((name, checked));
+    }
+    Ok(())
+}
+
+impl Source {
+    fn read(path: &Path, limits: Limits, onnx: &OnnxLoadLimits, discover: bool) -> Result<Self> {
+        let path = path.canonicalize()?;
+        let mut selected = None;
+        let mut declaration = None;
+        let mut loose = None;
+        let archive = if path.is_file() && nxrt_loader::archive::is_archive_path(&path) {
+            Some(std::sync::Arc::new(nxrt_loader::archive::Members::open(
+                &path,
+            )?))
         } else {
-            if !source.try_exists()? {
-                continue;
-            }
-            let actual = source.canonicalize()?;
-            ensure!(
-                actual.starts_with(&root),
-                "sidecar {} escapes the package",
-                source.display()
-            );
-            if declaration.as_ref() == Some(&actual) {
-                declaration = None;
-            }
-            read_file(&actual, limits.source_bytes)?
+            None
         };
-        accept(
-            source.display().to_string(),
-            parse(std::str::from_utf8(&data)?, limits)?,
-        )?;
-    }
-    if let Some(file) = declaration {
-        accept(
-            file.display().to_string(),
-            parse(
-                std::str::from_utf8(&read_file(&file, limits.source_bytes)?)?,
-                limits,
-            )?,
-        )?;
-    }
-    let scope = match &archive {
-        Some(source) => PackageRoot::Members {
-            label: root.as_path().into(),
-            source: source.clone(),
-        },
-        None => PackageRoot::Directory(root.as_path().into()),
-    };
-    let mut graphs = PackageGraphs::new(scope, None);
-    let mut first = None;
-    if let Some(file) = loose {
-        let mut props = vec![];
-        let pair = graphs.source_with_properties(&file, &[], onnx, PROPERTY, &mut props)?;
-        if let Some(checked) = embedded(&props, &file, limits)? {
-            accept(file.display().to_string(), checked)?;
-        }
-        selected = Some(file);
-        first = Some(pair);
-    }
-    let (origin, checked) =
-        doc.context("supply an inference sidecar or an embedded declaration")?;
-    let Some(Component::Graph { graph, .. }) = checked.document().components.get(primary) else {
-        bail!("select a declared primary graph component, got {primary}")
-    };
-    if let Some(file) = selected {
-        ensure!(
-            root.join(graph) == file,
-            "primary component {primary} points to {graph}, expected {}",
-            file.display()
-        )
-    }
-    let mut load = |key: &str, name: &str| -> Result<_> {
-        let file = root.join(name);
-        let mut props = vec![];
-        let graph = graphs
-            .source_with_properties(&file, &[], onnx, PROPERTY, &mut props)
-            .with_context(|| format!("components.{key}: load {name}"))?;
-        if let Some(other) = embedded(&props, &file, limits)? {
-            compare(
-                checked.document(),
-                other.document(),
-                &origin,
-                &format!("{}:{PROPERTY}", file.display()),
+        let root = if archive.is_some() {
+            path.clone()
+        } else if path.is_file() {
+            loose = Some(path.clone());
+            path.parent()
+                .context("loose model needs a parent")?
+                .to_path_buf()
+        } else if path.join("manifest.json").try_exists()? {
+            let package = ModelPackage::open_bounded(&path, onnx.text_bytes.get() as u64)?;
+            let index = package.select_index(
+                package.manifest().model_component_name()?,
+                &SelectionRequest::default(),
             )?;
-        }
-        Ok(graph)
-    };
-    let (g, w) = match first {
-        Some(pair) => pair,
-        None => load(primary, graph)?,
-    };
-    let mut assembly = ModelAssembly::new(primary, ComponentArtifact::from_graph(g), w);
-    for (key, c) in &checked.document().components {
-        if key != primary
-            && let Component::Graph { graph, .. } = c
-        {
-            let (g, w) = load(key, graph)?;
-            assembly = assembly.component(key, ComponentArtifact::from_graph(g), w)?;
-        }
-    }
-    for &name in assets {
-        ensure!(
-            nxrt_metadata::schema::is_package_artifact_path(name),
-            "invalid asset {name:?}, select a package-relative member"
-        );
-        let data = if let Some(source) = &archive {
-            source.read(Path::new(name), remaining as u64)?
+            selected = Some(index.model_path()?);
+            let file = index
+                .inference_metadata_path()?
+                .context("manifest needs an explicit inference_metadata path")?;
+            declaration = Some(file.clone());
+            file.parent()
+                .context("missing metadata directory")?
+                .to_path_buf()
         } else {
-            let file = root
-                .join(name)
-                .canonicalize()
-                .with_context(|| format!("resolve required asset {name}"))?;
-            ensure!(
-                file.starts_with(&root),
-                "asset {name} escapes its declaration directory"
-            );
-            read_file(&file, remaining)?
+            path.clone()
         };
-        remaining = remaining
-            .checked_sub(data.len())
-            .context("asset budget exceeded, increase the admitted byte limit")?;
-        assembly = assembly.asset(name, data.into())?;
+        let mut doc: Option<(String, CheckedDocument)> = None;
+        let mut other = None;
+        let mut sidecar = |file: &Path, data: &[u8]| -> Result<()> {
+            let source = std::str::from_utf8(data)?;
+            let parsed = if discover {
+                nxrt_metadata::program::discover(source, limits)
+            } else {
+                parse(source, limits).map(Some)
+            };
+            let Some(checked) =
+                parsed.with_context(|| format!("read program declaration {}", file.display()))?
+            else {
+                other = Some(file.to_owned());
+                return Ok(());
+            };
+            accept(&mut doc, file.display().to_string(), checked)
+        };
+        for name in nxrt_metadata::METADATA_FILE_NAMES {
+            let source = root.join(name);
+            let data = if let Some(a) = &archive {
+                if !a.contains(name)? {
+                    continue;
+                }
+                a.read(Path::new(name), limits.source_bytes as u64)?
+            } else {
+                if !source.try_exists()? {
+                    continue;
+                }
+                let actual = source.canonicalize()?;
+                ensure!(
+                    actual.starts_with(&root),
+                    "sidecar {} escapes the package",
+                    source.display()
+                );
+                if declaration.as_ref() == Some(&actual) {
+                    declaration = None;
+                }
+                read_file(&actual, limits.source_bytes)?
+            };
+            sidecar(&source, &data)?;
+        }
+        if let Some(file) = declaration {
+            sidecar(&file, &read_file(&file, limits.source_bytes)?)?;
+        }
+        if let Some(file) = other {
+            ensure!(
+                doc.is_none(),
+                "conflicting metadata revisions at {}, keep one consistent declaration",
+                file.display()
+            );
+        }
+        Ok(Self {
+            root,
+            archive,
+            selected,
+            loose,
+            limits,
+            onnx: *onnx,
+            doc,
+        })
     }
-    Ok(assembly.finish_program(checked)?)
+    fn load(
+        self,
+        primary: Option<&str>,
+        assets: &[&str],
+        mut remaining: usize,
+        admission: Option<Arc<dyn nxrt_loader::ExternalMappingAdmission>>,
+    ) -> Result<Product> {
+        let Self {
+            root,
+            archive,
+            mut selected,
+            loose,
+            limits,
+            onnx,
+            mut doc,
+        } = self;
+        let onnx = &onnx;
+        let scope = match &archive {
+            Some(source) => PackageRoot::Members {
+                label: root.as_path().into(),
+                source: source.clone(),
+            },
+            None => PackageRoot::Directory(root.as_path().into()),
+        };
+        let mut graphs = PackageGraphs::new(scope, admission);
+        let mut first = None;
+        if let Some(file) = loose {
+            let mut props = vec![];
+            let pair = graphs.source_with_properties(&file, &[], onnx, PROPERTY, &mut props)?;
+            if let Some(checked) = embedded(&props, &file, limits)? {
+                accept(&mut doc, file.display().to_string(), checked)?;
+            }
+            selected = Some(file);
+            first = Some(pair);
+        }
+        let (origin, checked) =
+            doc.context("supply an inference sidecar or an embedded declaration")?;
+        let primary = match primary {
+            Some(key) => key.to_owned(),
+            None => {
+                let mut candidates =
+                    checked
+                        .document()
+                        .components
+                        .iter()
+                        .filter_map(|(key, c)| match c {
+                            Component::Graph { graph, .. }
+                                if selected
+                                    .as_ref()
+                                    .is_none_or(|file| root.join(graph) == *file) =>
+                            {
+                                Some(key)
+                            }
+                            _ => None,
+                        });
+                let key = candidates
+                    .next()
+                    .context("no graph matches the selected artifact, check the component paths")?;
+                ensure!(
+                    candidates.next().is_none(),
+                    "multiple graphs match this package, select a primary component explicitly with program::open"
+                );
+                key.clone()
+            }
+        };
+        let primary = primary.as_str();
+        let Some(Component::Graph { graph, .. }) = checked.document().components.get(primary)
+        else {
+            bail!("select a declared primary graph component, got {primary}")
+        };
+        if let Some(file) = selected {
+            ensure!(
+                root.join(graph) == file,
+                "primary component {primary} points to {graph}, expected {}",
+                file.display()
+            )
+        }
+        let mut load = |key: &str, name: &str| -> Result<_> {
+            let file = root.join(name);
+            let mut props = vec![];
+            let graph = graphs
+                .source_with_properties(&file, &[], onnx, PROPERTY, &mut props)
+                .with_context(|| format!("components.{key}: load {name}"))?;
+            if let Some(other) = embedded(&props, &file, limits)? {
+                compare(
+                    checked.document(),
+                    other.document(),
+                    &origin,
+                    &format!("{}:{PROPERTY}", file.display()),
+                )?;
+            }
+            Ok(graph)
+        };
+        let (g, w) = match first {
+            Some(pair) => pair,
+            None => load(primary, graph)?,
+        };
+        let mut assembly = ModelAssembly::new(primary, ComponentArtifact::from_graph(g), w);
+        for (key, c) in &checked.document().components {
+            if key != primary
+                && let Component::Graph { graph, .. } = c
+            {
+                let (g, w) = load(key, graph)?;
+                assembly = assembly.component(key, ComponentArtifact::from_graph(g), w)?;
+            }
+        }
+        for &name in assets {
+            ensure!(
+                nxrt_metadata::schema::is_package_artifact_path(name),
+                "invalid asset {name:?}, select a package-relative member"
+            );
+            let data = if let Some(source) = &archive {
+                source.read(Path::new(name), remaining as u64)?
+            } else {
+                let file = root
+                    .join(name)
+                    .canonicalize()
+                    .with_context(|| format!("resolve required asset {name}"))?;
+                ensure!(
+                    file.starts_with(&root),
+                    "asset {name} escapes its declaration directory"
+                );
+                read_file(&file, remaining)?
+            };
+            remaining = remaining
+                .checked_sub(data.len())
+                .context("asset budget exceeded, increase the admitted byte limit")?;
+            assembly = assembly.asset(name, data.into())?;
+        }
+        Ok(assembly.finish_program(checked)?)
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +508,84 @@ mod tests {
         )
     }
 
+    #[test]
+    fn infer_one_identity_across_loose_and_flat_forms() -> Result<()> {
+        let g = graph(3);
+        let doc = direct_program("run", "unique", "before.onnx", &g)?;
+        let product = ModelAssembly::new(
+            "unique",
+            ComponentArtifact::from_graph(g),
+            Arc::new(WeightStore::new()),
+        )
+        .finish_program(doc.check(Limits::default())?)?;
+        let root = tempfile::tempdir()?;
+        for name in [
+            "different.onnx",
+            "different.onnx.json",
+            "different.onnx.textproto",
+            "archive.nxrtpackage",
+        ] {
+            let path = root.path().join(name);
+            if name.ends_with(".nxrtpackage") {
+                write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+            } else {
+                let json = write_loose(&product, &path, WeightExport::External)?;
+                assert!(json.contains(name));
+                assert!(!json.contains("before.onnx"));
+            }
+            let loaded = open_unambiguous(&path, Limits::default(), &Default::default())?;
+            assert_eq!(loaded.primary_id(), "unique");
+            loaded.metadata().unwrap().program("run")?;
+        }
+        let many = fixture()?;
+        assert!(
+            write_loose(
+                &many,
+                &root.path().join("cannot.onnx"),
+                WeightExport::External
+            )
+            .is_err()
+        );
+        assert!(!root.path().join("cannot.onnx").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_defers_graph_io_and_retains_archive_identity() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let archive = tmp.path().join("source.nxrtpackage");
+        let product = fixture()?;
+        write(
+            &product,
+            &archive,
+            ModelFormat::Binary,
+            WeightExport::External,
+        )?;
+        let inspect =
+            |path: &Path| Inspection::discover(path, Limits::default(), &OnnxLoadLimits::default());
+        let pinned = inspect(&archive)?.unwrap();
+        fs::rename(&archive, tmp.path().join("moved.nxrtpackage"))?;
+        assert!(
+            pinned
+                .declaration()
+                .document()
+                .programs
+                .contains_key("inspect")
+        );
+        let reopened = pinned.prepare(Some("z"), &["assets/item.txt"], 1, None)?;
+        assert_eq!(&reopened.assets()["assets/item.txt"][..], &[7]);
+        let sidecar = tmp.path().join("inference_metadata.json");
+        fs::write(
+            &sidecar,
+            serde_json::to_vec(product.metadata().unwrap().declaration().document())?,
+        )?;
+        let loose = inspect(tmp.path())?.unwrap();
+        assert!(loose.prepare(Some("z"), &[], 0, None).is_err());
+        fs::write(&sidecar, r#"{"schema_version":"v3","programs":{}}"#)?;
+        assert!(inspect(tmp.path()).is_err());
+        Ok(())
+    }
+
     fn read(path: &Path, key: &str) -> Result<Product> {
         open(path, key, Limits::default(), &OnnxLoadLimits::default())
     }
@@ -370,6 +611,18 @@ mod tests {
                     bytes,
                 )
             };
+            let inferred = open_unambiguous(&path, Limits::default(), &OnnxLoadLimits::default());
+            if name.ends_with(".nxrtpackage") {
+                assert!(
+                    inferred
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("multiple graphs")
+                );
+            } else {
+                assert_eq!(inferred?.primary_id(), "z");
+            }
             let actual = load("assets/item.txt", 1)?;
             assert_eq!(&actual.assets()["assets/item.txt"][..], &[7]);
             assert!(load("assets/item.txt", 0).is_err());
@@ -407,6 +660,10 @@ mod tests {
             .push((PROPERTY.into(), serde_json::to_string(&doc)?));
         nxrt_loader::write_model(&Model::new(&graph).with_metadata(meta), &path)?;
         read(&path, "z")?;
+        assert_eq!(
+            open_unambiguous(&path, Limits::default(), &Default::default())?.primary_id(),
+            "z"
+        );
         let side = tmp.path().join("inference_metadata.json");
         fs::write(&side, serde_json::to_string_pretty(&doc)?)?;
         read(&path, "z")?;
