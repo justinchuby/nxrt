@@ -4429,3 +4429,37 @@ millisecond stalls and some individual paired wins. These measurements
 cannot attribute a fixed fraction of Session time to scheduling or set a
 portable crossover. Keep the one-worker comparison and existing production
 policy. There is no evidence here to add a mandatory pool or change barriers.
+
+### P8 cancellation at provider completion
+
+A prepared call can complete successfully after its write ticket loses
+authority. [Fixed steps](../../crates/nxrt-session/src/state/region/fixed/step.rs)
+now recheck that ticket when constructing a ready successor. Both direct
+staging and deferred finish used to return a private ready value in this
+case. Publication already checked the ticket. Keep that last check because
+cancellation can still win after completion. Caller-provided scratch can
+contain private writes on error. Use the preserving variants to keep the
+old ordinary outputs until state and outputs commit together.
+
+Run `cargo test -p nxrt-session --lib`. The
+[transition fixture](../../crates/nxrt-session/src/state/region/fixed/tests/transition.rs)
+cancels from the provider after writing both private outputs, tests both
+completion modes, then retries from the original pin through a reordered
+bridge. Only the retry advances the epoch. A second case cancels after
+the first write and fails the second. The provider error must survive.
+Separate [resident plugin tests](../../crates/nxrt-session/src/state/feedback/resident/tests.rs)
+exercise a replacement writer and quarantine after a failed fence.
+These fixtures verify coordinator behavior independently of hardware.
+
+At 35be64b5c plus this fix, 865 Session library tests passed, 52 ignored.
+With `ORT_DYLIB_PATH=/nonexistent/nxrt-no-ort`, rerun the Session library
+with filters `state::region::fixed::tests:: state::feedback::resident::tests::`
+(188 passed, 17 ignored) and run
+`cargo test -p nxrt-engine --lib -- original_position_history_native_post_forward_cancel native_precommit_channel_cancel`.
+Both Engine tests passed. They independently verify Native generation
+rollback after forward, clean retry token parity and withheld callbacks.
+They do not imply that generation uses the fixed test provider.
+
+The ANE Host test `failed_fence_refuses_candidate_and_returns_leases`
+also passed. Its injected failure checks lease retirement. Real Neural
+Engine delayed completion remains unverified.
