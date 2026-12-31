@@ -1,16 +1,18 @@
 # nxrt inference architecture
 
-nxrt is building an end-to-end inference stack: model import and preparation,
-graph execution and device placement, workflow orchestration, and deployment.
-Applications can run a single ONNX graph directly through the native session
-API. Workflows compose components and describe the preprocessing, state, and
-outputs around them. Generative AI uses these same foundations, alongside
-workloads such as embeddings and speech recognition.
+**Any Model, Anywhere.** Keep the core small. Make capabilities composable.
+Pay only for what you use.
+
+Start with [how NXRT prepares computation and schedules inference](RUNTIME_ARCHITECTURE.md)
+for the design rationale, diagrams and target behavior. This overview connects
+those decisions to Native execution and the more specific contracts below.
 
 ## Principles
 
-- Workflow metadata declares how components fit together; model math lives in
-  ONNX.
+- A graph defines computation. A component exposes a callable contract.
+  An application can orchestrate calls directly or use a packaged workflow.
+- Prepare reusable implementations inside execution providers. The runtime
+  admits calls and coordinates live resources across components and sessions.
 - Runtime behavior is selected by typed features and capabilities, never model names.
 - Invalid or unsupported packages fail at load and document input cannot panic.
 - Side effects, state, RNG, placement, and package boundaries are explicit.
@@ -23,11 +25,16 @@ state groups define how graphs connect to each other. An execution path
 specialized for a single decoder still uses the declared contract. A caller
 running an ordinary ONNX graph directly uses the inputs and outputs of that graph.
 
-The workflow interpreter executes SSA nodes (`invoke`, `sequence`, `loop`, `branch`,
-`transfer`, `emit`). ONNX components implement sampling, predicates, solvers,
-speculative acceptance, codecs, and state transforms. Versioned adapters cover only
-stable tokenizer/media/request-binding ABIs, preferably implemented as ONNX custom
-ops.
+The interpreter walks declared SSA control flow (`invoke`, `sequence`, `loop`,
+`branch`, `emit`). Placement can introduce internal transfers. Authors do
+not serialize `transfer`. Components implement sampling, predicates, solvers,
+speculative acceptance, codecs and state transforms under declared contracts.
+See the [workflow runtime](../genai/PIPELINE.md).
+
+Generate one symbolic decoder per logical component by default. Prompt chunks,
+resumed turns, decode and compatible verification calls may reuse it with
+different prepared plans. Independently supplied graphs can share a logical
+slot through explicit bindings. Check the state contract before handoff.
 
 ### Native CPU exact continuation
 
@@ -100,8 +107,10 @@ intra-component typing; metadata unifies cross-component symbols and checks boun
 state growth. Branch phi contracts must unify. Loop induction values are lexical.
 Linear effect tokens order state and output effects.
 
-The manifest pins IR, opset, adapter ABI, and capability versions. Required
-capabilities are deterministically derived and checked before sessions are created.
+Each ONNX artifact declares its own operator imports. The metadata revision
+versions the workflow. The manifest carries additional requirements such as
+adapter ABI versions. Validate the selected program against the available
+capabilities. See [metadata versioning](../genai/INFERENCE_METADATA_DECISIONS.md#43-versioning-and-forward-evolution).
 Policy graphs use only standard ONNX operators. Wide last-axis `ArgMax`/`ArgMin`
 nodes run directly when the loaded CUDA runtime includes the upstream parallel
 reduction capability; older or unknown runtimes receive an equivalent tiled
@@ -109,38 +118,28 @@ standard-ONNX lowering. Native execution-provider sampling remains independent.
 
 ## Runtime services
 
-Continuous batching, admission, compaction, KV paging/slot allocation, memory
-resources, device placement, and concurrency are generic services. Workflow values
-declare active/done/accepted-length/slot data. Transfers are explicit and host code
-does not implement hidden reducers, scatter, append, scheduler, or sampler math.
-
-Grouping several independent items into one component invocation is the same kind
-of generic service, and is the gap in that list: the metadata vocabulary describes
-a packed encoder result, and a component can now declare a batching capacity and
-an item that nests — the frames of a video clip, the windows of an utterance —
-but no runtime consumes a packed layout and nothing groups. The design of record
-— encoder-motivated, modality-agnostic, with no model-specific booleans — is
-[ENCODER_BATCHING.md](../genai/ENCODER_BATCHING.md).
+Admission, batching, placement, memory residency and concurrency are runtime
+decisions subject to the selected path's capabilities. Preserve declared row
+activity, accepted lengths, state effects and solver math across those choices.
+[Encoder batching](../genai/ENCODER_BATCHING.md) distinguishes what a package
+can describe from what the runtime groups today.
 
 ## Session concurrency
 
-Public session APIs are thread-safe, distinct sessions execute concurrently on a
-bounded pool of session workers, and a session is owned by exactly one worker for
-its whole life because backend handles are thread-affine. A second turn on a
-session whose lease declares `policy: exclusive` is refused by type rather than
-silently serialized, because a caller that asked to take a busy session should be
-told so rather than parked behind a decode that may run for thousands of tokens.
-Backend handles are never made `Sync` by wrapping raw handles in
-locks: where a handle names a bound context or an owning stream, the design
-supplies a thread. See [SESSION_CONCURRENCY.md](SESSION_CONCURRENCY.md), which
-states what holds today and what the migration phases change.
+Session handles, execution owners and mutable request state have distinct
+sharing rules. Keep thread-affine resources on their owner. Worker count and
+concurrent admission depend on the backend and profile. Consult the
+[current serving limits](../PARALLEL_SERVING.md) before relying on multiple
+owners. [Session concurrency](SESSION_CONCURRENCY.md) records the ownership
+rationale and migration history.
 
 ## Representative lowerings
 
 Autoregressive decoding, VLM, diffusion, masked diffusion, speculative decoding,
-nested speech/codec generation, and world-model rollout all lower to the same nodes,
-state cells, effects, and ONNX policy components. Adding a workload requires metadata
-and artifacts; a runtime code change is justified only by a new generic capability.
+nested speech/codec generation and world-model rollout motivate the same
+vocabulary of calls, state, effects and policy components. Prefer describing
+new combinations with existing contracts. Add runtime machinery only for a
+missing general capability. Check support for the selected path separately.
 
 See [MODEL_METADATA.md](../genai/MODEL_METADATA.md) and
 [WORKFLOW_POLICY_COMPONENTS.md](../WORKFLOW_POLICY_COMPONENTS.md).

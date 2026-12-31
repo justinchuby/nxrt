@@ -167,39 +167,29 @@ sharding. It does **not** carry port names. See §4.1a.
 
 ### 4.1a One canonical graph ABI
 
-A package must not be able to say what its decode step looks like twice.
-
-Component ports, `Invoke` input/output bindings, workflow state cells and
-`state_service` groups already describe every port a runtime touches, because
-they are what the workflow engine executes. A second serialized block beside them
-would be a second writable answer to the same question, and nothing forces the
-two to agree: a runtime reading one never learns that the other said something
-else. Two accepted representations is a defect independent of their contents —
-which is why there is now exactly one, for every package shape including a bare
-decoder.
-
-So the ABI is written once, in the workflow, and **derived** where a runtime
-needs it flattened:
+A package declares its managed bindings once. Component ports, `Invoke`
+bindings, tensor state cells, serving groups and opaque `slot_groups` carry
+that information. A second writable description could drift from the actual
+workflow. Derive each fact from the applicable contract.
 
 | Resolved fact | Canonical source |
 | --- | --- |
 | token / embeds / mask / position inputs | `components.<c>.ports.roles` |
 | logits / hidden outputs | `components.<c>.ports.roles` |
 | encoder-hidden / audio inputs | `components.<c>.ports.roles` |
-| KV input/output pairs, per layer | self-attention `state_service` groups |
+| Native opaque state ports | `workflow.slot_groups.<group>.binding.slots.<slot>` per-component bindings |
+| Tensor KV input/output pairs, per layer | self-attention `state_service` groups |
 | cross-attention KV pairs | `cross_attention` groups |
 | fixed loop-carried state pairs | `recurrent` or replace-updated groups |
 | compressed record/carry pairs and cadence | `compressed_attention` groups |
-| `aliasing`, KV layout | the owning group |
+| Tensor `aliasing` and observable KV layout | the owning tensor binding |
 | fixed-capacity scatter ABI | `StateUpdate::IndexedScatter` |
 | KV ownership | presence of an owning group |
 
-`InferenceMetadata::decoder_io()` performs that derivation. It is a *lowering*,
-not a second source: the result is computed, never serialized, and there is no
-key a producer can write to make it disagree with the workflow. The optimized
-single-graph decode path is therefore a **recognizer** over the canonical
-workflow rather than a path with its own serialized truth, and a bare single
-ONNX decoder and a composite package are driven from one representation.
+For recognized tensor decoders, `InferenceMetadata::decoder_io()` derives
+the flattened tensor ABI from the applicable rows above. The optimized
+single-graph path consumes the same package contract. A caller invoking
+an ONNX graph directly can use its graph ports without this document.
 
 Only one fact could not be recovered from an existing field: what a component
 *does* with a value an invoke binds to it. A binding records which value reaches
@@ -907,7 +897,14 @@ set.
 
 ### 12.1 Semantic kinds, not storage
 
-A state group declares **what the state means**, never where it lives:
+A group declares what the state means. Management rules such as branch access
+and coordinated recovery apply independently of its binding. For native
+opaque ports, use `workflow.slot_groups` with qualified types, initializers
+and explicit [component bindings](AUTHORING_GUIDE.md#opaque-slots-shared-by-graph-components).
+Do not supply a tensor axis or physical KV layout for an opaque slot.
+A direct graph caller can pass state values without a workflow document.
+
+The following tensor binding is shown relative to `workflow.serving`.
 
 ```yaml
 state_service:
@@ -950,8 +947,8 @@ placement tier.
 
 ### 12.2 Retained graph ABI facts
 
-Removing storage policy must not remove real graph constraints. These are ABI
-facts, and they stay:
+The following facts apply where the graph exposes a tensor ABI. They do
+not prescribe the representation of an opaque state value.
 
 - **`sequence_axis` and `layout`** — where a sequence dimension exists and how
   the tensor is laid out. Fixed-size replacement state has no sequence axis and
@@ -1250,7 +1247,9 @@ semantic authority. Storage management does not redefine dataflow.
 Readers MUST resolve those declarations to one typed state plan before
 execution. The plan carries the state identity, lifecycle and release boundary,
 source binding, reader and writer edges, update relation, final writer,
-snapshot/fork eligibility, and transaction participation. Validation and every
+declared recovery permissions and transaction participation. A requested
+snapshot, fork or rollback also requires live support from every participating
+store for the requested version and cut. Validation and every
 executor consume that same plan; no allocator, storage placement, or
 storage-management field may select a source or final writer independently.
 Consequently, a caller-provided seed and a value carried from an earlier

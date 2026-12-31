@@ -8,8 +8,9 @@ dated performance evidence.
 
 | If you want | Read |
 |---|---|
+| How computation, workflows, scheduling and resources fit together | [Runtime architecture and design principles](architecture/RUNTIME_ARCHITECTURE.md) |
 | How providers share fusion rules and expose optional diagnostics | [Fusion target architecture](architecture/FUSION.md) |
-| What the project is and how it is put together | [`architecture/DESIGN.md`](architecture/DESIGN.md) |
+| What Native inference and state management support | [`architecture/DESIGN.md`](architecture/DESIGN.md) |
 | Why crates are separate, and which components are not integrated | [`architecture/CRATE_BOUNDARIES.md`](architecture/CRATE_BOUNDARIES.md) |
 | How SDKs discover and run packaged models | [Universal SDK design](architecture/SDK_DESIGN.md) |
 | How streaming inputs, backpressure and cancellation interact with state | [Streaming workflow design](architecture/STREAMING_WORKFLOW.md) |

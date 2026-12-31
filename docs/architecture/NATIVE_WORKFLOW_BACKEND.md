@@ -1,4 +1,8 @@
-# Native backend for the universal `pipeline.workflow` runtime
+# Native workflow backend migration history
+
+This page records the incremental rollout and its fixture coverage. Use
+[Native components](NATIVE_ONLY.md#workflow-components) for the current
+boundary and [runtime architecture](RUNTIME_ARCHITECTURE.md) for new designs.
 
 > **Implementation update.** The ORT execution islands, graph capture ID
 > allocator, stable component bindings and per-pass binding IDs described

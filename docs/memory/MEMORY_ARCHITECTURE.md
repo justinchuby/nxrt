@@ -2,7 +2,7 @@
 
 > Consolidates memory management design from
 > [WEIGHT_OFFLOAD.md](WEIGHT_OFFLOAD.md),
-> [DESIGN.md](../architecture/DESIGN.md) §26.11 & §43.2,
+> [runtime resource ownership](../architecture/RUNTIME_ARCHITECTURE.md#dynamic-scheduling-and-resource-ownership),
 > [MOE_SUPPORT.md](../quantization/MOE_SUPPORT.md) §7,
 > [MOE_EXPERT_PARALLELISM.md](../quantization/MOE_EXPERT_PARALLELISM.md) §8, and
 > [DISTRIBUTED_RUNTIME.md](../distributed/DISTRIBUTED_RUNTIME.md) §3, §5, §12.

@@ -1,5 +1,10 @@
 # EP-owned graph preparation
 
+See [the runtime design](RUNTIME_ARCHITECTURE.md#how-much-compiler-does-a-provider-need)
+for the boundary between graph rewrites, kernel choices and prepared regions.
+A provider can bind an existing implementation directly. A new tile size,
+ISA or weight pack alone does not require a new graph operator.
+
 ## Authored graphs
 
 First-party importers and graph builders use `nxrt_ir::TARGET_ONNX_OPSET`
