@@ -819,6 +819,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             engine,
             generation_control,
             output_visibility: OutputVisibility::Publish,
+            receiver: None,
             private_host_workspace: engine.plan.workflow.storage_policy
                 == nxrt_metadata::WorkflowStoragePolicy::PrivateHost,
             generation_output: None,
@@ -885,6 +886,23 @@ impl<'a> WorkflowExecutionPlan<'a> {
         let (tensors, publications) = outputs.into_tensors_and_publications();
         *self.engine.worker.last_output_publications.borrow_mut() = publications;
         Ok(tensors)
+    }
+
+    pub(crate) fn execute_published(
+        mut self,
+        limits: crate::application::transport::Limits,
+    ) -> anyhow::Result<(PipelineOutputs, PublicationReceiver)> {
+        self.receiver = Some(Box::new(PublicationReceiver::new(
+            &self.engine.plan.workflow,
+            limits,
+        )));
+        let outputs = self.execute_outputs()?;
+        Ok((
+            outputs,
+            *self
+                .receiver
+                .expect("the plan owns the receiver through commit"),
+        ))
     }
 
     pub fn execute_outputs(&mut self) -> anyhow::Result<PipelineOutputs> {
@@ -1266,14 +1284,18 @@ impl<'a> WorkflowExecutionPlan<'a> {
         }
 
         let output_baselines = transaction.output_baselines()?;
-        let mut publication_journal = Some(OutputPublicationJournal::new_with_publication_mode(
+        let mut journal = OutputPublicationJournal::new_with_publication_mode(
             transaction.id(),
             workflow,
             output_baselines,
             transaction.publication_mode(),
             &engine.worker.session_allocation_scope,
             super::output::OutputSelection::All,
-        )?);
+        )?;
+        if let Some(receiver) = &self.receiver {
+            journal.bound_trace(receiver.limits());
+        }
+        let mut publication_journal = Some(journal);
         let begin_error = host
             .as_deref_mut()
             .and_then(|host| host.begin_turn(&transaction).err());
@@ -1578,6 +1600,11 @@ impl<'a> WorkflowExecutionPlan<'a> {
                     .as_mut()
                     .expect("checked the publication journal exists");
                 journal.finalize_on_commit()?;
+                if let Some(receiver) = &mut self.receiver {
+                    receiver
+                        .stage(journal)
+                        .context("stage bounded tensor publications before commit")?;
+                }
                 publish_pending_provisional_publications(&mut publication_journal, host)?;
                 let journal = publication_journal
                     .as_ref()

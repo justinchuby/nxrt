@@ -39,12 +39,18 @@ authored order through the engine resolution. Finalize closes a stream.
 Only commit replaces the durable view. Abort validates the original cursors
 and discards the preview. Read events once on commit for irreversible sinks.
 
-For end-only execution, pass a whole committed journal to `deliver_committed`.
-Use `TensorModel::run_published` for a fresh tensor invocation with both
-aggregate results and a reduced view. Each append preserves a chunk. Respect
-the declared tensor axis when folding them. The receiver bounds its own
-projection independently of the engine's journal. A failure during committed
-delivery must not trigger another invocation.
+For a fresh finite tensor invocation, `TensorModel::run_published` returns
+aggregate results, the ordered journal and a reduced view. The journal
+charges every emitted record (including replacements and automatic finalize)
+and cumulative logical host tensor bytes. Transaction resolution has its own
+slot. The same limits apply separately to the reduced view. Both must fit
+before the engine commits. Neither budget covers model workspace, backing
+allocations of tensor views or the aggregate results. Each append preserves
+a chunk. Respect the declared tensor axis when folding them.
+
+To consume an already committed journal, pass it whole to `deliver_committed`.
+This bounds only the receiver projection. A failed delivery cannot undo
+the commit and must not trigger another invocation.
 
 ## Start with a microphone
 

@@ -329,8 +329,7 @@ impl PublicationReceiver {
             self.pending.is_none(),
             "resolve the active preview before delivering a committed batch"
         );
-        let mut next = self.committed.working();
-        let (frames, mut tx, finality) = match frames.split_last() {
+        let (frames, tx, finality) = match frames.split_last() {
             Some((
                 WorkflowOutputPublication::TransactionCommitted { transaction, .. },
                 payloads,
@@ -342,6 +341,30 @@ impl PublicationReceiver {
             "journal resolution disagrees with {:?}, deliver the complete journal for this workflow",
             self.mode
         );
+        self.fold(frames, tx, finality)
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    // This receiver stays private to the consuming execution plan until
+    // transaction.commit succeeds. On any error the plan drops the view.
+    pub(crate) fn stage(&mut self, journal: &OutputPublicationJournal) -> Result<()> {
+        let finality = match journal.publication_mode {
+            TurnPublicationMode::CommitOnly => OutputFinality::Final,
+            TurnPublicationMode::ProvisionalRevisions => OutputFinality::Provisional,
+        };
+        self.fold(&journal.publications, Some(journal.transaction), finality)
+    }
+
+    fn fold(
+        &mut self,
+        frames: &[WorkflowOutputPublication],
+        mut tx: Option<TurnTransactionId>,
+        finality: OutputFinality,
+    ) -> Result<()> {
+        let mut next = self.committed.working();
         for frame in frames {
             if let WorkflowOutputPublication::Revision(r) = frame {
                 tx.get_or_insert(r.transaction);

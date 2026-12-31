@@ -666,6 +666,9 @@ pub(crate) struct OutputPublicationJournal {
     resolution: Option<OutputPublicationJournalResolution>,
     allocation_scope: crate::ProcessorAllocationScope,
     partition: Option<Box<OutputPublicationJournal>>,
+    // Logical payload credit for the entire ordered trace, including replaced
+    // chunks. The transaction resolution has a separate control slot.
+    budget: Option<(usize, usize)>,
 }
 
 impl OutputPublicationJournal {
@@ -836,6 +839,7 @@ impl OutputPublicationJournal {
             resolution: None,
             allocation_scope: allocation_scope.clone(),
             partition: None,
+            budget: None,
         })
     }
 
@@ -950,6 +954,35 @@ impl OutputPublicationJournal {
         Ok(())
     }
 
+    pub(crate) fn bound_trace(&mut self, limits: crate::application::transport::Limits) {
+        self.budget = Some((limits.items.get(), limits.bytes.get()));
+    }
+
+    fn charge(&mut self, output: &str, payload: Option<&Value>) -> Result<()> {
+        let Some((items, bytes)) = self.budget else {
+            return Ok(());
+        };
+        let size = payload
+            .map(Value::as_raw_bytes)
+            .transpose()
+            .with_context(|| {
+                format!("bounded publication {output:?} requires host tensor storage")
+            })?
+            .map_or(0, |raw| raw.len());
+        ensure!(
+            items > 0 && size <= bytes,
+            "publication {output:?} needs one record and {size} bytes before commit, only {items} records and {bytes} bytes remain, increase the journal limits"
+        );
+        // Never rely on draining invisible data to record the resolution.
+        let control =
+            usize::from(self.publication_mode == TurnPublicationMode::ProvisionalRevisions);
+        self.publications.try_reserve(1 + control).context(
+            "reserve publication and resolution slots, reduce journal capacity or free host memory",
+        )?;
+        self.budget = Some((items - 1, bytes - size));
+        Ok(())
+    }
+
     pub(crate) fn publish(
         &mut self,
         output: &str,
@@ -963,6 +996,7 @@ impl OutputPublicationJournal {
             return partition.publish(output, stream, mode, payload);
         }
         self.validate_emit(output, stream, mode)?;
+        self.charge(output, payload.as_ref())?;
         let family = self
             .outputs
             .get(output)
@@ -1134,6 +1168,13 @@ impl OutputPublicationJournal {
             self.partition.is_none(),
             "response output finalization still owns an uncommitted selected quantum; prepare and detach that exact participant before finalizing the response"
         );
+        if self.budget.is_some()
+            && self.publication_mode == TurnPublicationMode::ProvisionalRevisions
+        {
+            self.publications
+                .try_reserve(1)
+                .context("reserve the commit record before resolving the turn, free host memory")?;
+        }
         let open = self
             .revisions
             .streams
@@ -1142,6 +1183,7 @@ impl OutputPublicationJournal {
             .map(|((output, stream), _)| (output.clone(), stream.clone()))
             .collect::<Vec<_>>();
         for (output, stream) in open {
+            self.charge(&output, None)?;
             self.publish_revision(&output, stream, TypedRevisionOperation::Finalize, None)?;
         }
         if self.publication_mode == TurnPublicationMode::CommitOnly {
@@ -1548,6 +1590,59 @@ mod tests {
                 bytes: 32.try_into().unwrap(),
             },
         )
+    }
+
+    #[test]
+    fn trace_budget_counts_replacements_and_automatic_finalization() -> Result<()> {
+        use nxrt_metadata::WorkflowPublicationMode::*;
+        for mode in [CommitOnly, ProvisionalRevisions] {
+            let workflow = revision_workflow(mode);
+            for (items, bytes) in [(3usize, 15usize), (2, 16), (3, 16)] {
+                let limits = crate::application::transport::Limits {
+                    items: items.try_into()?,
+                    bytes: bytes.try_into()?,
+                };
+                let mut turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(10));
+                let mut journal = OutputPublicationJournal::new(
+                    turn.id(),
+                    &workflow,
+                    BTreeMap::new(),
+                    &fixture_scope(),
+                )?;
+                journal.bound_trace(limits);
+                journal.publish("answer", None, &WorkflowEmitMode::Append, Some(value(1)))?;
+                let replace =
+                    journal.publish("answer", None, &WorkflowEmitMode::Replace, Some(value(2)));
+                if bytes < 16 {
+                    assert!(replace.is_err());
+                    assert_eq!(journal.publications.len(), 1);
+                    continue;
+                }
+                replace?;
+                let finish = journal.finalize_on_commit();
+                if items < 3 {
+                    assert!(finish.is_err());
+                    assert_eq!(journal.publications.len(), 2);
+                    continue;
+                }
+                finish?;
+                let mut view = PublicationReceiver::new(&workflow, limits);
+                view.stage(&journal)?;
+                let capacity = journal.publications.capacity();
+                journal.record_commit(&turn.commit_runtime_participant()?)?;
+                assert_eq!(journal.publications.capacity(), capacity);
+                let trace = journal.take();
+                assert_eq!(trace.len(), 3 + usize::from(mode == ProvisionalRevisions));
+                let mut delivered = PublicationReceiver::new(&workflow, limits);
+                delivered.deliver_committed(&trace)?;
+                for projection in [view, delivered] {
+                    let mut chunks = projection.committed().chunks("answer", "answer");
+                    assert_eq!(chunks.next().unwrap().to_vec_i64()?, [2]);
+                    assert!(chunks.next().is_none());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
