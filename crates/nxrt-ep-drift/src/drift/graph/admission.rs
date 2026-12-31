@@ -1141,6 +1141,14 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
         };
         let specialized = specialize_gguf_for_graph(node);
         let effective = specialized.as_ref().unwrap_or(node);
+        // A fully lowered graph may contain no standard compute anchor.
+        // Validate the private call before using it to justify a partition.
+        if effective.domain() == crate::drift::DRIFT_DOMAIN {
+            return !matches!(
+                fixed::select(graph, effective),
+                None | Some(fixed::Kernel::Product(_))
+            );
+        }
         crate::attention::AttentionSpec::parse(effective, version).is_some()
             || crate::packed_matmul::accepts_graph(effective)
             || crate::packed_grouped::accepts_graph(effective)

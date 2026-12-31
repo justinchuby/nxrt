@@ -27,6 +27,7 @@ mod pair_quantized;
 mod projections;
 mod routed_experts;
 mod state_updates;
+mod terminal_math;
 mod terminal_regions;
 pub(super) struct Writeback {
     pub(super) gate: Option<(ValueId, i32, u32, u32)>,
@@ -213,6 +214,9 @@ pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
         let dims = shape(*gate)?;
         return (dims == shape(*up)? && dims == shape(*out)?).then_some(());
     }
+    if terminal_math::accepts(graph, n, version, *out) {
+        return Some(());
+    }
     if version < 14 {
         return None;
     }
@@ -282,6 +286,11 @@ fn fixed_parameter(g: &Graph, n: &Node) -> bool {
             // replay_standard validates every view's payload and shape.
             // Only parameter slots can be omitted from the executable.
             if slot > 0 && is_static_view(reader) && reader.op_type != "Gather" {
+                return true;
+            }
+            // Standard reductions read their axes at compile time. The
+            // complete call is checked independently in replay_standard.
+            if slot == 1 && graph_reduction(g, reader).is_some() {
                 return true;
             }
             match fixed::select(g, reader) {

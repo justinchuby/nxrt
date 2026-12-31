@@ -66,7 +66,8 @@ impl Emitter<'_, '_> {
             if slot.is_none()
                 && node.is_default_domain()
                 && (node.op_type == "Clip"
-                    || (node.op_type == "Gemm" && index == 2)
+                    || (matches!(node.op_type.as_str(), "Gemm" | "LayerNormalization")
+                        && index == 2)
                     || (node.op_type == "RotaryEmbedding" && index == 3)
                     || (matches!(
                         node.op_type.as_str(),

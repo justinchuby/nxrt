@@ -317,6 +317,8 @@ impl nxrt_ep_api::registry::KernelSpec for HeadReduction {
     }
 }
 
+#[cfg(test)]
+mod terminal_tests;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 mod tests;
 #[cfg(test)]

@@ -880,16 +880,6 @@ pub(super) fn emit(
     }
     let rank = first.len();
     let kept = retained_axes(&first);
-    let axis = |raw: i64| {
-        if kept.len() > 4 {
-            return None;
-        }
-        let rank = rank as i64;
-        let normalized = if raw < 0 { raw + rank } else { raw };
-        kept.iter()
-            .position(|&axis| axis as i64 == normalized)
-            .map(|slot| 4 - kept.len() + slot)
-    };
     let attributes = &node.attributes;
     let glu = nxrt_ir::standard_math::gated(node, version);
     if glu.is_some() {
@@ -1162,27 +1152,11 @@ MAIN_FUNCTION($0) {{
             .map(|mut outs| outs.pop().expect("gelu output"))
         }
         ("LayerNormalization", [x, scale] | [x, scale, _])
-            if version >= 17
-                && node.outputs().len() == 1
-                && node
-                    .attr("stash_type")
-                    .and_then(|a| a.as_int())
-                    .unwrap_or(1)
-                    == 1 =>
+            if node.outputs().len() == 1 && kept.len() <= 4 =>
         {
-            let raw_axis = node.attr("axis").and_then(|a| a.as_int()).unwrap_or(-1);
-            let norm_axis = nxrt_ir::squeeze::normalize_axes(&[raw_axis], rank)
-                .map_err(|error| unsupported(node, error))?[0];
-            let eps = node
-                .attr("epsilon")
-                .and_then(|a| a.as_float())
-                .unwrap_or(1e-5);
-            if !eps.is_finite() || eps < 0.0 || kept.len() > 4 {
-                return Err(unsupported(
-                    node,
-                    "LayerNormalization invalid epsilon or rank",
-                ));
-            }
+            let (norm_axis, eps) =
+                crate::layer_normalization::Spec::layer_parameters(node, version, rank)
+                    .map_err(|error| unsupported(node, error))?;
             let mut mask = 0u32;
             for (slot, &logical) in kept.iter().enumerate() {
                 if logical >= norm_axis {
@@ -1265,17 +1239,7 @@ MAIN_FUNCTION($0) {{
             }?;
             Ok(result[0].clone())
         }
-        ("Softmax", [x])
-            if version >= 13
-                && rank > 0
-                && axis(-1) == Some(3)
-                && (attributes.is_empty()
-                    || (attributes.len() == 1
-                        && node.attr("axis").and_then(|a| a.as_int()).and_then(axis)
-                            == Some(3))) =>
-        {
-            builder.softmax(x)
-        }
+        ("Softmax", [x]) if channel_softmax(node, version, rank, &kept) => builder.softmax(x),
         ("Transpose", [x])
             if version >= 1
                 && (attributes.is_empty()
@@ -1419,4 +1383,21 @@ pub(super) fn packed_binary_dense(
         )
     }?;
     Ok(values[0].clone())
+}
+
+/// Drift reduces physical channels. Compaction must retain the logical
+/// final axis and the ONNX axis must name that same dimension.
+pub(super) fn channel_softmax(node: &Node, version: u64, rank: usize, kept: &[usize]) -> bool {
+    if version < 13 || rank == 0 || kept.len() > 4 || kept.last() != Some(&(rank - 1)) {
+        return false;
+    }
+    match node.attr("axis") {
+        None => node.attributes.is_empty(),
+        Some(axis) => {
+            node.attributes.len() == 1
+                && axis
+                    .as_int()
+                    .is_some_and(|a| a == -1 || a == (rank - 1) as i64)
+        }
+    }
 }
