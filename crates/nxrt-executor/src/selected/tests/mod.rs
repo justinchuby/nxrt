@@ -9,7 +9,7 @@ use nxrt_ep_api::{
     executor_artifacts::ExecutorRouteResidencyConfig,
 };
 use nxrt_memory_api::{MemoryRole, Tier};
-use nxrt_memory_governor::MemoryGovernor;
+use nxrt_memory_governor::MemoryAuthority;
 
 use super::*;
 

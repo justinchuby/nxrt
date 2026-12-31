@@ -1,5 +1,7 @@
 # Inference metadata
 
+See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the v2 architecture.
+
 A bare graph can run directly without inference metadata. For a managed
 package, `pipeline.workflow` is the serialized source of component roles,
 bindings, control flow and state coordination. Graphs define the underlying
@@ -64,7 +66,7 @@ decides whether the runtime may substitute an equivalent implementation on its o
 - `sequence` orders nodes;
 - `loop` declares setup, body, condition, maximum iterations, induction value, and
   carried state;
-- `branch` selects one case and exports only declared phi results/effect joins;
+- `branch` exports declared results from the selected case and lowering joins effects;
 - `emit` publishes streaming or final package outputs.
 
 `transfer` is internal lowered IR only: the planner introduces it when it assigns
@@ -72,7 +74,7 @@ placement, and metadata must not serialize one.
 
 There are no strategies or phases. Control-flow location defines lifecycle. Policy
 math—sampling, termination, scheduler/solver steps, masked updates, speculative
-acceptance, and state updates—is supplied as ONNX components.
+acceptance, and state updates—is supplied by components under their implementation contracts.
 
 ## Effects, state, and serving
 
@@ -111,17 +113,19 @@ graph inputs, Phase-2 segment routing generalized to ordered composition, exact
 SHA-256 verification, and identity-free request-aligned selection that compacts with
 every other row-scoped value. The
 normative ABI and reuse/adapt/retire matrix are specified in
-[WORKFLOW_POLICY_COMPONENTS.md](../WORKFLOW_POLICY_COMPONENTS.md#parameter-adapters-lora).
+[WORKFLOW_POLICY_COMPONENTS.md](WORKFLOW_POLICY_COMPONENTS.md#parameter-adapters-lora).
 
 ## Manifest and validation
 
-The required manifest pins IR, ONNX opset, adapter ABI, and capability
-versions. Capabilities are derived from used features and checked at load. Unknown,
-unsupported, unresolved, unordered, or ill-typed documents fail before execution.
+The workflow manifest can declare adapter ABIs, cache eligibility and
+relationships between programs. The core revision versions the workflow.
+Each ONNX artifact owns its opset imports. Readers derive requirements
+from used features and reject unsupported required contracts. Unknown
+ignorable extensions follow the extension admission rules.
 
 Policy artifact port contracts and minimal workflows are specified in
-[WORKFLOW_POLICY_COMPONENTS.md](../WORKFLOW_POLICY_COMPONENTS.md). The normative contract
-is [INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md), and the
+[WORKFLOW_POLICY_COMPONENTS.md](WORKFLOW_POLICY_COMPONENTS.md). The normative contract
+is the [inference metadata specification](../../specs/INFERENCE_METADATA.md), and the
 practical model-author & builder guide is [AUTHORING_GUIDE.md](AUTHORING_GUIDE.md).
 
 ## Non-generative decision profiles
@@ -131,7 +135,7 @@ confidence formulas and score policy for a `kind: decision`, `version: '1'`
 profile. Unknown required profiles and
 unsupported versions fail before execution. The workflow supplies calibrated
 floating probabilities, independent of model architecture or execution provider.
-See [the SystemOne contract](../SYSTEMONE.md) and the executable
+See [the SystemOne contract](../server/SYSTEMONE.md) and the executable
 `tests/fixtures/onnx_genai_workflows/decision` package for precise input/output
 roles, shape/resource admission, and remaining multimodal/entry-point work.
 
@@ -178,7 +182,7 @@ An authored pair names both A and B saved encodings (`float32`, `float16`,
 The field is supported only for GGUF-only artifacts under the one canonical
 `onnx-genai.adapters.gguf@1` loader. Original decoded dimensions and saved
 encodings are checked before normalization; packed UINT8 byte shape is not a
-logical matrix shape. See [GGUF LoRA](../GGUF_LORA.md) for block layout, mixed
+logical matrix shape. See [GGUF LoRA](adapters/GGUF_LORA.md) for block layout, mixed
 storage, scale rules, limits and the remaining quantized-format gaps.
 
 

@@ -290,7 +290,7 @@ is promised. For non-KV models use `StateOwner(.tensorBundle)` and
 ## Share a host limit
 
 ```swift
-let host = try HostAdmission(limit: 2)
+let host = try ConcurrencyLimiter(limit: 2)
 let session = try await Session.load(modelURL, admission: host)
 try host.setLimit(0)
 let activeCalls = try host.snapshot().active

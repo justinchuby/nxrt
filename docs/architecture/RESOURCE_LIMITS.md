@@ -6,7 +6,7 @@ Resource limits keep requests from exhausting the service. They are coarse engin
 
 At admission, check input bytes, media expansion, item counts, context/output sizes and concurrency before expensive copying or execution. Use existing product limits and admission machinery rather than adding another scheduler.
 
-Keep allocator/governor admission for major tensors, device storage and large workspaces. Estimate other phase peaks conservatively when useful. An admission estimate used for concurrency or preflight must not also reserve the same tensor memory already governed by its allocator. Small objects and ordinary views need no individual credit. Do not traverse or copy complete data solely to improve accounting precision.
+Keep allocator access to nonblocking [memory grants](decisions/hosting.md#who-can-make-which-decision) for major tensors, device storage and large workspaces. Estimate other phase peaks conservatively when useful. An admission estimate used for concurrency or preflight must not also reserve the same tensor memory already governed by its allocator. Small objects and ordinary views need no individual credit. Do not traverse or copy complete data solely to improve accounting precision.
 
 Use native fuel/size limits for potentially pathological regex, grammar and template operations. Check cancellation or deadlines at meaningful loop boundaries. Independent operations may use local limits; an exhausted operation must not retry indefinitely by refreshing its fuel. Do not force bytes, tokens and unrelated VM instructions into one work currency, or evenly split a budget across items when this rejects valid uneven workloads.
 

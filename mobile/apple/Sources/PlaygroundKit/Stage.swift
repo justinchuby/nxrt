@@ -51,7 +51,7 @@ public final class Stage: Sendable {
 
   public static func withModel<T: Sendable>(
     _ name: String, _ graph: URL, maxLoadBytes: Int? = nil,
-    admission: HostAdmission? = nil, metadataRoot: URL? = nil, sidecar: (URL, String)? = nil,
+    admission: ConcurrencyLimiter? = nil, metadataRoot: URL? = nil, sidecar: (URL, String)? = nil,
     _ body: @Sendable (Model) async throws -> T
   ) async throws -> T {
     let directory = try stage(name, graph, metadataRoot, sidecar)
@@ -82,7 +82,7 @@ public final class Stage: Sendable {
   }
 
   public static func load(_ name: String, _ graph: URL, maxLoadBytes: Int? = nil,
-                          admission: HostAdmission? = nil, execution: Stage.Execution = .tensors,
+                          admission: ConcurrencyLimiter? = nil, execution: Stage.Execution = .tensors,
                           externalData: (URL, String)? = nil, metadataRoot: URL? = nil) async throws -> Stage {
     let fm = FileManager.default
     let directory = try stage(name, graph, metadataRoot, externalData)

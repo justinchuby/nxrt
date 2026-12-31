@@ -1,6 +1,6 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubSelection
 import ai.nxrt.Utterances
 import ai.nxrt.CaptionWindow
@@ -53,7 +53,7 @@ private suspend fun Context.samples(): List<FloatArray> {
     }
 }
 
-internal suspend fun Context.cohereCaptions(selection: HubSelection, root: File, host: HostAdmission,
+internal suspend fun Context.cohereCaptions(selection: HubSelection, root: File, host: ConcurrencyLimiter,
                                            sample: Boolean, stop: Deferred<Unit>, timeline: (String) -> Unit, ready: () -> Unit,
                                            update: (String, String) -> Unit) {
     Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->

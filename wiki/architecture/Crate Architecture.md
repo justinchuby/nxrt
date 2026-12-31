@@ -85,7 +85,7 @@ flowchart TB
 
 例如，HTTP 层接收一张图片，服务运行时把请求交给指定模型的 worker。共享预处理按模型
 契约准备输入，引擎再按工作流调用视觉组件和解码器。Rust 应用可以复用同一套服务运行时，
-自己决定如何接收请求、返回结果。参见 [Rust 服务 API](../../docs/RUST_SERVING.md)。
+自己决定如何接收请求、返回结果。参见 [Rust 服务 API](../../docs/server/RUST_SERVING.md)。
 
 ## 原生运行时层
 

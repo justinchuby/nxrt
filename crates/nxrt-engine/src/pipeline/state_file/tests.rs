@@ -389,7 +389,7 @@ fn workflow_file_preserves_real_effect_and_output_protocol_continuations_across_
             }
         })?;
         let manifest_length = u64::from_le_bytes(invalid[40..48].try_into()?);
-        let manager = destination.governor().process_memory_manager();
+        let manager = destination.resources().allocation_registry();
         let used = manager.process_used(nxrt_memory_api::Tier::Host);
         let mut reader = std::io::Cursor::new(&invalid);
         let error = destination
@@ -557,7 +557,7 @@ fn real_worker_reset_keeps_actual_table_capacity_admitted_until_worker_drop() ->
     let mut engine = engine(package.path())?;
     let owner = engine.create_session()?;
     let scope = engine.workflow.worker.session_allocation_scope.clone();
-    let manager = engine.governor().process_memory_manager();
+    let manager = engine.resources().allocation_registry();
     let model_baseline = manager.process_used(Tier::Host);
     engine
         .workflow

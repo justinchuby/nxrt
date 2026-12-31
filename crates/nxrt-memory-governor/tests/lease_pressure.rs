@@ -1,6 +1,6 @@
 use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryGovernor, MemoryLease,
+    HolderId, LeaseAccounting, LeaseLedger, MemoryAuthority, MemoryLease, MemoryLedger,
     PressureRegistration, PressureResponder,
 };
 use std::error::Error;
@@ -20,7 +20,7 @@ enum Release {
     Reenter,
 }
 struct Cache {
-    governor: LedgerGovernor,
+    governor: MemoryLedger,
     payload: Mutex<Option<Payload>>,
     calls: AtomicUsize,
     want: AtomicU64,
@@ -79,7 +79,7 @@ impl PressureResponder for Noop {
     }
 }
 fn cache(
-    governor: &LedgerGovernor,
+    governor: &MemoryLedger,
     bytes: u64,
     release: Release,
 ) -> (Arc<Cache>, PressureRegistration) {
@@ -107,7 +107,7 @@ fn cache(
 #[test]
 fn lease_pressure_reserve_grow_and_sibling_share_shortfall_admission() {
     for path in ["reserve", "grow", "sibling"] {
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 32, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 32, 0));
         let (cache, _registration) = cache(&governor, 16, Release::Actual);
         let mut kv = governor
             .reserve(Tier::Host, 8, MemoryRole::KvCache, HolderId::new(2))
@@ -150,7 +150,7 @@ fn lease_pressure_reserve_grow_and_sibling_share_shortfall_admission() {
 #[test]
 fn lease_pressure_uses_actual_books_and_preserves_callback_errors() {
     for release in [Release::Underreport, Release::Overreport, Release::Error] {
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 16, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 16, 0));
         let (cache, _registration) = cache(&governor, 16, release);
         let result = governor.reserve(Tier::Host, 16, MemoryRole::KvCache, HolderId::new(2));
         match release {
@@ -191,7 +191,7 @@ fn lease_pressure_uses_actual_books_and_preserves_callback_errors() {
 }
 #[test]
 fn lease_pressure_reentry_is_bounded_and_later_rounds_remain_enabled() {
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, 16, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(0, 16, 0));
     let (cache, _registration) = cache(&governor, 16, Release::Reenter);
     for round in 1..=3 {
         assert!(matches!(
@@ -204,10 +204,10 @@ fn lease_pressure_reentry_is_bounded_and_later_rounds_remain_enabled() {
 }
 #[test]
 fn lease_pressure_registration_is_weak_cancellable_and_authority_scoped() {
-    let governor = LedgerGovernor::new(LeaseLedger::new(16, 16, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(16, 16, 0));
     let (cache, registration) = cache(&governor, 16, Release::Actual);
     let registry = governor.pressure_registry(Tier::Host).unwrap();
-    let foreign = LedgerGovernor::new(LeaseLedger::new(0, 16, 0));
+    let foreign = MemoryLedger::new(LeaseLedger::new(0, 16, 0));
     assert!(
         registry
             .validate(foreign.authority_id(Tier::Host), Tier::Host)

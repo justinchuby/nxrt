@@ -2362,7 +2362,7 @@ mod tests {
     fn conversion_budget_binds_before_any_floating_source_is_read() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool, MemoryAuthority};
         const R: usize = 3;
         const H: usize = 4;
         const I: usize = 5;
@@ -2438,7 +2438,7 @@ mod tests {
             }
             let books = RecordingGovernor::new_host(req.capacity.minimum());
             let pool = HostWorkspacePool::governed(
-                &ProcessMemoryManager::new().unwrap(),
+                &AllocationRegistry::new().unwrap(),
                 std::sync::Arc::new(books.clone()),
             )
             .unwrap();
@@ -2493,7 +2493,7 @@ mod tests {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_ep_api::DevicePtrMut;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool, MemoryAuthority};
         use std::sync::Arc;
         const ROWS: usize = 3;
         const H: usize = 4;
@@ -2519,7 +2519,7 @@ mod tests {
             let kernel = workspace_kernel(threshold);
             let bytes = ROWS * (H + H) * 4 * if threshold <= 96 { K } else { 1 } + ROWS * H * 4;
             let books = RecordingGovernor::new_host(bytes as u64);
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
             let cpu = CpuExecutionProvider::with_resources(
                 crate::CpuMemoryResources::default()
@@ -2742,7 +2742,7 @@ mod tests {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_ep_api::DevicePtrMut;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool, MemoryAuthority};
         use std::sync::Arc;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
@@ -2850,7 +2850,7 @@ mod tests {
                             ((bound * widths + rows * hidden) * 4) as u64
                         );
                         let books = RecordingGovernor::new_host(req.capacity.minimum());
-                        let manager = ProcessMemoryManager::new().unwrap();
+                        let manager = AllocationRegistry::new().unwrap();
                         let backing_pool =
                             HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
                         let cpu = CpuExecutionProvider::with_resources(

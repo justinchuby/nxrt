@@ -7,7 +7,7 @@ use nxrt_ep_api::{
 use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, WeightRef, static_shape};
 use nxrt_memory_api::DeviceKey;
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 use nxrt_session::{InferenceSession, PluginExecutionProvider, Tensor};
 
 fn main() -> anyhow::Result<()> {
@@ -19,8 +19,8 @@ fn main() -> anyhow::Result<()> {
     let offset: usize = offset.parse().context("parse GGUF bank offset")?;
     let (k, columns, experts, selections) = (2048, 512, 256, 8);
     let length = k * columns * experts / 256 * 144;
-    let manager = ProcessMemoryManager::new()?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new()?;
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         32_u64 << 30,

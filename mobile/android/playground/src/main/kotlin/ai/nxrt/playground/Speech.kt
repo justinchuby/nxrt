@@ -86,7 +86,7 @@ internal class SpeechTiming(
 
 private class Transcript(val text: String, val timing: SpeechTiming? = null, val samples: Int = 0)
 
-private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, host: ai.nxrt.HostAdmission): Transcript {
+private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, host: ai.nxrt.ConcurrencyLimiter): Transcript {
     val start = elapsedRealtimeNanos()
     val signal = waveform(uri)
     val model = pin.open(root)
@@ -103,7 +103,7 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
         recognized - prepared, elapsedRealtimeNanos() - recognized))
 }
 
-internal inline fun <T> Context.withCTC(graph: File, host: ai.nxrt.HostAdmission, block: (ai.nxrt.CTCModel) -> T): T {
+internal inline fun <T> Context.withCTC(graph: File, host: ai.nxrt.ConcurrencyLimiter, block: (ai.nxrt.CTCModel) -> T): T {
     val folder = Stage.assemble("nemo/ctc.json", listOf(graph to "model.onnx"))
     try {
         for ((asset, name) in listOf("nemo_features.onnx.textproto" to "features.onnx.textproto",
@@ -224,7 +224,7 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
 internal const val packageWindowLimit = 60 * 16_000
 
 internal suspend fun Context.transcribePackage(
-    file: File, uri: Uri?, host: ai.nxrt.HostAdmission, limit: Long
+    file: File, uri: Uri?, host: ai.nxrt.ConcurrencyLimiter, limit: Long
 ): String = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
     withContext(worker) {
         val samples = waveform(uri).toFloatArray()

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use nxrt_ep_api::{EpError, Result};
 use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, MemoryAuthorityId, MemoryGovernor, MemoryLease, PressureRegistration,
+    HolderId, MemoryAuthority, MemoryAuthorityId, MemoryLease, PressureRegistration,
     PressureResponder,
 };
 
@@ -64,9 +64,9 @@ impl Default for CpuWeightCacheLimits {
 ///
 /// ```
 /// use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, CpuWeightCacheLimits, DerivedWeightMemory};
-/// use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+/// use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let governor = LedgerGovernor::new(LeaseLedger::new(0, 1024 * 1024, 0));
+/// let governor = MemoryLedger::new(LeaseLedger::new(0, 1024 * 1024, 0));
 /// let resources = CpuMemoryResources::new(
 ///     DerivedWeightMemory::governed(&governor, HolderId::new(13))?,
 ///     CpuWeightCacheLimits { dense_bytes: 64 * 1024, expert_bytes: 512 * 1024 },
@@ -271,7 +271,7 @@ impl CpuMemoryResources {
     }
     fn native_domain(
         &self,
-        manager: &nxrt_memory_governor::ProcessMemoryManager,
+        manager: &nxrt_memory_governor::AllocationRegistry,
         authority: &nxrt_memory_governor::RegisteredMemoryAuthority,
     ) -> std::result::Result<nxrt_ep_api::resources::ResourceDomain, MemoryError> {
         if let Some(domain) = &self.native_domain
@@ -381,7 +381,7 @@ impl IdleCacheRegistry {
 
 impl DerivedWeightMemory {
     pub fn governed(
-        governor: &dyn MemoryGovernor,
+        governor: &dyn MemoryAuthority,
         holder: HolderId,
     ) -> std::result::Result<Self, MemoryError> {
         let authority = governor.authority_id(Tier::Host);
@@ -567,16 +567,16 @@ impl DerivedWeightGrant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_memory_governor::{LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryAuthorityId};
+    use nxrt_memory_governor::{LeaseAccounting, LeaseLedger, MemoryAuthorityId, MemoryLedger};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn early_resource_domain_requires_actual_process_and_authority() {
         use nxrt_ep_api::resources::ResourceDomain;
         use nxrt_memory_api::DeviceKey;
-        use nxrt_memory_governor::{HostWorkspacePool, ProcessMemoryManager};
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool};
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             128,
@@ -596,7 +596,7 @@ mod tests {
         let buffers = crate::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
         let resources = resources.with_buffer_memory(buffers).unwrap();
         assert!(resources.resource_domain().unwrap().is_same_domain(&domain));
-        let other_manager = ProcessMemoryManager::new().unwrap();
+        let other_manager = AllocationRegistry::new().unwrap();
         let other_pool = HostWorkspacePool::governed(&other_manager, books.clone()).unwrap();
         let (other_manager, authority) = other_pool.registered_funding();
         let foreign_process = ResourceDomain::new(other_manager);
@@ -609,7 +609,7 @@ mod tests {
                 .with_resource_domain(foreign_process)
                 .is_err()
         );
-        let different_books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let different_books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             128,
@@ -633,10 +633,10 @@ mod tests {
     fn native_domains_keep_actual_books_and_provider_forks_in_both_attachment_orders() {
         use nxrt_ep_api::{ExecutionProvider, resources::ResourceClass};
         use nxrt_memory_api::DeviceKey;
-        use nxrt_memory_governor::{HostWorkspacePool, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool};
         for workspace_first in [false, true] {
-            let manager = ProcessMemoryManager::new().unwrap();
-            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let manager = AllocationRegistry::new().unwrap();
+            let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 128,
@@ -707,11 +707,11 @@ mod tests {
         WrongBooks,
     }
     struct SubstitutingGovernor {
-        expected: LedgerGovernor,
-        foreign: LedgerGovernor,
+        expected: MemoryLedger,
+        foreign: MemoryLedger,
         response: Response,
     }
-    impl MemoryGovernor for SubstitutingGovernor {
+    impl MemoryAuthority for SubstitutingGovernor {
         fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
             self.expected.authority_id(tier)
         }
@@ -756,8 +756,8 @@ mod tests {
             Response::WrongBooks,
         ] {
             let governor = SubstitutingGovernor {
-                expected: LedgerGovernor::new(LeaseLedger::new(16, 16, 0)),
-                foreign: LedgerGovernor::new(LeaseLedger::new(16, 16, 0)),
+                expected: MemoryLedger::new(LeaseLedger::new(16, 16, 0)),
+                foreign: MemoryLedger::new(LeaseLedger::new(16, 16, 0)),
                 response,
             };
             let result = DerivedWeightMemory::governed(&governor, HolderId::new(13));
@@ -811,7 +811,7 @@ mod tests {
 
     #[test]
     fn shared_pressure_requests_only_the_shortfall_and_does_not_retain_registered_caches() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 32, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 32, 0));
         let source = DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap();
         let idle = || {
             let WeightAdmission::Granted(grant) = source.try_grant(8).unwrap() else {
@@ -874,10 +874,10 @@ mod tests {
     #[test]
     fn derived_source_validates_optional_pressure_capabilities_without_losing_grant_ownership() {
         struct View {
-            books: LedgerGovernor,
+            books: MemoryLedger,
             registry: Option<nxrt_memory_governor::PressureRegistry>,
         }
-        impl MemoryGovernor for View {
+        impl MemoryAuthority for View {
             fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
                 self.books.authority_id(tier)
             }
@@ -903,8 +903,8 @@ mod tests {
                 self.books.used(tier)
             }
         }
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 16, 0));
-        let foreign = LedgerGovernor::new(LeaseLedger::new(0, 16, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 16, 0));
+        let foreign = MemoryLedger::new(LeaseLedger::new(0, 16, 0));
         for registry in [
             books.pressure_registry(Tier::Device).unwrap(),
             foreign.pressure_registry(Tier::Host).unwrap(),
@@ -949,7 +949,7 @@ mod tests {
                 ))
             }
         }
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 16, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 16, 0));
         let source = DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap();
         let broken = Arc::new(Broken);
         source.register_idle_cache(&broken);
@@ -1020,7 +1020,7 @@ mod tests {
         }
     }
     struct FaultingGovernor(Arc<FaultingBooks>);
-    impl MemoryGovernor for FaultingGovernor {
+    impl MemoryAuthority for FaultingGovernor {
         fn authority_id(&self, _tier: Tier) -> MemoryAuthorityId {
             self.0.identity
         }
@@ -1049,7 +1049,7 @@ mod tests {
             FailureKind::Capacity,
         ] {
             let books = Arc::new(FaultingBooks {
-                identity: LedgerGovernor::new(LeaseLedger::new(0, 16, 0)).authority_id(Tier::Host),
+                identity: MemoryLedger::new(LeaseLedger::new(0, 16, 0)).authority_id(Tier::Host),
                 kind,
                 attempts: AtomicUsize::new(0),
             });

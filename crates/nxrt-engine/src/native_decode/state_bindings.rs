@@ -2019,10 +2019,10 @@ pub(super) mod fixed_slot_tests {
     fn retained_fixture_resources() -> anyhow::Result<nxrt_ep_cpu::CpuMemoryResources> {
         use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
         use nxrt_memory_api::DeviceKey;
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
-        let manager = ProcessMemoryManager::new()?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new()?;
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64 << 20,
@@ -2628,7 +2628,7 @@ pub(super) mod fixed_slot_tests {
             kv.multi_slot_alias = Some(MultiSlotAlias::FixedRows(2));
             decoder.kv_dirty_rows = decoder.current_len();
         }
-        let governor = nxrt_memory_governor::LedgerGovernor::new(
+        let governor = nxrt_memory_governor::MemoryLedger::new(
             nxrt_memory_governor::LeaseLedger::new(0, 1 << 20, 0),
         );
         let (block, _lease) = peer.export_tiered_prefix_block(None, Some("hybrid"), &governor)?;

@@ -50,6 +50,9 @@ impl Emitter<'_, '_> {
             self.inputs.values.extend(node.output_values().zip(result));
             return Ok(());
         }
+        let mut attention = attention;
+        let fixed_lengths = uniform_attention_length(graph, node)
+            .is_some_and(|length| attention.fold_full_lengths(&shapes, length));
         let sparse_source = sparse;
         let inputs = node
             .inputs()
@@ -57,7 +60,7 @@ impl Emitter<'_, '_> {
             .zip(&shapes)
             .enumerate()
             .map(|(idx, (slot, shape))| {
-                if idx == 3 && sparse_source.is_some() {
+                if (idx == 3 && sparse_source.is_some()) || (idx == 6 && fixed_lengths) {
                     return Ok(None);
                 }
                 let empty_cache = shape.contains(&0);

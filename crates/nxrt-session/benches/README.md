@@ -130,7 +130,7 @@ outside timing. A resident run with unlimited headroom provides reference bits;
 in inline mode this is the same storage/arithmetic path, not an independent
 arithmetic oracle. Emitted output bits must also agree across implementation builds.
 
-The timed governor is the production LedgerGovernor, without observer atomics.
+The timed governor is the production MemoryLedger, without observer atomics.
 The pool's discovered retained physical workspace is funded alongside exactly
 one complete 2,048-byte expert payload. Constant source/shape and stable pool
 owners/charges are checked outside timing. Mmap mode additionally checks route

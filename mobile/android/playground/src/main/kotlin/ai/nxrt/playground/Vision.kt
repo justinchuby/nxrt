@@ -105,7 +105,7 @@ internal fun Bitmap.input(): Tensor {
 
 internal data class Prediction(val labels: String, val subject: String)
 
-internal inline fun <T> Context.withNormalizer(host: ai.nxrt.HostAdmission, block: (Stage) -> T): T {
+internal inline fun <T> Context.withNormalizer(host: ai.nxrt.ConcurrencyLimiter, block: (Stage) -> T): T {
     val graph = File.createTempFile("mobilenet_input", ".onnx.textproto", cacheDir)
     return try {
         assets.open("mobilenet_input.onnx.textproto").use { src -> graph.outputStream().use { src.copyTo(it) } }
@@ -115,7 +115,7 @@ internal inline fun <T> Context.withNormalizer(host: ai.nxrt.HostAdmission, bloc
     }
 }
 
-internal suspend fun Context.normalized(bitmap: Bitmap, host: ai.nxrt.HostAdmission): Tensor {
+internal suspend fun Context.normalized(bitmap: Bitmap, host: ai.nxrt.ConcurrencyLimiter): Tensor {
     val inputs = withNormalizer(host) { it.run(mapOf("rgb" to bitmap.input()), listOf("input")) }
     currentCoroutineContext().ensureActive()
     return inputs.getValue("input")
@@ -131,7 +131,7 @@ private fun Tensor.bitmap(): Bitmap {
     return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
 }
 
-internal inline fun <T> Context.withClassifier(graph: File, host: ai.nxrt.HostAdmission, run: (ClassificationModel) -> T): T {
+internal inline fun <T> Context.withClassifier(graph: File, host: ai.nxrt.ConcurrencyLimiter, run: (ClassificationModel) -> T): T {
     val folder = Stage.assemble("mobilenet/rgb.json", listOf(graph to "model.onnx"))
     try {
         for ((name, leaf) in listOf("mobilenet_input.onnx.textproto" to "input.onnx.textproto", "synset.txt" to "synset.txt")) {
@@ -235,7 +235,7 @@ internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: 
 
 private data class Segmentation(val photo: Bitmap, val mask: Bitmap, val overlay: Bitmap, val percent: Int)
 
-private suspend fun segment(source: Bitmap, model: File, host: ai.nxrt.HostAdmission): Segmentation {
+private suspend fun segment(source: Bitmap, model: File, host: ai.nxrt.ConcurrencyLimiter): Segmentation {
     currentCoroutineContext().ensureActive()
     val output = Stage.withModel("u2netp", model, maxLoadBytes = 5_000_000, admission = host) {
         it.prepareForeground().segmentAligned(source.input())
@@ -310,7 +310,7 @@ private fun kolamInput(seed: Int): Tensor {
 
 private data class Pattern(val image: Bitmap, val summary: String)
 
-private suspend fun generatePattern(seed: Int, model: File, host: ai.nxrt.HostAdmission): Pattern {
+private suspend fun generatePattern(seed: Int, model: File, host: ai.nxrt.ConcurrencyLimiter): Pattern {
     val output = Stage.open("kolam", model.absolutePath, maxLoadBytes = 3_000_000, admission = host).use {
         it.run(mapOf("noise" to kolamInput(seed)), listOf("picture")).getValue("picture")
     }

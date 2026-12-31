@@ -1,6 +1,6 @@
 package ai.nxrt.consumer
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubFileLink
 import ai.nxrt.NxrtLibraryException
 import ai.nxrt.PackagePreview
@@ -20,7 +20,7 @@ class Check : Instrumentation() {
         val code = try {
             repeat(2) {
                 unavailable { Session.runtimeVersion }
-                unavailable { HostAdmission(1).close() }
+                unavailable { ConcurrencyLimiter(1).close() }
                 unavailable { StateOwner.kvCache(1).close() }
                 unavailable { HubFileLink.parse("https://huggingface.co/demo/test/blob/main/model.onnx") }
                 unavailable { Tokenizer(byteArrayOf()).close() }

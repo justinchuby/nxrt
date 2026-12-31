@@ -369,11 +369,11 @@ fn rejection_and_page_exhaustion_do_not_publish_or_leak_candidates() -> anyhow::
     );
     use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
     let layers = vec![LayerTensorConfig::new(1, 2)];
     let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
     let bytes = PageTable::planned_pool_bytes(4, 1, &layers, Some(&quant));
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(0, bytes, 0));
     let mut cache =
         PagedKvCache::new_leased(4, quant, layers, 1, &governor, Tier::Host, HolderId::new(1))?;
     let parent = cache.create_sequence();

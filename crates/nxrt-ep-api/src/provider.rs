@@ -2003,14 +2003,14 @@ pub trait SealedDeviceAllocation: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct HostPayloadFunding {
     authority: nxrt_memory_governor::MemoryAuthorityId,
-    manager: nxrt_memory_governor::ProcessMemoryManager,
+    manager: nxrt_memory_governor::AllocationRegistry,
 }
 impl HostPayloadFunding {
     /// Providers must supply the authority and manager retained by their actual
     /// ordinary-buffer owner, rather than a separately configured budget.
     pub fn new(
         authority: nxrt_memory_governor::MemoryAuthorityId,
-        manager: nxrt_memory_governor::ProcessMemoryManager,
+        manager: nxrt_memory_governor::AllocationRegistry,
     ) -> Self {
         Self { authority, manager }
     }
@@ -2018,7 +2018,7 @@ impl HostPayloadFunding {
     pub fn matches(
         &self,
         authority: nxrt_memory_governor::MemoryAuthorityId,
-        manager: &nxrt_memory_governor::ProcessMemoryManager,
+        manager: &nxrt_memory_governor::AllocationRegistry,
     ) -> bool {
         self.authority == authority && self.manager.is_same_instance(manager)
     }
@@ -3358,7 +3358,7 @@ pub trait ExecutionProvider: Send + Sync {
 
     fn adopt_memory_governor(
         &self,
-        _governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        _governor: &dyn nxrt_memory_governor::MemoryAuthority,
         _tier: nxrt_memory_api::Tier,
         _holder: nxrt_memory_governor::HolderId,
     ) -> Result<u64> {
@@ -4612,19 +4612,19 @@ mod tests {
     fn a_managed_buffer_keeps_charge_attached_to_bound_ownership() {
         use nxrt_memory_api::{DeviceKey, HostAllocator, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            AllocationPublication, AllocationRequest, LeaseLedger, LedgerGovernor, MemoryGovernor,
-            ProcessMemoryManager,
+            AllocationPublication, AllocationRegistry, AllocationRequest, LeaseLedger,
+            MemoryAuthority, MemoryLedger,
         };
         use std::sync::Arc;
 
         #[derive(Debug)]
         struct Pin;
 
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let context = manager
             .register_provider_context(DeviceKey::HOST, "host context", Arc::new(Pin))
             .unwrap();
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024,
@@ -4635,7 +4635,7 @@ mod tests {
                 DeviceKey::HOST,
                 "host authority",
                 Arc::new(Pin),
-                governor.clone() as Arc<dyn MemoryGovernor + Send + Sync>,
+                governor.clone() as Arc<dyn MemoryAuthority + Send + Sync>,
             )
             .unwrap();
         let holder = manager
@@ -4696,8 +4696,8 @@ mod tests {
     fn workspace_release_keeps_funding_until_physical_completion() {
         use nxrt_memory_api::{DeviceAllocator, DeviceKey, HostAllocator, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            AllocationPublication, AllocationRequest, LeaseLedger, LedgerGovernor,
-            ManagedAllocationState, MemoryGovernor, ProcessMemoryManager,
+            AllocationPublication, AllocationRegistry, AllocationRequest, LeaseLedger,
+            ManagedAllocationState, MemoryAuthority, MemoryLedger,
         };
 
         #[derive(Clone, Copy, Debug)]
@@ -4798,13 +4798,13 @@ mod tests {
         }
 
         for release in [Release::Fail, Release::Abandon, Release::Complete] {
-            let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let books = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 1024,
                 0,
             )));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let context = manager
                 .register_provider_context(
                     DeviceKey::HOST,

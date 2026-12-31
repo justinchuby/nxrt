@@ -41,32 +41,24 @@ fn original_position_history_native_full_snapshot_fork_foreign_authority_and_par
     std::fs::write(&path, source.bytes_with_tokenizer())?;
     let mut policy = config();
     policy.context_limit = std::num::NonZeroUsize::new(6);
-    let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let provider: Arc<crate::ResourceManager> = shared_import_authority();
     let prepared = Engine::prepare_model_source(
         &path,
         &policy,
         Some(provider.clone()),
         ModelLoadControl::uncancelled(),
     )?;
-    let foreign: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
-    let error = Engine::from_prepared_with_memory_authority_provider(
-        prepared.clone(),
-        policy.clone(),
-        foreign,
-    )
-    .err()
-    .expect("foreign actual Host authority must refuse");
+    let foreign: Arc<crate::ResourceManager> = shared_import_authority();
+    let error = Engine::from_prepared_with_resources(prepared.clone(), policy.clone(), foreign)
+        .err()
+        .expect("foreign actual Host authority must refuse");
     assert!(
         format!("{error:#}").contains("different Host/process authority"),
         "{error:#}"
     );
-    let mut primary = Engine::from_prepared_with_memory_authority_provider(
-        prepared.clone(),
-        policy.clone(),
-        provider.clone(),
-    )?;
-    let mut fork =
-        Engine::from_prepared_with_memory_authority_provider(prepared, policy, provider)?;
+    let mut primary =
+        Engine::from_prepared_with_resources(prepared.clone(), policy.clone(), provider.clone())?;
+    let mut fork = Engine::from_prepared_with_resources(prepared, policy, provider)?;
     // Real source inputs near Int32 max; state records coordinates, not indices.
     let positions = [i32::MAX - 3, i32::MAX - 2];
     let routed = nxrt_session::Tensor::from_i64(
@@ -91,8 +83,7 @@ fn original_position_history_native_full_snapshot_fork_foreign_authority_and_par
         .unwrap()
         .snapshot_past()?;
     assert_real_position_snapshot(&baseline, &positions);
-    let step =
-        || nxrt_session::Tensor::from_i64(&[1, 1], &[i64::from(i32::MAX - 1)]).unwrap();
+    let step = || nxrt_session::Tensor::from_i64(&[1, 1], &[i64::from(i32::MAX - 1)]).unwrap();
     let first = primary
         .native_decode_session_mut()
         .unwrap()

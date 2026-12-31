@@ -1,6 +1,6 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
@@ -30,7 +30,7 @@ private fun ImageProxy.orientedFrame(): Bitmap {
 }
 
 /** Keep one prepared classification workflow alive for the capture. */
-internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: File, host: HostAdmission,
+internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: File, host: ConcurrencyLimiter,
                                         show: (Bitmap, Prediction) -> Unit) {
     val provider = withContext(Dispatchers.IO) {
         ProcessCameraProvider.getInstance(this@liveCamera).get(10, TimeUnit.SECONDS)

@@ -1,6 +1,6 @@
 # 5a · From models to applications
 
-Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-30T23:43:19-08:00`
+Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-31T08:01:32-08:00`
 
 A developer ships live captions. Six months later a better recognizer comes
 along. The old model uses an encoder and a decoder. Its replacement uses a
@@ -24,21 +24,66 @@ and the rules for turning overlapping windows into text. Moving those rules
 to a reusable driver lets the app keep the decisions it actually owns,
 such as microphone access and when a subtitle should fade.
 
+## What can this package do here?
+
+A speech decoder that returns logits and a recognizer that streams
+captions might use the same acoustic graph. An app must discover the
+promise made at the package boundary. The filename, a dynamic time axis
+and a successful graph load cannot answer that question.
+
+```mermaid
+flowchart TD
+  A["Inspect inference metadata and declared entries"] --> B["Match typed ports and effects"]
+  D["Trusted drivers installed on this host"] --> B
+  B --> C["Describe available interfaces and exclusions"]
+  C --> Q{"Required contract and delivery supported?"}
+  Q -->|no| F["Explain the missing capability"]
+  Q -->|yes| P["Prepare selected entry on this device"]
+  R["Provider capabilities and resource limits"] --> P
+  P -->|admitted| W["Drive the declared workflow"]
+  P -->|unavailable| F
+  W --> O["Deliver outputs under the publication contract"]
+```
+
+**Declared, resolved and runnable are different claims.** The package
+declares what its programs do. A compatible trusted driver can project
+those programs into an application interface. Hardware, installed providers
+and current budgets determine whether that interface can run here. A package
+cannot install its own trusted code or grant itself device access.
+
+In the [Rust discovery implementation](../../crates/nxrt-engine/src/application/discovery.rs),
+a descriptor identifies the entry, contract and version. It can report
+`Unavailable` with a field and reason, or `NeedsPreparation` when the
+interface matches but graph, placement and memory checks remain. A host
+can therefore reject a clip-only entry early. A positive match still
+leaves the latency question open.
+
 ## A verb is a useful interface
 
-Consider two calls in a prospective SDK.
+**Proposed SDK, shown in pseudocode.** A recorder needs a final transcript.
+A caption app also needs text before the recording ends. Make the caller
+state that requirement while the microphone is still closed.
 
 ```swift
-let speech = try await model.prepare(.transcription)
-let text = try await speech.transcribe(recording)
+let recorder = try await model.prepare(.transcription)
+let text = try await recorder.transcribe(recording)
 ```
 
 ```swift
-// Only when the selected interface supports incremental delivery.
-for try await update in speech.stream(microphone.frames) {
-    subtitles.apply(update)
+do {
+    let captions = try await model.prepare(
+        .transcription, requiring: .incrementalDelivery)
+    for try await update in captions.stream(microphone.frames) {
+        subtitles.apply(update)
+    }
+} catch CapabilityError.unsupported(.incrementalDelivery) {
+    showMessage("This model returns text only after recording ends.")
 }
 ```
+
+A clip-only model fails the second preparation before the app reads audio.
+A successful check tells us the interface permits early results. We still
+have to measure whether the device delivers a useful caption in time.
 
 What happens when a factory wants a verb we have never heard of? A vibration
 sensor feeds a model that estimates the risk of a bearing failing. Waiting
@@ -68,7 +113,10 @@ A caption appears as “good”, becomes “good morning”, then commits. The
 next caption says “how are” when the user stops the recording. Suppose the
 engine aborts the second turn. Keep “good morning” and remove “how are”.
 If the second commit won the race, keep both. The same tap can produce
-either outcome. Only the engine knows which state it published.
+either outcome. The app requests cancellation and waits for the
+reported outcome before finalizing the display. Follow [the same tap
+through publication](07-state.md#did-the-second-caption-commit) and
+[workspace reuse](08-scheduling.md#follow-the-resources).
 
 One run can span many turns. A microphone packet might complete no turn
 at all. A display update can combine several committed windows. A useful
@@ -99,6 +147,16 @@ choose a font, the SDK can leave that choice to the app.
 | Multimodal app | Component ordering assumptions hidden in a demo |
 | Independent provider | A plugin contract that works only with private runtime types |
 
+## Who keeps the model warm?
+
+**Design target.** A recorder calls `transcribe` once when the user saves a memo. A voice
+assistant calls it between turns while a language model and a synthesizer
+share the device. The verb can stay the same. In the first case the caller
+can own the model directly. In the second it can delegate residency and
+contention to an [in-process Model Host](../architecture/decisions/hosting.md).
+The application still decides whether an interruption cancels the reply.
+That decision depends on what the user heard.
+
 ## The client we did not write
 
 A client submits a video job and closes the connection. Another client
@@ -111,7 +169,7 @@ translates a client's expectations into public serving operations. If it
 has to implement its own diffusion loop to deliver the video, we have
 learned something about the limits of our execution interface.
 
-NXRT's [six-route test](../../crates/nxrt-server/tests/workflow_http/world_model_routes.rs)
+**Test package evidence.** NXRT's [six-route test](../../crates/nxrt-server/tests/workflow_http/world_model_routes.rs)
 drives one test package through chat, image, video, action and unified
 inference routes. The next question is whether an independent client can
 drive a real model such as Cosmos through a supported subset without a

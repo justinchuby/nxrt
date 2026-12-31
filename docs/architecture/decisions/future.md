@@ -1,6 +1,6 @@
 # How little runtime can a deployment need?
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T23:27:32-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T07:32:08-08:00`
 
 **Thought experiment.** Suppose an agent can write an excellent program
 for every model and hardware becomes cheap enough to dedicate a chip to
@@ -21,6 +21,22 @@ Some owner must arbitrate access, reclaim memory and invalidate stale code.
 
 ## Put generality where uncertainty remains
 
+**Where decisions stop moving.** A general build system can deliver a fixed component, a local library or a service that retains choices at runtime.
+
+```mermaid
+flowchart TD
+  A["Model contract and evaluation cases"] --> B["Validate legal implementations"]
+  B --> C["Fixed target and workload"]
+  B --> D["Known device, changing workload"]
+  B --> E["Shared or changing deployment"]
+  C --> F["Static calls and planned storage"]
+  D --> G["Prepared variants with runtime guards"]
+  E --> H["Dynamic placement and admission"]
+  F --> I["Check the same observable contract"]
+  G --> I
+  H --> I
+```
+
 | Stable facts | Useful place to settle the decision | What can remain live |
 | --- | --- | --- |
 | One fixed appliance | Build and validate offline | Bind I/O and report failure |
@@ -36,6 +52,21 @@ in-flight requests, switch new work at a safe boundary and retain a known
 good rollback option.
 
 ## What would ship on a microcontroller?
+
+**A possible build pipeline.** The firmware route can make placement and storage decisions before shipment. Other targets keep more decisions open.
+
+```mermaid
+flowchart TD
+    A["Portable Program"] --> B["Semantic optimization"]
+    B --> C["Target specialization"]
+    C --> D["Static memory planning"]
+    D --> E["Code generation"]
+    E --> F["Linking and dead-code elimination"]
+    F --> G["NXRT package"]
+    F --> H["Native library"]
+    F --> I["Standalone executable"]
+    F --> J["Embedded firmware component"]
+```
 
 **Design target.** Take a fixed audio detector that processes one frame at
 a time. Bound the accepted shapes, state, alignment, arithmetic and target

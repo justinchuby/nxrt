@@ -98,7 +98,7 @@ pub(super) fn inspect_source(
     root: &Path,
     weight: &AdapterWeightArtifact,
     artifact: &AdapterArtifact,
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
 ) -> anyhow::Result<JsonSourceInventory> {
     anyhow::ensure!(
         weight.format == AdapterWeightFormat::Json,
@@ -227,7 +227,7 @@ pub(super) fn inspect_source(
 mod tests {
     use super::*;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
     fn artifact() -> AdapterArtifact {
         AdapterArtifact {
@@ -254,7 +254,7 @@ mod tests {
         let bytes=br#"{"targets":{"literal.no-family.weight":{"a":[1,2,3,4,5,6],"b":[-1,2,3,4,5,6,7,8]}}}   "#;
         std::fs::write(root.path().join("factors.json"), bytes).unwrap();
         let artifact = artifact();
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 1 << 20, 0));
         let found = inspect_source(root.path(), &artifact.weights[0], &artifact, &books).unwrap();
         assert_eq!(found.digest, content_digest(bytes));
         let factor = &found.factors.entries[0];
@@ -309,7 +309,7 @@ mod tests {
         ];
         for &(bytes, expected) in cases {
             std::fs::write(root.path().join("factors.json"), bytes).unwrap();
-            let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, 1 << 20, 0));
             let error = match inspect_source(root.path(), &artifact.weights[0], &artifact, &books) {
                 Err(error) => format!("{error:#}"),
                 Ok(_) => panic!("invalid JSON source accepted"),
@@ -322,10 +322,10 @@ mod tests {
         }
         let bytes = r#"{"targets":{"x":{"a":[1,2],"b":[1,2]}}}"#;
         std::fs::write(root.path().join("factors.json"), bytes).unwrap();
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 0, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 0, 0));
         assert!(inspect_source(root.path(), &artifact.weights[0], &artifact, &books).is_err());
         assert_eq!(books.used(Tier::Host), 0);
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 1 << 20, 0));
         assert!(inspect_source(root.path(), &artifact.weights[0], &artifact, &books).is_ok());
         assert_eq!(books.used(Tier::Host), 0);
     }
@@ -333,7 +333,7 @@ mod tests {
     fn json_discovery_requires_an_implemented_dtype_before_source_io_and_can_retry_f32() {
         let root = tempfile::tempdir().unwrap();
         let mut artifact = artifact();
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 1 << 20, 0));
         for dtype in ["float16", "bfloat16"] {
             artifact.dtype = dtype.into();
             let error = match inspect_source(root.path(), &artifact.weights[0], &artifact, &books) {

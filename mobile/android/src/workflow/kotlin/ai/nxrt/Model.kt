@@ -52,7 +52,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     }
 
     companion object {
-        fun inspect(path: String, maxLoadBytes: Long? = null, admission: HostAdmission? = null,
+        fun inspect(path: String, maxLoadBytes: Long? = null, admission: ConcurrencyLimiter? = null,
                     placement: PlacementPolicy = PlacementPolicy.Automatic): Model {
             require((maxLoadBytes ?: 1) > 0) { "Choose a positive model load limit." }
             val ptr = admission.withGrant { grant ->

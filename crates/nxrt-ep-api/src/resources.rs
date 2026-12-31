@@ -3,7 +3,7 @@ use crate::{EpError, Result, WorkspaceView};
 use nxrt_ir::DeviceId;
 use nxrt_memory_api::MemoryRole;
 use nxrt_memory_governor::{
-    ExternalCapacityReservation, ProcessMemoryManager, RegisteredMemoryAuthority,
+    AllocationRegistry, ExternalCapacityReservation, RegisteredMemoryAuthority,
     RegisteredMemoryHolder,
 };
 use std::{
@@ -47,11 +47,11 @@ pub struct ResourceSlot {
     pub class: ResourceClass,
 }
 struct DomainInner {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     sources: std::sync::Mutex<Vec<Arc<FundingInner>>>,
 }
 struct FundingInner {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     authority: RegisteredMemoryAuthority,
     holder: RegisteredMemoryHolder,
 }
@@ -69,7 +69,7 @@ impl Drop for FundingInner {
 #[derive(Clone)]
 pub struct ResourceDomain(Arc<DomainInner>);
 impl ResourceDomain {
-    pub fn new(manager: &ProcessMemoryManager) -> Self {
+    pub fn new(manager: &AllocationRegistry) -> Self {
         Self(Arc::new(DomainInner {
             manager: manager.clone(),
             sources: std::sync::Mutex::new(Vec::new()),
@@ -155,7 +155,7 @@ impl ResourceDomain {
     }
     pub fn uses_registered_funding(
         &self,
-        manager: &ProcessMemoryManager,
+        manager: &AllocationRegistry,
         authority: &RegisteredMemoryAuthority,
     ) -> Result<bool> {
         if !self.0.manager.is_same_instance(manager) {
@@ -530,7 +530,7 @@ mod tests {
         }
         use nxrt_memory_governor::ProcessMemoryLimits;
         for (process_limit, authority_limit) in [(1024, 2048), (2048, 1024)] {
-            let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
                 host_bytes: process_limit,
                 ..ProcessMemoryLimits::UNLIMITED
             })
@@ -574,8 +574,8 @@ mod tests {
 
     #[test]
     fn cold_funding_matches_physical_books_and_process_across_model_domains() {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let other_manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
+        let other_manager = AllocationRegistry::new().unwrap();
         let shared = books(64);
         let other = books(64);
         let first_domain = domain(&manager, shared.clone());
@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(other_manager.process_used(Tier::Host), 0);
     }
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryAuthority, MemoryLedger};
     const KIND: ResourceBinding = ResourceBinding([1; 16]);
     fn slot(class: ResourceClass) -> ResourceSlot {
         ResourceSlot {
@@ -639,7 +639,7 @@ mod tests {
             NonNull::new(self.bytes.as_ptr().cast_mut().cast()).unwrap()
         }
     }
-    fn domain(manager: &ProcessMemoryManager, books: Arc<LedgerGovernor>) -> ResourceDomain {
+    fn domain(manager: &AllocationRegistry, books: Arc<MemoryLedger>) -> ResourceDomain {
         let authority = manager
             .register_authority(DeviceKey::HOST, "actual model books", Arc::new(()), books)
             .unwrap();
@@ -651,8 +651,8 @@ mod tests {
             domain
         }
     }
-    fn books(limit: u64) -> Arc<LedgerGovernor> {
-        Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    fn books(limit: u64) -> Arc<MemoryLedger> {
+        Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             limit,
@@ -674,10 +674,10 @@ mod tests {
     }
     #[test]
     fn one_model_envelope_uses_explicit_host_and_device_books_without_fallback() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let host = books(64);
         let device = DeviceKey::device(0);
-        let vram = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let vram = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             device, 64, 0, 0,
         )));
         let domain = domain(&manager, host.clone());
@@ -718,7 +718,7 @@ mod tests {
 
     #[test]
     fn child_borrows_share_one_grant_and_an_escaped_scope_keeps_the_domain_alive() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let books = books(128);
         let domain = domain(&manager, books.clone());
         let scope = scope(&domain, ResourceClass::StepWorkspace, 128);
@@ -787,7 +787,7 @@ mod tests {
                 Ok(())
             }
         }
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let books = books(128);
         let domain = domain(&manager, books.clone());
         let native = scope(&domain, ResourceClass::StepWorkspace, 128);
@@ -804,7 +804,7 @@ mod tests {
     }
     #[test]
     fn resource_classes_keep_their_actual_ledger_roles_and_lookup_cannot_relabel_them() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let books = books(128);
         let domain = domain(&manager, books.clone());
         let classes = [
@@ -845,7 +845,7 @@ mod tests {
     }
     #[test]
     fn scopes_from_distinct_model_domains_are_rejected_even_with_shared_books() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let books = books(128);
         let first = domain(&manager, books.clone());
         let other = domain(&manager, books.clone());
@@ -876,7 +876,7 @@ mod tests {
     }
     #[test]
     fn device_is_part_of_the_slot_without_changing_the_physical_funding_domain() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let books = books(128);
         let domain = domain(&manager, books.clone());
         let mut scopes = Vec::new();
@@ -924,7 +924,7 @@ mod tests {
     }
     #[test]
     fn duplicate_kind_and_class_is_rejected_without_consuming_caller_owners() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let books = books(128);
         let domain = domain(&manager, books.clone());
         let first = scope(&domain, ResourceClass::StepWorkspace, 32);

@@ -223,7 +223,7 @@ is also supported; supply exactly one prompt, not both forms.
 Run `nxrt serve ./model` and open **http://127.0.0.1:8080/**.
 The server embeds the official Llama Chat frontend; the terminal `run` command
 and its REPL have been removed. No frontend build or Node.js is needed at runtime.
-See [protocol compatibility](../../docs/LLAMA_CPP_COMPATIBILITY.md).
+See [protocol compatibility](../../docs/server/LLAMA_CPP_COMPATIBILITY.md).
 One-shot `generate` still supports Ctrl-C cancellation, `--stream`, compact
 terminal stats, and profiling.
 
@@ -284,7 +284,7 @@ cargo run --release -p nxrt-cli --features native-cuda --bin nxrt -- `
   generate .\path\to\model --prompt "Hello" --max-new-tokens 64 --profile
 ```
 
-See the [build guide](../../docs/build-features.md) for provider builds and separate reference tests.
+See the [build guide](../../docs/architecture/build-features.md) for provider builds and separate reference tests.
 
 ## Running from source
 

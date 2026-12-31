@@ -424,8 +424,7 @@ mod host_admission_lane_tests {
     use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, DerivedWeightMemory};
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-        ProcessMemoryManager,
+        AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
     };
     use std::sync::Arc;
     fn minimum() -> HostAdmissionRequirement {
@@ -438,13 +437,13 @@ mod host_admission_lane_tests {
     }
     #[test]
     fn synchronous_compute_retires_peak_and_preserves_exact_host_owner_funding() {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),

@@ -19,10 +19,20 @@ use std::path::PathBuf;
 #[derive(Default)]
 pub struct RuntimeBuilder {
     path: Option<PathBuf>,
+    resources: Option<std::sync::Arc<nxrt_engine::ResourceManager>>,
+    memory_limit: Option<u64>,
     parallel: Option<usize>,
     config: RuntimeConfig,
 }
 impl RuntimeBuilder {
+    pub fn resources(mut self, resources: std::sync::Arc<nxrt_engine::ResourceManager>) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+    pub fn memory_limit(mut self, bytes: u64) -> Self {
+        self.memory_limit = Some(bytes);
+        self
+    }
     pub fn model(mut self, path: impl Into<PathBuf>) -> Self {
         self.path = Some(path.into());
         self
@@ -44,12 +54,30 @@ impl RuntimeBuilder {
         if let Some(count) = self.parallel {
             self.config.parallel = ParallelWorkerCount::new(count).map_err(anyhow::Error::msg)?;
         }
-        let path = self
-            .path
-            .context("missing model directory, call .model(path) before build")?;
-        tokio::task::spawn_blocking(move || Runtime::load_with_config(&path, None, self.config))
-            .await
-            .context("model initialization worker stopped")?
+        anyhow::ensure!(
+            self.memory_limit.is_none()
+                || (self.resources.is_none() && self.config.engine_config.resources.is_none()),
+            "choose either memory_limit or a shared resource manager"
+        );
+        let resources = match self.memory_limit {
+            Some(bytes) => Some(nxrt_engine::ResourceManager::host_memory(bytes)?),
+            None => self.resources.or_else(|| {
+                self.config
+                    .engine_config
+                    .resources
+                    .as_ref()
+                    .map(|r| r.manager())
+            }),
+        };
+        if let Some(resources) = resources {
+            resources.bind(&mut self.config.engine_config)?;
+        }
+        tokio::task::spawn_blocking(move || match self.path {
+            Some(path) => Runtime::load_with_config(&path, None, self.config),
+            None => Runtime::load_from_specs(Vec::new(), self.config),
+        })
+        .await
+        .context("model initialization worker stopped")?
     }
 }
 

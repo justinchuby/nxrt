@@ -2,9 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use nxrt_engine::{
-    EmbeddingOptions, EncodedAudio, EngineGovernorError, EngineMemoryAccounting, FimConfig,
-    GenerationControl, GovernorSnapshot, KvNotApplicable, KvTelemetry, MemoryStrategyPlan,
-    ResourceLimit, ToolCallPolicy,
+    EmbeddingOptions, EncodedAudio, EngineMemoryAccounting, EngineResourceError, FimConfig,
+    GenerationControl, KvNotApplicable, KvTelemetry, MemoryStrategyPlan, ResourceLimit,
+    ResourceSnapshot, ToolCallPolicy,
 };
 use nxrt_engine::{Engine, GenerateOptions, GenerateRequest, TokenId};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -322,7 +322,7 @@ pub struct EngineDriver {
     /// Lock-free mirror of the KV page pool, readable during a generation.
     pub kv_telemetry: Arc<KvTelemetry>,
     /// Latest engine-ledger snapshot, readable without a driver-thread round trip.
-    pub resource_snapshot: Arc<Mutex<Option<GovernorSnapshot>>>,
+    pub resource_snapshot: Arc<Mutex<Option<ResourceSnapshot>>>,
     pub memory_strategy_plan: Arc<MemoryStrategyPlan>,
     /// Live model-wide device/host/disk ledgers shared by every worker.
     pub memory_accounting: Option<EngineMemoryAccounting>,
@@ -362,7 +362,7 @@ struct EngineWorkerState<DropProbe> {
     max_batch: usize,
     max_queue_depth: usize,
     generation_capacity: Arc<Semaphore>,
-    resource_snapshot: Arc<Mutex<Option<GovernorSnapshot>>>,
+    resource_snapshot: Arc<Mutex<Option<ResourceSnapshot>>>,
     worker_count: usize,
     _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
     _drop_probe: DropProbe,
@@ -374,7 +374,7 @@ struct EngineWorkerReady {
     native_slot: Option<Arc<crate::slots::NativeSlot>>,
     batching: Arc<BatchingReport>,
     kv_telemetry: Arc<KvTelemetry>,
-    resource_snapshot: Arc<Mutex<Option<GovernorSnapshot>>>,
+    resource_snapshot: Arc<Mutex<Option<ResourceSnapshot>>>,
     memory_strategy_plan: Arc<MemoryStrategyPlan>,
     memory_accounting: Option<EngineMemoryAccounting>,
     workflow_facts: WorkflowFacts,
@@ -513,7 +513,7 @@ fn prepare_engine_worker<DropProbe>(
     ));
     let effective_max_batch = batching.effective_max_batch;
     let continuous_batch_supported = engine.continuous_batch_manager(effective_max_batch).is_ok();
-    let memory_accounting = Some(engine.governor().memory_accounting());
+    let memory_accounting = Some(engine.resources().memory_accounting());
     let kv_telemetry = Arc::new(KvTelemetry::default());
     if engine.attach_kv_telemetry(Arc::clone(&kv_telemetry)) {
         kv_telemetry.set_applicable();
@@ -2484,7 +2484,7 @@ impl EngineDriver {
         Ok(rx)
     }
 
-    pub async fn resource_snapshot(&self) -> anyhow::Result<GovernorSnapshot> {
+    pub async fn resource_snapshot(&self) -> anyhow::Result<ResourceSnapshot> {
         let mut snapshot = self
             .resource_snapshot
             .lock()
@@ -2504,7 +2504,7 @@ impl EngineDriver {
     pub async fn set_vram_limit(
         &self,
         limit: ResourceLimit,
-    ) -> anyhow::Result<Result<GovernorSnapshot, EngineGovernorError>> {
+    ) -> anyhow::Result<Result<ResourceSnapshot, EngineResourceError>> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.primary_commands()
             .map_err(anyhow::Error::new)?

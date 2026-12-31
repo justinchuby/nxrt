@@ -1822,7 +1822,7 @@ phase acceptance target merely by being copied into this appendix.
 
 ## 15. References
 
-- [WEIGHT_OFFLOAD.md](../memory/WEIGHT_OFFLOAD.md) — Three-tier weight residency, `ExpertStore`, `ResourceGovernor`
+- [WEIGHT_OFFLOAD.md](../memory/WEIGHT_OFFLOAD.md) — Three-tier weight residency, `ExpertStore`, `ResourcePlan`
 - [MOE_EXPERT_PARALLELISM.md](../archive/quantization/MOE_EXPERT_PARALLELISM.md) — Session-per-GPU MoE architecture, `DispatchTransport` trait
 - [HETEROGENEOUS_PLACEMENT.md](../execution/HETEROGENEOUS_PLACEMENT.md) — CPU+CUDA fallback placement (ON HOLD)
 - [SCHEDULING.md](../archive/genai/SCHEDULING.md) — Adaptive scheduling, EP negotiation protocol (§8)

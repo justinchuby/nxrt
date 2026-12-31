@@ -226,8 +226,8 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
   #expect(try output["Y"]?.floats() == [0, 0, 2, 3])
 }
 
-@Test func sharedHostAdmission() async throws {
-  let host = try HostAdmission(limit: 0)
+@Test func sharedConcurrencyLimiter() async throws {
+  let host = try ConcurrencyLimiter(limit: 0)
   await #expect(throws: NXRTError.self) { try await Session.load(fixture, admission: host) }
   try host.setLimit(1)
   let first = try await Session.load(fixture, diagnostics: true, admission: host)

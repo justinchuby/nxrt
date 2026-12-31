@@ -1,6 +1,6 @@
 # 3 · What counts as an improvement?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:43:19-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
 
 A laptop application loads a model, answers one question and exits. A server
 keeps the same model resident for days. Both teams ask us to make inference
@@ -37,9 +37,34 @@ The benchmark estimates a saving of 1,800 ms. The average launch makes
 19.9 calls, so B **costs an extra 160.2 ms per launch**. Every measurement
 was accurate. We silently let the benchmark choose our users.
 
-This is **software overfitting**. Repeated selection rewards whatever
-works on the cases the optimizer sees. Even an agent that never reads a
-model name can specialize an entire system to the quirks of one test rig.
+![B saves 1,800 ms on a long benchmark launch but adds 160.2 ms per launch on average in the deployment mix.](figures/benchmark-reversal.svg)
+
+*Figure 3.1 · The ranking reverses when we change the mix of launches.
+Both bars use the same scale. Negative values favor B.*
+
+## Software overfitting
+
+The example above shows how a benchmark can misrepresent its users
+before an agent has changed a single line. Now let the agent use that
+benchmark to decide which changes survive, week after week.
+
+At first it removes work that every caller pays for. Later it moves more
+work into startup, retains larger buffers and specializes for the shapes
+that happen to appear in the suite. Each patch earns its place on the
+same evidence. Eventually the suite gets faster while unfamiliar
+workloads get slower. This is **software overfitting**. The optimizer
+can learn the peculiarities of a test rig without ever seeing its name.
+
+![Development cost keeps falling. Cost on independent workloads reaches a minimum at candidate four and then rises.](figures/software-overfitting.svg)
+
+*Figure 3.2 · A possible optimization history, drawn for illustration.
+The solid line guides selection. The dashed line comes from evaluating
+saved candidates independently after the search. We call these workloads
+held out because their results were withheld from the optimizer.*
+
+Candidate four looks best in hindsight. If we show the agent the dashed
+line and let it choose that candidate, we have used those workloads for
+selection too. We need fresh cases to estimate how well the choice travels.
 
 We can measure the effect on a proposed change. Let $P_0$ be the baseline
 and define the cost difference $d(w)=\ell(P,w)-\ell(P_0,w)$. Compare the
@@ -52,17 +77,20 @@ G(P;P_0)=
 $$
 
 A positive gap means the improvement travels less well than we expected.
-With elapsed milliseconds as the loss, the gap is 1,960.2 ms per launch. A gap can also
-reflect noise or a shift in workload mix. Break it down by device, shape
-and lifetime before blaming the code. A zero gap can describe two equally
+For Figure 3.1, treating the deployment mix as independent cases gives
+a gap of $160.2-(-1800)=1960.2$ ms per launch. We can explain the entire
+gap by the different mix of launches. A single gap cannot establish the
+repeated selection effect in Figure 3.2. Measurement noise can contribute
+as well. Break the gap down by device, shape and lifetime before
+blaming the code. A zero gap can describe two equally
 bad regressions, so always report both differences.
 
-## What should NXRT learn?
+## Can we defer the choice?
 
 If the application knows how often it will reuse a component, it can supply
 that information. If it does not, the runtime might begin with A and pay
 for B only when it expects **enough future calls** to recover the remaining
-preparation cost. The first hundred calls are already gone. Replaying
+preparation cost. Calls already served by A cannot repay a switch to B. Replaying
 recorded sessions with no access to future requests tests whether the
 policy could really have made the right decision at the time.
 
@@ -98,11 +126,27 @@ that made the optimization legal, such as a compatible packed layout, and
 test it on a different model. Also test an almost identical case in which
 one precondition fails. This checks where the optimization stops.
 
-Give agents representative development workloads. Reserve independent
-workloads, devices and failure cases for validation. Rotate held-out cases
-when repeated feedback makes them part of the search. Preserve the same
-reference, inputs and precision across comparisons. Report preparation
-separately from warm execution, interleave trials and disclose variance.
+### Did we learn the benchmark or did the world change?
+
+Save the candidates as the search progresses. Freeze the sequence before
+scoring it on independent cases. Two comparisons answer different questions.
+
+| Workloads | What the agents see | What we can learn |
+| --- | --- | --- |
+| Development suite | Scores and failures throughout the search | Which changes the search rewards |
+| Independent draws from the same distribution | Nothing until the search ends | Whether gains survive fresh cases with the same workload mix |
+| Deliberately shifted workloads | Nothing until the search ends | How gains change on new devices, shapes or session lifetimes |
+
+Suppose the visible suite improves for nine rounds. If fresh cases from
+the same population get worse after round four, investigate selection
+on quirks of the suite. If both improve but short sessions regress, look
+at the cost moved into startup. The remedies differ. The first finding
+calls for a better search and evaluation protocol. The second may justify
+a different deployment policy.
+
+Repeat across independent samples and search runs. Keep the reference
+and precision fixed, interleave trials and report variability. Once a
+result guides a change, reserve fresh cases for the next independent test.
 
 An agent may discover a defect in the evaluator itself. Review that change
 independently and run both implementations under the corrected evaluation.
@@ -128,11 +172,13 @@ A **usage validator** exercises the product through a public contract.
 For a promised live-caption interface, delivery before end of input on a
 qualifying trace is a feasibility condition. Time to the first useful
 caption is an objective. An unfamiliar application's unmet need may instead
-be evidence that we should revisit the contract in the outer loop.
+be evidence that the contract itself needs review.
 
 A demo we wrote can quietly adapt to our limitations. An existing client
 brings expectations we did not choose. Once we tune against its requests,
 reserve a different client or workload for the next test of generalization.
-[Chapter 5a](05a-applications.md) applies this idea to real protocols.
+That leaves a decision for whoever organizes the agents. When a test
+exposes a limitation, should the next agent try another implementation,
+challenge the test or question the contract?
 
 [Contents](README.md) · [Next — Designing the optimizer](04-evolution.md)

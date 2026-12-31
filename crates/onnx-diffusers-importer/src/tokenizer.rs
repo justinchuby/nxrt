@@ -1,4 +1,5 @@
 //! Compile the declared tokenizer assets. Tokenization stays at the application boundary.
+mod sentencepiece;
 use super::*;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -268,13 +269,22 @@ pub(super) fn tokenizer_bytes(
 ) -> Result<Vec<u8>> {
     ensure!(
         (2..=1_048_576).contains(&length)
-            && config["model_max_length"]
+            && (config["model_max_length"]
                 .as_u64()
-                .is_some_and(|n| n >= length as u64),
+                .is_some_and(|n| n >= length as u64)
+                // Transformers uses int(1e30) for an unspecified context.
+                // Never use that sentinel as a tensor dimension.
+                || (mode!=TokenizerMode::Clip && config["model_max_length"].as_f64()==Some(1e30))),
         "tokenizer context is shorter than the requested input"
     );
     let (mut doc, pad_id, pad_token) = if mode != TokenizerMode::Clip {
-        let mut doc: Value = read_json(&root.join("tokenizer.json"), limits)?;
+        let serialized = root.join("tokenizer.json");
+        let mut doc: Value = match fs::symlink_metadata(&serialized) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                sentencepiece::read(root, config, limits, vocab)?
+            }
+            _ => read_json(&serialized, limits)?,
+        };
         // Transformers reconstructs a T5 Unigram backend with a word-boundary
         // marker even when the serialized backend omits its pre-tokenizer.
         // Preserve explicit preprocessing and legacy raw tokenizer exports.

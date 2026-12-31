@@ -301,8 +301,8 @@ pub(crate) async fn admin_set_vram_limit(
         .map_err(|err| ApiError::invalid_request(err.to_string()))?;
     let snapshot = state.registry.set_vram_limit(limit).await.map_err(|err| {
         if matches!(
-            err.downcast_ref::<EngineGovernorError>(),
-            Some(EngineGovernorError::RuntimeOverrideDisabled)
+            err.downcast_ref::<EngineResourceError>(),
+            Some(EngineResourceError::RuntimeOverrideDisabled)
         ) {
             ApiError::forbidden(err.to_string())
         } else {
@@ -665,8 +665,8 @@ pub(crate) async fn prometheus_metrics(
         .into_response())
 }
 
-impl From<GovernorSnapshot> for ResourcesResponse {
-    fn from(snapshot: GovernorSnapshot) -> Self {
+impl From<ResourceSnapshot> for ResourcesResponse {
+    fn from(snapshot: ResourceSnapshot) -> Self {
         Self {
             configured_limits: ConfiguredResourceLimits {
                 vram: format_resource_limit(snapshot.configured_limits.vram_limit),

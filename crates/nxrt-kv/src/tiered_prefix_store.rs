@@ -31,7 +31,7 @@ use std::time::UNIX_EPOCH;
 use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, MemoryGovernor, MemoryLease, PressureRegistration, PressureResponder,
+    HolderId, MemoryAuthority, MemoryLease, PressureRegistration, PressureResponder,
 };
 use sha2::{Digest, Sha256};
 
@@ -416,7 +416,7 @@ enum WriterMessage {
 /// Thread-safe two-tier RAM + SSD content-addressed prefix block store.
 pub struct TieredPrefixStore {
     config: TieredPrefixConfig,
-    memory: Arc<dyn MemoryGovernor + Send + Sync>,
+    memory: Arc<dyn MemoryAuthority + Send + Sync>,
     holder: HolderId,
     _registration: Option<PressureRegistration>,
     /// Capability-confined root directory handle; every SSD read, write, scan,
@@ -547,7 +547,7 @@ impl TieredPrefixStore {
     /// and readers. The configured RAM limit bounds hot retention separately.
     pub fn open(
         config: TieredPrefixConfig,
-        memory: Arc<dyn MemoryGovernor + Send + Sync>,
+        memory: Arc<dyn MemoryAuthority + Send + Sync>,
         holder: HolderId,
     ) -> std::io::Result<Self> {
         let block_tokens = config.block_tokens.max(1);
@@ -1532,12 +1532,12 @@ fn scan_existing_ssd_dir(root: &Dir, state: &mut StoreState) {
 mod tests {
     use super::*;
 
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
     const HOLDER: HolderId = HolderId::new(1);
 
     fn open_store(config: TieredPrefixConfig) -> std::io::Result<TieredPrefixStore> {
-        let memory = LedgerGovernor::new(LeaseLedger::new(0, 8 << 20, 0));
+        let memory = MemoryLedger::new(LeaseLedger::new(0, 8 << 20, 0));
         TieredPrefixStore::open(config, Arc::new(memory), HOLDER)
     }
 
@@ -1736,7 +1736,7 @@ mod tests {
         }
 
         let ledger = LeaseLedger::new(0, 48, 0);
-        let memory = Arc::new(LedgerGovernor::new(ledger.clone()));
+        let memory = Arc::new(MemoryLedger::new(ledger.clone()));
         let store = TieredPrefixStore::open(config, memory.clone(), HOLDER).unwrap();
         let peer = memory
             .reserve(Tier::Host, 1, MemoryRole::KvCache, HolderId::new(2))

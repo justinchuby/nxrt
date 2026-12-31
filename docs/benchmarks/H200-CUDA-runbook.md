@@ -10,7 +10,7 @@ generates graphs for stock ONNX Runtime; its `--runtime onnx-genai` metadata
 does not match nxrt's current contract
 ([issue #5257](https://github.com/justinchuby/nxrt/issues/5257)).
 For testing supported models, load GGUF directly with nxrt's
-[in-tree importer](../BARE_GGUF_IMPORT.md) instead.
+[in-tree importer](../genai/BARE_GGUF_IMPORT.md) instead.
 
 This is not a replacement for the fixed-state CUDA benchmark: explicit Native
 CUDA rejects `--fixed-attention` for bare GGUF and does not support interpreted

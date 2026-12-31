@@ -1,12 +1,12 @@
 //! User-facing resource ceilings for the scheduler.
 //!
 //! The governor resolves vendor-neutral capacity limits and derives the hot-tier
-//! KV budget consumed by [`ByteBudget`]. Engine-owned eviction/offload is not
+//! KV budget consumed by [`crate::ByteBudget`]. Engine-owned eviction/offload is not
 //! performed here; lowering reports the exact overage and required eviction order.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
-use crate::{ByteBudget, ByteBudgetReconfigureOutcome};
+use crate::ByteBudgetReconfigureOutcome;
 
 const DEFAULT_VRAM_FRACTION: f32 = 0.90;
 const DEFAULT_DISK_FRACTION: f32 = 1.0;
@@ -358,7 +358,7 @@ const EVICTION_ORDER: [EvictionTier; 4] = [
 
 /// Result of atomically replacing the governor's limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GovernorReconfigureOutcome {
+pub struct ResourceChange {
     pub old_limits: ResolvedLimits,
     pub new_limits: ResolvedLimits,
     pub derived_budget: DerivedBudget,
@@ -389,7 +389,7 @@ impl TierSnapshot {
 
 /// Point-in-time governor state, including every configured resource tier.
 #[derive(Debug, Clone, PartialEq)]
-pub struct GovernorSnapshot {
+pub struct ResourceSnapshot {
     pub configured_limits: ResourceLimits,
     pub resolved_limits: ResolvedLimits,
     pub derived_budget: DerivedBudget,
@@ -423,7 +423,23 @@ impl std::error::Error for MemoryGrantFailure {
     }
 }
 
-/// Resource-governor configuration and memory-grant failures.
+/// Preserve the concrete cause across clones. Exposing the Arc itself as
+/// an error can skip the underlying error in the source chain.
+#[derive(Debug, Clone)]
+pub struct InitializationCause(Arc<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for InitializationCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.0.as_ref(), f)
+    }
+}
+impl std::error::Error for InitializationCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+/// Resource planning and memory-grant failures.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ResourceError {
     #[error(transparent)]
@@ -435,7 +451,7 @@ pub enum ResourceError {
     Initialization {
         operation: &'static str,
         #[source]
-        source: Arc<dyn std::error::Error + Send + Sync>,
+        source: InitializationCause,
     },
 
     #[error(
@@ -507,51 +523,6 @@ pub enum ResourceError {
         operation: &'static str,
         reason: String,
     },
-
-    // ── Ticketed non-blocking pressure protocol (HostGovernor) ─────────
-    #[error(
-        "host page request is invalid: {reason}; request a non-zero extent no larger than the \
-         reclaimable host budget"
-    )]
-    InvalidHostRequest { reason: String },
-
-    #[error(
-        "host quota denied: requested {requested_bytes} B but the machine-wide reclaimable host \
-         budget is only {reclaimable_budget_bytes} B; this request can never be satisfied even \
-         after full reclaim"
-    )]
-    HostQuotaDenied {
-        requested_bytes: u64,
-        reclaimable_budget_bytes: u64,
-    },
-
-    #[error(
-        "host pressure mailbox is full: all {capacity} cancellation slots are reserved; \
-         retry after an outstanding ticket resolves"
-    )]
-    HostMailboxBackpressure { capacity: usize },
-
-    #[error("host pressure ticket {request_id} timed out before it could be granted or claimed")]
-    HostPressureTimeout { request_id: u64 },
-
-    #[error(
-        "host pressure ticket {request_id} was invalidated by HostGovernor reconfiguration \
-         (admitted under generation {stale_generation}, current generation {current_generation})"
-    )]
-    HostReconfigurationInvalidated {
-        request_id: u64,
-        stale_generation: u64,
-        current_generation: u64,
-    },
-
-    #[error(
-        "host ledger arithmetic error during {operation}: {reason}; overflow, negative headroom, \
-         duplicate physical identity, or a snapshot mismatch is a hard conformance failure"
-    )]
-    HostLedgerInvariant {
-        operation: &'static str,
-        reason: String,
-    },
 }
 
 impl ResourceError {
@@ -561,7 +532,7 @@ impl ResourceError {
     ) -> Self {
         Self::Initialization {
             operation,
-            source: Arc::from(source),
+            source: InitializationCause(Arc::from(source)),
         }
     }
 
@@ -821,13 +792,6 @@ pub fn derive_kv_budget(
     })
 }
 
-#[derive(Debug)]
-struct GovernorState {
-    configured_limits: ResourceLimits,
-    resolved_limits: ResolvedLimits,
-    derived_budget: DerivedBudget,
-}
-
 /// The hot tier the KV byte budget is sized against.
 ///
 /// When a device capacity was measured (`vram_bytes == Some`), the device
@@ -846,16 +810,17 @@ fn kv_hot_tier_ceiling(resolved: &ResolvedLimits) -> Option<u64> {
     resolved.vram_bytes.or(Some(resolved.host_ram_bytes))
 }
 
-/// Per-device resource governor driving the shared hot-tier [`ByteBudget`].
-pub struct ResourceGovernor {
+/// Immutable sizing result. Only a resource owner may publish a new limit.
+pub struct ResourcePlan {
     capacities: CapacityProviders,
     breakdown: VramBreakdown,
     kv_config: ModelKvConfig,
-    byte_budget: ByteBudget,
-    state: Mutex<GovernorState>,
+    configured_limits: ResourceLimits,
+    resolved_limits: ResolvedLimits,
+    derived_budget: DerivedBudget,
 }
 
-impl ResourceGovernor {
+impl ResourcePlan {
     pub fn new(
         limits: ResourceLimits,
         capacities: CapacityProviders,
@@ -872,102 +837,54 @@ impl ResourceGovernor {
             capacities,
             breakdown,
             kv_config,
-            byte_budget: ByteBudget::new(derived_budget.kv_bytes),
-            state: Mutex::new(GovernorState {
-                configured_limits: limits,
-                resolved_limits,
-                derived_budget,
-            }),
+            configured_limits: limits,
+            resolved_limits,
+            derived_budget,
         })
     }
 
-    /// Shared hot-tier byte budget to pass to schedulers.
-    pub fn byte_budget(&self) -> ByteBudget {
-        self.byte_budget.clone()
+    /// Recompute against current measurements. No live grants are changed.
+    pub fn with_vram_limit(&self, limit: ResourceLimit) -> Result<Self, ResourceError> {
+        let mut limits = self.configured_limits.clone();
+        limits.vram_limit = limit;
+        Self::new(
+            limits,
+            self.capacities.clone(),
+            self.breakdown,
+            self.kv_config,
+        )
     }
 
-    /// Atomically replace all configured limits and report required engine eviction.
-    pub fn reconfigure(
-        &self,
-        limits: ResourceLimits,
-    ) -> Result<GovernorReconfigureOutcome, ResourceError> {
-        let mut state = self.lock_state();
-        self.reconfigure_locked(&mut state, limits)
-    }
-
-    fn reconfigure_locked(
-        &self,
-        state: &mut GovernorState,
-        limits: ResourceLimits,
-    ) -> Result<GovernorReconfigureOutcome, ResourceError> {
-        let new_limits = limits.resolve(&self.capacities)?;
-        let derived_budget = derive_kv_budget(
-            kv_hot_tier_ceiling(&new_limits),
-            &self.breakdown,
-            &self.kv_config,
-        )?;
-
-        // All fallible validation precedes mutation, so an impossible target leaves
-        // both governor state and ByteBudget unchanged.
-        let old_limits = state.resolved_limits;
-        let byte_budget = self.byte_budget.reconfigure(derived_budget.kv_bytes);
-        state.configured_limits = limits;
-        state.resolved_limits = new_limits;
-        state.derived_budget = derived_budget;
-
-        Ok(GovernorReconfigureOutcome {
-            old_limits,
-            new_limits,
-            derived_budget,
-            byte_budget,
-            overage_bytes: byte_budget.overage,
-            eviction_order: if byte_budget.overage == 0 {
+    pub fn change_from(&self, previous: &Self, used: u64) -> ResourceChange {
+        let new_limit = self.derived_budget.kv_bytes;
+        let overage = used.saturating_sub(new_limit);
+        ResourceChange {
+            old_limits: previous.resolved_limits,
+            new_limits: self.resolved_limits,
+            derived_budget: self.derived_budget,
+            byte_budget: ByteBudgetReconfigureOutcome {
+                old_limit: previous.derived_budget.kv_bytes,
+                new_limit,
+                used,
+                overage,
+            },
+            overage_bytes: overage,
+            eviction_order: if overage == 0 {
                 Vec::new()
             } else {
                 EVICTION_ORDER.to_vec()
             },
-        })
+        }
     }
 
-    pub fn set_vram_limit(
-        &self,
-        limit: ResourceLimit,
-    ) -> Result<GovernorReconfigureOutcome, ResourceError> {
-        let mut state = self.lock_state();
-        let mut limits = state.configured_limits.clone();
-        limits.vram_limit = limit;
-        self.reconfigure_locked(&mut state, limits)
-    }
-
-    pub fn set_host_ram_limit(
-        &self,
-        limit: ResourceLimit,
-    ) -> Result<GovernorReconfigureOutcome, ResourceError> {
-        let mut state = self.lock_state();
-        let mut limits = state.configured_limits.clone();
-        limits.host_ram_limit = limit;
-        self.reconfigure_locked(&mut state, limits)
-    }
-
-    pub fn set_disk_spill_limit(
-        &self,
-        limit: Option<ResourceLimit>,
-    ) -> Result<GovernorReconfigureOutcome, ResourceError> {
-        let mut state = self.lock_state();
-        let mut limits = state.configured_limits.clone();
-        limits.disk_spill_limit = limit;
-        self.reconfigure_locked(&mut state, limits)
-    }
-
-    pub fn snapshot(&self) -> GovernorSnapshot {
-        let state = self.lock_state();
-        let vram_budget = self.byte_budget.snapshot();
-        GovernorSnapshot {
+    pub fn snapshot(&self) -> ResourceSnapshot {
+        let state = self;
+        ResourceSnapshot {
             configured_limits: state.configured_limits.clone(),
             resolved_limits: state.resolved_limits,
             derived_budget: state.derived_budget,
             breakdown: self.breakdown,
-            vram: TierSnapshot::new(vram_budget.used, vram_budget.limit),
+            vram: TierSnapshot::new(0, self.derived_budget.kv_bytes),
             host_ram: capacity_snapshot(
                 self.capacities.host_ram.as_ref(),
                 state.resolved_limits.host_ram_bytes,
@@ -979,12 +896,6 @@ impl ResourceGovernor {
                     .map(|limit| capacity_snapshot(capacity, limit))
             }),
         }
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, GovernorState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -1081,8 +992,8 @@ mod tests {
         ModelKvConfig::known(10, 16)
     }
 
-    fn governor(vram_bytes: u64) -> ResourceGovernor {
-        ResourceGovernor::new(
+    fn governor(vram_bytes: u64) -> ResourcePlan {
+        ResourcePlan::new(
             ResourceLimits {
                 vram_limit: ResourceLimit::Bytes(vram_bytes),
                 host_ram_limit: ResourceLimit::Bytes(1_000),
@@ -1303,28 +1214,28 @@ mod tests {
     #[test]
     fn lower_below_usage_reports_overage_and_engine_eviction_order() {
         let governor = governor(1_000);
-        governor.byte_budget().try_reserve(700).unwrap();
 
-        let outcome = governor.set_vram_limit(ResourceLimit::Bytes(600)).unwrap();
+        let next = governor.with_vram_limit(ResourceLimit::Bytes(600)).unwrap();
+        let outcome = next.change_from(&governor, 700);
         assert_eq!(outcome.derived_budget.kv_bytes, 400);
         assert_eq!(outcome.overage_bytes, 300);
         assert_eq!(outcome.byte_budget.overage, 300);
         assert_eq!(outcome.eviction_order, EVICTION_ORDER);
-        assert_eq!(governor.snapshot().vram.limit, 400);
-        assert_eq!(governor.snapshot().vram.used, 700);
+        assert_eq!(next.snapshot().vram.limit, 400);
+        assert_eq!(governor.snapshot().vram.limit, 800);
     }
 
     #[test]
     fn impossible_lowering_is_atomic_and_preserves_previous_ceiling() {
         let governor = governor(1_000);
-        governor.byte_budget().try_reserve(300).unwrap();
         let before = governor.snapshot();
 
         // Below one KV page: impossible even after the fixed reservation is
         // dropped, so this still fails atomically.
         let error = governor
-            .set_vram_limit(ResourceLimit::Bytes(5))
-            .unwrap_err();
+            .with_vram_limit(ResourceLimit::Bytes(5))
+            .err()
+            .unwrap();
         assert!(matches!(
             error,
             ResourceError::CannotSatisfyLoweredLimit { .. }
@@ -1339,7 +1250,7 @@ mod tests {
             host_ram: Arc::new(FixedCapacity::new(4_000, 3_000)),
             disk_spill: None,
         };
-        let governor = ResourceGovernor::new(
+        let governor = ResourcePlan::new(
             ResourceLimits {
                 vram_limit: ResourceLimit::Bytes(1_000),
                 host_ram_limit: ResourceLimit::Bytes(1_000),
@@ -1351,12 +1262,12 @@ mod tests {
             kv_config(),
         )
         .unwrap();
-        governor.byte_budget().try_reserve(300).unwrap();
         let before = governor.snapshot();
 
         let error = governor
-            .set_vram_limit(ResourceLimit::Bytes(u64::MAX))
-            .unwrap_err();
+            .with_vram_limit(ResourceLimit::Bytes(u64::MAX))
+            .err()
+            .unwrap();
         assert!(matches!(
             error,
             ResourceError::BudgetArithmeticOverflow { .. }
@@ -1367,24 +1278,27 @@ mod tests {
     #[test]
     fn raising_limit_increases_hot_tier_budget() {
         let governor = governor(600);
-        governor.byte_budget().try_reserve(350).unwrap();
-        assert!(governor.byte_budget().try_reserve(100).is_err());
+        let budget = crate::ByteBudget::new(governor.snapshot().vram.limit);
+        budget.try_reserve(350).unwrap();
+        assert!(budget.try_reserve(100).is_err());
 
         let outcome = governor
-            .set_vram_limit(ResourceLimit::Bytes(1_000))
-            .unwrap();
+            .with_vram_limit(ResourceLimit::Bytes(1_000))
+            .unwrap()
+            .change_from(&governor, budget.snapshot().used);
+        budget.reconfigure(outcome.byte_budget.new_limit);
+        budget.try_reserve(100).unwrap();
         assert_eq!(outcome.byte_budget.old_limit, 400);
         assert_eq!(outcome.byte_budget.new_limit, 800);
         assert_eq!(outcome.overage_bytes, 0);
         assert!(outcome.eviction_order.is_empty());
-        governor.byte_budget().try_reserve(100).unwrap();
     }
 
     #[test]
     fn disk_limit_requires_an_injected_capacity_provider() {
         let mut capacities = capacities();
         capacities.disk_spill = None;
-        let error = ResourceGovernor::new(
+        let error = ResourcePlan::new(
             ResourceLimits {
                 disk_spill_limit: Some(ResourceLimit::Auto),
                 ..ResourceLimits::default()

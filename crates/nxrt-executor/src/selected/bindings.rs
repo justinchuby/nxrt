@@ -2151,7 +2151,7 @@ impl Executor {
 
     pub fn adopt_memory_governor(
         &self,
-        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        governor: &dyn nxrt_memory_governor::MemoryAuthority,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> nxrt_ep_api::Result<u64> {

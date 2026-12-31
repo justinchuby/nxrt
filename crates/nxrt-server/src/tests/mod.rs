@@ -3465,7 +3465,6 @@ pub(crate) use serving_mtp::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load_retries() {
-    use nxrt_engine::MemoryAuthorityProvider;
     use nxrt_memory_api::Tier;
     let package = external_weight_mtp_worker_fixture();
     let path = package.path().to_path_buf();
@@ -3486,10 +3485,10 @@ async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load
     };
     // Measure the fixture's real governed allocation, rather than guessing a
     // model-shaped byte constant or treating duplicated weights as shared.
-    let authorities = Arc::new(crate::state::ServerMemoryAuthorities::new(
+    let authorities = Arc::new(nxrt_engine::ResourceManager::new(
         config.engine_config.limits.vram_limit,
     ));
-    let manager = authorities.process_memory_manager();
+    let manager = authorities.allocation_registry();
     let measured = crate::state::build_handle_with_authorities(
         &spec("measure", true),
         &config.runtime_config(),
@@ -3540,10 +3539,10 @@ async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load
     let mut automatic = config.clone();
     automatic.parallel = ParallelWorkerCount::Auto;
     automatic.engine_config.limits.host_ram_limit = nxrt_engine::ResourceLimit::Bytes(budget);
-    let automatic_authorities = Arc::new(crate::state::ServerMemoryAuthorities::new(
+    let automatic_authorities = Arc::new(nxrt_engine::ResourceManager::new(
         automatic.engine_config.limits.vram_limit,
     ));
-    let automatic_manager = automatic_authorities.process_memory_manager();
+    let automatic_manager = automatic_authorities.allocation_registry();
     let rejected = crate::state::build_handle_with_authorities(
         &spec("automatic", true),
         &automatic.runtime_config(),
@@ -5971,7 +5970,7 @@ async fn resource_snapshots_are_answered_during_a_batch_not_deferred() {
 /// fabricated or default value.
 #[tokio::test]
 async fn an_empty_snapshot_mirror_defers_rather_than_fabricating() {
-    let mirror: std::sync::Mutex<Option<nxrt_engine::GovernorSnapshot>> =
+    let mirror: std::sync::Mutex<Option<nxrt_engine::ResourceSnapshot>> =
         std::sync::Mutex::new(None);
 
     let (reply, _rx) = tokio::sync::oneshot::channel();

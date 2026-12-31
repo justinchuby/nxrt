@@ -378,7 +378,7 @@ pub(super) struct CudaMemoryBinding {
     pub(super) holder: RegisteredMemoryHolder,
     pub(super) context: RegisteredMemoryContext,
     pub(super) authority: RegisteredMemoryAuthority,
-    pub(super) manager: ProcessMemoryManager,
+    pub(super) manager: AllocationRegistry,
     pub(super) cuda_context_identity: usize,
     pub(super) allocator_teardown_complete: Arc<AtomicBool>,
 }
@@ -850,8 +850,8 @@ pub(super) fn assert_commit_buffer_devices(
 /// Allocator and registration identities cannot be replaced after construction.
 pub struct CudaProviderConfig {
     pub offload_policy: DeviceOffloadPolicy,
-    pub governor: Option<Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>>,
-    pub manager: Option<ProcessMemoryManager>,
+    pub governor: Option<Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>>,
+    pub manager: Option<AllocationRegistry>,
     pub route_residency_config: ExecutorRouteResidencyConfig,
     /// Authoritative external allocator; None selects the built-in VMM arena.
     /// Its device must match the requested CUDA ordinal, checked before CUDA init.
@@ -877,7 +877,7 @@ pub(crate) struct CudaAllocationDomain {
     // Release selected allocator references before registration and its pins.
     pub(super) memory: CudaMemory,
     pub(super) memory_binding: CudaMemoryBinding,
-    pub(super) governor: Option<Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>>,
+    pub(super) governor: Option<Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>>,
     pub(super) attribution: Arc<CudaMappedAttribution>,
     pub(super) ep_allocations: Arc<AtomicU64>,
     pub(super) ep_frees: Arc<AtomicU64>,
@@ -960,7 +960,7 @@ impl CudaAllocationDomain {
         device: DeviceId,
         memory: CudaMemory,
         memory_binding: CudaMemoryBinding,
-        governor: Option<Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>>,
+        governor: Option<Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>>,
         attribution: Arc<CudaMappedAttribution>,
         release_queue: Arc<CudaDeferredReleaseQueue>,
         dynamic_kv_weight_lending: bool,

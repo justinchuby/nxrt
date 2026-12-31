@@ -2,9 +2,7 @@
 
 use super::*;
 use crate::engine::memory_plan::Holder;
-use crate::memory_authority::{
-    DeviceCompatibilityDomain, MemoryAuthorityProvider, SharedMemoryAuthorityProvider,
-};
+use crate::memory_authority::{DeviceCompatibilityDomain, SharedDomains};
 use crate::model_f32_weights::F32WeightAllocator;
 
 pub(crate) fn session_options_with_load_limits(limits: nxrt_loader::OnnxLoadLimits) -> LoadOptions {
@@ -17,7 +15,7 @@ pub(crate) fn session_options_with_load_limits(limits: nxrt_loader::OnnxLoadLimi
 struct NativeLoadAuthority<'a> {
     explicit_cuda: Option<super::governor::ExplicitCudaSelection>,
     operator_vram_limit: nxrt_scheduler::ResourceLimit,
-    provider: Option<&'a SharedMemoryAuthorityProvider>,
+    provider: Option<&'a SharedDomains>,
     domain: &'a DeviceCompatibilityDomain,
     shared_cpu_derived_weights: Option<&'a nxrt_ep_cpu::CpuMemoryResources>,
     shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
@@ -34,7 +32,7 @@ pub struct NativeCpuEngineWorkerFactory {
     startup_sources: Option<[u8; 32]>,
     path: std::path::PathBuf,
     config: EngineConfig,
-    authorities: SharedMemoryAuthorityProvider,
+    authorities: SharedDomains,
     shared_cpu_derived_weights: nxrt_ep_cpu::CpuMemoryResources,
     shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
 }
@@ -50,7 +48,7 @@ enum NativeCpuWorkerProfile {
 /// Admitted workflow plan and immutable Host weights shared across explicit owners.
 pub struct InvocationWorkerFactory {
     sources: crate::pipeline::InvocationSources,
-    governor: Arc<EngineResourceGovernor>,
+    governor: Arc<EngineResources>,
     context_limit: Option<std::num::NonZeroUsize>,
 }
 
@@ -97,7 +95,7 @@ impl NativeCpuEngineWorkerFactory {
                 self.shared_decoder_source.clone(),
             )
             .map(|engine| *engine),
-            None => Engine::from_dir_with_memory_authority_provider(
+            None => Engine::from_dir_with_resources(
                 &self.path,
                 self.config.clone(),
                 Arc::clone(&self.authorities),
@@ -192,7 +190,7 @@ impl Engine {
         &self,
         path: std::path::PathBuf,
         config: EngineConfig,
-        authorities: Arc<dyn MemoryAuthorityProvider>,
+        authorities: Arc<crate::ResourceManager>,
     ) -> anyhow::Result<NativeCpuEngineWorkerFactory> {
         self.native_worker_factory(path, config, authorities, false)
     }
@@ -203,7 +201,7 @@ impl Engine {
         &self,
         path: std::path::PathBuf,
         mut config: EngineConfig,
-        authorities: Arc<dyn MemoryAuthorityProvider>,
+        authorities: Arc<crate::ResourceManager>,
         allow_fixed_plugin: bool,
     ) -> anyhow::Result<NativeCpuEngineWorkerFactory> {
         let profile = self.native_worker_profile(allow_fixed_plugin)?;
@@ -407,7 +405,7 @@ impl Engine {
         metadata: &InferenceMetadata,
         decode_backend: EngineDecodeBackend,
         memory_strategy_plan: &MemoryStrategyPlan,
-        governor: &EngineResourceGovernor,
+        governor: &EngineResources,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<Box<crate::pipeline::WorkflowRuntime>> {
         let workflow = metadata
@@ -456,7 +454,7 @@ impl Engine {
             metadata.speculative.clone(),
             crate::ProcessorAllocationScope::external_host(
                 std::sync::Arc::new(governor.memory().clone()),
-                &governor.process_memory_manager(),
+                &governor.allocation_registry(),
             )?,
         )?))
     }
@@ -471,10 +469,10 @@ impl Engine {
     pub fn from_dir(model_dir: &Path, config: EngineConfig) -> anyhow::Result<Self> {
         Self::from_directory_entry(model_dir, config, LoadOptions::default(), false, None)
     }
-    pub fn from_dir_with_memory_authority_provider(
+    pub fn from_dir_with_resources(
         model_dir: &Path,
         config: EngineConfig,
-        provider: Arc<dyn MemoryAuthorityProvider>,
+        provider: Arc<crate::ResourceManager>,
     ) -> anyhow::Result<Self> {
         Self::from_directory_entry(
             model_dir,
@@ -499,8 +497,9 @@ impl Engine {
         config: EngineConfig,
         session_options: LoadOptions,
         programmatic: bool,
-        provider: Option<SharedMemoryAuthorityProvider>,
+        provider: Option<SharedDomains>,
     ) -> anyhow::Result<Self> {
+        let provider = crate::resources::resolve(&config, provider)?;
         anyhow::ensure!(
             !model_dir.is_dir() || !config.gguf_import.has_source_configs(),
             "model directory {} has no GGUF source configuration consumer; remove --hf-config/--gguf-source-config or select an original GGUF instead of an authored package",
@@ -554,7 +553,7 @@ impl Engine {
         model_dir: &Path,
         config: EngineConfig,
         session_options: LoadOptions,
-        provider: Option<Arc<dyn MemoryAuthorityProvider>>,
+        provider: Option<Arc<crate::ResourceManager>>,
     ) -> anyhow::Result<Box<Self>> {
         anyhow::ensure!(
             !config
@@ -585,7 +584,7 @@ impl Engine {
         let context_limit = config.context_limit;
         let (runtime, governor) = match provider {
             Some(provider) => {
-                crate::pipeline::WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider(
+                crate::pipeline::WorkflowRuntime::from_dir_with_session_options_and_resources(
                     model_dir,
                     config,
                     session_options,
@@ -613,9 +612,10 @@ impl Engine {
     pub fn prepare_model_source(
         source: &Path,
         config: &EngineConfig,
-        provider: Option<SharedMemoryAuthorityProvider>,
+        provider: Option<SharedDomains>,
         control: crate::ModelLoadControl,
     ) -> anyhow::Result<Arc<PreparedModel>> {
+        let provider = crate::resources::resolve(config, provider)?;
         let session_options = session_options_with_load_limits(config.onnx_load_limits);
         let selection = package_selection_from_session_options(
             &session_options,
@@ -635,9 +635,10 @@ impl Engine {
     pub fn prepare_gguf_source(
         source: &nxrt_model_io::gguf_source::GgufSourceSelection,
         config: &EngineConfig,
-        provider: Option<SharedMemoryAuthorityProvider>,
+        provider: Option<SharedDomains>,
         control: crate::ModelLoadControl,
     ) -> anyhow::Result<Arc<PreparedModel>> {
+        let provider = crate::resources::resolve(config, provider)?;
         let options = session_options_with_load_limits(config.onnx_load_limits);
         PreparedModel::resolve_gguf(source, config, &options, provider.as_ref(), control)
     }
@@ -658,10 +659,10 @@ impl Engine {
         .map(|engine| *engine)
     }
 
-    pub fn from_prepared_with_memory_authority_provider(
+    pub fn from_prepared_with_resources(
         prepared: Arc<PreparedModel>,
         config: EngineConfig,
-        provider: SharedMemoryAuthorityProvider,
+        provider: SharedDomains,
     ) -> anyhow::Result<Self> {
         Self::from_prepared_impl(
             prepared,
@@ -680,7 +681,7 @@ impl Engine {
         config: EngineConfig,
         session_options: LoadOptions,
         session_options_are_programmatic: bool,
-        authority_provider: Option<SharedMemoryAuthorityProvider>,
+        authority_provider: Option<SharedDomains>,
     ) -> anyhow::Result<Self> {
         let selection = package_selection_from_session_options(
             &session_options,
@@ -713,11 +714,12 @@ impl Engine {
         config: EngineConfig,
         session_options: LoadOptions,
         session_options_are_programmatic: bool,
-        authority_provider: Option<SharedMemoryAuthorityProvider>,
+        authority_provider: Option<SharedDomains>,
         shared_cpu_derived_weights: Option<&nxrt_ep_cpu::CpuMemoryResources>,
         shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
     ) -> anyhow::Result<Box<Self>> {
         let config = admit_native_only_device_backend(config)?;
+        let authority_provider = crate::resources::resolve(&config, authority_provider)?;
         prepared.validate_authority(&config, authority_provider.as_ref())?;
         let prepared = prepared.for_execution(&config.gguf_import)?;
         let (config, shared_kv) = {
@@ -881,7 +883,7 @@ impl Engine {
         mut config: EngineConfig,
         mut session_options: LoadOptions,
         session_options_are_programmatic: bool,
-        authority_provider: Option<SharedMemoryAuthorityProvider>,
+        authority_provider: Option<SharedDomains>,
         shared_cpu_derived_weights: Option<&nxrt_ep_cpu::CpuMemoryResources>,
         shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
     ) -> anyhow::Result<Box<Self>> {
@@ -1483,7 +1485,7 @@ impl Engine {
         };
         let governor = Arc::new({
             let _span = nxrt_tracer::prof_span!("engine.resource_governor");
-            EngineResourceGovernor::new_with_shared_cpu_derived_weights(
+            EngineResources::new_with_shared_cpu_derived_weights(
                 config.limits.clone(),
                 config.allow_runtime_override,
                 governor_kv_config,
@@ -1701,7 +1703,7 @@ impl Engine {
                 onnx_load_limits: &config.onnx_load_limits,
                 state_scope: crate::ProcessorAllocationScope::external_host(
                     Arc::new(governor.memory().clone()),
-                    &governor.process_memory_manager(),
+                    &governor.allocation_registry(),
                 )?,
                 parameter_overlay_sources: native_adapter_plan
                     .as_ref()
@@ -1714,7 +1716,7 @@ impl Engine {
                 #[cfg(feature = "native-cuda")]
                 cuda_memory_governor: std::sync::Arc::new(governor.memory().clone()),
                 #[cfg(feature = "native-cuda")]
-                process_memory_manager: governor.process_memory_manager(),
+                process_memory_manager: governor.allocation_registry(),
                 io: metadata.decoder_io(),
                 metadata_max_len: metadata
                     .model
@@ -2206,7 +2208,7 @@ impl Engine {
                 )?;
                 let scope = crate::ProcessorAllocationScope::external_host(
                     Arc::new(governor.memory().clone()),
-                    &governor.process_memory_manager(),
+                    &governor.allocation_registry(),
                 )?;
                 let model = super::native_proposer::NativeDraftExecutor::load_package(
                     &directory,
@@ -2222,7 +2224,7 @@ impl Engine {
                         #[cfg(feature = "native-cuda")]
                         governor: Arc::new(governor.memory().clone()),
                         #[cfg(feature = "native-cuda")]
-                        process: governor.process_memory_manager(),
+                        process: governor.allocation_registry(),
                     },
                 )?;
                 Ok(Arc::new(model))
@@ -2249,7 +2251,7 @@ impl Engine {
                         mapping: Some(governor.mapping_admission()),
                         scope: crate::ProcessorAllocationScope::external_host(
                             Arc::new(governor.memory().clone()),
-                            &governor.process_memory_manager(),
+                            &governor.allocation_registry(),
                         )?,
                     },
                 )?,
@@ -2442,7 +2444,7 @@ fn build_sidecar_proposer_pool(
     trunk_tap_layers: &[usize],
     trunk_supports_mtp: bool,
     trunk_supports_dflash2: bool,
-    governor: &Arc<EngineResourceGovernor>,
+    governor: &Arc<EngineResources>,
 ) -> anyhow::Result<Arc<std::sync::Mutex<crate::speculative::pool::ProposerPool>>> {
     let mut pool = crate::speculative::pool::ProposerPool::new();
     if let Some(mtp_path) = &config.speculative_pool.mtp_sidecar {
@@ -2815,7 +2817,7 @@ pub(super) fn admit_inference_metadata(metadata: &InferenceMetadata) -> anyhow::
 }
 
 pub(crate) fn validate_shared_authority_limit(
-    provider: Option<&SharedMemoryAuthorityProvider>,
+    provider: Option<&SharedDomains>,
     domain: &DeviceCompatibilityDomain,
     limit: ResourceLimit,
 ) -> anyhow::Result<()> {

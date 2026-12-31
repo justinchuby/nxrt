@@ -1,10 +1,17 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-30T23:43:19-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T08:13:27-08:00`
 
 **Any Model, Anywhere.**
 
+**Author once. Specialize many times.**
+
 **Keep the core small. Make capabilities composable. Pay only for what you use.**
+
+Author each logical computation once by default. Preserve its observable
+contract across devices, shapes and workload phases. A provider can prepare
+several plans ahead of time or at runtime. Components with different
+semantics keep their own graphs. See [one decoder, several plans](#example-one-decoder-several-plans).
 
 **Design direction.** This is the architectural guide for deciding where a
 capability belongs. Examples describe choices a capable implementation can
@@ -13,7 +20,8 @@ joint compilation. See [implementation boundaries](#implementation-boundaries)
 for current paths. This document introduces no API, wire fields or mandatory
 compiler dependency.
 
-For concrete examples, read the [design decisions](decisions/README.md).
+For concrete examples, [find a diagram by scenario](decisions/README.md#find-a-diagram-by-scenario)
+or read the [design decisions](decisions/README.md).
 They trace a request across import, preparation, state, scheduling and
 placement, including what can go wrong at each boundary.
 
@@ -39,6 +47,27 @@ as long as those assumptions hold. A device can run a highly specialized
 program while the host remains free to decide when to admit the next call.
 
 ## The whole system
+
+**Follow one request.** The upper paths differ in who drives execution. They converge on the same component contracts. A bare graph client can enter at the session.
+
+```mermaid
+flowchart TB
+  A["Application"] --> D["Direct SDK call"]
+  A --> H["Optional Model Host"]
+  T["Custom server or protocol adapter"] --> H
+  D --> E["Engine and task driver"]
+  H --> E
+  E --> W["Workflow runtime"]
+  W --> X["Encoder session"]
+  W --> Y["Decoder session"]
+  B["Graph caller"] --> Y
+  X --> P["Provider execution plans"]
+  Y --> P
+  S["Scheduler"] -. ready work .-> W
+  R["Resource Manager"] -. leases .-> P
+  P --> C["Completion and state resolution"]
+  C -. next step if needed .-> W
+```
 
 ```text
                  Application / SDK / CLI / server / OS
@@ -100,6 +129,8 @@ reconstructing its graphs. These are three independently testable promises.
                          |                                     |
    application contract  inspect → resolve → prepare            |
                          |                                     |
+   optional hosting      nxrt-serving manages model lifetimes  |
+                         |                                     |
    invocation            direct call or stream + optional history
                          |                                     |
    orchestration         driver → workflow → component calls    |
@@ -158,6 +189,40 @@ admission and execution semantics below the transport. Test the same task
 through different callers and different tasks through one loaded package.
 The [usage validation matrix](decisions/usage.md) distinguishes a router
 fixture from an independent client and a real model run.
+
+## Model hosting is optional
+
+Applications describe the task. The Model Host shares execution resources.
+The engine executes the model. The server exposes the protocol.
+
+In the [target architecture](decisions/hosting.md), an application can
+own a prepared model directly or register it with the existing Rust
+`nxrt_serving::Runtime`. Managed callers share a registry, residency policy
+and admission to ready work. A custom server and an offline voice assistant
+can both use the library. Neither HTTP nor a background service is required.
+
+A Resource Manager supplies budget authorities before loading. It can span
+several hosts and direct engines. Resource groups retain compatible backing
+and leases within those limits. Independent histories stay isolated. The
+scheduler orders ready work. The manager grants leases against the
+applicable limits. Execution owners report completion.
+
+```text
+ Caller intent → optional Model Host → ready work → Scheduler
+                         |                              |
+               estimated demand                    selected work
+                         v                              |
+                Resource Manager → lease ───────────────┘
+                                      |
+                             Engine → EP → completion
+                                      |
+                                retain or release
+```
+
+These decisions also compose independently. A direct caller can acquire
+capacity without a queue. A static target can settle both at build time.
+A plan estimates, a lease authorizes, and a fence proves when a device
+has finished. See [decision rights and migration](decisions/hosting.md#breaking-changes-and-preserved-contracts).
 
 ## Language bindings and binary boundaries
 
@@ -270,9 +335,9 @@ mutable state.
 
 ### Connect independent loads to the same authority
 
-**Target.** An app or embedding host creates a resource scope and passes it
+**Target.** An app or embedding host binds a Resource Manager
 to each model load or preparation, including optional generation paths.
-The scope identifies the authorities that govern this work. It need not
+Its scope identifies the applicable budget authorities. It need not
 own the models or implement a new scheduler. Independently loaded models
 participate only when connected to those authorities. The diagram above
 assumes that connection. Sharing a process alone cannot establish it.
@@ -343,8 +408,8 @@ Keep preferences in deployment configuration. A required device restriction
 must be honored or rejected. A preference can yield to a cheaper legal plan.
 A transfer is explicit in the lowered execution plan. Never serialize the
 current machine's transfers, memory budget, page geometry or queue order as
-portable workflow semantics. See [metadata](../genai/MODEL_METADATA.md) and
-[workflow policy components](../WORKFLOW_POLICY_COMPONENTS.md).
+portable workflow semantics. See [inference metadata and workflow design](INFERENCE_METADATA.md) and
+[workflow policy components](../genai/WORKFLOW_POLICY_COMPONENTS.md).
 
 ## How much compiler does a provider need?
 
@@ -400,6 +465,23 @@ dialect stack, schedule language or search engine is required. A provider
 can use code generation when it improves its own implementation.
 
 ## Prepared execution without freezing the request
+
+**What survives a call?** Cache the reusable plan. Bind current inputs and state anew, including on a replay hit.
+
+```mermaid
+flowchart TD
+  M["Logical component"] --> A["Portable graph"]
+  A --> V["Validate eligible variants"]
+  K["Cached or packaged plans"] --> V
+  F["Current shape, effects, device and limits"] --> V
+  V --> G{"Compatible plan?"}
+  G -->|yes| B["Bind fresh invocation and acquire leases"]
+  G -->|no| L["Prepare legal fallback or specialize"]
+  L -->|validated| B
+  L -->|unsupported| U["Report unmet requirement"]
+  B -->|admitted| E["Execute or replay"]
+  E --> R["Resolve effects and retire after completion"]
+```
 
 For CPU, the reference point is a handwritten call sequence using the same
 kernels. Start with the executor's existing node plans, prebound kernel
@@ -458,7 +540,7 @@ successors. Managed slots relate calls, groups coordinate recovery and a
 transaction publishes the authorized updates together. Check store support
 for the actual cut, including coupled convolution, recurrent and RNG state.
 A shared weight or component identity alone cannot authorize handoff.
-See [state operations](STATE_OPERATORS.md) and [stateful inference](../STATEFUL_INFERENCE.md).
+See [state operations](STATE_OPERATORS.md) and [stateful inference](../state/STATEFUL_INFERENCE.md).
 
 ## Dynamic scheduling and resource ownership
 
@@ -509,6 +591,27 @@ and guards before reuse. Rebuild on a miss where permitted. Explain the
 incompatibility if deployment requires a specific artifact. Never distribute
 live request state, addresses or ownership grants as compiled code.
 
+### When the next resource is uncertain
+
+A diffusion workflow can expose the next decoder before its inputs are
+ready. In a mixture-of-experts layer, the next weight demand becomes
+certain only when the router runs. Both cases can use optional preparation
+under the same resource budget. Required work must retain a path to progress.
+
+```text
+Preparation       prove legal regions, kernels and weight ranges
+                                 │
+Between windows   admit residency and replica changes ◄── measured stalls
+                                 │                             ▲
+Per dispatch      resolve actual routes → compute → combine ───┘
+```
+
+In the [MoE design](decisions/moe.md), prediction can start a transfer.
+Only the model's route authorizes a contribution. An execution provider
+can keep a fully resident layer fused or use a prepared dispatch table
+without involving a host scheduler on every token. A model that benefits
+from neither prediction nor adaptation needs no predictor or history.
+
 ## Questions for a design review
 
 - Would a direct stateless classifier have to pay for this capability?
@@ -525,7 +628,7 @@ live request state, addresses or ownership grants as compiled code.
 | [Component contracts](../genai/AUTHORING_GUIDE.md), [Native execution](NATIVE_ONLY.md) | Compare a direct call with the same component inside a package. Check bindings, state and outputs at every observable boundary. |
 | [EP preparation](EP_GRAPH_PREPARATION.md), [fusion](FUSION.md), [placement](../execution/HETEROGENEOUS_PLACEMENT.md) | Preserve source ports and compare optional rewrites on/off. Joint component compilation and live placement changes require separate proofs. |
 | [Node plans](../../crates/nxrt-executor/src/selected/mod.rs), [dispatch](../../crates/nxrt-executor/src/selected/dispatch.rs), [CPU workers](../../crates/nxrt-ep-cpu/src/decode_spmd.rs) | Compare current execution, prebound steps, planned scratch and worker reuse separately. Check guard misses, changed addresses, cancellation and concurrent owners. |
-| [Resource limits](RESOURCE_LIMITS.md), [parallel serving](../PARALLEL_SERVING.md), [CUDA capture](../execution/CUDA_GRAPH_CAPTURE.md) | Exercise tight budgets, interleaved models, graph invalidation and safe fallback. Report cold preparation, warm latency, tail latency under contention, throughput and retained bytes. |
+| [Resource limits](RESOURCE_LIMITS.md), [parallel serving](../server/PARALLEL_SERVING.md), [CUDA capture](../execution/CUDA_GRAPH_CAPTURE.md) | Exercise tight budgets, interleaved models, graph invalidation and safe fallback. Report cold preparation, warm latency, tail latency under contention, throughput and retained bytes. |
 
 Use real workloads alongside small dispatch tests. Compare identical kernels
 and precision to isolate scheduling overhead. Check the next invocation

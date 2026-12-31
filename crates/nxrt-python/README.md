@@ -399,7 +399,7 @@ python -m pytest -q crates/nxrt-python/tests/test_package.py
 ```
 
 To seed a required slot or continue across calls, see the
-[managed workflow API](../../docs/STATEFUL_INFERENCE.md#run-a-workflow).
+[managed workflow API](../../docs/state/STATEFUL_INFERENCE.md#run-a-workflow).
 
 ## Local generation
 

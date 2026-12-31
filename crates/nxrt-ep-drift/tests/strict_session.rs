@@ -704,7 +704,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
     };
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
@@ -714,8 +714,8 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
     let runs = unsafe {
         diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_packed_matmul_runs")?
     };
-    let manager = ProcessMemoryManager::new()?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new()?;
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 << 20,
@@ -23891,7 +23891,7 @@ fn check_shared_boundary(
     use nxrt_ep_api::{EpId, ExecutionProvider as _};
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
     use nxrt_session::plugin_interop::{NativePluginSpec, PluginPlacement};
     use nxrt_session::{EpCandidate, PlacementControl, RegionSelector, hetero::HostRegionOffers};
     let funded = !matches!(backing, BoundaryBacking::Unfunded);
@@ -23899,9 +23899,9 @@ fn check_shared_boundary(
     let plugin = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
     );
-    let manager = ProcessMemoryManager::new()?;
+    let manager = AllocationRegistry::new()?;
     let host_books = || {
-        Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64 << 20,
@@ -24163,12 +24163,12 @@ fn strict_mapped_half_projection() -> anyhow::Result<()> {
     };
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
     let plugin = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
     );
-    let manager = ProcessMemoryManager::new()?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new()?;
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 << 20,
@@ -26631,6 +26631,19 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         let output = session.run(&[("left", &a), ("right", &b)])?;
         assert_eq!(output[0].to_vec_f32(), [6., 15., 28., 45., 6., 7., 8., 9.]);
     }
+    // A routed session retains the source IR. Count its compiled partitions,
+    // while a single-provider session exposes the fused graph directly.
+    let check_partition = |session: &InferenceSession| {
+        if let Some(plan) = session.heterogeneous_plan() {
+            assert_eq!(plan.partitions.len(), 1);
+            assert!(plan.transfers.is_empty());
+            assert_eq!(plan.node_placement.len(), session.graph().num_nodes());
+        } else {
+            assert_eq!(session.graph().num_nodes(), 1);
+            let node = session.graph().nodes().values().next().unwrap();
+            assert!(nxrt_session::plugin_interop::plugin_shape_graph(node).is_some());
+        }
+    };
     // One-row GEMV reads the original [N,K] weights. Both K and N exercise
     // a partial four-value slice, and exporting the transpose keeps it live.
     for export_transpose in [false, true] {
@@ -26662,7 +26675,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
             .model_graph(model, Arc::new(Default::default()))
             .execution_provider(provider.clone())
             .build()?;
-        assert_eq!(session.graph().nodes().len(), 1);
+        check_partition(&session);
         let a = Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?;
         let b = Tensor::from_f32(
             &[3, 5],
@@ -26733,7 +26746,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .model_graph(packed, Arc::new(Default::default()))
         .execution_provider(provider.clone())
         .build()?;
-    assert_eq!(packed_session.graph().nodes().len(), 1);
+    check_partition(&packed_session);
     let mut bytes = Vec::new();
     for column in 0..columns {
         for _ in 0..depth / 32 {
@@ -26792,7 +26805,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .model_graph(model, Arc::new(Default::default()))
         .execution_provider(provider)
         .build()?;
-    assert_eq!(session.graph().nodes().len(), 1);
+    check_partition(&session);
     let outputs = session.run(&[
         ("x", &Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?),
         (

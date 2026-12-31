@@ -527,7 +527,7 @@ See the [shared host and device checks](src/check/kotlin/ai/nxrt/Smoke.kt).
 ## Share a host limit
 
 ```kotlin
-HostAdmission(2).use { host ->
+ConcurrencyLimiter(2).use { host ->
     Session.open(path, admission = host).use { session ->
         host.setLimit(0)
         val activeCalls = host.snapshot().active

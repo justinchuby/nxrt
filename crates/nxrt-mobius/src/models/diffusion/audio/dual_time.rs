@@ -36,6 +36,28 @@ struct AttentionLayout {
 }
 
 impl AttentionLayout {
+    fn new(
+        op: &mut OpBuilder<'_>,
+        pos: &Value,
+        dtype: DataType,
+        [heads, kv_heads, width]: [usize; 3],
+        theta: f64,
+        window: usize,
+    ) -> Result<Self> {
+        let rope = Rotary::new(width, theta, 1., RotaryLayout::SplitHalves, None, 1.)?;
+
+        let (cos, sin) = rope.phases(op, pos)?;
+        Ok(Self {
+            heads,
+            kv_heads,
+            width,
+            rope,
+            cos: op.cast(&cos, dtype)?,
+            sin: op.cast(&sin, dtype)?,
+            window,
+        })
+    }
+
     fn forward(
         &self,
         op: &mut OpBuilder<'_>,
@@ -156,6 +178,8 @@ impl DualTimeAudio {
         let (b, v) = self.times[1].forward(op, &dt, d as i64)?;
         let emb = op.add(&a, &b)?;
         let controls = op.add(&u, &v)?;
+        let dtype = self.times[0].embedding.dtype;
+        let text = op.cast(&text, dtype)?;
         let text = self.condition.forward(op, text)?;
         let x = concatenate(op, &context, &x, 2)?;
         let length = op.onnx(
@@ -181,26 +205,17 @@ impl DualTimeAudio {
             ],
             &[],
         )?;
-        let mut x = project(op, "Conv", &x, &self.encode, p)?;
-        let rope = Rotary::new(
-            self.head_dim,
-            self.theta,
-            1.,
-            RotaryLayout::SplitHalves,
-            None,
-            1.,
-        )?;
+        let x = project(op, "Conv", &x, &self.encode, p)?;
+        let mut x = op.cast(&x, dtype)?;
         let pos = positions(op, &x)?;
-        let (cos, sin) = rope.phases(op, &pos)?;
-        let attention = AttentionLayout {
-            heads: self.heads,
-            kv_heads: self.kv_heads,
-            width: self.head_dim,
-            rope,
-            cos,
-            sin,
-            window: self.window,
-        };
+        let attention = AttentionLayout::new(
+            op,
+            &pos,
+            dtype,
+            [self.heads, self.kv_heads, self.head_dim],
+            self.theta,
+            self.window,
+        )?;
         for layer in &self.blocks {
             let [shift, scale, gate, ff_shift, ff_scale, ff_gate] =
                 table(op, &layer.modulation, &controls, d, false)?;
@@ -215,6 +230,8 @@ impl DualTimeAudio {
             x = residual(op, &x, &ff_gate, y)?;
         }
         let emb = unsqueeze(op, &emb, &[1])?;
+        let emb = op.cast(&emb, F)?;
+        let x = op.cast(&x, F)?;
         let [shift, scale] = table(op, &self.modulation, &emb, d, false)?;
         let x = adaptive::normalized(op, &self.norm, &x, &scale, &shift)?;
         let x = project(op, "ConvTranspose", &x, &self.decode, p)?;
@@ -232,3 +249,6 @@ impl DualTimeAudio {
         g.finish()
     }
 }
+
+mod condition;
+pub use condition::{AudioConditions, ConditionBlock, ConditionTower};

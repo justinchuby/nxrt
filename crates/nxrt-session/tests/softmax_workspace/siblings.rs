@@ -14,16 +14,16 @@ const SMALL: u64 = 48;
 const LARGE: u64 = 96;
 
 struct Pair {
-    manager: ProcessMemoryManager,
-    books: Arc<LedgerGovernor>,
+    manager: AllocationRegistry,
+    books: Arc<MemoryLedger>,
     pools: [HostWorkspacePool; 2],
     group: SharedWeightGroup,
 }
 
 impl Pair {
     fn new(shared: bool, budget: u64) -> Self {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             budget,

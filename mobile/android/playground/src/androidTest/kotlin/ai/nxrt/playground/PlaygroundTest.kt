@@ -64,7 +64,7 @@ class PlaygroundTest {
         val residentBytes = mutableListOf<Long?>()
         var drafts = 0
         var finals = 0
-        ai.nxrt.HostAdmission(1).use { host ->
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
             runBlocking {
                 context.cohereCaptions(pins("cohere.json"), File(context.cacheDir, "q4"), host, true,
                     kotlinx.coroutines.CompletableDeferred(), { lines = it }, { readyAt = System.nanoTime() }) { value, metric ->
@@ -109,7 +109,7 @@ class PlaygroundTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "story")
         val stories = Stories(context)
-        ai.nxrt.HostAdmission(1).use { host ->
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
             var story = ""
             val timing = runBlocking { stories.generate(root, host, "Once upon a time") { story = it } }
             assertTrue(story, story.startsWith("Once upon a time, there was a little girl"))
@@ -124,7 +124,7 @@ class PlaygroundTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "decision")
         val decision = Decision(context)
-        ai.nxrt.HostAdmission(1).use { host ->
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
             runBlocking {
                 for ((ticket, team) in listOf(billingTicket to "Billing", "My computer crashes when I open the app." to "Technical")) {
                     val lines = decision.analyze(root, host, ticket, "The customer wants a refund.")
@@ -141,7 +141,7 @@ class PlaygroundTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "transducer")
         val files = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt").map { File(root, it) }
-        ai.nxrt.HostAdmission(1).use { host ->
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
             context.withTransducer(files, host) { model ->
                 val recognizer = model.prepareTransducer()
                 assertEquals(5120, model.transducer?.hop)
@@ -176,7 +176,7 @@ class PlaygroundTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val graph = File(context.cacheDir, "catalog/nemo.onnx")
         val samples = runBlocking { context.waveform(null) }
-        ai.nxrt.HostAdmission(1).use { host ->
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
             context.withCTC(graph, host) { recognizer ->
                 val prefix = Tensor.floats(longArrayOf(1, 16000), samples.toFloatArray().copyOf(16000))
                 recognizer.transcribe(prefix, 16000)
@@ -188,7 +188,7 @@ class PlaygroundTest {
     @Test fun catalogTensors() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val root = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "catalog")
-        ai.nxrt.HostAdmission(1).use { host ->
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
             fun run(name: String, inputs: Map<String, Tensor>, key: String, execution: Stage.Execution = Stage.Execution.TENSORS): Tensor =
                 Stage.open(name, File(root, "$name.onnx").path, admission = host, execution = execution).use {
                     val result = it.run(inputs, listOf(key)).getValue(key)
@@ -265,7 +265,7 @@ class PlaygroundTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val file = File(context.cacheDir, "speech.nxrtpackage")
         val limit = 1024L * 1024 * 1024
-        ai.nxrt.HostAdmission(1).use { host ->
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
             ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
                 check(model.speech?.sampleRate == 16000)
             }
@@ -276,7 +276,7 @@ class PlaygroundTest {
 
     @Test fun bundledWorkflow() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        ai.nxrt.HostAdmission(1).use { host ->
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
             context.withNormalizer(host) { model ->
                 val plane = 224 * 224
                 val means = floatArrayOf(0.485f, 0.456f, 0.406f)

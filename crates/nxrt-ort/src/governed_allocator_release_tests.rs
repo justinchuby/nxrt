@@ -2,7 +2,7 @@
 //! protocol tests, not simulated GPU arithmetic or a GPU allocator benchmark.
 use super::*;
 use nxrt_memory_api::{DeviceKey, MemoryError, ReleaseAccounting};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 use std::{collections::HashSet, ptr::NonNull};
 
 static NEXT_DEVICE_ADDRESS: AtomicUsize = AtomicUsize::new(0x100_0000);
@@ -76,7 +76,7 @@ fn device_callbacks_never_read_device_headers_and_only_refund_proven_release() {
         });
         let device_identity = Arc::as_ptr(&device) as usize;
         let weak = Arc::downgrade(&device);
-        let governor = LedgerGovernor::new(LeaseLedger::new(8192, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(8192, 0, 0));
         let mut allocator = GovernedAllocator::on_device(
             MemoryInfo::dml(0).unwrap(),
             device.clone(),

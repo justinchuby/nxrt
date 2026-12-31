@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 use axum::http::StatusCode;
 #[cfg(feature = "metrics")]
-use nxrt_engine::GovernorSnapshot;
+use nxrt_engine::ResourceSnapshot;
 
 const ENDPOINTS: [&str; 14] = [
     "/health",
@@ -444,7 +444,7 @@ pub(crate) fn encode_mapped_growth(metrics: &nxrt_engine::MappedGrowthMetrics) -
 }
 
 #[cfg(feature = "metrics")]
-pub(crate) fn encode_resource_governor(snapshot: &GovernorSnapshot) -> String {
+pub(crate) fn encode_resource_governor(snapshot: &ResourceSnapshot) -> String {
     let mut output = String::new();
     gauge(
         &mut output,

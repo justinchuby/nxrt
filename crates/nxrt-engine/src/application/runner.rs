@@ -2,7 +2,7 @@
 //! boundary, while a driver can borrow both the request and the model.
 use super::transport::{Control, Endpoints, Payload, Reader, Sender, Worker};
 use anyhow::{Context, Result, ensure};
-use nxrt_session::admission::Admission;
+use nxrt_session::admission::ConcurrencyLimiter;
 use std::{
     sync::mpsc::{SyncSender, sync_channel},
     thread::{Builder, JoinHandle},
@@ -67,7 +67,7 @@ struct RunnerThread<R: StreamRequest> {
 impl<R: StreamRequest> StreamRunner<R> {
     pub fn prepare(
         prepare: impl FnOnce() -> Result<R::Model> + Send + 'static,
-        admission: Option<Admission>,
+        admission: Option<ConcurrencyLimiter>,
     ) -> Result<Self> {
         let (commands, work) = sync_channel::<Command<R>>(0);
         let (ready, opened) = sync_channel(0);
@@ -135,7 +135,7 @@ impl<R: StreamRequest> Drop for StreamRunner<R> {
 
 fn serve<R: StreamRequest>(
     prepare: impl FnOnce() -> Result<R::Model> + Send + 'static,
-    admission: Option<Admission>,
+    admission: Option<ConcurrencyLimiter>,
     ready: SyncSender<Result<()>>,
     work: std::sync::mpsc::Receiver<Command<R>>,
 ) {
@@ -150,7 +150,10 @@ fn serve<R: StreamRequest>(
         return;
     }
     while let Ok(Command { request, reply }) = work.recv() {
-        let permit = admission.as_ref().map(Admission::try_enter).transpose();
+        let permit = admission
+            .as_ref()
+            .map(ConcurrencyLimiter::try_enter)
+            .transpose();
         let _permit = match permit {
             Ok(permit) => permit,
             Err(counts) => {

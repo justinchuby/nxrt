@@ -10,7 +10,7 @@
 //! (Apple Silicon) GPU buffers live in the process address space and are
 //! counted here. On a discrete GPU they are not: device allocations never enter
 //! the host resident set, so VRAM must come from the engine's own accounting
-//! (`GovernorSnapshot::vram`) and is reported separately.
+//! (`ResourceSnapshot::vram`) and is reported separately.
 
 /// Peak resident set size of this process, in bytes.
 ///

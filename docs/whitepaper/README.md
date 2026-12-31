@@ -1,8 +1,8 @@
 # Designing for continuous optimization
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:44:15-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:13:27-08:00`
 
-*A white paper on agent-driven software engineering and the architecture of NXRT*
+*A white paper on agent-driven software engineering and inference runtime design*
 
 **Working draft**
 
@@ -26,12 +26,11 @@ wrong lesson.
 
 > **Specify the invariants. Make the contracts explicit. Leave the implementation open.**
 
-We are building NXRT to run models across very different machines. It gives
-us a way to test this thesis twice. During development, agents search over
-programs. During inference, the resulting program chooses how to run a
-particular request. A choice we bake into the first search disappears from
-the second. Much of runtime architecture comes down to deciding which
-choices we can afford to settle early.
+Part I asks how to organize a search over programs when generating
+another implementation is cheap. We use inference examples throughout
+because a change that helps one device can easily hurt another. Part II
+takes up a concrete design problem. Which choices should developers make
+once, and which should the software leave open until it sees a request?
 
 ## Outline
 
@@ -42,11 +41,17 @@ choices we can afford to settle early.
 2. [Contracts define the limits of autonomy](02-contracts.md) — Which
    obligations are absolute, and how does architecture constrain complexity?
 3. [What counts as an improvement?](03-evaluation.md) — How do we compare
-   candidates, test real usage and catch overfitting?
+   candidates, test real usage and [detect software overfitting](03-evaluation.md#software-overfitting)?
 4. [Designing the optimizer](04-evolution.md) — How does an agent learn from a
    failed change, and when should it question the architecture?
 
 ### Part II · NXRT as a product and a test of the method
+
+NXRT is an inference runtime for running models across different devices.
+Its central portability question is whether a model can bring its own
+inference procedure to an engine that has never seen that model family.
+[Inference metadata](05-portability.md#who-writes-the-inference-loop)
+connects that question to the contracts in Part I.
 
 5. [One model, many executions](05-portability.md) — What should a model
    author be able to take from one machine to another?
@@ -57,7 +62,8 @@ choices we can afford to settle early.
 7. [State outlives a call](07-state.md) — What must remain true when a
    request branches, moves or fails?
 8. [Scheduling a changing machine](08-scheduling.md) — Who decides what
-   happens next when several models share a device?
+   happens next when several models share a device? What can a runtime
+   learn from past expert selections?
 9. [What would convince us?](09-evidence.md) — What do two engineering
    investigations establish, and how could the development thesis fail?
 

@@ -1,7 +1,7 @@
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, RUNTIME_DOMAIN, static_shape};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 use nxrt_session::{InferenceSession, Tensor};
 use std::sync::Arc;
@@ -54,13 +54,13 @@ fn model(dtype: DataType, with_bias: bool) -> Vec<u8> {
 #[test]
 fn q8_session_admits_exact_whole_operation_reuses_and_readmits_after_trim() {
     for budget in [bytes(3) - 1, bytes(3)] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             budget,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -135,13 +135,13 @@ fn q8_session_admits_exact_whole_operation_reuses_and_readmits_after_trim() {
 fn native_matmul_refines_packed_strides_and_admits_the_exact_composite() {
     let exact = bytes(3) + 68;
     for budget in [exact - 1, exact] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             budget,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -236,13 +236,13 @@ fn converted_inputs_join_exact_whole_operation_admission_and_pool_reuse() {
     for dtype in [DataType::Float16, DataType::BFloat16] {
         let exact = bytes(3) + (3 * 32 + 2) * 4;
         for budget in [exact - 1, exact] {
-            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 budget,
                 0,
             )));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
             let resources = nxrt_ep_cpu::CpuMemoryResources::new(
                 nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))

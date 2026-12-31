@@ -1,6 +1,6 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.Model
 import ai.nxrt.Tensor
 import ai.nxrt.Workflow
@@ -52,7 +52,7 @@ internal class Stage private constructor(
         }
 
         inline fun <T> withModel(name: String, graph: File, maxLoadBytes: Long? = null,
-                                 admission: HostAdmission? = null, sidecar: Pair<File, String>? = null,
+                                 admission: ConcurrencyLimiter? = null, sidecar: Pair<File, String>? = null,
                                  body: (Model) -> T): T {
             val folder = assemble("$name/inference_metadata.json", listOfNotNull(graph to "model.onnx", sidecar))
             try {
@@ -62,7 +62,7 @@ internal class Stage private constructor(
             }
         }
 
-        fun open(name: String, path: String, maxLoadBytes: Long? = null, admission: HostAdmission? = null,
+        fun open(name: String, path: String, maxLoadBytes: Long? = null, admission: ConcurrencyLimiter? = null,
                  execution: Stage.Execution = Stage.Execution.TENSORS, externalData: Pair<File, String>? = null): Stage {
             val graph = File(path)
             val leaf = if (graph.extension == "textproto") "model.onnx.textproto" else "model.onnx"

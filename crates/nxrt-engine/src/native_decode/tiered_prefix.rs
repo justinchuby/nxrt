@@ -42,7 +42,7 @@ impl StagedPrefixBlock {
         scope: Option<crate::PrefixCacheScope>,
         hash: nxrt_kv::PrefixBlockHash,
         sidecar_sig: Option<&str>,
-        memory: &dyn nxrt_memory_governor::MemoryGovernor,
+        memory: &dyn nxrt_memory_governor::MemoryAuthority,
     ) -> Option<Self> {
         let staged = native
             .export_tiered_prefix_block(scope, sidecar_sig, memory)
@@ -561,7 +561,7 @@ impl NativeDecodeSession {
         &mut self,
         scope: Option<crate::PrefixCacheScope>,
         sidecar_sig: Option<&str>,
-        memory: &dyn nxrt_memory_governor::MemoryGovernor,
+        memory: &dyn nxrt_memory_governor::MemoryAuthority,
     ) -> anyhow::Result<(TieredPrefixBlock, nxrt_memory_governor::MemoryLease)> {
         use crate::engine::Holder;
         anyhow::ensure!(

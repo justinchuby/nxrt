@@ -1,6 +1,6 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubArtifact
 import ai.nxrt.Tensor
 import android.Manifest
@@ -86,7 +86,7 @@ private suspend fun Context.sampleStream(finish: Deferred<Unit>): Flow<SpeechWin
     }
 }
 
-internal suspend fun Context.streamSpeech(pin: HubArtifact, root: File, host: HostAdmission, sample: Boolean,
+internal suspend fun Context.streamSpeech(pin: HubArtifact, root: File, host: ConcurrencyLimiter, sample: Boolean,
                                           finish: Deferred<Unit>, ready: () -> Unit,
                                           update: (String, Int, Boolean) -> Unit) {
     // Kotlin Model requires open, run and close on the same worker.

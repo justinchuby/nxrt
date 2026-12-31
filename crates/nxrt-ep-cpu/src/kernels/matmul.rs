@@ -4878,7 +4878,7 @@ mod tests {
 
         use nxrt_ir::{Attribute, NodeId};
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         for prefill in [false, true] {
             for op in ["MatMul", "FusedMatMulBias", "FusedGemm", "Gemm"] {
                 let gemm = op == "Gemm";
@@ -5036,7 +5036,7 @@ mod tests {
     fn f32_transpose_is_funded_reclaimable_and_warm_without_accounting() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let books = RecordingGovernor::new(24);
         let resources =
             CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
@@ -5189,7 +5189,7 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::{Attribute, NodeId};
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         for (op, vector) in [
             ("MatMul", false),
             ("FusedMatMulBias", false),
@@ -5313,7 +5313,7 @@ mod tests {
     fn half_transpose_grants_follow_shared_node_readers_and_host_pressure() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         for format in [HalfFormat::F16, HalfFormat::Bf16] {
             let books = RecordingGovernor::new(12);
             let resources =
@@ -5491,7 +5491,7 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::NodeId;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         for op in ["MatMul", "FusedMatMulBias"] {
             let books = RecordingGovernor::new(70);
             let resources =
@@ -5571,7 +5571,7 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::NodeId;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         for retained in [true, false] {
             let books = RecordingGovernor::new(1024 * 1024);
 
@@ -5656,7 +5656,7 @@ mod tests {
     #[test]
     fn materialized_constant_copies_distinguish_complete_logical_views() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let layouts = [
             ([2, 3], [4, 1], [5., 6., 7., 9., 10., 11.]),
             ([2, 3], [1, 2], [5., 7., 9., 6., 8., 10.]),
@@ -5666,7 +5666,7 @@ mod tests {
         ];
         for (half_copy, slot) in [(false, 0), (false, 1), (true, 1)] {
             let payload_bytes = if half_copy { 12 } else { 24 };
-            let books = LedgerGovernor::new(LeaseLedger::new(0, payload_bytes * 5, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, payload_bytes * 5, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -5854,12 +5854,12 @@ mod tests {
         use nxrt_ir::NodeId;
         use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, LeaseLedger, LedgerGovernor, MemoryAuthorityId, MemoryGovernor, MemoryLease,
+            HolderId, LeaseLedger, MemoryAuthority, MemoryAuthorityId, MemoryLease, MemoryLedger,
         };
         // No pressure callback can hide duplicate preparation by evicting a
         // sibling. Both variants must execute under exactly one payload budget.
-        struct FixedBooks(LedgerGovernor);
-        impl MemoryGovernor for FixedBooks {
+        struct FixedBooks(MemoryLedger);
+        impl MemoryAuthority for FixedBooks {
             fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
                 self.0.authority_id(tier)
             }
@@ -5881,7 +5881,7 @@ mod tests {
         }
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             for constant_slot in [0, 1] {
-                let books = FixedBooks(LedgerGovernor::new(LeaseLedger::new(0, 24, 0)));
+                let books = FixedBooks(MemoryLedger::new(LeaseLedger::new(0, 24, 0)));
                 let memory =
                     crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
                 assert!(!memory.supports_pressure_reclaim());
@@ -6014,7 +6014,7 @@ mod tests {
     fn prepared_operands_keep_funded_readers_and_pack_identity_through_concurrent_compute() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let backends = vec![CpuBackend::Generic, CpuBackend::from_env().unwrap()];
 
         for backend in backends {
@@ -6247,8 +6247,8 @@ mod tests {
 
     #[test]
     fn matmul_shared_weights_reject_foreign_sources_and_constant_flags() {
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 1024, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 1024, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6310,8 +6310,8 @@ mod tests {
     #[test]
     fn matmul_funded_transpose_survives_shared_owners_and_executing_readers() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 48, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 48, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6381,7 +6381,7 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::NodeId;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let (m, k, n) = (3, 17, 9);
         let a = Owned::f16(&[m, k], &vec![0.25; m * k]);
         let b = Owned::f16(&[k, 2 * n], &vec![0.5; k * 2 * n]);
@@ -6389,7 +6389,7 @@ mod tests {
         let strides = [(2 * n) as i64, 2];
         let bytes = (k * n * 2) as u64;
         for retained in [true, false] {
-            let books = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, bytes, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -6435,8 +6435,8 @@ mod tests {
     fn half_copy_rejects_invalid_sources_before_admission_and_handles_empty_layouts() {
         use nxrt_ir::DeviceId;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 0, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 0, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6470,7 +6470,7 @@ mod tests {
     #[test]
     fn half_copy_grants_cover_readers_refusal_and_idle_reclamation() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let values = [0.25f32, -0.5, 1.0, 2.0, -4.0, 0.0];
         let storage: Vec<f32> = values.iter().rev().flat_map(|&v| [v, -99.]).collect();
         let weight = Owned::f16(&[3, 4], &storage);
@@ -6483,7 +6483,7 @@ mod tests {
         let expected = values.map(|v| half::f16::from_f32(v).to_bits());
         let bytes = values.len() * 2;
         for retained in [false, true] {
-            let books = LedgerGovernor::new(LeaseLedger::new(0, bytes as u64, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, bytes as u64, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -6563,13 +6563,13 @@ mod tests {
     #[test]
     fn dense_operand_grants_cover_retained_and_call_owned_readers() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let values = [0.25f64, -0.5, 1.0, 2.0, -4.0, 0.0];
         let weight = Owned::f64(&[3, 2], &values);
         let view = weight.view();
         let bytes = values.len() * 4;
         for retained in [false, true] {
-            let books = LedgerGovernor::new(LeaseLedger::new(0, bytes as u64, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, bytes as u64, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -6645,7 +6645,7 @@ mod tests {
             assert_eq!(books.used(Tier::Host), 0);
         }
         // Borrowing an unchanged constant f32 input requires no grant at all.
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 0, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 0, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6664,8 +6664,8 @@ mod tests {
     #[test]
     fn original_view_transpose_identity_does_not_pin_a_conversion() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 48, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 48, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6703,8 +6703,8 @@ mod tests {
     #[test]
     fn half_copy_concurrent_builders_share_one_granted_payload() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 12, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 12, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6749,8 +6749,8 @@ mod tests {
     #[test]
     fn dense_operand_concurrent_builders_share_one_granted_payload() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 24, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 24, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6801,13 +6801,13 @@ mod tests {
 
         use nxrt_ir::NodeId;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let a = Owned::f32(&[2, 3], &[0.25; 6]);
         let b = Owned::bf16(&[3, 2], &[0.5; 6]);
         let bias = Owned::f32(&[2], &[0.; 2]);
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             for retained in [true, false] {
-                let books = LedgerGovernor::new(LeaseLedger::new(0, 24, 0));
+                let books = MemoryLedger::new(LeaseLedger::new(0, 24, 0));
                 let resources = CpuMemoryResources::new(
                     crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                     Default::default(),
@@ -6987,7 +6987,7 @@ mod tests {
     #[test]
     fn predicted_dense_bytes_equal_actual_after_matmul_execution() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         // Half-to-F32 still owns one shared granted conversion. F64 instead
         // reads its original storage and must own no narrowed cache at all.
         for dtype in [DataType::BFloat16, DataType::Float64] {
@@ -7002,7 +7002,7 @@ mod tests {
                     (k * n * 4) as u64
                 }
             );
-            let books = LedgerGovernor::new(LeaseLedger::new(0, predicted, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, predicted, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -8432,9 +8432,9 @@ mod tests {
             .collect();
         for admitted in [false, true] {
             use nxrt_memory_api::Tier;
-            use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+            use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
             let bytes = (k * n * 2) as u64;
-            let books = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, bytes, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),

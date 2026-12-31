@@ -3397,14 +3397,14 @@ pub(crate) mod testutil {
     pub struct RecordingGovernor(std::sync::Arc<RecordingBooks>);
     #[derive(Debug)]
     struct RecordingBooks {
-        governor: nxrt_memory_governor::LedgerGovernor,
+        governor: nxrt_memory_governor::MemoryLedger,
         claims: std::sync::atomic::AtomicUsize,
         releases: std::sync::atomic::AtomicUsize,
     }
     impl RecordingGovernor {
         pub fn new(host_bytes: u64) -> Self {
             Self(std::sync::Arc::new(RecordingBooks {
-                governor: nxrt_memory_governor::LedgerGovernor::new(
+                governor: nxrt_memory_governor::MemoryLedger::new(
                     nxrt_memory_governor::LeaseLedger::new(0, host_bytes, 0),
                 ),
                 claims: std::sync::atomic::AtomicUsize::new(0),
@@ -3413,7 +3413,7 @@ pub(crate) mod testutil {
         }
         pub fn new_host(host_bytes: u64) -> Self {
             Self(std::sync::Arc::new(RecordingBooks {
-                governor: nxrt_memory_governor::LedgerGovernor::new(
+                governor: nxrt_memory_governor::MemoryLedger::new(
                     nxrt_memory_governor::LeaseLedger::new_for_device(
                         nxrt_memory_api::DeviceKey::HOST,
                         0,
@@ -3449,7 +3449,7 @@ pub(crate) mod testutil {
     }
     impl nxrt_memory_governor::LeaseAccounting for RecordingBooks {
         fn authority_id(&self) -> Option<nxrt_memory_governor::MemoryAuthorityId> {
-            Some(nxrt_memory_governor::MemoryGovernor::authority_id(
+            Some(nxrt_memory_governor::MemoryAuthority::authority_id(
                 &self.governor,
                 nxrt_memory_api::Tier::Host,
             ))
@@ -3474,7 +3474,7 @@ pub(crate) mod testutil {
             );
         }
     }
-    impl nxrt_memory_governor::MemoryGovernor for RecordingGovernor {
+    impl nxrt_memory_governor::MemoryAuthority for RecordingGovernor {
         fn authority_id(
             &self,
             tier: nxrt_memory_api::Tier,

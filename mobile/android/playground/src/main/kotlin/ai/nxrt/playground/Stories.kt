@@ -26,7 +26,7 @@ internal class Stories(context: Context) {
     val model = context.pin("tiny.json")
     val tokenizer = context.pin("tiny_tokenizer.json")
 
-    suspend fun generate(root: File, host: ai.nxrt.HostAdmission, prompt: String, update: (String) -> Unit): StreamTiming {
+    suspend fun generate(root: File, host: ai.nxrt.ConcurrencyLimiter, prompt: String, update: (String) -> Unit): StreamTiming {
         val start = elapsedRealtimeNanos()
         val timing = StreamTiming()
         require(prompt.isNotBlank() && prompt.toByteArray().size <= 1024) { "Enter 1–1024 bytes of text." }

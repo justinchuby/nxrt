@@ -2,53 +2,18 @@
 mod test_package;
 use test_package::TestPackage;
 
-use nxrt_engine::{
-    DeviceCompatibilityDomain, DeviceMemoryAuthority, Engine, EngineConfig,
-    MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
-};
+use nxrt_engine::{Engine, EngineConfig, ResourceLimit};
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-struct NeverCalledAuthorityProvider;
-
-impl MemoryAuthorityProvider for NeverCalledAuthorityProvider {
-    fn host_authority(
-        &self,
-        _host_bytes: u64,
-        _disk_bytes: u64,
-    ) -> anyhow::Result<nxrt_engine::HostMemoryAuthority> {
-        panic!("candidate-tree admission must precede Host memory-authority construction")
-    }
-
-    fn process_memory_manager(&self) -> ProcessMemoryManager {
-        panic!("candidate-tree admission must precede memory-authority construction")
-    }
-
-    fn validate_limit(
-        &self,
-        _domain: &DeviceCompatibilityDomain,
-        _requested: ResourceLimit,
-    ) -> anyhow::Result<()> {
-        panic!("candidate-tree admission must precede memory-authority validation")
-    }
-
-    fn authority(
-        &self,
-        _domain: &DeviceCompatibilityDomain,
-        _resolved_limit_bytes: u64,
-    ) -> anyhow::Result<DeviceMemoryAuthority> {
-        panic!("candidate-tree admission must precede memory-authority construction")
-    }
-}
-
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unsupported-candidate-tree")
 }
 
-fn authority_provider() -> Arc<dyn MemoryAuthorityProvider> {
-    Arc::new(NeverCalledAuthorityProvider)
+fn authority_provider() -> Arc<nxrt_engine::ResourceManager> {
+    Arc::new(nxrt_engine::ResourceManager::new(ResourceLimit::Auto))
 }
 
 fn staged_invalid_fixture(name: &str, from: &str, to: &str) -> TestPackage {
@@ -116,13 +81,9 @@ fn candidate_tree_engine_from_dir_fails_before_component_loading() {
 fn candidate_tree_engine_memory_authority_fails_before_mutation() {
     let fixture = staged_missing_component_fixture("engine-memory-authority");
     assert_candidate_tree_refusal(
-        Engine::from_dir_with_memory_authority_provider(
-            &fixture,
-            EngineConfig::default(),
-            authority_provider(),
-        )
-        .map(|_| ()),
-        "Engine::from_dir_with_memory_authority_provider",
+        Engine::from_dir_with_resources(&fixture, EngineConfig::default(), authority_provider())
+            .map(|_| ()),
+        "Engine::from_dir_with_resources",
     );
 }
 
@@ -160,7 +121,7 @@ fn candidate_tree_semantic_errors_precede_runtime_capability_admission() {
 #[test]
 fn unsupported_version_boundary_precedes_candidate_and_memory_admission() {
     let fixture = staged_unsupported_version_boundary_fixture();
-    let error = match Engine::from_dir_with_memory_authority_provider(
+    let error = match Engine::from_dir_with_resources(
         &fixture,
         EngineConfig::default(),
         authority_provider(),

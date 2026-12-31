@@ -7,7 +7,7 @@
 //!   proposes, measured directly with `cuMemGetInfo`.
 //! * **Part B (real production allocator + ledger)** — the attribution the
 //!   whole system rests on (global granule refcount `0->1` / `1->0`, #740/#745)
-//!   charges a *shared* granule to the [`LedgerGovernor`] exactly once no matter
+//!   charges a *shared* granule to the [`MemoryLedger`] exactly once no matter
 //!   how many allocations reference it, and releases it back to zero when the
 //!   last reference leaves. A dummy handle backing a whole tail is the most
 //!   extreme sharing case in the system, so this exercises the real allocator
@@ -25,7 +25,7 @@ use cudarc::driver::CudaContext;
 use cudarc::driver::sys as cu;
 use nxrt_cuda_memory::vmm_allocator::{CUDA_PHYSICAL_HANDLE_POOL_BYTES_ENV, CudaVmmAllocator};
 use nxrt_memory_api::{DeviceAllocator, DeviceKey, MemoryRole, Tier};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
 const HOLDER: HolderId = HolderId::new(759);
 /// Arbitrary non-zero byte used to prove VA aliasing; not the production fill
@@ -185,7 +185,7 @@ fn shared_granule_is_charged_once_and_freed_to_zero_in_the_real_ledger() {
     let device = 0;
     let granule = granularity(device);
 
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator = CudaVmmAllocator::new(
         context,
         DeviceKey::device(0),

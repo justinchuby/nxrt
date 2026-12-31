@@ -125,7 +125,9 @@ pub(super) fn normalized(
     shift: &Value,
 ) -> Result<Value> {
     let x = norm.forward(op, x.clone())?;
-    let scale = op.onnx("Add", &[scale.into(), Input::F32(1.)], &[])?;
+    let dtype = op.type_info(scale)?.map_or(F, |info| info.dtype);
+    let one = op.float_scalar(1., dtype)?;
+    let scale = op.add(scale, &one)?;
     let x = op.mul(&x, &scale)?;
     op.add(&x, shift)
 }

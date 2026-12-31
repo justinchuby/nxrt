@@ -704,3 +704,59 @@ fn standalone_encoder_matches_masked_reference_and_rejects_decoder_tensors() {
         assert!(format!("{err:#}").contains("unexpected T5 tensor"));
     }
 }
+
+#[test]
+fn standalone_encoder_selects_only_declared_half_variants() {
+    use nxrt_ir::DataType;
+    let mut weights = weights(false, false);
+    weights.retain(|key, _| !key.starts_with("decoder."));
+    for (tag, dtype, storage) in [
+        ("fp16", "float16", DataType::Float16),
+        ("bf16", "bfloat16", DataType::BFloat16),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = config();
+        cfg["architectures"] = json!(["T5EncoderModel"]);
+        cfg["dtype"] = json!(dtype);
+        super::write_checkpoint_storage(
+            root,
+            &weights,
+            &cfg,
+            |k| Some(k.into()),
+            &[],
+            None,
+            storage,
+        );
+        let single = root.join(format!("model.{tag}.safetensors"));
+        fs::rename(root.join("model.safetensors"), &single).unwrap();
+        let import = || {
+            onnx_transformers_importer::import_t5_encoder_checkpoint(
+                root,
+                Arc::new(Admission),
+                ImportOptions::default(),
+            )
+        };
+        import().unwrap();
+        let shard = format!("model.{tag}-00001-of-00001.safetensors");
+        let map = weights
+            .keys()
+            .map(|k| (k, &shard))
+            .collect::<BTreeMap<_, _>>();
+        fs::write(
+            root.join(format!("model.safetensors.index.{tag}.json")),
+            json!({"weight_map":map}).to_string(),
+        )
+        .unwrap();
+        assert!(import().is_err());
+        fs::rename(single, root.join(shard)).unwrap();
+        import().unwrap();
+        let default = root.join("model.safetensors.index.json");
+        fs::write(&default, b"invalid").unwrap();
+        assert!(import().is_err());
+        fs::remove_file(default).unwrap();
+        cfg["dtype"] = json!("float32");
+        fs::write(root.join("config.json"), cfg.to_string()).unwrap();
+        assert!(import().is_err());
+    }
+}

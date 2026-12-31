@@ -575,13 +575,22 @@ pub(crate) fn emit_matrix(
                     .clone()
             }
             Half::WideTile => {
-                // Both tensor paths stage the activation in the filter dtype.
-                // An FP32 input may only take this path after a matching widening cast.
+                // Repack widened activations at their original precision. For large
+                // native FP32 inputs, amortize a cached BHWC4-to-row-major reshape
+                // across the output tiles without narrowing the activation.
                 let tensor_ops = activation_matches_weights && builder.supports_tensor_ops()?;
-                if tensor_ops
-                    && let Some(x_packed) =
-                        builder.pack_half_rowmajor(&activation, matrix.weights, rows, depth)?
-                {
+                let mixed = !activation_matches_weights
+                    && mixed_projection_fits(rows, columns, depth)
+                    && builder.supports_tensor_ops()?;
+                let packed = if mixed {
+                    Some(builder.reshape(&activation, [1, rows as i32, (depth / 4) as i32, 4])?)
+                } else if tensor_ops {
+                    builder.pack_half_rowmajor(&activation, matrix.weights, rows, depth)?
+                } else {
+                    None
+                };
+                if let Some(x_packed) = packed {
+                    // Split-K only handles short rows with matching half inputs.
                     let split_k: usize = if depth >= 8192
                         && rows <= 64
                         && columns >= 32
@@ -670,6 +679,7 @@ pub(crate) fn emit_matrix(
                         let col_tiles = columns.div_ceil(tile_n) as u32;
                         let source = metal_half_gemm_m4_direct(
                             matrix.weights,
+                            mixed,
                             rows,
                             columns,
                             depth,
@@ -677,7 +687,8 @@ pub(crate) fn emit_matrix(
                             tile_n,
                         );
                         // SAFETY: `x_packed` and `weights` are contiguous row-major
-                        // BF16/FP16 buffers with bounds clamped via `dextents`.
+                        // buffers (FP32 or matching half input, half weights).
+                        // Bounds are clamped via `dextents`.
                         unsafe {
                             builder.shader(
                                 &source,
@@ -2494,8 +2505,35 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+// The reshape uses the height axis for rows and signed element offsets.
+fn mixed_projection_fits(rows: usize, columns: usize, depth: usize) -> bool {
+    (128..=65535).contains(&rows)
+        && columns >= 128
+        && rows
+            .checked_mul(depth)
+            .is_some_and(|n| i32::try_from(n).is_ok())
+}
+
+#[test]
+fn mixed_projection_preserves_activation_width_and_limits() {
+    assert!(mixed_projection_fits(128, 128, 32));
+    assert!(!mixed_projection_fits(127, 128, 32));
+    assert!(!mixed_projection_fits(128, 127, 32));
+    assert!(!mixed_projection_fits(65536, 128, 32));
+    assert!(!mixed_projection_fits(65535, 128, 65536));
+    for (dtype, element) in [(DataType::Float16, "half"), (DataType::BFloat16, "bfloat")] {
+        for mixed in [false, true] {
+            let source = metal_half_gemm_m4_direct(dtype, mixed, 137, 131, 128, 64, 64);
+            let input = if mixed { "float" } else { element };
+            assert!(source.contains(&format!("device {input}* x_ptr")));
+            assert!(source.contains(&format!("device {element}* w_ptr")));
+        }
+    }
+}
+
 fn metal_half_gemm_m4_direct(
     dtype: DataType,
+    mixed: bool,
     rows: usize,
     columns: usize,
     depth: usize,
@@ -2507,6 +2545,7 @@ fn metal_half_gemm_m4_direct(
     } else {
         "half"
     };
+    let input = if mixed { "float" } else { elem };
     let slab_floats = tile_m * tile_n;
     let m_halves = tile_m / 32;
     let slices_per_vec = tile_n / 16;
@@ -2531,11 +2570,11 @@ MAIN_FUNCTION($0) {{
   int col0 = ucl::GetGroupId<2>() * {tile_n};
   int m_rem = min({tile_m}, {rows} - row0);
   int n_rem = min({tile_n}, {columns} - col0);
-  device {elem}* x_ptr =
-      reinterpret_cast<device {elem}*>(args.x.GetHandle()) + ulong(row0) * {depth};
+  device {input}* x_ptr =
+      reinterpret_cast<device {input}*>(args.x.GetHandle()) + ulong(row0) * {depth};
   device {elem}* w_ptr =
       reinterpret_cast<device {elem}*>(args.weights.GetHandle()) + ulong(col0) * {depth};
-  auto tA = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+  auto tA = tensor<device {input}, dextents<int32_t, 2>, tensor_inline>(
       x_ptr, dextents<int32_t, 2>({depth}, m_rem));
   auto tB = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
       w_ptr, dextents<int32_t, 2>({depth}, n_rem));

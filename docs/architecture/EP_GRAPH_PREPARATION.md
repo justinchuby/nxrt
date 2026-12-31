@@ -416,6 +416,21 @@ Export suppresses optional upgrades even in mixed partitions.
 
 ## Native compiled graph replay
 
+**Replay is conditional.** A stable source region can still need new bindings or preparation. A provider may decline capture and execute prepared steps.
+
+```mermaid
+flowchart TD
+  A["Prepared steps and current bindings"] --> B{"Replay supported and safe?"}
+  B -->|no| E["Submit prepared steps"]
+  B -->|yes| C{"Capture guards still hold?"}
+  C -->|yes| D["Replay with validated bindings"]
+  C -->|no| F["Rebind or rebuild before use"]
+  F -->|ordinary route valid| E
+  F -->|new capture validated| D
+  D --> G["Wait for completion before releasing uses"]
+  E --> G
+```
+
 A compiled partition belongs to the session graph that uses it. Two sessions
 can bind different binaries with identical graph names through one provider.
 

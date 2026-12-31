@@ -2886,7 +2886,7 @@ mod tests {
             use crate::kernels::testutil::RecordingGovernor;
             use nxrt_ep_api::DevicePtrMut;
             use nxrt_memory_api::Tier;
-            use nxrt_memory_governor::{HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+            use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool, MemoryAuthority};
             for rows in [1, 3] {
                 const H: usize = 16;
                 const E: usize = 4;
@@ -2894,7 +2894,7 @@ mod tests {
                 let base = banks_bytes + (if rows > 1 { rows * H } else { 0 } + H) * 4;
                 let bytes = with_routing_bytes(base, rows, E, 2, false);
                 let books = RecordingGovernor::new_host(bytes as u64);
-                let manager = ProcessMemoryManager::new().unwrap();
+                let manager = AllocationRegistry::new().unwrap();
                 let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
                 // This isolates workspace callbacks. The kernel below explicitly uses
                 // its existing local weight source; this is not a full-process cap.
@@ -3704,7 +3704,7 @@ mod tests {
         use nxrt_ep_api::DevicePtrMut;
         use nxrt_memory_api::Tier;
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority,
         };
         const R: usize = 3;
         const H: usize = 16;
@@ -3726,7 +3726,7 @@ mod tests {
             let decoder = (R * I + peak_width * H).max(R * H + peak_width * I) * 4;
             let bytes = with_routing_bytes(banks + decoder, R, E, 2, false);
             let books = RecordingGovernor::new_host(bytes as u64);
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
             let memory = DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
             let resources = CpuMemoryResources::new(
@@ -5717,10 +5717,10 @@ mod tests {
             .unwrap();
         assert_close(&q_output.to_f32(), &float_output.to_f32());
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let expanded_bytes = (inter * hidden + hidden * inter) * std::mem::size_of::<f32>();
         for capacity in [0, expanded_bytes - 1, expanded_bytes] {
-            let governor = LedgerGovernor::new(LeaseLedger::new(0, capacity as u64, 0));
+            let governor = MemoryLedger::new(LeaseLedger::new(0, capacity as u64, 0));
             let provider = CpuExecutionProvider::with_resources(
                 crate::CpuMemoryResources::new(
                     DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap(),
@@ -5746,7 +5746,7 @@ mod tests {
     fn transient_expert_grants_cover_complete_sets_and_stream_all_gates() {
         let _guard = hold_metrics_test_lock();
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         const H: usize = 48;
         const I: usize = 48;
         const E: usize = 2;
@@ -6058,7 +6058,7 @@ mod tests {
                         }
                         out
                     };
-                    let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes as u64, 0));
+                    let governor = MemoryLedger::new(LeaseLedger::new(0, bytes as u64, 0));
                     let memory =
                         DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap();
                     let dense = load_transient_expert(1, fc1, fc2, fc3, &memory, false).unwrap();
@@ -6072,7 +6072,7 @@ mod tests {
                         "an active full-set owner must keep the quota occupied"
                     );
                     for limit in [0, bytes - 1] {
-                        let denied = LedgerGovernor::new(LeaseLedger::new(0, limit as u64, 0));
+                        let denied = MemoryLedger::new(LeaseLedger::new(0, limit as u64, 0));
                         let source =
                             DerivedWeightMemory::governed(&denied, HolderId::new(13)).unwrap();
                         let streamed =
@@ -6322,7 +6322,7 @@ mod tests {
     fn transient_mmap_grants_preserve_prefetch_outputs_and_cache_policy() {
         use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, LeaseAccounting, LeaseLedger, MemoryAuthorityId, MemoryGovernor, MemoryLease,
+            HolderId, LeaseAccounting, LeaseLedger, MemoryAuthority, MemoryAuthorityId, MemoryLease,
         };
         #[derive(Debug)]
         struct ObservedBooks {
@@ -6351,7 +6351,7 @@ mod tests {
             }
         }
         struct ObservedGovernor(Arc<ObservedBooks>);
-        impl MemoryGovernor for ObservedGovernor {
+        impl MemoryAuthority for ObservedGovernor {
             fn authority_id(&self, _tier: Tier) -> MemoryAuthorityId {
                 self.0.authority_id().unwrap()
             }
@@ -6858,7 +6858,7 @@ mod tests {
     fn retained_grant_callbacks_observe_unlocked_payloads_and_hard_failures_are_transactional() {
         use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, LeaseAccounting, LeaseLedger, MemoryAuthorityId, MemoryGovernor, MemoryLease,
+            HolderId, LeaseAccounting, LeaseLedger, MemoryAuthority, MemoryAuthorityId, MemoryLease,
         };
         use std::sync::atomic::AtomicBool;
         #[derive(Debug)]
@@ -6916,7 +6916,7 @@ mod tests {
             }
         }
         struct Governor(Arc<Books>);
-        impl MemoryGovernor for Governor {
+        impl MemoryAuthority for Governor {
             fn pressure_registry(
                 &self,
                 tier: Tier,
@@ -7055,10 +7055,10 @@ mod tests {
     #[test]
     fn concurrent_cold_references_publish_one_payload_and_one_grant() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         use std::sync::{Barrier, atomic::AtomicUsize};
         let _guard = hold_metrics_test_lock();
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 4, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 4, 0));
         let cache = WeightOffloadHostCache::new(
             64,
             DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap(),
@@ -7101,9 +7101,9 @@ mod tests {
     #[test]
     fn governed_retention_reserves_only_live_payloads_and_active_arcs_keep_grants() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let _guard = hold_metrics_test_lock();
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 8, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 8, 0));
         let cache = WeightOffloadHostCache::new(
             64,
             DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap(),
@@ -7139,7 +7139,7 @@ mod tests {
     fn shared_pressure_expert_and_dense_caches_reclaim_each_others_idle_payloads() {
         use super::super::weight_cache::{WeightCache, WeightCacheKey, WeightLoad, WeightSpec};
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         #[derive(Clone, Copy, PartialEq, Eq, Hash)]
         struct Key;
         impl WeightCacheKey for Key {
@@ -7148,7 +7148,7 @@ mod tests {
             }
         }
         let _guard = hold_metrics_test_lock();
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 4, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 4, 0));
         let source = DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap();
         let experts = WeightOffloadHostCache::new(64, source.clone()).unwrap();
         let dense = WeightCache::<Key>::new(source, 4);
@@ -7215,9 +7215,9 @@ mod tests {
     #[test]
     fn governed_retention_competes_with_real_host_kv_without_idle_entitlement() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let _guard = hold_metrics_test_lock();
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 12, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 12, 0));
         let mut kv = governor
             .reserve(Tier::Host, 8, MemoryRole::KvCache, HolderId::new(1))
             .unwrap();
@@ -7274,7 +7274,7 @@ mod tests {
     fn prefetch_scope_rejects_partial_banks_before_payload_lock_or_grants() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         use std::sync::mpsc;
         use std::time::Duration;
         let _guard = hold_metrics_test_lock();
@@ -7365,7 +7365,7 @@ mod tests {
     fn prefetch_scope_streaming_funds_one_window_without_registry_lock() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         use std::sync::mpsc;
         use std::time::Duration;
         let _guard = hold_metrics_test_lock();
@@ -7413,7 +7413,7 @@ mod tests {
     fn prefetch_scope_warm_hits_pin_payloads_without_new_issuer_calls() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let _guard = hold_metrics_test_lock();
         let books = RecordingGovernor::new_host(12);
         let cache =
@@ -7447,9 +7447,9 @@ mod tests {
     #[test]
     fn selected_prefetch_grants_refund_each_retained_payload_independently() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let _guard = hold_metrics_test_lock();
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 12, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 12, 0));
         let cache = WeightOffloadHostCache::new(
             12,
             DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap(),
@@ -8409,7 +8409,7 @@ mod tests {
                 "mode {mode}: all transient expert grants must be returned"
             );
             assert_eq!(
-                nxrt_memory_governor::MemoryGovernor::used(&books, nxrt_memory_api::Tier::Host),
+                nxrt_memory_governor::MemoryAuthority::used(&books, nxrt_memory_api::Tier::Host),
                 0
             );
             if [1, 2, 5, 7, 8, 9].contains(&mode) {

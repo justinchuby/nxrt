@@ -2,7 +2,7 @@ use super::*;
 use crate::native_decode::{NativeDecodeDevice, NativeDecodeLoadOptions};
 use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -10,21 +10,21 @@ use std::path::Path;
 const LIMIT: u64 = 4 * 1024 * 1024;
 struct Fixture {
     root: tempfile::TempDir,
-    books: Arc<LedgerGovernor>,
-    manager: ProcessMemoryManager,
+    books: Arc<MemoryLedger>,
+    manager: AllocationRegistry,
     resources: CpuMemoryResources,
     scope: ProcessorAllocationScope,
 }
 impl Fixture {
     fn new() -> anyhow::Result<Self> {
         let root = tempfile::tempdir()?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             LIMIT,
             0,
         )));
-        let manager = ProcessMemoryManager::new()?;
+        let manager = AllocationRegistry::new()?;
         let resources = CpuMemoryResources::default()
             .with_buffer_memory(CpuBufferMemory::governed(&manager, books.clone())?)?;
         let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
@@ -1105,7 +1105,7 @@ fn native_engine_draft_cancel_after_real_proposal_restores_main_and_initialized_
 fn native_engine_stateless_draft_private_owner_pressure_refuses_before_reset_and_preserves_source()
 -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let target_fixture = Fixture::new()?;
     let draft_fixture = Fixture::new()?;
     let target = draft_directory(&target_fixture)?;

@@ -779,7 +779,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
         |key| Some(format!("vision_tower.encoder.{key}")),
         &[],
         None,
-        true,
+        nxrt_ir::DataType::BFloat16,
     );
     let bf = import_embedding_gemma2_vision_encoder_checkpoint(
         narrow.path(),

@@ -160,8 +160,9 @@ pub(super) fn bind(
                 .copied()
                 .or_else(|| conv_matrix_port(graph, id))
                 .or_else(|| {
-                    if subgroup {
+                    if subgroup && builder.supports_shader() {
                         dense_filter_port(graph, id)
+                            .or_else(|| transposed_weight_port(graph, id, &plan.skipped_views))
                     } else {
                         None
                     }

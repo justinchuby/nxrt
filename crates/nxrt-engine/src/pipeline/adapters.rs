@@ -10,7 +10,7 @@ use super::row_state::{RowPlan, RowScopedState, gather_rows, prepare_table_rows}
 use crate::engine::memory_plan::Holder;
 use anyhow::Context;
 use binding_view::AdapterBindings;
-use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryAuthority, MemoryLease};
 use nxrt_metadata::{
     AdapterArtifact, AdapterScaleEncoding, AdapterServiceContract, AdapterWeightArtifact,
     AdapterWeightFormat,
@@ -392,7 +392,7 @@ pub(crate) const DEFAULT_ADAPTER_CACHE_ENTRIES: usize = 16;
 pub(super) struct AdapterCache {
     catalogue: Option<Rc<discovery::NativeAdapterCatalogue>>,
     entries: HashMap<String, LoadedAdapter>,
-    authority: Option<Rc<dyn MemoryGovernor>>,
+    authority: Option<Rc<dyn MemoryAuthority>>,
     max_entries: usize,
     lru: VecDeque<String>,
     previously_loaded: std::collections::HashSet<String>,
@@ -451,7 +451,7 @@ impl RowScopedState for AdapterRunContext {
 }
 
 impl AdapterCache {
-    pub(super) fn new(authority: Rc<dyn MemoryGovernor>) -> Self {
+    pub(super) fn new(authority: Rc<dyn MemoryAuthority>) -> Self {
         Self {
             authority: Some(authority),
             ..Self::default()
@@ -788,7 +788,7 @@ struct GeometryIndex<'a> {
 impl<'a> GeometryIndex<'a> {
     fn new(
         geometry: &'a [AdapterTargetGeometry],
-        authority: &dyn MemoryGovernor,
+        authority: &dyn MemoryAuthority,
     ) -> anyhow::Result<Self> {
         let bytes = geometry
             .len()
@@ -829,7 +829,7 @@ fn load_declared_adapter(
     root: &Path,
     service: &AdapterServiceContract,
     artifact: &AdapterArtifact,
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
 ) -> anyhow::Result<LoadedAdapter> {
     let descriptors = service.targets.explicit_manifest().context("workflow adapter loading requires an explicit target manifest; resolve runtime discovery through an admitted Native decoder")?;
     let bytes = descriptors
@@ -872,7 +872,7 @@ fn load_adapter(
     artifact: &AdapterArtifact,
     bindings: AdapterBindings<'_>,
     weight: &AdapterWeightArtifact,
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
 ) -> anyhow::Result<LoadedAdapter> {
     validate_portable_source(artifact, weight)?;
     let package_root = root
@@ -1138,7 +1138,7 @@ mod tests {
     };
 
     fn test_cache() -> AdapterCache {
-        AdapterCache::new(Rc::new(nxrt_memory_governor::LedgerGovernor::new(
+        AdapterCache::new(Rc::new(nxrt_memory_governor::MemoryLedger::new(
             nxrt_memory_governor::LeaseLedger::new(0, 1024 * 1024 * 1024, 0),
         )))
     }
@@ -1339,9 +1339,9 @@ mod tests {
     #[test]
     fn governed_tensor_aliases_keep_host_credit_until_last_view() -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
         let ledger = LeaseLedger::new(0, 64, 0);
-        let governor = LedgerGovernor::new(ledger);
+        let governor = MemoryLedger::new(ledger);
         let lease = Arc::new(governor.reserve(
             Tier::Host,
             8,
@@ -1362,14 +1362,14 @@ mod tests {
     #[test]
     fn adapter_weight_cache_reserves_and_releases_host_memory() -> anyhow::Result<()> {
         use nxrt_memory_api::{MemoryError, Tier};
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
         let root = tempfile::tempdir()?;
         fs::create_dir_all(root.path().join("adapters/red"))?;
         let data = br#"{"targets":{"projection":{"a":[1.0,0.0],"b":[1.0,2.0]}}}"#;
         fs::write(root.path().join("adapters/red/adapter.json"), data)?;
         let service = service_contract(data, data, 2);
         let selection = AdapterSelection::default().with_row([AdapterActivation::new("red", 1.0)]);
-        let governor = Rc::new(LedgerGovernor::new(LeaseLedger::new(0, 64, 0)));
+        let governor = Rc::new(MemoryLedger::new(LeaseLedger::new(0, 64, 0)));
         let mut cache = AdapterCache::new(governor.clone());
         let error = cache
             .prepare(root.path(), &service, &selection, &[true])
@@ -1377,7 +1377,7 @@ mod tests {
         assert!(error.downcast_ref::<MemoryError>().is_some(), "{error:#}");
         assert_eq!(governor.used(Tier::Host), 0);
         assert_eq!(cache.diagnostic().loads, 0);
-        let governor = Rc::new(LedgerGovernor::new(LeaseLedger::new(0, 1024 * 1024, 0)));
+        let governor = Rc::new(MemoryLedger::new(LeaseLedger::new(0, 1024 * 1024, 0)));
         let mut cache = AdapterCache::new(governor.clone());
         cache.prepare(root.path(), &service, &selection, &[true])?;
         assert!(governor.used(Tier::Host) >= 16);
@@ -1836,14 +1836,14 @@ mod tests {
     fn canonical_adapter_scale_refuses_nonzero_f64_underflow_without_cache_credit_leak()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
         let root = tempfile::tempdir()?;
         fs::create_dir_all(root.path().join("adapters/red"))?;
         let data = br#"{"targets":{"projection":{"a":[1.0,0.0],"b":[1.0,2.0]}}}"#;
         fs::write(root.path().join("adapters/red/adapter.json"), data)?;
         let mut service = service_contract(data, data, 2);
         service.artifacts.get_mut("red").unwrap().alpha = f64::MIN_POSITIVE;
-        let authority = Rc::new(LedgerGovernor::new(LeaseLedger::new(0, 1024 * 1024, 0)));
+        let authority = Rc::new(MemoryLedger::new(LeaseLedger::new(0, 1024 * 1024, 0)));
         let mut cache = AdapterCache::new(authority.clone());
         let selection = AdapterSelection::default().with_row([AdapterActivation::new("red", 1.0)]);
         let error = cache

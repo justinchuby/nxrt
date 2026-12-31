@@ -1,6 +1,6 @@
 # One SDK for packaged inference
 
-Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-30T23:44:15-08:00`
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T07:32:08-08:00`
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
 
@@ -175,14 +175,21 @@ inspected package (identity + descriptors)
 
 ## Several models in one application
 
-**Available today.** Pass the same optional `HostAdmission` to independent
+**Rust.** A simple application uses direct execution or sets a host
+memory limit. Advanced callers can bind the same `ResourceManager` to
+multiple hosts and direct loads before preparation. Cloning the handle
+shares capacity accounting. Payload access and state sharing require
+separate permission. The optional `ConcurrencyLimiter` controls concurrent calls
+across bindings. It can coexist with a shared budget.
+
+Pass the same optional `ConcurrencyLimiter` to independent
 [Swift inspections](../../mobile/apple/Sources/NXRTWorkflow/Model.swift)
 or [Kotlin inspections](../../mobile/android/src/workflow/kotlin/ai/nxrt/Model.kt).
 Use the same handle for supported direct sessions when appropriate.
 
 ```swift
 // Inside an async throwing function with two installed package URLs.
-let calls = try HostAdmission(limit: 2)
+let calls = try ConcurrencyLimiter(limit: 2)
 let recognizer = try await Model.inspect(speechURL, admission: calls)
 do {
     let classifier = try await Model.inspect(imageURL, admission: calls)
@@ -203,29 +210,47 @@ deadline ordering or device reservation. In particular, the
 hold its permit through the entire drive loop, including waits for input.
 With a limit of one, a second model may be refused even on an idle device.
 
-**Target API sketch.** Let the host inject the same optional scope before
-preparation charges any weights. Carry the binding through preparation,
-driver creation and internal component calls. Keep task methods simple.
+**Choosing ownership.** Direct SDK use stays self-contained. For managed
+use, the [Model Host](decisions/hosting.md) is the role of the Rust
+`Runtime` in `nxrt-serving`. The application can inject one host into
+multiple features. A host manages entries and their generations. Closing a
+client releases its interest. Unloading an entry drains its runs. Closing
+a host leaves an externally owned budget available to other users.
+Both paths inspect the same local package and expose the same supported
+tasks, stream events and commit semantics. Downloading from Hugging Face
+is optional. See the [Rust guide](../server/RUST_SERVING.md#host-local-packages)
+for the runnable assistant. The managed host currently lives in Rust.
+Mobile callers can share the concurrency limiter.
 
-```text
-scope = host.resources(policy)
-asr   = scope.load(speechPackage)
-lm    = scope.load(languagePackage)
-tts   = scope.load(voicePackage)
-text  = asr.transcribe(clip)
-reply = lm.generate(text)
-audio = tts.synthesize(reply)
+```rust
+let resources = ResourceManager::host_memory(ram)?;
+let host = Runtime::builder().resources(resources.clone()).build().await?;
+let asr = host.inspect_package(speech_path, &registry)?
+    .resolve(None, (acoustic::ID, 1))?.finite().await?;
+let text = asr.transcribe(clip, 8000).await?;
+asr.unload().await?;
+host.shutdown().await?;
 ```
 
 Independent packages retain separate workflows and histories. The caller
-chooses data flow and interruption policy. The scope can also receive
+chooses data flow and interruption policy. The host can also receive
 overlapping work from other tasks. A caller can request a deadline but
 cannot grant itself more capacity. Expose refusal, queue policy and
-unsupported controls explicitly. A required scope must propagate or fail
+unsupported controls explicitly. A required binding must propagate or fail
 before loading. Never silently fall back to a private budget. No mandatory
 process singleton. See [host arbitration](decisions/host.md#one-budget-across-independent-models).
 
 ## Developer experience
+
+**An optional installation path.** A pinned local package can enter directly at verification. Network transfers stay outside model invocation.
+
+```text
+HF link / search / local file → resolve revision + required files
+                                  ↓ immutable plan
+          host consent → transfer → staging → verify → atomic installation
+                            ↑          │                     │
+                       resume journal ─┘               leased local assets
+```
 
 Two paths share one execution. An optional typed facade checks a contract once and carries that proof. Dynamic callers can inspect and bind novel contracts. No generated model-specific classes. One-shot calls need no stream or retained state. Independent calls start fresh. Explicit sessions retain state across turns.
 
@@ -286,6 +311,22 @@ Prepared entry (may share immutable assets and plans)
 - Expose stream output only when supported. A one-shot result can be implemented by folding a finite lossless stream if the contract defines the fold. An unbounded stream has no implicit collection. Progress is optional, best effort and separate from semantic results.
 
 ## Binding and deployment
+
+**Mobile deployment example.** The two language surfaces share native contracts. The Hub and media adapters are optional. Provider availability varies by platform.
+
+```text
+SwiftUI Playground / host app           Compose Playground / host app
+Swift async / AsyncSequence             Kotlin suspend / Flow
+          │                                      │ JNI
+          └────────────── NXRT native ABI ────────┘
+                           │
+         ┌─────────────────┼─────────────────────┐
+    optional Hub     models / workflows     optional media
+    + model store      + generation         platform buffers
+         └─────────────────┼─────────────────────┘
+                session / state / placement  ◄── host signals
+                  CPU │ Metal │ Android GPU │ QNN
+```
 
 See the [binding map](RUNTIME_ARCHITECTURE.md#language-bindings-and-binary-boundaries).
 Swift imports the generated C surfaces. Kotlin uses JNI. Python can bind

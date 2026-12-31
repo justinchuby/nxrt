@@ -215,25 +215,25 @@ struct TensorBindings {
 };
 } // namespace
 
-extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_AdmissionNative_create(JNIEnv *env, jobject, jint limit) {
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_ConcurrencyLimiterNative_create(JNIEnv *env, jobject, jint limit) {
     return guarded<jlong>(env, [&] {
-        NxrtAdmission *host = nullptr;
-        check(env, nxrt_create_admission(limit, &host));
+        NxrtConcurrencyLimiter *host = nullptr;
+        check(env, nxrt_create_concurrency_limiter(limit, &host));
         return reinterpret_cast<jlong>(host);
     });
 }
 
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_AdmissionNative_update(JNIEnv *env, jobject, jlong handle, jint limit) {
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_ConcurrencyLimiterNative_update(JNIEnv *env, jobject, jlong handle, jint limit) {
     guarded<int>(env, [&] {
-        check(env, nxrt_set_admission_limit(reinterpret_cast<NxrtAdmission *>(handle), limit));
+        check(env, nxrt_set_concurrency_limit(reinterpret_cast<NxrtConcurrencyLimiter *>(handle), limit));
         return 0;
     });
 }
 
-extern "C" JNIEXPORT jintArray JNICALL Java_ai_nxrt_AdmissionNative_snapshot(JNIEnv *env, jobject, jlong handle) {
+extern "C" JNIEXPORT jintArray JNICALL Java_ai_nxrt_ConcurrencyLimiterNative_snapshot(JNIEnv *env, jobject, jlong handle) {
     return guarded<jintArray>(env, [&] {
         uint32_t limit = 0, active = 0;
-        check(env, nxrt_admission_snapshot(reinterpret_cast<NxrtAdmission *>(handle), &limit, &active));
+        check(env, nxrt_concurrency_snapshot(reinterpret_cast<NxrtConcurrencyLimiter *>(handle), &limit, &active));
         const jint counts[] = {static_cast<jint>(limit), static_cast<jint>(active)};
         auto out = required(env->NewIntArray(2));
         env->SetIntArrayRegion(out, 0, 2, counts);
@@ -242,8 +242,8 @@ extern "C" JNIEXPORT jintArray JNICALL Java_ai_nxrt_AdmissionNative_snapshot(JNI
     });
 }
 
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_AdmissionNative_release(JNIEnv *, jobject, jlong handle) {
-    nxrt_release_admission(reinterpret_cast<NxrtAdmission *>(handle));
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_ConcurrencyLimiterNative_release(JNIEnv *, jobject, jlong handle) {
+    nxrt_release_concurrency_limiter(reinterpret_cast<NxrtConcurrencyLimiter *>(handle));
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_Native_open(JNIEnv *env, jobject, jbyteArray path, jboolean diagnostics, jlong limit,
@@ -256,7 +256,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_Native_open(JNIEnv *env, jobject
             check(env, nxrt_create_session_options(&raw));
             std::unique_ptr<NxrtSessionOptions, decltype(&nxrt_release_session_options)>
                 options(raw, nxrt_release_session_options);
-            if (host) check(env, nxrt_set_session_admission(raw, reinterpret_cast<NxrtAdmission *>(host)));
+            if (host) check(env, nxrt_set_session_concurrency_limiter(raw, reinterpret_cast<NxrtConcurrencyLimiter *>(host)));
             if (device) check(env, nxrt_set_session_device(raw, utf8(env, device).c_str(), fallback));
             if (diagnostics) check(env, nxrt_enable_session_diagnostics(raw));
             if (limit) check(env, nxrt_limit_model_load_bytes(raw, static_cast<size_t>(limit)));
@@ -596,7 +596,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StateNative_open(
         auto bindings = namedHandles<NxrtOwnerInput, NxrtStateOwner>(env, keys, owners);
         NxrtInvocation *session = nullptr;
         check(env, nxrt_create_invocation(utf8(env, path).c_str(), limit, bindings.data(), bindings.size(),
-                                          reinterpret_cast<NxrtAdmission *>(host), &session));
+                                          reinterpret_cast<NxrtConcurrencyLimiter *>(host), &session));
         return reinterpret_cast<jlong>(session);
     });
 }
@@ -1097,7 +1097,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_ModelNative_inspect(
         check(env, nxrt_create_session_options(&raw));
         std::unique_ptr<NxrtSessionOptions, decltype(&nxrt_release_session_options)>
             options(raw, nxrt_release_session_options);
-        if (host) check(env, nxrt_set_session_admission(raw, reinterpret_cast<NxrtAdmission *>(host)));
+        if (host) check(env, nxrt_set_session_concurrency_limiter(raw, reinterpret_cast<NxrtConcurrencyLimiter *>(host)));
         if (limit) check(env, nxrt_limit_model_load_bytes(raw, static_cast<size_t>(limit)));
         if (device) check(env, nxrt_set_session_device(raw, utf8(env, device).c_str(), fallback));
         NxrtModel *model = nullptr;
@@ -1275,7 +1275,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_WorkflowNative_open(
         check(env, nxrt_create_session_options(&raw));
         std::unique_ptr<NxrtSessionOptions, decltype(&nxrt_release_session_options)>
             options(raw, nxrt_release_session_options);
-        if (host) check(env, nxrt_set_session_admission(raw, reinterpret_cast<NxrtAdmission *>(host)));
+        if (host) check(env, nxrt_set_session_concurrency_limiter(raw, reinterpret_cast<NxrtConcurrencyLimiter *>(host)));
         if (limit) check(env, nxrt_limit_model_load_bytes(raw, static_cast<size_t>(limit)));
         NxrtWorkflow *workflow = nullptr;
         check(env, nxrt_create_workflow(utf8(env, path).c_str(), entry ? utf8(env, entry).c_str() : nullptr,

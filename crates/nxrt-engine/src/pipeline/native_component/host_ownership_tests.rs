@@ -1,13 +1,13 @@
 use super::*;
 use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 
 const LIMIT: u64 = 1024 * 1024;
 fn loaded() -> anyhow::Result<(
     NativeComponentSet,
-    ProcessMemoryManager,
-    Arc<LedgerGovernor>,
+    AllocationRegistry,
+    Arc<MemoryLedger>,
     tempfile::TempDir,
 )> {
     let (set, manager, books, root, _) = loaded_with_memory()?;
@@ -15,8 +15,8 @@ fn loaded() -> anyhow::Result<(
 }
 fn loaded_with_memory() -> anyhow::Result<(
     NativeComponentSet,
-    ProcessMemoryManager,
-    Arc<LedgerGovernor>,
+    AllocationRegistry,
+    Arc<MemoryLedger>,
     tempfile::TempDir,
     CpuBufferMemory,
 )> {
@@ -35,8 +35,8 @@ graph {
 }
 "#,
     )?;
-    let manager = ProcessMemoryManager::new()?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new()?;
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         LIMIT,

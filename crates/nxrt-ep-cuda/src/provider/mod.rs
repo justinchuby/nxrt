@@ -58,9 +58,9 @@ use nxrt_memory_api::{
     OwningAllocation, ProviderContextIdentity,
 };
 use nxrt_memory_governor::{
-    AllocationChargeMode, AllocationPublication, AllocationRequest, AllocationSettlementStatus,
-    AllocationSettlementToken, AllocationSettlementWait, AllocationStepError,
-    AllocationTransactionError, ProcessMemoryManager, RegisteredMemoryAuthority,
+    AllocationChargeMode, AllocationPublication, AllocationRegistry, AllocationRequest,
+    AllocationSettlementStatus, AllocationSettlementToken, AllocationSettlementWait,
+    AllocationStepError, AllocationTransactionError, RegisteredMemoryAuthority,
     RegisteredMemoryContext, RegisteredMemoryHolder, RegisteredMemoryMechanism,
     ScopedMemoryBinding, ScopedVirtualBacking,
 };
@@ -658,7 +658,7 @@ impl CudaExecutionProvider {
     pub fn new_with_offload_policy_and_governor(
         ordinal: u32,
         offload_policy: DeviceOffloadPolicy,
-        governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
     ) -> Result<Self> {
         Self::from_config(
             ordinal,
@@ -676,8 +676,8 @@ impl CudaExecutionProvider {
     pub fn new_with_offload_policy_governor_and_manager(
         ordinal: u32,
         offload_policy: DeviceOffloadPolicy,
-        governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
-        manager: ProcessMemoryManager,
+        governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
+        manager: AllocationRegistry,
     ) -> Result<Self> {
         Self::from_config(
             ordinal,
@@ -699,7 +699,7 @@ impl CudaExecutionProvider {
     pub fn new_with_offload_policy_governor_and_route_config(
         ordinal: u32,
         offload_policy: DeviceOffloadPolicy,
-        governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
         route_residency_config: ExecutorRouteResidencyConfig,
     ) -> Result<Self> {
         Self::from_config(
@@ -915,7 +915,7 @@ impl CudaExecutionProvider {
         };
         let memory_manager = match manager {
             Some(manager) => manager,
-            None => ProcessMemoryManager::new()
+            None => AllocationRegistry::new()
                 .map_err(|error| binding_failure("cannot create process memory manager", error))?,
         };
         let memory_binding = Self::register_memory_binding(
@@ -1012,11 +1012,11 @@ impl CudaExecutionProvider {
     /// context resource pins the physical streams through the deferred queue:
     /// a queued release cannot outlive its CUDA context or retain graph state.
     fn register_memory_binding(
-        manager: ProcessMemoryManager,
+        manager: AllocationRegistry,
         ordinal: u32,
         runtime: &Arc<CudaRuntime>,
         release_queue: &Arc<CudaDeferredReleaseQueue>,
-        governor: Option<Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>>,
+        governor: Option<Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>>,
         allocator: Arc<dyn DeviceAllocator>,
     ) -> Result<CudaMemoryBinding> {
         let device = nxrt_memory_api::DeviceKey::device(ordinal);
@@ -1125,7 +1125,7 @@ impl CudaExecutionProvider {
 
     /// Register `allocator` under an existing context/authority and bind it.
     fn bind_allocator(
-        manager: ProcessMemoryManager,
+        manager: AllocationRegistry,
         context: RegisteredMemoryContext,
         authority: RegisteredMemoryAuthority,
         holder: Option<RegisteredMemoryHolder>,
@@ -1245,7 +1245,7 @@ impl CudaExecutionProvider {
 
     /// Process manager coordinating this provider's memory registrations and
     /// allocation transactions.
-    pub fn process_memory_manager(&self) -> ProcessMemoryManager {
+    pub fn allocation_registry(&self) -> AllocationRegistry {
         self.allocation_domain.memory_binding.manager.clone()
     }
 
@@ -1396,7 +1396,7 @@ impl CudaExecutionProvider {
     pub fn initialized_with_offload_policy_and_governor(
         ordinal: u32,
         offload_policy: DeviceOffloadPolicy,
-        governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
     ) -> Result<Self> {
         let mut provider =
             Self::new_with_offload_policy_and_governor(ordinal, offload_policy, governor)?;
@@ -1407,7 +1407,7 @@ impl CudaExecutionProvider {
     pub fn initialized_with_offload_policy_governor_and_route_config(
         ordinal: u32,
         offload_policy: DeviceOffloadPolicy,
-        governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
         route_residency_config: ExecutorRouteResidencyConfig,
     ) -> Result<Self> {
         let mut provider = Self::new_with_offload_policy_governor_and_route_config(
@@ -1423,8 +1423,8 @@ impl CudaExecutionProvider {
     pub fn initialized_with_offload_policy_governor_and_manager(
         ordinal: u32,
         offload_policy: DeviceOffloadPolicy,
-        governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
-        manager: ProcessMemoryManager,
+        governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
+        manager: AllocationRegistry,
     ) -> Result<Self> {
         let mut provider = Self::new_with_offload_policy_governor_and_manager(
             ordinal,
@@ -1562,7 +1562,7 @@ impl CudaExecutionProvider {
     /// Environment-selected weight offload is not part of this profile.
     pub fn new_for_governed_plugin(
         ordinal: u32,
-        governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
     ) -> Result<Self> {
         Self::new_for_governed_plugin_with_policy(ordinal, None, governor)
     }
@@ -1572,7 +1572,7 @@ impl CudaExecutionProvider {
     pub fn new_for_governed_plugin_with_policy(
         ordinal: u32,
         offload_policy: Option<DeviceOffloadPolicy>,
-        governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
     ) -> Result<Self> {
         let offload_policy = offload_policy.unwrap_or(DeviceOffloadPolicy {
             dynamic_kv_weight_lending: false,

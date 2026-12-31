@@ -3,7 +3,7 @@
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, static_shape};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 use nxrt_session::{InferenceSession, Tensor};
 use std::sync::Arc;
@@ -79,13 +79,13 @@ fn exact_routing_composite_refuses_short_budget_and_reuses_one_owner() {
             for aggregation in [false, true] {
                 let exact = bytes(3, aggregation);
                 for budget in [exact - 1, exact] {
-                    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                         DeviceKey::HOST,
                         0,
                         budget,
                         0,
                     )));
-                    let manager = ProcessMemoryManager::new().unwrap();
+                    let manager = AllocationRegistry::new().unwrap();
                     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
                     let resources = nxrt_ep_cpu::CpuMemoryResources::default()
                         .with_workspace_pool(pool.clone())

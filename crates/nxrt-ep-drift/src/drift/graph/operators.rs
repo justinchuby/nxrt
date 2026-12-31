@@ -52,6 +52,37 @@ pub(super) fn pointwise(node: &Node, version: u64) -> Option<Pointwise> {
     }
 }
 
+fn transpose_matrix(builder: &mut Builder, x: &Value, shape: &[usize]) -> Result<Value> {
+    let [n, k] = shape else {
+        return builder.transpose(x, [0, 1, 3, 2]);
+    };
+    if x.shape()[2] != 1 || *n == 1 {
+        return builder.transpose(x, [0, 1, 3, 2]);
+    }
+    let [1, 1, 1, words] = x.shape() else {
+        return Err(invalid("expected a flat matrix port"));
+    };
+    if *n == 0 || !n.is_multiple_of(4) || *k < 4 || n.checked_mul(*k) != Some(words as usize) {
+        return Err(invalid("invalid flat matrix dimensions"));
+    }
+    let (n, k) = (*n as i32, *k as i32);
+    let target = Tensor::new([1, 1, k, n], Scalar::F32)?;
+    let source = r#"
+MAIN_FUNCTION($0) {
+    int i = ucl::GetGlobalId<0>();
+    int j = ucl::GetGlobalId<2>();
+    int k = args.output.Width();
+    if (i >= k || j >= args.output.Slices()) return;
+    device const float* p = reinterpret_cast<device const float*>(args.src.GetHandle()) + (4*j)*k + i;
+    args.output.Write(float4(p[0], p[k], p[2*k], p[3*k]), i, 0, j, 0);
+}
+"#;
+    // SAFETY: n consists of full four-row groups, n*k fits i32 and the
+    // scalar loads only require word alignment. Each lane writes one slice.
+    unsafe { builder.shader(source, &[(c"src", x)], &[(c"output", target)], None, None) }
+        .map(|mut out| out.pop().expect("weight transpose output"))
+}
+
 fn emit_gemm(
     graph: &Graph,
     builder: &mut Builder,
@@ -84,7 +115,7 @@ fn emit_gemm(
         a
     };
     let b = if options.trans_b {
-        builder.transpose(b, [0, 1, 3, 2])?
+        transpose_matrix(builder, b, &shapes[1])?
     } else {
         b.clone()
     };
@@ -1106,6 +1137,9 @@ MAIN_FUNCTION($0) {{
                     r#"
   float4 v = args.src.Read(x, y, s, b);
   float4 k = ucl::Init<float4>(0.7978845608f) * (v + ucl::Init<float4>(0.044715f) * v * v * v);
+  // Metal fast tanh can overflow for large positive arguments. At
+  // +/-10 the FP32 gate has rounded to +/-1. Keep v unbounded.
+  k = clamp(k, ucl::Init<float4>(-10.0f), ucl::Init<float4>(10.0f));
   float4 res = select(ucl::Init<float4>(0.5f) * v * (ucl::Init<float4>(1.0f) + tanh(k)), ucl::Init<float4>(0.0f), isinf(v) && (v < ucl::Init<float4>(0.0f)));
 
 "#
@@ -1269,6 +1303,9 @@ MAIN_FUNCTION($0) {{
                     node,
                     "Transpose shape differs from the declaration",
                 ));
+            }
+            if first.len() == 2 && perm == [1, 0] && dtype == DataType::Float32 {
+                return transpose_matrix(builder, x, &first);
             }
             if index_transpose {
                 // Treat the two words of each INT64 as a trailing axis that

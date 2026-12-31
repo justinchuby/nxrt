@@ -35,7 +35,7 @@ public struct DigitModel: Decodable, Sendable {
   }
 
   #if NXRT_WORKFLOW
-  public func classify(_ pixels: [Float], in directory: URL, admission: HostAdmission? = nil, metadataRoot: URL? = nil) async throws -> Int {
+  public func classify(_ pixels: [Float], in directory: URL, admission: ConcurrencyLimiter? = nil, metadataRoot: URL? = nil) async throws -> Int {
     try checkLocal(in: directory)
     return try await Stage.withModel("mnist", file(in: directory), admission: admission, metadataRoot: metadataRoot) { model in
       let classifier = try await model.prepareClassifier()

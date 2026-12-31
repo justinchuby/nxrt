@@ -430,7 +430,7 @@ fn state_file_rejects_corruption_and_forged_layouts_without_touching_live_state(
     let tokens = engine.native_sessions[&target].tokens.clone();
     let stamp = engine.native_access_counter;
     let generation = engine.native_sessions[&target].generation;
-    let used = MemoryGovernor::used(engine.governor.memory(), Tier::Host);
+    let used = MemoryAuthority::used(engine.governor.memory(), Tier::Host);
     for (candidate, reason) in candidates {
         let error = engine
             .restore_native_session_state(
@@ -447,7 +447,7 @@ fn state_file_rejects_corruption_and_forged_layouts_without_touching_live_state(
         assert_eq!(engine.native_sessions[&target].generation, generation);
         assert_eq!(engine.native_access_counter, stamp);
         assert_eq!(
-            MemoryGovernor::used(engine.governor.memory(), Tier::Host),
+            MemoryAuthority::used(engine.governor.memory(), Tier::Host),
             used
         );
     }
@@ -705,7 +705,7 @@ fn state_file_writer_io_failure_does_not_change_or_retain_session_state() -> any
     engine.generate_in_session(session, request(vec![0], 3))?;
     let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
     let tokens = engine.native_sessions[&session].tokens.clone();
-    let before = MemoryGovernor::used(engine.governor.memory(), Tier::Host);
+    let before = MemoryAuthority::used(engine.governor.memory(), Tier::Host);
     let error = engine
         .write_native_session_state(session, &mut FullDisk, Default::default())
         .unwrap_err();
@@ -716,7 +716,7 @@ fn state_file_writer_io_failure_does_not_change_or_retain_session_state() -> any
     );
     assert_state(&mut engine, &baseline, &tokens, session)?;
     assert_eq!(
-        MemoryGovernor::used(engine.governor.memory(), Tier::Host),
+        MemoryAuthority::used(engine.governor.memory(), Tier::Host),
         before
     );
     Ok(())
@@ -818,13 +818,13 @@ fn managed_native_file_fixture(
     limit: u64,
 ) -> anyhow::Result<(
     NativeDecodeSession,
-    nxrt_memory_governor::ProcessMemoryManager,
-    Arc<nxrt_memory_governor::LedgerGovernor>,
+    nxrt_memory_governor::AllocationRegistry,
+    Arc<nxrt_memory_governor::MemoryLedger>,
 )> {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-    let manager = ProcessMemoryManager::new()?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
+    let manager = AllocationRegistry::new()?;
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         nxrt_memory_api::DeviceKey::HOST,
         0,
         limit,
@@ -1016,7 +1016,7 @@ fn read_target_payload(
     native: &NativeDecodeSession,
     source: &NativePastSnapshot,
     reader: &mut impl std::io::Read,
-    memory: &dyn nxrt_memory_governor::MemoryGovernor,
+    memory: &dyn nxrt_memory_governor::MemoryAuthority,
 ) -> anyhow::Result<TargetPayload> {
     let limits = NativeStateFileLimits::default();
     let layout = source.portable_layout(limits, memory)?;
@@ -1067,7 +1067,7 @@ fn complete_file_capture_restore_replaces_legacy_quota_and_keeps_imported_metada
     for _ in 0..8 {
         let capsule = engine.capture_native_session(id)?;
         engine.restore_native_session(id, capsule)?;
-        let used = MemoryGovernor::used(&books, Tier::Host);
+        let used = MemoryAuthority::used(&books, Tier::Host);
         if let Some(expected) = steady {
             assert_eq!(
                 used, expected,
@@ -1087,7 +1087,7 @@ fn complete_file_capture_restore_replaces_legacy_quota_and_keeps_imported_metada
         parsed.upgrade().is_none(),
         "the last target owner must refund its parsed metadata grant"
     );
-    assert_eq!(MemoryGovernor::used(&books, Tier::Host), 0);
+    assert_eq!(MemoryAuthority::used(&books, Tier::Host), 0);
     Ok(())
 }
 

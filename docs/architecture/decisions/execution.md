@@ -1,6 +1,6 @@
 # From a region to a reusable call
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T23:43:19-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T07:32:08-08:00`
 
 **Decision.** Select a legal implementation of an observable region. Leave
 its internal graph, kernel count and compilation strategy to the provider.
@@ -60,6 +60,23 @@ and data dependencies permit it.
 
 ## One decoder, several specialized plans
 
+**One checkpoint, several eligible plans.** The request determines required rows and effects. Length alone cannot distinguish a prompt tail from decode.
+
+```text
+checkpoint ── importer + Mobius ──► decoder.onnx + shared external weights
+                                         │
+explicit caller OR packaged workflow ────┤ segment, state, outputs needed
+                                         ▼
+                          runtime checks eligible plans
+                             /           │           \
+                      symbolic       EP bucket N     EP bucket 1
+                       fallback       prompt/verify   token/tail
+                             \           │           /
+                              publish successor state
+                                         │
+                                 next invocation
+```
+
 Bind a segment, its positions, valid lengths, input state and requested
 outputs. An empty prefix is a precondition for some plans. A one-token tail
 of a long prompt can use a token plan. A verification segment can require
@@ -72,6 +89,19 @@ prompt sampling, retain requested rows in order for scoring, and skip a
 projection only when its result and effects are unobserved. Padding must
 never advance logical state. Check the next call after every handoff.
 Compare single and specialized plans with a [split-file control](../../benchmarks/decoder-plans.md).
+
+**Crossing a session boundary.** Refuse an incompatible handoff when no validated conversion exists. Both routes retain the old version through its last reader.
+
+```text
+worker A ── produces state version v ──► readiness + compatibility check
+                                               │
+                              compatible ──────┴────── conversion required
+                                  │                         │
+                              share lease           explicit copy/repack
+                                  └────────────┬────────────┘
+                                        worker B reads v
+                                  publishes v+1 on success
+```
 
 ## Two provider design exercises
 
@@ -96,12 +126,49 @@ checks. Never reserve weight bytes twice. Returning an idle mapping to the
 handle pool still leaves physical backing charged. Release credit only
 after confirmed release. Bound both idle layers under pressure.
 
+**Where the charge ends.** An idle mapping can serve a compatible request. Unmapping alone may still leave a physical handle in the pool.
+
+```text
+cold miss ──► allocate + map + set access
+                         │
+                         ▼
+                leased workspace ◄─────────┐
+                         │                 │
+                  last GPU use             │ compatible hit
+                         ▼                 │
+                   idle mapped ────────────┘
+                         │ pressure / trim, no pins
+                         ▼
+                   unmap safely
+                         │
+             ┌───────────┴───────────┐
+             ▼                       ▼
+       idle physical handle    release to driver
+       still charged           refund on success
+```
+
 Compare no retention, handles only, stable mapped workspace, a large ordinary
 allocation with identical offsets, and a stream-ordered pool. Hold kernels
 and memory limits fixed. Measure a long prompt separately. A large peak can
 reflect delayed retirement, fragmentation or true live demand.
 
 ### Apple Neural Engine: prove capability before pricing it
+
+**Price the entire region.** Check transfer and layout costs before displacing an eligible CPU or GPU path.
+
+```mermaid
+flowchart TD
+  R["Candidate region and concrete shape"] --> C{"Known target and operation support?"}
+  C -->|unknown| P["Probe device and compiler capabilities"]
+  C -->|supported| V["Check layout, precision and compilation"]
+  P -->|supported| V
+  P -->|unsupported| F["Keep a legal alternative"]
+  C -->|unsupported| F
+  V -->|fails| F
+  V -->|passes| B["Compare compute plus transfers and synchronization"]
+  B -->|wins| A["Use validated ANE plan"]
+  B -->|loses| F
+```
 
 A maintained chip catalog can seed estimates. Record source, confidence
 and ambiguity. On an unknown machine, use conservative facts and probe

@@ -19,8 +19,8 @@ use nxrt_ep_cpu::{
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_memory_api::{AllocationIdentity, DeviceKey, MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryAuthorityId,
-    MemoryGovernor, MemoryLease, PressureRegistry, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseAccounting, LeaseLedger, MemoryAuthority,
+    MemoryAuthorityId, MemoryLease, MemoryLedger, PressureRegistry,
 };
 use std::{
     hint::black_box,
@@ -33,7 +33,7 @@ use std::{
 
 #[derive(Debug)]
 struct Books {
-    ledger: LedgerGovernor,
+    ledger: MemoryLedger,
     workspace: AtomicUsize,
     weights: AtomicUsize,
     other: AtomicUsize,
@@ -44,7 +44,7 @@ struct Governor(Arc<Books>);
 impl Governor {
     fn new(limit: u64) -> Self {
         Self(Arc::new(Books {
-            ledger: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, limit, 0)),
+            ledger: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, limit, 0)),
             workspace: AtomicUsize::new(0),
             weights: AtomicUsize::new(0),
             other: AtomicUsize::new(0),
@@ -63,7 +63,7 @@ impl Governor {
 }
 impl LeaseAccounting for Books {
     fn authority_id(&self) -> Option<MemoryAuthorityId> {
-        Some(MemoryGovernor::authority_id(&self.ledger, Tier::Host))
+        Some(MemoryAuthority::authority_id(&self.ledger, Tier::Host))
     }
     fn try_claim(&self, tier: Tier, bytes: u64, role: MemoryRole) -> Result<(), MemoryError> {
         let counter = match role {
@@ -79,9 +79,9 @@ impl LeaseAccounting for Books {
         LeaseAccounting::release(self.ledger.ledger().as_ref(), tier, bytes);
     }
 }
-impl MemoryGovernor for Governor {
+impl MemoryAuthority for Governor {
     fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
-        MemoryGovernor::authority_id(&self.0.ledger, tier)
+        MemoryAuthority::authority_id(&self.0.ledger, tier)
     }
     fn reserve(
         &self,
@@ -111,10 +111,10 @@ fn resources(
     Arc<CpuExecutionProvider>,
     Governor,
     HostWorkspacePool,
-    ProcessMemoryManager,
+    AllocationRegistry,
 ) {
     let governor = Governor::new(limit);
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, Arc::new(governor.clone())).unwrap();
     let memory = DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap();
     let resources = CpuMemoryResources::new(
@@ -539,7 +539,7 @@ fn graph(k: usize, n: usize) -> Graph {
     ));
     graph
 }
-fn workspace_ids(manager: &ProcessMemoryManager) -> Vec<AllocationIdentity> {
+fn workspace_ids(manager: &AllocationRegistry) -> Vec<AllocationIdentity> {
     let mut ids: Vec<_> = manager
         .snapshot()
         .unwrap()
