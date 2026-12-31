@@ -5,10 +5,12 @@ pub mod classification;
 mod discovery;
 pub mod foreground;
 pub use discovery::{
-    Availability, Descriptor, FiniteModel, InspectedModel, Interface, PublicationModel, Selection,
-    SpeechInterface, TensorModel,
+    Availability, Descriptor, FiniteModel, InspectedModel, Interface, PreviewModel,
+    PublicationModel, Selection, SpeechInterface, TensorModel,
 };
 mod grid;
+mod preview;
+pub use preview::{NoInput, Preview, PreviewOutcome, Revision};
 mod registry;
 mod session;
 mod tensor_map;

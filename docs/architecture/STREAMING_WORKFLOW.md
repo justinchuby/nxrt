@@ -28,6 +28,17 @@ A held result keeps its output credit until dropped. The worker may hold
 one additional result while waiting for credit. Use `TensorModel::upload`
 instead when all packets are fragments of one invocation.
 
+For `nxrt.publications` with `preview: true`, prepare a `Session<Preview>`
+using `Selection::prepare_preview`. Supply all fixed inputs at start.
+The revision queue and the full journal have independent bounds. Drop each
+lease after reading. A provisional finalize closes a stream but does not
+commit the transaction. Always reconcile via `PreviewOutcome.resolution`.
+On abort restore the named streams using their baseline cursors. A failure
+without a resolution provides no evidence of commit. Discard that preview
+and reopen the model. Cancellation requests do not override a winning
+commit. The terminal decision remains readable via `run.control.outcome()`
+even if the reader detached with an outstanding lease.
+
 [Paired speech](../../crates/nxrt-engine/src/transcription/paired/window.rs)
 offers windowed recognition through `SpeechModel::stream`. Supply contiguous
 normalized mono samples at the declared frontend rate and a source sample

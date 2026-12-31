@@ -19,6 +19,7 @@ pub enum Interface {
     Publications {
         #[serde(flatten)]
         ports: ApplicationIo,
+        preview: bool,
         families: std::collections::BTreeMap<String, WorkflowOutputFamily>,
         delivery: &'static str,
     },
@@ -140,6 +141,8 @@ impl InspectedModel {
                                 .map(|(name, o)| (name.clone(), o.family.clone()))
                                 .collect(),
                             delivery: "committed_journal",
+                            preview: workflow.publication_mode
+                                == nxrt_metadata::WorkflowPublicationMode::ProvisionalRevisions,
                         },
                     },
                     Ok(io) => Availability::NeedsPreparation {
@@ -465,6 +468,20 @@ impl Selection {
         self.bind_application()
     }
 
+    /// Only authored provisional revision workflows support live preview.
+    pub fn prepare_preview(self) -> Result<PreviewModel> {
+        ensure!(
+            matches!(
+                self.descriptor().availability,
+                Availability::NeedsPreparation {
+                    io: Interface::Publications { preview: true, .. }
+                }
+            ),
+            "live preview requires provisional_revisions, use committed journal delivery for commit_only"
+        );
+        Ok(PreviewModel(TensorModel(self.bind_application()?)))
+    }
+
     pub fn prepare_publications(self) -> Result<PublicationModel> {
         ensure!(
             matches!(
@@ -574,12 +591,19 @@ impl TensorModel {
         crate::pipeline::PipelineOutputs,
         crate::pipeline::PublicationReceiver,
     )> {
+        self.publication_plan(inputs)?.execute_published(limits)
+    }
+
+    pub(super) fn publication_plan(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+    ) -> Result<crate::pipeline::WorkflowExecutionPlan<'_>> {
         let args = self.arguments(inputs)?;
         self.0.validate_args(&args)?;
         let request = super::tensor_request(&self.0.io, args)?;
         let plan = self.0.engine.prepare_pipeline(request)?;
         crate::execution_metrics::uncovered_operation();
-        plan.execute_published(limits)
+        Ok(plan)
     }
 
     pub(super) fn validate_outputs(&self, outputs: &[&str]) -> Result<()> {
@@ -619,6 +643,8 @@ impl TensorModel {
 /// One independent transaction per call. Only expose the journal after commit.
 /// Event occurrences and revisions have no implicit finite tensor fold.
 pub struct PublicationModel(TensorModel);
+/// A live revision workflow with an authoritative terminal decision.
+pub struct PreviewModel(pub(super) TensorModel);
 impl PublicationModel {
     pub fn run(
         &mut self,

@@ -68,7 +68,7 @@ impl TypedRevisionOperation {
 /// lineage for append/replace, or the named current lineage for retraction and
 /// finalization. The explicit pair makes stale writers fail rather than
 /// silently overwriting a stream head.
-pub struct TypedRevisionEnvelope {
+pub struct TypedRevisionEnvelope<T = Value> {
     pub version: String,
     pub transaction: TurnTransactionId,
     pub output: String,
@@ -78,8 +78,29 @@ pub struct TypedRevisionEnvelope {
     pub lineage: OutputLineage,
     pub base: OutputLineage,
     pub operation: TypedRevisionOperation,
-    pub payload: Option<Value>,
+    pub payload: Option<T>,
     pub finality: OutputFinality,
+}
+
+impl TypedRevisionEnvelope {
+    pub(crate) fn map_payload<T>(
+        &self,
+        convert: impl FnOnce(&Value) -> Result<T>,
+    ) -> Result<TypedRevisionEnvelope<T>> {
+        Ok(TypedRevisionEnvelope {
+            version: self.version.clone(),
+            transaction: self.transaction,
+            output: self.output.clone(),
+            stream: self.stream.clone(),
+            sequence: self.sequence,
+            revision: self.revision,
+            lineage: self.lineage,
+            base: self.base,
+            operation: self.operation,
+            payload: self.payload.as_ref().map(convert).transpose()?,
+            finality: self.finality,
+        })
+    }
 }
 
 impl std::fmt::Debug for TypedRevisionEnvelope {
@@ -239,19 +260,7 @@ impl WorkflowOutputPublication {
                 payload: clone_value(payload)?,
                 finality: *finality,
             },
-            Self::Revision(envelope) => Self::Revision(TypedRevisionEnvelope {
-                version: envelope.version.clone(),
-                transaction: envelope.transaction,
-                output: envelope.output.clone(),
-                stream: envelope.stream.clone(),
-                sequence: envelope.sequence,
-                revision: envelope.revision,
-                lineage: envelope.lineage,
-                base: envelope.base,
-                operation: envelope.operation,
-                payload: envelope.payload.as_ref().map(clone_value).transpose()?,
-                finality: envelope.finality,
-            }),
+            Self::Revision(envelope) => Self::Revision(envelope.map_payload(clone_value)?),
             Self::TransactionCommitted {
                 transaction,
                 baseline,

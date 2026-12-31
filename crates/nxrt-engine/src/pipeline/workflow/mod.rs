@@ -888,6 +888,22 @@ impl<'a> WorkflowExecutionPlan<'a> {
         Ok(tensors)
     }
 
+    pub(crate) fn execute_preview(
+        mut self,
+        limits: crate::application::transport::Limits,
+        host: &mut dyn WorkflowNodeHost,
+    ) -> anyhow::Result<()> {
+        let workflow = &self.engine.plan.workflow;
+        self.receiver = Some(Box::new(PublicationReceiver::new(workflow, limits)));
+        self.execute_retained_with_host(&mut Some(host))?;
+        self.engine
+            .worker
+            .last_output_publications
+            .borrow_mut()
+            .clear();
+        Ok(())
+    }
+
     pub(crate) fn execute_published(
         mut self,
         limits: crate::application::transport::Limits,
