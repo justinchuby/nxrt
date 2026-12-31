@@ -68,6 +68,25 @@ same numerical checks and neutral settings for omitted processors.
 | `temperature` | Finite nonnegative scalar or `{value, range, exponent}` for dynamic temperature. Zero fixed temperature creates a point mass at this stage. |
 | `infill`, `xtc` | Infill requires tokenizer and termination evidence. XTC uses `{probability, threshold}` and its own recorded random decisions. |
 
+The [Rust row selector](../../crates/nxrt-engine/src/processors/policy.rs)
+binds these fields independently of graph preparation. For example, a
+history-aware policy with an explicit token sequence breaker can use
+
+```yaml
+sampling:
+  select: categorical
+  stages:
+    - penalties: {repetition: 1.1, frequency: 0.1, presence: 0, window: 64}
+    - dry: {multiplier: 0.8, base: 1.75, allowed_length: 2, sequence_breakers: [[13]]}
+    - infill: false
+    - top_p: 0.95
+    - temperature: 0.8
+```
+
+Omitting a history window includes all prompt and generated tokens.
+A zero window disables that stage. Each occurrence has independent
+parameters. An enabled infill stage requires at least one stop ID.
+
 Use `select: greedy` for argmax. Permit only history penalties and DRY
 before greedy. Use `select: categorical` for a draw from the processed
 distribution. Optional `adaptive_p: {target, decay}` applies once at the

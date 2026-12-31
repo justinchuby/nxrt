@@ -1,0 +1,366 @@
+//! Compile one v3 selection policy per logical row. Ordinary request
+//! constraints run before the authored, independently parameterized stages.
+use super::*;
+use crate::config::{
+    AdaptivePConfig, DryConfig, DynamicTemperatureConfig, MirostatConfig, MirostatVersion,
+    XtcConfig,
+};
+use crate::pipeline::token_policy::SelectionVocabulary;
+use anyhow::{Result, bail, ensure};
+use nxrt_metadata::program::Interface;
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Select {
+    Greedy,
+    Categorical,
+    Mirostat,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    select: Select,
+    #[serde(default)]
+    stages: Vec<Value>,
+    adaptive_p: Option<Adaptive>,
+    mirostat: Option<Miro>,
+    seed: Option<u64>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Adaptive {
+    target: f32,
+    decay: f32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Miro {
+    version: u8,
+    tau: f32,
+    eta: f32,
+}
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Temperature {
+    Fixed(f32),
+    Dynamic {
+        value: f32,
+        range: f32,
+        exponent: f32,
+    },
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Stage {
+    TopK(usize),
+    TopP(f32),
+    MinP(f32),
+    TopA(f32),
+    TypP(f32),
+    TopNSigma(f32),
+    Temperature(Temperature),
+    Penalties {
+        repetition: f32,
+        frequency: f32,
+        presence: f32,
+        window: Option<usize>,
+    },
+    Dry {
+        multiplier: f32,
+        base: f32,
+        allowed_length: usize,
+        sequence_breakers: Vec<Vec<u32>>,
+        window: Option<usize>,
+    },
+    Xtc {
+        probability: f32,
+        threshold: f32,
+    },
+    Infill(bool),
+}
+impl Stage {
+    fn lower(self, options: &mut GenerateOptions) -> SamplerStage {
+        use SamplerStage as S;
+        match self {
+            Self::TopK(x) => {
+                options.top_k = x;
+                S::TopK
+            }
+            Self::TopP(x) => {
+                options.top_p = x;
+                S::TopP
+            }
+            Self::MinP(x) => {
+                options.min_p = x;
+                S::MinP
+            }
+            Self::TopA(x) => {
+                options.top_a = x;
+                S::TopA
+            }
+            Self::TypP(x) => {
+                options.typical_p = x;
+                S::TypicalP
+            }
+            Self::TopNSigma(x) => {
+                options.top_n_sigma = x;
+                S::TopNSigma
+            }
+            Self::Temperature(t) => {
+                options.temperature = match t {
+                    Temperature::Fixed(x) => x,
+                    Temperature::Dynamic {
+                        value,
+                        range,
+                        exponent,
+                    } => {
+                        options.dynamic_temperature =
+                            Some(DynamicTemperatureConfig { range, exponent });
+                        value
+                    }
+                };
+                S::Temperature
+            }
+            Self::Penalties {
+                repetition,
+                frequency,
+                presence,
+                window,
+            } => {
+                options.repetition_penalty = repetition;
+                options.frequency_penalty = frequency;
+                options.presence_penalty = presence;
+                options.penalty_window = window;
+                S::Penalties
+            }
+            Self::Dry {
+                multiplier,
+                base,
+                allowed_length,
+                sequence_breakers,
+                window,
+            } => {
+                options.dry = Some(DryConfig {
+                    multiplier,
+                    base,
+                    allowed_length,
+                    sequence_breakers,
+                    window,
+                });
+                S::Dry
+            }
+            Self::Xtc {
+                probability,
+                threshold,
+            } => {
+                options.xtc = Some(XtcConfig {
+                    probability,
+                    threshold,
+                });
+                S::Xtc
+            }
+            Self::Infill(_) => S::Infill,
+        }
+    }
+}
+
+/// Overrides replace the whole policy. Constraints apply to either choice.
+#[derive(Default)]
+pub struct SelectionRequest {
+    pub sampling: Option<Value>,
+    pub seed: Option<u64>,
+    pub constraint: Option<GenerateConstraint>,
+    pub logit_bias: std::collections::BTreeMap<TokenId, crate::logits::LogitBias>,
+}
+
+/// A single request's selection stream. The driver owns token history and
+/// supplies it through ProcessorContext. Discard this stream on failure.
+pub struct TokenSelector {
+    options: GenerateOptions,
+    chain: ProcessorChain,
+    rng: crate::sampling::SamplingRng,
+    inventory: nxrt_metadata::TokenIdInventory,
+    width: usize,
+}
+
+impl TokenSelector {
+    /// Bind the token-selection part of a generation interface. The caller
+    /// resolves the tokenizer asset and graph ports before starting a row.
+    pub fn bind(
+        name: &str,
+        view: &Interface,
+        tokenizer: &Tokenizer,
+        request: SelectionRequest,
+        scope: crate::ProcessorAllocationScope,
+    ) -> Result<Self> {
+        Self::compile(view, tokenizer, request, scope)
+            .with_context(|| format!("interfaces.{name}.parameters"))
+    }
+    fn compile(
+        view: &Interface,
+        tokenizer: &Tokenizer,
+        request: SelectionRequest,
+        scope: crate::ProcessorAllocationScope,
+    ) -> Result<Self> {
+        ensure!(
+            view.contract.as_deref() == Some("pkg.nxrt.text.generate@1"),
+            "expected a logits generation interface"
+        );
+        let params = view
+            .parameters
+            .as_ref()
+            .context("missing generation parameters")?;
+        let width = usize::deserialize(params.get("vocab_size").context("missing vocab_size")?)
+            .context("vocab_size")?;
+        let vocabulary = SelectionVocabulary::for_declared_width(tokenizer, Some(width))?;
+        let inventory = tokenizer.token_id_inventory();
+        let stops: Vec<u32> = Vec::deserialize(params.get("stop_ids").context("missing stop_ids")?)
+            .context("stop_ids")?;
+        let mut seen = std::collections::BTreeSet::new();
+        for &id in &stops {
+            ensure!(
+                (id as usize) < width && inventory.contains(id) && seen.insert(id),
+                "stop_ids: duplicate or undefined token {id}"
+            );
+        }
+        let default = params.get("sampling").context("missing sampling policy")?;
+        let effective = request.sampling.as_ref().unwrap_or(default);
+        if let Some(stages) = effective.get("stages").and_then(Value::as_array) {
+            ensure!(
+                stages.len() <= SamplerSequence::MAX_STAGES,
+                "sampling.stages exceeds 64 entries"
+            );
+        }
+        let policy = Policy::deserialize(effective).context("sampling")?;
+        let greedy = matches!(policy.select, Select::Greedy);
+        let miro = matches!(policy.select, Select::Mirostat);
+        ensure!(
+            miro == policy.mirostat.is_some() && (!miro || policy.stages.len() <= 1),
+            "sampling.mirostat requires select mirostat and at most one fixed temperature"
+        );
+        ensure!(
+            policy.adaptive_p.is_none() || matches!(policy.select, Select::Categorical),
+            "sampling.adaptive_p requires categorical selection"
+        );
+        let mut options = GenerateOptions {
+            greedy,
+            seed: request.seed.or(policy.seed),
+            constraint: request.constraint,
+            logit_bias: request.logit_bias,
+            eos_token_ids: stops,
+            sampler_order: Some(SamplerSequence::new(vec![]).map_err(anyhow::Error::msg)?),
+            ..Default::default()
+        };
+        if let Some(m) = policy.mirostat {
+            let version = match m.version {
+                1 => MirostatVersion::V1,
+                2 => MirostatVersion::V2,
+                _ => bail!("sampling.mirostat.version must be 1 or 2"),
+            };
+            options.mirostat = Some(MirostatConfig {
+                version,
+                tau: m.tau,
+                eta: m.eta,
+            });
+            if let Some(stage) = policy.stages.first() {
+                let Stage::Temperature(Temperature::Fixed(t)) =
+                    serde_json::from_value(stage.clone()).context("sampling.stages[0]")?
+                else {
+                    bail!("sampling.stages[0]: mirostat permits only fixed temperature")
+                };
+                options.temperature = t;
+            }
+        }
+        options.validate().context("sampling")?;
+        let mut chain = build_processor_chain(
+            &options,
+            Some(tokenizer),
+            false,
+            None,
+            scope,
+            Some(vocabulary),
+            None,
+        )?;
+        let mut infill = None;
+        if !miro {
+            for (index, value) in policy.stages.into_iter().enumerate() {
+                let append = || -> Result<()> {
+                    let stage: Stage = serde_json::from_value(value)?;
+                    ensure!(
+                        !greedy || matches!(stage, Stage::Penalties { .. } | Stage::Dry { .. }),
+                        "greedy permits only penalties and dry"
+                    );
+                    if matches!(stage, Stage::Infill(false)) {
+                        return Ok(());
+                    }
+                    if matches!(stage, Stage::Infill(true)) && infill.is_none() {
+                        let endings = terminal_token_ids(&options);
+                        let fallback = *endings.first().context("infill requires stop_ids")?;
+                        infill = Some(std::sync::Arc::new(InfillContract::new(
+                            tokenizer, endings, fallback,
+                        )?));
+                    }
+                    let mut local = GenerateOptions {
+                        seed: options.seed,
+                        ..Default::default()
+                    };
+                    let kind = stage.lower(&mut local);
+                    local.validate()?;
+                    append_sampler_stage(&mut chain, &local, kind, !greedy, infill.as_ref())
+                };
+                append().with_context(|| format!("sampling.stages[{index}]"))?;
+            }
+        }
+        if let Some(a) = policy.adaptive_p {
+            let config = AdaptivePConfig {
+                target: a.target,
+                decay: a.decay,
+            };
+            config.validate().context("sampling.adaptive_p")?;
+            if a.target >= 0.0 {
+                chain.add(Box::new(AdaptivePProcessor::new(config)?));
+            }
+        }
+        let rng = crate::sampling::SamplingRng::new(options.seed);
+        Ok(Self {
+            options,
+            chain,
+            rng,
+            inventory: inventory.clone(),
+            width,
+        })
+    }
+
+    /// Process the last valid row in place. Returns the selected ID and
+    /// whether it terminates generation, before any model cursor advances.
+    pub fn select(
+        &mut self,
+        row: &mut [f32],
+        context: &ProcessorContext,
+    ) -> Result<(TokenId, bool)> {
+        ensure!(
+            row.len() == self.width,
+            "logits width must match vocab_size {}",
+            self.width
+        );
+        ensure!(
+            self.inventory
+                .ids()
+                .iter()
+                .all(|&id| row.get(id as usize).is_none_or(|v| v.is_finite())),
+            "nonfinite score for a defined token"
+        );
+        let token =
+            select_next_token_with_rng(row, context, &self.options, &self.chain, &mut self.rng)?;
+        ensure!(
+            self.inventory.contains(token) && row[token as usize].is_finite(),
+            "no eligible token after sampling"
+        );
+        Ok((token, self.options.eos_token_ids.contains(&token)))
+    }
+}
+
+#[cfg(test)]
+mod tests;
