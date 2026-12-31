@@ -3,7 +3,6 @@ package ai.nxrt.playground
 import ai.nxrt.ModelStore
 import ai.nxrt.PackagePreview
 import ai.nxrt.ChatMessage
-import ai.nxrt.GenerationModel
 import ai.nxrt.GenerationEvent
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
@@ -1381,7 +1380,7 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
                 try {
                     val file = withContext(Dispatchers.IO) { slot.open() }
                     check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
-                    GenerationModel.withModel(file) { model ->
+                    ai.nxrt.Model.withDecoder(file) { model ->
                         currentCoroutineContext().ensureActive()
                         status = "Generating…"
                         val stream = if (chat) model.chat(history + ChatMessage(ChatMessage.Role.USER, prompt), maxNewTokens = 128)

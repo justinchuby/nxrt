@@ -615,7 +615,7 @@ sequences and after an execution error. The optional `feedback` setting for
 to off. Use the generation API for packaged text generation.
 
 For a small offline integration example, see the [Swift consumer](apple/consumer/Sources/Check/main.swift)
-and [Kotlin consumer](android/consumer/src/genai/kotlin/Variant.kt). Both use the
+and [Kotlin consumer](android/consumer/src/workflowChecks/kotlin/Decoders.kt). Both use the
 [same metadata](native/tests/workflow/inference_metadata.json) with the bundled
 [ReLU graph](native/relu.onnx.textproto) copied as `model.onnx.textproto`.
 The application sends `pixels` and requests `scores`. The graph's internal names
@@ -1181,7 +1181,7 @@ the exact published token prefix, forward count and a complete retry on the
 same engine. Run `cargo test -p nxrt-genai-capi --lib` to exercise these
 checkpoints. The standalone mobile consumers separately exercise early exit
 and model reuse at delivery boundaries. A managed workflow may commit before
-delivery, so callback counts alone cannot locate an in-flight forward.
+delivery, so event counts alone cannot locate an in-flight forward.
 
 ## Validation
 

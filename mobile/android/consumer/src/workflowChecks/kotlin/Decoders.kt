@@ -3,8 +3,9 @@ package ai.nxrt.consumer
 import ai.nxrt.ChatMessage
 import ai.nxrt.ModelStore
 import ai.nxrt.GenerationEvent
-import ai.nxrt.GenerationModel
+import ai.nxrt.Model
 import ai.nxrt.NxrtException
+import ai.nxrt.StreamMetrics
 import ai.nxrt.Tensor
 import ai.nxrt.Workflow
 import android.content.Context
@@ -18,10 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
-fun checkVariant(context: Context) {
-    checkInspectedTensors(context)
-    checkHub(context)
-    checkText(context)
+fun checkDecoders(context: Context) {
     val dir = File(context.cacheDir, "generation")
     val files = listOf("workflow/inference_metadata.json", "workflow/model.onnx.textproto",
         "chat.nxrtpackage", "generation.nxrtpackage", "tiny-llm/inference_metadata.yaml",
@@ -64,8 +62,8 @@ fun checkVariant(context: Context) {
                 library.deleteRecursively()
             }
             withTimeout(30000L) {
-                check(runCatching { GenerationModel.load(File(dir, "missing")) }.exceptionOrNull() is NxrtException)
-                GenerationModel.withModel(File(dir, "chat.nxrtpackage")) { model ->
+                check(runCatching { Model.openDecoder(File(dir, "missing")) }.exceptionOrNull() is NxrtException)
+                Model.withDecoder(File(dir, "chat.nxrtpackage")) { model ->
                     val first = ChatMessage(ChatMessage.Role.USER, "hello")
                     val next = ChatMessage(ChatMessage.Role.USER, "hello hello")
                     val reply = GenerationEvent.Token(4u, "reply")
@@ -80,9 +78,9 @@ fun checkVariant(context: Context) {
                 for (managed in listOf(false, true)) {
                     val input = if (managed) "user hello assistant" else "a"
                     val file = File(dir, if (managed) "generation.nxrtpackage" else "tiny-llm")
-                    val held = CompletableDeferred<GenerationModel>()
+                    val held = CompletableDeferred<Model>()
                     val scoped = launch {
-                        GenerationModel.withModel(file) { model ->
+                        Model.withDecoder(file) { model ->
                             model.generate(input, 3).collect {
                                 held.complete(model)
                                 awaitCancellation()
@@ -94,12 +92,12 @@ fun checkVariant(context: Context) {
                     cancelledModel.awaitClosed()
                     check(runCatching { cancelledModel.generate(input).toList() }.exceptionOrNull() is IllegalStateException)
                     val failure = runCatching {
-                        GenerationModel.withModel(file) { model ->
+                        Model.withDecoder(file) { model ->
                             model.generate(input, 3).collect { error("scoped failure") }
                         }
                     }
                     check(failure.exceptionOrNull()?.message == "scoped failure")
-                    GenerationModel.withModel(file) { model ->
+                    Model.withDecoder(file) { model ->
                         val user = ChatMessage(ChatMessage.Role.USER, "hello")
                         val history = mutableListOf(user)
                         val chat = model.chat(history, 3)
@@ -108,6 +106,17 @@ fun checkVariant(context: Context) {
                         val raw = model.generate(input, 3)
                         val flow = if (managed) chat else raw
                         val events = flow.toList()
+                        var output: StreamMetrics.Queue? = null
+                        val measured = model.generate(input, 3, queueItems = 1, outputBytes = 4096) {
+                            output = it.output
+                        }.toList()
+                        check(measured == events)
+                        val queue = checkNotNull(output)
+                        check(queue.peakItems == 1L && queue.peakBytes in 1L..4096L)
+                        check(queue.accepted == events.size - 1L)
+                        check(runCatching { model.generate(input, 3, outputBytes = 1).toList() }
+                            .exceptionOrNull() is NxrtException)
+                        check(raw.toList() == events)
                         if (managed) {
                             check(raw.toList() == events)
                             val turns = listOf(user, ChatMessage(ChatMessage.Role.ASSISTANT, "reply"), user)

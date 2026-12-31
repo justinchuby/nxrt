@@ -941,6 +941,30 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startCompletion(
     });
 }
 
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_ModelNative_openDecoder(
+    JNIEnv *env, jobject, jbyteArray path) {
+    return guarded<jlong>(env, [&] {
+        NxrtModel *model = nullptr;
+        check(env, nxrt_open_decoder(utf8(env, path).c_str(), &model));
+        return reinterpret_cast<jlong>(model);
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startDecoder(
+    JNIEnv *env, jobject, jlong model, jbyteArray prompt, jboolean chat, jint limit, jint items, jint output) {
+    return guarded<jlong>(env, [&] {
+        if (limit <= 0 || items <= 0 || output <= 0)
+            throw std::invalid_argument("Use positive decoder token and queue limits");
+        const auto text = utf8(env, prompt);
+        auto holder = std::make_unique<StreamRun>();
+        check(env, nxrt_start_decoder(reinterpret_cast<NxrtModel *>(model),
+            reinterpret_cast<const uint8_t *>(text.data()), text.size(), chat, limit, items, output, &holder->run));
+        check(env, nxrt_stream_waiter(holder->run, &holder->input));
+        check(env, nxrt_stream_waiter(holder->run, &holder->output));
+        return reinterpret_cast<jlong>(holder.release());
+    });
+}
+
 extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_StreamNative_nextStep(
     JNIEnv *env, jobject, jlong ptr, jlongArray header) {
     return guarded<jbyteArray>(env, [&]() -> jbyteArray {
@@ -958,7 +982,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_StreamNative_nextStep(
                 release(step, nxrt_release_text_step);
             const jlong fields[] = {status, static_cast<jlong>(info.elapsed_ns), info.flushing,
                 info.operation, info.token, info.stopped, info.changed, static_cast<jlong>(info.rows),
-                static_cast<jlong>(info.feedback_bytes)};
+                static_cast<jlong>(info.feedback_bytes), static_cast<jlong>(info.finish)};
             env->SetLongArrayRegion(required(header), 0, sizeof(fields) / sizeof(jlong), fields);
             checked(env);
             return step ? bytes(env, info.text, info.text_len) : nullptr;
@@ -1361,104 +1385,4 @@ Java_ai_nxrt_ModelNative_checkTextGeneration(JNIEnv *env, jobject, jbyteArray in
     });
 }
 
-#endif
-
-#ifdef NXRT_GENAI
-#include <onnx_genai.h>
-
-namespace {
-void generationFailure(JNIEnv *env) {
-    const auto *error = oge_last_error();
-    if (!error) error = "NXRT generation failed without an error message";
-    auto type = required(env->FindClass("ai/nxrt/NxrtException"));
-    auto ctor = required(env->GetMethodID(type, "<init>", "(I[B)V"));
-    auto detail = bytes(env, error, std::strlen(error));
-    auto exc = required(env->NewObject(type, ctor, static_cast<jint>(OGE_FINISH_ERROR), detail));
-    env->Throw(static_cast<jthrowable>(exc));
-    throw PendingException{};
-}
-
-struct TokenSink {
-    JNIEnv *env;
-    jobject sink;
-    jmethodID receive;
-};
-
-uint8_t deliverToken(void *context, uint32_t id, const uint8_t *text, size_t length) noexcept {
-    auto &receiver = *static_cast<TokenSink *>(context);
-    auto env = receiver.env;
-    return guarded<uint8_t>(env, [&]() -> uint8_t {
-        Frame frame(env);
-        auto delta = bytes(env, text, length);
-        auto accepted = env->CallBooleanMethod(receiver.sink, receiver.receive, static_cast<jint>(id), delta);
-        checked(env);
-        return accepted ? 1 : 0;
-    });
-}
-
-const char *finishReason(OgeFinish value) {
-    switch (value) {
-    case OGE_FINISH_EOS: return "EOS";
-    case OGE_FINISH_LENGTH: return "LENGTH";
-    case OGE_FINISH_MAX_TOKENS: return "MAX_TOKENS";
-    case OGE_FINISH_STOP_SEQUENCE: return "STOP_SEQUENCE";
-    case OGE_FINISH_INDENTATION_LIMIT: return "INDENTATION_LIMIT";
-    case OGE_FINISH_PREDICTION_TIME_LIMIT: return "PREDICTION_TIME_LIMIT";
-    case OGE_FINISH_TOOL_CALLS: return "TOOL_CALLS";
-    default: return "OTHER";
-    }
-}
-} // namespace
-
-extern "C" JNIEXPORT jlong JNICALL
-Java_ai_nxrt_GenerationNative_open(JNIEnv *env, jobject, jbyteArray input) {
-    return guarded<jlong>(env, [&] {
-        const auto path = utf8(env, input);
-        auto *engine = oge_engine_load(path.c_str());
-        if (!engine) generationFailure(env);
-        return reinterpret_cast<jlong>(engine);
-    });
-}
-
-extern "C" JNIEXPORT jlong JNICALL
-Java_ai_nxrt_GenerationNative_request(JNIEnv *env, jobject, jlong engine) {
-    return guarded<jlong>(env, [&] {
-        auto *handle = oge_generation_new(reinterpret_cast<OgeEngine *>(engine));
-        if (!handle) generationFailure(env);
-        return reinterpret_cast<jlong>(handle);
-    });
-}
-
-extern "C" JNIEXPORT jbyteArray JNICALL
-Java_ai_nxrt_GenerationNative_streamPrompt(JNIEnv *env, jobject, jlong engine, jlong handle,
-                                          jbyteArray input, jint limit, jboolean chat, jobject sink) {
-    return guarded<jbyteArray>(env, [&]() -> jbyteArray {
-        const auto prompt = utf8(env, input);
-        auto type = required(env->GetObjectClass(required(sink)));
-        TokenSink receiver{env, sink, required(env->GetMethodID(type, "receive", "(I[B)Z"))};
-        const auto stream = chat ? oge_engine_stream_chat : oge_engine_stream;
-        const auto result = stream(
-            reinterpret_cast<OgeEngine *>(engine), reinterpret_cast<OgeGeneration *>(handle),
-            reinterpret_cast<const uint8_t *>(prompt.c_str()), prompt.size(),
-            static_cast<size_t>(limit), deliverToken, &receiver);
-        checked(env);
-        if (result == OGE_FINISH_ERROR) generationFailure(env);
-        if (result == OGE_FINISH_CANCELLED) return nullptr;
-        auto reason = finishReason(result);
-        return bytes(env, reason, std::strlen(reason));
-    });
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_ai_nxrt_GenerationNative_cancel(JNIEnv *, jobject, jlong handle) {
-    oge_generation_cancel(reinterpret_cast<OgeGeneration *>(handle));
-}
-extern "C" JNIEXPORT void JNICALL
-Java_ai_nxrt_GenerationNative_release(JNIEnv *, jobject, jlong handle) {
-    oge_generation_free(reinterpret_cast<OgeGeneration *>(handle));
-}
-extern "C" JNIEXPORT void JNICALL
-Java_ai_nxrt_GenerationNative_close(JNIEnv *, jobject, jlong engine) {
-    oge_engine_free(reinterpret_cast<OgeEngine *>(engine));
-}
 #endif

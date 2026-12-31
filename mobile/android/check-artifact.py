@@ -19,16 +19,16 @@ def library(path, folder):
         if folder == "jni":
             jar = archive.read("classes.jar")
             with zipfile.ZipFile(io.BytesIO(jar)) as classes:
-                if ("ai/nxrt/ModelNative.class" in classes.namelist()) != (variant in ("workflow", "genai")):
+                if ("ai/nxrt/ModelNative.class" in classes.namelist()) != (variant in ("workflow", "hubTextWorkflow")):
                     sys.exit(f"{path}: unexpected workflow binding inventory")
-                has_generation = "ai/nxrt/GenerationNative.class" in classes.namelist()
-                if has_generation != (variant == "genai"):
+                has_generation = "ai/nxrt/GenerationEvent.class" in classes.namelist()
+                if has_generation != (variant in ("workflow", "hubTextWorkflow")):
                     sys.exit(f"{path}: unexpected generation binding inventory")
                 has_hub = "ai/nxrt/HubNative.class" in classes.namelist()
                 has_text = "ai/nxrt/TextNative.class" in classes.namelist()
-                if has_text != (variant in ("text", "hubText", "genai")):
+                if has_text != (variant in ("text", "hubText", "hubTextWorkflow")):
                     sys.exit(f"{path}: unexpected Text binding inventory")
-                if has_hub != (variant in ("hub", "hubText", "genai")):
+                if has_hub != (variant in ("hub", "hubText", "hubTextWorkflow")):
                     sys.exit(f"{path}: unexpected Hub binding inventory")
             check_jni(variant, jar, data)
         return data
@@ -48,7 +48,7 @@ size = Path(apk).stat().st_size
 base = Path(baseline).stat().st_size
 delta = size - base
 print(f"{variant} AAR={Path(aar).stat().st_size} APK={size} empty={base} delta={delta} bytes")
-limit = 84 if variant in ("workflow", "genai") else 38
+limit = 84 if variant in ("workflow", "hubTextWorkflow") else 38
 if delta > limit * 1024 * 1024:
     sys.exit(
         f"{variant}: APK delta exceeds {limit} MiB. Check JNI size, dependencies "
