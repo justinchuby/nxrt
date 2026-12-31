@@ -592,6 +592,64 @@ hole. The integration test `ggml_normalization_cpu` executes weighted RMS
 through the session. Run `cargo test -p nxrt-ep-drift --test ggml_projection`
 alongside the CPU and IR library suites.
 
+### Drift terminal math and Native admission (P2–P5)
+
+The [single-node registry](../../crates/nxrt-ep-drift/src/drift/graph.rs)
+and [partition admission](../../crates/nxrt-ep-drift/src/drift/graph/admission.rs)
+consult the same typed private selector as replay. This removes a second
+list of operator names that omitted Snake. A valid private kernel can
+anchor a partition even when no standard matrix operation remains.
+FusedMatMul retains its dedicated implementation. SumSquares and
+PermutedGate need immutable axes or reshape targets. Keep them out of
+single-node preparation, which turns every argument into a live input.
+The standalone ABI also requires distinct, present input slots.
+
+[Terminal math](../../crates/nxrt-ep-drift/src/drift/graph/plan/terminal_math.rs)
+accepts graph results with no readers when the primary operand comes
+directly from a private call or graph boundary. A standard producer still
+goes through discovery so a square feeding ReduceSum can fuse. Replay and
+emission use the same reduction axis planner, channel Softmax predicate,
+LayerNormalization parameters and RMS decoder. Axes are immutable INT64
+vectors for reductions and scalars for scans. Only unobservable literals
+whose readers all use parameter slots may be omitted.
+
+[Host and Metal checks](../../crates/nxrt-ep-drift/src/drift/graph/fixed/terminal_tests.rs)
+cover ReduceSum, ReduceProd, ReduceMean, ReduceMin, ReduceMax,
+ReduceSumSquare, ReduceL2, GlobalAveragePool, CumSum, CumProd, Softmax,
+LayerNormalization and RMSNormalization. The Metal test compares all
+13 public FP32 results with an independent reference after source
+destruction. It requires zero discovery invocations on reload and
+distinct partitions with the Snake kernel enabled and disabled.
+The additional FP16 and BF16 normalization and INT64 extrema and CumSum
+port checks are host admission evidence only.
+
+Use the Drift release bench and plugin from the family layout procedure
+below. With the same Metal backend, run
+
+```sh
+tq run python3 scripts/check_drift_ablation.py --terminal-math --runs 151 \
+    --bench "$B/nxrt-bench" --library "$B/libnxrt_ep_drift.dylib"
+```
+
+The saved 0246b3321 build and a compiler-only change both declined
+the independently authored Snake at Native admission. With the typed
+registry, both physical plans preserve the private call and the 13
+standard operators. All 13 results were byte-identical on reload.
+Maximum absolute error between the two kernels was zero. Warm medians
+were 4.096 ms enabled and 4.137 ms disabled on this synthetic graph.
+There is no old-version timing for the declined graph.
+
+Repeat the 51 shared fixtures with the saved 0246b3321 release as A.
+All 1,224 trials matched plans, target counters and within-build errors.
+408 reloads checked 648 outputs within builds. The medians of enabled
+candidate to baseline ratios across fixtures were 1.0000 (rewrite),
+0.9939 (compiler) and 0.9988 (plugin). Disabled medians were 0.9998,
+0.9954 and 1.0027 respectively.
+The two cases exceeding 1.05 on either arm were repeated in BAABABBA
+order with 151 runs. ProjectionPair-1 compiler changed by +1.7% enabled
+and +0.2% disabled. SplitGLU-bf16-GeGLU rewrite changed by -2.3% enabled
+and -1.9% disabled. These short fixtures do not establish model throughput.
+
 ### Family layout admission (P2–P4)
 
 [KernelSpec](../../crates/nxrt-ep-api/src/registry.rs) declares

@@ -232,6 +232,23 @@ impl Spec {
     }
 
     fn new(node: &Node, opset: u64, rank: usize) -> Result<Self> {
+        if !(1..=4).contains(&rank) {
+            return Err(failure("bind X with rank 1 through 4"));
+        }
+        let (axis, epsilon) = Self::layer_parameters(node, opset, rank)?;
+        Ok(Self {
+            kind: Kind::Layer,
+            axis,
+            epsilon,
+            bias: node.inputs().get(2).is_some_and(Option::is_some),
+            swish: None,
+            outputs: node.outputs().iter().map(Option::is_some).collect(),
+        })
+    }
+
+    /// Graph lowering can compact singleton dimensions before emission.
+    /// Keep logical-axis validation independent of the physical rank limit.
+    pub(crate) fn layer_parameters(node: &Node, opset: u64, rank: usize) -> Result<(usize, f32)> {
         if opset < 17
             || !matches!(node.inputs(), [Some(_), Some(_)] | [Some(_), Some(_), _])
             || !matches!(node.outputs(), [Some(_)] | [Some(_), _] | [Some(_), _, _])
@@ -249,9 +266,6 @@ impl Spec {
         {
             return Err(failure("stash_type must be FLOAT (1) on Drift"));
         }
-        if !(1..=4).contains(&rank) {
-            return Err(failure("bind X with rank 1 through 4"));
-        }
         let axis = match node.attr("axis") {
             None => -1,
             Some(axis) => axis.as_int().ok_or_else(|| failure("axis must be INT"))?,
@@ -260,14 +274,7 @@ impl Spec {
             .map_err(|_| failure(format_args!("axis {axis} is invalid for rank {rank}")))?[0];
         let epsilon = Self::epsilon(node)
             .ok_or_else(|| failure("epsilon must be a finite nonnegative FLOAT"))?;
-        Ok(Self {
-            kind: Kind::Layer,
-            axis,
-            epsilon,
-            bias: node.inputs().get(2).is_some_and(Option::is_some),
-            swish: None,
-            outputs: node.outputs().iter().map(Option::is_some).collect(),
-        })
+        Ok((axis, epsilon))
     }
 
     fn epsilon(node: &Node) -> Option<f32> {

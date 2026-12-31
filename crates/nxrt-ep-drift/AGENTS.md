@@ -183,3 +183,14 @@ literal after checking every use is a compile-time parameter slot and
 the value is unobservable. Extend the pointwise or view host matrix,
 the Metal numerical reference and the exact replay list in drift-ep.yml
 together.
+
+Resolve private standalone calls and compute anchors with `fixed::select`.
+Keep ABI restrictions after selection. Standalone graph preparation clears
+initializers, so a signature that reads immutable axes or view targets
+requires a whole partition. Test independently authored calls through the
+Native session as well as directly through the compiler.
+
+For terminal reductions, scans and normalization, share geometry and
+attribute decoders with emission. Preserve ordinary producers for possible
+source fusion. Add new terminal families to the host port tests, independent
+Metal reference and `check_drift_ablation.py --terminal-math` together.

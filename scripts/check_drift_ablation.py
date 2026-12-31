@@ -16,6 +16,7 @@ from onnx import TensorProto as T, helper as h, save
 
 # Wire name, source rewrite, physical selector. ProjectedGLU shares SplitGLU's controls.
 RULES = {
+    "Snake": (None, "DriftSnake"),
     "PackedSwiGLU": ("DriftPackedSwiGluFusion", "DriftPackedSwiGlu"),
     "Q8SwiGLURouter": ("DriftSwiGluRouterFusion", "DriftSwiGluRouter"),
     "Q8GatedProjection": ("DriftQ8GateFusion", "DriftQ8ScalarGate"),
@@ -104,7 +105,38 @@ class Case:
         graph = h.make_graph(self.nodes, self.name, self.inputs, self.outputs,
                              initializer=self.constants, value_info=self.info)
         # export-precision: FP16 and BF16 synthetic probes compare exact projection kernels
-        save(h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=12), path)
+        imports = [h.make_opsetid("", 29)]
+        if self.op == "Snake":
+            imports.append(h.make_opsetid("pkg.nxrt._private.drift", 1))
+        save(h.make_model(graph, opset_imports=imports, ir_version=12), path)
+
+
+def terminal_math():
+    # A serialized private input has no source rewrite to disable.
+    # Keep each standard result public so none can be removed as dead.
+    c = Case("Snake", "terminal")
+    shape = [1, 2, 3, 5]
+    x = c.feed("x", shape, T.FLOAT, np.arange(1, 31, dtype="<f4") % 7 / 4 + 0.25)
+    zero = c.feed("phase", [1, 1, 1, 5], T.FLOAT, np.zeros(5))
+    gain = c.feed("gain", [1, 1, 1, 5], T.FLOAT, np.ones(5))
+    y = c.emit("Snake", [x, zero, gain], "y", shape, T.FLOAT, domain="pkg.nxrt._private.drift")
+    scale = c.feed("scale", [5], T.FLOAT, np.full(5, 1.5))
+    bias = c.feed("bias", [5], T.FLOAT, np.full(5, 0.25))
+    axes, axis = c.constant([-1]), c.constant(-1)
+    for op in ("ReduceSum", "ReduceProd", "ReduceMean", "ReduceMin", "ReduceMax",
+               "ReduceSumSquare", "ReduceL2", "GlobalAveragePool", "CumSum", "CumProd",
+               "Softmax", "LayerNormalization", "RMSNormalization"):
+        inputs, dims = [y], shape
+        if op.startswith("Reduce"):
+            inputs, dims = [y, axes], [1, 2, 3, 1]
+        elif op.startswith("Cum"):
+            inputs.append(axis)
+        elif op == "GlobalAveragePool":
+            dims = [1, 2, 1, 1]
+        elif op.endswith("Normalization"):
+            inputs = [y, scale, bias] if op == "LayerNormalization" else [y, scale]
+        c.emit(op, inputs, "out_" + op, dims, T.FLOAT, result=True)
+    return c
 
 
 def projections():
@@ -414,7 +446,8 @@ def measure(args, case, path, route):
     key = "drift/" + (source if route == "rewrite" else physical)
     cmd = [args.bench, "ablate", "--model", path, "--fusion", key, "--exact",
            "--atol", "0" if case.op in {"RoundedProjection", "SplitGLU", "ProjectedGLU", "ScatterElementsPair", "TensorScatterPair", "NgramIndex"} else "1e-6", "--rtol", "0"]
-    if route == "rewrite":
+    verify = route == "rewrite" or case.source is None
+    if verify:
         cmd.append("--verify-reload")
     if route == "plugin":
         cmd.extend(["--plugin", "--ep", "ml_drift", "--library", args.library])
@@ -434,7 +467,7 @@ def measure(args, case, path, route):
     if run.returncode:
         raise RuntimeError(f"{run.stderr} {run.stdout}")
     active, control, *reloads = map(json.loads, run.stdout.splitlines())
-    if route == "rewrite":
+    if verify:
         if (len(reloads) != 1 or reloads[0]["status"] != "reloaded"
                 or reloads[0]["plan"] != active["plan"] or reloads[0]["outputs"] != len(case.outputs)):
             raise RuntimeError(f"unexpected replay: {run.stdout}")
@@ -462,6 +495,11 @@ def measure(args, case, path, route):
         valid = (graphs[0] == graphs[1] and bool(partitions[1]) and partitions[0] != partitions[1]
                  and [s["proposals"] for s in counts] == [1, skips]
                  and (wire in graphs[0]) == (route == "compiler"))
+    if case.source is None:
+        # No source rewrite is possible. Every independently authored call
+        # must survive along with all public results in both physical plans.
+        expected = [f"{n.domain}::{n.op_type}" for n in case.nodes]
+        valid = valid and sorted(graphs[0]) == sorted(expected) and control["max_abs"] == 0
     if not valid:
         raise RuntimeError(f"unexpected plan: {run.stdout}")
     result = {"model": case.name, "route": route, "rule": key,
@@ -502,6 +540,13 @@ def check(args, case, path, route):
 
 
 def run_suite(args, root):
+    if args.terminal_math:
+        case = terminal_math()
+        path = root / (case.name + ".onnx")
+        case.write(path)
+        if not args.fixtures:
+            check(args, case, path, "compiler")
+        return
     cases = [*projections(), *scatters(), *packed_projections(), *gates(), *rotations(), *streams(), *indices()]
     if len({c.name for c in cases}) != 51 or len(cases) != 51:
         raise RuntimeError("Expected 51 distinct Drift fixtures")
@@ -522,6 +567,8 @@ def run_suite(args, root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--terminal-math", action="store_true",
+                        help="check a pre-lowered Snake and 13 terminal math results")
     parser.add_argument("--fixtures", type=Path, help="only write the CI host test models")
     parser.add_argument("--bench", help="nxrt-bench built with ablate-drift")
     parser.add_argument("--library", help="Drift plugin built with fusion-ablation")

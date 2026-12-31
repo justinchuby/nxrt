@@ -525,46 +525,18 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
         "TensorScatter" => fixed::narrow_tensor_scatter(graph, node),
-        "Filter"
-        | "GroupSwish"
-        | "ResizeConv"
-        | "ConvInputPrefix"
-        | "ConvChannelParts"
-        | "TokenMajorConv"
-        | "LinearAttention"
-        | "StreamTail"
-        | "StreamWriteback"
-        | "StreamMix"
-        | "StreamProjectionSlices"
-        | "Writeback"
-        | "SharedDown"
-        | "RoutedExpert"
-        | "SparseAttention"
-        | "AffineProjection"
-        | "AffineEmbedding"
-        | "NormalizedRouter"
-        | "PackedRhsScores"
-        | "RotaryLayout"
-        | "RotaryRmsPair"
-        | "SplitGLU"
-        | "ProjectedGLU"
-        | "RoundedProjection"
-        | "ScatterElementsPair"
-        | "TensorScatterPair"
-        | "DenseSwiGLU"
-        | "NgramIndex"
-        | "ConditionedNgramGate"
-        | "FlatStreamRMS"
-        | "ResidualAddRMS"
-        | "Q8HalfPair"
-        | "Q8SplitGate"
-        | "Q8QKVGatedProjection"
-        | "Q8ProjectionPair"
-        | "Q8GatedProjection"
-        | "PackedSwiGLU"
-        | "Q8SwiGLURouter" => fixed::select(graph, node).is_some(),
-        "GatedRMS" => matches!(fixed::select(graph, node), Some(fixed::Kernel::Gated(_))),
-        "ProjectionPair" => matches!(fixed::select(graph, node), Some(fixed::Kernel::Pair(_))),
+        // Resolve through the same typed registry as whole-graph replay.
+        // The single-call ABI clears initializer ownership, so immutable
+        // axes and reshape recipes require partition compilation. Products
+        // have a dedicated standalone implementation in GraphOp::resolve.
+        _ if node.domain() == crate::drift::DRIFT_DOMAIN => !matches!(
+            fixed::select(graph, node),
+            None | Some(
+                fixed::Kernel::Product(_)
+                    | fixed::Kernel::SumSquares(_)
+                    | fixed::Kernel::Permuted(_)
+            )
+        ),
         "Gemm" => half_projection::Projection::parse(graph, node).is_some(),
         "Attention" => half_attention::admits(graph, node),
         "RotaryEmbedding" => half_layout::indexed_rotary(graph, node),
