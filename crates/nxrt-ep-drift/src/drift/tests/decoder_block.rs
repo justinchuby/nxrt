@@ -5093,6 +5093,19 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
                 inputs: &inputs,
                 outputs: &[result.span(0..rows * columns * 4)?],
             }])?;
+            if !biased {
+                let original = result.host_bytes()?.to_vec();
+                let executable = crate::drift::graph::replay_runtime(plan, |g| {
+                    crate::drift::graph::compile(&device, g)
+                })?;
+                result.host_bytes()?.fill(0);
+                device.execute(&[Dispatch {
+                    executable: &executable,
+                    inputs: &inputs,
+                    outputs: &[result.span(0..rows * columns * 4)?],
+                }])?;
+                assert_eq!(result.host_bytes()?, original);
+            }
             let expected: Vec<_> = input
                 .chunks_exact(depth)
                 .flat_map(|row| q8_reference(&packed, row))
@@ -9451,7 +9464,9 @@ fn metal_v5_packed_expert_mixture_preserves_token_routes() -> anyhow::Result<()>
         node.attributes
             .insert("mixture_selections".into(), Attribute::Int(2));
         graph.insert_node(node);
-        let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+        let kernel = crate::drift::graph::replay_runtime(graph, |g| {
+            crate::drift::graph::prepare(backend.primitive_api.clone(), g)
+        })?;
 
         let activations = [tokens, 256];
         let selections = [tokens, 2];
@@ -11892,7 +11907,8 @@ fn metal_v5_sample_logits_greedy_and_topk_topp_matches_cpu() -> anyhow::Result<(
     n.version = Some(1);
     graph.insert_node(n);
 
-    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let executable =
+        crate::drift::graph::replay_runtime(graph, |g| crate::drift::graph::compile(&device, g))?;
 
     // Build realistic 248K logits with a sharp top cluster + an exact tie for greedy.
     let mut logits: Vec<f32> = (0..vocab)

@@ -257,6 +257,15 @@ jobs:
           cargo test --locked --release -p nxrt-ep-drift --lib -- --ignored --exact "${metal_tests[@]}" \
             | tee drift-artifacts/matrix-input-metal.log
           grep -F "test result: ok. ${#metal_tests[@]} passed; 0 failed" drift-artifacts/matrix-input-metal.log
+          runtime_tests=(
+            registry::tests::metal_reloaded_runtime_kernels
+            drift::tests::decoder_block::metal_v5_whole_graph_q8_short_and_multirow_projection
+            drift::tests::decoder_block::metal_v5_sample_logits_greedy_and_topk_topp_matches_cpu
+            drift::tests::decoder_block::metal_v5_packed_expert_mixture_preserves_token_routes
+          )
+          cargo test --locked --release -p nxrt-ep-drift --lib --features fusion-ablation -- \
+            --ignored --exact --test-threads=1 "${runtime_tests[@]}" | tee drift-artifacts/runtime-metal.log
+          grep -F "test result: ok. ${#runtime_tests[@]} passed; 0 failed" drift-artifacts/runtime-metal.log
           replay_tests=(
             attention::indexed::tests::metal_expanded_scalar_rebinds_over_paged_prefixes
             attention::indexed::tests::metal_packed_visibility_crosses_word_and_vector_boundaries

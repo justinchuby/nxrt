@@ -8,7 +8,7 @@ use std::sync::{
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ir::{
-    DataType, Node, RUNTIME_DOMAIN, Shape,
+    DataType, Node, Shape,
     dequantize_packed::{Format, Metadata},
     packed_matmul::{HALF_OP, OP, half_metadata},
 };
@@ -47,11 +47,7 @@ pub(super) fn matches(node: &Node) -> bool {
 /// Serialized nodes usually inherit the graph import. A locally generated
 /// projection can instead have a version independent of its source domain.
 pub(super) fn matches_at(node: &Node, imported: u64) -> bool {
-    node.domain() == RUNTIME_DOMAIN
-        && node.overload.is_empty()
-        && !node.has_runtime_artifact()
-        && matches!(node.op_type.as_str(), OP | HALF_OP)
-        && node.local_opset().unwrap_or(imported) == 1
+    matches!(node.op_type.as_str(), OP | HALF_OP) && crate::registry::runtime_v1(node, imported)
 }
 
 pub(crate) struct Matrix {
@@ -196,7 +192,10 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
 /// Emit a compressed projection into its caller's whole-device graph.
 /// The weight port retains its original GGUF bytes, viewed as little-endian words.
 pub(crate) fn accepts_graph(node: &Node) -> bool {
-    matches(node)
+    accepts_graph_at(node, 0)
+}
+pub(crate) fn accepts_graph_at(node: &Node, version: u64) -> bool {
+    matches_at(node, version)
         && Matrix::from_node(node)
             .is_ok_and(|m| m.weights != DataType::Float32 && (m.n * m.row_bytes).is_multiple_of(4))
 }
@@ -5040,8 +5039,8 @@ pub(super) mod parallel {
         parallel_successor,
     };
 
-    pub(crate) fn matches(node: &Node) -> bool {
-        node.domain() == RUNTIME_DOMAIN && node.op_type == PARALLEL_OP && node.version == Some(1)
+    pub(crate) fn matches(node: &Node, version: u64) -> bool {
+        node.op_type == PARALLEL_OP && crate::registry::runtime_v1(node, version)
     }
 
     struct Geometry {
@@ -5457,7 +5456,7 @@ MAIN_FUNCTION($0) {{
     }
 
     pub(crate) fn accepts(node: &Node) -> bool {
-        matches(node) && Projections::parse(node).is_ok()
+        matches(node, 0) && Projections::parse(node).is_ok()
     }
 
     pub(crate) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {

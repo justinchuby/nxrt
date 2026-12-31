@@ -1073,6 +1073,61 @@ The maximum absolute error was 2.325e-6 against independent prefill
 and 1.431e-6 against CPU continuation. Drift compiled one partition
 per case and MLX compiled one or three.
 
+### Drift runtime registrations and direct replay (P2, P3, P5, P7)
+
+[MetadataOp](../../crates/nxrt-ep-drift/src/registry.rs) pairs a domain and
+revision predicate with admission, construction, dense port layouts and
+device requirements. The backend supplies the target facts at each
+callback. The registry borrows ordinary nodes and owns the projection
+specialization for a canonical GGUF call. It retains the rank-two
+activation requirement for a specialized expert call. Graph-free source
+proposals need an explicit local revision. Runtime graph readers can
+instead resolve revision 1 from the domain import.
+
+| Call | Target guard | Evidence |
+| --- | --- | --- |
+| SampleLogits | Metal, 32-lane subgroup and at least 256 X threads | Reload the registered sampler and change the winning token on the next run. Separately compare greedy and stochastic sampling on 248,320 logits against CPU. |
+| PackedMatMul and TransposedHalfMatMul | Metal | Compare Q8 bank source and reloaded projection results for one and multiple rows. Mixed Q8 and half projection tests cover compound selection. |
+| ParallelPackedMatMul | Metal | Read two independent output widths and check both output buffers after reload. |
+| Packed grouped projections | Metal | Check reordered Q8 expert rows, Q4_K mixture results and batch versus individual token agreement. Validate known packed byte lengths and mixture coefficient shapes. |
+| HalfConv | 32-lane subgroup | The region matrix exercises both FP16 and BF16 filters with mapped weight support decided by the backend. |
+
+The [registration tests](../../crates/nxrt-ep-drift/src/registry/tests.rs)
+drop the authored graph before reading ONNX, check revision, overload,
+layout counts and unsupported target facts, and execute each imported graph
+in a fresh Native session on Metal with optional graph rewrites disabled
+and no fallback EP. For the [compiler tests](../../crates/nxrt-ep-drift/src/drift/tests/decoder_block.rs),
+the sampler, a single Q8 projection and a routed expert mixture enter
+`plan::lowered` with no source discovery. The emitter still validates
+bank spans and output geometry. Multi-node projections remain eligible for
+shared banks, gate fusion and layout discovery. A prepared sampler checks
+FP32 logits, the seven FP32 parameters, the two INT32 results and dense
+storage before cache lookup. The compiler tests do not establish end-to-end
+logits residency in an engine decode.
+
+Run the four named `runtime_tests` in [Metal CI](../../.github/workflows/drift-ep.yml)
+with a built Metal backend and `fusion-ablation`. Keep these checks separate
+from the timed replay log, whose parser expects a fixed fixture inventory.
+
+On Metal against `6776549ec`, the debug verification matrix passed 59
+source, 51 compiler and 51 plugin controls with 89 reloaded outputs. For
+release, use `scripts/check_drift_ablation.py` with paired bench binaries,
+an isolated pipeline cache and the same backend. The table gives median
+candidate / baseline latency ratios across fixtures in ABBABAAB order.
+
+| In-process cases | Cases | Runs per arm per round | Default | Disabled |
+| --- | ---: | ---: | ---: | ---: |
+| Region calls | 7 | 151 | 1.0139 | 1.0158 |
+| Terminal math | 2 | 151 | 0.9585 | 0.9559 |
+| Immutable calls | 5 | 151 | 1.0005 | 0.9987 |
+| Packed projections, rewrite and compiler | 30 | 51 | 1.0025 | 1.0048 |
+
+For biased Q8 gated QKV, the disabled compiler ratio of 1.0509 fell to
+0.9591 in reverse order with 151 runs. The disabled rewrite ratio moved
+from 0.8546 to 1.0653. Neither direction reproduced. These timings cover
+small fixtures only. Full decode and default pipeline cache shutdown
+remain unverified by this comparison.
+
 ### Drift region controls and standalone dispatch (P2–P5)
 
 The provider registers CastInt64View, CompareSelect and Region formation
@@ -1082,7 +1137,7 @@ their original slots. Disabling only CompareSelect preserves Equal and Where
 in the same fixture. The two enabled plans both end in Region v1, so the
 enabled graph alone cannot establish which rule ran.
 
-The [host matrix](../../crates/nxrt-ep-drift/src/registry.rs) checks disabled
+The [host matrix](../../crates/nxrt-ep-drift/src/registry/tests.rs) checks disabled
 source bytes, enabled rule counts and actual ONNX reload without node-local
 version hints. It checks incompatible imports, overloads and stale output
 geometry. The [workflow](../../.github/workflows/fusion-registry.yml) runs

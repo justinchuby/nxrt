@@ -93,6 +93,14 @@ complete interval before converting to shader units. Share candidate
 validation between provider passes and the whole-graph compiler. Preserve
 larger attention readouts when selecting gated normalization.
 
+Register metadata-only runtime kernels with their device requirement, port
+layouts, admission and constructor together in `src/registry.rs`. Check the
+live target at both admission and construction. Preserve the rank contract
+of a specialized GGUF call. Resolve imported runtime revisions on existing
+nodes and require explicit revisions on graph-free rewrite proposals.
+Test registration and whole-graph replay separately. Count discovery on
+the actual reloaded compile and exercise every positional result.
+
 For packed projection compounds, preserve the GGUF format separately from
 activation arithmetic. Check both bank lengths against the logical shape and
 validate inherited opsets at placement and kernel creation. Probe the full

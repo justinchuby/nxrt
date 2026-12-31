@@ -17,7 +17,7 @@ use nxrt_ep_api::{
     packed_routed::{packed_group_metadata_layout, packed_group_slot_metadata_layout},
 };
 use nxrt_ir::{
-    DataType, Node, RUNTIME_DOMAIN, Shape,
+    DataType, Node, Shape,
     dequantize_packed::{Format, Metadata},
     packed_routed::Op,
     quantized_grouped::{PACKED_EXPERT_MLP_OP, PACKED_OP, PACKED_SWIGLU_OP},
@@ -47,12 +47,13 @@ fn invalid(detail: impl std::fmt::Display) -> EpError {
 }
 
 pub(super) fn matches(node: &Node) -> bool {
-    node.domain() == RUNTIME_DOMAIN
-        && matches!(
-            node.op_type.as_str(),
-            PACKED_OP | PACKED_SWIGLU_OP | PACKED_EXPERT_MLP_OP
-        )
-        && node.version == Some(1)
+    matches_at(node, 0)
+}
+pub(super) fn matches_at(node: &Node, version: u64) -> bool {
+    matches!(
+        node.op_type.as_str(),
+        PACKED_OP | PACKED_SWIGLU_OP | PACKED_EXPERT_MLP_OP
+    ) && crate::registry::runtime_v1(node, version)
 }
 
 fn metadata(node: &Node) -> Result<Metadata> {
@@ -211,6 +212,9 @@ pub(super) fn accepts_dtypes(node: &Node, dtypes: &[DataType]) -> bool {
         && (metadata.mixture.is_none() || dtypes.get(bank_count) == Some(&DataType::Float32))
 }
 
+pub(crate) fn accepts_graph_at(node: &Node, version: u64) -> bool {
+    matches_at(node, version) && projection_metadata(node).is_ok()
+}
 pub(crate) fn accepts_graph(node: &Node) -> bool {
     accepts(node)
 }
@@ -915,6 +919,17 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
             if matches!(x.len(), 2 | 3)
             && weights.len() == 1 && indices.len() == 2
             && remaining.iter().all(|shape| shape.len() == 1))
+        || metadata.mixture.is_some_and(|selections| {
+            let routes = &shapes[2];
+            dtypes.get(bank_count) != Some(&DataType::Float32)
+                || shapes[bank_count].len() != 2
+                || routes[1].as_static().is_some_and(|v| v != selections)
+                || routes.iter().zip(&shapes[bank_count]).any(|(a, b)| {
+                    a.as_static()
+                        .zip(b.as_static())
+                        .is_some_and(|(a, b)| a != b)
+                })
+        })
         || dtypes.len() != input_count
         || !matches!(dtypes.get(..bank_count), Some([DataType::Float32, DataType::Uint8, DataType::Int32 | DataType::Int64, remaining @ ..])
             if remaining.iter().all(|dtype| *dtype == DataType::Uint8))
@@ -922,6 +937,16 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
         return Err(invalid(
             "bind FLOAT [M,K] or [M,A,K], packed UINT8 weights, and integer [M,S] routes",
         ));
+    }
+    // A symbolic size is checked again at binding. Reject known stale
+    // packed lengths before selecting a kernel or reserving staging space.
+    let banks = std::iter::once(&metadata.gate)
+        .chain(metadata.up.iter())
+        .chain(metadata.down.iter());
+    for (bank, port) in banks.zip(std::iter::once(1).chain(3..bank_count)) {
+        if let Some(bytes) = shapes[port][0].as_static() {
+            bank.validate_packed_bytes(bytes).map_err(invalid)?;
+        }
     }
     Ok(())
 }

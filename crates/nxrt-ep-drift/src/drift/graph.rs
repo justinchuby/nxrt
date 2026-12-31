@@ -315,6 +315,24 @@ mod emission;
 mod plan;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 pub(in crate::drift) mod replay;
+#[cfg(test)]
+pub(in crate::drift) fn replay_runtime<T>(
+    source: Graph,
+    compile: impl FnOnce(&Graph) -> Result<T>,
+) -> anyhow::Result<T> {
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&source))?;
+    drop(source);
+    let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    assert!(graph.nodes().values().all(|n| n.local_opset().is_none()));
+    assert!(plan::lowered(&graph, true)?.is_some());
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let before = plan::DISCOVERIES.with(|n| n.get());
+    let executable = compile(&graph)?;
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    assert_eq!(plan::DISCOVERIES.with(|n| n.get()), before);
+    Ok(executable)
+}
+
 fn compile_graph(
     shifted_filters: &dyn Fn(usize) -> bool,
     device: &Device,

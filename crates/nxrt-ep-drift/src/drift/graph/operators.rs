@@ -268,7 +268,8 @@ pub(super) fn emit(
         })?;
         return projection.emit(graph, node, builder, inputs, output, subgroup);
     }
-    if crate::packed_matmul::accepts_graph(node) {
+    if crate::packed_matmul::accepts_graph_at(node, graph.effective_opset(node).unwrap_or_default())
+    {
         let ([activation, weights], [Some(x), Some(w)]) = (inputs, node.inputs()) else {
             return Err(unsupported(
                 node,

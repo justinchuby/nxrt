@@ -68,7 +68,10 @@ impl Emitter<'_, '_> {
             let packed_projection = consumers.iter().all(|&(consumer, slot)| {
                 let projection = graph.node(consumer);
                 slot == 0
-                    && crate::packed_matmul::accepts_graph(projection)
+                    && crate::packed_matmul::accepts_graph_at(
+                        projection,
+                        graph.effective_opset(projection).unwrap_or_default(),
+                    )
                     && matches!(projection.inputs(), [Some(_), Some(weights)]
                         if graph.value(*weights).dtype() == DataType::Uint8)
                     && nxrt_ir::dequantize_packed::Metadata::from_node(projection)
