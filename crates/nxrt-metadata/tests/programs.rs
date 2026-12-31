@@ -232,6 +232,14 @@ fn strict_tree() {
     );
     rejects(&CLASSIFY.replace("graphs/", "../"), "package-relative");
     rejects(
+        &CLASSIFY.replace("graph: graphs/classifier.onnx", "host: ''"),
+        "exact namespace",
+    );
+    rejects(
+        &CLASSIFY.replace("graph: graphs/classifier.onnx", "passthrough: true"),
+        "components.score",
+    );
+    rejects(
         &CLASSIFY.replace("confidence: scores", "confidence: predictions"),
         "predictions",
     );
@@ -621,6 +629,56 @@ mod resolution {
         )
         .unwrap_err();
         assert!(err.to_string().contains("org.example.completion@1"));
+    }
+
+    #[test]
+    fn only_public_ports_are_bindable_even_through_function_formals() {
+        // A private lowering argument never appears in a component signature.
+        // Its spelling carries no semantics when a graph really has that port.
+        for name in ["row_selector", "lane", "write_indices"] {
+            let direct = CLASSIFY.replace("x: features", &format!("x: features, {name}: features"));
+            let err = resolve(&direct, |_, _| {}).unwrap_err();
+            assert!(
+                matches!(err,Issue::Invalid(ref detail) if detail.contains(name)),
+                "{err}"
+            );
+
+            let projected = CLASSIFY.replace("sample: features", &format!("sample: {name}"));
+            rejects(&projected, name);
+
+            let forwarded = FORECAST
+                .replace(
+                    "          frame: {dtype:",
+                    &format!(
+                        "          {name}: {{dtype: int64, shape: []}}\n          frame: {{dtype:"
+                    ),
+                )
+                .replace(
+                    "inputs: {frame: current}",
+                    &format!("inputs: {{frame: current, {name}: steps}}"),
+                );
+            let err = resolve(&forwarded, |_, _| {}).unwrap_err();
+            assert!(
+                matches!(err,Issue::Invalid(ref detail) if detail.contains(name)),
+                "{err}"
+            );
+        }
+        let ordinary = CLASSIFY
+            .replace(
+                "    inputs:\n",
+                "    inputs:\n      indices: {dtype: int64, shape: [1]}\n",
+            )
+            .replace(
+                "inputs: {sample: features}",
+                "inputs: {sample: features, rows: indices}",
+            )
+            .replace("x: features", "x: features, row_selector: indices");
+        let resolved = resolve(&ordinary, |_, sig| {
+            sig.inputs
+                .insert("row_selector".into(), tensor(Dtype::Int64, &[1]));
+        })
+        .unwrap();
+        assert_eq!(resolved.projection("classify").unwrap().1.inputs.len(), 2);
     }
     #[test]
     fn checks_graph_evidence_and_cross_component_constraints() {
