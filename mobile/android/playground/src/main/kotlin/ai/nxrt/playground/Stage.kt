@@ -38,6 +38,11 @@ internal class Stage private constructor(
                     "Missing bundled workflow $document"
                 }
                 metadata.use { Files.copy(it, folder.resolve("inference_metadata.json").toPath()) }
+                val input = "input.onnx.textproto"
+                val directory = document.substringBeforeLast('/')
+                Stage::class.java.getResourceAsStream("/$directory/$input")?.use {
+                    Files.copy(it, folder.resolve(input).toPath())
+                }
                 files.forEach { (file, name) -> install(file, name) }
                 return folder
             } catch (error: Throwable) {

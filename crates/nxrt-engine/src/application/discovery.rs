@@ -1,6 +1,7 @@
 //! Model-independent discovery. A finite tensor interface does not prove
 //! incremental input, even for recurrent graphs or symbolic time axes.
 use super::classification::{self, ClassificationInterface, Classifier};
+use super::foreground::{self, ForegroundInterface, ForegroundModel};
 use super::{ApplicationIo, ApplicationSession, EngineConfig, PreparedWorkflowPackage, interface};
 use crate::transcription::paired::{SpeechContract, SpeechModel};
 use anyhow::{Context, Result, bail, ensure};
@@ -15,6 +16,7 @@ pub enum Interface {
     Application(ApplicationIo),
     Speech(SpeechInterface),
     Classification(ClassificationInterface),
+    Foreground(ForegroundInterface),
 }
 
 #[derive(Debug, Serialize)]
@@ -132,29 +134,37 @@ impl InspectedModel {
                 availability,
             });
         }
-        if metadata.extensions.contains_key(classification::ID) {
+        type Project = fn(&nxrt_metadata::InferenceMetadata, &ApplicationIo) -> Result<Interface>;
+        let drivers: &[(&str, Project)] = &[
+            (classification::ID, |m, io| {
+                ClassificationInterface::read(m, io).map(Interface::Classification)
+            }),
+            (foreground::ID, |m, io| {
+                ForegroundInterface::read(m, io).map(Interface::Foreground)
+            }),
+        ];
+        for &(id, bind) in drivers {
+            if !metadata.extensions.contains_key(id) {
+                continue;
+            }
             let root = &descriptors[0];
             let result = match &root.availability {
                 Availability::NeedsPreparation {
                     io: Interface::Application(io),
-                } if root.contract == "nxrt.tensor" => ClassificationInterface::read(metadata, io),
+                } if root.contract == "nxrt.tensor" => bind(metadata, io),
                 Availability::Unavailable { reason, .. } => {
                     Err(anyhow::anyhow!("root tensor program unavailable: {reason}"))
                 }
-                _ => Err(anyhow::anyhow!(
-                    "classification v1 requires a root tensor workflow"
-                )),
+                _ => Err(anyhow::anyhow!("{id} v1 requires a root tensor workflow")),
             };
             descriptors.push(Descriptor {
                 entry: None,
-                contract: classification::ID,
+                contract: id,
                 version: 1,
                 availability: match result {
-                    Ok(io) => Availability::NeedsPreparation {
-                        io: Interface::Classification(io),
-                    },
+                    Ok(io) => Availability::NeedsPreparation { io },
                     Err(error) => Availability::Unavailable {
-                        field: format!("extensions.{}", classification::ID),
+                        field: format!("extensions.{id}"),
                         reason: format!("{error:#}"),
                     },
                 },
@@ -254,7 +264,50 @@ impl InspectedModel {
     }
 }
 
+/// A dynamically selected finite tensor interface. It uses the same
+/// prepared drivers as the corresponding typed APIs.
+pub enum FiniteModel {
+    Tensors(TensorModel),
+    Classification(Classifier),
+    Foreground(ForegroundModel),
+}
+impl FiniteModel {
+    pub fn run(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<nxrt_session::Tensor>> {
+        match self {
+            Self::Tensors(model) => model.run(inputs, outputs),
+            Self::Classification(model) => model.run(inputs, outputs),
+            Self::Foreground(model) => model.run(inputs, outputs),
+        }
+    }
+}
+
 impl Selection {
+    pub fn prepare_finite(self) -> Result<FiniteModel> {
+        match self.descriptor().contract {
+            "nxrt.tensor" => self.prepare_tensors().map(FiniteModel::Tensors),
+            classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
+            foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
+            id => bail!("contract {id} needs a different driver, select a finite tensor contract"),
+        }
+    }
+
+    pub fn prepare_foreground(mut self) -> Result<ForegroundModel> {
+        let Availability::NeedsPreparation {
+            io: Interface::Foreground(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select the foreground interface before preparing a segmentation model")
+        };
+        Ok(ForegroundModel {
+            model: self.model.prepare_tensors(None)?,
+            io,
+        })
+    }
+
     pub fn descriptor(&self) -> &Descriptor {
         &self.model.descriptors[self.index]
     }
@@ -335,6 +388,11 @@ impl InspectedModel {
 
     pub fn prepare_speech(self) -> Result<SpeechModel> {
         self.resolve(None, Some((paired::ID, 1)))?.prepare_speech()
+    }
+
+    pub fn prepare_foreground(self) -> Result<ForegroundModel> {
+        self.resolve(None, Some((foreground::ID, 1)))?
+            .prepare_foreground()
     }
 
     pub fn prepare_classifier(self) -> Result<Classifier> {

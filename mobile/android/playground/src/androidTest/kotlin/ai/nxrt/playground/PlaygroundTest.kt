@@ -114,7 +114,14 @@ class PlaygroundTest {
             val scores = run("mobilenet", input, "output")
             check(scores.toFloatArray().size == 1000)
             compare("mobilenet", input.getValue("input"), scores)
-            val mask = run("u2netp", mapOf("image" to zeros(1, 3, 320, 320)), "mask")
+            val graph = File(root, "u2netp.onnx")
+            val black = Tensor(2, longArrayOf(1, 320, 320, 3), ByteArray(320 * 320 * 3))
+            val mask = Stage.withModel("u2netp", graph, admission = host) { it.prepareForeground().segment(black) }
+            Stage.withModel("u2netp", graph, admission = host) { model ->
+                val tensors = model.prepareTensors(contract = "pkg.nxrt.foreground")
+                val dynamic = tensors.run(mapOf("rgb" to black), listOf("mask")).getValue("mask")
+                check(mask.toFloatArray().contentEquals(dynamic.toFloatArray()))
+            }
             check(mask.shape.contentEquals(longArrayOf(1, 1, 320, 320)))
             check(mask.toFloatArray().all { it in 0f..1f })
             val pattern = run("kolam", mapOf("noise" to zeros(1, 100)), "picture")

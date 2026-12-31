@@ -89,6 +89,10 @@ public final class Model: Sendable {
     }
   }
 
+  public func prepareForeground() async throws -> ForegroundModel {
+    ForegroundModel(tensors: try await prepareTensors(contract: "pkg.nxrt.foreground"))
+  }
+
   public func prepareClassifier() async throws -> ClassificationModel {
     let model = try await prepareTensors(contract: "pkg.nxrt.classification")
     return ClassificationModel(tensors: model)
@@ -135,6 +139,19 @@ public struct ClassificationModel: Sendable {
       throw NXRTError("Incomplete classification ranking. Check the native SDK version.")
     }
     return Classification(indices: indices, probabilities: probabilities)
+  }
+
+  public func close() async { await tensors.close() }
+}
+
+/// Maps an RGB8 canvas to one aligned plane of foreground probabilities.
+public struct ForegroundModel: Sendable {
+  fileprivate let tensors: TensorModel
+
+  public func segment(_ rgb: Tensor) async throws -> Tensor {
+    let result = try await tensors.run(["rgb": rgb], outputs: ["mask"])
+    guard let mask = result["mask"] else { throw NXRTError("Missing foreground mask. Check the native SDK version.") }
+    return mask
   }
 
   public func close() async { await tensors.close() }

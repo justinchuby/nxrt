@@ -91,7 +91,30 @@ final class DownloadTests: XCTestCase {
     let scores = try await run("mobilenet", ["input": input], "output")
     XCTAssertEqual(try scores.floats().count, 1000)
     try await compare("mobilenet", input, scores)
-    let mask = try await run("u2netp", ["image": zeros([1, 3, 320, 320])], "mask")
+    let recipe = try Speech.resource("workflows").appendingPathComponent("u2netp/input.onnx.textproto")
+    let front = try await Session.load(recipe)
+    var color = Data(count: 320 * 320 * 3)
+    color[0] = 30
+    color[1] = 60
+    color[2] = 120
+    let rgb = Tensor(dataType: 2, shape: [1, 320, 320, 3], bytes: color)
+    let normalized = try await front.run(["rgb": rgb], outputs: ["input"])
+    await front.close()
+    let planes = try XCTUnwrap(normalized["input"]).floats()
+    XCTAssertEqual(planes[0], (0.25 - 0.485) / 0.229, accuracy: 0.00001)
+    XCTAssertEqual(planes[320 * 320], (0.5 - 0.456) / 0.224, accuracy: 0.00001)
+    XCTAssertEqual(planes[2 * 320 * 320], (1 - 0.406) / 0.225, accuracy: 0.00001)
+    let graph = root.appendingPathComponent("u2netp.onnx")
+    let black = Tensor(dataType: 2, shape: [1, 320, 320, 3], bytes: Data(count: 320 * 320 * 3))
+    let mask = try await Stage.withModel("u2netp", graph, admission: host) { model in
+      let foreground = try await model.prepareForeground()
+      return try await foreground.segment(black)
+    }
+    let dynamic = try await Stage.withModel("u2netp", graph, admission: host) { model in
+      let tensors = try await model.prepareTensors(contract: "pkg.nxrt.foreground")
+      return try await tensors.run(["rgb": black], outputs: ["mask"])
+    }
+    XCTAssertEqual(mask.bytes, dynamic["mask"]?.bytes)
     XCTAssertEqual(mask.shape, [1, 1, 320, 320])
     XCTAssertTrue(try mask.floats().allSatisfy { (0...1).contains($0) })
     let pattern = try await run("kolam", ["noise": zeros([1, 100])], "picture")

@@ -91,13 +91,17 @@ internal suspend fun Context.photo(uri: Uri?, size: Int = edge, fit: Boolean = f
 internal fun Bitmap.input(): Tensor {
     val rgb = IntArray(area)
     getPixels(rgb, 0, edge, 0, 0, edge, edge)
-    val pixels = ByteArray(3 * area)
+    return canvas(rgb, edge)
+}
+
+private fun canvas(rgb: IntArray, size: Int): Tensor {
+    val pixels = ByteArray(3 * rgb.size)
     for ((i, pixel) in rgb.withIndex()) {
         pixels[i * 3] = Color.red(pixel).toByte()
         pixels[i * 3 + 1] = Color.green(pixel).toByte()
         pixels[i * 3 + 2] = Color.blue(pixel).toByte()
     }
-    return Tensor(2, longArrayOf(1, 224, 224, 3), pixels)
+    return Tensor(2, longArrayOf(1, size.toLong(), size.toLong(), 3), pixels)
 }
 
 internal data class Prediction(val labels: String, val subject: String)
@@ -225,22 +229,12 @@ private suspend fun segment(photo: Bitmap, model: File, host: ai.nxrt.HostAdmiss
     val count = maskEdge * maskEdge
     val pixels = IntArray(count)
     photo.getPixels(pixels, 0, maskEdge, 0, 0, maskEdge, maskEdge)
-    val peak = pixels.maxOf { maxOf(Color.red(it), Color.green(it), Color.blue(it)) }.coerceAtLeast(1).toFloat()
-    val input = FloatArray(3 * count)
-    pixels.forEachIndexed { i, p ->
-        input[i] = (Color.red(p) / peak - .485f) / .229f
-        input[count + i] = (Color.green(p) / peak - .456f) / .224f
-        input[count * 2 + i] = (Color.blue(p) / peak - .406f) / .225f
-    }
     currentCoroutineContext().ensureActive()
-    val tensor = Tensor.floats(longArrayOf(1, 3, 320, 320), input)
-    val output = Stage.open("u2netp", model.absolutePath, maxLoadBytes = 5_000_000, admission = host).use {
-        it.run(mapOf("image" to tensor), listOf("mask")).getValue("mask")
+    val output = Stage.withModel("u2netp", model, maxLoadBytes = 5_000_000, admission = host) {
+        it.prepareForeground().segment(canvas(pixels, maskEdge))
     }
     currentCoroutineContext().ensureActive()
     val scores = output.toFloatArray()
-    require(output.shape.contentEquals(longArrayOf(1, 1, 320, 320)) && scores.size == count &&
-        scores.all { it in 0f..1f }) { "Expected a finite 320 × 320 foreground mask." }
     val mask = IntArray(count)
     var selected = 0
     scores.forEachIndexed { i, score ->

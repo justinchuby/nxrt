@@ -157,7 +157,7 @@ struct NxrtStatus *nxrt_workflow_model_descriptors(const struct NxrtModel *model
 
 /*
  Prepare a finite tensor contract once. A null entry selects the compatible default.
- Use nxrt.tensor for raw tensors or pkg.nxrt.classification for ranked scores.
+ Select nxrt.tensor or a finite task contract advertised during inspection.
  On failure release the model and inspect again.
  # Safety
  Borrow an exclusive model, a UTF-8 contract ID and optional UTF-8 entry key through return.

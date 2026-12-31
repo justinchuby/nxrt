@@ -85,7 +85,7 @@ func runCatalogStages() async throws {
   let image = try await run("normalize", ["input"], ["rgb": rgb])
   _ = try await run("mobilenet", ["output"], image)
   _ = try await run("mnist", ["scores"], ["image": zeros([1, 1, 28, 28])])
-  _ = try await run("u2netp", ["mask"], ["image": zeros([1, 3, 320, 320])])
+  _ = try await run("u2netp", ["mask"], ["canvas": Tensor(dataType: 2, shape: [1, 320, 320, 3], bytes: Data(count: 320 * 320 * 3))])
   _ = try await run("kolam", ["picture"], ["noise": zeros([1, 100])])
   let ids = try Tensor(int64: [1, 2, 3], shape: [1, 3])
   var text = try ["input_ids": ids, "attention_mask": Tensor(int64: [1, 1, 1], shape: [1, 3])]

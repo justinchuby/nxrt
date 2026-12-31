@@ -2284,3 +2284,71 @@ graph {
     assert_eq!(values[1].to_vec_i64(), result.indices);
     Ok(())
 }
+
+#[test]
+fn foreground_requires_aligned_canvas_and_probabilities() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, foreground};
+    use nxrt_session::Tensor;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join("mask.onnx.textproto"),
+        r#"
+ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "red"
+  input {name: "canvas" type {tensor_type {elem_type: 2 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_value:2} dim {dim_value:3}}}}}
+  initializer {name:"channel" data_type:7 dims:1 int64_data:0}
+  node {input:"canvas" input:"channel" output:"red" op_type:"Gather" attribute {name:"axis" type:INT i:3}}
+  node {input:"red" output:"values" op_type:"Cast" attribute {name:"to" type:INT i:1}}
+  node {input:"values" output:"out" op_type:"Transpose" attribute {name:"perm" type:INTS ints:0 ints:3 ints:1 ints:2}}
+  output {name:"out" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_value:1} dim {dim_value:2}}}}}
+}"#,
+    )?;
+    let mut doc = json!({
+      "schema_version":"v2",
+      "extensions":{(foreground::ID):{"version":"1","requirement":"ignorable","config":{"rgb":"pixels","mask":"alpha"}}},
+      "pipeline":{"workflow":{
+        "publication_mode":"commit_only",
+        "inputs":{"canvas":{"source":{"kind":"application","name":"pixels"},"role":{"kind":"opaque"},"contract":{"dtype":"uint8","shape":[1,1,2,3]}}},
+        "outputs":{"alpha":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},"contract":{"dtype":"float32","shape":[1,1,1,2]}}},
+        "components":{"segment":{"implementation":{"kind":"onnx","artifact":"mask.onnx.textproto"}}},
+        "steps":[{"kind":"invoke","component":"segment","inputs":{"canvas":"canvas"},"outputs":{"out":"prob"}},
+            {"kind":"emit","output":"alpha","value":"prob","mode":"replace"}]
+      }}
+    });
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    save(root, &doc)?;
+    let mut typed = inspect()?.prepare_foreground()?;
+    let input = |x| {
+        Tensor::from_raw(
+            nxrt_ir::DataType::Uint8,
+            vec![1, 1, 2, 3],
+            &[0, 99, 99, x, 99, 99],
+        )
+    };
+    assert!(typed.segment(&input(2)?).is_err());
+    let rgb = input(1)?;
+    let mask = typed.segment(&rgb)?;
+    assert_eq!(mask.try_as_slice_f32().unwrap(), [0., 1.]);
+    let mut dynamic = inspect()?
+        .resolve(None, Some((foreground::ID, 1)))?
+        .prepare_finite()?;
+    assert!(dynamic.run(&[("pixels", &rgb)], &["mask"]).is_err());
+    assert_eq!(
+        dynamic.run(&[("rgb", &rgb)], &["mask"])?[0].as_bytes(),
+        mask.as_bytes()
+    );
+    doc["pipeline"]["workflow"]["outputs"]["alpha"]["contract"]["shape"] = json!([1, 1, 2, 1]);
+    save(root, &doc)?;
+    assert!(
+        inspect()?
+            .prepare_foreground()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("aligned")
+    );
+    Ok(())
+}

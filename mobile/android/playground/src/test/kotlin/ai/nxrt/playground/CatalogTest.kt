@@ -36,7 +36,7 @@ class CatalogTest {
         val rgb = Tensor(2, longArrayOf(1, 224, 224, 3), ByteArray(224 * 224 * 3))
         run("mobilenet", run("normalize", mapOf("rgb" to rgb), "input"), "output")
         run("mnist", mapOf("image" to zeros(1, 1, 28, 28)), "scores")
-        run("u2netp", mapOf("image" to zeros(1, 3, 320, 320)), "mask")
+        run("u2netp", mapOf("canvas" to Tensor(2, longArrayOf(1, 320, 320, 3), ByteArray(320 * 320 * 3))), "mask")
         run("kolam", mapOf("noise" to zeros(1, 100)), "picture")
         fun ids(vararg values: Long) = Tensor.longs(longArrayOf(1, values.size.toLong()), values)
         val tokens = ids(1, 2, 3)
