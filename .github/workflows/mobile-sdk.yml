@@ -33,8 +33,9 @@ env:
 
 jobs:
   swift:
-    runs-on: macos-15
-    timeout-minutes: 60
+    # The pinned swift-crypto package requires Swift tools 6.2 or later.
+    runs-on: macos-26
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -42,7 +43,9 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
-      - run: |
+      - name: Build and test Swift consumers and the iOS simulator
+        run: |
+          swift --version
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           rustc -Vv
           xcodebuild -version

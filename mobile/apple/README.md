@@ -10,6 +10,8 @@ to access external weights inside a `.nxrtpackage` archive.
 ## Build and run
 
 Install Xcode with its iOS SDK, select it with `xcode-select`, and use the repository Rust toolchain.
+The Playground and Hugging Face integration require Swift 6.2 or later
+for the pinned swift-crypto dependency. Check your toolchain with `swift --version`.
 From `mobile/apple` on an Apple Silicon Mac, run
 
 ```sh
