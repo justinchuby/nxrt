@@ -1092,7 +1092,7 @@ extern "C" JNIEXPORT jlongArray JNICALL Java_ai_nxrt_StreamNative_close(
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_ModelNative_inspect(
-    JNIEnv *env, jobject, jbyteArray path, jlong limit, jlong host) {
+    JNIEnv *env, jobject, jbyteArray path, jlong limit, jlong host, jbyteArray device, jboolean fallback) {
     return guarded<jlong>(env, [&] {
         NxrtSessionOptions *raw = nullptr;
         check(env, nxrt_create_session_options(&raw));
@@ -1100,6 +1100,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_ModelNative_inspect(
             options(raw, nxrt_release_session_options);
         if (host) check(env, nxrt_set_session_admission(raw, reinterpret_cast<NxrtAdmission *>(host)));
         if (limit) check(env, nxrt_limit_model_load_bytes(raw, static_cast<size_t>(limit)));
+        if (device) check(env, nxrt_set_session_device(raw, utf8(env, device).c_str(), fallback));
         NxrtModel *model = nullptr;
         check(env, nxrt_inspect_workflow_model(utf8(env, path).c_str(), raw, &model));
         return reinterpret_cast<jlong>(model);

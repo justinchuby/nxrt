@@ -68,6 +68,7 @@ pub enum Availability {
 
 #[derive(Debug, Serialize)]
 pub struct Descriptor {
+    pub execution: super::Execution,
     /// None denotes the root program. Every named key is in a separate namespace.
     pub entry: Option<String>,
     pub contract: &'static str,
@@ -97,6 +98,22 @@ impl InspectedModel {
         path: &Path,
         config: EngineConfig,
         registry: &super::TensorRegistry,
+    ) -> Result<Self> {
+        Self::inspect_for(
+            path,
+            config,
+            registry,
+            nxrt_session::DeviceRequest::Automatic,
+        )
+    }
+
+    /// Resolve a placement request against this managed workflow owner.
+    /// An unavailable device never triggers a second preparation attempt.
+    pub fn inspect_for(
+        path: &Path,
+        config: EngineConfig,
+        registry: &super::TensorRegistry,
+        request: nxrt_session::DeviceRequest,
     ) -> Result<Self> {
         let package = InspectedPackage::open(path, &config.onnx_load_limits)
             .with_context(|| format!("inspect workflow package '{}'", path.display()))?;
@@ -163,6 +180,7 @@ impl InspectedModel {
                 }
             };
             descriptors.push(Descriptor {
+                execution: super::Execution::workflow(workflow, &config, request),
                 entry: entry.cloned(),
                 contract: if publications {
                     "nxrt.publications"
@@ -237,6 +255,7 @@ impl InspectedModel {
             };
             descriptors.push(Descriptor {
                 entry: None,
+                execution: descriptors[0].execution.clone(),
                 contract: id,
                 version,
                 availability: match result {
@@ -275,10 +294,21 @@ impl InspectedModel {
             };
             descriptors.push(Descriptor {
                 entry: None,
+                execution: descriptors[0].execution.clone(),
                 contract: paired::ID,
                 version: 1,
                 availability,
             });
+        }
+        for d in &mut descriptors {
+            if let (Availability::NeedsPreparation { .. }, Some(reason)) =
+                (&d.availability, &d.execution.exclusion)
+            {
+                d.availability = Availability::Unavailable {
+                    field: "execution.device".into(),
+                    reason: reason.clone(),
+                };
+            }
         }
         Ok(Self {
             package,

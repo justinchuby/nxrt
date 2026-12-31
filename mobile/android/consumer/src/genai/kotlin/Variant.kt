@@ -1,5 +1,7 @@
 package ai.nxrt.consumer
 
+import ai.nxrt.ExecutionDevice
+import ai.nxrt.PlacementPolicy
 import ai.nxrt.ChatMessage
 import ai.nxrt.Model
 import ai.nxrt.PreviewDecision
@@ -34,7 +36,13 @@ private fun checkInspectedTensors(context: Context) {
         val inputs = mapOf("rgb" to rgb)
         val outputs = listOf("input")
         val direct = Workflow.open(root.path).use { it.run(inputs, outputs).getValue("input").toFloatArray() }
-        Model.inspect(root.path).use { model ->
+        Model.inspect(root.path, placement = PlacementPolicy.Require(ExecutionDevice.WEBGPU)).use {
+            check(it.descriptors.single().field == "execution.device")
+        }
+        Model.inspect(root.path, placement = PlacementPolicy.Prefer(ExecutionDevice.WEBGPU)).use { model ->
+            val execution = model.descriptors.single().execution
+            check(execution.device == "cpu:0" && execution.fallback != null)
+            check(execution.workflowIOBytes == 224L * 224 * 3 * 5)
             check(model.speech == null && model.descriptors.single().contract == "nxrt.tensor")
             val prepared = model.prepareTensors()
             repeat(2) {

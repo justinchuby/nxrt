@@ -91,13 +91,9 @@ impl ManagedLoadOptions {
         let governor = Self::host_governor(config, None)?;
         Ok((Self::native_owner(config, &governor, capacity)?, governor))
     }
-    /// Resolve one governor for the deployment. Mapped sources, tensor
-    /// allocations and processor work share its memory authority.
-    fn host_governor(
-        config: &crate::EngineConfig,
-        provider: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
-    ) -> Result<crate::EngineResourceGovernor> {
-        use crate::{DeviceCompatibilityDomain, DevicePolicy, NativeDecodeDevice};
+    /// Check owner requirements before reserving resources or loading graphs.
+    pub(crate) fn validate_host_config(config: &crate::EngineConfig) -> Result<()> {
+        use crate::{DevicePolicy, NativeDecodeDevice};
         ensure!(
             config.decode_backend == crate::EngineDecodeBackend::Native
                 && matches!(config.native_device, None | Some(NativeDecodeDevice::Cpu))
@@ -116,6 +112,17 @@ impl ManagedLoadOptions {
                 && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null),
             "managed Host execution requires a self-contained default workflow without adapters, draft models or external KV, remove these deployment options"
         );
+        Ok(())
+    }
+
+    /// Resolve one governor for the deployment. Mapped sources, tensor
+    /// allocations and processor work share its memory authority.
+    fn host_governor(
+        config: &crate::EngineConfig,
+        provider: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+    ) -> Result<crate::EngineResourceGovernor> {
+        use crate::DeviceCompatibilityDomain;
+        Self::validate_host_config(config)?;
         let domain = DeviceCompatibilityDomain::Host;
         crate::engine::validate_shared_authority_limit(
             provider.as_ref(),

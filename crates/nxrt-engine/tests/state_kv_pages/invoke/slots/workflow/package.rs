@@ -2076,6 +2076,25 @@ fn sdk_inspection_prepares_one_pinned_program_and_rejects_stale_metadata() -> an
     let archive = tmp.path().join("pinned.nxrtpackage");
     pack(&root, &archive)?;
     let inspect = |path: &Path| InspectedModel::inspect(path, Default::default());
+    let target = nxrt_ir::DeviceId::new(nxrt_ir::DeviceType::Custom(4321), 0);
+    let for_device = |request| {
+        InspectedModel::inspect_for(&archive, Default::default(), &Default::default(), request)
+    };
+    let strict = for_device(nxrt_session::DeviceRequest::Require(target))?;
+    assert!(
+        matches!(&strict.descriptors()[0].availability,Availability::Unavailable{field,..} if field=="execution.device")
+    );
+    assert!(strict.resolve(None, None).is_err());
+    let preferred = for_device(nxrt_session::DeviceRequest::Prefer(target))?;
+    assert!(
+        preferred.descriptors()[0]
+            .execution
+            .fallback
+            .as_ref()
+            .unwrap()
+            .contains("4321")
+    );
+    preferred.prepare_tensors(None)?;
     let pinned = inspect(&archive)?;
     let directory = inspect(&root)?;
     assert_eq!(

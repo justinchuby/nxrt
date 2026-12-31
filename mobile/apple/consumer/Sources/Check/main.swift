@@ -472,7 +472,13 @@ func checkInspectedTensors(_ catalog: URL) async throws {
   let reference = try await direct.run(["rgb": rgb], outputs: ["input"])
   await direct.close()
   guard let expected = reference["input"] else { fatalError("Missing normalized tensor") }
-  let inspected = try await Model.inspect(root)
+  let strict = try await Model.inspect(root, placement: .require(.webGPU))
+  precondition(strict.descriptors.first?.availability.field == "execution.device")
+  await strict.close()
+  let inspected = try await Model.inspect(root, placement: .prefer(.webGPU))
+  let execution = inspected.descriptors[0].execution
+  precondition(execution.device == "cpu:0" && execution.fallback != nil)
+  precondition(execution.workflowIOBytes == 224 * 224 * 3 * 5)
   precondition(inspected.speech == nil && inspected.descriptors.map(\.contract) == ["nxrt.tensor"])
   let prepared = try await inspected.prepareTensors()
   for _ in 0..<2 {
