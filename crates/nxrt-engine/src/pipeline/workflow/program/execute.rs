@@ -111,7 +111,7 @@ impl<'a> Frame<'a> {
                 .inputs
                 .get(key)
                 .with_context(|| format!("unknown input {key}, supply a declared input"))?;
-            self.budget.charge(t.try_as_host_bytes()?.len())?;
+            self.budget.charge(t.validated_byte_len()?)?;
             self.set(r, t).with_context(|| format!("inputs.{k}"))?;
         }
         for (k, &r) in &self.plan.inputs {
@@ -217,11 +217,37 @@ impl<'a> Frame<'a> {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        for &(port, tensor) in &feeds {
+            let device = tensor.device();
+            let accepted = match &bound.target {
+                Target::Host(host) => host.step.accepts_input(port, tensor),
+                Target::Tensor(_) | Target::State(_) => device.is_host_accessible(),
+            };
+            ensure!(
+                accepted,
+                "component {} input {port} cannot consume {device:?}, bind a compatible step or transfer explicitly",
+                id.0
+            );
+        }
         let results = match &bound.target {
             Target::Host(host) => {
                 host.check()?;
-                let result = host.step.invoke(self.allocator, &feeds, self.cancelled);
+                let stopped = std::cell::Cell::new(false);
+                let cancelled = || {
+                    if (self.cancelled)() || host.check().is_err() {
+                        stopped.set(true);
+                    }
+                    stopped.get()
+                };
+                let result = host
+                    .step
+                    .invoke(self.allocator, &feeds, &cancelled)
+                    .and_then(|completion| match completion {
+                        StepCompletion::Ready(outputs) => Ok(outputs),
+                        StepCompletion::Pending(event) => event.wait(&cancelled),
+                    });
                 host.check()?;
+                ensure!(!cancelled(), "program cancelled, retry with a live request");
                 result
             }
             Target::Tensor(index) => self.sessions[*index]
@@ -244,7 +270,7 @@ impl<'a> Frame<'a> {
             id.0
         );
         for (t, &port) in results.into_iter().zip(&bound.outputs) {
-            self.budget.charge(t.try_as_host_bytes()?.len())?;
+            self.budget.charge(t.validated_byte_len()?)?;
             self.set(outputs[port], Arc::new(t))?;
         }
         Ok(())

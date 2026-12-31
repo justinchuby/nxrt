@@ -2716,22 +2716,41 @@ impl Tensor {
                 self.dtype, self.shape, self.device
             )));
         }
+        let expected = self.checked_contiguous_len()?;
+        // SAFETY: the tensor retains its Host allocation and geometry was checked.
+        Ok(unsafe { host_prefix(buffer, expected) })
+    }
+
+    /// Validate a completed numeric tensor without mapping or reading its
+    /// payload. The initialized prefix, including on imported devices, bounds
+    /// the logical extent even if public shape metadata has changed.
+    pub fn validated_byte_len(&self) -> Result<usize> {
+        self.require_host_cache_completion()?;
+        if self.dtype == DataType::String || self.storage.raw().is_none() {
+            return Err(TensorError::Internal(format!(
+                "Tensor::validated_byte_len: expected raw numeric storage for {:?}, use string access for strings",
+                self.dtype
+            )));
+        }
+        self.checked_contiguous_len()
+    }
+
+    fn checked_contiguous_len(&self) -> Result<usize> {
         if !self.layout.is_contiguous(&self.shape) {
             return Err(TensorError::Internal(format!(
-                "Tensor::try_as_host_bytes: dtype {:?}, shape {:?}, layout {:?} is not contiguous; gather into a contiguous Host tensor before borrowing logical bytes",
+                "Tensor: dtype {:?}, shape {:?}, layout {:?} is not contiguous; gather into a contiguous tensor before borrowing logical bytes",
                 self.dtype, self.shape, self.layout
             )));
         }
         let expected = checked_expected_bytes(self.dtype, &self.shape).ok_or_else(|| TensorError::Internal(format!(
-            "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} logical byte extent overflows; reduce the tensor geometry", self.dtype, self.shape)))?;
+            "Tensor: dtype {:?}, shape {:?} logical byte extent overflows; reduce the tensor geometry", self.dtype, self.shape)))?;
         if expected > self.initialized_prefix_bytes {
             return Err(TensorError::Internal(format!(
-                "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} requires {expected} logical bytes, but backing contains {} initialized bytes; supply initialized backing or correct the tensor metadata",
+                "Tensor: dtype {:?}, shape {:?} requires {expected} logical bytes, but backing contains {} initialized bytes; supply initialized backing or correct the tensor metadata",
                 self.dtype, self.shape, self.initialized_prefix_bytes
             )));
         }
-        // SAFETY: the tensor retains its Host allocation and geometry was checked.
-        Ok(unsafe { host_prefix(buffer, expected) })
+        Ok(expected)
     }
 
     /// Retain the validated Host bytes as an owned kernel output, without copying.
