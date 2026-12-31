@@ -1,6 +1,6 @@
 # 5 · One model, many executions
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:46:08-08:00`
 
 > **Any Model, Anywhere.**
 >
@@ -10,6 +10,11 @@ A model author ships a multimodal assistant. A laptop runs the language
 decoder on its GPU. A phone can also use a neural accelerator for images.
 A server receives many text-only requests. Must the author maintain three
 versions of the application to use the hardware well?
+
+In [chapter 3](03-evaluation.md) the winning implementation depended on
+how long the application lived. Here it also depends on which components
+run and where. Freezing one answer into the model would force the author
+to predict all three deployments at export time.
 
 NXRT's goal is to let the author describe the computation once and let each
 deployment select a compatible implementation. A device still needs the

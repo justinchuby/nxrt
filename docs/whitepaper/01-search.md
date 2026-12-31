@@ -1,6 +1,6 @@
-# 1 · The program is the search space
+# 1 · What are we optimizing?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:46:36-08:00`
 
 On Friday evening, you ask three agents to make the same model run faster
 on a laptop. By Monday, one has rewritten a matrix kernel,
@@ -17,41 +17,87 @@ is sound in isolation, two of them may compete for the same memory.
 As the cost of producing candidates falls, the ability to answer this
 question becomes a larger part of the work.
 
-## A model of development
+## Software engineering as a constrained optimization problem
 
-We treat software engineering as a **constrained, multi-objective
-optimization problem**. Fix an architecture A for one round of work. Let P
-range over candidate implementations that can be expressed within A. For a
-set of workloads and environments W, we seek improvements in
+Imagine a slider for every decision we could revisit. One chooses a tile
+size. Another swaps a dense array for a page table. A third deletes a
+cache and all the code that keeps it coherent. The last two sliders can
+change which other sliders even exist.
 
-```text
-maximize    (quality₁(P, W), …, qualityₙ(P, W), −complexity(P))
-subject to  each required contract Cᵢ(P) holding
-```
+Write $P$ for one complete program, including its algorithms, data
+structures, configuration and dispatch rules. Let $\mathcal{P}(A)$ be the
+programs expressible within architecture $A$. A workload $w$ includes
+the model, inputs, device, competing work and lifetime of the application.
+One laptop request and a million server requests describe different
+workloads, even with identical model files.
 
-Choose the direction of each quality measure so that higher is better.
-For example, use negative latency when maximizing a score. In practice we keep the
-original units and report trade-offs. Several candidates may be worth keeping.
+First draw the boundary of the **feasible set**. Each contract $C_i$ has a
+domain $D_i$ in which it applies.
 
-In this framing, the program is what we vary. An AI agent acts as an
-optimizer. It can read a profile, form a hypothesis, search for an algorithm,
-edit code, run an experiment and use the result to decide what to try next.
-A commit records a candidate. A reproducible evaluation records why we
-believed it was worth keeping.
+$$
+\mathcal{F}(A,C) =
+\{P \in \mathcal{P}(A) \mid
+\forall i,\ \forall w \in D_i,\ C_i(P,w)\}.
+$$
 
-| In learning systems | In this development process |
+If the new kernel gives the wrong answer for one supported shape, it
+falls outside this set. So does the cache that leaks data across users.
+A workload can be too rare to affect a benchmark average and still have
+the power to disqualify a program.
+
+Now we can ask which feasible programs we prefer. For a deployment with
+explicit priorities, one possible **objective function** is
+
+$$
+P^\star \in \arg\min_{P\in\mathcal{F}(A,C)} J(P),\qquad J(P) =
+\mathbb E_{w\sim\mathcal D}\,\ell(P,w)
++\lambda R_A(P).
+$$
+
+Here $\mathcal D$ represents the mix of work we expect users to bring.
+For example, a product team might choose
+
+$$
+\ell(P,w)=
+\alpha\frac{T(P,w)}{T_0(w)}
++\beta\frac{M(P,w)}{M_0(w)}
++\gamma\frac{E(P,w)}{E_0(w)}.
+$$
+
+$T$, $M$ and $E$ measure time to complete the task, peak memory and energy.
+Positive reference values put them on comparable scales. The nonnegative
+weights express how much we care about each. A hard memory ceiling belongs
+in $C$. Below that ceiling, saving memory may still be valuable. Required
+platforms belong in $C$ too. Extending coverage to additional devices can
+be a separate objective.
+
+$R_A(P)$ represents the complexity we agree to carry forward. Think of a
+layout decision that now has to be kept in sync in four crates. The
+coefficient $\lambda$ asks how much immediate gain would justify that
+obligation. Often we can describe the burden much more honestly than we
+can price it. In that case we keep the objectives separate and compare
+the [trade-offs](03-evaluation.md) directly.
+
+## Who is the optimizer?
+
+In machine learning, an optimizer adjusts parameters after observing a
+loss. Here an agent reads a trace, changes a program, observes the result
+and chooses the next experiment. Its tools include reasoning about a proof,
+replacing an algorithm and deleting code. No gradient is required.
+
+| In learning | In the development of NXRT |
 | --- | --- |
-| Adjustable parameters | Algorithms, data structures, code and configuration |
-| Optimizer | Agents proposing and testing changes |
-| Training examples | Workloads and devices available during development |
-| Validation and generalization | Independent cases and behavior on unfamiliar systems |
-| Regularization | Pressure to limit coupling, exceptions and redundant mechanisms |
-| Compute budget | Agent time, hardware access, experiments and review effort |
+| Parameters | Kernel algorithms, memory representations and scheduling policies |
+| Training signal | Correctness failures, profiles and workload measurements |
+| Optimizer | Agents choosing edits and experiments from accumulated evidence |
+| Regularization | Pressure to keep specializations local and remove duplicate mechanisms |
+| Generalization | Behavior on unfamiliar models, devices and combinations of features |
 
-The analogy has limits. A program edit can replace an entire algorithm or
-remove a subsystem. There need be no continuous parameter space, gradient or
-single loss. A finite test suite gives evidence about a contract. Passing it
-cannot prove arbitrary software correct.
+The equation describes what we would like to find. We never see the full
+workload distribution, we cannot enumerate all programs, and our checks
+give incomplete evidence of feasibility. With one GPU-hour left, the best
+next action might be to **try to break the current winner**. Finding a
+single counterexample could save a year of maintaining the wrong design.
 
 ## What the architect contributes
 

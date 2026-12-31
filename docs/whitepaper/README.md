@@ -1,6 +1,6 @@
 # Designing for continuous optimization
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:45:29-08:00`
 
 *A white paper on agent-driven software engineering and the architecture of NXRT*
 
@@ -8,31 +8,43 @@ Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
 
 ## Abstract
 
-When several AI agents can change a system at once, what lets their
-improvements add up? We propose treating software development as constrained,
-multi-objective optimization. Contracts define which changes are admissible.
-Architecture divides the search among agents and makes some forms of
-complexity expensive. Evaluation tells us which candidates deserve to survive.
+Suppose that tomorrow an agent can rewrite any module in your system in
+an afternoon. What would you want to have written down tonight?
 
-NXRT gives this argument a practical test. It is also a product with an
-independent purpose. A developer should be able to bring a model to different
-machines without rewriting its meaning for each one. That goal forces us to
-answer the same question at two different times. During development, which
-implementations can an agent replace? During inference, which implementations
-can the runtime select?
+The obvious answer is what the module does. Try handing that description
+to a second agent, whose job is to decide whether to accept the rewrite.
+It will want to know what callers are entitled to rely on, which users the
+rewrite should help, how much memory it may spend, and what evidence would
+change your mind. Writing those things down is already an act of design.
+
+**Software engineering is a constrained optimization problem.** The program
+is a candidate solution. Agents search for better ones. Contracts define the
+feasible set. Architecture shapes which changes can be tried independently,
+and how much complexity survives each round. The workloads we reward teach
+the optimizer what kind of software to build. They can also teach it the
+wrong lesson.
+
+> **Specify the invariants. Make the contracts explicit. Leave the implementation open.**
+
+We are building NXRT to run models across very different machines. It gives
+us a way to test this thesis twice. During development, agents search over
+programs. During inference, the resulting program chooses how to run a
+particular request. A choice we bake into the first search disappears from
+the second. Much of runtime architecture comes down to deciding which
+choices we can afford to settle early.
 
 ## Outline
 
-### Part I · How to build a system that can keep improving
+### Part I · Software engineering as constrained optimization
 
-1. [The program is the search space](01-search.md) — What changes when
-   generating another implementation becomes cheap?
+1. [What are we optimizing?](01-search.md) — What are the variables,
+   constraints and objective function?
 2. [Contracts define the limits of autonomy](02-contracts.md) — Which
    obligations are absolute, and how does architecture constrain complexity?
 3. [What counts as an improvement?](03-evaluation.md) — How do we compare
    candidates, catch overfitting and evaluate the evaluator?
-4. [Two loops of development](04-evolution.md) — How can agents work
-   independently, and when should we change the boundaries themselves?
+4. [Designing the optimizer](04-evolution.md) — How does an agent learn from a
+   failed change, and when should it question the architecture?
 
 ### Part II · NXRT as a product and a test of the method
 

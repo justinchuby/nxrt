@@ -1,6 +1,6 @@
 # 2 · Contracts define the limits of autonomy
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:45:29-08:00`
 
 Consider a projection that adds bias and then applies an activation. An agent
 proposes folding all three operations into one kernel. The dimensions match,
@@ -11,7 +11,23 @@ the original graph rounds to half precision before adding the bias and the
 new kernel accumulates everything in single precision. A faster kernel can
 change an observable result without changing its signature.
 
-A useful contract gives the agent a way to decide whether its change is legal.
+## Specify the invariant before choosing the interface
+
+An **invariant** says what must remain true across every legal replacement.
+Here, every live consumer must still observe the value it was promised,
+including any required intermediate rounding. A **contract** assigns the
+work of preserving that invariant to specific parties.
+
+| Party | Obligation in this fusion |
+| --- | --- |
+| Graph matcher | Establish which intermediate values escape the proposed region. |
+| Provider | Preserve every required output and rounding point, or decline the fusion. |
+| Planner | Retain a legal execution path when the provider declines. |
+| Evaluator | Compare against the unfused graph with a second consumer and with values near a rounding boundary. |
+
+“Always materialize the intermediate” would also protect the second reader.
+It would force a memory write even when the reader disappears. **Every
+unnecessary promise removes a legal optimization from the search space.**
 
 ## Three jobs for architecture
 
@@ -22,7 +38,14 @@ keep its pointer for the next request. A provider that cannot preserve the
 required rounding must decline that fusion. A speedup cannot compensate
 for violating either rule.
 
-**Regularize complexity.** Two legal implementations can have very different
+**Regularize complexity.** A dependency rule can exclude a solution
+outright. Architecture also acts as a regularizer among the solutions that
+remain. If a provider can register a new kernel locally, that path is cheap
+to take. If a special case in the shared scheduler requires every provider
+to justify its behavior, that path is expensive. This is one way to give
+$R_A(P)$ practical force without pretending to measure complexity precisely.
+
+Two legal implementations can have very different
 long-term costs. A new switch, cache, dependency or model-specific exception
 gives future contributors another interaction to reason about. Ask what
 existing mechanism the addition replaces, how far the decision spreads and
