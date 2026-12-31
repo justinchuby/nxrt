@@ -1,0 +1,59 @@
+# 7 · State outlives a call
+
+A coding assistant has read a repository. It generates a tool call and
+waits. The tool returns a long log. The user then asks to explore two
+different fixes from the same point.
+
+The useful object is the history that both alternatives can safely continue.
+A pointer to the decoder's temporary buffers says little about that history.
+Who owns it while the tool runs? Can one branch overwrite a page the other
+still reads? What happens if verification accepts only part of a proposal?
+
+## Give a state version a name
+
+Recall the dense history boundary from [chapter 4](04-evolution.md).
+For supported stateful computations NXRT can give the graph typed, opaque
+state inputs and outputs. For example, a logical append produces a successor.
+Attention reads the version selected by the graph. The execution provider
+can fuse those operations when it preserves all observable reads.
+
+```text
+committed history v0 ── append tool result ──► v1
+                                               ├── branch A ──► v2a
+                                               └── branch B ──► v2b
+```
+
+The arrows describe logical values. An implementation may share sealed
+pages, copy a writable tail or reuse bytes after proving that no observer
+can see the overwrite. A graph with explicit tensor outputs still owes its
+caller those tensors. Conversion requires proof that the observable contract
+survives.
+
+## Four responsibilities
+
+- **Graph.** Define which version each operation reads and what successor
+  it produces. An opaque type conceals layout while the operation schema
+  specifies behavior.
+- **Caller or workflow.** Supply initial values and decide how calls connect.
+  A direct caller can keep a returned value. A managed workflow can bind
+  different ports to the same logical slot across components.
+- **Runtime.** Coordinate related slots and publish an authorized update
+  atomically. A weight-sharing group grants no access to another user's state.
+- **Store.** Own the physical representation and report whether a requested
+  fork, restore or partial commit is possible for the actual version.
+
+Suppose a verifier accepts two of four tokens. Truncating a key/value cache
+can leave recurrent state and random draws two steps ahead. The runtime
+must establish a consistent cut across every participant. If a store cannot
+recover it, use an authorized replay from a valid checkpoint or decline
+the optimization before exposing an inconsistent result.
+
+The same reasoning applies to a streaming filter retaining recent samples
+or a generator carrying a random stream. Context summarization and the
+decision to call a tool remain application concerns. The common runtime
+needs a precise way to carry state across calls.
+
+Try the [streaming sum](../STATEFUL_INFERENCE.md#run-a-streaming-sum).
+For the exact limits of each store, see [functional state operators](../architecture/STATE_OPERATORS.md).
+
+[Contents](README.md) · [Next — Scheduling](08-scheduling.md)
