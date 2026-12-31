@@ -3339,11 +3339,14 @@ and throughput still require a device run.
 
 ### CUDA native arithmetic calls
 
-The standalone provider accepts ten revision 1 signatures in
+The standalone provider accepts 15 revision 1 signatures in
 `pkg.nxrt._private.cuda` through `optimizer/private.rs`.
 
 | Calls | Wire semantics |
 | --- | --- |
+| RoundedRsqrt, RoundedL2 | Preserve intermediate stores and explicit epsilon addition |
+| FusedProjectionNBits | Post-round bias or residual and optional RMS prologue |
+| GatedLinearAttention | Preserve source head geometry and the folded gate stores |
 | DecomposedSilu | Keep the FP16 or BF16 store after Sigmoid |
 | SiluMul | Two equal-shape operands and explicit Sigmoid rounding |
 | GateUpQ4 | Shared activation, two block-32 int4 projections and the same rounding contract |
@@ -3392,9 +3395,10 @@ other rules from replacing the disabled work. It checks the serialized
 operator inventory and public names, shapes and dtypes after reload.
 
 - All 15 optional local rules must produce a structural change when
-  enabled and exactly one skip when disabled. Ten of these cases also
-  select 12 typed CUDA calls after reload. The other five use shared
-  operators or rewrites of existing calls.
+  enabled and exactly one skip when disabled. The primary fixtures for
+  13 rules select 16 typed CUDA calls after reload. Storage attention
+  and QKV concatenation use shared operators. Additional input domains
+  for the same rule do not count as distinct registrations.
 - Five cleanup passes and the required GGUF arithmetic pass stay active
   in both arms. For opt-in passes the fixture explicitly enables the
   relevant policy under the shared environment guard.
@@ -3915,6 +3919,31 @@ requires a separate store that the current CUDA path cannot guarantee.
 MLX also declines additional private attributes. Its strict session test
 runs the plain call first and checks the provider decline after adding
 the rounding flag.
+
+#### CUDA gated linear attention
+
+The [v1 call](../../crates/nxrt-ep-cuda/src/kernels/linear_attention/gates.rs)
+`pkg.nxrt._private.cuda::GatedLinearAttention` folds Sigmoid on beta,
+the decay chain, or both. The decay form adds a bias vector at slot 6
+and a coefficient at slot 7. The log flag requests Neg(Exp(coefficient))
+with an intermediate store. Slot 3 stays optional. The two outputs are
+the recurrent readout and present state. Trajectory requests stay unfused.
+
+`standard_opset` preserves the head and state contract. Zero denotes the
+contrib layout, including inverse GQA. Values 27 through 29 select ONNX
+semantics, with separate value heads available at 29. Admission and dynamic
+output sizing reuse the kernel's geometry calculation. Selection checks
+the gate producers as one region before deleting them. ORT stores gate
+choices in a transient artifact. Public attributes do not select the fold.
+
+Run `cargo test -p nxrt-ep-cuda --lib --features fusion-ablation` for source
+ablation, symbolic reload, missing past, mixed past/present storage relative
+to Q, malformed ports and the ORT checkpoint. The source matrix requires
+one selected private call after reload and zero with the rule disabled.
+On CUDA run `cargo test -p nxrt-ep-cuda --features gpu-tests --test linear_attention_gpu gated_linear_attention_replays_gate_stores`.
+It compares both outputs against separate device gate operations byte for
+byte and checks the CPU recurrence with dtype-specific tolerance. This
+device test has only been compiled locally. GPU parity and timing remain open.
 
 #### Grouped expert projection scheduling (#6928 P6)
 

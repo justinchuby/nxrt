@@ -56,17 +56,7 @@ fn ranges_overlap(a: usize, a_bytes: usize, b: usize, b_bytes: usize) -> bool {
         }
 }
 
-/// Private markers set by `CudaLinearAttentionGatingFusion` (see `optimizer.rs`)
-/// on a `LinearAttention` node whose standalone gate chains have been folded
-/// into this kernel. Consumed only by the CUDA EP factory above, so a node the
-/// pass never touched keeps the exact exported (unfused) arithmetic.
-pub(crate) const FUSE_BETA_SIGMOID_ATTR: &str = "com.microsoft.cuda_fuse_beta_sigmoid";
-pub(crate) const FUSE_DECAY_SOFTPLUS_ATTR: &str = "com.microsoft.cuda_fuse_decay_softplus";
-/// Set alongside [`FUSE_DECAY_SOFTPLUS_ATTR`] when the folded decay operand is
-/// the raw per-head `A_log` constant rather than a precomputed `neg_exp_A`, so
-/// the kernel also folds the exported `neg_exp_A = Neg(Exp(A_log))` constant
-/// chain inline (`-round_store<T>(exp(A_log))`, byte-identical to the two ops).
-pub(crate) const FUSE_NEG_EXP_ATTR: &str = "com.microsoft.cuda_fuse_neg_exp";
+pub(crate) mod gates;
 
 const SOURCE: &str = concat!(
     include_str!("exp_cr.cuh"),
@@ -724,8 +714,8 @@ pub struct LinearAttentionFactory {
 
 impl KernelFactory for LinearAttentionFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let opset =
-            matches!(node.domain(), "" | "ai.onnx").then(|| node.local_opset().unwrap_or(27));
+        crate::optimizer::StandaloneCudaRewrite::validate(node)?;
+        let opset = gates::standard(node);
         let heads = Heads::from_node(node, opset)
             .map_err(|detail| EpError::KernelFailed(format!("LinearAttention: {detail}")))?;
         let update_rule = UpdateRule::parse(node)?;
@@ -734,21 +724,11 @@ impl KernelFactory for LinearAttentionFactory {
             Some(s) if s != 0.0 => Some(s),
             _ => None,
         };
-        // Private markers set by `CudaLinearAttentionGatingFusion`: the CUDA EP
-        // has folded the standalone `beta = Sigmoid(x)` and/or the decay
-        // `exp(neg_exp_A · Softplus(a + dt_bias))` gate chain into this kernel.
-        let fuse_beta_sigmoid = node
-            .attr(FUSE_BETA_SIGMOID_ATTR)
-            .and_then(|a| a.as_int())
-            .is_some_and(|v| v != 0);
-        let fuse_decay_softplus = node
-            .attr(FUSE_DECAY_SOFTPLUS_ATTR)
-            .and_then(|a| a.as_int())
-            .is_some_and(|v| v != 0);
-        let fuse_neg_exp = node
-            .attr(FUSE_NEG_EXP_ATTR)
-            .and_then(|a| a.as_int())
-            .is_some_and(|v| v != 0);
+        let gates::Gates {
+            beta: fuse_beta_sigmoid,
+            decay: fuse_decay_softplus,
+            log: fuse_neg_exp,
+        } = gates::Gates::read(node);
         Ok(Box::new(LinearAttentionKernel {
             runtime: self.runtime.clone(),
             standard: opset.is_some(),
@@ -955,8 +935,8 @@ impl LinearAttentionKernel {
         let beta = optional(5);
         // Trailing gate-fusion operands, present only when the CUDA gating
         // fusion folded the decay `Softplus` chain into this kernel.
-        let dt_bias = inputs.get(6);
-        let neg_exp_a = inputs.get(7);
+        let dt_bias = optional(6);
+        let neg_exp_a = optional(7);
 
         if self.standard {
             if let Some(detail) = nxrt_ir::linear_attention::gate_error(
@@ -1327,6 +1307,26 @@ impl LinearAttentionKernel {
 }
 
 impl Kernel for LinearAttentionKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.fuse_beta_sigmoid || self.fuse_decay_softplus
+    }
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.supports_metadata_output_shapes() {
+            return Ok(None);
+        }
+        let [q, k, v, ..] = inputs else {
+            return Err(EpError::KernelFailed("CUDA GatedLinearAttention shape resolution requires Q, K and V metadata. Supply all three tensors.".into()));
+        };
+        let g = self.geometry(q.shape, k.shape, v.shape)?;
+        Ok(Some(vec![
+            vec![g.batch, g.seq, g.output_hidden],
+            vec![g.batch, self.heads.state, g.d_k, g.d_v],
+        ]))
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs, None)
     }

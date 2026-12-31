@@ -1337,3 +1337,73 @@ fn capture_recurrent_state_with_workspace(d_k: usize) {
     ep.deallocate(captured_output).unwrap();
     ep.deallocate(eager_output).unwrap();
 }
+
+/// Materialize each intermediate in device storage before the reference
+/// recurrence. Compare both stores byte-for-byte and against CPU recurrence.
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA")]
+#[test]
+fn gated_linear_attention_replays_gate_stores() {
+    let ep = require_cuda();
+    let mut cfg = configs().remove(0);
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        for per_key in [false, true] {
+            cfg.decay_per_key_dim = per_key;
+            let mut raw = build_inputs(&cfg, dtype);
+            let width = raw[4].shape[2];
+            raw.push(float_input(dtype, &[width], &values(7, width, -0.2, 0.2)));
+            raw.push(float_input(dtype, &[width], &values(8, width, -1., 0.)));
+            let step = |op: &str, inputs: &[Tensor]| {
+                let mut out = inputs[0].clone();
+                out.bytes =
+                    run_cuda(&ep, op, "", 29, inputs, &[(dtype, out.shape.clone())], &[]).remove(0);
+                out
+            };
+            let add = step("Add", &[raw[4].clone(), raw[6].clone()]);
+            let soft = step("Softplus", &[add]);
+            let coeff = step("Neg", &[step("Exp", &raw[7..])]);
+            let mut plain = raw[..6].to_vec();
+            plain[4] = step("Mul", &[soft, coeff]);
+            plain[5] = step("Sigmoid", &raw[5..6]);
+            let outputs = [
+                (dtype, vec![cfg.batch, cfg.seq, cfg.output_hidden()]),
+                (dtype, raw[3].shape.clone()),
+            ];
+            let mut attributes = attrs(&cfg);
+            let expected = run_cuda(
+                &ep,
+                "LinearAttention",
+                "",
+                29,
+                &plain,
+                &outputs,
+                &attributes,
+            );
+            let cpu = run_cpu("LinearAttention", "", 29, &plain, &outputs, &attributes);
+            attributes.extend([
+                ("standard_opset", Attribute::Int(29)),
+                ("sigmoid_beta", Attribute::Int(1)),
+                ("softplus_decay", Attribute::Int(1)),
+                ("log_coefficient", Attribute::Int(1)),
+            ]);
+            let actual = run_cuda(
+                &ep,
+                "GatedLinearAttention",
+                "pkg.nxrt._private.cuda",
+                1,
+                &raw,
+                &outputs,
+                &attributes,
+            );
+            for (i, name) in ["output", "present_state"].iter().enumerate() {
+                assert_eq!(actual[i], expected[i], "{name} {dtype:?} per_key={per_key}");
+                assert_close(
+                    name,
+                    dtype,
+                    &decode_floats(&actual[i], dtype),
+                    &decode_floats(&cpu[i], dtype),
+                    tolerance(dtype),
+                );
+            }
+        }
+    }
+}

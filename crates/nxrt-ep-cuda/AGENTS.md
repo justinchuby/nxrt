@@ -79,6 +79,13 @@ Keep portable export unfused. ORT compilation uses transient arithmetic
 artifacts on its advertised shapes. Never read fusion markers from
 attributes on a standard Reciprocal or LpNormalization.
 
+Use GatedLinearAttention v1 for Native gated delta rewrites. Preserve the
+source head rules, past-state hole and recurrent state dtype. Reuse the
+launch geometry for symbolic admission and dynamic output sizing. Reserve
+the gate chains with Selection. Keep trajectory outputs on the source path.
+Test standalone reload and ORT checkpoints separately. Compare both output
+and present state on CUDA, including the per-key decay branch.
+
 Use FixedPairRecordedAttention v1 for the configured Native recording
 profiles. Derive geometry from the ports on every claim. Keep the CUDA
 profile, resource ownership and launch handles out of the serialized call.
