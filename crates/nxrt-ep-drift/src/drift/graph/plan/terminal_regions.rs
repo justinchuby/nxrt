@@ -7,7 +7,7 @@ pub(super) struct Candidates {
         HashMap<NodeId, crate::drift::prologue_fusion::FusedResidualAddRms>,
     pub(super) fused_ngram_hashes: HashMap<NodeId, fixed::NgramIndex>,
     pub(super) scatter_pairs: HashMap<NodeId, (NodeId, NodeId)>,
-    pub(super) tensor_scatter_pairs: HashMap<NodeId, (NodeId, NodeId)>,
+    pub(super) tensor_scatter_pairs: HashMap<NodeId, fixed::TensorPair>,
     pub(super) sparse_attention_indices: HashMap<NodeId, (ValueId, usize)>,
     pub(super) flat_pairs: HashMap<NodeId, fixed::Dense>,
     pub(super) split_gates: HashMap<NodeId, math29::split::Gate>,
@@ -127,18 +127,19 @@ impl Discovery<'_> {
                     {
                         self.terminal.scatter_pairs.insert(b, (a, b));
                     }
-                    scatter_pairs::Kind::Tensor
-                        if admit!(
-                            DriftTensorScatterPair,
-                            api,
-                            self.layout.selection,
-                            self.layout.skipped_views,
+                    scatter_pairs::Kind::Tensor => {
+                        if let Some((op, region)) = fixed::TensorPair::candidate(
+                            graph,
+                            a,
                             b,
-                            [a],
-                            [out_a]
-                        ) =>
-                    {
-                        self.terminal.tensor_scatter_pairs.insert(b, (a, b));
+                            &self.layout.packed_update_casts,
+                        ) && self.layout.selection.commit(
+                            region,
+                            &mut self.layout.skipped_views,
+                            || enabled!(DriftTensorScatterPair, api),
+                        ) {
+                            self.terminal.tensor_scatter_pairs.insert(b, op);
+                        }
                     }
                     _ => {}
                 }

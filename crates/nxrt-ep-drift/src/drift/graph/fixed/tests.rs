@@ -58,6 +58,11 @@ pub(in crate::drift) fn check_replay(
 ) -> anyhow::Result<Graph> {
     use crate::fusion::Rules;
     match name {
+        "TensorScatterPair" => {
+            check_provider(&source, Rules::DriftTensorScatterFusion, name, |ops| {
+                assert!(!ops.contains(&name))
+            })?
+        }
         "DenseSwiGLU" => check_provider(&source, Rules::DriftDenseSwiGluFusion, name, |ops| {
             assert!(!ops.contains(&name))
         })?,
@@ -127,7 +132,20 @@ pub(in crate::drift) fn check_replay(
         api.ablation = policy.observed();
         let device = Device::open_device(api, 0)?;
         let before = plan::DISCOVERIES.with(|v| v.get());
-        let exe = compile(&device, &graph)?;
+        let exe = if name == "TensorScatterPair" {
+            let (exe, status, _, _) = compile_graph(
+                &|_| false,
+                &device,
+                &graph,
+                crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+                &[],
+                None,
+            )?;
+            assert_eq!(status.checked, graph.inputs().len() == 5);
+            exe
+        } else {
+            compile(&device, &graph)?
+        };
         assert_eq!(plan::DISCOVERIES.with(|v| v.get()), before);
         execute(&exe)?;
         let report = &device.api().ablation;

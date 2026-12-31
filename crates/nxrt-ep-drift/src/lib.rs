@@ -1487,6 +1487,7 @@ impl ExecutionProvider for DriftProvider {
                     passes.push(Box::new(drift::graph::FuseRouter));
                 }
                 passes.push(Box::new(drift::graph::FuseGatedRms));
+                passes.push(Box::new(drift::graph::FuseTensorPair));
                 passes.push(Box::new(drift::graph::FuseDense));
                 passes.push(Box::new(drift::graph::FuseIndex));
                 passes.push(Box::new(drift::graph::FuseNgram));
@@ -1540,7 +1541,10 @@ impl ExecutionProvider for DriftProvider {
                     opset,
                     self.name(),
                     |current, version| {
-                        registry::GraphOp::resolve_ports(graph, current, version).is_some()
+                        registry::GraphOp::resolve_converted(graph, current, version, || {
+                            self.backend.supports_whole_graph()
+                        })
+                        .is_some()
                     },
                     |_| false,
                 )
@@ -1644,7 +1648,11 @@ impl ExecutionProvider for DriftProvider {
             opset,
             self.name(),
             |node, opset| {
-                if let Some(op) = registry::GraphOp::resolve_ports(request.graph, node, opset) {
+                if let Some(op) =
+                    registry::GraphOp::resolve_converted(request.graph, node, opset, || {
+                        self.backend.supports_whole_graph()
+                    })
+                {
                     op.prepare(
                         self,
                         nxrt_ep_api::GraphKernelRequest { node, ..request },

@@ -90,7 +90,32 @@ impl<'a> GraphOp<'a> {
     // A one-node upgrade preserves every operand and result ID. Only
     // kernels that use the source graph for port metadata alone may
     // dispatch from the converted node without rewriting its siblings.
-    pub(super) fn resolve_ports(graph: &Graph, node: &Node, opset: u64) -> Option<Self> {
+    pub(super) fn resolve_converted(
+        graph: &Graph,
+        node: &Node,
+        opset: u64,
+        supports_whole_graph: impl FnOnce() -> bool,
+    ) -> Option<Self> {
+        // Standalone preparation isolates the original node by ID. Only
+        // reuse it across revisions when both describe the same writer.
+        if scatter::is_tensor_scatter(node, opset)
+            && let Some(source) = graph.try_node(node.id())
+            && source.op_type == node.op_type
+            && source.inputs() == node.inputs()
+            && source.outputs() == node.outputs()
+            && drift::graph::standalone_graph_op(graph, source)
+            && let Some(data) = source.input_values().next()
+            && let Some(shape) = graph.value(data).tensor_shape()
+            && let Some(mode) = scatter::tensor_scatter_axis_mode(source, shape.len())
+            && scatter::tensor_scatter_axis_mode(node, shape.len()) == Some(mode)
+            && supports_whole_graph()
+        {
+            return Some(Self::Standalone);
+        }
+        Self::resolve_ports(graph, node, opset)
+    }
+
+    fn resolve_ports(graph: &Graph, node: &Node, opset: u64) -> Option<Self> {
         if let Some(op) = bitwise::SignedUnary::claim(graph, node, opset) {
             return Some(Self::SignedUnary(op));
         }
