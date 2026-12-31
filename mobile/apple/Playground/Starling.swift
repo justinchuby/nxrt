@@ -2,7 +2,7 @@ import PlaygroundKit
 import AVFoundation
 import NXRT
 import NXRTHub
-import NXRTGenAI
+import NXRTWorkflow
 import SwiftUI
 
 // Keep the converter's filter history across microphone callbacks.

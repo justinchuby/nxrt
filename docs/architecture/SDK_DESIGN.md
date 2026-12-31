@@ -128,7 +128,13 @@ Prepared model (shareable immutable assets and plan)
 
 ## Binding and deployment
 
-Use the existing workflow interpreter and managed execution paths. Reuse the paired speech driver for paired speech. Implement missing reusable streaming coordination in Rust. Keep domain-specific dependencies feature gated. The optional workflow surface can initially ship in the GenAI bundle. Base graph users should not link speech or text dependencies.
+Use the existing workflow interpreter and managed execution paths. Reuse the paired speech driver for paired speech. Implement missing reusable streaming coordination in Rust. Keep domain-specific dependencies feature gated. Select the workflow distribution for inspection, tensor execution, speech and
+other managed drivers. Swift exposes `NXRTWorkflow` and Maven publishes
+`ai.nxrt:nxrt-workflow`. The GenAI distribution includes that surface and
+adds the generation C API and its bindings. Choose one native distribution
+per application. The workflow archive still includes the engine code needed
+by its drivers, including greedy text completion. Base graph users should
+not link speech or text dependencies.
 
 The [workflow C API](../../crates/nxrt-capi/src/workflow.rs) currently requires owner-thread serialization. Extend it with opaque inspected, prepared and run handles, descriptor queries, input submission, finish-input, next, cancellation and release. Keep synchronous run for one-shot uses. A bounded nonblocking pump reports readiness, would-block, end and errors distinctly. Provide wakeups without polling loops. Use an independently lifetime-safe cancellation token from any thread. Never concurrently release the owner handle. No callbacks under engine locks. Retain borrowed inputs through asynchronous completion or copy before returning. Output leases live until explicit release even after the run closes. Validate sizes, shapes and lengths before use.
 
@@ -154,3 +160,19 @@ These are design tests, not claims of shipping model support. A new architecture
 2. **First complete slice.** Run a packaged paired speech fixture through the existing Rust driver and both SDKs. Move prompts, token loops, segmentation and timing out of both apps. Compare text, stop reason and sample offsets against Rust with varying frame sizes, silence, tail flush and multiple languages. Exercise slow consumers, cancellation while full, reset and two isolated sessions. Delete replaced platform paths in the same migration.
 3. **Prove generality.** Migrate a one-shot classifier, segmentation and one audio output task. Verify equivalent typed and dynamic results, optional feature costs, offline reopening and failure recovery. Make a second compatible package selectable with zero binding or app code changes. Keep one standalone consumer per platform using only distributed artifacts.
 4. **Release gate.** Check ABI generation and symbol parity, packaged fixture conformance, owner-thread shutdown and leak tests. Measure first result, steady latency, memory, battery and thermal behavior on constrained physical devices before claiming production readiness. Keep per-frame allocation and transfer regressions visible.
+
+## Verification scope
+
+- The [catalog inventory](../../mobile/catalog/CONTRACTS.md) maps each Playground
+  scenario to its package, driver and presentation choices. The managed host
+  resolves Native CPU today. Strict unsupported placement is rejected. The
+  optional byte estimate covers declared fixed workflow inputs and outputs.
+  Dynamic shapes, model weights and allocator overhead need separate measurement.
+- The [Swift client](../../mobile/apple/consumer/Sources/Check/main.swift) and
+  [Kotlin client](../../mobile/android/consumer/src/workflowChecks/kotlin/WorkflowCheck.kt)
+  consume staged artifacts. Both exercise a new named tensor contract, typed
+  classification, transaction rollback, chunked upload and duplex execution.
+  Supply the [speech fixtures](../../mobile/README.md) for multilingual parity.
+- Simulator measurements cover functional behavior and regressions in the
+  simulator process. Battery, thermals, hardware acceleration and physical
+  device memory limits remain release qualifications.

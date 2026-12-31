@@ -38,6 +38,10 @@ android {
             dimension = "capabilities"
             externalNativeBuild { cmake { arguments += listOf("-DNXRT_TEXT=ON", "-DNXRT_HUB=ON") } }
         }
+        create("workflow") {
+            dimension = "capabilities"
+            externalNativeBuild { cmake { arguments += "-DNXRT_WORKFLOW=ON" } }
+        }
         create("genai") {
             dimension = "capabilities"
             externalNativeBuild {
@@ -45,7 +49,7 @@ android {
             }
         }
     }
-    sourceSets["genai"].java.srcDirs("src/hub/kotlin", "src/text/kotlin")
+    sourceSets["genai"].java.srcDirs("src/hub/kotlin", "src/text/kotlin", "src/workflow/kotlin")
     sourceSets["hubText"].java.srcDirs("src/hub/kotlin", "src/text/kotlin")
     externalNativeBuild {
         cmake {
@@ -54,6 +58,7 @@ android {
         }
     }
     publishing {
+        singleVariant("workflowRelease") { withSourcesJar() }
         singleVariant("genaiRelease") { withSourcesJar() }
         singleVariant("coreRelease") { withSourcesJar() }
         singleVariant("hubRelease") { withSourcesJar() }
@@ -67,6 +72,7 @@ android {
 }
 
 dependencies {
+    add("workflowApi", "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     add("genaiApi", "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
@@ -84,7 +90,7 @@ if (sdkVersion.isPresent) {
         }
     }
     afterEvaluate {
-        listOf("core", "hub", "text", "hubText", "genai").forEach { variant ->
+        listOf("core", "hub", "text", "hubText", "workflow", "genai").forEach { variant ->
             publishing.publications.create<MavenPublication>(variant) {
                 groupId = "ai.nxrt"
                 artifactId = "nxrt-" + variant.replace("hubText", "hub-text")

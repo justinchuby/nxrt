@@ -21,13 +21,14 @@ android {
     productFlavors {
         create("missingJni") { dimension = "sdk" }
         create("empty") { dimension = "sdk" }
+        create("workflow") { dimension = "sdk" }
         create("genai") { dimension = "sdk" }
         create("core") { dimension = "sdk" }
         create("hub") { dimension = "sdk" }
         create("text") { dimension = "sdk" }
         create("hubText") { dimension = "sdk" }
     }
-    listOf("core", "hub", "text", "hubText", "genai").forEach { variant ->
+    listOf("core", "hub", "text", "hubText", "workflow", "genai").forEach { variant ->
         sourceSets[variant].apply {
             java.srcDir("src/sdkChecks/kotlin")
             assets.srcDir("src/sdkChecks/assets")
@@ -35,6 +36,13 @@ android {
     }
     sourceSets["hub"].java.srcDir("src/hubChecks/kotlin")
     sourceSets["text"].java.srcDir("src/textChecks/kotlin")
+    listOf("workflow", "genai").forEach { variant ->
+        sourceSets[variant].apply {
+            manifest.srcFile("src/workflowChecks/AndroidManifest.xml")
+            java.srcDir("src/workflowChecks/kotlin")
+            assets.srcDir("src/workflowChecks/assets")
+        }
+    }
     sourceSets["genai"].apply {
         java.srcDirs("src/hubChecks/kotlin", "src/textChecks/kotlin")
         assets.srcDir("src/hub/assets")
@@ -61,6 +69,7 @@ androidComponents.onVariants(androidComponents.selector().withFlavor("sdk" to "m
 dependencies {
     val version = providers.gradleProperty("sdkVersion").get()
     add("missingJniImplementation", "ai.nxrt:nxrt-genai:$version")
+    add("workflowImplementation", "ai.nxrt:nxrt-workflow:$version")
     add("genaiImplementation", "ai.nxrt:nxrt-genai:$version")
     add("coreImplementation", "ai.nxrt:nxrt-core:$version")
     add("textImplementation", "ai.nxrt:nxrt-text:$version")

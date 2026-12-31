@@ -51,6 +51,8 @@ jobs:
             --target aarch64-apple-ios --target aarch64-apple-ios-sim
           mobile/apple/stage-swift.sh
           mobile/apple/check-swift.sh
+          mobile/apple/stage-swift.sh --workflow
+          mobile/apple/check-swift.sh --workflow
           mobile/apple/stage-swift.sh --genai
           mobile/apple/check-swift.sh --genai
           python3 - <<'PYTHON'
@@ -90,6 +92,7 @@ jobs:
           path: |
             mobile/apple/Artifacts/build-info.txt
             mobile/apple/Artifacts/release/
+            mobile/apple/Artifacts/release-workflow/
             mobile/apple/Artifacts/release-genai/
           compression-level: 0
           retention-days: 7

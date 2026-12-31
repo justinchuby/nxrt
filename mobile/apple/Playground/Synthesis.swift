@@ -1,7 +1,7 @@
 import PlaygroundKit
 import AVFoundation
 import NXRT
-import NXRTGenAI
+import NXRTWorkflow
 import NXRTHub
 import SwiftUI
 

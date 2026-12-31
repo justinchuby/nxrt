@@ -2,7 +2,7 @@ import PlaygroundKit
 import Foundation
 import NXRT
 import NXRTHub
-import NXRTGenAI
+import NXRTWorkflow
 import SwiftUI
 
 let billingTicket = "I was charged twice. Please refund my money today."

@@ -87,7 +87,15 @@ const MATRIX: &[Row] = &[
     tensor_stage("mobile/catalog/workflows/starlingFeatures/inference_metadata.json"),
     tensor_stage("mobile/catalog/workflows/starlingJoiner/inference_metadata.json"),
     tensor_stage("mobile/catalog/workflows/tiny/inference_metadata.json"),
-    tensor_stage("mobile/catalog/workflows/u2netp/inference_metadata.json"),
+    // The foreground workflow runs its RGB preprocessor and mask graph.
+    row(
+        "mobile/catalog/workflows/u2netp/inference_metadata.json",
+        2,
+        Composite,
+        None,
+        false,
+        None,
+    ),
     row(
         "tests/fixtures/onnx_genai_workflows/shared_generation_decision/inference_metadata.yaml",
         3,

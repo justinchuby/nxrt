@@ -457,6 +457,10 @@ try await GenerationModel.withModel(conversation) { decoder in
   }
 }
 print("NXRT packaged generation passed")
+#endif
+
+#if CHECK_WORKFLOW
+import NXRTWorkflow
 
 func checkInspectedTensors(_ catalog: URL) async throws {
   let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -509,8 +513,11 @@ func checkClassifier(_ native: URL) async throws {
       for _ in 0..<3 { sink.yield(input) }
       sink.finish()
     }
-    let received = try await stream.withOutputs(packets, input: "pixels", output: "scores",
-                                               inputBytes: 16, outputBytes: 16, queueItems: 1) { events in
+    let (traces, sink) = AsyncStream<StreamMetrics>.makeStream()
+    let received = try await stream.withOutputs(
+      packets, input: "pixels", output: "scores", inputBytes: 16, outputBytes: 16,
+      queueItems: 1, onMetrics: { sink.yield($0) }
+    ) { events in
       var seen = 0
       for try await result in events {
         let values = try result.floats()
@@ -520,7 +527,18 @@ func checkClassifier(_ native: URL) async throws {
       }
       return seen
     }
-    precondition(received == count)
+    sink.finish()
+    var snapshots = 0
+    for await trace in traces {
+      snapshots += 1
+      for queue in [trace.input, trace.output] {
+        precondition(queue.peakItems == 1 && queue.peakBytes == 16 && queue.accepted >= count)
+      }
+      precondition(trace.firstPublicationNs != nil)
+      precondition((trace.cancellationToOutcomeNs != nil) == (count == 1))
+      if count == 3 { precondition(trace.input.accepted == 3 && trace.output.accepted == 3) }
+    }
+    precondition(received == count && snapshots == 1)
   }
   await stream.close()
   let upload = try await Model.inspect(root).prepareUpload()

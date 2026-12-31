@@ -2,6 +2,7 @@
 import PackageDescription
 import Foundation
 
+let workflow = ProcessInfo.processInfo.environment["NXRT_CHECK_WORKFLOW"] == "1"
 let generation = ProcessInfo.processInfo.environment["NXRT_CHECK_GENAI"] == "1"
 
 let package = Package(
@@ -16,8 +17,10 @@ let package = Package(
         .product(name: "NXRTText", package: "apple"),
         .product(name: "NXRTModelSource", package: "apple"),
         .product(name: "NXRTHub", package: "apple"),
-      ] + (generation ? [.product(name: "NXRTGenAI", package: "apple")] : []),
+      ] + (workflow && !generation ? [.product(name: "NXRTWorkflow", package: "apple")] : [])
+        + (generation ? [.product(name: "NXRTGenAI", package: "apple")] : []),
       swiftSettings: [.define("CHECK_HUB"), .define("CHECK_TEXT")]
+        + (workflow ? [.define("CHECK_WORKFLOW")] : [])
         + (generation ? [.define("CHECK_GENAI")] : []))
   ]
 )

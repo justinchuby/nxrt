@@ -2,7 +2,7 @@ import PlaygroundKit
 import CoreTransferable
 import ImageIO
 import NXRT
-import NXRTGenAI
+import NXRTWorkflow
 import NXRTHub
 import PhotosUI
 import SwiftUI

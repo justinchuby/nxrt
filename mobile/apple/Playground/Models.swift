@@ -1,4 +1,5 @@
 import CryptoKit
+import NXRTWorkflow
 import NXRTGenAI
 import Foundation
 import NXRT

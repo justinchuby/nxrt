@@ -2,6 +2,7 @@
 import CryptoKit
 import NXRT
 import NXRTHub
+import NXRTWorkflow
 import NXRTGenAI
 import PlaygroundKit
 import NXRTModelSource
@@ -272,7 +273,10 @@ final class DownloadTests: XCTestCase {
       return try await synthesizer.synthesize("HelLo, world!")
     }
     XCTAssertEqual(waveform.sampleRate, 16000)
-    XCTAssertFalse(try SpeechClip(waveform.samples, rate: waveform.sampleRate).samples.isEmpty)
+    let samples = try waveform.samples.floats()
+    let peak = samples.lazy.map { abs($0) }.max() ?? 0
+    XCTAssertFalse(try SpeechClip(waveform.samples, rate: waveform.sampleRate).samples.isEmpty,
+                   "Waveform shape \(waveform.samples.shape), count \(samples.count), peak \(peak)")
   }
 
   @MainActor
