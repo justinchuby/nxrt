@@ -63,7 +63,8 @@ pub struct TokenPipelineOptions {
     pub latent_width: Option<usize>,
     /// Default for the scalar steps input. The grid derives the evaluation count.
     pub steps: usize,
-    /// Stable Audio or FLUX padded length. A default for dynamic text packages and a cap for dynamic token inputs.
+    /// Caption length. A default for dynamic text packages and a cap for dynamic token inputs.
+    /// For fixed HunyuanVideo states, specify the unpadded text row length.
     pub t5_tokens: Option<std::num::NonZeroUsize>,
     /// Default guidance scale. Dynamic SD text packages default to 1 (positive only).
     /// Dynamic FLUX with guidance embeddings defaults to 3.5 for generation and 7 for editing.
@@ -261,6 +262,9 @@ pub fn import_with_audio_limit(
         max_audio_samples.is_none() || class == "DanceDiffusionPipeline",
         "an audio sample limit requires DanceDiffusionPipeline"
     );
+    if class == "CogVideoXPipeline" {
+        return video::assemble(root, video::Captions::Prompt(None), admission, options);
+    }
     if let Some(family) = recipe::motion_family(class) {
         let xl = family == Pipeline::StableDiffusionXLPipeline;
         options
@@ -334,7 +338,35 @@ pub fn import_animatediff(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
-    assemble(root, admission, options, true, Some((motion, compute)))
+    assemble(
+        root,
+        admission,
+        options,
+        true,
+        Some(Adapter::Motion(motion, compute)),
+    )
+}
+
+enum Adapter<'a> {
+    Motion(&'a Path, VideoCompute),
+    Control(&'a Path),
+}
+
+/// Import a local SD base and a separate ControlNet checkpoint. The caller
+/// provides an RGB control image with the prompt on every request.
+pub fn import_controlnet(
+    root: &Path,
+    control: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
+    assemble(
+        root,
+        admission,
+        options,
+        true,
+        Some(Adapter::Control(control)),
+    )
 }
 
 fn sample_axis(unet: &Component, axis: usize) -> Option<usize> {
@@ -354,9 +386,39 @@ fn assemble(
     admission: Arc<dyn ExternalMappingAdmission>,
     mut o: TokenPipelineOptions,
     with_assets: bool,
-    motion: Option<(&Path, VideoCompute)>,
+    adapter: Option<Adapter<'_>>,
 ) -> Result<ModelArtifact<WeightStore>> {
     let i = inspect_diffusers(root, o.config_limits)?;
+    let (motion, control) = match adapter {
+        Some(Adapter::Motion(dir, compute)) => (Some((dir, compute)), None),
+        Some(Adapter::Control(dir)) => {
+            ensure!(
+                i.pipeline == Pipeline::StableDiffusionPipeline
+                    && !i.inpaint
+                    && matches!(o.noise, NoiseInput::Supplied)
+                    && i.components[&Role::Denoiser].class == "UNet2DConditionModel",
+                "ControlNet requires a spatial SD base with runtime noise or seed"
+            );
+            o.guidance_scale.get_or_insert(7.5);
+            (None, Some(dir))
+        }
+        None => (None, None),
+    };
+    if i.inpaint {
+        if matches!(o.noise, NoiseInput::Supplied) {
+            o.noise = NoiseInput::ImageEdit {
+                strength: if i.pipeline == Pipeline::StableDiffusionXLPipeline {
+                    0.9999
+                } else {
+                    1.
+                },
+            };
+        }
+        ensure!(
+            matches!(o.noise, NoiseInput::ImageEdit { .. }) && motion.is_none(),
+            "inpainting requires an RGB source and mask"
+        );
+    }
     let saved = root.join("unet");
     let motion = if i.components[&Role::Denoiser].class == "UNetMotionModel" {
         ensure!(
@@ -524,17 +586,41 @@ fn assemble(
         grid.edit_steps(o.steps, strength)?;
     }
 
+    let step = grid.step(shape);
+    let shared = motion.is_some() && (dynamic || i.pipeline == Pipeline::StableDiffusionXLPipeline);
     let prepare_graph = |cfg| {
-        if motion.is_some() && (dynamic || i.pipeline == Pipeline::StableDiffusionXLPipeline) {
-            shape.prepare_clip(limits, cfg, f)
+        if i.inpaint {
+            step.prepare_inpaint(limits, cfg)
         } else {
-            shape.prepare(limits, cfg, f)
+            step.prepare(limits, cfg, f, shared)
+        }
+    };
+    let prepare = |name| {
+        if i.inpaint {
+            inpaint::prepare(name)
+        } else {
+            prepare(name)
         }
     };
     let prep = Stage::policy("prepare", prepare_graph(guided)?);
     let mut initial = None;
     let mut frame_limit = None;
-    let denoiser = if let Some((dir, compute)) = motion {
+    let mut control_stages = Vec::new();
+    let mut residuals = Vec::new();
+    let denoiser = if let Some(dir) = control {
+        let graphs = i.control_graphs(dir, factor, &o, admission.clone())?;
+        residuals = graphs.residuals;
+        control_stages.extend([
+            Stage::bind(
+                "control_image_encoder",
+                graphs.image,
+                &graphs.control.weights,
+            )?,
+            Stage::policy("control_rows", graphs.rows),
+            Stage::learned("controlnet", graphs.control)?,
+        ]);
+        Stage::learned("unet", graphs.unet)?
+    } else if let Some((dir, compute)) = motion {
         let video = VideoUnet {
             compute,
             batch: if guided { 2 } else { 1 },
@@ -611,10 +697,17 @@ fn assemble(
         "default image dimensions exceed checker side limit"
     );
     let (checker, checker_limit) = if checked {
-        let (graph, limit) = i.checker((!dynamic).then_some(image), &o, admission.clone())?;
-        (Some(Stage::learned("checker", graph)?), limit)
+        let c = i.checker((!dynamic).then_some(image), &o, admission.clone())?;
+        (
+            vec![
+                Stage::policy("checker_crop", c.crop),
+                Stage::bind("checker_decision", c.decision, &c.vision.weights)?,
+                Stage::learned("checker", c.vision)?,
+            ],
+            c.batch_limit,
+        )
     } else {
-        (None, usize::MAX)
+        (vec![], usize::MAX)
     };
     let batch = if let Some(layout) = layout {
         let seq = usize::try_from(
@@ -675,7 +768,7 @@ fn assemble(
         prep,
         denoiser,
         vae,
-        Stage::policy("solver", shape.solver(limits, f)?),
+        Stage::policy("solver", step.solver(limits, f)?),
         transform(
             "normalize",
             limits,
@@ -696,6 +789,7 @@ fn assemble(
         ));
     }
     stages.extend(checker);
+    stages.extend(control_stages);
     // Only the request front end and latent initialization depend on the mode.
     // Build the learned stages and sampling loop once, even for edit packages.
     let requests = if let Some(profile) = profile {
@@ -706,14 +800,20 @@ fn assemble(
             text_default,
             &mut stages,
         )?;
-        noise::spatial_requests(
-            wf,
-            &o,
-            latent,
-            profile,
-            || i.sampling_grid(o.steps),
-            &mut stages,
-        )?
+        if control.is_some() {
+            control::request(wf, limits, latent, profile, &mut stages)?
+        } else if i.inpaint {
+            inpaint::request(wf, limits, latent, profile, &mut stages)?
+        } else {
+            noise::spatial_requests(
+                wf,
+                &o,
+                latent,
+                profile,
+                || i.sampling_grid(o.steps),
+                &mut stages,
+            )?
+        }
     } else {
         let (wf, noise) = noise::latents(o.noise, limits, latent)?;
         let wf = flow_text_inputs(wf, &o, dynamic, text_default, &mut stages)?;
@@ -761,6 +861,11 @@ fn assemble(
         },
         &mut stages,
     )?;
+    let (conditioned, prediction) = if control.is_some() {
+        control::prediction(conditioned, prediction, residuals)?
+    } else {
+        (conditioned, vec![prediction])
+    };
     let conditioned = conditioned.build()?;
     let wf = WorkflowBuilder::new().state("state", cell.clone());
     let history = grid.uses_history();
@@ -802,7 +907,12 @@ fn assemble(
         };
         guided_prediction(prepare("prepare"), prediction, single, "guidance_scale", [])
     } else {
-        (vec![prepare("prepare"), prediction], "prediction")
+        (
+            std::iter::once(prepare("prepare"))
+                .chain(prediction)
+                .collect(),
+            "prediction",
+        )
     };
     let (base, estimate) = if history {
         stages.push(Stage::policy("history", shape.linear_multistep(limits)?));
@@ -845,7 +955,16 @@ fn assemble(
         requests.generation = requests.generation.map(|wf| wf.step(step.clone()));
         requests = requests.step_primary_and_latent(step);
     }
-    if edit.is_some() {
+    if i.inpaint {
+        requests.primary = inpaint::initialize(
+            requests.primary,
+            &mut stages,
+            limits,
+            latent,
+            factor,
+            encoder.context("missing inpaint encoder")?,
+        )?;
+    } else if edit.is_some() {
         requests = edit_initialization(
             requests,
             &mut stages,
@@ -874,7 +993,7 @@ fn assemble(
             "initial_noise"
         }));
         requests.generation = requests.generation.map(|wf| wf.step(pack("initial_noise")));
-    } else {
+    } else if !i.inpaint {
         stages.push(Stage::policy(
             "initialize",
             nxrt_mobius::models::diffusion::policy::schedule::initialize(limits, latent, false)?,
@@ -939,8 +1058,18 @@ fn assemble(
         flags.shape[0] = output_rows;
         workflow = workflow.output("flagged", WorkflowOutputRole::Tensor, flags);
         decode.push(invoke(
-            "checker",
+            "checker_crop",
             [("rgb", "rgb")],
+            [("pixels", "checker_pixels")],
+        ));
+        decode.push(invoke(
+            "checker",
+            [("pixels", "checker_pixels")],
+            [("pooled", "checker_pooled")],
+        ));
+        decode.push(invoke(
+            "checker_decision",
+            [("rgb", "rgb"), ("pooled", "checker_pooled")],
             [("checked", "checked"), ("flagged", "decisions")],
         ));
         decode.push(emit("flagged", "decisions"));
@@ -999,6 +1128,33 @@ impl EditEncoder {
             })
             .transpose()
     }
+
+    fn register(
+        self,
+        stages: &mut Vec<Stage>,
+        limits: GraphLimits,
+        latent: [usize; 4],
+    ) -> Result<()> {
+        let Self {
+            stage: encoder,
+            image,
+            scale,
+            shift,
+        } = self;
+        stages.extend([
+            transform("scale_rgb", limits, &image, 2., -1., false)?,
+            encoder,
+            transform(
+                "scale_source",
+                limits,
+                &latent,
+                scale,
+                -shift * scale,
+                false,
+            )?,
+        ]);
+        Ok(())
+    }
 }
 
 fn edit_initialization(
@@ -1019,25 +1175,8 @@ fn edit_initialization(
             schedule::initialize(limits, latent, true)?
         },
     ));
-    if let Some(EditEncoder {
-        stage: encoder,
-        image,
-        scale,
-        shift,
-    }) = encoder
-    {
-        stages.extend([
-            transform("scale_rgb", limits, &image, 2., -1., false)?,
-            encoder,
-            transform(
-                "scale_source",
-                limits,
-                &latent,
-                scale,
-                -shift * scale,
-                false,
-            )?,
-        ]);
+    if let Some(encoder) = encoder {
+        encoder.register(stages, limits, latent)?;
         requests.primary = requests
             .primary
             .step(invoke(
@@ -1198,6 +1337,117 @@ fn image_programs(
 }
 
 const MAX_TEXT_TOKENS: usize = 1_048_576;
+
+struct CaptionTower {
+    tokenizer: tokenizer::PromptTokenizer,
+    len: usize,
+    default: usize,
+    stage: Stage,
+    output: String,
+}
+
+enum CaptionLength {
+    Fixed(usize),
+    Dynamic { default: usize },
+}
+
+struct CaptionSource {
+    encoder: (std::path::PathBuf, String),
+    tokenizer: (std::path::PathBuf, String),
+    input: &'static str,
+    asset: &'static str,
+    length: CaptionLength,
+    mode: tokenizer::TokenizerMode,
+}
+impl CaptionSource {
+    fn load(
+        self,
+        o: &TokenPipelineOptions,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        joint: usize,
+    ) -> Result<CaptionTower> {
+        let Self {
+            encoder,
+            tokenizer,
+            input,
+            asset,
+            length,
+            mode,
+        } = self;
+        let cfg = o.config_limits;
+        let (dir, class) = encoder;
+        let encoder = Component::read(dir.clone(), Role::TextEncoder, class, cfg)?;
+        ensure!(
+            encoder.dimension("d_model")? == joint as u64,
+            "T5 width mismatch"
+        );
+        let (tok, class) = tokenizer;
+        let tokenizer = Component::read(tok.clone(), Role::Tokenizer, class, cfg)?;
+        let capacity = |limit| {
+            t5_capacity(&encoder.config, Some(&tokenizer.config), limit)
+                .map(std::num::NonZeroUsize::get)
+        };
+        let (len, default) = match length {
+            CaptionLength::Fixed(n) => {
+                ensure!(capacity(n)? == n, "T5 context shorter than requested");
+                (n, n)
+            }
+            CaptionLength::Dynamic { default } => {
+                let len = capacity(512)?;
+                (
+                    len,
+                    o.t5_tokens
+                        .map_or(default.min(len), std::num::NonZeroUsize::get),
+                )
+            }
+        };
+        ensure!(
+            (2..=len).contains(&default),
+            "requested T5 length {default} outside 2..={len}"
+        );
+        let vocab = usize::try_from(encoder.dimension("vocab_size")?)?;
+        let bytes = tokenizer::tokenizer_bytes(
+            &tok,
+            &tokenizer.config,
+            cfg,
+            encoder.dimension("vocab_size")?,
+            len,
+            mode,
+        )?;
+        let t5 = onnx_transformers_importer::import_t5_encoder_batch(
+            &dir,
+            admission,
+            ImportOptions {
+                graph_limits: o.graph_limits,
+                context_limit: std::num::NonZeroUsize::new(len),
+            },
+            None,
+        )?;
+        ensure!(
+            t5.encoder.max_sequence_length == len,
+            "T5 context shorter than requested"
+        );
+
+        Ok(CaptionTower {
+            tokenizer: tokenizer::PromptTokenizer {
+                file: asset,
+                input,
+                component: "t5",
+                unigram: true,
+                vocab,
+                bytes,
+            },
+            len,
+            default,
+            output: t5.encoder.output_name,
+            stage: Stage {
+                name: "t5",
+                graph: t5.encoder.graph,
+                weights: t5.encoder_weights,
+            },
+        })
+    }
+}
 
 fn t5_capacity(
     encoder: &serde_json::Value,
@@ -1622,6 +1872,10 @@ fn image_expansion(
         "expected 1 to 16 VAE resolutions"
     );
     let expansion = 1usize << (levels - 1);
+    check_pixels([images, h, w], expansion, max_pixels)?;
+    Ok(expansion)
+}
+fn check_pixels([images, h, w]: [usize; 3], expansion: usize, max_pixels: usize) -> Result<()> {
     let pixels = [images, h, w, expansion, expansion]
         .into_iter()
         .try_fold(1usize, usize::checked_mul)
@@ -1630,12 +1884,15 @@ fn image_expansion(
         pixels > 0 && pixels <= max_pixels && pixels <= isize::MAX as usize / 12,
         "requested {pixels} output pixels exceeds the image budget or has invalid geometry"
     );
-    Ok(expansion)
+    Ok(())
 }
 
+mod control;
 mod image_flow;
+mod inpaint;
 pub use image_flow::{import_conditioned_image_flow, import_conditioned_patch};
 pub(super) mod pixel;
+pub(super) mod video;
 fn select_output_frames(
     request: WorkflowBuilder,
     stages: &mut Vec<Stage>,
@@ -1819,7 +2076,7 @@ fn first_order_loop(
     positive: Option<WorkflowStep>,
 ) -> Result<WorkflowStep> {
     let (mut body, estimate) = if let Some(scale) = scale {
-        guided_prediction(prepare("prepare"), prediction, positive, scale, [])
+        guided_prediction(prepare("prepare"), [prediction], positive, scale, [])
     } else {
         (vec![prepare("prepare"), prediction], "prediction")
     };
@@ -1834,7 +2091,7 @@ fn first_order_loop(
 
 fn guided_prediction(
     prepare: WorkflowStep,
-    prediction: WorkflowStep,
+    prediction: impl IntoIterator<Item = WorkflowStep>,
     positive: Option<WorkflowStep>,
     scale: &str,
     exports: impl IntoIterator<Item = (&'static str, &'static str, &'static str)>,
@@ -1844,17 +2101,19 @@ fn guided_prediction(
         [("prediction", "prediction"), ("guidance_scale", scale)],
         [("estimate", "guided")],
     );
+    let mut guided = vec![prepare];
+    guided.extend(prediction);
     let Some(single) = positive else {
-        return (vec![prepare, prediction, combine], "guided");
+        guided.push(combine);
+        return (guided, "guided");
     };
+    let plain = std::iter::once(single)
+        .chain(guided[1..].iter().cloned())
+        .collect();
+    guided.push(combine);
     let results = std::iter::once(("selected_estimate", "guided", "prediction")).chain(exports);
     (
-        vec![choose(
-            "cfg_enabled",
-            vec![prepare, prediction.clone(), combine],
-            vec![single, prediction],
-            results,
-        )],
+        vec![choose("cfg_enabled", guided, plain, results)],
         "selected_estimate",
     )
 }
@@ -1917,7 +2176,14 @@ impl ComponentGraph {
     /// Package a standalone transformer invocation. The caller supplies the
     /// graph inputs by name and owns the scheduler and any surrounding codecs.
     pub fn into_transformer(self) -> Result<ModelArtifact<WeightStore>> {
-        let stage = Stage::learned("transformer", self)?;
+        self.standalone("transformer")
+    }
+    /// Package one decoder invocation under the standard VAE component name.
+    pub fn into_video_decoder(self) -> Result<ModelArtifact<WeightStore>> {
+        self.standalone("vae")
+    }
+    fn standalone(self, name: &'static str) -> Result<ModelArtifact<WeightStore>> {
+        let stage = Stage::learned(name, self)?;
         let ports = stage.ports()?;
         let (mut wf, model) = register_stages(WorkflowBuilder::new(), stage, [])?;
         let mut inputs = BTreeMap::new();
@@ -1931,7 +2197,7 @@ impl ComponentGraph {
             .map(|k| (k.clone(), format!("prediction_{k}")))
             .collect();
         wf = wf.step(WorkflowStep::Invoke {
-            component: "transformer".into(),
+            component: name.into(),
             inputs,
             outputs,
             state_groups: Default::default(),

@@ -31,6 +31,8 @@ pub(super) struct EditDefaults {
 pub(super) fn edit_defaults(class: &str) -> Option<EditDefaults> {
     let (base, strength, guidance) = match class {
         "AnimateDiffVideoToVideoPipeline" => ("AnimateDiffPipeline", 0.8, None),
+        "StableDiffusionInpaintPipeline" => ("StableDiffusionPipeline", 1., Some(7.5)),
+        "StableDiffusionXLInpaintPipeline" => ("StableDiffusionXLPipeline", 0.9999, Some(7.5)),
         "StableDiffusionImg2ImgPipeline" => ("StableDiffusionPipeline", 0.8, Some(7.5)),
         "StableDiffusionXLImg2ImgPipeline" => ("StableDiffusionXLPipeline", 0.3, Some(5.)),
         "StableDiffusion3Img2ImgPipeline" => ("StableDiffusion3Pipeline", 0.6, Some(7.)),
@@ -222,8 +224,19 @@ impl Index {
             requirements.push("apply the declared image watermark before emission".into());
         }
         let latent_channels = components[&Autoencoder].dimension("latent_channels")?;
+        let inpaint = matches!(
+            self.class.as_str(),
+            "StableDiffusionInpaintPipeline" | "StableDiffusionXLInpaintPipeline"
+        );
         let expected = latent_channels
-            .checked_mul(if flux { 4 } else { 1 })
+            .checked_mul(if flux {
+                4
+            } else if inpaint {
+                2
+            } else {
+                1
+            })
+            .and_then(|c| c.checked_add(u64::from(inpaint)))
             .context("packed latent channels overflow; check vae/config.json")?;
         let denoiser = &components[&Denoiser];
         let input = denoiser.dimension("in_channels")?;
@@ -232,6 +245,12 @@ impl Index {
             "{}: in_channels {input}, expected {expected} from VAE packing; check latent_channels",
             denoiser.config_path.display()
         );
+        if inpaint {
+            ensure!(
+                denoiser.dimension("out_channels")? == latent_channels,
+                "inpainting UNet output must match VAE latent channels"
+            );
+        }
         let clip = components[&TextEncoder].dimension("hidden_size")?;
         let conditioning_width = match pipeline {
             StableDiffusionPipeline => clip,
@@ -265,6 +284,7 @@ impl Index {
             force_zeros_for_empty_prompt: self.force_zeros_for_empty_prompt,
             add_watermarker: self.add_watermarker,
             components,
+            inpaint,
             latent_channels,
             conditioning_width,
             requirements,

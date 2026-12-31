@@ -775,6 +775,10 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
         index["text_encoder"] = json!(["transformers", "T5EncoderModel"]);
         index["tokenizer"] = json!(["transformers", "T5Tokenizer"]);
         write(root, "model_index.json", index);
+        let cfg = "tokenizer/tokenizer_config.json";
+        let mut tokenizer: Value = read_json(&root.join(cfg), Limits::default())?;
+        tokenizer["model_max_length"] = json!(96);
+        write(root, cfg, tokenizer);
         let raw = |tokens| -> Result<Engine> {
             let mut o = media_options(NoiseInput::Supplied, 1, 2);
             o.max_output_pixels = frames * 64;
@@ -840,8 +844,13 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
             assert_eq!(calls["transformer"], 2);
             Ok(out.aggregate("image").unwrap().to_vec_f32()?)
         };
-        let mut padded = raw(7)?;
+        let mut padded = raw(96)?;
         let a = generate(&mut padded, " AB ", false, None)?;
+        // Cross the first 32-token boundary and then reuse the short shape.
+        let long = "ab".repeat(20);
+        let full = generate(&mut padded, &long, false, None)?;
+        assert_eq!(full, generate(&mut padded, &long, false, Some(64))?);
+        assert_eq!(a, generate(&mut padded, "ab", false, Some(32))?);
         let b = generate(&mut raw(3)?, "ab", false, None)?;
         assert_eq!(b, generate(&mut padded, "ab", false, Some(3))?);
         for n in [1, 513] {

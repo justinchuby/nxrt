@@ -43,6 +43,8 @@ pub struct Inventory {
     pub pipeline: Pipeline,
     pub diffusers_version: Option<String>,
     pub components: BTreeMap<Role, Component>,
+    /// The UNet consumes the noisy latent, binary mask and masked source latent.
+    pub inpaint: bool,
     pub latent_channels: u64,
     pub conditioning_width: u64,
     pub force_zeros_for_empty_prompt: Option<bool>,
@@ -145,14 +147,18 @@ pub use unet::{
 mod spatial;
 pub use spatial::ComponentGraph;
 mod vae;
+mod video_decoder;
 pub use vae::DecoderGraph;
+pub use video_decoder::{
+    import_cogvideo_decoder, import_hunyuan_video_decoder, import_wan_decoder,
+};
 
 mod tokenizer;
 mod workflow;
 pub use nxrt_mobius::state::PhiloxSeed;
 pub use workflow::{
     NoiseInput, TokenPipelineOptions, import_animatediff, import_conditioned_image_flow,
-    import_conditioned_patch, import_conditioned_stable_audio, import_diffusers,
+    import_conditioned_patch, import_conditioned_stable_audio, import_controlnet, import_diffusers,
     import_oobleck_decoder, import_token_pipeline, import_with_audio_limit,
 };
 mod flow;
@@ -238,3 +244,4 @@ pub use flow::omnigen::{OmniReference, import_omnigen};
 pub use flow::prior::{PriorOptions, import_prior};
 pub use flow::prx::import_prx;
 pub use video::VideoDenoiser;
+pub use workflow::video::{import_conditioned_video, import_text_video};

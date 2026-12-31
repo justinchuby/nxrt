@@ -45,14 +45,19 @@ pub enum ClipLayout {
     SharedStep,
 }
 
-pub struct ConditionalUnet {
-    pub output_channels: usize,
-    pub clips: Option<ClipLayout>,
+/// The shared contracting path of a denoiser and its control network.
+pub struct UnetEncoder {
     pub channels: usize,
     pub input: SpatialProjection,
     pub time: TimeEmbedding,
     pub down: Vec<ResolutionStage>,
     pub middle: Vec<ConditionedLayer>,
+}
+
+pub struct ConditionalUnet {
+    pub output_channels: usize,
+    pub clips: Option<ClipLayout>,
+    pub encoder: UnetEncoder,
     pub up: Vec<ResolutionStage>,
     pub norm: GroupNorm,
     pub output: SpatialProjection,
@@ -119,19 +124,25 @@ impl Condition<'_> {
 
 impl ConditionalUnet {
     fn validate(&self) -> Result<()> {
-        if self.channels == 0
-            || self.down.is_empty()
-            || self.middle.is_empty()
-            || self.down.len() != self.up.len()
+        if self.encoder.channels == 0
+            || self.encoder.down.is_empty()
+            || self.encoder.middle.is_empty()
+            || self.encoder.down.len() != self.up.len()
         {
             return Err(invalid(
                 "provide a nonempty UNet with matching down and up resolutions",
             ));
         }
-        for (i, (down, up)) in self.down.iter().zip(self.up.iter().rev()).enumerate() {
+        for (i, (down, up)) in self
+            .encoder
+            .down
+            .iter()
+            .zip(self.up.iter().rev())
+            .enumerate()
+        {
             if down.layers.is_empty()
                 || up.layers.len() != down.layers.len() + 1
-                || down.transition.is_some() != (i + 1 < self.down.len())
+                || down.transition.is_some() != (i + 1 < self.encoder.down.len())
                 || up.transition.is_some() != (i > 0)
             {
                 return Err(invalid(format!(
@@ -165,6 +176,20 @@ impl ConditionalUnet {
         contexts: &[EncoderContext<'_>],
         extra: Option<&Value>,
     ) -> Result<Value> {
+        self.forward_conditioned(op, ctx, sample, timestep, contexts, extra, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_conditioned(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ctx: &SpatialContext<'_>,
+        sample: &Value,
+        timestep: Value,
+        contexts: &[EncoderContext<'_>],
+        extra: Option<&Value>,
+        residuals: Option<&[Value]>,
+    ) -> Result<Value> {
         self.validate()?;
         let (clips, timestep) = match &self.clips {
             Some(ClipLayout::SharedStep) => {
@@ -181,7 +206,7 @@ impl ConditionalUnet {
             Some(ClipLayout::Fixed([b, f])) => (Some(MotionAxes::Fixed(*b, *f)), timestep),
             None => (None, timestep),
         };
-        let mut embedding = self.time.forward(op, timestep)?;
+        let mut embedding = self.encoder.time.forward(op, timestep)?;
         if let Some(extra) = extra {
             embedding = op.add(&embedding, extra)?;
         }
@@ -192,7 +217,7 @@ impl ConditionalUnet {
             && b > 1
             && f > 1
         {
-            let d = self.time.output.output_width() as i64;
+            let d = self.encoder.time.output.output_width() as i64;
             time = op.reshape_to(&time, &[b, 1, d])?;
             time = op.onnx(
                 "Expand",
@@ -207,33 +232,17 @@ impl ConditionalUnet {
             time,
             contexts,
         };
-        let mut h = ctx.conv(op, &self.input, sample, self.channels, 3)?;
-        let mut skips = vec![h.clone()];
-        for stage in &self.down {
-            for layer in &stage.layers {
-                h = cond.apply(op, layer, h)?;
-                skips.push(h.clone());
+        let (mut skips, mut h) = self.encoder.encode(op, &cond, sample, None)?;
+        if let Some(residuals) = residuals {
+            if residuals.len() != skips.len() + 1 {
+                return Err(invalid(
+                    "supply one residual per UNet skip and one for the middle block",
+                ));
             }
-            if let Some(conv) = &stage.transition {
-                if conv.stride != 2
-                    || conv.padding != 1
-                    || conv.groups != 1
-                    || !ctx
-                        .tensors
-                        .get(&conv.weight)
-                        .is_some_and(|w| w.logical_shape.get(2..) == Some(&[3, 3]))
-                {
-                    return Err(invalid(format!(
-                        "{} requires a stride-two padded 3x3 downsampler",
-                        conv.weight
-                    )));
-                }
-                h = conv.forward_typed(op, ctx.tensors, &h.0, h.1, ctx.dtype)?;
-                skips.push(h.clone());
+            // The original down path must complete before adding control.
+            for ((value, _), delta) in skips.iter_mut().chain([&mut h]).zip(residuals) {
+                *value = op.add(value, delta)?;
             }
-        }
-        for layer in &self.middle {
-            h = cond.apply(op, layer, h)?;
         }
         for stage in &self.up {
             for layer in &stage.layers {
@@ -266,5 +275,115 @@ impl ConditionalUnet {
             ));
         }
         Ok(prediction)
+    }
+}
+
+impl UnetEncoder {
+    fn encode(
+        &self,
+        op: &mut OpBuilder<'_>,
+        cond: &Condition<'_>,
+        sample: &Value,
+        condition: Option<&Value>,
+    ) -> Result<(Vec<Map>, Map)> {
+        let ctx = cond.ctx;
+        let mut h = ctx.conv(op, &self.input, sample, self.channels, 3)?;
+        if let Some(condition) = condition {
+            h.0 = op.add(&h.0, condition)?;
+        }
+        let mut skips = vec![h.clone()];
+        for stage in &self.down {
+            for layer in &stage.layers {
+                h = cond.apply(op, layer, h)?;
+                skips.push(h.clone());
+            }
+            if let Some(conv) = &stage.transition {
+                if conv.stride != 2
+                    || conv.padding != 1
+                    || conv.groups != 1
+                    || !ctx
+                        .tensors
+                        .get(&conv.weight)
+                        .is_some_and(|w| w.logical_shape.get(2..) == Some(&[3, 3]))
+                {
+                    return Err(invalid(format!(
+                        "{} requires a stride-two padded 3x3 downsampler",
+                        conv.weight
+                    )));
+                }
+                h = conv.forward_typed(op, ctx.tensors, &h.0, h.1, ctx.dtype)?;
+                skips.push(h.clone());
+            }
+        }
+        for layer in &self.middle {
+            h = cond.apply(op, layer, h)?;
+        }
+        Ok((skips, h))
+    }
+}
+
+/// Project the input image once and reuse its features across all timesteps.
+pub struct ControlEmbedding {
+    pub layers: Vec<SpatialProjection>,
+    pub output: SpatialProjection,
+}
+
+impl ControlEmbedding {
+    pub fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ctx: &SpatialContext<'_>,
+        image: &Value,
+    ) -> Result<Value> {
+        let mut h = (image.clone(), 3);
+        for layer in &self.layers {
+            h = layer.forward_typed(op, ctx.tensors, &h.0, h.1, ctx.dtype)?;
+            h.0 = Activation::Silu.forward(op, h.0)?;
+        }
+        Ok(ctx.conv(op, &self.output, &h.0, h.1, 3)?.0)
+    }
+}
+
+pub struct ControlNet {
+    pub encoder: UnetEncoder,
+    pub projections: Vec<SpatialProjection>,
+}
+
+impl ControlNet {
+    /// Outputs follow the encoder's skip order, then the middle block.
+    pub fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ctx: &SpatialContext<'_>,
+        sample: &Value,
+        timestep: Value,
+        text: &Value,
+        condition: &Value,
+    ) -> Result<Vec<Value>> {
+        let time = self.encoder.time.forward(op, timestep)?;
+        let cond = Condition {
+            clips: None,
+            ctx,
+            time: Activation::Silu.forward(op, time)?,
+            contexts: &[EncoderContext::from(text)],
+        };
+        let (skips, mid) = self.encoder.encode(op, &cond, sample, Some(condition))?;
+        if skips.len() + 1 != self.projections.len() {
+            return Err(invalid(
+                "provide a projection for each skip and the middle block",
+            ));
+        }
+        skips
+            .into_iter()
+            .chain([mid])
+            .zip(&self.projections)
+            .map(|((value, width), projection)| {
+                let (delta, channels) = ctx.conv(op, projection, &value, width, 1)?;
+                if channels != width {
+                    return Err(invalid("control projection must preserve skip channels"));
+                }
+                Ok(delta)
+            })
+            .collect()
     }
 }

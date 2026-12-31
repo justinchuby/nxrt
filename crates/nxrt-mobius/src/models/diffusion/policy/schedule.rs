@@ -309,7 +309,88 @@ pub enum EditStrength {
     Request { default: f64 },
 }
 
+/// Coefficients fixed by the grid for every row, including edit subranges.
+#[derive(Clone, Copy)]
+pub struct Step {
+    shape: LatentShape,
+    unit_input: bool,
+    unit_state: bool,
+}
+
+impl Step {
+    /// Prepare either one timestep per sample or one shared across guidance branches.
+    pub fn prepare(
+        self,
+        limits: Limits,
+        guided: bool,
+        dtype: DataType,
+        shared: bool,
+    ) -> Result<Graph> {
+        if self.unit_input {
+            self.shape
+                .prepare_unscaled(limits, guided, dtype, shared, 1.)
+        } else {
+            self.shape.prepare_rows(limits, guided, dtype, shared)
+        }
+    }
+
+    /// Condition a spatial denoiser without widening the solver state.
+    /// Only the noisy channels receive the schedule's input scaling.
+    pub fn prepare_inpaint(self, limits: Limits, guided: bool) -> Result<Graph> {
+        let LatentShape::Spatial { channels, .. } = self.shape else {
+            return Err(invalid("inpainting requires spatial samples"));
+        };
+        let mut g = GraphBuilder::new(limits);
+        let mut dims = self.shape.dims(&mut g, guided)?;
+        let state = g.input("state", F, dims.clone())?;
+        let masked = g.input("masked", F, dims.clone())?;
+        dims[1] = 1.into();
+        let mask = g.input("mask", F, dims)?;
+        channels
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| invalid("inpainting width overflow"))?;
+        let row = schedule_row(&mut g, 4)?;
+        let mut op = g.ops();
+        let time = column(&mut op, &row, 0)?;
+        let sample = if self.unit_input {
+            state.clone()
+        } else {
+            let scale = column(&mut op, &row, 1)?;
+            op.mul(&state, &scale)?
+        };
+        let x = op.onnx(
+            "Concat",
+            &[(&sample).into(), (&mask).into(), (&masked).into()],
+            &[("axis", Attribute::Int(1))],
+        )?;
+        prepare_batch(&mut g, &state, x, time, guided, false)?;
+        g.finish()
+    }
+
+    /// Apply the first-order update using the grid's state gain.
+    pub fn solver(self, limits: Limits, dtype: DataType) -> Result<Graph> {
+        self.shape.solver_rows(limits, dtype, self.unit_state)
+    }
+}
+
 impl Grid {
+    /// Specialize only exact unit columns. All other gains stay request-dependent.
+    pub fn step(&self, shape: LatentShape) -> Step {
+        let (unit_input, unit_state) = match self {
+            Self::Flow { .. } | Self::FlowLinspace { .. } => (true, true),
+            Self::Discrete { solver, .. } => match solver {
+                Solver::Euler { prediction } => (false, *prediction == Prediction::Epsilon),
+                Solver::Ddim { .. } | Solver::Pndm { .. } => (true, false),
+            },
+        };
+        Step {
+            shape,
+            unit_input,
+            unit_state,
+        }
+    }
+
     /// Flow matching truncates the skipped prefix. Discrete schedules truncate
     /// the retained suffix. Keep the subtraction order at floating-point ties.
     pub fn edit_steps(&self, steps: usize, strength: f64) -> Result<usize> {
@@ -604,8 +685,24 @@ impl Grid {
                 let euler = matches!(solver, Solver::Euler { .. });
                 let trailing = spacing == Spacing::Trailing;
                 let n = alpha.len() as i64;
-                if offset >= alpha.len() || alpha.iter().any(|&x| !(0.0 < x && x <= 1.0)) {
-                    return Err(invalid("invalid training grid"));
+                // Velocity DDIM rotates the signal/noise pair without dividing by
+                // the signal. Only that solver admits a pure-noise endpoint.
+                let velocity = matches!(
+                    solver,
+                    Solver::Ddim {
+                        prediction: Prediction::Velocity,
+                        ..
+                    }
+                );
+                if offset >= alpha.len()
+                    || alpha.iter().enumerate().any(|(i, &x)| {
+                        !(0.0 < x && x <= 1.0
+                            || velocity && i > 0 && i + 1 == alpha.len() && x == 0.)
+                    })
+                {
+                    return Err(invalid(
+                        "check training grid offset and cumulative alphas in (0, 1]; only velocity DDIM permits a final zero after a positive signal",
+                    ));
                 }
                 // Trailing Euler follows adjacent points, so it needs no integer
                 // training stride. DDIM uses that stride even on uneven grids.

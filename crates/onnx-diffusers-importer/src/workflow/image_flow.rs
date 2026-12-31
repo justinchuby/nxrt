@@ -226,6 +226,7 @@ pub(super) fn assemble(
                 .context("position bank extent overflow")?,
         )
     };
+    let step = grid.step(shape);
     let mut stages = Vec::new();
     let mut wf = WorkflowBuilder::new();
     if let Some(scale) = o.guidance_scale {
@@ -276,8 +277,8 @@ pub(super) fn assemble(
         &mut stages,
     )?;
     stages.extend([
-        Stage::policy("prepare", shape.prepare(limits, guided, f)?),
-        Stage::policy("solver", shape.solver(limits, f)?),
+        Stage::policy("prepare", step.prepare(limits, guided, f, false)?),
+        Stage::policy("solver", step.solver(limits, f)?),
     ]);
     let mut requests = requests.map_primary_and_latent(|request| {
         scheduled(
@@ -476,7 +477,7 @@ pub(super) fn assemble(
     let positive = if guided && (dit || assets.is_some()) {
         stages.push(Stage::policy(
             "prepare_positive",
-            shape.prepare(limits, false, f)?,
+            step.prepare(limits, false, f, false)?,
         ));
         Some(prepare("prepare_positive"))
     } else {

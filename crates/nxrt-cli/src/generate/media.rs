@@ -21,6 +21,15 @@ pub(crate) struct MediaArgs {
     /// One shared class ID or a comma-separated ID per image.
     #[arg(long, requires="output", value_delimiter=',', value_parser=clap::value_parser!(i64).range(0..))]
     class_label: Vec<i64>,
+    /// RGB control map, such as Canny edges or depth. Repeat for a batch.
+    #[arg(long, requires = "output", value_name = "PATH")]
+    control_image: Vec<PathBuf>,
+    /// Strength of the control residuals. Defaults to the package setting.
+    #[arg(long, requires = "control_image")]
+    control_scale: Option<f32>,
+    /// Grayscale inpainting mask. White selects pixels for repainting.
+    #[arg(long, requires = "source_image", value_name = "PATH")]
+    mask_image: Vec<PathBuf>,
     /// RGB edit input. Repeat for a batch of equal-sized images.
     #[arg(long, requires = "output", value_name = "PATH")]
     source_image: Vec<PathBuf>,
@@ -112,7 +121,7 @@ fn control<'a>(
     Ok(found)
 }
 
-fn source_pixels(paths: &[PathBuf]) -> Result<Value> {
+fn source_pixels(paths: &[PathBuf], grayscale: bool) -> Result<Value> {
     use nxrt_preprocess::image::{
         ImagePreprocessor, ImageTensorData, MAX_IMAGE_COUNT, encoded_image_dimensions,
     };
@@ -142,7 +151,7 @@ fn source_pixels(paths: &[PathBuf]) -> Result<Value> {
         encoded.push(bytes);
     }
     let (width, height) = size.context("missing source image")?;
-    let shape = [paths.len() as i64, 3, i64::from(height), i64::from(width)];
+    let mut shape = [paths.len() as i64, 3, i64::from(height), i64::from(width)];
     let bundle = ImagePreprocessor::from_input(&shape)?.preprocess_encoded(encoded)?;
     let pixels = bundle
         .tensors
@@ -150,9 +159,27 @@ fn source_pixels(paths: &[PathBuf]) -> Result<Value> {
         .find(|t| t.content == "pixels")
         .context("missing RGB pixels")?;
     ensure!(pixels.shape == shape, "unexpected source image shape");
-    let ImageTensorData::Fp32(data) = pixels.data else {
+    let ImageTensorData::Fp32(mut data) = pixels.data else {
         anyhow::bail!("expected float32 RGB pixels")
     };
+    if grayscale {
+        // Compact the grayscale planes in place, before handing the batch to Engine.
+        let area = data.len() / paths.len() / 3;
+        for b in 0..paths.len() {
+            let start = 3 * b * area;
+            for i in 0..area {
+                let pixel = start + i;
+                let r = data[pixel];
+                ensure!(
+                    r == data[pixel + area] && r == data[pixel + 2 * area],
+                    "--mask-image requires a grayscale mask"
+                );
+                data[b * area + i] = r;
+            }
+        }
+        shape[1] = 1;
+        data.truncate(paths.len() * area);
+    }
     Ok(Value::from_vec_f32(data, &shape)?)
 }
 
@@ -243,15 +270,32 @@ impl MediaArgs {
                 control(spec, None, "strength")?.context("workflow does not accept --strength")?;
             request = request.with_input(name, Value::from_slice_f32(&[strength], &[])?);
         }
-        let source = control(spec, None, "source_image")?;
-        if self.source_image.is_empty() {
-            ensure!(
-                !source.is_some_and(|name| spec.inputs[name].required),
-                "workflow requires --source-image"
-            );
-        } else {
-            let name = source.context("workflow does not accept --source-image")?;
-            request = request.with_input(name, source_pixels(&self.source_image)?);
+        for (paths, key, flag, grayscale) in [
+            (&self.source_image, "source_image", "--source-image", false),
+            (
+                &self.control_image,
+                "control_image",
+                "--control-image",
+                false,
+            ),
+            (&self.mask_image, "mask", "--mask-image", true),
+        ] {
+            let port = control(spec, None, key)?;
+            if paths.is_empty() {
+                ensure!(
+                    !port.is_some_and(|name| spec.inputs[name].required),
+                    "workflow requires {flag}"
+                );
+            } else {
+                let name = port.with_context(|| format!("workflow does not accept {flag}"))?;
+                request = request.with_input(name, source_pixels(paths, grayscale)?);
+            }
+        }
+        if let Some(scale) = self.control_scale {
+            ensure!(scale.is_finite(), "--control-scale requires a finite value");
+            let name = control(spec, None, "control_scale")?
+                .context("workflow does not accept --control-scale")?;
+            request = request.with_input(name, Value::from_slice_f32(&[scale], &[])?);
         }
         if let Some(scale) = self.guidance_scale {
             ensure!(scale.is_finite(), "--guidance-scale must be finite");
@@ -750,6 +794,46 @@ mod tests {
         );
         image::RgbImage::new(2, 4).save(second)?;
         assert!(args.bind(&workflow, &[], text()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn control_and_mask_images_use_declared_inputs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("map.png");
+        image::GrayImage::from_fn(2, 1, |x, _| image::Luma([(x * 255) as u8])).save(&path)?;
+        let prompt = || GeneratePrompt::Text(String::new());
+        let rgb = || TensorContract::new("float32", [1, 3, 1, 2].map(Dim::Fixed));
+        let spec = WorkflowBuilder::new()
+            .application_input("map", "control_image", rgb())
+            .application_input("gain", "control_scale", TensorContract::new("float32", []))
+            .build_unexpanded();
+        let mut args = MediaArgs {
+            control_image: vec![path.clone()],
+            control_scale: Some(0.25),
+            ..Default::default()
+        };
+        let req = args.bind(&spec, &[], prompt())?;
+        assert_eq!(req.inputs["map"].to_vec_f32()?, [0., 1., 0., 1., 0., 1.]);
+        assert_eq!(req.inputs["gain"].to_vec_f32()?, [0.25]);
+        args.control_scale = Some(f32::NAN);
+        assert!(args.bind(&spec, &[], prompt()).is_err());
+        let spec = WorkflowBuilder::new()
+            .application_input("source", "source_image", rgb())
+            .application_input(
+                "selection",
+                "mask",
+                TensorContract::new("float32", [1, 1, 1, 2].map(Dim::Fixed)),
+            )
+            .build_unexpanded();
+        let args = MediaArgs {
+            source_image: vec![path.clone()],
+            mask_image: vec![path],
+            ..Default::default()
+        };
+        let req = args.bind(&spec, &[], prompt())?;
+        assert_eq!(req.inputs["selection"].shape(), &[1, 1, 1, 2]);
+        assert_eq!(req.inputs["selection"].to_vec_f32()?, [0., 1.]);
         Ok(())
     }
 
