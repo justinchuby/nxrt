@@ -135,6 +135,11 @@ prepare it with `selection.prepare_finite()` inside the closure and use
 model before or after the stream. While a stream is active the runner rejects
 another call immediately. Closing the runner interrupts a blocked publication.
 
+Use `EngineConfig.disabled_workflow_drivers` to omit exact versioned driver
+contracts for v3 applications. Discovery and direct preparation validate the
+same identities. The [mobile inspection APIs](../../mobile/README.md#generate-tokens-on-a-v3-tensor-model)
+apply this policy before creating a runner.
+
 Each request supplies an interface name, a `TokenPrompt`, a selection limit,
 policy overrides and output limits. Use `TokenPrompt::Ids` for encoded input
 or `TokenPrompt::Text` with a positive token ceiling to encode on the owner.

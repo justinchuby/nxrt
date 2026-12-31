@@ -623,6 +623,46 @@ func checkGeneration(_ assets: URL) async throws {
   let after = try await logits()
   precondition(draw == [0, 1, 0, 1] && replay == draw && greedy == [1, 1, 1, 1] && after == before)
   await model.close()
+  let driver = "pkg.nxrt.text.generate@1"
+  do {
+    let invalid = try await Model.inspect(root, disabledDrivers: ["missing-revision"])
+    await invalid.close()
+    preconditionFailure("Invalid driver accepted")
+  } catch let error as NXRTError {
+    precondition(error.message.contains("missing-revision"))
+  }
+  let restricted = try await Model.inspect(root, disabledDrivers: [driver, "example.other@2"])
+  let disabled = restricted.descriptors.first?.generation[key]
+  precondition(disabled?.status == "unavailable" && disabled?.reason?.contains(driver) == true)
+  let direct = try await restricted.prepareTensors()
+  let input = try Tensor(int64: [0], shape: [1, 1])
+  let raw = try await direct.run(["ids": input], outputs: ["logits"])
+  do {
+    try await direct.withTokens("a", interface: key, maxPromptTokens: 1, maxNewTokens: 4) { _ in
+      preconditionFailure("Disabled generation started")
+    }
+  } catch let error as NXRTError {
+    precondition(error.message.contains(driver) && error.message.contains(key))
+  }
+  let projected = try await direct.run(["tokens": input], outputs: ["scores"], projection: "raw")
+  let scores = try projected["scores"]?.floats()
+  let original = try raw["logits"]?.floats()
+  precondition(scores == before && original == before)
+  await restricted.close()
+
+  let declaration = root.appendingPathComponent("inference_metadata.yaml")
+  let required = try String(contentsOf: declaration, encoding: .utf8)
+    .replacingOccurrences(of: "    contract:", with: "    requirement: required\n    contract:")
+  try required.write(to: declaration, atomically: true, encoding: .utf8)
+  let blocked = try await Model.inspect(root, disabledDrivers: [driver])
+  precondition(blocked.descriptors.count == 2 && blocked.descriptors.allSatisfy {
+    $0.availability.status == "unavailable" && $0.availability.reason?.contains(driver) == true
+  })
+  do {
+    _ = try await blocked.prepareTensors()
+    preconditionFailure("Prepared without a required driver")
+  } catch is NXRTError {}
+  await blocked.close()
   print("NXRT v3 resident generation passed", draw)
 }
 try await checkGeneration(file.deletingLastPathComponent().appendingPathComponent("tests"))

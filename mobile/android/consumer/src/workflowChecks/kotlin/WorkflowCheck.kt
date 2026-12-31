@@ -75,7 +75,7 @@ private fun checkGeneration(context: Context) {
         }
         ConcurrencyLimiter(1).use { limiter ->
             Model.inspect(root.path, admission = limiter).use { model ->
-                val (key, view) = model.descriptors.single().generation.entries.single()
+                val (key, view) = model.descriptors.single { it.contract == "nxrt.tensor" }.generation.entries.single()
                 check(key == "reply" && view.status == "needs_preparation" && view.maxRows == 16L)
                 check(view.inputRows == 3L && view.vocabSize == 3L && view.stopIds == emptyList<Long>())
                 val prepared = model.prepareTensors()
@@ -104,6 +104,39 @@ private fun checkGeneration(context: Context) {
                 }
                 check(logits().contentEquals(before))
             }
+        }
+        val driver = "pkg.nxrt.text.generate@1"
+        try {
+            Model.inspect(root.path, disabledDrivers = setOf("missing-revision")).close()
+            error("Invalid driver accepted")
+        } catch (error: NxrtException) {
+            check(error.message.orEmpty().contains("missing-revision"))
+        }
+        Model.inspect(root.path, disabledDrivers = setOf(driver, "example.other@2")).use { model ->
+            val disabled = model.descriptors.single { it.contract == "nxrt.tensor" }.generation.getValue("reply")
+            check(disabled.status == "unavailable" && disabled.reason.orEmpty().contains(driver))
+            val direct = model.prepareTensors()
+            val input = Tensor.longs(longArrayOf(1, 1), longArrayOf(0))
+            val raw = direct.run(mapOf("ids" to input), listOf("logits")).getValue("logits").toFloatArray()
+            try {
+                runBlocking { direct.tokens("a", "reply", 1, 4).toList() }
+                error("Disabled generation started")
+            } catch (error: NxrtException) {
+                check(error.message.orEmpty().contains(driver) && error.message.orEmpty().contains("reply"))
+            }
+            val scores = direct.run(mapOf("tokens" to input), listOf("scores"), "raw").getValue("scores")
+            check(raw.contentEquals(floatArrayOf(0f, 1f, 0f)) && scores.toFloatArray().contentEquals(raw))
+        }
+        val declaration = root.resolve("inference_metadata.yaml")
+        declaration.writeText(declaration.readText().replace("    contract:", "    requirement: required\n    contract:"))
+        Model.inspect(root.path, disabledDrivers = setOf(driver)).use { model ->
+            check(model.descriptors.size == 2 && model.descriptors.all {
+                it.status == "unavailable" && it.reason.orEmpty().contains(driver)
+            })
+            try {
+                model.prepareTensors()
+                error("Prepared without a required driver")
+            } catch (_: NxrtException) {}
         }
     } finally {
         root.deleteRecursively()

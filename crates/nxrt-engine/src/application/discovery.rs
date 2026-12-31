@@ -138,6 +138,7 @@ impl InspectedModel {
         registry: &super::TensorRegistry,
         request: nxrt_session::DeviceRequest,
     ) -> Result<Self> {
+        super::validate_drivers(&config)?;
         if let Some(inspection) = nxrt_model_io::program::Inspection::discover(
             path,
             Default::default(),

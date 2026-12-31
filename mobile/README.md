@@ -98,6 +98,14 @@ or after failed preparation. Keep Kotlin calls on the owning worker thread.
 
 ### Generate tokens on a v3 tensor model
 
+To omit a v3 driver at inspection, pass `disabledDrivers: ["pkg.nxrt.text.generate@1"]`
+in Swift or `disabledDrivers = setOf("pkg.nxrt.text.generate@1")` in Kotlin.
+C callers pass an array of exact contract IDs and its length to
+`nxrt_inspect_workflow_model` (use `NULL, 0` for defaults). An optional
+disabled view reports `unavailable` with the contract ID. Its program and
+direct projections remain usable. A required disabled view prevents preparation
+of the package. This runtime choice leaves the binary unchanged.
+
 Inspect `descriptor.generation` on the owning `nxrt.tensor` program. Each key
 names a generation interface. Check both the program and view for
 `needs_preparation` before selecting it. The raw descriptor includes the

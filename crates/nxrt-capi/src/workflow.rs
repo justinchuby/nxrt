@@ -253,7 +253,10 @@ pub struct NxrtModel {
 }
 enum ModelState {
     Inspected(Box<InspectedModel>),
-    Prepared(Box<FiniteModel>),
+    Prepared {
+        model: Box<FiniteModel>,
+        unavailable: std::collections::BTreeMap<String, String>,
+    },
     Resident(Box<StreamRunner<FiniteModel>>),
     Publications(Box<PublicationModel>),
     Preview(Box<StreamRunner<PreviewModel>>),
@@ -293,7 +296,7 @@ impl NamedRun for NxrtModel {
                     .map(TensorPacket::into_tensor)
                     .collect())
             }
-            ModelState::Prepared(model) => match projection {
+            ModelState::Prepared { model, .. } => match projection {
                 Some(key) => model.run_projection(key, feeds, names),
                 None => model.run(feeds, names),
             }
@@ -308,13 +311,18 @@ impl NamedRun for NxrtModel {
 /// Read bounded local workflow declarations without opening graphs or weights.
 /// Resolve the session device request against the managed owner. Descriptors
 /// expose strict exclusions, permitted fallback and workflow I/O estimates.
+/// Omit exact v3 driver contracts (namespace.name@revision) during inspection
+/// and preparation. Required omissions prevent preparation.
 /// # Safety
+/// Borrow disabled_count UTF-8 C strings (array may be null for zero).
 /// Borrow a UTF-8 path and optional options and provide a writable out slot.
 /// Serialize all use and release on the creating thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_inspect_workflow_model(
     path: *const c_char,
     options: *const OrtSessionOptions,
+    disabled_drivers: *const *const c_char,
+    disabled_count: usize,
     out: *mut *mut NxrtModel,
 ) -> *mut OrtStatus {
     // SAFETY: borrowed options, path and output meet the contracts above.
@@ -324,6 +332,10 @@ pub unsafe extern "C" fn nxrt_inspect_workflow_model(
             let host = options.and_then(|o| o.admission.clone());
             let _permit = admission::enter(host.as_ref())?;
             let config = nxrt_engine::EngineConfig {
+                disabled_workflow_drivers: inputs(disabled_drivers, disabled_count)?
+                    .iter()
+                    .map(|&key| text(key).map(str::to_owned))
+                    .collect::<Result<_, _>>()?,
                 onnx_load_limits: options.map(|o| o.load_limits).unwrap_or_default(),
                 ..Default::default()
             };
@@ -428,7 +440,21 @@ pub unsafe extern "C" fn nxrt_prepare_tensor_model(
                         .map_err(failed)?,
                 ))
             } else {
-                ModelState::Prepared(Box::new(selection.prepare_finite().map_err(failed)?))
+                let unavailable = selection
+                    .descriptor()
+                    .generation
+                    .iter()
+                    .filter_map(|(key, view)| match view {
+                        GenerationView::Unavailable { reason } => {
+                            Some((key.clone(), reason.clone()))
+                        }
+                        GenerationView::NeedsPreparation { .. } => None,
+                    })
+                    .collect();
+                ModelState::Prepared {
+                    model: Box::new(selection.prepare_finite().map_err(failed)?),
+                    unavailable,
+                }
             };
         }
         Ok(())
