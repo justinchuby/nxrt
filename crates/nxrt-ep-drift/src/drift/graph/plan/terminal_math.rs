@@ -3,28 +3,41 @@
 //! or a reshape feeding a stream normalization) during direct replay.
 use super::*;
 
+// The planner checks every node before committing the direct plan. Inspect
+// only adjacent edges here so fan-out and long chains need no recursive walk.
+fn math_node(n: &Node) -> bool {
+    n.is_default_domain()
+        && (n.op_type.starts_with("Reduce")
+            || matches!(
+                n.op_type.as_str(),
+                "GlobalAveragePool"
+                    | "CumSum"
+                    | "CumProd"
+                    | "Softmax"
+                    | "RMSNormalization"
+                    | "LayerNormalization"
+            ))
+}
+
 pub(super) fn accepts(g: &Graph, n: &Node, version: u64, out: ValueId) -> bool {
-    if !n.op_type.starts_with("Reduce")
-        && !matches!(
-            n.op_type.as_str(),
-            "GlobalAveragePool"
-                | "CumSum"
-                | "CumProd"
-                | "Softmax"
-                | "RMSNormalization"
-                | "LayerNormalization"
-        )
-    {
-        return false;
-    }
     let Some(Some(data)) = n.inputs().first() else {
         return false;
     };
-    if !g.consumers(out).is_empty()
-        || !g.outputs().contains(&out)
-        || g.value(*data)
-            .producer()
-            .is_some_and(|id| g.node(id).is_default_domain())
+    if !math_node(n) {
+        return false;
+    }
+    let readers = g.consumers(out);
+    if (readers.is_empty() && !g.outputs().contains(&out))
+        || readers.iter().any(|&id| {
+            let next = g.node(id);
+            !math_node(next)
+                || next.inputs().first() != Some(&Some(out))
+                || next.inputs().iter().skip(1).any(|v| *v == Some(out))
+        })
+        || g.value(*data).producer().is_some_and(|id| {
+            let prev = g.node(id);
+            prev.is_default_domain() && !math_node(prev)
+        })
     {
         return false;
     }
