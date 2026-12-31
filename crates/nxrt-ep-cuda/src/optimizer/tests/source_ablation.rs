@@ -211,6 +211,12 @@ fn cuda_graph_passes_respect_policy_and_reload() {
         gated_delta_la_graph(4, true),
         0,
     );
+    // Additional input form for the same cleanup registration.
+    check(
+        Rules::CudaDropNormalizationCasts,
+        cast_wrapped_rms_norm_graph_bf16(128).0,
+        1,
+    );
     probe(
         Rules::CudaDropNormalizationCasts,
         cast_wrapped_skip_norm_graph(128).0,

@@ -234,11 +234,11 @@ static GATE_UP_SWIGLU: LazyLock<RecognitionRule> = LazyLock::new(|| {
 static SKIP_RMSNORM: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "CUDA residual RMS normalization",
-        "(a, b, gamma, rest:slots[0:*]) => {
+        &format!("(a, b, gamma, rest:slots[0:*]) => {{
             sum = Add(a, b)
-            out = SimplifiedLayerNormalization(sum, gamma, ...rest) | RMSNormalization(sum, gamma, ...rest)
+            out = SimplifiedLayerNormalization(sum, gamma, ...rest) | RMSNormalization(sum, gamma, ...rest) | {CUDA_DOMAIN}::SimplifiedLayerNormalization(sum, gamma, ...rest)
             return out, sum
-        }",
+        }}"),
         "out",
     )
     .expect("built-in residual norm pattern must compile; fix its textual definition")
@@ -455,7 +455,7 @@ pub(crate) fn cuda_optimization_passes(
         Box::new(CudaQkvProjectionFusion),
         // Runs before the fusions so they see the fp16-native normalization
         // form (no `Cast` wrappers) that the rest of the pipeline expects.
-        Box::new(CudaDropNormalizationCasts),
+        Box::new(CudaDropNormalizationCasts(target)),
         // Collapse the now-clean bf16 residual `Add → SimplifiedLayerNormalization`
         // seam into a single byte-exact `SkipSimplifiedLayerNormalization`. Placed
         // before the MatMulNBits fusions so it does not race the residual `Add`
@@ -1478,8 +1478,8 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
 /// When any condition fails the norm is left exactly as exported. Input `Cast`
 /// nodes are deleted only once they are provably orphaned, so a `Cast` shared
 /// with another consumer stays intact.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CudaDropNormalizationCasts;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CudaDropNormalizationCasts(CudaRewriteTarget);
 
 /// A planned rewrite of one cast-wrapped normalization node.
 struct NormCastFoldPlan {
@@ -1499,7 +1499,10 @@ impl OptimizationPass for CudaDropNormalizationCasts {
         "CudaDropNormalizationCasts"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
         // Fold one norm at a time, re-planning against the live graph. Adjacent
         // layers share a residual `Cast`, so folding one layer moves the value
         // its neighbour's plan referenced; re-planning after every rewrite keeps
@@ -1538,22 +1541,24 @@ impl CudaDropNormalizationCasts {
         // Rewire the norm onto its pre-cast FP16 or BF16 activation inputs.
         let mut node = graph.node(plan.node_id).clone();
         node.set_inputs(plan.new_inputs);
-        // `RMSNormalization` (ai.onnx opset 23) is the one supported norm whose
-        // output element type follows the *scale* (`V`) independently of activation `X`
-        // (`T`) — see the ONNX schema and `rms_norm` in the shape-inference
-        // crate. Muse-Glimmer keeps an f32 scale (`Add(Cast(weight_bf16→f32), 1)`)
-        // even for its bf16 activations, so re-running shape inference after this
-        // pass would widen the retained narrow output back to f32 (the
-        // scale dtype), leaving a bf16-in / f32-out norm the kernel rejects.
-        // `SimplifiedLayerNormalization` is the identical operation (RMS scaling,
-        // no mean subtraction) whose output follows `X`; both ops map to the same
-        // fused `RmsNormKernel` on the CUDA and CPU EPs (see
-        // `kernels/mod.rs`). Converting the folded node preserves the exact
-        // arithmetic (fp32 accumulation, f32 scale, single round-to-nearest-even
-        // on the narrow output — byte-identical to the removed `Cast`) while
-        // letting inference keep the narrow output dtype.
-        if node.op_type == "RMSNormalization" && matches!(node.domain(), "" | "ai.onnx") {
-            node.op_type = "SimplifiedLayerNormalization".into();
+        // The ONNX result follows the scale type. Preserve the narrow store
+        // explicitly in native graphs, without inventing an ai.onnx schema.
+        if node.op_type == "RMSNormalization" {
+            if matches!(self.0, CudaRewriteTarget::Standalone) {
+                let eps = node
+                    .attr("epsilon")
+                    .and_then(Attribute::as_float)
+                    .unwrap_or(1e-5);
+                node.attributes.clear();
+                StandaloneCudaRewrite::stamp_with_epsilon(
+                    &mut node,
+                    "SimplifiedLayerNormalization",
+                    eps,
+                );
+                graph.ensure_opset_import(CUDA_DOMAIN, 1);
+            } else {
+                node.op_type = "SimplifiedLayerNormalization".into();
+            }
         }
         // A graph output or captured branch input cannot be renamed to the
         // former FP32 result. Transfer its producer in one group replacement.
@@ -1640,6 +1645,9 @@ impl CudaDropNormalizationCasts {
     ) -> Option<NormCastFoldPlan> {
         let node = graph.try_node(node_id)?;
         let activation_indices = Self::activation_input_indices(node)?;
+        if node.has_runtime_artifact() || !node.overload.is_empty() {
+            return None;
+        }
 
         // A norm bias (index 3 for the skip form) is left conservatively alone.
         if node.op_type == "SkipSimplifiedLayerNormalization"
@@ -1648,12 +1656,7 @@ impl CudaDropNormalizationCasts {
             return None;
         }
 
-        // A narrowed `RMSNormalization` is rewritten to `SimplifiedLayerNormalization`
-        // (identical arithmetic, output follows `X`) so shape inference keeps the
-        // narrow output dtype. That synonym only carries the single normalized
-        // output, so decline any `RMSNormalization` that also emits the optional
-        // `InvStdDev` stat (whose f32 dtype the synonym's inference would not
-        // preserve). Muse-Glimmer's decode norms emit only `Y`.
+        // The narrow call has no statistics port.
         if node.op_type == "RMSNormalization" && node.outputs().len() != 1 {
             return None;
         }
@@ -1678,6 +1681,34 @@ impl CudaDropNormalizationCasts {
         }
         let narrow_dtype = narrow_dtype?;
 
+        if node.op_type == "RMSNormalization" && matches!(self.0, CudaRewriteTarget::Standalone) {
+            let [Some(x), Some(scale)] = new_inputs.as_slice() else {
+                return None;
+            };
+            let x = graph.value(*x);
+            let scale = graph.value(*scale);
+            let last = i64::try_from(x.tensor_shape()?.len()).ok()? - 1;
+            if graph.opset_import(CUDA_DOMAIN).is_some_and(|v| v != 1)
+                || !StandaloneCudaRewrite::narrow_rms(
+                    x.tensor_shape()?,
+                    scale.tensor_shape()?,
+                    narrow_dtype,
+                    scale.tensor_dtype()?,
+                )
+                || !node
+                    .attributes
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "epsilon" | "axis" | "stash_type"))
+                || node.attr("epsilon").is_some() && StandaloneCudaRewrite::epsilon(node).is_none()
+                || node
+                    .attr("axis")
+                    .is_some_and(|a| !matches!(a.as_int(),Some(i) if i == -1 || i == last))
+                || graph.value(node.outputs()[0]?).tensor_dtype()? != DataType::Float32
+                || graph.value(node.outputs()[0]?).tensor_shape()? != x.tensor_shape()?
+            {
+                return None;
+            }
+        }
         // Every consumed float output must feed only `Cast(→ narrow)` nodes,
         // where `narrow` matches the activation dtype.
         let mut new_outputs = node.outputs().to_vec();
@@ -1849,6 +1880,12 @@ impl OptimizationPass for CudaSkipRmsNormFusion {
     }
 }
 
+fn is_narrow_rms(graph: &Graph, node: &Node) -> bool {
+    node.domain() == CUDA_DOMAIN
+        && node.op_type == "SimplifiedLayerNormalization"
+        && StandaloneCudaRewrite::selected(graph, node)
+}
+
 impl CudaSkipRmsNormFusion {
     fn plan_fold(
         &self,
@@ -1857,7 +1894,10 @@ impl CudaSkipRmsNormFusion {
         add_id: NodeId,
     ) -> Option<SkipRmsNormFoldPlan> {
         let norm = graph.try_node(norm_id)?;
-        if !norm.is_default_domain() || !norm.overload.is_empty() || norm.has_runtime_artifact() {
+        if !(norm.is_default_domain() || is_narrow_rms(graph, norm))
+            || !norm.overload.is_empty()
+            || norm.has_runtime_artifact()
+        {
             return None;
         }
         if let Some(attr) = norm.attr("stash_type")
@@ -2840,7 +2880,7 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
                         node.op_type.as_str(),
                         "RMSNormalization" | "SimplifiedLayerNormalization"
                     );
-                (is_skip || is_std_rms).then_some(id)
+                (is_skip || is_std_rms || is_narrow_rms(graph, node)).then_some(id)
             })
             .collect();
 
@@ -3006,7 +3046,7 @@ impl CudaSkipRmsNormMatMulFusion {
         } else {
             // Standard-ONNX `Add(input, skip) → RMSNormalization` /
             // `SimplifiedLayerNormalization` seam.
-            if !skip.is_default_domain()
+            if !(skip.is_default_domain() || is_narrow_rms(graph, skip))
                 || !skip.overload.is_empty()
                 || skip.has_runtime_artifact()
                 || skip.outputs().len() != 1
@@ -8246,7 +8286,7 @@ mod tests {
             graph.set_subgraph(id, "else_branch", branch);
             graph.add_output(out);
             let outputs = graph.outputs().to_vec();
-            CudaDropNormalizationCasts
+            CudaDropNormalizationCasts(CudaRewriteTarget::Standalone)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             assert_eq!(graph.outputs(), outputs);
@@ -8289,7 +8329,7 @@ mod tests {
             };
             graph.add_output(last);
             let outputs = graph.outputs().to_vec();
-            CudaDropNormalizationCasts
+            CudaDropNormalizationCasts(CudaRewriteTarget::Standalone)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             assert_eq!(graph.outputs(), outputs);
@@ -8307,7 +8347,7 @@ mod tests {
         let hidden = 128;
         let (mut graph, residual, mm, gamma) = cast_wrapped_skip_norm_graph(hidden);
 
-        CudaDropNormalizationCasts
+        CudaDropNormalizationCasts(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -8378,7 +8418,7 @@ mod tests {
         graph.add_output(norm_out);
 
         let before = graph.nodes().len();
-        CudaDropNormalizationCasts
+        CudaDropNormalizationCasts(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -8471,7 +8511,7 @@ mod tests {
             .values()
             .filter(|n| n.op_type == "Cast")
             .count();
-        CudaDropNormalizationCasts
+        CudaDropNormalizationCasts(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -8557,7 +8597,7 @@ mod tests {
         graph.add_output(out_a);
         graph.add_output(out_b);
 
-        CudaDropNormalizationCasts
+        CudaDropNormalizationCasts(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -8639,11 +8679,64 @@ mod tests {
     }
 
     #[test]
+    fn narrow_rms_preserves_portable_and_incompatible_graphs() {
+        let pass = CudaDropNormalizationCasts(CudaRewriteTarget::Standalone);
+        let (source, _, scale) = cast_wrapped_rms_norm_graph_bf16(128);
+        let mut portable = source.clone();
+        pass.run(&mut portable, &PassContext::new().with_serializable_graph())
+            .unwrap();
+        assert!(portable.opset_import(CUDA_DOMAIN).is_none());
+        let mut conflict = source.clone();
+        conflict.set_opset_import(CUDA_DOMAIN, 2);
+        let mut wrong_scale = source.clone();
+        wrong_scale
+            .value_mut(scale)
+            .set_shape(static_shape([2, 64]));
+        pass.run(&mut conflict, &PassContext::new()).unwrap();
+        pass.run(&mut wrong_scale, &PassContext::new()).unwrap();
+        for graph in [portable, conflict, wrong_scale] {
+            assert_eq!(graph.num_nodes(), source.num_nodes());
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .any(|n| n.op_type == "RMSNormalization")
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_rms_round_trip_keeps_residual_fusion() {
+        let mut env = EnvVarGuard::acquire();
+        env.set(SKIP_RMSNORM_FUSION_ENABLE_ENV, "1");
+        let mut graph = bf16_skip_seam_graph(128, DataType::Float32);
+        let id = graph
+            .nodes()
+            .iter()
+            .find(|(_, n)| n.op_type == "SimplifiedLayerNormalization")
+            .unwrap()
+            .0;
+        graph.node_mut(id).set_domain(CUDA_DOMAIN);
+        graph.ensure_opset_import(CUDA_DOMAIN, 1);
+        let mut graph = reload(graph);
+        CudaSkipRmsNormFusion(CudaRewriteTarget::Standalone)
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert!(
+            graph
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "SkipSimplifiedLayerNormalization"
+                    && StandaloneCudaRewrite::selected(&graph, n))
+        );
+    }
+
+    #[test]
     fn drops_casts_around_fp32_wrapped_bf16_rms_norm() {
         let hidden = 128;
         let (mut graph, x_bf16, scale) = cast_wrapped_rms_norm_graph_bf16(hidden);
 
-        CudaDropNormalizationCasts
+        CudaDropNormalizationCasts(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -8674,11 +8767,15 @@ mod tests {
             .values()
             .find(|n| n.op_type == "SimplifiedLayerNormalization")
             .expect("converted norm node retained");
-        assert_eq!(
-            rms.domain(),
-            "",
-            "converted norm stays in the ai.onnx domain"
-        );
+        assert!(is_narrow_rms(&graph, rms));
+        let loaded = reload(graph.clone());
+        let call = loaded.nodes().values().next().unwrap();
+        assert!(is_narrow_rms(&loaded, call));
+        let mut invalid = call.clone();
+        invalid
+            .attributes
+            .insert("epsilon".into(), Attribute::Float(f32::NAN));
+        assert!(StandaloneCudaRewrite::validate(&invalid).is_err());
         assert_eq!(
             rms.inputs(),
             vec![Some(x_bf16), Some(scale)],
@@ -8733,7 +8830,7 @@ mod tests {
         rms.attributes_mut()
             .insert("stash_type".into(), Attribute::Int(16));
 
-        CudaDropNormalizationCasts
+        CudaDropNormalizationCasts(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -8785,7 +8882,7 @@ mod tests {
         graph.add_output(norm_out);
 
         let before = graph.nodes().len();
-        CudaDropNormalizationCasts
+        CudaDropNormalizationCasts(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -8846,7 +8943,7 @@ mod tests {
             .values()
             .filter(|n| n.op_type == "Cast")
             .count();
-        CudaDropNormalizationCasts
+        CudaDropNormalizationCasts(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 

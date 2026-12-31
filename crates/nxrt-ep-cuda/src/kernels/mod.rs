@@ -2184,6 +2184,13 @@ pub(crate) fn build_cuda_registry_for_contract(
     }
 
     // RMSNormalization (fused NVRTC, no mean subtraction): both CPU-registered
+    reg.register_native_only(
+        OpKey::new("SimplifiedLayerNormalization", crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(normalization::RmsNormFactory {
+            runtime: runtime.clone(),
+        }),
+    );
     // SimplifiedLayerNormalization domains and ai.onnx RMSNormalization share
     // the same computation.
     for domain in ["", "com.microsoft"] {
