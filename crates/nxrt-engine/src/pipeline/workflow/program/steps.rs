@@ -1,4 +1,4 @@
-//! Explicit trust for synchronous, pure tensor steps. No driver or EP fallback.
+//! Explicit trust for pure tensor steps. No driver or EP fallback.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,14 +14,34 @@ pub struct StepCandidate {
     pub prepare: Box<Prepare>,
 }
 
-/// Return completed tensors in lexical output-port order. Poll cancellation during long calls.
+/// A submitted operation owns its event, scratch and output leases. The
+/// interpreter retains the input tensors and prepared step until wait returns.
+/// Complete or drain all submitted work even on cancellation or error.
+pub trait StepEvent: Send {
+    fn wait(self: Box<Self>, cancelled: &dyn Fn() -> bool) -> Result<Vec<Tensor>>;
+}
+
+/// Return tensors in lexical output-port order. Synchronous calls allocate no event.
+pub enum StepCompletion {
+    Ready(Vec<Tensor>),
+    Pending(Box<dyn StepEvent>),
+}
+
 pub trait PreparedStep: Send + Sync {
+    /// Explicitly opt individual ports into direct device views. The runtime
+    /// never stages an incompatible view to Host implicitly.
+    fn accepts_input(&self, _port: &str, input: &Tensor) -> bool {
+        input.device().is_host_accessible()
+    }
+
+    /// Borrow arguments for submission only. Retain no borrowed descriptors.
+    /// A failed submission must drain any work it already submitted.
     fn invoke(
         &self,
         allocator: &HostTensorAllocator,
         inputs: &[(&str, &Tensor)],
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<Vec<Tensor>>;
+    ) -> Result<StepCompletion>;
 }
 
 #[derive(Clone)]

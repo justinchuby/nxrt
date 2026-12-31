@@ -6,7 +6,10 @@ use nxrt_session::{HostTensorAllocator, InferenceSession, IoMeta, Tensor};
 use std::sync::Arc;
 mod execute;
 mod steps;
-pub use steps::{PreparedStep, StepBindings, StepCandidate, StepProvider, StepRegistry};
+pub use steps::{
+    PreparedStep, StepBindings, StepCandidate, StepCompletion, StepEvent, StepProvider,
+    StepRegistry,
+};
 mod revisions;
 pub use revisions::{RevisionId, RevisionSink, Update};
 

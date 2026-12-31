@@ -1,6 +1,6 @@
 # From a declared capability to a bound call
 
-Created `2026-12-31T09:12:28-08:00` · Last updated `2026-12-31T12:28:25-08:00`
+Created `2026-12-31T09:12:28-08:00` · Last updated `2026-12-31T12:32:38-08:00`
 
 **Target architecture · v3** · [Workflow design](INFERENCE_METADATA.md) · [Component rules](../../specs/inference/COMPONENTS.md) · [SDK](SDK_DESIGN.md)
 
@@ -75,16 +75,27 @@ to `ModelAssembly::finish_program_in`. The same snapshot can prepare the
 result with `StepBindings::prepare`.
 
 Preparation supplies a host allocator. Each `PreparedStep` receives named
-tensor views and a cancellation callback. Return completed host tensors in
-lexical output order. The interpreter validates each result against the
-resolved type and charges its bytes. Cloned registries share revocation
+tensor views and a cancellation callback. Return `StepCompletion::Ready`
+or an owned `StepCompletion::Pending` event. Both deliver tensors in lexical
+output order. The interpreter validates the result type and initialized
+extent and charges its logical bytes. Cloned registries share revocation
 guards. Registering a replacement leaves old calls invalid. The
 [mixed graph and step test](../../crates/nxrt-engine/src/pipeline/workflow/program/tests/host.rs)
 covers in-memory use, reopening and revocation.
 
-This implementation supports synchronous pure tensor steps. State ports,
-effects and graph initializer defaults are unavailable on this boundary.
-Device completion and leasing below describe the intended extension.
+A step can accept device-resident arguments by overriding `accepts_input`
+for compatible ports and devices. The ordinary graph adapter requires
+Host-accessible arguments. Supply an explicit transfer for other inputs.
+State ports, effects and graph initializer defaults remain unavailable
+on the pure step boundary.
+
+The interpreter holds inputs until `StepEvent::wait` drains the operation.
+The event owns pending outputs and scratch. Cancellation and registration
+loss prevent publication even when an operation completes successfully.
+The current interpreter waits at each step before submitting dependent
+calls. The [software device tests](../../crates/nxrt-engine/src/pipeline/workflow/program/tests/completion.rs)
+exercise that ordering, ownership and budget enforcement with a threaded
+queue. They provide no GPU performance or hardware conformance evidence.
 
 ## Provider API sketch
 

@@ -15,6 +15,7 @@ struct Offset {
     resolved: Arc<AtomicUsize>,
     prepared: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
+    cancellations: Arc<AtomicUsize>,
 }
 impl StepProvider for Offset {
     fn resolve(&self, params: &Parameters) -> Outcome<StepCandidate> {
@@ -43,9 +44,12 @@ impl PreparedStep for Offset {
         alloc: &HostTensorAllocator,
         inputs: &[(&str, &Tensor)],
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<Vec<Tensor>> {
+    ) -> Result<StepCompletion> {
         self.calls.fetch_add(1, SeqCst);
-        assert!(!cancelled());
+        if cancelled() {
+            self.cancellations.fetch_add(1, SeqCst);
+            bail!("offset cancelled");
+        }
         assert_eq!(inputs[0].0, "source");
         let values = inputs[0]
             .1
@@ -53,7 +57,9 @@ impl PreparedStep for Offset {
             .into_iter()
             .map(|x| x + 3.)
             .collect::<Vec<_>>();
-        Ok(vec![alloc.from_f32(&[1, 4], &values)?])
+        Ok(StepCompletion::Ready(vec![
+            alloc.from_f32(&[1, 4], &values)?,
+        ]))
     }
 }
 
@@ -164,6 +170,7 @@ fn cancellation_and_revocation_during_invocation_do_not_publish() -> Result<()> 
     });
     assert!(format!("{:#}", result.err().unwrap()).contains("revoked"));
     assert_eq!(provider.calls.load(SeqCst), 1);
+    assert_eq!(provider.cancellations.load(SeqCst), 1);
     Ok(())
 }
 
