@@ -2150,3 +2150,31 @@ fn sdk_inspection_requires_an_unambiguous_compatible_program() -> anyhow::Result
     );
     Ok(())
 }
+
+#[test]
+fn sdk_tensor_model_checks_logical_ports_before_independent_calls() -> anyhow::Result<()> {
+    use nxrt_engine::application::InspectedModel;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("loop");
+    let mut doc = write_package(&root)?;
+    doc["model"] = json!({"max_sequence_length": 2});
+    save(&root, &doc)?;
+    let inspected = InspectedModel::inspect(&root, Default::default())?;
+    let descriptors: serde_json::Value = serde_json::from_str(&inspected.describe_json()?)?;
+    let io = &descriptors[0]["availability"]["io"];
+    assert_eq!(io["inputs"]["increment"]["kind"], "tensor");
+    assert_eq!(io["outputs"]["average"]["dtype"], "float32");
+    let mut prepared = inspected.prepare_tensors(None)?;
+    let delta = Tensor::from_f32(&[1, 1, 1, 2], &[1., 1.])?;
+    let query = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+    let feeds = [("increment", &delta), ("query", &query)];
+    assert!(prepared.run(&feeds, &["average", "average"]).is_err());
+    assert!(prepared.run(&[("X", &delta)], &["average"]).is_err());
+    for _ in 0..2 {
+        assert_eq!(
+            prepared.run(&feeds, &["average"])?[0].to_vec_f32(),
+            [5.75, 8., 5.75, 8.]
+        );
+    }
+    Ok(())
+}

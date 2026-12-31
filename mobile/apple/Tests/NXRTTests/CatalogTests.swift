@@ -34,6 +34,21 @@ let workflowDocuments = URL(fileURLWithPath: #filePath).deletingLastPathComponen
   await #expect(throws: (any Error).self) { try await model.run(["pixels": input], outputs: ["Y"]) }
   let outputs = try await model.run(["pixels": input], outputs: ["scores"])
   #expect(try outputs["scores"]?.floats() == [0, 2, 0, 3])
+  let package = try await Model.inspect(root)
+  let entry = try #require(package.descriptors.first)
+  #expect(entry.entry == nil)
+  #expect(entry.contract == "nxrt.tensor" && entry.version == 1)
+  #expect(entry.availability.status == "needs_preparation")
+  let prepared = try await package.prepareTensors()
+  await #expect(throws: (any Error).self) { try await package.prepareTensors() }
+  await #expect(throws: (any Error).self) { try await prepared.run(["X": input], outputs: ["scores"]) }
+  for _ in 0..<2 {
+    let values = try await prepared.run(["pixels": input], outputs: ["scores"])
+    #expect(try values["scores"]?.floats() == [0, 2, 0, 3])
+  }
+  await prepared.close()
+  await package.close()
+  await #expect(throws: (any Error).self) { try await prepared.run(["pixels": input], outputs: ["scores"]) }
   await model.close()
   await #expect(throws: (any Error).self) { try await model.reset() }
 }

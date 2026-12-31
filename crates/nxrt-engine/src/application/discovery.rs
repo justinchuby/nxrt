@@ -188,3 +188,60 @@ impl Selection {
         ApplicationSession::bind(package.into_application_engine()?, program)
     }
 }
+
+impl InspectedModel {
+    /// Serialize the same bounded descriptors for bindings. Payloads remain
+    /// in their native tensors and never pass through the descriptor document.
+    pub fn describe_json(&self) -> Result<String> {
+        serde_json::to_string(self.descriptors())
+            .context("serialize inspected application interfaces")
+    }
+
+    /// Resolve only the finite tensor contract. Transform-specific fields and
+    /// streaming inputs require their own driver.
+    pub fn prepare_tensors(self, entry: Option<&str>) -> Result<TensorModel> {
+        Ok(TensorModel(
+            self.resolve(entry, Some(("nxrt.tensor", 1)))?.prepare()?,
+        ))
+    }
+}
+
+/// Proven finite tensor interface. Independent calls have fresh private state.
+pub struct TensorModel(ApplicationSession);
+impl TensorModel {
+    pub fn run(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<nxrt_session::Tensor>> {
+        ensure!(
+            !outputs.is_empty(),
+            "select at least one declared tensor output"
+        );
+        for (i, name) in outputs.iter().enumerate() {
+            ensure!(
+                self.0.io().outputs.contains_key(*name) && !outputs[..i].contains(name),
+                "unknown or duplicate output {name:?}, select distinct names from {:?}",
+                self.0.io().outputs.keys()
+            );
+        }
+        let mut args = super::Inputs::new();
+        for &(key, tensor) in inputs {
+            ensure!(
+                self.0.io().inputs.contains_key(key) && !args.contains_key(key),
+                "unknown or duplicate input {key:?}, supply distinct names from {:?}",
+                self.0.io().inputs.keys()
+            );
+            args.insert(key.to_owned(), super::Argument::Tensor(tensor.try_clone()?));
+        }
+        let mut results = self.0.run(args)?;
+        outputs
+            .iter()
+            .map(|&key| {
+                results.remove(key).with_context(|| {
+                    format!("workflow omitted requested tensor {key:?}, check its emit conditions")
+                })
+            })
+            .collect()
+    }
+}

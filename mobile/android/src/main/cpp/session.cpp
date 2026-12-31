@@ -717,6 +717,48 @@ Java_ai_nxrt_TextNative_release(JNIEnv *, jobject, jlong handle) {
 #include <onnx_genai.h>
 #include <nxrt_workflow.h>
 
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_ModelNative_inspect(
+    JNIEnv *env, jobject, jbyteArray path, jlong limit, jlong host) {
+    return guarded<jlong>(env, [&] {
+        NxrtSessionOptions *raw = nullptr;
+        check(env, nxrt_create_session_options(&raw));
+        std::unique_ptr<NxrtSessionOptions, decltype(&nxrt_release_session_options)>
+            options(raw, nxrt_release_session_options);
+        if (host) check(env, nxrt_set_session_admission(raw, reinterpret_cast<NxrtAdmission *>(host)));
+        if (limit) check(env, nxrt_limit_model_load_bytes(raw, static_cast<size_t>(limit)));
+        NxrtModel *model = nullptr;
+        check(env, nxrt_inspect_workflow_model(utf8(env, path).c_str(), raw, &model));
+        return reinterpret_cast<jlong>(model);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_ModelNative_descriptors(JNIEnv *env, jobject, jlong ptr) {
+    return guarded<jbyteArray>(env, [&] {
+        const uint8_t *data = nullptr;
+        size_t size = 0;
+        check(env, nxrt_workflow_model_descriptors(reinterpret_cast<NxrtModel *>(ptr), &data, &size));
+        return bytes(env, data, size);
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_ModelNative_prepare(JNIEnv *env, jobject, jlong ptr, jbyteArray key) {
+    guarded<int>(env, [&] {
+        check(env, nxrt_prepare_tensor_model(reinterpret_cast<NxrtModel *>(ptr), key ? utf8(env, key).c_str() : nullptr));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_ModelNative_run(
+    JNIEnv *env, jobject, jlong ptr, jobjectArray names, jobjectArray tensors, jobjectArray outputs) {
+    return guarded<jobjectArray>(env, [&] {
+        return run(env, reinterpret_cast<NxrtModel *>(ptr), names, tensors, outputs, nxrt_run_tensor_model);
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_ModelNative_close(JNIEnv *, jobject, jlong ptr) {
+    nxrt_release_workflow_model(reinterpret_cast<NxrtModel *>(ptr));
+}
+
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_WorkflowNative_open(
     JNIEnv *env, jobject, jbyteArray path, jbyteArray entry, jint capacity,
     jboolean feedback, jlong limit, jlong host) {
