@@ -2830,6 +2830,22 @@ fn gather_block_quantized_compile_shape_safety(node: &NodeView) -> CompileShapeS
 }
 
 fn matmulnbits_claim(node: &NodeView) -> ClaimResult {
+    if node.domain() == nxrt_ir::RUNTIME_DOMAIN {
+        // Another provider may have attached arithmetic such as a narrow
+        // dequantized store. Only claim the unmodified projection contract.
+        let known = [
+            "K",
+            "N",
+            "bits",
+            "block_size",
+            "accuracy_level",
+            "weight_prepacked",
+        ];
+        require!(
+            node.num_attributes() == Some(known.iter().filter(|name| node.has_attr(name)).count()),
+            "private MatMulNBits requires plain packed projection attributes"
+        );
+    }
     let nin = node.num_inputs();
     require!(node.num_outputs() >= 1, "requires at least one output");
     let out = match node.output_info(0) {

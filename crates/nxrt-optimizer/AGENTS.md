@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Supply the original projection node to bias admission so providers can check arithmetic before redirecting the result. Keep provider-specific rounding decisions local.
 - Require the provider to supply the target domain for nonstandard fusion outputs. Preserve standard operator identities where possible. Ingress must preserve accumulation, optional output slots and version constraints independently of optional fusion.
 - Supply composable rule sets and typed match results. Keep diagnostics optional and preserve mandatory preparation under every selection.
 - Verify broadcast targets from exact dataflow or static extents. Keep state writers and their index tensors explicit. Preserve private attention scales, rotary signs and normalization constants unless their values and use boundaries prove the standard replacement.

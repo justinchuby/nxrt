@@ -43,6 +43,9 @@ Use optimizer selection for private intermediates. Keep revision lookup
 separate from ordered launch selection and preserve rejection diagnostics
 when falling back to the general implementation.
 
+Check private v1 and upstream MatMulNBits through the same projection
+rules. Keep Native private registrations out of ORT descriptors. Preserve
+the input domain on concatenation and decline unsupported weight rounding.
 Use the shared projection-bias rewrite for imported MatMulNBits. Keep
 capture eligibility, group index support and post-round launch selection
 local. Test overridable initializers separately from persistent banks.

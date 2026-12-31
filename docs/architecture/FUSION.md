@@ -3871,6 +3871,27 @@ MatMul was the slowest ratio in both. A preliminary 51-run MatMul
 ratio of 1.142 reversed to 0.957 at 201 runs in reverse order.
 These are short fixture timings, with no application speedup claim.
 
+#### Native CUDA projection admission
+
+The CUDA [standalone registry](../../crates/nxrt-ep-cuda/src/kernels/mod.rs)
+registers the private projection at v1 only and leaves the upstream
+plugin descriptor list unchanged. The [CUDA passes](../../crates/nxrt-ep-cuda/src/optimizer.rs)
+use the same bias, gate/up, residual normalization and QKV recognition
+for both spellings. Gate/up and QKV require one source domain. QKV
+keeps that domain on the concatenated projection. The bias and RMS
+folds still carry runtime-only markers and skip portable graph export.
+Migrating those markers to independent wire calls remains open.
+
+Run `cargo test -p nxrt-ep-cuda --features fusion-ablation --lib`.
+The host checks exercise exact registration with an unreachable factory,
+toggle each rule, inspect changed and skipped counts, then serialize and
+reload the fixture. These checks cannot establish CUDA device execution,
+completion, workspace usage or latency. The private affine rounding flag
+requires a separate store that the current CUDA path cannot guarantee.
+MLX also declines additional private attributes. Its strict session test
+runs the plain call first and checks the provider decline after adding
+the rounding flag.
+
 #### Projection worker sensitivity
 
 Use the projection protocol above and the

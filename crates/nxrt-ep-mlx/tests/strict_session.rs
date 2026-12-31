@@ -350,3 +350,51 @@ fn encoded_consumers_decline_invalid_private_contracts() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires a built MLX dylib and Metal GPU"]
+fn private_projection_does_not_drop_extra_rounding() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 32]));
+    let w = graph.create_named_value("w", DataType::Uint8, static_shape([2, 1, 16]));
+    let s = graph.create_named_value("s", DataType::Float32, static_shape([2, 1]));
+    for input in [x, w, s] {
+        graph.add_input(input);
+    }
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    let mut node = Node::new(
+        NodeId(0),
+        "MatMulNBits",
+        vec![Some(x), Some(w), Some(s)],
+        vec![y],
+    );
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+    for (name, value) in [("K", 32), ("N", 2), ("bits", 4), ("block_size", 32)] {
+        node.attributes
+            .insert(name.into(), nxrt_ir::Attribute::Int(value));
+    }
+    let id = graph.insert_node(node);
+    graph.add_output(y);
+    let mut plain = session(graph.clone())?;
+    let a = Tensor::from_f32(&[1, 32], &[1.; 32])?;
+    let b = Tensor::from_raw(DataType::Uint8, vec![2, 1, 16], &[0x99; 32])?;
+    let scales = Tensor::from_f32(&[2, 1], &[0.5, 0.25])?;
+    assert_eq!(
+        plain.run(&[("x", &a), ("w", &b), ("s", &scales)])?[0].to_vec_f32(),
+        [16., 8.]
+    );
+    graph.node_mut(id).attributes_mut().insert(
+        nxrt_optimizer::quantized_matmul::ROUND_AFFINE_WEIGHTS.into(),
+        nxrt_ir::Attribute::Int(1),
+    );
+    let error = session(graph)
+        .err()
+        .context("MLX silently dropped affine rounding")?;
+    ensure!(
+        matches!(error.downcast_ref::<nxrt_session::SessionError>(),
+            Some(nxrt_session::SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {provider, ..})) if provider == "mlx"),
+        "unexpected rejection: {error:#}"
+    );
+    Ok(())
+}
