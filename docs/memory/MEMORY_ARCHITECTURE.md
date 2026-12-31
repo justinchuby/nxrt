@@ -1784,7 +1784,7 @@ when in fact it is 1955 lines.
 | L1 EP memory | §2 | **implemented** | `ExecutionProvider::{allocate, deallocate, copy}` in `nxrt-ep-api` |
 | L2 Weight residency | §3 | **design only** | no `WeightResidencyManager` type exists |
 | L3a DeviceGovernor | §4 | **implemented under its old name** | `ResourcePlan`, `crates/nxrt-scheduler/src/governor.rs` |
-| L3b HostLedger | §5 | **implemented; adapter in `HostAccount`** | `crates/nxrt-memory-governor/src/pressure.rs`, 1955 lines, modelled in `specs/tla/PressureProtocol.tla` |
+| L3b HostLedger | §5 | **implemented with shared workspace tickets** | `crates/nxrt-memory-governor/src/pressure.rs`, modelled in `specs/tla/PressureProtocol.tla` |
 | L4 ClusterCoordinator | §6 | **design only** | no type exists |
 | Lease contract | §1.1 | **implemented** | `crates/nxrt-memory-governor` |
 | Memory mechanism contracts | #1186 Phases 1-2 | **implemented** | low-dependency `crates/nxrt-memory-api`; existing governor paths re-export the moved types and traits |
@@ -4299,12 +4299,11 @@ maps through it yet.
 Two things follow that are worth stating plainly, because both are the kind of
 gap that reads as "already handled" from the prose:
 
-- **`HostLedger`'s first caller is `HostAccount`** (#598), which adapts
-  it to the lease contract in §1.1. Before that it had no callers at all outside
-  trace-event definitions: the ticketed protocol, its TLA+ model, and its
-  priority/aging arbitration were all real and all unreached. The engine still
-  charges a private ledger; swapping that for the adapter changes runtime
-  behaviour and is deliberately a separate change.
+- **Hosted workspace tickets** use the pressure protocol for priority
+  and FIFO aging. Each grant retains a physical lease from the manager's
+  host ledger. Direct releases and shared pool changes wake waiting callers.
+  Standalone ticket domains can expose whole-allocation returns through
+  the lease interface with HostLedger::account.
 - **Activations can now be sized, and still are not.** §4.6's
   `VramBreakdown.activations_bytes` is hardcoded to `0`. `nxrt-memory`
   is a liveness-based activation planner, and it now has

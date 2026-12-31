@@ -4,7 +4,7 @@ use std::sync::{Condvar, OnceLock};
 use std::time::Instant;
 
 #[derive(Debug, Default)]
-pub(super) struct Changes(OnceLock<(Mutex<u64>, Condvar)>);
+pub(super) struct Changes(pub(super) OnceLock<(Mutex<u64>, Condvar)>);
 
 impl Changes {
     pub(super) fn notify(&self) {
@@ -72,7 +72,7 @@ impl MemoryLedger {
 }
 
 impl LeaseLedger {
-    fn try_acquire(
+    pub(super) fn try_acquire(
         self: &Arc<Self>,
         tier: Tier,
         bytes: u64,

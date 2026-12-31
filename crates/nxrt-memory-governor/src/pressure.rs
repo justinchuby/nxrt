@@ -87,7 +87,9 @@ pub enum PressureError {
     },
 }
 mod account;
-pub use account::HostAccount;
+mod workspace;
+
+pub use workspace::{WorkspaceGrant, WorkspaceQueue, WorkspaceTicket};
 
 /// Arbitration rounds before a waiting request becomes mature and is ordered
 /// ahead of non-matured work.
@@ -369,6 +371,7 @@ struct TraceClock {
 /// One authoritative ledger entry, keyed by [`PressureRequestId`].
 #[derive(Debug)]
 struct LedgerEntry {
+    backing: Option<crate::MemoryLease>,
     owner: LocalDeviceId,
     bytes: u64,
     priority: HostPriority,
@@ -465,6 +468,7 @@ pub struct HostLedger {
 }
 
 struct HostLedgerInner {
+    backing: Option<Arc<crate::LeaseLedger>>,
     memory_authority_id: crate::MemoryAuthorityId,
     ledger: Mutex<Ledger>,
     mailbox: Mutex<CancelMailbox>,
@@ -536,6 +540,7 @@ impl HostLedger {
 
         Ok(Self {
             inner: Arc::new(HostLedgerInner {
+                backing: None,
                 memory_authority_id: crate::MemoryAuthorityId::new(
                     nxrt_memory_api::DeviceKey::HOST,
                 ),
@@ -603,6 +608,7 @@ impl HostLedger {
         ledger.entries.insert(
             request_id,
             LedgerEntry {
+                backing: None,
                 owner: request.owner,
                 bytes: request.bytes,
                 priority: request.priority,
@@ -858,6 +864,7 @@ impl HostLedger {
                     Self::wake_all(wakeups);
                     return Ok(TimeoutOutcome::NoOp);
                 };
+                entry.backing = None;
                 entry.state = PressureState::Failed(PressureError::HostPressureTimeout {
                     request_id: request_id.get(),
                 });
@@ -887,6 +894,7 @@ impl HostLedger {
                     Self::wake_all(wakeups);
                     return Ok(TimeoutOutcome::NoOp);
                 };
+                entry.backing = None;
                 entry.state = PressureState::Failed(PressureError::HostPressureTimeout {
                     request_id: request_id.get(),
                 });
@@ -1158,6 +1166,14 @@ impl HostLedger {
         });
 
         let mut wakeups = Vec::new();
+        // A concurrent external release must not let a lower priority
+        // candidate spend capacity that was unavailable to an earlier one.
+        // Reserve any new headroom for the next wake and ordered pass.
+        let mut headroom = self
+            .inner
+            .backing
+            .as_ref()
+            .map_or(ledger.free, |books| books.available(crate::Tier::Host));
         for (request_id, matured, _, _) in candidates {
             let Some(bytes) = ledger.entries.get(&request_id).map(|entry| entry.bytes) else {
                 return Err(PressureError::HostLedgerInvariant {
@@ -1165,7 +1181,7 @@ impl HostLedger {
                     reason: format!("candidate {request_id} disappeared during arbitration"),
                 });
             };
-            if ledger.free < bytes {
+            if headroom < bytes {
                 if matured {
                     // Preserve newly returned capacity for the oldest matured
                     // request instead of letting younger work repeatedly steal
@@ -1174,7 +1190,32 @@ impl HostLedger {
                 }
                 continue;
             }
+            // A shared queue has no independent physical budget. Reserve on
+            // the allocator's books before publishing any protocol grant.
+            let backing = if let Some(books) = &self.inner.backing {
+                match books.try_acquire(
+                    crate::Tier::Host,
+                    bytes,
+                    crate::MemoryRole::Workspace { step_scoped: true },
+                    crate::HolderId::new(request_id.get()),
+                ) {
+                    Ok(lease) => Some(lease),
+                    Err(crate::MemoryError::TierExhausted { .. }) if matured => break,
+                    Err(crate::MemoryError::TierExhausted { available, .. }) => {
+                        headroom = headroom.min(available);
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(PressureError::InvalidHostRequest {
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            } else {
+                None
+            };
             // Reserve bytes first so a fresh request cannot steal them.
+            headroom -= bytes;
             ledger.free = checked_sub(ledger.free, bytes, "grant reserve")?;
             let alloc_id = PhysicalAllocationId::new(ledger.next_alloc);
             ledger.next_alloc += 1;
@@ -1194,6 +1235,7 @@ impl HostLedger {
                 pinned: entry.pinned,
             };
             let owner = entry.owner;
+            entry.backing = backing;
             entry.state = PressureState::Granted(allocation);
             wakeups.push(entry.notify.clone());
 
