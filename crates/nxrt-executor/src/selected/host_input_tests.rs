@@ -539,7 +539,7 @@ fn public_scoped_host_input_output_fallback_owns_its_output_after_the_source_dro
 #[test]
 fn managed_dynamic_input_replacement_records_original_arena_owner_transition() {
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, MemoryLedger, MemoryAuthority, AllocationRegistry};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     for scoped in [false, true] {
         let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
@@ -635,7 +635,7 @@ fn managed_dynamic_input_replacement_records_original_arena_owner_transition() {
 #[test]
 fn temporary_host_arena_restores_original_managed_slots_after_second_run_error_and_unwind() {
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, MemoryLedger, MemoryAuthority, AllocationRegistry};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     for failure in [0, 1, 2] {
         let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
@@ -742,7 +742,7 @@ impl ManagedArenaFixture {
     }
     fn build_protocol(owned_intermediate: bool, warm: bool) -> Self {
         use nxrt_memory_api::DeviceKey;
-        use nxrt_memory_governor::{LeaseLedger, MemoryLedger, AllocationRegistry};
+        use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
         let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
@@ -1432,7 +1432,7 @@ fn temporary_host_arena_rejects_runtime_string_owners_without_changing_ordinary_
 #[test]
 fn temporary_host_arena_cold_scan_readiness_and_begin_reject_without_new_records() {
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, MemoryLedger, MemoryAuthority, AllocationRegistry};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
@@ -1832,7 +1832,7 @@ fn temporary_host_arena_reads_original_inline_and_mapped_initializers_and_retain
  {
     use nxrt_ep_api::resources::ResourceClass;
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, MemoryLedger, MemoryAuthority, AllocationRegistry};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     for external in [false, true] {
         for sync_failure in [false, true] {
             let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
