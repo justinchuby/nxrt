@@ -1,0 +1,76 @@
+schema_version: v3
+default: generate
+state:
+  history: {type: pkg.nxrt.state.KVCache, initial: empty}
+groups:
+  conversation: {members: [history], fork: true}
+components:
+  decoder:
+    graph: graphs/decoder.onnx
+    slots:
+      history: {input: past, successor: present}
+  greedy:
+    graph: graphs/greedy.onnx
+
+functions:
+  org.example.generate@1:
+    components:
+      step:
+        inputs:
+          token: {dtype: int64, shape: []}
+        outputs:
+          logits: {dtype: float32, shape: [vocab]}
+        slots:
+          cache: {type: pkg.nxrt.state.KVCache, successor: true}
+      select:
+        inputs:
+          logits: {dtype: float32, shape: [vocab]}
+        outputs:
+          token: {dtype: int64, shape: []}
+          more: {dtype: bool, shape: []}
+    inputs:
+      seed: {dtype: int64, shape: []}
+      bound: {dtype: int64, shape: []}
+    outputs:
+      stream: {dtype: int64, shape: [], family: events}
+    body:
+      - loop:
+          limit: bound
+          while: active
+          carry:
+            current: {initial: seed, next: chosen}
+            active: {initial: true, next: running}
+          body:
+            - invoke:
+                component: step
+                inputs: {token: current}
+                outputs: {logits: scores}
+            - invoke:
+                component: select
+                inputs: {logits: scores}
+                outputs: {token: chosen, more: running}
+            - emit: {output: stream, mode: event, value: chosen}
+
+programs:
+  generate:
+    inputs:
+      start: {dtype: int64, shape: []}
+      limit: {dtype: int64, shape: []}
+    outputs:
+      tokens: {dtype: int64, shape: [], family: events}
+    body:
+      - call:
+          function: org.example.generate@1
+          components:
+            step: {component: decoder, slots: {cache: history}}
+            select: greedy
+          inputs: {seed: start, bound: limit}
+          outputs: {stream: tokens}
+interfaces:
+  generate_ids:
+    program: generate
+  complete:
+    program: generate
+    contract: org.example.completion@1
+    requirement: optional
+    parameters: {tokenizer: assets/tokenizer.json}
