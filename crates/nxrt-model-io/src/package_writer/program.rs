@@ -50,6 +50,39 @@ pub fn write_loose(product: &Product, path: &Path, mode: WeightExport) -> Result
     Ok(json)
 }
 
+/// Bind only the declared, admitted template bytes. Never search the filesystem
+/// for tokenizer configuration or substitute a default conversation format.
+pub fn generation_template(
+    chat: &generation::Chat,
+    assets: &Names<nxrt_ir::TensorBytes>,
+) -> Result<crate::ChatTemplate> {
+    let load = |path: &str| -> Result<crate::ChatTemplate> {
+        let bytes = assets
+            .get(path)
+            .with_context(|| format!("include chat template {path}"))?;
+        let source = std::str::from_utf8(bytes.as_slice())
+            .with_context(|| format!("use UTF-8 for {path}"))?;
+        ensure!(
+            !source.trim().is_empty(),
+            "provide a nonempty chat template in {path}"
+        );
+        let template = crate::ChatTemplate::from_source_with_special_tokens(
+            source,
+            chat.bos_token.clone(),
+            chat.eos_token.clone(),
+        );
+        template
+            .validate_source()
+            .with_context(|| format!("check chat template {path}"))?;
+        Ok(template)
+    };
+    let mut template = load(&chat.template)?;
+    if let Some(path) = &chat.tool_template {
+        template = template.with_tool_source(load(path)?.source());
+    }
+    Ok(template)
+}
+
 /// Resolve the actual vocabulary before publishing or preparing a decoder.
 /// Padded output columns are allowed. Every stop ID must be selectable.
 pub fn generation_tokenizer(
@@ -107,7 +140,12 @@ pub fn write(
         .declaration();
     for (key, view) in &checked.document().interfaces {
         if view.contract.as_deref() == Some(generation::CONTRACT) {
-            generation_tokenizer(product, &generation::Generation::decode(view)?)
+            let binding = generation::Generation::decode(view)?;
+            if let Some(chat) = &binding.chat {
+                generation_template(chat, product.assets())
+                    .with_context(|| format!("interfaces.{key}: validate chat template"))?;
+            }
+            generation_tokenizer(product, &binding)
                 .with_context(|| format!("interfaces.{key}: validate generation tokenizer"))?;
         }
     }

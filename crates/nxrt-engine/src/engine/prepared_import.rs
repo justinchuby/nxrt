@@ -1448,7 +1448,6 @@ impl PreparedImport {
         let sources =
             super::gguf_sources::admit(selection, &mapping, policy, control, "source.gguf")?;
         let group = super::gguf_sources::index_group(&sources, selection, policy, control)?;
-        let index = &group.index().index;
         let source = &sources[group.index().source_order[0]];
         let root = source
             .source()
@@ -1475,61 +1474,18 @@ impl PreparedImport {
                 )
             })
             .transpose()?;
+        let chat_template = super::gguf_sources::chat(&group, &tokenizer_product)?.map(|chat| {
+            let template = nxrt_model_io::ChatTemplate::from_source_with_special_tokens(
+                chat.template,
+                chat.bos_token,
+                chat.eos_token,
+            );
+            match chat.tool_template {
+                Some(source) => template.with_tool_source(source),
+                None => template,
+            }
+        });
         let tokenizer = tokenizer_product.tokenizer;
-        let chat_template = match (
-            index.metadata.get("tokenizer.chat_template"),
-            index.metadata.get("tokenizer.chat_template.tool_use"),
-        ) {
-            (None, None) => None,
-            (Some(nxrt_loader::GgufMetadataValue::String(template)), tool_use) => {
-                let primary_eos = tokenizer_product.primary_eos_token_id;
-                ensure!(
-                    primary_eos.is_some(),
-                    "GGUF tokenizer.chat_template requires an actual resolved primary EOS id; declare tokenizer.ggml.eos_token_id for embedded JSON instead of guessing among EOG spellings"
-                );
-                let bos = tokenizer_product
-                    .facts
-                    .bos_token_id
-                    .and_then(|id| tokenizer.inner().id_to_token(id));
-                let eos = primary_eos.and_then(|id| tokenizer.inner().id_to_token(id));
-                let mut tmpl = nxrt_model_io::ChatTemplate::from_source_with_special_tokens(
-                    *template, bos, eos,
-                );
-                if let Some(tool_val) = tool_use {
-                    let nxrt_loader::GgufMetadataValue::String(tool_src) = tool_val else {
-                        anyhow::bail!(
-                            "GGUF tokenizer.chat_template.tool_use must be STRING, got {tool_val:?}"
-                        );
-                    };
-                    tmpl = tmpl.with_tool_source(*tool_src);
-                }
-                Some(tmpl)
-            }
-            (None, Some(nxrt_loader::GgufMetadataValue::String(tool_src))) => {
-                let primary_eos = tokenizer_product.primary_eos_token_id;
-                ensure!(
-                    primary_eos.is_some(),
-                    "GGUF tokenizer.chat_template.tool_use requires an actual resolved primary EOS id; declare tokenizer.ggml.eos_token_id"
-                );
-                let bos = tokenizer_product
-                    .facts
-                    .bos_token_id
-                    .and_then(|id| tokenizer.inner().id_to_token(id));
-                let eos = primary_eos.and_then(|id| tokenizer.inner().id_to_token(id));
-                Some(
-                    nxrt_model_io::ChatTemplate::from_source_with_special_tokens(
-                        *tool_src, bos, eos,
-                    )
-                    .with_tool_source(*tool_src),
-                )
-            }
-            (Some(value), _) => anyhow::bail!(
-                "GGUF tokenizer.chat_template must be STRING, got {value:?}; provide an authored executable Jinja template rather than an unsupported representation"
-            ),
-            (None, Some(value)) => {
-                anyhow::bail!("GGUF tokenizer.chat_template.tool_use must be STRING, got {value:?}")
-            }
-        };
         let codec = tokenizer.inner().byte_decoder_info();
         let byte_level = codec.byte_level || codec.byte_fallback;
         ensure!(

@@ -5,6 +5,11 @@ use crate::MetadataError;
 use serde::de::value::MapDeserializer;
 
 #[derive(Deserialize)]
+struct GenerationFiles {
+    tokenizer: String,
+    chat: Option<generation::Chat>,
+}
+#[derive(Deserialize)]
 struct Tokenizer {
     tokenizer: String,
 }
@@ -84,7 +89,17 @@ pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
         let p = view.parameters.as_ref().unwrap_or(&empty);
         let field = format!("interfaces.{key}.parameters");
         match view.contract.as_deref() {
-            Some("pkg.nxrt.text.generate@1" | "pkg.nxrt.text.entailment@1") => {
+            Some(generation::CONTRACT) => {
+                let files = decode::<GenerationFiles>(p, &field)?;
+                add(files.tokenizer, format!("{field}.tokenizer"))?;
+                if let Some(chat) = files.chat {
+                    add(chat.template, format!("{field}.chat.template"))?;
+                    if let Some(tool) = chat.tool_template {
+                        add(tool, format!("{field}.chat.tool_template"))?;
+                    }
+                }
+            }
+            Some("pkg.nxrt.text.entailment@1") => {
                 add(
                     decode::<Tokenizer>(p, &field)?.tokenizer,
                     format!("{field}.tokenizer"),

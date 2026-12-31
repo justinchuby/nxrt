@@ -6,7 +6,25 @@ pub const CONTRACT: &str = "pkg.nxrt.text.generate@1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Chat {
+    /// Package-relative UTF-8 Jinja source.
+    pub template: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_template: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bos_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eos_token: Option<String>,
+    /// A rendered prompt may already contain its boundary tokens.
+    pub add_special: bool,
+    pub parse_special: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Generation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Chat>,
     pub tokenizer: String,
     pub add_special: bool,
     pub parse_special: bool,

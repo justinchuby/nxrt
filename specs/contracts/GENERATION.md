@@ -8,7 +8,7 @@ The [architecture](../../docs/architecture/INFERENCE_METADATA.md#who-chooses-the
 separates driver selection from authored selection. The tiny catalogue
 shows two optional views over one logits program. The mobile completion
 driver shares the Rust policy compiler and token selector with v3 programs.
-Its current workflow loader still reads a versioned extension. Discovery
+The snapshot completion path still reads a versioned extension. Discovery
 of the tokenizer alone does not establish driver support.
 
 ## Use a Rust application model
@@ -26,6 +26,37 @@ Add `pkg.nxrt.text.generate@1` to `EngineConfig::disabled_workflow_drivers`
 to disable that contract at runtime. A required driver fails preparation.
 Optional driver loss preserves direct calls. A projection-only handle
 cannot open a generation driver or call its underlying program directly.
+
+## Chat prompts
+
+An optional `parameters.chat` binding on a generation interface names the
+package assets to use when the caller supplies messages. For example,
+
+```yaml
+chat:
+  template: chat/default.jinja
+  tool_template: chat/tool_use.jinja
+  bos_token: "<s>"
+  eos_token: "</s>"
+  add_special: false
+  parse_special: true
+```
+
+`template` is a relative path to UTF-8 Jinja. The optional `tool_template`
+selects a separate source for nonempty tool definitions. Both sources must
+be present when declared. Boundary spellings are optional. The two required
+encoding flags apply to rendered prompts independently of raw text settings.
+Importers request special-token parsing without adding a second set of
+boundary tokens. The template controls placement of those tokens.
+
+A generation descriptor reports `chat: true` when this binding is declared.
+Use `TextGenerator::encode_chat` or `TokenPrompt::Chat` with messages, optional
+JSON tool definitions and caller-provided `TemplateLimits` for output bytes and
+VM operations. The stream also checks the encoded prompt token ceiling.
+The driver sets `add_generation_prompt` and renders once before generation.
+Structural media inputs require a media-capable program. Missing templates
+fail explicitly. A raw text or ID prompt does not request template rendering.
+Tool definitions affect prompt formatting only. The caller owns tool execution.
 
 ## Bind one logits program
 

@@ -11,7 +11,7 @@ fn checkpoint(dir: &Path) {
         "tie_word_embeddings":false,"torch_dtype":"float32","eos_token_id":2
     });
     fs::write(dir.join("config.json"), config.to_string()).unwrap();
-    fs::write(dir.join("tokenizer.json"),json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"a":0,"b":1,"eos":2,"c":3,"d":4,"e":5,"f":6},"unk_token":"a"}}).to_string()).unwrap();
+    fs::write(dir.join("tokenizer.json"),json!({"version":"1.0","pre_tokenizer":{"type":"Whitespace"},"model":{"type":"WordLevel","vocab":{"a":0,"b":1,"eos":2,"c":3,"d":4,"e":5,"f":6},"unk_token":"a"}}).to_string()).unwrap();
     let mut header = json!({});
     let mut data = Vec::new();
     for (key, dims) in [
@@ -307,6 +307,13 @@ fn generation_import_and_moved_reload() -> anyhow::Result<()> {
     use onnx_transformers_importer::{CheckpointExport, ExportTarget, import_for_export};
     support::roundtrip(|root| {
         checkpoint(root);
+        fs::write(root.join("tokenizer_config.json"), json!({
+            "bos_token":{"content":"b"},
+            "chat_template":[
+                {"name":"default","template":"{{ bos_token }} {{ messages[0].content.split(' ')[1] }}"},
+                {"name":"tool_use","template":"{{ tools[0].name }}"}
+            ]
+        }).to_string())?;
         fs::write(
             root.join("generation_config.json"),
             json!({"do_sample":true,"top_k":0,"top_p":0.95,"temperature":0.8}).to_string(),
