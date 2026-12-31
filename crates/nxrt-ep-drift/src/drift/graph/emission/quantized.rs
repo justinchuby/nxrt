@@ -1,8 +1,12 @@
 use super::*;
 impl Emitter<'_, '_> {
-    pub(super) fn split_projection(&mut self, id: NodeId, sg: Q8SplitGate) -> Result<()> {
-        let graph = self.plan.graph;
-        let node = graph.node(id);
+    pub(super) fn split_projection(&mut self, sg: fixed::Split, selected: bool) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let graph = self.revision.graph();
+        let spec = sg
+            .geometry(graph)
+            .ok_or_else(|| invalid("Q8SplitGate requires two equal groups of channels per head"))?;
         let input_shape = logical_shape(graph, sg.activation)?;
         let activation = bind_value(
             graph,
@@ -16,29 +20,82 @@ impl Emitter<'_, '_> {
             &mut self.inputs.values,
             sg.weights,
         )?;
-        let out0_shape = tensor(graph, sg.out0)?.shape();
-        let out1_shape = tensor(graph, sg.out1)?.shape();
-        let (v0, v1) = crate::packed_matmul::emit_graph_q8_split_gate(
-            &mut self.builder,
-            node,
-            &activation,
-            &weights,
-            &input_shape,
-            sg.groups,
-            sg.half_width,
-            out0_shape,
-            out1_shape,
-            sg.out1_flat,
-            sg.apply_sigmoid,
-        )?;
-        self.inputs.values.insert(sg.out0, v0);
-        self.inputs.values.insert(sg.out1, v1);
+        let out0 = tensor(graph, sg.out0)?.shape();
+        let out1 = tensor(graph, sg.out1)?.shape();
+        let (q, gate) = if self.plan.subgroup
+            && crate::drift::builder::supports_x(self.device_info, 32)
+            && (selected || enabled!(DriftQ8SplitGate, api))
+        {
+            let pair = crate::packed_matmul::emit_graph_q8_split_gate(
+                &mut self.builder,
+                &spec.matrix,
+                &activation,
+                &weights,
+                &input_shape,
+                spec.groups,
+                spec.width,
+                out0,
+                out1,
+                spec.flat,
+                sg.sigmoid == 1,
+            )?;
+            committed!(DriftQ8SplitGate, api);
+            pair
+        } else {
+            let mut projected = input_shape.clone();
+            *projected
+                .last_mut()
+                .ok_or_else(|| invalid("Q8SplitGate requires a channel axis"))? =
+                2 * spec.groups * spec.width;
+            let raw = crate::packed_matmul::emit_matrix(
+                &mut self.builder,
+                &spec.matrix,
+                &activation,
+                &weights,
+                &input_shape,
+                (DataType::Uint8, &logical_shape(graph, sg.weights)?),
+                &projected,
+                self.plan.subgroup,
+                false,
+                None,
+                None,
+                None,
+            )?;
+            let (h, c) = (spec.groups as i32, spec.width as i32);
+            let grouped = self.builder.reshape(&raw, [1, 1, h, 2 * c])?;
+            let q = self.builder.slice(&grouped, [0; 4], [1, 1, h, c], [1; 4])?;
+            let mut gate = self
+                .builder
+                .slice(&grouped, [0, 0, 0, c], [1, 1, h, 2 * c], [1; 4])?;
+            if sg.sigmoid == 1 {
+                gate = self.builder.unary(Unary::Sigmoid, &gate)?;
+            }
+            (
+                self.builder.reshape(&q, out0)?,
+                self.builder.reshape(&gate, out1)?,
+            )
+        };
+        self.inputs.values.insert(sg.out0, q);
+        self.inputs.values.insert(sg.out1, gate);
         Ok(())
     }
 
-    pub(super) fn kv_pair(&mut self, kv: Q8KvPair, selected: bool) -> Result<()> {
+    pub(super) fn kv_pair(
+        &mut self,
+        kv: Q8KvPair,
+        query: Option<fixed::Split>,
+        selected: bool,
+    ) -> Result<()> {
         #[cfg(feature = "fusion-ablation")]
         let api = self.api;
+        let supported =
+            self.plan.subgroup && crate::drift::builder::supports_x(self.device_info, 32);
+        if let Some(q) = query
+            && !(supported && (selected || enabled!(DriftQkv, api)))
+        {
+            self.split_projection(q, false)?;
+            return self.kv_pair(kv, None, false);
+        }
         let g = self.revision.graph();
         let matrix = kv.matrix(g).ok_or_else(|| {
             invalid("Q8ProjectionPair needs matching Q8_0 banks and channel biases")
@@ -48,20 +105,47 @@ impl Emitter<'_, '_> {
         let weights = [bind(kv.weights_a)?, bind(kv.weights_b)?];
         let biases = [
             kv.bias_a.map(&mut bind).transpose()?,
-            kv.bias_b.map(bind).transpose()?,
+            kv.bias_b.map(&mut bind).transpose()?,
         ];
         let input = logical_shape(g, kv.activation)?;
         let output = logical_shape(g, kv.out_a)?;
         let wire = tensor(g, kv.out_a)?.shape();
-        let paired = self.plan.subgroup
-            && crate::drift::builder::supports_x(self.device_info, 32)
-            && (selected || enabled!(DriftParallelPacked, api));
+        let paired =
+            query.is_some() || (supported && (selected || enabled!(DriftParallelPacked, api)));
         let fused = std::array::from_fn(|i| {
             biases[i]
                 .as_ref()
                 .filter(|_| paired && (selected || enabled!(DriftPackedBias, api)))
         });
-        let values = if paired {
+        let values = if let Some(q) = query {
+            let spec = q
+                .geometry(g)
+                .ok_or_else(|| invalid("Q8 QKV requires grouped query and gate channels"))?;
+            let q_weights = bind(q.weights)?;
+            let (vq, vg, a, b) = crate::packed_matmul::emit_graph_q8_qkv_gate(
+                &mut self.builder,
+                &spec.matrix,
+                &matrix,
+                &x,
+                &q_weights,
+                &weights[0],
+                &weights[1],
+                &input,
+                spec.groups,
+                spec.width,
+                tensor(g, q.out0)?.shape(),
+                tensor(g, q.out1)?.shape(),
+                wire,
+                wire,
+                spec.flat,
+                q.sigmoid == 1,
+                fused,
+            )?;
+            self.inputs.values.insert(q.out0, vq);
+            self.inputs.values.insert(q.out1, vg);
+            committed!(DriftQkv, api);
+            [a, b]
+        } else if paired {
             let (a, b) = crate::packed_matmul::emit_graph_q8_kv_pair(
                 &mut self.builder,
                 &matrix,

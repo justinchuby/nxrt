@@ -45,18 +45,15 @@ impl Discovery<'_> {
                     &mut self.quantized.q8_kv_pairs,
                     kv_id,
                     || {
-                        upgrade!(
-                            DriftQkv,
-                            api,
-                            self.layout.selection,
-                            self.layout.skipped_views,
-                            anchor,
-                            [other],
-                            graph.node(other).output_values()
+                        self.layout.selection.upgrade(
+                            selection::Candidate::new(anchor, [other])
+                                .publish(graph.node(other).output_values()),
+                            &mut self.layout.skipped_views,
+                            || enabled!(DriftQkv, api),
                         )
                     },
                 ) {
-                    self.quantized.q8_qkv_gates.insert(anchor, (sg, kv, sg_id));
+                    self.quantized.q8_qkv_gates.insert(anchor, (sg, kv));
                 }
             }
         }

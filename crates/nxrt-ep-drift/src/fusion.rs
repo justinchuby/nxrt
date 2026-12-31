@@ -12,6 +12,8 @@ nxrt_optimizer::fusion_rules! {
     StreamProjectionSlices, "StreamProjectionSlices", "private";
     DriftPackedSwiGluFusion, "DriftPackedSwiGluFusion", "private";
     DriftSwiGluRouterFusion, "DriftSwiGluRouterFusion", "private";
+    DriftQ8SplitFusion, "DriftQ8SplitFusion", "private";
+    DriftQ8QkvFusion, "DriftQ8QkvFusion", "private";
     DriftQ8PairFusion, "DriftQ8PairFusion", "private";
     DriftQ8GateFusion, "DriftQ8GateFusion", "private";
     DriftGatedRmsFusion, "DriftGatedRmsFusion", "private";

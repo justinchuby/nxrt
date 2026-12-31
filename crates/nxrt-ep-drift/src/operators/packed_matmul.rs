@@ -3386,7 +3386,7 @@ MAIN_FUNCTION($0) {{
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_q8_split_gate(
     builder: &mut crate::drift::builder::Builder,
-    proj: &Node,
+    matrix: &Matrix,
     activation: &crate::drift::builder::Value,
     weights: &crate::drift::builder::Value,
     input_shape: &[usize],
@@ -3399,7 +3399,6 @@ pub(crate) fn emit_graph_q8_split_gate(
 ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
     use crate::drift::builder::{Scalar, Tensor};
 
-    let matrix = Matrix::from_node(proj)?;
     let depth = *input_shape
         .last()
         .ok_or_else(|| invalid("Q8 split-gate requires activation depth"))?;
@@ -3544,7 +3543,7 @@ fn pair_bias_ports<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_q8_qkv_gate(
     builder: &mut crate::drift::builder::Builder,
-    q_proj: &Node,
+    mq: &Matrix,
     mk: &Matrix,
     activation: &crate::drift::builder::Value,
     w_q: &crate::drift::builder::Value,
@@ -3567,8 +3566,6 @@ pub(crate) fn emit_graph_q8_qkv_gate(
     crate::drift::builder::Value,
 )> {
     use crate::drift::builder::{Scalar, Tensor};
-
-    let mq = Matrix::from_node(q_proj)?;
 
     let depth = *input_shape
         .last()

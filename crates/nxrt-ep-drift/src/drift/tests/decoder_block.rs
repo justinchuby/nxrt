@@ -5442,7 +5442,7 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
     let wq = g.create_value(DataType::Uint8, static_shape([p_q.len()]));
     let wk = g.create_value(DataType::Uint8, static_shape([p_k.len()]));
     let wv = g.create_value(DataType::Uint8, static_shape([p_v.len()]));
-    for id in [x, wq, wk, wv] {
+    for id in [x, wq] {
         g.add_input(id);
     }
 
@@ -5460,7 +5460,12 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
     let s0_ends = add_i64(&mut g, &[half_width as i64]);
     let s1_starts = add_i64(&mut g, &[half_width as i64]);
     let s1_ends = add_i64(&mut g, &[(2 * half_width) as i64]);
-    let slice_axes = add_i64(&mut g, &[3]);
+    let slice_axes = g.create_value(DataType::Int64, static_shape([1]));
+    let mut literal = Node::new(NodeId(100), "Constant", vec![], vec![slice_axes]);
+    literal
+        .attributes
+        .insert("value_ints".into(), Attribute::Ints(vec![-1]));
+    g.insert_node(literal);
     let shape_flat = add_i64(&mut g, &[1, 1, (groups * half_width) as i64]);
     add_packed_mm(&mut g, 0, x, wq, mq, total_q_cols, depth);
     g.insert_node(Node::new(
@@ -5481,6 +5486,13 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
         vec![Some(rq), Some(s1_starts), Some(s1_ends), Some(slice_axes)],
         vec![gate_s],
     ));
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let split = {
+        let mut split = g.clone();
+        split.add_output(gate_s);
+        split.add_output(q_out);
+        split
+    };
     g.insert_node(Node::new(
         NodeId(4),
         "Reshape",
@@ -5494,6 +5506,8 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
         vec![gate_sig],
     ));
 
+    g.add_input(wk);
+    g.add_input(wv);
     let k_out = g.create_value(DataType::Float32, static_shape([1, 1, kv_cols]));
     let v_out = g.create_value(DataType::Float32, static_shape([1, 1, kv_cols]));
     add_packed_mm(&mut g, 6, x, wk, k_out, kv_cols, depth);
@@ -5505,6 +5519,23 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
     }
 
     let Some(device) = device else {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        let pass = crate::drift::graph::FuseSplit;
+        for (value, slot, param) in [
+            (rq, 1, shape_flat),
+            (q_out, 2, s1_ends),
+            (gate_s, 3, s0_starts),
+        ] {
+            let mut malformed = g.clone();
+            malformed.replace_input(g.value(value).producer().unwrap(), slot, Some(param));
+            pass.run(&mut malformed, &PassContext::new())?;
+            assert!(
+                malformed
+                    .nodes()
+                    .values()
+                    .all(|n| n.op_type != "Q8SplitGate")
+            );
+        }
         // Splitting Q/gate and K/V into two shaders would still pass numerical parity.
         return super::assert_single_shader(&g);
     };
@@ -5516,6 +5547,8 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
         use crate::fusion::Rules;
         let counts = device.api().ablation.snapshot();
         assert_eq!(counts[&Rules::DriftQkv].changed, 1);
+        let split = &counts[&Rules::DriftQ8SplitGate];
+        assert_eq!((split.proposals, split.changed), (1, 0));
         let member = &counts[&Rules::DriftParallelPacked];
         assert_eq!((member.proposals, member.changed), (1, 0));
     }
@@ -5590,6 +5623,68 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
         max_abs_difference(out_v.host_bytes()?, &exp_v) < 1e-4,
         "Q8KvPair V output mismatch"
     );
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        use crate::fusion::Rules;
+        let blank = || vec![f32::NAN; groups * half_width];
+        let raw_gate: Vec<_> = ref_q_full
+            .chunks_exact(2 * half_width)
+            .flat_map(|r| r[half_width..].iter().copied())
+            .collect();
+        let mut wire = crate::drift::graph::check_replay(
+            split,
+            Rules::DriftQ8SplitGate,
+            "Q8SplitGate",
+            |exe| {
+                let mut values = vec![input.clone(), bank_words(&p_q), blank(), blank()];
+                host_run(exe, &mut values, &[0, 1], &[2, 3])?;
+                for (actual, expected) in values[2..].iter().zip([&raw_gate, &exp_q]) {
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| (a - b).abs() < 1e-4)
+                    );
+                }
+                Ok(())
+            },
+        )?;
+        let id = wire.nodes().keys().next().unwrap();
+        wire.node_mut(id)
+            .attributes_mut()
+            .insert("groups".into(), Attribute::Int(3));
+        assert!(!crate::drift::graph::admits_source(&wire));
+        let mut wire =
+            crate::drift::graph::check_replay(g, Rules::DriftQkv, "Q8QKVGatedProjection", |exe| {
+                let mut values = vec![
+                    input.clone(),
+                    bank_words(&p_q),
+                    bank_words(&p_k),
+                    bank_words(&p_v),
+                    ck.clone(),
+                    cv.clone(),
+                    blank(),
+                    blank(),
+                    vec![f32::NAN; kv_cols],
+                    vec![f32::NAN; kv_cols],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2, 3, 4, 5], &[6, 7, 8, 9])?;
+                for (actual, expected) in values[6..].iter().zip([&exp_q, &exp_g, &exp_k, &exp_v]) {
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| (a - b).abs() < 1e-4)
+                    );
+                }
+                Ok(())
+            })?;
+        let id = wire.nodes().keys().next().unwrap();
+        wire.node_mut(id)
+            .attributes_mut()
+            .insert("sigmoid".into(), Attribute::Int(2));
+        assert!(!crate::drift::graph::admits_source(&wire));
+    }
     // Check the standalone pair too. Exposing one raw product must
     // preserve it without disabling the other bank's bias.
     let mut pair = ir();

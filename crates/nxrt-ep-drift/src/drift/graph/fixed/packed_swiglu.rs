@@ -158,15 +158,7 @@ impl OptimizationPass for FusePacked {
         {
             return Ok(());
         }
-        let proposals = PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
-            .closed_replacements(g)?;
-        let mut view = std::borrow::Cow::Borrowed(&*g);
-        let mut members = HashMap::new();
-        for proposal in proposals {
-            let id = proposal.replacement.id();
-            members.insert(id, proposal.source_nodes);
-            view.to_mut().replace_node(id, proposal.replacement);
-        }
+        let ProjectionView { view, members } = projection_view(g)?;
         let Ok(order) = g.topological_order() else {
             return Ok(());
         };

@@ -1446,6 +1446,7 @@ impl ExecutionProvider for DriftProvider {
                 && self.backend.supports_whole_graph()
             {
                 passes.push(Box::new(drift::graph::FusePacked));
+                passes.push(Box::new(drift::graph::FuseSplit));
             }
             passes.push(Box::new(
                 nxrt_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
@@ -1457,6 +1458,7 @@ impl ExecutionProvider for DriftProvider {
                 && self.backend.supports_whole_graph()
             {
                 passes.push(Box::new(drift::graph::FuseQ8Pair));
+                passes.push(Box::new(drift::graph::FuseJoint));
             }
             passes.push(Box::new(
                 nxrt_optimizer::packed_matmul::PackedMatMulFusion::selecting(

@@ -2,9 +2,9 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Candidates {
     pub(super) q8_gated_projs: HashMap<NodeId, Q8ScalarGate>,
-    pub(super) q8_split_gates: HashMap<NodeId, Q8SplitGate>,
+    pub(super) q8_split_gates: HashMap<NodeId, fixed::Split>,
     pub(super) q8_kv_pairs: HashMap<NodeId, Q8KvPair>,
-    pub(super) q8_qkv_gates: HashMap<NodeId, (Q8SplitGate, Q8KvPair, NodeId)>,
+    pub(super) q8_qkv_gates: HashMap<NodeId, (fixed::Split, Q8KvPair)>,
     pub(super) q8_swiglu_routers: HashMap<NodeId, (PackedSwiGluPair, [ProjectionPort; 2])>,
     pub(super) q8_half_pairs: HashMap<NodeId, Q8HalfPair>,
     pub(super) q8_input_gated_projs: HashMap<NodeId, Q8VectorInputGate>,
@@ -74,15 +74,11 @@ impl Discovery<'_> {
             if self.layout.skipped_views.contains(&node.id()) {
                 continue;
             }
-            if let Some(sg) = match_q8_split_gate(graph, node, &self.layout.skipped_views) {
-                if !admit!(
-                    DriftQ8SplitGate,
-                    api,
-                    self.layout.selection,
-                    self.layout.skipped_views,
-                    node.id(),
-                    sg.skipped.iter().copied(),
-                    [sg.out0, sg.out1]
+            if let Some((sg, body)) = match_q8_split_gate(graph, node, &self.layout.skipped_views) {
+                if !self.layout.selection.commit(
+                    selection::Candidate::new(node.id(), body).publish([sg.out0, sg.out1]),
+                    &mut self.layout.skipped_views,
+                    || enabled!(DriftQ8SplitGate, api),
                 ) {
                     continue;
                 }
