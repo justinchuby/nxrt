@@ -14,7 +14,7 @@
 > is pinned to batch 1. The coupled sites that must move together to reach a
 > batch-N decode step, the on-hardware batch-1 baseline, and the proposed
 > increment split are inventoried in
-> [`NATIVE_BATCH_DECODE_2B_IMPL_SCOPING.md`](../../genai/NATIVE_BATCH_DECODE_2B_IMPL_SCOPING.md).
+> [`NATIVE_BATCH_DECODE_2B_IMPL_SCOPING.md`](../genai/NATIVE_BATCH_DECODE_2B_IMPL_SCOPING.md).
 
 ## 1. Executive summary
 

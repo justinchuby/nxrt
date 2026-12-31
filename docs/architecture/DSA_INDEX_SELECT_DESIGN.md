@@ -10,7 +10,7 @@ GLM-5.2 / DeepSeek Sparse Attention (DSA) is *query-dependent* sparse attention:
 each query position scores every candidate key with a small learned "indexer"
 and attends only to its own top-`k` keys. That query-dependent selection is why
 DSA **cannot** be expressed by `com.microsoft::PagedAttention` — PagedAttention
-has no query-dependent sparse-index input (see `docs/models/PAGED_ATTENTION_AUDIT.md`).
+has no query-dependent sparse-index input (see `docs/archive/models/PAGED_ATTENTION_AUDIT.md`).
 
 DSA decomposes cleanly into two halves along one data boundary — the
 `selected_indices` tensor:

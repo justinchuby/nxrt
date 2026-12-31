@@ -12,7 +12,7 @@ cargo test --locked -p nxrt-ep-cpu --lib native_kernel_reference::
 cargo bench -p nxrt-ep-cpu --bench kernels -- 'matmul/(medium|large)/generic/f32'
 ```
 
-The [pre-removal design and measurements](2026-12-03-OUTPUT_BUFFER_REUSE_DESIGN.md) retain the original MLAS
+The [pre-removal design and measurements](../archive/memory/2026-12-03-OUTPUT_BUFFER_REUSE_DESIGN.md) retain the original MLAS
 full-execute and isolated-GEMM probes, including their commands and numerical
 results. These historical measurements are not current native baselines; the
 isolated MLAS probe no longer exists in the active tree.

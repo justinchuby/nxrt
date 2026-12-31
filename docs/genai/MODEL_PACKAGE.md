@@ -1741,5 +1741,5 @@ not publisher authenticity.
   [PR #2255](https://github.com/microsoft/onnxruntime-genai/pull/2255),
   merged 2026-07-13; files and diff reviewed 2026-07-16.
 - Repository-local context:
-  [ONNX_RS.md](../architecture/ONNX_RS.md), [ORT2.md](../architecture/ORT2.md),
+  [ONNX_RS.md](../architecture/ONNX_RS.md), [ORT2.md](../archive/architecture/ORT2.md),
   [DESIGN.md](../architecture/DESIGN.md), and [MINIMAL_BUILD.md](../architecture/MINIMAL_BUILD.md).
