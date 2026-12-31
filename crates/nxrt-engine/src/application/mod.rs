@@ -13,6 +13,8 @@ pub use discovery::{
     Availability, Descriptor, FiniteModel, InspectedModel, Interface, PreviewModel,
     PublicationModel, Selection, SpeechInterface, TensorModel,
 };
+mod finite;
+pub use finite::TensorEntry;
 mod forecast;
 mod grid;
 pub use forecast::{ForecastLimits, GridForecast};
@@ -64,12 +66,20 @@ enum Backend {
         io: ApplicationIo,
         program: Option<Box<ApplicationProgram>>,
     },
-    Forecast(Box<ForecastOwner>),
+    Program(Box<ProgramOwner>),
 }
 
-struct ForecastOwner {
+enum PublicPlan {
+    Grid(Box<forecast::ForecastPlan>),
+    Tensor {
+        entry: TensorEntry,
+        io: ApplicationIo,
+    },
+}
+
+struct ProgramOwner {
     runtime: crate::pipeline::program::ProgramRuntime,
-    plan: forecast::ForecastPlan,
+    plan: PublicPlan,
     resources: crate::EngineResources,
 }
 
@@ -83,37 +93,7 @@ impl ApplicationModel {
             Default::default(),
             &config.onnx_load_limits,
         )? {
-            let doc = inspection.declaration().document();
-            let mut candidates = doc.interfaces.iter().filter(|(_, view)| {
-                view.contract.as_deref() == Some(nxrt_metadata::application::REGULAR_GRID)
-                    && view.program == doc.default
-            });
-            let (name, _) = candidates.next().context(
-                "no grid interface on the default entry, use ProgramRuntime for tensor programs",
-            )?;
-            ensure!(
-                candidates.next().is_none(),
-                "multiple grid interfaces match the default program, select one with GridForecast::bind"
-            );
-            let name = name.clone();
-            let (options, resources) =
-                crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
-            let product = inspection.prepare(None, &[], 0, options.mapping_admission)?;
-            let runtime = crate::pipeline::program::ProgramRuntime::from_product(
-                &product,
-                &options.resources,
-                &Default::default(),
-                Default::default(),
-                options.allocator,
-            )?;
-            let plan = forecast::ForecastPlan::bind(&runtime, &name)?;
-            return Ok(Self {
-                backend: Backend::Forecast(Box::new(ForecastOwner {
-                    runtime,
-                    plan,
-                    resources,
-                })),
-            });
+            return Self::prepare_program(inspection, config, None);
         }
         let engine = match PreparedWorkflowPackage::discover(path, None, &config)? {
             Some(package) => package.into_application_engine()?,
@@ -137,6 +117,68 @@ impl ApplicationModel {
         Self::bind(engine, program)
     }
 
+    /// Run a named public program or its direct tensor projection, independently
+    /// of the default entry and optional application drivers.
+    pub fn open_tensors(path: &Path, config: EngineConfig, entry: TensorEntry) -> Result<Self> {
+        let inspection = nxrt_model_io::program::Inspection::discover(
+            path,
+            Default::default(),
+            &config.onnx_load_limits,
+        )?
+        .context("supply a directory or archive with a v3 program declaration")?;
+        Self::prepare_program(inspection, config, Some(entry))
+    }
+
+    fn prepare_program(
+        inspection: nxrt_model_io::program::Inspection,
+        config: EngineConfig,
+        selected: Option<TensorEntry>,
+    ) -> Result<Self> {
+        let doc = inspection.declaration().document();
+        let (entry, grid) = if let Some(entry) = selected {
+            (entry, None)
+        } else {
+            let entry = doc
+                .default
+                .clone()
+                .context("select a named entry with open_tensors or declare a default program")?;
+            let mut grids = doc.interfaces.iter().filter(|(_, v)| {
+                v.contract.as_deref() == Some(nxrt_metadata::application::REGULAR_GRID)
+                    && v.program == doc.default
+            });
+            let grid = grids.next().map(|(key, _)| key.clone());
+            ensure!(
+                grids.next().is_none(),
+                "multiple grid interfaces match the default program, select one with GridForecast::bind"
+            );
+            (TensorEntry::Program(entry), grid)
+        };
+        let (options, resources) =
+            crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
+        let product = inspection.prepare(None, &[], 0, options.mapping_admission)?;
+        let runtime = crate::pipeline::program::ProgramRuntime::from_product(
+            &product,
+            &options.resources,
+            &Default::default(),
+            Default::default(),
+            options.allocator,
+        )?;
+
+        let plan = if let Some(name) = grid {
+            PublicPlan::Grid(Box::new(forecast::ForecastPlan::bind(&runtime, &name)?))
+        } else {
+            let io = finite::describe(&entry, &runtime)?;
+            PublicPlan::Tensor { entry, io }
+        };
+        Ok(Self {
+            backend: Backend::Program(Box::new(ProgramOwner {
+                runtime,
+                plan,
+                resources,
+            })),
+        })
+    }
+
     fn bind(engine: Engine, program: Option<ApplicationProgram>) -> Result<Self> {
         let workflow = engine
             .package_workflow()
@@ -153,7 +195,10 @@ impl ApplicationModel {
     pub fn io(&self) -> &ApplicationIo {
         match &self.backend {
             Backend::Workflow { io, .. } => io,
-            Backend::Forecast(owner) => owner.plan.io(),
+            Backend::Program(owner) => match &owner.plan {
+                PublicPlan::Grid(plan) => plan.io(),
+                PublicPlan::Tensor { io, .. } => io,
+            },
         }
     }
     pub fn describe_json(&self) -> Result<String> {
@@ -168,7 +213,10 @@ impl ApplicationModel {
             io: self.io(),
             transform: match &self.backend {
                 Backend::Workflow { program, .. } => program.as_ref().map(|p| &p.transform),
-                Backend::Forecast(owner) => Some(owner.plan.transform()),
+                Backend::Program(owner) => match &owner.plan {
+                    PublicPlan::Grid(plan) => Some(plan.transform()),
+                    PublicPlan::Tensor { .. } => None,
+                },
             },
         })?)
     }
@@ -179,23 +227,33 @@ impl ApplicationModel {
                 io,
                 program,
             } => (engine, io, program),
-            Backend::Forecast(owner) => {
+            Backend::Program(owner) => {
                 // The finite convenience API caps request counts. A caller
                 // supplying its own bounds uses GridForecast directly.
                 let bytes =
                     usize::try_from(owner.resources.snapshot().resolved_limits.host_ram_bytes)
                         .unwrap_or(usize::MAX);
-                let limits = ForecastLimits {
-                    steps: 4096,
-                    rows: 4096,
-                    output_bytes: bytes,
-                    step: crate::pipeline::program::Budget {
-                        instructions: 65536,
-                        events: 0,
-                        bytes,
-                    },
+                let step = crate::pipeline::program::Budget {
+                    instructions: 65536,
+                    events: 0,
+                    bytes,
                 };
-                return owner.plan.run(&mut owner.runtime, args, limits, &|| false);
+                return match &owner.plan {
+                    PublicPlan::Tensor { entry, io } => {
+                        finite::run(&mut owner.runtime, entry, io, args, step)
+                    }
+                    PublicPlan::Grid(plan) => plan.run(
+                        &mut owner.runtime,
+                        args,
+                        ForecastLimits {
+                            steps: 4096,
+                            rows: 4096,
+                            output_bytes: bytes,
+                            step,
+                        },
+                        &|| false,
+                    ),
+                };
             }
         };
         validate_args(io, &args)?;

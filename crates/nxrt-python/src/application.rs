@@ -2,7 +2,7 @@
 use super::*;
 use crate::thread_owned::{CallError, SpawnError, ThreadOwned};
 use nxrt_engine::application::{
-    ApplicationIo, ApplicationModel, Argument, Input, Inputs, ScalarKind,
+    ApplicationIo, ApplicationModel, Argument, Input, Inputs, ScalarKind, TensorEntry,
 };
 use pyo3::types::PyBool;
 
@@ -31,6 +31,7 @@ impl ModelPackage {
         py: Python<'_>,
         path: std::path::PathBuf,
         limit: Option<&Bound<'_, PyAny>>,
+        entry: Option<TensorEntry>,
     ) -> PyResult<Self> {
         let context_limit = limit
             .map(|value| {
@@ -46,13 +47,14 @@ impl ModelPackage {
             .transpose()?;
         py.detach(|| {
             let inner = ThreadOwned::new("nxrt-application", move || {
-                ApplicationModel::open(
-                    &path,
-                    nxrt_engine::EngineConfig {
-                        context_limit,
-                        ..Default::default()
-                    },
-                )
+                let config = nxrt_engine::EngineConfig {
+                    context_limit,
+                    ..Default::default()
+                };
+                match entry {
+                    Some(target) => ApplicationModel::open_tensors(&path, config, target),
+                    None => ApplicationModel::open(&path, config),
+                }
             })
             .map_err(|e| match e {
                 SpawnError::Build(e) => PyValueError::new_err(format!("open model package: {e:#}")),
