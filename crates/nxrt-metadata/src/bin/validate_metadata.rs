@@ -4,9 +4,8 @@ use std::path::{Path, PathBuf};
 ///
 /// Two modes, because they answer different questions:
 ///
-/// * **package** (default) — the directory is a complete, loadable package: the
-///   document is valid *and* every artifact it names is present. This is what a
-///   runtime needs before it can run the model.
+/// * **package** (default) checks the document and the presence of its declared
+///   files. Graph signatures and runtime capabilities require preparation.
 /// * **`--metadata-only`** — the document alone is valid. This is what a
 ///   *publisher* needs: a package on a model hub can be hundreds of gigabytes,
 ///   and requiring its weights to be present before its metadata could be
@@ -36,15 +35,10 @@ fn main() {
 
     let mut failed = false;
     for input in paths {
-        let loaded = if metadata_only {
-            document_of(&input)
-        } else {
-            nxrt_metadata::load_metadata_package(&input).map_err(|error| error.to_string())
-        };
-        match loaded {
-            Ok(metadata) => {
+        match validate(&input, metadata_only) {
+            Ok(shape) => {
                 if show_shape {
-                    println!("valid: {} [{}]", input.display(), shape_of(&metadata));
+                    println!("valid: {} [{}]", input.display(), shape);
                 } else {
                     println!("valid: {}", input.display());
                 }
@@ -72,26 +66,63 @@ validate_metadata — check inference metadata
         without its weights -- for example before uploading to a model hub.
 
     validate_metadata --shape [...]
-        Also report how each package classifies: a single decoder (with or
+        Report v3 program and graph counts or classify a pipeline as a single decoder (with or
         without the decode contract), or a composite pipeline and how many graph
         components it names. This is the triage question when migrating a fleet.
 ";
 
-/// Load and validate the document, without requiring the artifacts beside it.
-fn document_of(input: &Path) -> Result<nxrt_metadata::InferenceMetadata, String> {
+fn validate(input: &Path, metadata_only: bool) -> Result<String, String> {
+    use nxrt_metadata::program::{self, Component};
     let path = if input.is_dir() {
         nxrt_metadata::find_metadata_path(input).ok_or_else(|| {
             format!(
-                "no inference_metadata.yaml in {}; a package must declare its metadata",
+                "no inference_metadata.yaml, .yml or .json in {}; declare package metadata",
                 input.display()
             )
         })?
     } else {
         input.to_path_buf()
     };
-    let metadata = nxrt_metadata::load_metadata(&path).map_err(|error| error.to_string())?;
-    nxrt_metadata::validate_metadata(&metadata).map_err(|errors| errors.join("; "))?;
-    Ok(metadata)
+    let source = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    if let Some(checked) =
+        program::discover(&source, Default::default()).map_err(|e| e.to_string())?
+    {
+        let root = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut graphs = 0;
+        for (key, component) in &checked.document().components {
+            if let Component::Graph { graph, .. } = component {
+                graphs += 1;
+                if !metadata_only {
+                    nxrt_metadata::resolve_package_artifact(root, graph, key)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        if !metadata_only {
+            for (asset, field) in checked.assets() {
+                nxrt_metadata::resolve_package_artifact(root, asset, field)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        return Ok(format!(
+            "v3 programs={}, graphs={graphs}, assets={}",
+            checked.document().programs.len(),
+            checked.assets().len()
+        ));
+    }
+    let metadata = if metadata_only {
+        let metadata =
+            nxrt_metadata::parse_metadata(&source, path.extension().and_then(|s| s.to_str()))
+                .map_err(|error| error.to_string())?;
+        nxrt_metadata::validate_metadata(&metadata).map_err(|errors| errors.join("; "))?;
+        metadata
+    } else {
+        nxrt_metadata::load_metadata_package(&path).map_err(|error| error.to_string())?
+    };
+    Ok(shape_of(&metadata))
 }
 
 /// How this package will be executed, which is the migration triage question.

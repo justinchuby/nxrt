@@ -64,9 +64,10 @@ cargo run --locked -p nxrt-metadata --bin validate_metadata -- --metadata-only m
 
 For offline host qualification, populate a directory per stage with the pinned
 graph directly inside it, including any sibling external data. Put bundled
-preprocessing graphs in their stage directories too. Run
+preprocessing graphs in their stage directories too. Place the tokenizer pinned by
+`tiny_tokenizer.json` at `tiny/text.json` beside the TinyStories graph. Run
 `NXRT_CATALOG_ROOT=/absolute/path swift test --filter CatalogTests` from
-`mobile/apple` with the GenAI SDK staged. This exercises real graphs on synthetic
+`mobile/apple` with the Workflow SDK staged. This exercises real graphs on synthetic
 inputs and checks second-call feedback. It does not measure output quality.
 
 Both apps bundle the following unmodified files for the MobileNetV2 example.
