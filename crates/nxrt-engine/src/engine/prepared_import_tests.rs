@@ -512,7 +512,6 @@ fn shared_import_authority() -> Arc<crate::ResourceManager> {
 #[test]
 fn bare_gguf_concurrent_in_memory_preparation_uses_no_disk_and_keeps_real_sources() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryAuthority;
     let source = tempfile::tempdir().unwrap();
     let path = source.path().join("model.gguf");
     let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
