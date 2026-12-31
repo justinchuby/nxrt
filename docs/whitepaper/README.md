@@ -1,6 +1,6 @@
 # Designing for continuous optimization
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:43:06-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:01:32-08:00`
 
 *A white paper on agent-driven software engineering and inference runtime design*
 
@@ -48,7 +48,10 @@ once, and which should the software leave open until it sees a request?
 ### Part II · NXRT as a product and a test of the method
 
 NXRT is an inference runtime for running models across different devices.
-We use it to examine the method against real design decisions.
+Its central portability question is whether a model can bring its own
+inference procedure to an engine that has never seen that model family.
+[Inference metadata](05-portability.md#who-writes-the-inference-loop)
+connects that question to the contracts in Part I.
 
 5. [One model, many executions](05-portability.md) — What should a model
    author be able to take from one machine to another?
