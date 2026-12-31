@@ -397,67 +397,12 @@ pub(crate) struct OrtDecomposedSilu;
 
 pub(crate) struct OrtDecomposedBiasGelu;
 
-/// A CUDA-private node is executable only as the product of a native rewrite.
-pub(crate) struct StandaloneCudaRewrite {
-    op: &'static str,
-    inputs: Box<[Option<ValueId>]>,
-    outputs: Box<[Option<ValueId>]>,
-    epsilon: Option<f32>,
-}
+mod private;
+pub(crate) use private::StandaloneCudaRewrite;
 
-/// CUDA executes the derived node using its internal attributes, not ONNX semantics.
+// A Mul or MatMulNBits with internal execution flags is still runtime-only.
+// Serializing it under its original spelling would change its arithmetic.
 struct StandaloneDecomposedSwiGlu;
-
-impl StandaloneCudaRewrite {
-    fn stamp(node: &mut Node, op: &'static str) {
-        Self::stamp_with_epsilon(node, op, None);
-    }
-
-    fn stamp_with_epsilon(node: &mut Node, op: &'static str, epsilon: Option<f32>) {
-        node.op_type = op.into();
-        node.set_domain(CUDA_DOMAIN);
-        node.set_required_runtime_artifact(Arc::new(Self {
-            op,
-            inputs: node.inputs().into(),
-            outputs: node.outputs().into(),
-            epsilon,
-        }));
-    }
-
-    pub(crate) fn epsilon(node: &Node) -> Option<f32> {
-        node.runtime_artifact::<Self>()?.epsilon
-    }
-
-    pub(crate) fn matches(node: &Node) -> bool {
-        node.domain() == CUDA_DOMAIN
-            && node.attributes.is_empty()
-            && node.overload.is_empty()
-            && node.version.is_none_or(|version| version == 1)
-            && node.runtime_artifact::<Self>().is_some_and(|rewrite| {
-                rewrite.op == node.op_type
-                    && rewrite.inputs.as_ref() == node.inputs()
-                    && rewrite.outputs.as_ref() == node.outputs()
-            })
-    }
-
-    fn protects_uses_of(graph: &Graph, value: ValueId) -> bool {
-        graph
-            .consumers(value)
-            .iter()
-            .any(|&consumer| Self::matches(graph.node(consumer)))
-    }
-
-    pub(crate) fn validate(node: &Node) -> nxrt_ep_api::Result<()> {
-        if node.domain() == CUDA_DOMAIN && !Self::matches(node) {
-            return Err(nxrt_ep_api::EpError::KernelFailed(format!(
-                "cuda_ep: {}::{} lacks a CUDA rewrite artifact for its exact configuration and bindings; export the equivalent standard ONNX operators instead",
-                node.domain(),
-                node.op_type,
-            )));
-        }
-        Ok(())
-    }
-}
 
 pub(crate) fn cuda_optimization_passes(
     device: Option<CudaDeviceCapabilities>,
@@ -1951,7 +1896,7 @@ impl OptimizationPass for CudaSkipRmsNormFusion {
                     CudaRewriteTarget::Standalone => StandaloneCudaRewrite::stamp_with_epsilon(
                         &mut skip,
                         "SkipSimplifiedLayerNormalization",
-                        Some(plan.epsilon),
+                        plan.epsilon,
                     ),
                     CudaRewriteTarget::OrtPlugin => {
                         skip.set_domain(MICROSOFT_DOMAIN);
@@ -2156,7 +2101,7 @@ impl OptimizationPass for CudaFp32ResidualRmsFusion {
                     vec![Some(*a), Some(*b), Some(*scale)],
                     vec![*y, *sum],
                 );
-                StandaloneCudaRewrite::stamp_with_epsilon(&mut fused, op, Some(epsilon));
+                StandaloneCudaRewrite::stamp_with_epsilon(&mut fused, op, epsilon);
                 Ok(Some((add_id, rms_id, fused)))
             },
             |graph, (add_id, rms_id, fused)| {
@@ -3547,7 +3492,7 @@ impl OptimizationPass for CudaSwiGluFusion {
                     fused
                         .attributes
                         .insert(DECOMPOSED_SILU_ATTR.into(), Attribute::Int(1));
-                    if graph.node(silu_id).requires_runtime_artifact() {
+                    if graph.node(silu_id).domain() == CUDA_DOMAIN {
                         fused.set_required_runtime_artifact(Arc::new(StandaloneDecomposedSwiGlu));
                     }
                 }
@@ -5161,7 +5106,7 @@ mod tests {
             let mut altered = skip.clone();
             altered
                 .attributes
-                .insert("epsilon".into(), Attribute::Float(0.1));
+                .insert("epsilon".into(), Attribute::Float(f32::NAN));
             assert!(StandaloneCudaRewrite::validate(&altered).is_err());
             assert_eq!(
                 skip.inputs(),
@@ -5502,7 +5447,14 @@ mod tests {
                 .unwrap_err()
                 .to_string()
         };
-        assert!(encode_error(&graph).contains("DecomposedSilu"));
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+        let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+        let silu = loaded
+            .nodes()
+            .values()
+            .find(|n| n.domain() == CUDA_DOMAIN)
+            .unwrap();
+        assert!(StandaloneCudaRewrite::selected(&loaded, silu));
 
         CudaSwiGluFusion.run(&mut graph, &normal).unwrap();
         assert_eq!(graph.num_nodes(), 1);

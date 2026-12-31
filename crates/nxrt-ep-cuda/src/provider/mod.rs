@@ -1603,6 +1603,16 @@ impl CudaExecutionProvider {
 
     fn validate_execution_surface(&self, node: &Node, opset: u64) -> Result<()> {
         crate::optimizer::StandaloneCudaRewrite::validate(node)?;
+        if node.domain() == crate::CUDA_DOMAIN
+            && matches!(
+                self.conv_transpose_contract,
+                ConvTransposeContract::OrtPlugin
+            )
+        {
+            return Err(EpError::KernelFailed(
+                "CUDA private calls require the standalone native provider".into(),
+            ));
+        }
         if node.domain() == crate::CUDA_DOMAIN && opset != 1 {
             return Err(EpError::KernelFailed(format!(
                 "cuda_ep: {}::{} is internal to opset 1, not {opset}; export the equivalent standard ONNX operators instead",
