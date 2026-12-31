@@ -20,7 +20,7 @@
 //! | logits / hidden outputs | `components.<c>.ports.roles` |
 //! | encoder-hidden / audio inputs | `components.<c>.ports.roles` |
 //! | KV input/output pairs | self-attention `state_service` groups |
-//! | cross-attention KV pairs | `cross_attention` groups |
+//! | encoder projections | writable key/value ports of encoder sources |
 //! | fixed loop-carried state pairs | `recurrent` groups |
 //! | aliasing, layout | the owning group |
 //! | fixed-capacity scatter ABI | `StateUpdate::IndexedScatter` |
@@ -240,6 +240,48 @@ impl<'a> GroupPorts<'a> {
     }
 }
 
+/// Derive encoder projections from declared transitions, independent of
+/// cell labels. Unnumbered single pairs belong to the same layer.
+pub(crate) fn projection_ports(
+    bindings: &BTreeMap<String, crate::schema::StatePortAlias>,
+) -> Result<Vec<&crate::schema::StatePortAlias>, String> {
+    use StatePortRole::{Combined, Key, Value};
+    let mut layers = BTreeMap::new();
+    for (cell, port) in bindings {
+        let Some(role @ (Key | Value | Combined)) = port.role else {
+            continue;
+        };
+        let layer = port.layer.unwrap_or(0);
+        let ports = layers.entry(layer).or_insert_with(BTreeMap::new);
+        if ports.insert(role, port).is_some() {
+            return Err(format!(
+                "duplicate {role:?} projection at {cell} in layer {layer}, bind each role once"
+            ));
+        }
+    }
+    let mut result = Vec::new();
+    for (layer, ports) in layers {
+        match (ports.get(&Key), ports.get(&Value), ports.get(&Combined)) {
+            (Some(k), Some(v), None) if k.access == v.access => {
+                if k.access.is_read_write() {
+                    result.extend([*k, *v]);
+                }
+            }
+            (None, None, Some(pair)) => {
+                if pair.access.is_read_write() {
+                    result.push(*pair);
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "encoder projection layer {layer} requires a key and value with equal access or one combined port"
+                ));
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub(crate) fn is_self_attention(kind: StateKind) -> bool {
     matches!(
         kind,
@@ -395,10 +437,12 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
             if let Some(derived) = derive_static_cache(group, component, &ports) {
                 static_cache = Some(derived);
             }
-        } else if group.binding.kind == StateKind::CrossAttention {
-            for (input, output) in ports.pairs() {
-                cross_kv_inputs.push(input.to_string());
-                cross_kv_outputs.push(output.to_string());
+        } else if group.binding.kind == StateKind::Encoder {
+            // Only explicit projected ports enter the decoder ABI. Ordinary
+            // source tensors and borrowed readers cannot advance a KV pair.
+            for port in projection_ports(&group.binding.ports[component]).ok()? {
+                cross_kv_inputs.push(port.input.clone());
+                cross_kv_outputs.push(port.output.clone()?);
             }
         } else if group.binding.kind == StateKind::Recurrent {
             for (input, output) in ports.pairs() {

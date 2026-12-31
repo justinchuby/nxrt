@@ -2055,9 +2055,7 @@ pub enum StateKind {
     CompressedAttention,
     /// Recurrent/state-space carry, invariant or explicitly bounded in shape.
     Recurrent,
-    /// Cross-attention state keyed by an encoder result.
-    CrossAttention,
-    /// Encoder output retained across decoder steps.
+    /// Encoder source or its explicitly bound projections retained across decoder steps.
     Encoder,
 }
 

@@ -122,11 +122,7 @@ pub fn auxiliary_compute_contract(
     }
     if workflow.serving.as_ref().is_some_and(|serving| {
         serving.state_service.groups.values().any(|group| {
-            group.binding.ports.contains_key(name)
-                && !matches!(
-                    group.binding.kind,
-                    StateKind::Encoder | StateKind::CrossAttention
-                )
+            group.binding.ports.contains_key(name) && group.binding.kind != StateKind::Encoder
         })
     }) {
         return Err(fail(
