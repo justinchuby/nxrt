@@ -45,3 +45,7 @@ and capture boundaries intact when a physical kernel declines.
 Use the provider-local Diagnostics instance for V1 registration and
 queries. Hold the registration on the EP. Report successful execution
 after lazy specialization and keep compiler policy local to the instance.
+
+Run `scripts/check_mlx_ablation.py` for changes to weight dispatch or
+regional receipts. Empty products and gathers must not report a kernel
+launch. Keep grouped bank refusal separate from numerical comparisons.
