@@ -66,6 +66,10 @@ pub struct ExportedFactory {
     /// Strict Device factories may opt into deterministic `closed_replacements`
     /// from their custom passes. Enable only on the Native factory.
     pub device_initializer_rewrites: bool,
+    /// Optional strict Device pass catalog. Each CreateEp owns its own
+    /// registration, even if allocator and stream are factory-shared.
+    #[cfg(feature = "fusion-ablation")]
+    pub device_diagnostics: Option<&'static nxrt_optimizer::ablation::Diagnostics>,
     /// Custom operator domains contributed by this factory. ORT borrows these
     /// pointers until the factory is released.
     pub custom_op_domains: Vec<*mut ort::OrtCustomOpDomain>,
@@ -225,6 +229,8 @@ fn build_factory(
         workspace_execution: None,
         device_initializer_ownership: DeviceInitializerOwnership::None,
         device_initializer_rewrites: false,
+        #[cfg(feature = "fusion-ablation")]
+        device_diagnostics: None,
         custom_op_domains: Vec::new(),
         custom_op_domain_releasers: Vec::new(),
     })
@@ -1285,6 +1291,34 @@ unsafe extern "C" fn factory_create_ep(
         exported_ep.workspace_execution = exported.workspace_execution.clone();
         exported_ep.device_initializer_ownership = exported.device_initializer_ownership;
         exported_ep.device_initializer_rewrites = exported.device_initializer_rewrites;
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(diagnostics) = exported.device_diagnostics {
+            use nxrt_ep_api::abi::extensions::FUSION_OPTIONS_V1;
+            // SAFETY: only this new adapter reads the explicitly declared
+            // extension key. The shared provider is never reconfigured.
+            let config = match unsafe {
+                session_config(
+                    host_api().as_ref(),
+                    "",
+                    &[FUSION_OPTIONS_V1],
+                    session_options,
+                )
+            } {
+                Ok(config) => config,
+                Err(status) => return status,
+            };
+            if let Some(options) = config.options.get(FUSION_OPTIONS_V1) {
+                if !exported.device_initializer_rewrites || exported_ep.host_accessible {
+                    return fail_status(
+                        "CreateEp: fusion diagnostics require strict Device rewrites",
+                    );
+                }
+                exported_ep.device_fusion = match diagnostics.register(options) {
+                    Ok(binding) => Some(binding),
+                    Err(reason) => return fail_status(reason),
+                };
+            }
+        }
         exported_ep.inventories_node_run_state = compile_only;
         if exported.device_initializer_ownership == DeviceInitializerOwnership::Governed {
             match native_session_marker(

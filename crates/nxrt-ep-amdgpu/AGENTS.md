@@ -65,3 +65,7 @@ Keep all Device rewrite modes and pass order in `closed::Profile`.
 Exercise each private rule through the production list with exact
 disablement and ONNX reload of cooperating calls. Count capability
 proposals separately from successful Device compilation and execution.
+
+Advertise only Device-local controls through the optional strict plugin
+catalog. Keep the registration and disable list off shared HIP contexts.
+Use Native strict Device ownership for masked recording modes.

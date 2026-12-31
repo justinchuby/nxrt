@@ -31,3 +31,8 @@ Rebind an already lowered owned Device call only on explicit EP opt-in.
 Require the whole single-call boundary, original initializer routing and
 an unscoped graph kernel. Keep staged partitions and source contractions
 on their existing admission paths.
+
+Allow an opted-in strict Device factory to declare a diagnostics catalog.
+Own its registration in each fresh adapter. Discard capability stages and
+publish accepted rewrites only after every partition and weight binding
+in the Compile call succeeds.

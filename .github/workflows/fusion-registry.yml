@@ -53,7 +53,7 @@ jobs:
           run_test_step "nxrt-ep-cpu fusion" cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation -- local_swish packed_fp32_fusion:: optimizer::normalizer::
           run_test_step "nxrt-ep-cuda fusion" cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu optimizer::private:: rounding_chains l2_normalize reciprocal_of_sqrt fixed_pair_replay:: normalization_cast_fold
           run_test_step "CUDA source ablation matrix" cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- --exact optimizer::tests::source_ablation::cuda_graph_passes_respect_policy_and_reload
-          run_test_step "nxrt-ep-plugin fusion" cargo test --locked -p nxrt-ep-plugin --lib -- verified_packed_members_require_exact_declarations_and_final_routes
+          run_test_step "nxrt-ep-plugin fusion" cargo test --locked -p nxrt-ep-plugin --lib --features fusion-ablation -- device_rewrite_ verified_packed_members_require_exact_declarations_and_final_routes
           run_test_step "nxrt-ep-amdgpu fusion" cargo test --locked -p nxrt-ep-amdgpu --lib --features fusion-ablation -- closed:: cache_attention:: rotary_phase:: residual_rms:: swiglu:: recurrent_region::
           run_test_step "nxrt-ep-qnn fusion" cargo test --locked -p nxrt-ep-qnn --features fusion-ablation --lib
           run_test_step "nxrt-session fusion" cargo test --locked -p nxrt-session --features fusion-ablation --test packed_fusion_perf --test affine_moe
@@ -68,9 +68,10 @@ jobs:
       - name: Verify actual CPU plans and outputs
         run: |
           cargo build --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench
+          cargo build --locked -p nxrt-ep-amdgpu --features fusion-ablation
           cargo build --locked -p nxrt-ep-drift --no-default-features --features fusion-ablation
           "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_cpu_ablation.py --bench target/debug/nxrt-bench
-          python3 scripts/check_fusion_registry.py --bench target/debug/nxrt-bench --drift-library target/debug/libnxrt_ep_drift.so
+          python3 scripts/check_fusion_registry.py --bench target/debug/nxrt-bench --drift-library target/debug/libnxrt_ep_drift.so --amdgpu-library target/debug/libnxrt_ep_amdgpu.so
       - name: Type-check Linux provider adapters without GPU hardware
         run: |
           cargo check --locked -p nxrt-ep-amdgpu -p nxrt-ep-cpu -p nxrt-ep-drift -p nxrt-ep-cuda

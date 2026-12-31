@@ -117,7 +117,7 @@ def audit():
     return catalogs
 
 
-def smoke(binary, registry, mlx_library=None, drift_library=None):
+def smoke(binary, registry, mlx_library=None, drift_library=None, amdgpu_library=None):
     # Verification must stay untimed even when an explicit request fails.
     def check_untimed(row):
         forbidden = {"default_startup", "disabled_startup", "default_ms", "disabled_ms", "speedup"}
@@ -132,6 +132,18 @@ def smoke(binary, registry, mlx_library=None, drift_library=None):
         if expected != observed:
             raise SystemExit(f"{ep} inconsistent CLI entries {sorted(expected ^ observed)}")
 
+
+    if amdgpu_library:
+        # The strict adapter runs provider-local passes only. Shared optimizer
+        # families advertised by the linked EP are not Device controls.
+        listing = subprocess.check_output(
+            [binary, "ablate", "--ep", "amdgpu", "--plugin",
+             "--library", amdgpu_library, "--list"], text=True)
+        observed = {(row["owner"], row["rule"]) for row in map(json.loads, listing.splitlines())}
+        expected = {key for key in registry["amdgpu"] if key[0] == "amdgpu"}
+        if observed != expected:
+            raise SystemExit(f"AMDGPU plugin catalog mismatch {sorted(expected ^ observed)}")
+        print("Verified the strict AMDGPU plugin catalog without HIP")
 
     if drift_library:
         # Discovery must work without opening an accelerator runtime or
@@ -223,9 +235,10 @@ if __name__ == "__main__":
     parser.add_argument("--bench")
     parser.add_argument("--mlx-library", help="trusted MLX plugin built with fusion-ablation")
     parser.add_argument("--drift-library", help="trusted Drift plugin built with fusion-ablation")
+    parser.add_argument("--amdgpu-library", help="trusted AMDGPU plugin built with fusion-ablation")
     args = parser.parse_args()
-    if (args.mlx_library or args.drift_library) and not args.bench:
+    if (args.mlx_library or args.drift_library or args.amdgpu_library) and not args.bench:
         parser.error("plugin verification requires --bench")
     registry = audit()
     if args.bench:
-        smoke(args.bench, registry, args.mlx_library, args.drift_library)
+        smoke(args.bench, registry, args.mlx_library, args.drift_library, args.amdgpu_library)

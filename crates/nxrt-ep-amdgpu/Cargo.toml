@@ -11,7 +11,7 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-fusion-ablation = ["nxrt-optimizer/fusion-ablation"]
+fusion-ablation = ["nxrt-optimizer/fusion-ablation", "nxrt-ep-plugin/fusion-ablation"]
 bundle-runtime = []
 
 [target.'cfg(target_os = "linux")'.dependencies]

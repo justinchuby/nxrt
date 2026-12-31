@@ -16,9 +16,12 @@ pub struct Args {
     /// Enumerate enrolled rules, including required and opaque boundaries.
     #[arg(long)]
     list: bool,
-    /// Discover a host plugin through its optional V1 extension. Use --ep for its provider name.
+    /// Discover a trusted V1 plugin. --ep amdgpu selects Native strict Device execution.
     #[arg(long)]
     plugin: bool,
+    /// Select masked region or aggregate recording for the strict AMDGPU plugin.
+    #[arg(long,requires="plugin",value_parser=["masked","aggregate"])]
+    amdgpu_profile: Option<String>,
     /// Verify selection and output parity without timing.
     #[arg(long)]
     verify_only: bool,
@@ -115,13 +118,10 @@ fn verified_changes(
         .into_iter()
         .filter(|(rule, c)| {
             !off.allows(rule)
-                && (if rule.descriptor().2 == "compiler" {
-                    compiled && c.changed > 0
-                } else {
-                    // Closed replacement passes report proposals at discovery.
-                    // The distinct plan and control skip are also required.
-                    c.changed > 0 || c.proposals > 0
-                })
+                // Another rule may have changed the plan while this
+                // candidate was rejected by the partition boundary.
+                && c.changed > 0
+                && (rule.descriptor().2 != "compiler" || compiled)
                 && observed.get(rule).is_some_and(|x| x.skipped > 0)
         })
         .map(|(rule, _)| format!("{}/{}", rule.key().0, rule.key().1))
@@ -154,6 +154,24 @@ fn compiler_counter_without_different_committed_work_is_unverified() {
     let both = off.without_exact([hidden.clone()]);
     both.changed(hidden);
     assert!(verified_changes(&on, &both, &plan, &other).is_empty());
+}
+
+#[test]
+fn grouped_plan_change_never_credits_a_declined_proposal() {
+    let a = Fusion::new("test", "accepted", "private", None);
+    let b = Fusion::new("test", "rejected", "private", None);
+    let on = Ablation::default().observed();
+    let off = Ablation::default()
+        .without_exact([a.clone(), b.clone()])
+        .observed();
+    assert!(on.select(a.clone()));
+    assert!(on.propose(b.clone()));
+    assert!(!off.select(a));
+    assert!(!off.select(b));
+    assert_eq!(
+        verified_changes(&on, &off, &["fused".into()], &["source".into()]),
+        ["test/accepted"]
+    );
 }
 
 // Timing first use in a separate session would change the provider's
@@ -189,6 +207,10 @@ fn median(v: &mut [f64]) -> f64 {
 }
 impl Args {
     pub fn run(self) -> Result<()> {
+        ensure!(
+            self.amdgpu_profile.is_none() || (self.plugin && self.ep == "amdgpu"),
+            "--amdgpu-profile requires --plugin --ep amdgpu"
+        );
         let catalog = Catalog::discover(&self)?;
         let rules = &catalog.rules;
         if self.list {

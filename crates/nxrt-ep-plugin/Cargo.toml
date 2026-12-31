@@ -9,6 +9,7 @@ keywords = ["onnx", "execution-provider", "plugin", "ffi", "runtime"]
 categories = ["science", "hardware-support"]
 
 [features]
+fusion-ablation = ["nxrt-optimizer/fusion-ablation"]
 # Per-phase dispatch counters and optional timing for issue #1077. Off by
 # default: with the feature disabled the guards are zero-sized and the counter
 # calls are empty, so production builds carry none of it. Timing is gated a

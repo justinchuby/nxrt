@@ -2103,6 +2103,20 @@ These fixtures count zero applied changes. Strict Device partition
 admission, owned packed routing, HIP execution parity and steady-state
 performance require separate evidence on ROCm.
 
+The optional [strict Device diagnostics](EP_GRAPH_PREPARATION.md#measuring-fusion-on-identical-graphs)
+bind an instance ID to each new adapter. The factory and HIP stream can
+be shared. Capability checks apply the same exclusions in a disposable
+stage. Compile tracks accepted source regions after overlap and packed
+route checks. Only admitted rewrites receive change credit. Publish
+partition order and counts together after the final compute info binds
+its weights. A failed batch leaves the previous report intact.
+
+Run `cargo test --locked -p nxrt-ep-plugin --features fusion-ablation --lib device_rewrite_`
+for the two-session, discarded-stage and invalid-root controls.
+The registry workflow compares the Linux library's V1 catalog with the
+local descriptors without opening HIP. Execution on a real device needs
+an independently runnable control and output comparison.
+
 ### AMDGPU cache and recurrent wire contracts
 
 These revision 1 calls in `pkg.nxrt._private.amdgpu` decode through the EP
