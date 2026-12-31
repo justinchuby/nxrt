@@ -77,6 +77,7 @@ when `allow_opset_bump = false`):
 
 | Ingress op (`com.microsoft` opset 1) | Lowered target | Required opset | Guards / exactness notes |
 | --- | --- | --- | --- |
+| `MultiHeadAttention`, `Attention` | Attention, optional QKV projection, Slice, additive mask and cache plane operations | 29 | CPU uses the standard attention kernel. Narrow inputs widen to FP32. Raw padding masks apply the configured additive penalty. Projected caches split and rejoin along axis zero. |
 | `PackedMultiHeadAttention` | Range over cumulative lengths, Equal segment mask, Attention | 29 | Separate token-major Q/K/V without bias. Offsets describe the padded input layout. The packed output depends only on cumulative lengths. CPU recovers PackedVarlenAttention when the mask is private. An observed mask requires quadratic space. |
 | `MatMulNBits` | Unpack, Reshape, optional Slice, DequantizeLinear, Transpose, MatMul and optional Add | 29 | UINT8 blocks of 2/4/8-bit weights. Narrow operands widen to FP32 before accumulation. A bias inside the projection precedes the final Cast. Indexed groups use matching Gather on scales and zero points. |
 | `GatherBlockQuantized` | Gather selected rows of codes, scales and optional zero points, then Unpack and DequantizeLinear | 29 | UINT8 rows storing 2/4/8-bit codes, axis 0, blocked on the last axis. CPU recovers `BlockwiseEmbedding` only when indices and row geometry agree and no internal result escapes. |

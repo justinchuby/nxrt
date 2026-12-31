@@ -3287,20 +3287,6 @@ mod tests {
             ),
             (
                 "Attention",
-                "com.microsoft",
-                1,
-                ("do_rotary", Attribute::Int(1)),
-                &[("num_heads", Attribute::Int(4))],
-            ),
-            (
-                "Attention",
-                "com.microsoft",
-                1,
-                ("past_present_share_buffer", Attribute::Int(1)),
-                &[("num_heads", Attribute::Int(4))],
-            ),
-            (
-                "Attention",
                 "ai.onnx",
                 23,
                 ("qk_matmul_output_mode", Attribute::Int(7)),
@@ -3318,13 +3304,6 @@ mod tests {
                 "ai.onnx",
                 25,
                 ("right_window_size", Attribute::Int(-2)),
-                &[],
-            ),
-            (
-                "MultiHeadAttention",
-                "com.microsoft",
-                1,
-                ("num_heads", Attribute::Int(0)),
                 &[],
             ),
         ];

@@ -152,6 +152,15 @@ impl OptimizationPass for MicrosoftDomainLowering {
                 })?;
             }
             let lowered_opset = match op_type.as_str() {
+                "Attention" | "MultiHeadAttention" => self.try_lower(
+                    graph,
+                    id,
+                    initial_default_opset,
+                    29,
+                    &captured,
+                    &mut emitted,
+                    attention::dense,
+                ),
                 "PackedMultiHeadAttention" => self.try_lower(
                     graph,
                     id,

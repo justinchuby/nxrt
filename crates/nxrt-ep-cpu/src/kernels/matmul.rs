@@ -11432,7 +11432,6 @@ mod weight_cache_accounting {
             // (Q·K^T, ·V), whose operands are not graph-constant, so no
             // constant weight ever reaches a transpose cache.
             "FusedAttention"
-            | "MultiHeadAttention"
             | "GroupQueryAttention"
             | "Attention"
             | "SparseAttention"

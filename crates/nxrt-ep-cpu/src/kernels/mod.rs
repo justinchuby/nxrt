@@ -284,14 +284,6 @@ pub fn input_dtype_constraints_for_op(
     // the float union and go to ORT -- the exact bug this table exists to stop.
     static GQA_SLOTS: &[(usize, &[DataType])] =
         &[(5, I32_ONLY), (6, INDEX_DTYPES), (9, INDEX_DTYPES)];
-    // query, key, value, bias, key_padding_mask, attention_bias, past_key, past_value.
-    static MHA_SLOTS: &[(usize, &[DataType])] = &[(4, INDEX_DTYPES)];
-    // input, weights, bias, mask_index, past, attention_bias.
-    static MSFT_ATTENTION_SLOTS: &[(usize, &[DataType])] = &[(3, INDEX_DTYPES)];
-    // query, key, value, bias, token_offset, cumulative_sequence_length.
-    // The last two are strictly int32 (`packed_multi_head_attention.rs`
-    // rejects anything else). ORT has no CPU kernel for this op, so failing
-    // the union here does not fall back -- it fails session creation.
     // QMoE stores its experts int4/int8-packed in uint8, so the float union
     // rejects the weight and zero-point slots outright. Slot order:
     // input, router_probs, fc1_w, fc1_scales, fc1_bias, fc2_w, fc2_scales,
@@ -373,8 +365,6 @@ pub fn input_dtype_constraints_for_op(
         ("QLinearMatMul", "") => QLINEAR_MATMUL_SLOTS,
         ("RotaryEmbedding", "") => ONNX_ROTARY_SLOTS,
         ("GroupQueryAttention", "com.microsoft") => GQA_SLOTS,
-        ("MultiHeadAttention", "com.microsoft") => MHA_SLOTS,
-        ("Attention", "com.microsoft") => MSFT_ATTENTION_SLOTS,
         ("QMoE", "com.microsoft") => QMOE_SLOTS,
         ("DFT", "") => DFT_SLOTS,
         ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => WINDOW_SLOTS,
@@ -737,8 +727,6 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         | ("FusedGemm", nxrt_ir::RUNTIME_DOMAIN)
         | ("FusedAttention", nxrt_ir::RUNTIME_DOMAIN)
         | ("GroupQueryAttention", "com.microsoft")
-        | ("MultiHeadAttention", "com.microsoft")
-        | ("Attention", "com.microsoft")
         | ("ResidualLayerNormalization", nxrt_ir::RUNTIME_DOMAIN)
         | ("ResidualRmsNormalization", nxrt_ir::RUNTIME_DOMAIN)
         | ("BlockwiseEmbedding", nxrt_ir::RUNTIME_DOMAIN) => FLOAT_DTYPES,
@@ -929,8 +917,6 @@ pub mod matmul_nbits;
 mod matrix_ops;
 pub mod moe;
 pub mod movement_ops;
-pub mod msft_attention;
-pub mod multi_head_attention;
 mod negative_log_likelihood_loss;
 
 mod packed_matmul;
@@ -1717,28 +1703,6 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("CompactGroupQueryAttention", "nxrt.internal", 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(group_query_attention::CompactGqaFactory),
-    );
-    // `com.microsoft::MultiHeadAttention` (opset 1): scaled dot-product
-    // attention with separate Q/K/V inputs (value head size may differ from the
-    // query/key head size), an optional Q/K/V bias, key_padding_mask, additive
-    // attention_bias, causal (`unidirectional`) masking, and an in-op KV cache
-    // (`past_*` → `present_*`). f32 reference kernel matching ORT 1.26.0.
-    rec.register(
-        OpKey::new("MultiHeadAttention", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(multi_head_attention::MultiHeadAttentionFactory),
-    );
-    // `com.microsoft::Attention` (opset 1): the packed-QKV BERT/GPT attention
-    // op. Takes the raw hidden state plus a merged Q/K/V projection weight and
-    // bias, projects `input @ weights + bias`, splits into Q/K/V, then runs the
-    // same SDPA math as MHA. Supports `mask_index` (raw/key-length forms),
-    // `attention_bias`, `unidirectional` causal masking, `qkv_hidden_sizes`,
-    // an explicit `scale`, and the `past`→`present` KV cache. f32 reference
-    // kernel matching ORT 1.26.0; unblocks Whisper's packed-QKV encoder.
-    rec.register(
-        OpKey::new("Attention", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(msft_attention::MsftAttentionFactory),
     );
     // The factory resolves the versioned dilation attribute for the standard op.
     if !standalone {
@@ -4342,7 +4306,7 @@ mod tests {
         );
         assert!(
             reg.lookup("MultiHeadAttention", "com.microsoft", 1)
-                .is_some()
+                .is_none()
         );
         assert!(
             reg.lookup("CausalConvWithState", "com.microsoft", 1)

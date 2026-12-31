@@ -1519,3 +1519,85 @@ fn packed_attention_preserves_segment_boundaries() {
         }
     }
 }
+
+#[test]
+fn dense_attention_keeps_bias_padding_and_present_planes() {
+    for projected in [false, true] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 18);
+        g.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let mut make = |name: &str, ty, dims: &[usize]| {
+            let v = g.create_named_value(name, ty, static_shape(dims.iter().copied()));
+            g.add_input(v);
+            Some(v)
+        };
+        let x = make("x", DataType::Float32, &[1, 2, 1]);
+        let b = make("b", DataType::Float32, &[3]);
+        let mask = make("mask", DataType::Int32, &[1, 3]);
+        let (op, inputs) = if projected {
+            let w = make("w", DataType::Float32, &[1, 3]);
+            let past = make("past", DataType::Float32, &[2, 1, 1, 1, 1]);
+            ("Attention", vec![x, w, b, mask, past])
+        } else {
+            let k = make("k", DataType::Float32, &[1, 2, 1]);
+            let v = make("v", DataType::Float32, &[1, 2, 1]);
+            let pk = make("pk", DataType::Float32, &[1, 1, 1, 1]);
+            let pv = make("pv", DataType::Float32, &[1, 1, 1, 1]);
+            ("MultiHeadAttention", vec![x, k, v, b, mask, None, pk, pv])
+        };
+        let mut out = |name: &str, dims: &[usize]| {
+            let v =
+                g.create_named_value(name, DataType::Float32, static_shape(dims.iter().copied()));
+            g.add_output(v);
+            Some(v)
+        };
+        let y = out("y", &[1, 2, 1]);
+        let outputs = if projected {
+            vec![y, out("present", &[2, 1, 1, 3, 1])]
+        } else {
+            vec![y, out("key", &[1, 1, 3, 1]), out("value", &[1, 1, 3, 1])]
+        };
+        g.insert_node(contrib_node(
+            op,
+            inputs,
+            outputs,
+            HashMap::from([
+                ("num_heads".into(), Attribute::Int(1)),
+                ("unidirectional".into(), Attribute::Int(1)),
+            ]),
+        ));
+        let x = Tensor::from_f32(&[1, 2, 1], &[2., 6.]).unwrap();
+        let k = Tensor::from_f32(&[1, 2, 1], &[0., 0.]).unwrap();
+        let w = Tensor::from_f32(&[1, 3], &[1., 0., 1.]).unwrap();
+        let bias = Tensor::from_f32(&[3], &[0., 0., 1.]).unwrap();
+        let mask = Tensor::from_raw(
+            DataType::Int32,
+            vec![1, 3],
+            &[1i32, 0, 1]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let past = Tensor::from_f32(&[2, 1, 1, 1, 1], &[0., 1.]).unwrap();
+        let pk = Tensor::from_f32(&[1, 1, 1, 1], &[0.]).unwrap();
+        let pv = Tensor::from_f32(&[1, 1, 1, 1], &[1.]).unwrap();
+        let mut feeds = vec![("x", &x), ("b", &bias), ("mask", &mask)];
+        if projected {
+            feeds.extend([("w", &w), ("past", &past)])
+        } else {
+            feeds.extend([("k", &k), ("v", &x), ("pk", &pk), ("pv", &pv)])
+        }
+        let mut session = InferenceSession::from_graph(g).unwrap();
+        assert_eq!(count_msft(session.graph()), 0);
+        let got = session.run(&feeds).unwrap();
+        assert_eq!(got[0].to_vec_f32(), [1., 4.]);
+        assert_eq!(
+            got[1..]
+                .iter()
+                .flat_map(Tensor::to_vec_f32)
+                .collect::<Vec<_>>(),
+            [0., 0., 0., 1., 3., 7.]
+        );
+    }
+}
