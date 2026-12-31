@@ -10345,6 +10345,30 @@ fn check_ngram_gate_and_residual(device: Option<&Device>) -> anyhow::Result<()> 
         // The gate writes raw and normalized values. The residual consumes
         // the raw value and writes both the sum and its normalization.
         assert_eq!(prologue_ports(&gg)?, [(5, 2), (4, 2)]);
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        // Omitted axis and explicit default allowzero are equivalent. A
+        // stale type annotation cannot override the actual shape operand.
+        let mut defaults = gg.clone();
+        defaults
+            .node_mut(NodeId(id - 2))
+            .attributes_mut()
+            .remove("axis");
+        defaults
+            .node_mut(NodeId(id - 1))
+            .attributes_mut()
+            .insert("allowzero".into(), Attribute::Int(0));
+        let mut stale = defaults.clone();
+        stale.replace_input(NodeId(id - 1), 1, Some(sh_4d));
+        for (mut candidate, expected) in [(defaults, true), (stale, false)] {
+            crate::drift::graph::FuseStreamRms.run(&mut candidate, &PassContext::new())?;
+            assert_eq!(
+                candidate
+                    .nodes()
+                    .values()
+                    .any(|n| n.op_type == "ResidualAddRMS"),
+                expected
+            );
+        }
         return Ok(());
     };
     let exec_g = crate::drift::graph::compile(device, &gg)?;
@@ -10446,6 +10470,72 @@ fn check_ngram_gate_and_residual(device: Option<&Device>) -> anyhow::Result<()> 
         max_abs_difference(o_n0.host_bytes()?, &exp_n0) < 1e-5,
         "FusedResidualAddRms norm mismatch"
     );
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        let nodes: Vec<_> = (id - 5..id).map(NodeId).collect();
+        let mut source = gg.isolate_region(
+            &nodes,
+            &[raw, conv_out, hyper, sc_0, sh_4d, sh_3d],
+            &[hyper_out, norm_0],
+        )?;
+        source.set_inputs(vec![raw, conv_out, hyper, sc_0]);
+        // Keep the two Adds in their specified order.
+        let raw_values: Vec<_> = v_cv.iter().map(|v| v * 0.5).collect();
+        let sums: Vec<_> = v_h
+            .iter()
+            .zip(&raw_values)
+            .zip(&v_cv)
+            .map(|((&h, &a), &b)| h + (a + b))
+            .collect();
+        let mut norm = sums.clone();
+        for (row, scale) in norm.chunks_exact_mut(width).zip(v_s0.chunks_exact(width)) {
+            let d = (row.iter().map(|v| v * v).sum::<f32>() / width as f32 + eps).sqrt();
+            for (v, s) in row.iter_mut().zip(scale) {
+                *v = (*v / d) * s;
+            }
+        }
+        for expose in [true, false] {
+            if !expose {
+                source.set_outputs(vec![norm_0]);
+            }
+            let mut wire = crate::drift::graph::check_replay(
+                source.clone(),
+                crate::fusion::Rules::DriftResidualAddRms,
+                "ResidualAddRMS",
+                |exe| {
+                    let mut values = vec![
+                        raw_values.clone(),
+                        v_cv.clone(),
+                        v_h.clone(),
+                        v_s0.clone(),
+                        vec![f32::NAN; flat],
+                        vec![f32::NAN; flat],
+                    ];
+                    host_run(
+                        exe,
+                        &mut values,
+                        &[0, 1, 2, 3],
+                        if expose { &[4, 5] } else { &[5] },
+                    )?;
+                    if expose {
+                        assert_eq!(values[4], sums);
+                    }
+                    assert!(
+                        values[5]
+                            .iter()
+                            .zip(&norm)
+                            .all(|(a, b)| (a - b).abs() < 1e-5)
+                    );
+                    Ok(())
+                },
+            )?;
+            let id = wire.nodes().keys().next().unwrap();
+            wire.node_mut(id)
+                .attributes_mut()
+                .insert("other_first".into(), Attribute::Int(2));
+            assert!(!crate::drift::graph::admits_source(&wire));
+        }
+    }
     Ok(())
 }
 
@@ -12339,6 +12429,30 @@ fn metal_v5_flat_stream_rms_prefill_matches_reference() -> anyhow::Result<()> {
         max_abs_difference(by.host_bytes()?, &expected) < 1e-5,
         "multi-token FlatStreamRms mismatch"
     );
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        let mut wire = crate::drift::graph::check_replay(
+            graph,
+            crate::fusion::Rules::DriftFlatStreamRms,
+            "FlatStreamRMS",
+            |exe| {
+                let mut values = vec![vx.clone(), vs.clone(), vec![f32::NAN; expected.len()]];
+                host_run(exe, &mut values, &[0, 1], &[2])?;
+                assert!(
+                    values[2]
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| (a - b).abs() < 1e-5)
+                );
+                Ok(())
+            },
+        )?;
+        let id = wire.nodes().keys().next().unwrap();
+        wire.node_mut(id)
+            .attributes_mut()
+            .insert("streams".into(), Attribute::Int(3));
+        assert!(!crate::drift::graph::admits_source(&wire));
+    }
     Ok(())
 }
 

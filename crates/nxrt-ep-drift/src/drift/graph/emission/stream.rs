@@ -129,52 +129,53 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn residual_rms(
-        &mut self,
-        spec: crate::drift::prologue_fusion::FusedResidualAddRms,
-    ) -> Result<()> {
-        let graph = self.plan.graph;
-        let inner_a = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            spec.inner_a,
-        )?;
-        let inner_b = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            spec.inner_b,
-        )?;
-        let outer_other = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            spec.outer_other,
-        )?;
-        let scale = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            spec.scale,
-        )?;
-        let sum_t = tensor(graph, spec.sum_out)?;
-        let norm_t = tensor(graph, spec.norm_out)?;
-        let (sum_v, norm_v) = crate::drift::prologue_fusion::emit_residual_add_rms(
-            &mut self.builder,
-            &spec,
-            &inner_a,
-            &inner_b,
-            &outer_other,
-            &scale,
-            sum_t,
-            norm_t,
-        )?;
-        self.inputs.values.insert(spec.sum_out, sum_v);
-        self.inputs.values.insert(spec.norm_out, norm_v);
+    pub(super) fn residual_rms(&mut self, op: fixed::Residual, selected: bool) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let g = self.revision.graph();
+        let geo = op
+            .geometry(g)
+            .ok_or_else(|| invalid("invalid residual stream normalization"))?;
+        let mut bind = |v| bind_value(g, &mut self.builder, &mut self.inputs.values, v);
+        let a = bind(op.a)?;
+        let b = bind(op.b)?;
+        let other = bind(op.other)?;
+        let scale = bind(op.scale)?;
+        let (sum, y) = if self.plan.subgroup
+            && crate::drift::builder::supports_x(self.device_info, 128)
+            && (selected || enabled!(DriftResidualAddRms, api))
+        {
+            let outputs = crate::drift::prologue_fusion::emit_residual_add_rms(
+                &mut self.builder,
+                geo.width,
+                op.epsilon,
+                op.other_first != 0,
+                &a,
+                &b,
+                &other,
+                &scale,
+                tensor(g, op.a)?,
+                tensor(g, op.output)?,
+            )?;
+            committed!(DriftResidualAddRms, api);
+            outputs
+        } else {
+            let inner = self.builder.binary(Binary::Add, &a, &b)?;
+            let (l, r) = if op.other_first != 0 {
+                (&other, &inner)
+            } else {
+                (&inner, &other)
+            };
+            let sum = self.builder.binary(Binary::Add, l, r)?;
+            let y = self.stream_norm(&geo, &sum, &scale, false)?;
+            (sum, y)
+        };
+        if let Some(v) = op.sum {
+            self.inputs.values.insert(v, sum);
+        }
+        self.inputs.values.insert(op.output, y);
         Ok(())
     }
-
     pub(super) fn ngram_hash(
         &mut self,
         spec: crate::drift::prologue_fusion::FusedNgramHash,
@@ -207,38 +208,60 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn flat_norm(&mut self, fusion: FlatStreamRms) -> Result<()> {
-        let graph = self.plan.graph;
-        let node = graph.node(fusion.norm);
-        let rank = logical_shape(graph, node.inputs()[0].unwrap())?.len();
-        let spec = crate::layer_normalization::Spec::rms(
-            node,
-            graph.effective_opset(node).unwrap_or(0),
-            rank,
-        )
-        .expect("matched grouped RMSNormalization");
-        let input = bind_value(
-            graph,
+    pub(super) fn flat_norm(&mut self, op: fixed::Flat, selected: bool) -> Result<()> {
+        let g = self.revision.graph();
+        let geo = op
+            .geometry(g)
+            .ok_or_else(|| invalid("invalid flat stream normalization"))?;
+        let input = bind_value(g, &mut self.builder, &mut self.inputs.values, op.input)?;
+        let scale = bind_value(g, &mut self.builder, &mut self.inputs.values, op.scale)?;
+        let y = self.stream_norm(&geo, &input, &scale, selected)?;
+        self.inputs.values.insert(op.output, y);
+        Ok(())
+    }
+    fn stream_norm(
+        &mut self,
+        geo: &fixed::StreamGeometry,
+        x: &Value,
+        scale: &Value,
+        selected: bool,
+    ) -> Result<Value> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let fixed::StreamGeometry {
+            tokens,
+            streams,
+            width,
+            ref norm,
+        } = *geo;
+        let flat = [1, 1, tokens, streams * width];
+        let scale = self.builder.reshape(scale, [1, 1, streams, width])?;
+        let lanes = if tokens == 1 { 32 } else { 128 };
+        if self.plan.subgroup
+            && crate::drift::builder::supports_x(self.device_info, lanes)
+            && (selected || enabled!(DriftFlatStreamRms, api))
+        {
+            let x = self.builder.reshape(x, flat)?;
+            let y = norm.emit_flat_grouped_rms(
+                &mut self.builder,
+                &x,
+                &scale,
+                tokens,
+                streams,
+                width,
+                true,
+            )?;
+            committed!(DriftFlatStreamRms, api);
+            return Ok(y);
+        }
+        let grouped = self.builder.reshape(x, [1, tokens, streams, width])?;
+        let y = norm.emit_graph_rms(
             &mut self.builder,
-            &mut self.inputs.values,
-            fusion.input,
-        )?;
-        let scale = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            fusion.scale,
-        )?;
-        let result = spec.emit_flat_grouped_rms(
-            &mut self.builder,
-            &input,
+            &grouped,
             &scale,
-            fusion.tokens,
-            fusion.streams,
-            fusion.width,
+            &[0, 1, 2, 3],
             self.plan.subgroup,
         )?;
-        self.inputs.values.insert(fusion.output, result);
-        Ok(())
+        self.builder.reshape(&y, flat)
     }
 }

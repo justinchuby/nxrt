@@ -1143,3 +1143,53 @@ ABBA BAAB order with the same shared/ParallelPackedMatMulFusion control,
 40 warmups and 501 runs each. Default process medians were 290.94 µs
 for A (290.50–292.63) and 285.12 µs for B (282.08–307.83). The ranges
 overlap. No consistent unbiased gain or regression was established.
+
+### Drift stream normalization (P3 checkpoint)
+
+The v1 private `FlatStreamRMS(input, scale)` normalizes each stream
+independently and flattens the result. `ResidualAddRMS(a, b, other, scale)`
+first computes the inner sum of a and b. It preserves the position of
+the other operand via `other_first` and publishes the normalized result
+plus an optional second result for the sum. Both carry stream count
+and epsilon. Checked shapes determine token count and channel width.
+Validate the actual Reshape targets before dropping their inputs.
+
+The provider pass handles exposed boundaries before generic region
+formation. Internal streams remain available for writeback and n-gram
+selection in the compiler. Only the emitted shader increments its
+kernel count. The residual fallback emits the two Adds and can reuse
+the flat kernel. Disabling the flat kernel uses grouped views and
+ordinary RMS normalization. The joint shader still produces both
+physical values when the sum is private.
+
+Run the Drift library with fusion-ablation, including the ignored
+`metal_v5_flat_stream_rms_prefill_matches_reference` and
+`metal_v5_whole_graph_prologue_fusions` tests. They exercise the actual
+provider, round-trip the compiler winners without rediscovery, compare
+against reference math with each kernel on and off and reject malformed
+group counts and operand order. The host prologue test also checks a
+stale shape operand and defaulted attributes.
+
+For release nxrt-bench ablation use opset 29, IR 12 and FP32
+[1,T,2048] inputs. Reshape to [1,T,4,512], apply RMSNormalization
+(axis -1, epsilon 1e-6, scale [4,512]) and restore the original shape.
+Use T=16 for the flat graph. For T=1 normalize c + (x + b), exposing
+the sum first or leaving it private. Reset Python Random(6859) for
+each model and draw uniform floats in [-1,1] for x, b and c when
+present, then scale. Supply little-endian raw inputs, use
+`--ep drift --exact --fusion drift/<rule>` and run verify-only first.
+
+| Graph | Default / graph off µs | Default / kernel off µs |
+| --- | ---: | ---: |
+| Flat prefill | 276.67 / 809.23 | 276.38 / 289.92 |
+| Residual with sum | 283.42 / 589.19 | 291.85 / 304.04 |
+| Residual without sum | 274.19 / 580.79 | 275.40 / 286.29 |
+
+Each column reports medians of four Metal processes with 15 warmups
+and 151 runs. Disable DriftStreamRmsFusion for the graph comparison.
+For the kernel comparison disable DriftFlatStreamRms on prefill and
+DriftResidualAddRms on the residual graphs. All six changed plans with
+corresponding skips and maximum absolute difference 3.58e-7. Both
+residual kernel comparisons matched exactly. Most of the observed
+difference comes from keeping the operations together in the runtime
+plan. These are synthetic subgraph results.

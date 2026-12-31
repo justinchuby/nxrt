@@ -44,6 +44,7 @@ pub(crate) use half_attention::dense_float_source;
 use nxrt_optimizer::selection;
 mod admission;
 mod fixed;
+pub(crate) use fixed::FuseStreamRms;
 use fixed::Q8KvPair;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 pub(in crate::drift) use fixed::check_replay;
@@ -492,6 +493,7 @@ fn shape_dependencies(graph: &Graph, value: ValueId) -> String {
     detail
 }
 
+pub(super) use plan::replay_standard;
 mod views;
 use views::*;
 pub(super) use views::{constant_i64, int64_fill_value, logical_shape, tensor};
@@ -513,7 +515,9 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 /// Require a complete, non-aliased boundary so the plugin input order is exact.
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
-        "Q8HalfPair"
+        "FlatStreamRMS"
+        | "ResidualAddRMS"
+        | "Q8HalfPair"
         | "Q8SplitGate"
         | "Q8QKVGatedProjection"
         | "Q8ProjectionPair"

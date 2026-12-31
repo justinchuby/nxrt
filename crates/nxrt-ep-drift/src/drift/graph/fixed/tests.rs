@@ -58,6 +58,11 @@ pub(in crate::drift) fn check_replay(
 ) -> anyhow::Result<Graph> {
     use crate::fusion::Rules;
     match name {
+        "FlatStreamRMS" | "ResidualAddRMS" => {
+            check_provider(&source, Rules::DriftStreamRmsFusion, name, |ops| {
+                assert!(!ops.contains(&name))
+            })?
+        }
         "Q8HalfPair" => check_provider(&source, Rules::DriftQ8HalfFusion, name, |ops| {
             assert!(!ops.contains(&name))
         })?,

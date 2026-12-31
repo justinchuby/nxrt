@@ -57,15 +57,14 @@ impl Discovery<'_> {
                     &order_pos,
                     &self.layout.skipped_views,
                 ) {
-                    if !upgrade!(
-                        DriftResidualAddRms,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        anchor,
-                        spec.skipped.iter().copied(),
-                        [spec.sum_out, spec.norm_out]
-                    ) {
+                    if fixed::Residual::from_match(&spec).geometry(graph).is_none()
+                        || !self.layout.selection.upgrade(
+                            selection::Candidate::new(anchor, spec.skipped.iter().copied())
+                                .publish([spec.sum_out, spec.norm_out]),
+                            &mut self.layout.skipped_views,
+                            || enabled!(DriftResidualAddRms, api),
+                        )
+                    {
                         continue;
                     }
                     self.terminal.flat_norms.remove(&spec.flat_id);

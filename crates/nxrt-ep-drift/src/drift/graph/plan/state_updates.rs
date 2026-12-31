@@ -251,13 +251,13 @@ impl Discovery<'_> {
                     && !self.layout.skipped_views.contains(&node.id())
                     && !self.layout.skipped_views.contains(&fusion.norm)
                 {
-                    if !admit!(
-                        DriftFlatStreamRms,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        node.id(),
-                        fusion.private_input_view.into_iter().chain([fusion.norm])
+                    if !self.layout.selection.commit(
+                        selection::Candidate::new(
+                            node.id(),
+                            fusion.private_input_view.into_iter().chain([fusion.norm]),
+                        ),
+                        &mut self.layout.skipped_views,
+                        || enabled!(DriftFlatStreamRms, api),
                     ) {
                         continue;
                     }

@@ -770,7 +770,6 @@ pub(super) struct FusedResidualAddRms {
     pub sum_out: ValueId,
     pub norm_out: ValueId,
     pub streams: i32,
-    pub width: i32,
     pub skipped: Vec<NodeId>,
     pub flat_id: NodeId,
 }
@@ -786,7 +785,11 @@ pub(super) fn match_residual_add_rms(
     let mut claimed_outer: HashSet<NodeId> = HashSet::new();
 
     for (&flat_id, fusion) in flat_norms {
-        if fusion.tokens != 1 || fusion.streams != 4 || fusion.width % 4 != 0 || fusion.width > 2048
+        if fusion.private_input_view.is_none()
+            || fusion.tokens != 1
+            || fusion.streams != 4
+            || fusion.width % 4 != 0
+            || fusion.width > 2048
         {
             continue;
         }
@@ -816,6 +819,12 @@ pub(super) fn match_residual_add_rms(
                 return Ok(true);
             }
             let inner_id = capture_node(&matched, "inner")?;
+            if [inner_id, outer_id]
+                .into_iter()
+                .any(|id| super::graph::replay_standard(graph, graph.node(id)).is_none())
+            {
+                return Ok(true);
+            }
             let inner_a = capture_value(&matched, "inner_a")?;
             let inner_b = capture_value(&matched, "inner_b")?;
             let outer_other = capture_value(&matched, "outer_other")?;
@@ -855,6 +864,14 @@ pub(super) fn match_residual_add_rms(
             None => true,
             Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < outer_pos),
         };
+        if let Some(id) = skip_scale
+            && super::graph::replay_standard(graph, graph.node(id)).is_none()
+        {
+            continue;
+        }
+        if scale != fusion.scale && skip_scale.is_none() {
+            continue;
+        }
         if !ready(inner_a) || !ready(inner_b) || !ready(outer_other) {
             continue;
         }
@@ -876,7 +893,6 @@ pub(super) fn match_residual_add_rms(
                 sum_out,
                 norm_out: fusion.output,
                 streams: fusion.streams,
-                width: fusion.width,
                 skipped,
                 flat_id,
             },
@@ -888,7 +904,9 @@ pub(super) fn match_residual_add_rms(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_residual_add_rms(
     builder: &mut Builder,
-    spec: &FusedResidualAddRms,
+    width: i32,
+    epsilon: f32,
+    other_first: bool,
     inner_a: &Value,
     inner_b: &Value,
     outer_other: &Value,
@@ -896,9 +914,8 @@ pub(super) fn emit_residual_add_rms(
     sum_out: Tensor,
     norm_out: Tensor,
 ) -> Result<(Value, Value)> {
-    let slices = spec.width / 4;
-    let streams = spec.streams;
-    let width = spec.width;
+    let slices = width / 4;
+    let streams = 4;
     let stored_scale = scale.storage_view()?;
     let flat_scale = stored_scale.shape() == [1, 1, 1, streams * width];
     let scale_port = if flat_scale { &stored_scale } else { scale };
@@ -913,8 +930,8 @@ pub(super) fn emit_residual_add_rms(
     let rs1 = read_scale("local + 128");
     let rs2 = read_scale("local + 256");
     let rs3 = read_scale("local + 384");
-    let eps_bits = spec.eps.to_bits();
-    let combine = if spec.outer_other_first {
+    let eps_bits = epsilon.to_bits();
+    let combine = if other_first {
         "other + (a + b)"
     } else {
         "(a + b) + other"

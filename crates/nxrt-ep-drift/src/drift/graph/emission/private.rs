@@ -196,9 +196,9 @@ operators! {
     SplitGate(math29::split::Gate) => |ep, _id, value| ep.split_gate(value);
     FlatPair(flat_swiglu::Pair) => |ep, id, value| ep.flat_pair(id, value);
     NgramGate(crate::drift::prologue_fusion::FusedConditionedNgramGate) => |ep, _id, value| ep.ngram_gate(value);
-    ResidualRms(crate::drift::prologue_fusion::FusedResidualAddRms) => |ep, _id, value| ep.residual_rms(value);
+
     NgramHash(crate::drift::prologue_fusion::FusedNgramHash) => |ep, _id, value| ep.ngram_hash(value);
-    FlatNorm(FlatStreamRms) => |ep, _id, value| ep.flat_norm(value);
+
 
     ScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.scatter_pair(value);
     TensorScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.tensor_scatter_pair(value);
@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(call.body.inputs().len(), 1);
         assert_eq!(call.body.nodes().len(), 2);
         let mut fresh = nxrt_ep_api::registry::KernelTable::default();
-        fresh.register(Kind::FlatNorm);
+        fresh.register(Kind::Router);
         assert!(fresh.resolve(&g, id, &()).is_none());
         fresh.register(Kind::Filter);
         assert_eq!(

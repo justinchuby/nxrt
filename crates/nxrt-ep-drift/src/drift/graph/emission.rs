@@ -90,6 +90,8 @@ impl Emitter<'_, '_> {
                         let (q, kv) = op.parts();
                         self.kv_pair(kv, Some(q), selected)
                     }
+                    fixed::Kernel::Flat(op) => self.flat_norm(op, selected),
+                    fixed::Kernel::Residual(op) => self.residual_rms(op, selected),
                     fixed::Kernel::Mixed(op) => self.half_pair(op, selected),
                     fixed::Kernel::KvPair(op) => self.kv_pair(op, None, selected),
                     fixed::Kernel::Packed(op) => self.packed_swi_glu(op, selected),
