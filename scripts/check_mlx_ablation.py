@@ -15,13 +15,15 @@ from onnx import TensorProto as T
 from onnx import helper as h
 from onnx import numpy_helper
 
-# Vary route occupancy across the tiled kernel boundaries. The first
+# Vary route occupancy across the direct and tiled kernel boundaries. The first
 # dimension of W is the number of experts. K and N remain 256 and 128.
 GROUPED = {
     f"qdq_grouped_m{m}_e{experts}_s{selections}": (m, experts, selections)
     for m, experts, selections in [
         (1, 2, 1), (1, 2, 2), (2, 2, 2), (4, 2, 2), (8, 2, 2),
         (15, 2, 2), (16, 2, 2), (32, 2, 2), (2, 8, 2), (8, 8, 2), (32, 8, 2),
+        (33, 2, 2), (64, 2, 2), (128, 2, 2), (256, 2, 2), (512, 2, 2),
+        (1024, 2, 2), (2048, 2, 2),
     ]
 }
 
@@ -131,7 +133,7 @@ CASES = {
     "grouped": ("MlxPackedGrouped", "mlx_packed_tiled_matmul"),
     "gather": ("MlxPackedGather", "mlx_packed_gather"),
     "qdq": ("MlxQdq", "mlx_qdq_matvec"),
-    "qdq_grouped": ("MlxQdq", "mlx_qdq_tiled_matmul"),
+    "qdq_grouped": ("MlxQdq", "mlx_qdq_grouped_n"),
     "qdq_both": ("MlxQdq", "mlx_qdq_integer_matmul"),
     "qdq_matmul": ("MlxQdq", "mlx_qdq_tiled_matmul"),
     **{"lut4" + layout + rounding: ("MlxLut4", "lookup4 decode + MLX GEMM" if rounding else "mlx_lookup4_matmul")
@@ -147,6 +149,7 @@ def source_cases(args, root):
     tests = [
         "encoded_consumers_reload_without_weight_producers",
         "encoded_consumers_decline_invalid_private_contracts",
+        "reloaded_grouped_qdq_checks_live_routes_before_every_launch",
         "lookup4_reloads_without_decoder_or_source_graph",
         "private_projection_does_not_drop_extra_rounding",
     ]
@@ -398,6 +401,8 @@ if __name__ == "__main__":
         cases = {**CASES, **{"empty_" + k: CASES[k] for k in ("gather", "conv", "lut4")}}
         if args.grouped_sweep:
             cases = dict.fromkeys(GROUPED, CASES["qdq_grouped"])
+            for m in (1024, 2048):
+                cases[f"qdq_grouped_m{m}_e2_s2"] = ("MlxQdq", "mlx_qdq_tiled_matmul")
         for kind, (rule, kernel) in cases.items():
             if args.case and kind not in remaining:
                 continue

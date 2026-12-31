@@ -78,6 +78,10 @@ Keep standard handlers free of weight fusion branches. Only source plans
 can use a logical fallback. Never serialize a route proof, host pointer or
 physical stride. Recompute strides from validated axis permutations and
 validate live grouped IDs whenever a local TopK proof is unavailable.
+Select direct and tiled grouped readers in the shared matmul registry.
+When changing their admission, run both sides of the grouped sweep with
+live IDs, verify the exact kernel labels and rerun private reload with
+invalid IDs followed by valid requests in the same session.
 
 Extend the shared weight cases with a source graph, an independently
 authored private call and a numerical oracle. Exercise the selected call
