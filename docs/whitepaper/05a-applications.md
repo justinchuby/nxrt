@@ -1,6 +1,6 @@
 # 5a · From models to applications
 
-Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-31T06:57:18-08:00`
+Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-31T07:50:31-08:00`
 
 A developer ships live captions. Six months later a better recognizer comes
 along. The old model uses an encoder and a decoder. Its replacement uses a
@@ -26,19 +26,30 @@ such as microphone access and when a subtitle should fade.
 
 ## A verb is a useful interface
 
-Consider two calls in a prospective SDK.
+**Proposed SDK, shown in pseudocode.** A recorder needs a final transcript.
+A caption app also needs text before the recording ends. Make the caller
+state that requirement while the microphone is still closed.
 
 ```swift
-let speech = try await model.prepare(.transcription)
-let text = try await speech.transcribe(recording)
+let recorder = try await model.prepare(.transcription)
+let text = try await recorder.transcribe(recording)
 ```
 
 ```swift
-// Only when the selected interface supports incremental delivery.
-for try await update in speech.stream(microphone.frames) {
-    subtitles.apply(update)
+do {
+    let captions = try await model.prepare(
+        .transcription, requiring: .incrementalDelivery)
+    for try await update in captions.stream(microphone.frames) {
+        subtitles.apply(update)
+    }
+} catch CapabilityError.unsupported(.incrementalDelivery) {
+    showMessage("This model returns text only after recording ends.")
 }
 ```
+
+A clip-only model fails the second preparation before the app reads audio.
+A successful check tells us the interface permits early results. We still
+have to measure whether the device delivers a useful caption in time.
 
 What happens when a factory wants a verb we have never heard of? A vibration
 sensor feeds a model that estimates the risk of a bearing failing. Waiting
@@ -68,7 +79,10 @@ A caption appears as “good”, becomes “good morning”, then commits. The
 next caption says “how are” when the user stops the recording. Suppose the
 engine aborts the second turn. Keep “good morning” and remove “how are”.
 If the second commit won the race, keep both. The same tap can produce
-either outcome. Only the engine knows which state it published.
+either outcome. The app requests cancellation and waits for the
+reported outcome before finalizing the display. Follow [the same tap
+through publication](07-state.md#did-the-second-caption-commit) and
+[workspace reuse](08-scheduling.md#follow-the-resources).
 
 One run can span many turns. A microphone packet might complete no turn
 at all. A display update can combine several committed windows. A useful
@@ -101,7 +115,7 @@ choose a font, the SDK can leave that choice to the app.
 
 ## Who keeps the model warm?
 
-A recorder calls `transcribe` once when the user saves a memo. A voice
+**Design target.** A recorder calls `transcribe` once when the user saves a memo. A voice
 assistant calls it between turns while a language model and a synthesizer
 share the device. The verb can stay the same. In the first case the caller
 can own the model directly. In the second it can delegate residency and
@@ -121,7 +135,7 @@ translates a client's expectations into public serving operations. If it
 has to implement its own diffusion loop to deliver the video, we have
 learned something about the limits of our execution interface.
 
-NXRT's [six-route test](../../crates/nxrt-server/tests/workflow_http/world_model_routes.rs)
+**Test package evidence.** NXRT's [six-route test](../../crates/nxrt-server/tests/workflow_http/world_model_routes.rs)
 drives one test package through chat, image, video, action and unified
 inference routes. The next question is whether an independent client can
 drive a real model such as Cosmos through a supported subset without a

@@ -1,6 +1,6 @@
 # 9 · What would convince us?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:46:08-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
 
 NXRT faces two separate tests. Can it run a workload well? Does the proposed
 development method help people and agents improve it? A fast runtime can
@@ -45,21 +45,36 @@ provide the experiment records. These observations belong to those builds.
 
 ## Test the development method directly
 
-We propose a controlled comparison. Select tasks in several independent
-areas, including a numerical kernel, a state transition and a memory policy.
-Start from the same revisions. Give both groups the same safety obligations,
-hardware, agent versions, time and review budgets.
+**Proposed experiment.** Neither investigation above compares development
+methods. To test the claim in [chapter 4](04-evolution.md#what-should-we-reward-an-agent-system-for),
+ask which team delivers the better integrated program at the same total
+budget. A team cannot improve its score by splitting a change into more
+patches.
 
-- In one condition, supply the ordinary repository and a task description.
-- In the other, also supply explicit local contracts, independent evaluation
-  criteria and a process for escalating boundary changes.
-- Repeat with independent runs and balanced task assignment. Keep the final
-  workloads and failure cases hidden from both groups. Have reviewers assess
-  changes without knowing the condition where practical.
-- Count accepted improvements per total engineering cost, including contract
-  authoring, rejected experiments, integration and subsequent repairs. Report
-  regressions, review effort, cross-module edits and held-out performance
-  separately. Repeat after combining independently accepted changes.
+Pair trials by task and starting revision. Include a numerical kernel,
+a state transition and a memory policy. Give both teams the same hardware,
+agent versions, safety obligations and budget for development and review.
+Randomize assignment within pairs. One team receives the ordinary repository
+and task description. The other also receives explicit local contracts,
+independent acceptance criteria and a process for escalating boundary
+changes. Both face the same final tests. Keep those cases hidden.
+
+**Decide how to score the programs before the trial.** Fix the product
+objective, workload weights and follow-up window. Charge for writing the
+extra contracts, failed attempts, integration, review and repairs against
+the same budget. Compare the combined changes with the starting revision. A hard violation
+disqualifies the candidate. If no feasible replacement ships, keep the
+baseline and record zero improvement. A feasible replacement that raises cost scores below zero. Report violations and failed deliveries even when the baseline survives.
+
+For example, suppose lower cost is better and both teams start at 100.
+One team lands ten changes and finishes at 96. The other deletes a cache
+and finishes at 90. The improvements are 4 and 10. The paired advantage
+of the second team is 6, regardless of how many changes were accepted.
+
+Repeat independently. Report paired differences and uncertainty by task,
+with [same-distribution and shifted results](03-evaluation.md#did-we-learn-the-benchmark-or-did-the-world-change)
+separate. Where possible, blind reviewers to the condition. Record review
+effort, cross-module edits and patch counts to explain the outcome.
 
 Then give a fresh agent a related task on a different device. Let it
 inherit the first round's repository and decision records, with no access

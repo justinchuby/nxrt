@@ -1,6 +1,11 @@
 # 8 · Scheduling a changing machine
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:32:08-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
+
+**Design target.** The examples and timelines in this chapter describe
+how coordination should work. The [current serving paths](../PARALLEL_SERVING.md)
+depend on the selected profile. Running two models independently does
+not establish safe migration under contention.
 
 An image generator is midway through a diffusion loop when the user starts
 live captions. The best implementation of a denoising step may already be
@@ -21,6 +26,13 @@ relationship. Queue order, quotas and current free memory belong to the host
 and runtime.
 
 ## Follow the resources
+
+Suppose the user stops [the second caption](07-state.md#did-the-second-caption-commit)
+while the image generator is waiting for workspace. Even if the runtime
+reports an aborted turn, a submitted device command may still be reading
+the buffer. The owner retains its lease through the last use. Only then
+can the same bytes serve the next denoising step. A cancellation request,
+a publication decision and reusable memory are three different events.
 
 ```text
 image request     encoder → denoise → denoise → … → image decoder
@@ -114,10 +126,10 @@ packages, each with its own workflow. The application decides what a user
 interruption means. The runtime supplies cancellation, backpressure and safe
 resource retirement.
 
-This is the target behavior. Today's [parallel serving](../PARALLEL_SERVING.md)
-depends on the profile's owner and concurrency capabilities. A system that
-can run two workloads separately has yet to demonstrate that it can migrate
-either one safely under contention. That requires a separate test.
+To validate the design, interrupt a live workload while another model
+waits for the same capacity. Check the published version, the final
+device completion and the next grant independently. Repeat with a late
+completion from a cancelled request.
 
 ## When the model outgrows a device
 

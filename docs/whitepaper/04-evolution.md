@@ -1,6 +1,6 @@
 # 4 · Designing the optimizer
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:43:06-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
 
 Suppose we give a hundred agents the same profiler trace. If all of them
 rewrite the hottest loop, we have bought a hundred attempts at one idea.
@@ -125,7 +125,8 @@ It does so only if the next agent can discover what was learned.
 
 [Chapter 1](01-search.md) gave the program a cost $J$. Now hold the product
 goals and the evaluation protocol fixed. Compare two development policies
-given the same starting point and budget $B$. One possible score is
+given the same starting point and budget $B$. The primary outcome is
+the expected reduction in the cost of the integrated program.
 
 $$
 V_B(\pi)=\mathbb E\left[J(P_0)-J(P_B^\pi)\right].
@@ -134,7 +135,15 @@ $$
 Here $P_B^\pi$ is the feasible, integrated program we can ship when the
 budget runs out. If no proposal survives, we keep $P_0$. Repeat the trial
 to account for variation in agent decisions and measurements. Charge the
-budget for rejected attempts, hardware time, review and integration.
+budget for contract authoring, rejected attempts, hardware time, review,
+integration and repairs within a predefined observation window.
+
+A patch can be split into ten without changing the program. Its score
+must stay the same if the delivered result and cost of getting there
+are unchanged. Use patch counts to study the process. Measure the result
+on independent workloads with the same objective for both teams, even
+if one team changes its internal architecture. When the objectives have
+no agreed exchange rate, report the changes side by side.
 
 A team that deletes a troublesome cache in one patch can beat a team that
 merges fifty optimizations. A team that writes a decisive test today may
