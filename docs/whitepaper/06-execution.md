@@ -1,6 +1,6 @@
 # 6 · The cost of a prepared call
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:33:42-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
 
 Imagine hand-writing the inner loop of a model. The weights are already
 packed. The buffer offsets are known. The loop calls a handful of tuned
@@ -66,22 +66,27 @@ flowchart TD
   R -. later request .-> G
 ```
 
-The repository's [decoder experiment](../benchmarks/decoder-plans.md)
-compared one dynamic CPU session with two specialized sessions prepared
-from the same graph. The release build at `d72e66334` ran SmolLM2-135M on
-an M5 Ultra with a 32-token prompt and 16 greedy output tokens. The table
-shows medians over six processes per case. Throughput includes prefill.
+**Measured on one CPU workload.** The [decoder experiment](../benchmarks/decoder-plans.md)
+compared one dynamic session with two specialized sessions prepared from
+the same graph. Build `d72e66334` ran SmolLM2-135M on an M5 Ultra with
+a 32-token prompt and 16 greedy output tokens.
 
-| Plan | Cold preparation | Warm generated tokens/s |
-| --- | ---: | ---: |
-| Dynamic | 132 ms | 168 |
-| Specialized | 152 ms | 189 |
+| Plan | Cold preparation | Cold completion | Warm tokens/s (range) |
+| --- | ---: | ---: | ---: |
+| Dynamic | 132 ms | 273 ms | 168 (103–185) |
+| Specialized | 152 ms | 285 ms | 189 (181–190) |
 
-One session finished the short cold job sooner. Two sessions improved warm
-throughput in this case. The report defines warm as a second build and a
-subsequent invocation in the same process. A split-file control used identical
-graph bytes. These results concern one build and workload. They give an
-application a reason to measure its expected reuse before choosing a default.
+Median cold completion favored the single session by 12 ms.
+The specialized pair had higher median warm throughput, with overlapping
+ranges. Both observations concern six fresh processes per case on a shared
+host. They give us a reason to measure the application's expected reuse
+before choosing a default.
+
+Cold completion includes loading, preparation and generation through the
+last token. The experiment totaled those phases **within each trial**
+before taking the median. Warm throughput includes prefill and comes from
+a later invocation after a second build in the same process. File caches
+were uncontrolled. The report gives ranges for warm throughput only.
 
 On CPU, further preparation could move invariant checks and slot binding
 out of the per-node loop. Measure worker synchronization separately. GPU

@@ -1,6 +1,6 @@
 # 3 · What counts as an improvement?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:43:06-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
 
 A laptop application loads a model, answers one question and exits. A server
 keeps the same model resident for days. Both teams ask us to make inference
@@ -126,11 +126,27 @@ that made the optimization legal, such as a compatible packed layout, and
 test it on a different model. Also test an almost identical case in which
 one precondition fails. This checks where the optimization stops.
 
-Give agents representative development workloads. Reserve independent
-workloads, devices and failure cases for validation. Rotate held-out cases
-when repeated feedback makes them part of the search. Preserve the same
-reference, inputs and precision across comparisons. Report preparation
-separately from warm execution, interleave trials and disclose variance.
+### Did we learn the benchmark or did the world change?
+
+Save the candidates as the search progresses. Freeze the sequence before
+scoring it on independent cases. Two comparisons answer different questions.
+
+| Workloads | What the agents see | What we can learn |
+| --- | --- | --- |
+| Development suite | Scores and failures throughout the search | Which changes the search rewards |
+| Independent draws from the same distribution | Nothing until the search ends | Whether gains survive fresh cases with the same workload mix |
+| Deliberately shifted workloads | Nothing until the search ends | How gains change on new devices, shapes or session lifetimes |
+
+Suppose the visible suite improves for nine rounds. If fresh cases from
+the same population get worse after round four, investigate selection
+on quirks of the suite. If both improve but short sessions regress, look
+at the cost moved into startup. The remedies differ. The first finding
+calls for a better search and evaluation protocol. The second may justify
+a different deployment policy.
+
+Repeat across independent samples and search runs. Keep the reference
+and precision fixed, interleave trials and report variability. Once a
+result guides a change, reserve fresh cases for the next independent test.
 
 An agent may discover a defect in the evaluator itself. Review that change
 independently and run both implementations under the corrected evaluation.
