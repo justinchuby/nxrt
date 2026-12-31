@@ -52,6 +52,9 @@ pub(in crate::drift) fn check_replay(
 ) -> anyhow::Result<Graph> {
     use crate::fusion::Rules;
     match name {
+        "Q8GatedProjection" => check_provider(&source, Rules::DriftQ8GateFusion, name, |ops| {
+            assert!(!ops.contains(&name))
+        })?,
         "PackedSwiGLU" => check_provider(&source, Rules::DriftPackedSwiGluFusion, name, |ops| {
             assert!(!ops.contains(&name))
         })?,

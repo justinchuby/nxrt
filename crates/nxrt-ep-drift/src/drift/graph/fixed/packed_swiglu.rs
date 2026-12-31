@@ -63,7 +63,7 @@ impl Packed {
         {
             return None;
         }
-        Matrix::swiglu(
+        Matrix::packed_banks(
             n,
             k,
             format,
@@ -209,13 +209,6 @@ impl OptimizationPass for FusePacked {
         }
         Ok(())
     }
-}
-
-fn unique_inputs(n: &Node) -> bool {
-    n.inputs()
-        .iter()
-        .enumerate()
-        .all(|(i, v)| v.is_some() && !n.inputs()[..i].contains(v))
 }
 
 /// Combine the two already typed calls only when every boundary port is

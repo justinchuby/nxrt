@@ -135,7 +135,7 @@ impl<'g> Layout<'g> {
 
 // A decoded graph can contain malformed standard nodes even if every
 // private call is valid. Verify the remaining views and arithmetic before planning.
-fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
+pub(super) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
     if (!n.attributes.is_empty()
         && !(n.op_type == "Reshape"
             && n.attributes.len() == 1
@@ -605,8 +605,20 @@ impl<'g> Discovery<'g> {
                 fixed::Packed::from_match(&sw).into_node(),
             );
         }
-        schedule.place(&mut self.quantized.q8_gated_projs, Proof::GatedProjection);
-        schedule.place(&mut self.quantized.q8_input_gated_projs, Proof::InputGate);
+        for (id, m) in self.quantized.q8_gated_projs.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::GatedProjection::scalar(&m).into_node(),
+            );
+        }
+        for (id, m) in self.quantized.q8_input_gated_projs.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::GatedProjection::vector(&m).into_node(),
+            );
+        }
         for (&id, m) in &self.gate.gated_norms {
             let op = fixed::GatedNorm::from_match(self.layout.graph, m)
                 .ok_or_else(|| invalid("gated RMS lost its admitted layout"))?;

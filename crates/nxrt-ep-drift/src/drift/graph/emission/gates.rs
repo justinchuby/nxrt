@@ -69,32 +69,49 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn gated_projection(&mut self, gated: Q8ScalarGate) -> Result<()> {
-        let graph = self.plan.graph;
-        let input_shape = logical_shape(graph, gated.activation)?;
-        let weight_shape = logical_shape(graph, gated.weights)?;
-        let output_shape = logical_shape(graph, gated.output)?;
-        let activation = bind_value(
+    pub(super) fn gated_projection(
+        &mut self,
+        op: fixed::GatedProjection,
+        _selected: bool,
+    ) -> Result<()> {
+        let graph = self.revision.graph();
+        let (matrix, input_shape) = op.geometry(graph).ok_or_else(|| {
+            invalid("Q8GatedProjection needs a matching Q8_0 weight bank and FP32 gate")
+        })?;
+        let weight_shape = logical_shape(graph, op.weights)?;
+        let output_shape = logical_shape(graph, op.output)?;
+        let mut activation = bind_value(
             graph,
             &mut self.builder,
             &mut self.inputs.values,
-            gated.activation,
+            op.activation,
         )?;
         let weights = bind_value(
             graph,
             &mut self.builder,
             &mut self.inputs.values,
-            gated.weights,
+            op.weights,
         )?;
-        let gate_scalar = bind_value(
-            graph,
+        let gate = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.gate)?;
+        let vector = op.input_gate == 1;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let fuse = self.plan.subgroup && crate::drift::builder::supports_x(self.device_info, 32);
+        #[cfg(feature = "fusion-ablation")]
+        let fuse = fuse
+            && (_selected
+                || if vector {
+                    enabled!(DriftQ8VectorGate, api)
+                } else {
+                    enabled!(DriftQ8ScalarGate, api)
+                });
+        if !fuse && vector {
+            let flat = self.builder.reshape(&activation, gate.shape())?;
+            activation = self.builder.binary(Binary::Mul, &flat, &gate)?;
+        }
+        let mut result = crate::packed_matmul::emit_matrix(
             &mut self.builder,
-            &mut self.inputs.values,
-            gated.gate_scalar,
-        )?;
-        let result = crate::packed_matmul::emit_graph_with_gate(
-            &mut self.builder,
-            graph.node(gated.proj),
+            &matrix,
             &activation,
             &weights,
             &input_shape,
@@ -103,47 +120,19 @@ impl Emitter<'_, '_> {
             self.plan.subgroup,
             false,
             None,
-            Some(&gate_scalar),
-            None,
+            (fuse && !vector).then_some(&gate),
+            (fuse && vector).then_some(&gate),
         )?;
-        self.inputs.values.insert(gated.output, result);
-        Ok(())
-    }
-
-    pub(super) fn input_gate(&mut self, id: NodeId, ig: Q8VectorInputGate) -> Result<()> {
-        let graph = self.plan.graph;
-        let node = graph.node(id);
-        let input_shape = logical_shape(graph, ig.mul_output)?;
-        let weight_shape = logical_shape(graph, ig.weights)?;
-        let output_shape = logical_shape(graph, ig.output)?;
-        let activation = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            ig.activation,
-        )?;
-        let gate = bind_value(graph, &mut self.builder, &mut self.inputs.values, ig.gate)?;
-        let weights = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            ig.weights,
-        )?;
-        let result = crate::packed_matmul::emit_graph_with_gate(
-            &mut self.builder,
-            node,
-            &activation,
-            &weights,
-            &input_shape,
-            (DataType::Uint8, &weight_shape),
-            &output_shape,
-            self.plan.subgroup,
-            false,
-            None,
-            None,
-            Some(&gate),
-        )?;
-        self.inputs.values.insert(ig.output, result);
+        if fuse {
+            if vector {
+                committed!(DriftQ8VectorGate, api);
+            } else {
+                committed!(DriftQ8ScalarGate, api);
+            }
+        } else if !vector {
+            result = self.builder.binary(Binary::Mul, &result, &gate)?;
+        }
+        self.inputs.values.insert(op.output, result);
         Ok(())
     }
 

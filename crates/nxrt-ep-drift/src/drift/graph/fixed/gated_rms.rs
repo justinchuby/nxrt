@@ -102,14 +102,3 @@ impl nxrt_ep_api::registry::KernelSpec for Normalize {
         op.layout(g).is_some()
     }
 }
-
-// The source matcher verified each view and slice. Only their shape
-// parameters are represented by the serialized head mapping and range.
-pub(in crate::drift::graph) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool {
-    call.op_type == "GatedRMS"
-        && source.is_default_domain()
-        && matches!(
-            (source.op_type.as_str(), slot),
-            ("Reshape", 1) | ("Slice", 1..=4)
-        )
-}

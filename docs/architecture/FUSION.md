@@ -913,3 +913,61 @@ Kernel maximum absolute differences were 4.66e-10, 3.58e-7 and zero.
 These are medians of four process medians per graph on one Apple Silicon
 Metal host. Disabling the router pass retains both smaller calls. These
 micrographs do not establish end-to-end model throughput.
+
+### Drift Q8 gated projections
+
+`pkg.nxrt._private.drift::Q8GatedProjection(x, weights, gate) -> output`
+version 1 uses the integer attribute `input_gate` to specify multiplication
+order. The call rejects a missing mode. Both modes require FP32 arithmetic
+and a flat UINT8 Q8_0 bank of exactly N × (K / 32) × 34 bytes.
+
+- Mode 0 projects x first and multiplies by one supplied scalar per row.
+  The gate has the same leading dimensions as x and final dimension 1.
+  This path supports 1–8 rows. The scalar may already be a sigmoid output.
+- Mode 1 flattens a single dense activation into the gate shape, multiplies
+  it by the supplied vector, then projects it. The output width must be a
+  multiple of four. A private head transpose can disappear only when it
+  preserves element order. Resolve the actual Reshape target before dropping
+  its immutable argument. An externally visible product stays in the graph.
+
+The provider rewrite runs after packed projections and gated RMS. It leaves
+stream writeback inputs available for the larger shared-down candidate.
+The compiler can discover either mode independently. A serialized call runs
+with the kernel disabled by emitting a plain packed projection and a separate
+multiply in the specified order. The scalar gate counter changes only when
+its kernel survives compound selection.
+
+Run these tests with the same environment as the packed SwiGLU replay tests.
+They check the production passes and separately discard the source graph
+before decoding and executing the selected call. The host test also checks
+an observable intermediate and a conflicting reshape target.
+
+```sh
+cargo test -p nxrt-ep-drift --lib --features fusion-ablation q8_fuses_vector_input_gate_after_head_views
+tq run env NXRT_ML_DRIFT_BACKEND_LIBRARY="$METAL" cargo test -p nxrt-ep-drift \
+  --lib --features fusion-ablation -- --ignored --test-threads=1 \
+  metal_v5_whole_graph_q8_swiglu_and_scalar_gate \
+  metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate
+```
+
+Use the preceding release ablation command with inputs x, w, g. For the
+scalar cases use x [1,M,1024], g [1,M,1] and M equal to 1 or 8. Decode w
+as Q8_0 [512,1024], transpose it, run MatMul and multiply by g. For the head
+case use x [1,8,1,128], Transpose with permutation [0,2,1,3], Reshape to
+[1,1,1024] and multiply by g [1,1,1024] before MatMul. For each model reset
+the same random generator and use the same input distributions as the
+SwiGLU checks, drawing x and g first and then w. Set RULE to
+`DriftQ8GateFusion` or to the independent compiler control
+`DriftQ8ScalarGate` or `DriftQ8VectorGate`.
+
+| Source | Default µs | Graph rule off µs | Max absolute difference |
+| --- | ---: | ---: | ---: |
+| One scalar | 280.48 | 544.79 | 1.12e-8 |
+| Eight scalars | 325.13 | 670.15 | 4.10e-8 |
+| Head view and vector | 294.23 | 579.58 | 2.24e-8 |
+
+All six exact controls changed the plan and skipped the requested rule once.
+Disabling only the kernel produced zero maximum absolute difference for all
+three inputs. Times are medians of four process medians per graph with 15
+warmups and 151 measured runs on Apple Silicon Metal. These micrographs
+do not exercise grouped shared-down or establish model throughput.

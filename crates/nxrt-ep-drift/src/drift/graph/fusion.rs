@@ -251,6 +251,21 @@ pub(super) fn match_gated_rms(
     })
 }
 
+fn fp32_bank(graph: &Graph, n: &Node) -> Option<nxrt_ir::dequantize_packed::Metadata> {
+    use nxrt_ir::packed_arithmetic::{ActivationArithmetic, is_attribute};
+    if !n.overload.is_empty()
+        || n.has_runtime_artifact()
+        || graph.effective_opset(n) != Some(1)
+        || n.attributes.keys().any(|name| {
+            !matches!(name.as_str(), "format" | "shape" | "output_dtype") && !is_attribute(name)
+        })
+        || ActivationArithmetic::from_node(n).ok()? != ActivationArithmetic::Float32
+    {
+        return None;
+    }
+    nxrt_ir::dequantize_packed::Metadata::from_node(n).ok()
+}
+
 /// Private gate and up projections sharing an activation and packed layout.
 pub(super) struct PackedSwiGluPair {
     pub(super) format: nxrt_ir::dequantize_packed::Format,
@@ -279,17 +294,10 @@ pub(super) fn match_packed_swiglu_pair(
     };
     use nxrt_ir::dequantize_packed::Format;
     let projection = |n: &Node| -> Option<(usize, usize, Format)> {
-        use nxrt_ir::packed_arithmetic::{ActivationArithmetic, is_attribute};
-        if skipped.contains(&n.id())
-            || graph.effective_opset(n) != Some(1)
-            || n.attributes.keys().any(|name| {
-                !matches!(name.as_str(), "format" | "shape" | "output_dtype") && !is_attribute(name)
-            })
-            || ActivationArithmetic::from_node(n).ok()? != ActivationArithmetic::Float32
-        {
+        if skipped.contains(&n.id()) {
             return None;
         }
-        let meta = nxrt_ir::dequantize_packed::Metadata::from_node(n).ok()?;
+        let meta = fp32_bank(graph, n)?;
         let &[columns, depth] = meta.shape() else {
             return None;
         };
@@ -859,7 +867,6 @@ pub(super) fn match_q8_split_gate(
 pub(super) struct Q8VectorInputGate {
     pub(super) activation: ValueId,
     pub(super) gate: ValueId,
-    pub(super) mul_output: ValueId,
     pub(super) weights: ValueId,
     pub(super) output: ValueId,
     pub(super) skipped: Vec<NodeId>,
@@ -877,11 +884,10 @@ pub(super) fn match_q8_vector_input_gate(
     if skipped.contains(&proj.id())
         || proj.domain() != nxrt_ir::RUNTIME_DOMAIN
         || proj.op_type != nxrt_ir::packed_matmul::OP
-        || proj.version != Some(1)
     {
         return None;
     }
-    let meta = nxrt_ir::dequantize_packed::Metadata::from_node(proj).ok()?;
+    let meta = fp32_bank(graph, proj)?;
     let &[n, k] = meta.shape() else {
         return None;
     };
@@ -956,7 +962,9 @@ pub(super) fn match_q8_vector_input_gate(
             let [Some(src), Some(shape_init)] = n.inputs() else {
                 return None;
             };
-            if !graph.is_constant_initializer(*shape_init) {
+            if !graph.is_constant_initializer(*shape_init)
+                || plan::replay_standard(graph, n).is_none()
+            {
                 return None;
             }
             let mut extra = vec![nid];
@@ -973,10 +981,12 @@ pub(super) fn match_q8_vector_input_gate(
                     && tn.op_type == "Transpose"
                     && tn.overload.is_empty()
                     && !tn.has_runtime_artifact()
+                    && tn.attributes.len() == 1
                     && tn.attr("perm").and_then(|v| v.as_ints()) == Some(&[0, 2, 1, 3])
                     && let [Some(tsrc)] = tn.inputs()
                     && let Ok(ts) = logical_shape(graph, *tsrc)
                     && matches!(ts.as_slice(), [1, _, 1, _] | [1, 1, _, _])
+                    && logical_shape(graph, cur).is_ok_and(|v| v == [1, ts[2], ts[1], ts[3]])
                 {
                     extra.push(tid);
                     cur = *tsrc;
@@ -994,14 +1004,15 @@ pub(super) fn match_q8_vector_input_gate(
     } else {
         (*a, *b)
     };
-    Some(Q8VectorInputGate {
+    let m = Q8VectorInputGate {
         activation,
         gate,
-        mul_output: *mul_out,
         weights: *weights,
         output: *output,
         skipped: to_skip,
-    })
+    };
+    fixed::GatedProjection::vector(&m).geometry(graph)?;
+    Some(m)
 }
 
 pub(super) struct Q8ScalarGate {
@@ -1043,10 +1054,7 @@ pub(super) fn match_q8_scalar_gate(
             }
             let proj_id = capture_node(&matched, "proj")?;
             let proj = graph.node(proj_id);
-            if proj.version != Some(1) {
-                return Ok(true);
-            }
-            let Ok(meta) = nxrt_ir::dequantize_packed::Metadata::from_node(proj) else {
+            let Some(meta) = fp32_bank(graph, proj) else {
                 return Ok(true);
             };
             let &[n, k] = meta.shape() else {
@@ -1080,13 +1088,17 @@ pub(super) fn match_q8_scalar_gate(
             if depth != k || in_prefix != out_prefix || gate_prefix != out_prefix {
                 return Ok(true);
             }
-            found = Some(Q8ScalarGate {
+            let m = Q8ScalarGate {
                 activation: x,
                 weights: w,
                 gate_scalar: gate_val,
                 output: *output,
                 proj: proj_id,
-            });
+            };
+            if fixed::GatedProjection::scalar(&m).geometry(graph).is_none() {
+                return Ok(true);
+            }
+            found = Some(m);
             Ok(false)
         },
     );

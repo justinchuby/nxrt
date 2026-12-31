@@ -5324,6 +5324,30 @@ fn check_packed_swiglu(
         max_abs_difference(out_gate.host_bytes()?, &exp_gate) < 1e-4,
         "{format:?} scalar gate mismatch"
     );
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    if format == Format::Q8_0 {
+        crate::drift::graph::check_replay(
+            g_gate,
+            crate::fusion::Rules::DriftQ8ScalarGate,
+            "Q8GatedProjection",
+            |exe| {
+                let mut values = vec![
+                    input.clone(),
+                    bank_words(&p_down),
+                    vec![scalar_val],
+                    vec![f32::NAN; out_cols],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2], &[3])?;
+                assert!(
+                    values[3]
+                        .iter()
+                        .zip(&exp_gate)
+                        .all(|(a, b)| (a - b).abs() < 1e-4)
+                );
+                Ok(())
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -5814,6 +5838,31 @@ fn check_q8_input_gate(device: Option<&Device>) -> anyhow::Result<()> {
     g_ig.add_output(proj_y);
 
     let Some(device) = device else {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        let mut observed = g_ig.clone();
+        observed.add_output(mul_x);
+        crate::drift::graph::FuseQ8Gate.run(&mut observed, &PassContext::new())?;
+        assert!(
+            observed
+                .nodes()
+                .values()
+                .all(|n| n.op_type != "Q8GatedProjection")
+        );
+        // A shape tensor disagreeing with the declared view cannot disappear.
+        let mut inconsistent = g_ig.clone();
+        let wrong = add_i64(&mut inconsistent, &[1, 2, depth as i64 / 2]);
+        inconsistent.replace_input(
+            inconsistent.value(flat_x).producer().unwrap(),
+            1,
+            Some(wrong),
+        );
+        crate::drift::graph::FuseQ8Gate.run(&mut inconsistent, &PassContext::new())?;
+        assert!(
+            inconsistent
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "Reshape")
+        );
         return super::assert_single_shader(&g_ig);
     };
     let exec_ig = crate::drift::graph::compile(device, &g_ig)?;
@@ -5841,6 +5890,35 @@ fn check_q8_input_gate(device: Option<&Device>) -> anyhow::Result<()> {
         max_abs_difference(out_ig.host_bytes()?, &exp_ig) < 1e-4,
         "Q8VectorInputGate projection mismatch"
     );
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        let mut wire = crate::drift::graph::check_replay(
+            g_ig,
+            crate::fusion::Rules::DriftQ8VectorGate,
+            "Q8GatedProjection",
+            |exe| {
+                let mut values = vec![
+                    attn_v.clone(),
+                    gate_vec.clone(),
+                    bank_words(&packed),
+                    vec![f32::NAN; out_cols],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2], &[3])?;
+                assert!(
+                    values[3]
+                        .iter()
+                        .zip(&exp_ig)
+                        .all(|(a, b)| (a - b).abs() < 1e-4)
+                );
+                Ok(())
+            },
+        )?;
+        let id = wire.nodes().keys().next().unwrap();
+        wire.node_mut(id)
+            .attributes_mut()
+            .insert("input_gate".into(), Attribute::Int(0));
+        assert!(!crate::drift::graph::admits_source(&wire));
+    }
     Ok(())
 }
 

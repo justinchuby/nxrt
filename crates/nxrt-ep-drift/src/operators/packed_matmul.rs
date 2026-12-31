@@ -63,13 +63,19 @@ pub(crate) struct Matrix {
 }
 
 impl Matrix {
-    /// Both banks share this descriptor. Rebuild it from the logical call
-    /// and require exact byte lengths before either shader reads the banks.
-    pub(crate) fn swiglu(n: usize, k: usize, format: Format, lengths: [usize; 2]) -> Option<Self> {
+    /// The logical call determines the descriptor for all of its banks.
+    /// Require exact byte lengths before the shader reads packed words.
+    pub(crate) fn packed_banks<const N: usize>(
+        n: usize,
+        k: usize,
+        format: Format,
+        lengths: [usize; N],
+    ) -> Option<Self> {
         let matrix = Self::with_format(n, k, DataType::Uint8, Some(format)).ok()?;
         let bytes = matrix.row_bytes * n;
         (matches!(format, Format::Q4_0 | Format::Q8_0)
-            && lengths == [bytes; 2]
+            && N > 0
+            && lengths == [bytes; N]
             && bytes.is_multiple_of(4)
             && bytes <= (i32::MAX - 48) as usize)
             .then_some(matrix)
