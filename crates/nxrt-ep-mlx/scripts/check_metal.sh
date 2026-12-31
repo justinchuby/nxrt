@@ -29,6 +29,10 @@ import sys
 
 with open(sys.argv[1]) as f:
     events = json.load(f)
+cross = [e["args"]["cache"] for e in events if e["name"] == "mlx.compute[decode]"
+         and e["args"]["ops"] == "MultiHeadAttention,MultiHeadAttention"]
+if cross != ["MISS", "HIT", "HIT", "HIT"]:
+    sys.exit(f"Expected compiled cross-attention and three warm replays, got {cross}")
 plans = [e["args"] for e in events if e["name"] == "mlx.compute[general]"]
 converted = [plan for plan in plans if plan["ops"] == "Add,Swish,Unsqueeze"]
 if len(converted) != 2:

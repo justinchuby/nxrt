@@ -13,6 +13,11 @@ Follow the repository [rules](../../RULES.md) and the [Metal verification instru
 - Keep session policy, model loading and other providers outside this crate. `nxrt-session` and `nxrt-ep-cpu` are test dependencies only.
 - Preserve upstream provenance and notices when updating MLX sources or the scoped allocator patch.
 
+For compiled cross-attention, verify every live host K and V independently
+after shadow materialization. A stable address or sequence length cannot
+prove that values survived a Run boundary. Keep device inputs on their live
+binding path and cover same-address edits and independent V replacement.
+
 ## [Fusion target](../../docs/architecture/FUSION.md)
 
 Declare private rules locally and expose them only in diagnostic builds.

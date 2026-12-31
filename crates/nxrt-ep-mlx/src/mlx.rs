@@ -264,6 +264,19 @@ impl Array {
         unsafe { mlx::mlx_array_ndim(self.raw) }
     }
 
+    /// Compare a warmed binding without allocating a second shape vector.
+    pub fn has_shape(&self, expected: &[i32]) -> bool {
+        if self.ndim() != expected.len() {
+            return false;
+        }
+        // SAFETY: the live MLX handle provides one dimension per axis.
+        let shape = unsafe { mlx::mlx_array_shape(self.raw) };
+        expected
+            .iter()
+            .enumerate()
+            .all(|(i, &dim)| unsafe { *shape.add(i) == dim })
+    }
+
     pub fn shape(&self) -> Vec<i64> {
         let nd = self.ndim();
         let sh = unsafe { mlx::mlx_array_shape(self.raw) };

@@ -623,11 +623,9 @@ pub struct CompiledSubgraph {
     /// GQA `present` KV outputs (shared-buffer mode) as `(present_output_name, past_input_ctx_index)`;
     /// their copy-out is a delta write of only the `S` new rows (`delta_copyout`).
     pub kv_present_names: Vec<(String, usize)>,
-    /// Cross-attention K/V boundary inputs copied once per generation and reused for every token.
+    /// Evaluated dense cross-attention K/V snapshots. Verify each live input before reuse.
     /// Keyed by ORT KernelContext input index; cleared when a new self-attention sequence starts.
-    pub stable_cross_inputs: HashMap<usize, Array>,
-    /// Address of the first cross-attention K tensor for the active generation.
-    pub stable_generation_key: Option<usize>,
+    pub(crate) stable_cross_inputs: HashMap<usize, crate::compiled::CrossInput>,
 }
 
 impl CompiledSubgraph {
@@ -656,7 +654,6 @@ impl CompiledSubgraph {
             total_seq_ctx_index: -1,
             kv_present_names: Vec::new(),
             stable_cross_inputs: HashMap::new(),
-            stable_generation_key: None,
         }
     }
 }
