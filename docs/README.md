@@ -13,6 +13,7 @@ cited build and measurement date separately when assessing performance.
 
 - **Run or serve a model** · [CLI](../crates/nxrt-cli/README.md) · [Server and APIs](server/README.md) · [Rust serving](server/RUST_SERVING.md)
 - **Build a model** · [Import, adapters and workflows](genai/README.md) · [State and checkpoints](state/README.md)
+- **Implement the contract** · [Inference metadata specification](../specs/INFERENCE_METADATA.md) · [JSON Schema](../schema/README.md) · [Specifications](../specs/README.md)
 - **Understand the design** · [White paper](whitepaper/README.md) · [Diagrams by scenario](architecture/decisions/README.md#find-a-diagram-by-scenario)
 - **Check a claim** · [Workflow performance](testing/WORKFLOW_PERFORMANCE_CONFORMANCE.md) · [Validation receipts](validation/) · [Historical designs](archive/README.md)
 
@@ -22,6 +23,7 @@ cited build and measurement date separately when assessing performance.
 |---|---|
 | Why architecture matters for agent-driven development | [White paper · Designing for continuous optimization](whitepaper/README.md) |
 | How NXRT handles concrete design trade-offs and failures | [Runtime design decisions](architecture/decisions/README.md) |
+| How a package describes control flow, state and visible results | [Inference metadata and workflow design](architecture/INFERENCE_METADATA.md) |
 | How computation, workflows, scheduling and resources fit together | [Runtime architecture and design principles](architecture/RUNTIME_ARCHITECTURE.md) |
 | When several models compete for memory or compute | [Optional model hosting](architecture/decisions/hosting.md) |
 | How real apps and compatible servers test public APIs | [Usage validators](architecture/decisions/usage.md) |
@@ -29,6 +31,7 @@ cited build and measurement date separately when assessing performance.
 | What Native inference and state management support | [`architecture/DESIGN.md`](architecture/DESIGN.md) |
 | Why crates are separate, and which components are not integrated | [`architecture/CRATE_BOUNDARIES.md`](architecture/CRATE_BOUNDARIES.md) |
 | How SDKs discover and run packaged models | [Universal SDK design](architecture/SDK_DESIGN.md) |
+| How to choose between expert prefetch, remote execution and replication | [Adaptive MoE execution](architecture/decisions/moe.md) |
 | How streaming inputs, backpressure and cancellation interact with state | [Streaming workflow design](architecture/STREAMING_WORKFLOW.md) |
 | How to pass, branch and save model state | [Stateful inference quickstart](state/STATEFUL_INFERENCE.md) |
 | What sessions promise about threads, and why | [`architecture/SESSION_CONCURRENCY.md`](architecture/SESSION_CONCURRENCY.md) |
@@ -104,7 +107,7 @@ Read the [plugin ABI](architecture/EP_PLUGIN_ABI.md),
 The [model guide](genai/README.md) connects importers, package formats,
 audio processing, LoRA, token policy and workflows. Start with
 [authoring](genai/AUTHORING_GUIDE.md) or go straight to the
-[metadata contract](genai/INFERENCE_METADATA_DECISIONS.md). See
+[metadata contract](../specs/INFERENCE_METADATA.md). See
 [chained speculation](genai/CHAINED_SPECULATIVE_EVIDENCE.md) for the
 required package evidence.
 

@@ -36,8 +36,7 @@ serving contract described above.
 Related: [`DESIGN.md`](DESIGN.md) for the execution architecture,
 [host scheduling](decisions/host.md) for inter-session scheduling
 policy, [`../genai/PIPELINE.md`](../genai/PIPELINE.md) for the workflow
-interpreter, [`../genai/INFERENCE_METADATA_DECISIONS.md`](../genai/INFERENCE_METADATA_DECISIONS.md)
-§12.5a for the normative session-lease contract, and
+interpreter, the [inference metadata specification](../../specs/INFERENCE_METADATA.md#125-sessions) for the normative session-lease contract, and
 [`ERROR_AND_LOGGING_CONVENTIONS.md`](ERROR_AND_LOGGING_CONVENTIONS.md) for how
 the refusals below must be typed.
 
@@ -127,15 +126,11 @@ pool. This is a serving guarantee, not a claim that the low-level
 > kept, unpromoted, and still narrow — read it that way rather than as a
 > statement about the runtime today.
 
-The metadata contract already declares this. A session-scoped state cell carries
-a `SessionLeaseContract` whose `policy` defaults to `exclusive`
-(`schema/inference_metadata.schema.json:3215-3254`), and the normative
-specification states the consequence:
-
-> A lease declared `policy: exclusive` is single-flight: a second turn that
-> starts while one is in flight is refused by name rather than allowed to read a
-> conversation the first is about to replace.
-> — [`../genai/INFERENCE_METADATA_DECISIONS.md`](../genai/INFERENCE_METADATA_DECISIONS.md):1103-1105
+The [session contract](../../specs/INFERENCE_METADATA.md#125-sessions)
+separates concurrency from transaction commit. A session-scoped cell's
+[`SessionLeaseContract`](../../crates/nxrt-metadata/src/schema/ir.rs) defaults
+to `exclusive`. Under that policy a second overlapping turn on the same
+session must be refused before it can read state being replaced.
 
 The runtime implements that refusal. `SessionLeaseGuard::acquire` inserts into
 the lease set or returns
@@ -1732,10 +1727,8 @@ sufficient.
    was told neither yes nor no, and instead waits for a decode that may run for
    thousands of tokens. The latency is invisible in the response, the queue is
    invisible in the metrics, and a client that would have retried elsewhere or
-   surfaced a conflict to its user cannot. The lease contract already chose the
-   other answer — *"a second turn that starts while one is in flight is refused
-   by name"* ([`../genai/INFERENCE_METADATA_DECISIONS.md`](../genai/INFERENCE_METADATA_DECISIONS.md):1103-1105) —
-   and silent queueing is a policy violation, not a correctness one.
+   surfaced a conflict to its user cannot. The lease contract already chose refusal.
+   Silent queueing would change the observable admission policy.
 
    A genuine lost update requires something narrower and worse: a lock or lease
    that does **not** span read → write commit. If a turn reads the conversation,

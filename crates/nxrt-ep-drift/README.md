@@ -284,6 +284,13 @@ Run the ignored `strict_mapped_half_projection` test with Metal timing
 enabled to check weight uploads and mapped fallback bytes for 1, 37
 and 1 rows in sequence.
 
+On Metal with 32-lane subgroups, a private FP32 transposed projection
+can read the original matrix through a flat word port. This handles
+four-byte-aligned weights without an aligned host copy. The transpose
+reads four source rows per output slice. Incomplete row groups, shared
+weights and projections with a fused weight layout retain their existing
+paths. This applies to both Gemm with transB and Transpose feeding MatMul.
+
 The optional `nxrt_drift_matrix_input_v1` entry lets Drift request dense
 rows for a private FP32 matrix used as the right operand of MatMul. Metal
 can bind an existing shared buffer directly when every row contains whole

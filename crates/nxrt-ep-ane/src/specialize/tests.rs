@@ -1153,7 +1153,7 @@ fn unit_vector_fusion_requires_same_source_and_exact_l2_geometry() {
         assert_eq!(
             matches!(
                 Region::detect(&Source::from(&g), producer(&g, y, "Div").unwrap()).unwrap(),
-                Some(Region::UnitVector(_))
+                Some(Region::UnitVector(_, -1))
             ),
             valid
         );
@@ -11246,4 +11246,490 @@ fn fp16_checkpoint_scan_matches_every_encoding_and_unaligned_tail() {
         data[offset..offset + 2].fill(0);
     }
     assert!(!projection::finite_fp16(&data));
+}
+
+fn volume_conv_graph(t: usize, k: usize, spatial: usize) -> Graph {
+    temporal_conv_graph(t, k, spatial, 0)
+}
+
+fn temporal_conv_graph(t: usize, k: usize, spatial: usize, front: usize) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, t, 3, 4]));
+    g.add_input(x);
+    let mut data = vec![0f32; 3 * 2 * k * spatial * spatial];
+    for out in 0..3 {
+        let channel = out % 2;
+        let tap = out % k;
+        data[(((out * 2 + channel) * k + tap) * spatial + spatial / 2) * spatial + out % spatial] =
+            1.;
+    }
+    let w = weight(
+        &mut g,
+        DataType::Float32,
+        &[3, 2, k, spatial, spatial],
+        &data,
+    );
+    let bias = weight(&mut g, DataType::Float32, &[3], &[0f32, 1., 2.]);
+    let p = (spatial / 2) as i64;
+    let out = op(
+        &mut g,
+        "Conv",
+        &[x, w, bias],
+        &[1, 3, t + front - k + 1, 3, 4],
+        &[("pads", Attribute::Ints(vec![front as i64, p, p, 0, p, p]))],
+    );
+    g.add_output(out);
+    g
+}
+
+const VOLUME_CONV_CASES: [(usize, usize, usize, usize); 7] = [
+    (3, 3, 3, 0),
+    (5, 3, 3, 0),
+    (4, 1, 1, 0),
+    (4, 2, 1, 0),
+    (1, 3, 3, 2),
+    (2, 3, 1, 2),
+    (5, 3, 3, 2),
+];
+
+#[test]
+fn volume_convolution_checks_temporal_geometry() {
+    for (t, k, s, front) in VOLUME_CONV_CASES {
+        let mut g = temporal_conv_graph(t, k, s, front);
+        build(&g).unwrap();
+        let id = g.value(g.outputs()[0]).producer().unwrap();
+        for (key, a) in [
+            ("strides", vec![2, 1, 1]),
+            ("pads", vec![0, 0, 0, 1, 0, 0]),
+            ("dilations", vec![2, 1, 1]),
+        ] {
+            let mut invalid = g.clone();
+            invalid
+                .node_mut(id)
+                .attributes_mut()
+                .insert(key.into(), Attribute::Ints(a));
+            assert!(build(&invalid).is_err());
+        }
+        let w = g.node(id).inputs()[1].unwrap();
+        g.add_input(w);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_convolution_preserves_taps_and_frame_edges() {
+    for (t, k, s, front) in VOLUME_CONV_CASES {
+        let data: Vec<_> = (1..=2 * t * 12).map(|v| v as f32).collect();
+        let mut expected = Vec::new();
+        for c in 0..3 {
+            for frame in 0..=t + front - k {
+                for row in 0..3 {
+                    for col in 0usize..4 {
+                        let column = (col + c % s).checked_sub(s / 2).filter(|&x| x < 4);
+                        let Some(source) = (frame + c % k).checked_sub(front) else {
+                            expected.push(c as f32);
+                            continue;
+                        };
+                        let plane = (c % 2) * t + source;
+                        expected
+                            .push(c as f32 + column.map_or(0., |x| data[plane * 12 + row * 4 + x]));
+                    }
+                }
+            }
+        }
+        let actual = run_native(temporal_conv_graph(t, k, s, front), &[&data]);
+        assert_eq!(actual[0], expected, "frames={t} kt={k} spatial={s}");
+    }
+}
+
+fn volume_norm_graph(axis: i64, keep: i64) -> Graph {
+    let mut g = volume_conv_graph(3, 1, 1);
+    let x = g.outputs()[0];
+    let axes = weight(&mut g, DataType::Int64, &[1], &[axis]);
+    let norm = op(
+        &mut g,
+        "ReduceL2",
+        &[x, axes],
+        &[1, 1, 3, 3, 4],
+        &[("keepdims", Attribute::Int(keep))],
+    );
+    g.set_outputs(vec![norm]);
+    g
+}
+
+#[test]
+fn volume_norm_requires_retained_channel_axis() {
+    for axis in [1, -4] {
+        build(&volume_norm_graph(axis, 1)).unwrap();
+    }
+    for (axis, keep) in [(2, 1), (3, 1), (1, 0), (1, 2)] {
+        assert!(build(&volume_norm_graph(axis, keep)).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_norm_keeps_frames_and_pixels_independent() {
+    let data: Vec<_> = (0..72).map(|i| (i as f32 - 32.) / 8.).collect();
+    let y = run_native(volume_norm_graph(-4, 1), &[&data]);
+    assert_eq!(y[0].len(), 36);
+    for (i, &actual) in y[0].iter().enumerate() {
+        let a = data[i];
+        let b = data[i + 36] + 1.;
+        let expected = (a * a + b * b + (a + 2.) * (a + 2.)).sqrt();
+        assert!(
+            (actual - expected).abs() <= 0.002 * expected,
+            "pixel {i}: {actual} vs {expected}"
+        );
+    }
+}
+
+fn channel_unit_graph(floor: f32) -> Graph {
+    let mut g = volume_norm_graph(1, 1);
+    let norm = g.outputs()[0];
+    let x = g.node(g.value(norm).producer().unwrap()).inputs()[0].unwrap();
+    let eps = weight(&mut g, DataType::Float32, &[], &[floor]);
+    let denom = op(&mut g, "Max", &[norm, eps], &[1, 1, 3, 3, 4], &[]);
+    let unit = op(&mut g, "Div", &[x, denom], &[1, 3, 3, 3, 4], &[]);
+    let scale = weight(&mut g, DataType::Float32, &[], &[2f32]);
+    let scaled = op(&mut g, "Mul", &[unit, scale], &[1, 3, 3, 3, 4], &[]);
+    let gamma = weight(
+        &mut g,
+        DataType::Float32,
+        &[3, 1, 1, 1],
+        &[0.5f32, -0.5, 0.25],
+    );
+    let gain = op(&mut g, "Mul", &[scaled, gamma], &[1, 3, 3, 3, 4], &[]);
+    g.set_outputs(vec![gain]);
+    g
+}
+
+#[test]
+fn volume_unit_vector_requires_sub_half_floor() {
+    build(&channel_unit_graph(1e-12)).unwrap();
+    for f in [0., -1., 0.1] {
+        assert!(build(&channel_unit_graph(f)).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_norm_scales_before_squaring() {
+    let data: Vec<_> = (0..72).map(|i| (i as f32 - 32.) * 32.).collect();
+    let y = run_native(channel_unit_graph(1e-12), &[&data]);
+    for i in 0..36 {
+        let v = [data[i], data[i + 36] + 1., data[i] + 2.];
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for (c, x) in v.into_iter().enumerate() {
+            assert!((y[0][36 * c + i] - [1., -1., 0.5][c] * x / norm).abs() < 0.003);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_norm_handles_zero_vectors_on_spatial_frames() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 1, 2]));
+    g.add_input(x);
+    let axis = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let norm = op(&mut g, "ReduceL2", &[x, axis], &[1, 1, 1, 2], &[]);
+    let eps = weight(&mut g, DataType::Float32, &[], &[1e-12f32]);
+    let denom = op(&mut g, "Max", &[norm, eps], &[1, 1, 1, 2], &[]);
+    let unit = op(&mut g, "Div", &[x, denom], &[1, 2, 1, 2], &[]);
+    g.add_output(unit);
+    let y = run_native(g, &[&[0., 3., 0., -4.]]);
+    assert_eq!(y[0].len(), 4);
+    for (&a, b) in y[0].iter().zip([0., 0.6, 0., -0.8]) {
+        assert!((a - b).abs() < 0.002, "{a} vs {b}");
+    }
+}
+
+fn temporal_phase_graph() -> Graph {
+    let mut g = volume_conv_graph(4, 1, 1);
+    let x = g.outputs()[0];
+    let split = weight(&mut g, DataType::Int64, &[5], &[2i64, 3, 2, 3, 4]);
+    let y = op(&mut g, "Reshape", &[x, split], &[2, 3, 2, 3, 4], &[]);
+    let y = op(
+        &mut g,
+        "Transpose",
+        &[y],
+        &[3, 2, 2, 3, 4],
+        &[("perm", Attribute::Ints(vec![1, 2, 0, 3, 4]))],
+    );
+    let join = weight(&mut g, DataType::Int64, &[5], &[1i64, 3, 4, 3, 4]);
+    let y = op(&mut g, "Reshape", &[y, join], &[1, 3, 4, 3, 4], &[]);
+    let z = op(
+        &mut g,
+        "Concat",
+        &[x, y],
+        &[1, 3, 8, 3, 4],
+        &[("axis", Attribute::Int(2))],
+    );
+    let floor = weight(&mut g, DataType::Float32, &[], &[5f32]);
+    let ceiling = weight(&mut g, DataType::Float32, &[], &[85f32]);
+    let z = op(&mut g, "Clip", &[z, floor, ceiling], &[1, 3, 8, 3, 4], &[]);
+    g.set_outputs(vec![z]);
+    g
+}
+
+#[test]
+fn temporal_phase_permutation_preserves_packed_concat_layout() {
+    build(&temporal_phase_graph()).unwrap();
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_phase_order_after_packed_concat() {
+    let data: Vec<_> = (0..96).map(|i| i as f32).collect();
+    let result = run_native(temporal_phase_graph(), &[&data]);
+    assert_eq!(result[0].len(), 288);
+    for c in 0..3 {
+        for t in 0..4 {
+            let src = (t % 2) * 6 + c * 2 + t / 2;
+            for p in 0..12 {
+                let a = result[0][(c * 8 + 4 + t) * 12 + p];
+                let channel = src / 4;
+                let b =
+                    (data[(channel % 2 * 4 + src % 4) * 12 + p] + channel as f32).clamp(5., 85.);
+                assert_eq!(a, b, "channel {c} frame {t} pixel {p}");
+            }
+        }
+    }
+}
+
+fn volume_sampling_graph(frames: usize, indices: &[i64]) -> Graph {
+    let mut g = volume_conv_graph(frames, 1, 1);
+    let x = g.outputs()[0];
+    let len = indices.len();
+    let ids = weight(&mut g, DataType::Int64, &[len], indices);
+    let y = op(
+        &mut g,
+        "Gather",
+        &[x, ids],
+        &[1, 3, len, 3, 4],
+        &[("axis", Attribute::Int(2))],
+    );
+    let scales = weight(&mut g, DataType::Float32, &[2], &[2f32, 2.]);
+    let out = g.create_value(DataType::Float32, static_shape([1, 3, len, 6, 8]));
+    let mut resize = Node::new(
+        NodeId(0),
+        "Resize",
+        vec![Some(y), None, Some(scales)],
+        vec![out],
+    );
+    resize
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![3, 4]));
+    resize.attributes.insert(
+        "coordinate_transformation_mode".into(),
+        Attribute::String(b"asymmetric".to_vec()),
+    );
+    resize
+        .attributes
+        .insert("nearest_mode".into(), Attribute::String(b"floor".to_vec()));
+    g.insert_node(resize);
+    g.set_outputs(vec![out]);
+    g
+}
+
+#[test]
+fn volume_sampling_requires_exact_indices_and_spatial_axes() {
+    let mut ids: Vec<_> = (0..33).map(|i| (i + 1) / 2).collect();
+    let mut g = volume_sampling_graph(17, &ids);
+    build(&g).unwrap();
+    let resize = g.value(g.outputs()[0]).producer().unwrap();
+    g.node_mut(resize)
+        .attributes_mut()
+        .insert("axes".into(), Attribute::Ints(vec![2, 4]));
+    assert!(build(&g).is_err());
+    ids[30] = 17;
+    assert!(build(&volume_sampling_graph(17, &ids)).is_err());
+    assert!(build(&volume_sampling_graph(3, &[0, 2, 1, 0])).is_ok());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_sampling_preserves_temporal_and_spatial_order() {
+    for (frames, indices) in [
+        (3, vec![0, 2, 1, 0]),
+        (17, (0..33).map(|i| (i + 1) / 2).collect()),
+        (18, (0..36).map(|i| i / 2).collect()),
+    ] {
+        let data: Vec<_> = (0..2 * frames * 12).map(|i| i as f32).collect();
+        let result = run_native(volume_sampling_graph(frames, &indices), &[&data]);
+        let mut expected = Vec::new();
+        for c in 0..3 {
+            for &t in &indices {
+                for row in 0..6 {
+                    for col in 0..8 {
+                        let plane = (c % 2) * frames + t as usize;
+                        expected.push(data[plane * 12 + (row / 2) * 4 + col / 2] + c as f32);
+                    }
+                }
+            }
+        }
+        assert_eq!(result[0], expected);
+    }
+}
+
+fn singleton_volume() -> Graph {
+    let mut g = volume_conv_graph(3, 3, 3);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 1, 3, 4]));
+    g.set_inputs(vec![x]);
+    let widths = weight(
+        &mut g,
+        DataType::Int64,
+        &[10],
+        &[0i64, 0, 2, 0, 0, 0, 0, 0, 0, 0],
+    );
+    let padded = op(
+        &mut g,
+        "Pad",
+        &[x, widths],
+        &[1, 2, 3, 3, 4],
+        &[("mode", Attribute::String(b"edge".to_vec()))],
+    );
+    let y = g.outputs()[0];
+    g.replace_input(g.value(y).producer().unwrap(), 0, Some(padded));
+    let scale = weight(&mut g, DataType::Float32, &[3], &[1f32; 3]);
+    let bias = weight(&mut g, DataType::Float32, &[3], &[0f32; 3]);
+    let normalized = op(
+        &mut g,
+        "GroupNormalization",
+        &[y, scale, bias],
+        &[1, 3, 1, 3, 4],
+        &[("num_groups", Attribute::Int(3))],
+    );
+    g.set_outputs(vec![normalized]);
+    g
+}
+
+#[test]
+fn volume_normalization_requires_opt_in() {
+    let g = singleton_volume();
+    assert!(build(&g).is_err());
+    GroupNorm::Half.plan(&g).unwrap();
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_normalization_repeats_only_time() {
+    let data: Vec<_> = (1..=24).map(|i| i as f32).collect();
+    let result = run_native_policy(singleton_volume(), &[&data], None, GroupNorm::Half);
+    let repeated: Vec<_> = data
+        .chunks_exact(12)
+        .flat_map(|plane| plane.repeat(3))
+        .collect();
+    let reference = run_native(volume_conv_graph(3, 3, 3), &[&repeated]);
+    assert_eq!(result[0].len(), 36);
+    for (plane, actual) in reference[0]
+        .chunks_exact(12)
+        .zip(result[0].chunks_exact(12))
+    {
+        let mean = plane.iter().sum::<f32>() / 12.;
+        let variance = plane.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / 12.;
+        for (&v, &y) in plane.iter().zip(actual) {
+            let expected = (v - mean) / (variance + 1e-5).sqrt();
+            assert!((y - expected).abs() < 0.01, "{y} vs {expected}");
+        }
+    }
+}
+
+fn widened_matrix_gather(dtype: DataType, last: i64) -> (Graph, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 2, 4]));
+    g.add_input(x);
+    let values = (0..12)
+        .map(|v| half_bits(dtype, v as f32))
+        .collect::<Vec<_>>();
+    let table = weight(&mut g, dtype, &[3, 4], &values);
+    let wide = op(
+        &mut g,
+        "Cast",
+        &[table],
+        &[3, 4],
+        &[("to", Attribute::Int(DataType::Float32.to_onnx().into()))],
+    );
+    let ids = weight(&mut g, DataType::Int64, &[2, 2], &[-1, 0, 0, last]);
+    let bias = op(&mut g, "Gather", &[wide, ids], &[2, 2, 4], &[]);
+    let y = op(&mut g, "Add", &[x, bias], &[2, 2, 4], &[]);
+    g.add_output(y);
+    (g, table)
+}
+
+#[test]
+fn widened_matrix_gather_requires_immutable_weights_and_valid_rows() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let (mut g, table) = widened_matrix_gather(dtype, 1);
+        plan(&g).unwrap();
+        g.add_input(table);
+        assert!(plan(&g).is_err());
+        for invalid in [-4, 3] {
+            assert!(plan(&widened_matrix_gather(dtype, invalid).0).is_err());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_widened_matrix_gather_preserves_bias_rows() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let y = run_native(widened_matrix_gather(dtype, 1).0, &[&[1.; 16]]);
+        assert_eq!(
+            y[0],
+            [
+                9., 10., 11., 12., 1., 2., 3., 4., 1., 2., 3., 4., 5., 6., 7., 8.
+            ]
+        );
+    }
+}
+
+fn volume_blend_graph(count: usize) -> Graph {
+    let mut g = volume_conv_graph(3, 1, 1);
+    let x = g.outputs()[0];
+    let shape = [1, 3, 3, 3, 4];
+    let channels = weight(&mut g, DataType::Float32, &[3, 1, 1, 1], &[1f32, 2., 4.]);
+    let offset = op(&mut g, "Sub", &[x, channels], &shape, &[]);
+    let delta = op(&mut g, "Sub", &[x, offset], &shape, &[]);
+    let coeff = weight(
+        &mut g,
+        DataType::Float32,
+        &[count, 1, 1],
+        &[0f32, 0.25, 0.75][..count],
+    );
+    let weighted = op(&mut g, "Mul", &[delta, coeff], &shape, &[]);
+    let output = op(&mut g, "Add", &[offset, weighted], &shape, &[]);
+    g.set_outputs(vec![output]);
+    g
+}
+
+#[test]
+fn volume_blend_requires_matching_frame_count() {
+    build(&volume_blend_graph(3)).unwrap();
+    assert!(build(&volume_blend_graph(2)).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_volume_blend_distinguishes_frames_from_channels() {
+    let data: Vec<_> = (0..72).map(|i| i as f32 / 8.).collect();
+    let out = run_native(volume_blend_graph(3), &[&data]);
+    assert_eq!(out[0].len(), 108);
+    for (c, gain) in [1., 2., 4.].into_iter().enumerate() {
+        for (t, alpha) in [0., 0.25, 0.75].into_iter().enumerate() {
+            for p in 0..12 {
+                let x = data[(c % 2 * 3 + t) * 12 + p] + c as f32;
+                assert_eq!(
+                    out[0][(c * 3 + t) * 12 + p],
+                    x - gain * (1. - alpha),
+                    "channel {c} frame {t} pixel {p}"
+                );
+            }
+        }
+    }
 }

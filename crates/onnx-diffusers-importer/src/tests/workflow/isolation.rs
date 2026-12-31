@@ -45,10 +45,12 @@ pub(super) fn bind_weights(
             .unwrap()
             .push(json!({"path":"adapter.safetensors","format":"safetensors"}));
     }
-    let encoder = format!("encoder.{}", format.extension());
-    if variant.join(&encoder).is_file() {
-        metadata["graph_weights"][encoder] =
-            metadata["graph_weights"][format!("vae.{}", format.extension())].clone();
+    for (graph, owner) in [("encoder", "vae"), ("checker_decision", "checker")] {
+        let name = format!("{graph}.{}", format.extension());
+        if variant.join(&name).is_file() {
+            metadata["graph_weights"][name] =
+                metadata["graph_weights"][format!("{owner}.{}", format.extension())].clone();
+        }
     }
     fs::write(path, serde_json::to_vec(&metadata)?)?;
     Ok(())

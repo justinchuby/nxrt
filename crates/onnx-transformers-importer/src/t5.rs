@@ -1,5 +1,5 @@
 use crate::{
-    CONFIG, ImportOptions, Roles, config::declared_dtype, open_checkpoint_weights,
+    CONFIG, ImportOptions, Roles, config::declared_dtype, open_checkpoint_layout,
     read_checkpoint_metadata, registry, resolver,
 };
 use anyhow::{Context, Result, ensure};
@@ -53,7 +53,7 @@ pub fn import_encoder_decoder_checkpoint(
         )
     })?;
     let resolve = prepare(&bytes, options.context_limit)?;
-    let source = open_source(directory, admission.clone())?;
+    let source = open_source(directory, admission.clone(), None)?;
     let (definition, decoder_options) = resolve(&source)?;
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)
         .context("construct the Mobius encoder-decoder; check source roles and geometry")?;
@@ -110,8 +110,8 @@ pub fn import_t5_encoder_batch(
     batch: impl Into<Option<NonZeroUsize>>,
 ) -> Result<ImportedT5Encoder> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let resolve = prepare_family(&bytes, options.context_limit, Family::Encoder)?;
-    let source = open_source(directory, admission.clone())?;
+    let (resolve, dtype) = prepare_family(&bytes, options.context_limit, Family::Encoder)?;
+    let source = open_source(directory, admission.clone(), dtype)?;
     let (definition, _) = resolve(&source)?;
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)?;
     build_encoder(&module, &options, &source, admission, batch.into())
@@ -120,8 +120,20 @@ pub fn import_t5_encoder_batch(
 fn open_source(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
+    dtype: Option<DataType>,
 ) -> Result<AdmittedSafeTensors> {
-    let source = open_checkpoint_weights(directory, admission)?;
+    let fallback = match dtype {
+        Some(DataType::Float16) => Some((
+            "model.fp16.safetensors",
+            "model.safetensors.index.fp16.json",
+        )),
+        Some(DataType::BFloat16) => Some((
+            "model.bf16.safetensors",
+            "model.safetensors.index.bf16.json",
+        )),
+        _ => None,
+    };
+    let source = open_checkpoint_layout(directory, admission, fallback)?;
     ensure!(
         source.tensors().count() <= 16_384,
         "T5 checkpoint exceeds the 16384-tensor limit; select a supported model"
@@ -162,6 +174,7 @@ fn build_encoder(
 #[serde(deny_unknown_fields)]
 struct T5Config {
     model_type: String,
+    scalable_attention: Option<bool>,
     architectures: Option<Vec<String>>,
     d_model: usize,
     d_kv: usize,
@@ -240,23 +253,31 @@ pub(crate) fn prepare(
     bytes: &[u8],
     context_limit: Option<NonZeroUsize>,
 ) -> Result<PreparedEncoderDecoder> {
-    prepare_family(bytes, context_limit, Family::T5)
+    prepare_family(bytes, context_limit, Family::T5).map(|(resolve, _)| resolve)
 }
 
 pub(crate) fn prepare_mt5(
     bytes: &[u8],
     context_limit: Option<NonZeroUsize>,
 ) -> Result<PreparedEncoderDecoder> {
-    prepare_family(bytes, context_limit, Family::Mt5)
+    prepare_family(bytes, context_limit, Family::Mt5).map(|(resolve, _)| resolve)
 }
 
 fn prepare_family(
     bytes: &[u8],
     context_limit: Option<NonZeroUsize>,
     family: Family,
-) -> Result<PreparedEncoderDecoder> {
+) -> Result<(PreparedEncoderDecoder, Option<DataType>)> {
     let config: T5Config = serde_json::from_slice(bytes)
         .context("read T5 config.json; supply the original data-only T5 encoder-decoder config")?;
+    // UMT5 checkpoints with scalable attention bind a separate relative
+    // position bias table for every encoder layer.
+    if let Some(enabled) = config.scalable_attention {
+        ensure!(
+            matches!(family, Family::Encoder) && config.model_type == "umt5" && enabled,
+            "expected scalable_attention=true on a standalone UMT5 encoder"
+        );
+    }
     let (class, default_ffn, scale_decoder_outputs) = match family {
         Family::Encoder => {
             ensure!(
@@ -384,15 +405,18 @@ fn prepare_family(
         scale_decoder_outputs,
     };
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
-    Ok(Box::new(move |source| {
-        definition(
-            config,
-            profile,
-            dtype,
-            source,
-            matches!(family, Family::Encoder),
-        )
-    }))
+    Ok((
+        Box::new(move |source| {
+            definition(
+                config,
+                profile,
+                dtype,
+                source,
+                matches!(family, Family::Encoder),
+            )
+        }),
+        dtype,
+    ))
 }
 
 fn definition(

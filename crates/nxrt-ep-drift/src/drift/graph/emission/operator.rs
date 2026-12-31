@@ -115,31 +115,7 @@ impl Emitter<'_, '_> {
             Some(wire) => *wire,
             None => tensor(graph, *output)?,
         };
-        let checked = if half_layout::indexed_rotary(graph, node) {
-            let ids = node.input_values().collect::<Vec<_>>();
-            let shapes = ids
-                .iter()
-                .map(|&id| logical_shape(graph, id))
-                .collect::<Result<Vec<_>>>()?;
-            if shapes[0] != logical_shape(graph, *output)? {
-                return Err(unsupported(
-                    node,
-                    "RotaryEmbedding output shape must match the activation",
-                ));
-            }
-            Some(
-                crate::rotary::emit_packed_indexed(
-                    &mut self.builder,
-                    node,
-                    version,
-                    &inputs,
-                    &shapes,
-                    graph.value(*output).dtype(),
-                    self.scratch.rotary_views.contains(&ids[0]),
-                )
-                .map_err(|e| unsupported(node, e))?,
-            )
-        } else if crate::packed_codecs::is_dequantize_gather(node, version) {
+        let checked = if crate::packed_codecs::is_dequantize_gather(node, version) {
             let [Some(bank), Some(indices)] = node.inputs() else {
                 return Err(unsupported(
                     node,
@@ -504,6 +480,30 @@ impl Emitter<'_, '_> {
                 committed!(DriftResizeConv, api);
             }
             value
+        } else if half_layout::packed_rotary(graph, node) {
+            let ids = node.input_values().collect::<Vec<_>>();
+            let shapes = ids
+                .iter()
+                .map(|&id| logical_shape(graph, id))
+                .collect::<Result<Vec<_>>>()?;
+            if shapes[0] != logical_shape(graph, *output)? {
+                return Err(unsupported(
+                    node,
+                    "RotaryEmbedding output shape must match the activation",
+                ));
+            }
+            let (value, status) = crate::rotary::emit_packed(
+                &mut self.builder,
+                node,
+                version,
+                &inputs,
+                &shapes,
+                graph.value(*output).dtype(),
+                self.scratch.rotary_views.contains(&ids[0]),
+            )
+            .map_err(|e| unsupported(node, e))?;
+            self.scratch.failed.extend(status);
+            value
         } else if let Some((value, status)) = checked {
             self.scratch.failed.push(status);
             value
@@ -603,6 +603,7 @@ impl Emitter<'_, '_> {
                         &inputs,
                         output,
                         *ohwi,
+                        i32::MAX,
                     )?
                 } else {
                     let result = if graph.value(output).dtype() == DataType::Float32 {

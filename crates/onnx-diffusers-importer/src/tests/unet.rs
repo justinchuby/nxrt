@@ -9,13 +9,16 @@ pub(super) fn data(n: usize) -> Vec<f32> {
 }
 
 pub(super) fn checkpoint(xl: bool, dtype: &str) -> TempDir {
+    checkpoint_channels(xl, dtype, 4)
+}
+pub(super) fn checkpoint_channels(xl: bool, dtype: &str, input: usize) -> TempDir {
     let (root, _) = fixture(if xl {
         Pipeline::StableDiffusionXLPipeline
     } else {
         Pipeline::StableDiffusionPipeline
     });
     let cross = if xl { 24 } else { 8 };
-    let mut c = json!({"_class_name":"UNet2DConditionModel","in_channels":4,"out_channels":4,"norm_num_groups":1,"norm_eps":1e-5,"attention_head_dim":[2,2],"layers_per_block":1,"cross_attention_dim":cross,"block_out_channels":[4,8],"down_block_types":["CrossAttnDownBlock2D","DownBlock2D"],"up_block_types":["UpBlock2D","CrossAttnUpBlock2D"]});
+    let mut c = json!({"_class_name":"UNet2DConditionModel","in_channels":input,"out_channels":4,"norm_num_groups":1,"norm_eps":1e-5,"attention_head_dim":[2,2],"layers_per_block":1,"cross_attention_dim":cross,"block_out_channels":[4,8],"down_block_types":["CrossAttnDownBlock2D","DownBlock2D"],"up_block_types":["UpBlock2D","CrossAttnUpBlock2D"]});
     // Diffusers save_pretrained writes the default explicitly.
     c["dropout"] = json!(0.0);
     if xl {
@@ -41,7 +44,8 @@ pub(super) fn checkpoint(xl: bool, dtype: &str) -> TempDir {
                     !(name.ends_with("to_q") || name.ends_with("to_k") || name.ends_with("to_v"));
                 pair(name, dims, bias)
             };
-            for name in ["conv_in", "conv_out", "down_blocks.0.downsamplers.0.conv"] {
+            add("conv_in", &[4, input, 3, 3]);
+            for name in ["conv_out", "down_blocks.0.downsamplers.0.conv"] {
                 add(name, &[4, 4, 3, 3]);
             }
             residuals(&mut add);

@@ -1,6 +1,6 @@
 # 8 · Scheduling a changing machine
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:57:07-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:13:27-08:00`
 
 **Design target.** The examples and timelines in this chapter describe
 how coordination should work. The [current serving paths](../server/PARALLEL_SERVING.md)
@@ -140,6 +140,47 @@ model split across machines, account for each dependency on the path to
 the next token. A pipeline can admit a larger model yet slow down one
 conversation. Capacity, response time and aggregate throughput deserve
 separate answers.
+
+## Can the runtime overfit?
+
+A coding agent has spent the last thousand tokens generating code. Its
+mixture-of-experts model has repeatedly used a small set of weights. The
+runtime has learned to keep them on the GPU. A tool now returns a long
+compiler log. Was keeping those weights a good decision?
+
+The answer depends on what happens next. Perhaps the same experts remain
+useful. Perhaps the log activates a different set and the old copies now
+crowd out the workspace needed to read it. Even with identical routes,
+one transfer can serve a thousand prompt rows while the next decode step
+has just one. An access count alone misses that distinction.
+
+```text
+While building the runtime              While running the model
+
+Architecture contracts                  Model semantics and resource limits
+          ↓                                          ↓
+Agents propose implementations          Runtime chooses among legal plans
+          ↓                                          ↓
+Tests and held-out workloads            Actual routes, queueing and stalls
+          ↓                                          ↓
+Revise the implementation               Revise what to keep or prepare
+```
+
+Part I asked whether better benchmark numbers would survive a change
+of workload. The same question returns here on a shorter clock. A runtime
+can become excellent at serving the previous minute of traffic.
+
+Suppose it predicts expert 7 and starts fetching its weights. The router
+selects expert 42. The request still needs 42. The scheduler might send the token
+to a CPU that already holds those weights. The prediction is useful only if the
+time saved on other calls outweighs this miss, the transfer and the work
+it delayed. The application should see the same answer either way.
+
+A revealing experiment changes the task halfway through a run. Compare
+a fixed plan, a bounded cache and a predictive policy under the same
+memory ceiling. How long does each take to recover? Did one agent resume
+faster by making another wait? The [MoE design](../architecture/decisions/moe.md)
+works through the alternatives and the evidence needed to choose one.
 
 [Technical notes · Host cooperation](../architecture/decisions/host.md) ·
 [Multiple devices and offload](../architecture/decisions/placement.md)

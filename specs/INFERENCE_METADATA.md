@@ -1,6 +1,6 @@
 # Inference metadata specification
 
-Status: **Normative**
+**Normative for v2** · [Architecture and rationale](../docs/architecture/INFERENCE_METADATA.md) · [Wire schema](../schema/inference_metadata.schema.json)
 
 This is the normative specification of the portable inference-metadata contract.
 It defines the target contract independently of any current parser, runtime,
@@ -142,7 +142,11 @@ tokenizer, or adapter bytes must not require rewriting the semantic contract.
 schema_version: v2          # required
 model: {...}                # package-wide baked facts (attention geometry, vocab, MoE, sharding)
 quantization: {...}         # model-weight quantization intent
-pipeline: {workflow: {...}} # the executable workflow: the only graph ABI
+graph_weights: {...}        # graph paths to keyed weight containers
+pipeline:                   # managed execution
+  workflow: {...}           # root program and shared components
+  additional_workflows: {}  # optional named programs
+extensions: {...}           # namespaced optional contracts
 adapters: {...}             # LoRA target manifest and artifact bindings
 preprocessing: {...}        # typed preprocessing contracts
 package: {...}              # tokenizer and constraint-language facts
@@ -159,9 +163,11 @@ repeat a workflow `ir_version`, core conformance flags, or ONNX opset imports:
 every ONNX artifact carries its own exact domain/version map, including the case
 where different components use different opsets.
 
-`pipeline.workflow` is the **sole serialized expression of a package's
-executable graph ABI**, for every package, including one that ships a single
-ONNX file. `model:` carries facts that are true of the package rather than of
+`pipeline.workflow` defines the root program and the shared component
+registry. `pipeline.additional_workflows` may declare other programs by
+exact key. They **MUST** omit or leave empty their local `components`.
+Each program supplies its own bindings and control flow. Even a single
+ONNX decoder derives its managed ABI from the workflow. `model:` carries facts that are true of the package rather than of
 any one graph — attention geometry, vocabulary and length limits, MoE structure,
 sharding. It does **not** carry port names. See §4.1a.
 
@@ -212,7 +218,7 @@ that reads one. A single decoder declares its graph ABI exactly where every
 other package does: `pipeline.workflow.components.<c>.ports` with `ports.roles`,
 and the `state_service` group that owns its cache. A document still carrying the
 retired block is refused at load with an error naming the offline conversion, so
-the failure is actionable rather than a puzzled "declares no workflow". §18.1
+the failure is actionable rather than a puzzled "declares no workflow". [Section 18](#18-migration)
 records the completed removal.
 
 ### 4.2 Strictness
@@ -253,7 +259,7 @@ comment never creates an extension point or changes the canonical YAML object.
 
 The required core wire spelling is `schema_version: v2`. This revision splits
 group management from typed bindings and introduces native opaque state slots.
-The [rebuild guide](AUTHORING_GUIDE.md#rebuilding-a-v1-document) lists the
+The [rebuild guide](../docs/genai/AUTHORING_GUIDE.md#rebuilding-a-v1-document) lists the
 changes. Writers emit the revision even if no optional section is present.
 Readers check it before interpreting fields. Missing, null and noncanonical
 revisions fail closed. A well-formed older or newer revision raises
@@ -333,7 +339,7 @@ typed identity/version surface (for example `package.tool_protocol`, a component
 contract or adapter ABI, a checkpoint adapter, or `speculative`). The reader
 **MUST** select that exact pair or fail before execution; names, model families,
 backends, and fallback guesses never select one. The generated
-[`METADATA_EXTENSION_REGISTRY.md`](METADATA_EXTENSION_REGISTRY.md) lists every
+[`METADATA_EXTENSION_REGISTRY.md`](../docs/genai/METADATA_EXTENSION_REGISTRY.md) lists every
 built-in extension, schema floor, declaration surface, admission consumer, and
 support status.
 
@@ -445,7 +451,7 @@ effects:
 ### 6.3 Branch and phi
 
 A branch exports only values its declared phi mapping names. Every case **MUST**
-produce every exported value, and effect joins **MUST** be declared. This keeps
+produce every exported value, and lowering **MUST** derive effect joins from the declared effects. This keeps
 liveness and effect ordering decidable without executing the branch.
 
 ### 6.4 Workflow output publication and revisions
@@ -455,7 +461,8 @@ publication is outward and observable through the host runtime contract but is
 transport-neutral: metadata does not define HTTP/SSE/gRPC/WebSocket framing,
 flush timing, buffering, reconnect, retry, or backpressure.
 
-In schema v1.5 and later, each output declares exactly one protocol family.
+Each output has exactly one protocol family. Omitting `family` selects
+`materialized`. The other wire kinds are `events` and `revisions`.
 Every emit targeting it selects only an operation allowed by that family and
 preserves its typed value, guard, valid length, and effect ordering:
 
@@ -469,15 +476,9 @@ An emit **MUST NOT** redefine the output family. Output identity, row behavior,
 payload contract, and growth rules are output-level invariants; workflow
 control/dataflow and effect ordering determine publication order.
 
-Output families, logical `stream` selection, and the `retract`/`finalize`
-operations enter the schema together at v1.5. A document below v1.5 **MUST NOT**
-author those fields or operations: omission retains the older per-emit
-`replace`/`append`/`event` semantics, and explicitly writing even
-`family: { kind: materialized }` does not opt an older document into the newer
-contract. A v1.5-or-newer document **MUST** declare exactly one `family` for
-every workflow output. Producers migrate by re-emitting the complete package at
-v1.5 or later, never by relying on a newer reader to ignore, drop, or reinterpret
-the field.
+An optional `stream` selects a logical stream within the output. A `retract`
+or `finalize` operation carries no value. Neither operation is valid on a
+materialized or event output.
 
 A typed revision envelope identifies its output/stream, enclosing transaction,
 deterministic sequence, revision, required lineage/base, operation, and typed
@@ -485,10 +486,9 @@ payload where applicable. Unknown versions or operations, illegal bases,
 duplicate `finalize`, post-finalize updates, and family/operation mismatches
 **MUST** fail closed.
 
-Schema v1.7 adds the required workflow-level
-`publication_mode: commit_only | provisional_revisions`. It applies to the
+Workflow-level `publication_mode` defaults to `commit_only`. It applies to the
 entire admitted turn, not to an individual output: `provisional_revisions`
-**MUST** declare the typed revision family at every affected output, and its
+**MUST** declare the typed revision family at every output, and its
 transport **MUST** preserve each envelope followed by exactly one typed
 `commit` or `abort_to_baseline` transaction outcome. The abort outcome names
 the transaction and the exact admission `(output, stream, head, sequence,
@@ -684,17 +684,13 @@ scheduler identity, has no meaning outside the invocation that produced it, and
 Runtime execution **MUST NOT** discover adapter targets from model-family
 conventions. If a parameter is adaptable, the manifest says so.
 
-Schema v1.21 adds signed nonzero alpha semantics across the single artifact,
-binding, target and output-slice alpha fields. Finite negative values **MUST**
-be gated in raw parsing and typed admission; old positive declarations remain
-valid. AlphaOverRank **MUST** preserve `request_scale * alpha / rank` and match
+Artifact, binding, target and output-slice alpha fields accept finite
+nonzero signed values. AlphaOverRank **MUST** preserve `request_scale * alpha / rank` and match
 saved-source facts without rewriting factors. Zero/nonfinite manifest alpha
 remains invalid. GGUF zero/missing source-header alpha **MUST** use explicit
 Baked unity; HF PEFT ordinary saved factors use finite nonzero signed alpha/rank.
-This is a reader semantic floor, not a second loader version or compatibility
-alias.
 
-Schema v1.20 adds optional per-binding `factor_storage: {a, b}` for GGUF-only
+Bindings may declare `factor_storage: {a, b}` for GGUF-only
 artifacts. Both encodings are explicit (`float32`, `float16`, `bfloat16`,
 `gguf:q4_0`, `gguf:q4_1`, `gguf:q5_0`, `gguf:q5_1`, `gguf:q8_0`, `gguf:q2_k`, `gguf:q3_k`, `gguf:q4_k`, `gguf:q5_k`, or `gguf:q6_k`); absence preserves the uniform artifact storage dtype. The single
 canonical loader remains `onnx-genai.adapters.gguf@1`. This generation's reader
@@ -798,7 +794,7 @@ semantics to make items compatible, and unsupported grouped execution falls back
 to isolated execution. Placement, host/device transfers, allocation, group size,
 and scheduling remain runtime policy.
 
-### 10.5 Multimodal relevance profiles and reusable image preprocessing (v1.12)
+### 10.5 Multimodal relevance profiles and reusable image preprocessing
 
 A required `kind: reranking`, `version: '2'` profile declares `reranking` with
 ordered `query_images` and `document_images` workflow-input names. At least one
@@ -823,7 +819,7 @@ binds every declared program output and preserves its exact typed contract.
 Version 1 retains workflow-scoped names and its exactly-one-invocation rule.
 These are explicit adapter ABIs, not alternative inference of output names.
 
-### 10.6 Realtime session quanta (v1.13)
+### 10.6 Realtime session quanta
 
 The `realtime` v1 task ABI declares rates, frame bounds, supported modes and
 opaque application input bindings for operation, mono PCM, discrete text
@@ -837,9 +833,8 @@ a native contract violation requires state reset. It declares a default mode and
 model-authored conditioning template with explicit voice/language policies.
 Its outputs are final PCM/token vectors, response completion and input-readiness
 bools, and actual per-quantum token counts. The exact operation and tensor contracts are
-specified in [Realtime audio](../server/REALTIME.md). These fields require v1.13 at
-both parser and typed admission boundaries, including unsupported ignorable
-versions; newer ignorable task ABIs are otherwise skipped.
+specified in [Realtime audio](../docs/server/REALTIME.md). The task ABI version is independent
+of the core document revision.
 
 The workflow owns all codec/conversation state and numerical computation.
 State persists under an exclusively owned native session, while every bounded
@@ -900,7 +895,7 @@ set.
 A group declares what the state means. Management rules such as branch access
 and coordinated recovery apply independently of its binding. For native
 opaque ports, use `workflow.slot_groups` with qualified types, initializers
-and explicit [component bindings](AUTHORING_GUIDE.md#opaque-slots-shared-by-graph-components).
+and explicit [component bindings](../docs/genai/AUTHORING_GUIDE.md#opaque-slots-shared-by-graph-components).
 Do not supply a tensor axis or physical KV layout for an opaque slot.
 A direct graph caller can pass state values without a workflow document.
 
@@ -1370,7 +1365,7 @@ boundaries. Geometry and table contents are package facts; placement, sharding,
 offload, prefetch, and memory budgets are runtime policy.
 
 The checked-in Qwen4-Exp equation/vector provenance is documented in
-[`QWEN4_EXP_PLE_REFERENCE.md`](QWEN4_EXP_PLE_REFERENCE.md). It is deterministic
+[`QWEN4_EXP_PLE_REFERENCE.md`](../docs/genai/QWEN4_EXP_PLE_REFERENCE.md). It is deterministic
 synthetic-weight conformance evidence, not an official-checkpoint parity claim.
 
 ---
@@ -1391,7 +1386,7 @@ must declare candidate tokens, parent topology or mask, verification outputs,
 accepted path, proposal probabilities required for sampling, and rollback of all
 affected state. Unknown proposal-contract identities or versions fail closed.
 
-The v1.6 wire shape makes those facts independently inspectable:
+The wire shape makes those facts independently inspectable:
 
 ```yaml
 speculative:
@@ -1504,7 +1499,7 @@ pre-proposal snapshot and replay the accepted prefix. Use
 On failure, keep the previously committed versions.
 
 The complete config is
-[`20-qwen3_5-hybrid-speculative-decoding.yaml`](../../examples/inference_metadata/catalogue/20-qwen3_5-hybrid-speculative-decoding.yaml).
+[`20-qwen3_5-hybrid-speculative-decoding.yaml`](../examples/inference_metadata/catalogue/20-qwen3_5-hybrid-speculative-decoding.yaml).
 Its proposer is independent and recomputed from committed tokens. A persistent
 draft model needs its own state groups in `rollback_state`; mutable target state
 is not `shared_state` unless both graph ABIs truly share that exact state.
@@ -1700,7 +1695,7 @@ no authored literal default and do not become a second package authority.
 EOS values and EOS execution are separate contracts. A portable
 `onnx-genai.termination-predicate` graph computes done/active state from the
 effective values; an `onnx-genai.token-policy` binding declares equivalent
-runtime-native semantics. Neither owns the ids. A v1.2 autoregressive workflow
+runtime-native semantics. Neither owns the ids. An autoregressive workflow
 with a `generation_eos` loop must declare non-empty EOS facts and invoke one of
 those contracts. A speculative package must do the same explicitly. Encoder,
 embedding, diffusion, and other non-token-generation workflows need neither.
@@ -1756,7 +1751,7 @@ This server currently supplies these exact v1 adapters:
 This exact extension identity selects syntax, history representation and request
 policy; it never selects a model family. The source implementation is a
 validation candidate until its exact registry row is admitted by a release.
-Packages use the existing `package.tool_protocol` surface (schema floor v1.3),
+Packages use the existing `package.tool_protocol` surface,
 not a new core capability flag. An older runtime that lacks this exact identity
 must reject it before execution.
 
@@ -1850,9 +1845,8 @@ results but never invokes a declared function.
 
 ### 15.2 Logical decoder execution observation
 
-Core schema v1.22 adds `image_features` to `ComponentPorts.roles` for prepared
-visual inputs consumed by a decoder. Packages using this role MUST declare
-v1.22 or newer. Shapes, dtype, patch geometry, batching and placement remain
+`ComponentPorts.roles` supports `image_features` for prepared
+visual inputs consumed by a decoder. Shapes, dtype, patch geometry, batching and placement remain
 explicit tensor/program facts; the role never guesses a model architecture or
 pixel layout. This is core reader conformance, not an optional capability flag.
 
@@ -2024,47 +2018,14 @@ specification.
 
 ## Appendix A: examples
 
-### A.1 Minimal request-aligned decode loop
+### A.1 Request-aligned decoder
 
-```yaml
-schema_version: v2
-pipeline:
-  workflow:
-    manifest: {}
-    effects:
-      decode:
-        retry: idempotent
-        speculation_safety: rewindable
-    inputs:
-      request.tokens:
-        contract:
-          dtype: int64
-          shape: [batch, sequence]
-          batch_layout: { kind: request_aligned, axis: 0 }
-        role: { kind: runtime, version: "1.0", role: input_ids }
-        source: { kind: request }
-    state:
-      cache:
-        contract:
-          dtype: float32
-          shape: [batch, heads, sequence, head_dim]
-          batch_layout: { kind: runtime_sequence_state }
-        scope: invocation
-        initializer: cache.initial
-        recurrence: { kind: invariant }
-        service_group: decoder_cache
-        management: runtime
-        release_boundary: invocation
-    serving:
-      state_service:
-        groups:
-          decoder_cache:
-            binding:
-              kind: full_attention
-              sequence_axis: 2
-              layout: bnsh
-              aliasing: permitted
-```
+Follow the [complete decoder declaration](../examples/inference_metadata/catalogue/01-gemma4-text-decoder.yaml).
+One invocation binds the current token IDs and two kinds of attention
+history. It publishes logits. The serving bindings associate key and value
+ports with the correct layer and update rule. The caller supplies the next
+invocation. For a package-owned loop, compare the [weather rollout](../examples/inference_metadata/catalogue/14-weathernext-rollout.yaml)
+and follow its carried forecast to the final emit.
 
 ### A.2 Native grammar component
 
@@ -2436,7 +2397,7 @@ runtime owns loading, caching, eviction, and kernel selection. Because adapter
 selection participates in dataflow and cache dependencies, two requests with
 different adapters cannot accidentally share an incompatible prefix cache.
 
-### 10.7 Decision image workflows (v1.14)
+### 10.7 Decision image workflows
 
 Decision v2 adds explicit `decision.images` endpoint order and requires a
 `prompt_tokens` output alongside calibrated probabilities. Encoded image inputs
@@ -2444,7 +2405,7 @@ are opaque application uint8 vectors; workflow steps own vision preprocessing.
 The core document declares v2. The shared encoded-image
 endpoint resolver also serves reranking, with no model-name inference or
 backward aliases. Task-owned media does not become an ordinary chat Media role.
-See [SystemOne](../server/SYSTEMONE.md) for preparation, request order, limits and usage.
+See [SystemOne](../docs/server/SYSTEMONE.md) for preparation, request order, limits and usage.
 
 ### 10.8 Reusable audio preprocessing
 
@@ -2463,7 +2424,7 @@ explicit publication contract. This is a prerequisite for state audio and spoken
 decision questions; the SystemOne HTTP audio contract is declared by decision v3
 below.
 
-## Decision v3: explicit mixed media and spoken input (core v1.15)
+## Decision v3: explicit mixed media and spoken input
 
 V3 declares ordered typed `media` bindings and a separate optional
 `spoken_instructions` encoded-audio endpoint. It omits v2 `images`; v1/v2 retain
@@ -2507,7 +2468,7 @@ when reading waveform instead of borrowing an unrelated branch's analysis rate.
 Unsupported operations fail during compilation instead of silently doing nothing.
 These existing fields need no schema bump; pre-release metadata callers must
 author the transforms they need. Both admitted audio adapter ABIs execute these
-semantics. See [executable audio preprocessing](AUDIO_PREPROCESSING.md).
+semantics. See [executable audio preprocessing](../docs/genai/AUDIO_PREPROCESSING.md).
 
 ## Executable frame transcription profiles
 
@@ -2521,7 +2482,7 @@ input authority. The executing package resolves tokenizer class names itself.
 CTC repeat/blank order, ignored classes, delimiter rendering and per-request
 output budgets execute independently of any autoregressive generation path.
 The existing serialized fields require no schema or adapter ABI bump. See
-[file transcription](../server/TRANSCRIPTION.md) for the wire protocol, usage units,
+[file transcription](../docs/server/TRANSCRIPTION.md) for the wire protocol, usage units,
 resource bounds and remaining generative-audio work.
 
 
@@ -2536,7 +2497,7 @@ package:
     version: v1
 ```
 
-The contract uses the existing tool-protocol declaration (core v1.3). Selection
+The contract uses the existing tool-protocol declaration. Selection
 never depends on a model name or a template substring. The model's chat template
 must render the corresponding assistant/channel prefix; contradictory response
 framing is rejected rather than guessed. A typical generated suffix is:
@@ -2576,7 +2537,7 @@ call. Tools are returned to the external harness for execution.
 OpenAI chat, Responses and Messages share the prepared channel projection and
 consume typed Engine observations. Realtime additionally requires explicit `realtime.text_framing`: either a complete
 emitted document or the actual rendered response-start prefill. See
-[Realtime framing](CHANNEL_XML_REALTIME.md); absent or incompatible framing fails
+[Realtime framing](../docs/genai/CHANNEL_XML_REALTIME.md); absent or incompatible framing fails
 before a response is admitted. Embedded frontend,
 release artifacts and the broader device/model acceptance matrix remain separate
 from this protocol declaration.

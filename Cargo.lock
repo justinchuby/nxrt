@@ -3759,6 +3759,7 @@ name = "onnx-diffusers-importer"
 version = "0.1.0-dev.9"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "nxrt-engine",
  "nxrt-ep-cpu",
  "nxrt-ir",
@@ -3770,6 +3771,7 @@ dependencies = [
  "nxrt-optimizer",
  "nxrt-session",
  "onnx-transformers-importer",
+ "prost",
  "serde",
  "serde_json",
  "tempfile",

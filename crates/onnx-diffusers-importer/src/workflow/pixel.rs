@@ -62,6 +62,7 @@ pub fn import_ddim(
         max_side: None,
         time_id_rows: None,
     };
+    let step = schedule.step(shape);
     let mut stages = vec![Stage::policy("draw_noise", profile.draw(limits)?)];
     let wf = noise::spatial(
         WorkflowBuilder::new(),
@@ -77,8 +78,8 @@ pub fn import_ddim(
             "sampling_grid",
             schedule.build_with_geometry(limits, None, Some(profile))?,
         ),
-        Stage::policy("prepare", shape.prepare(limits, false, f)?),
-        Stage::policy("solver", shape.solver(limits, f)?),
+        Stage::policy("prepare", step.prepare(limits, false, f, false)?),
+        Stage::policy("solver", step.solver(limits, f)?),
         transform("pixels", limits, &dims, 0.5, 0.5, true)?,
     ]);
     let port = spatial_contract(&dims, "latent", true)?;
@@ -92,7 +93,7 @@ pub fn import_ddim(
         [("noise_pred", "prediction")],
     );
     let wf = wf
-        .step(first_order_loop(prediction, None, None)?)
+        .step(denoising_loop(prediction, None, None, false)?)
         .step(invoke("pixels", [("x", "state")], [("y", "rgb")]))
         .emit("image", "rgb", WorkflowEmitMode::Replace);
     Ok(model

@@ -1078,6 +1078,22 @@ pub(super) fn dense_row_attention(
     builder.concat(&parts, 1)
 }
 
+fn dense_score_grid(heads: u32, queries: u32, keys: u32) -> [u32; 3] {
+    [queries.div_ceil(2), heads, keys.div_ceil(4)]
+}
+
+#[test]
+fn dense_scores_cover_partial_pairs_and_key_vectors() {
+    for q in 1024..=1027 {
+        for k in 1024..=1027 {
+            let [pairs, h, blocks] = dense_score_grid(3, q, k);
+            assert_eq!(h, 3);
+            assert!((q..q + 2).contains(&(2 * pairs)));
+            assert!((k..k + 4).contains(&(4 * blocks)));
+        }
+    }
+}
+
 /// Share each key across two queries, then consume probabilities directly
 /// without storing a second [heads, queries, keys] tensor. The dot products,
 /// exponentials and value accumulation stay in their original FP32 order.
@@ -1101,24 +1117,26 @@ MAIN_FUNCTION($0) {{
   int x = ucl::GetGlobalId<0>() * 2;
   int head = ucl::GetGlobalId<1>();
   int block = ucl::GetGlobalId<2>();
-  if (x >= {queries} || head >= {heads} || block >= {keys}/4) return;
+  if (x >= {queries} || head >= {heads} || block*4 >= {keys}) return;
   int h = head / {group};
   float4 a = float4(0.0f), b = float4(0.0f);
   for (int d = 0; d < {slices}; ++d) {{
     float4 q = args.query.Read(x, head, d, 0) * {root};
-    float4 r = args.query.Read(x+1, head, d, 0) * {root};
+    float4 r = args.query.Read(min(x+1, {queries}-1), head, d, 0) * {root};
     for (int j = 0; j < 4; ++j) {{
+      if (block*4+j >= {keys}) break;
       float4 k = args.key.Read(block*4+j, h, d, 0) * {root};
       a[j] += dot(q, k);
       b[j] += dot(r, k);
     }}
   }}
   args.output.Write(a, x, head, block, 0);
-  args.output.Write(b, x+1, head, block, 0);
+  if (x+1 < {queries}) args.output.Write(b, x+1, head, block, 0);
 }}
 "#
     );
-    // SAFETY: admission requires complete query pairs, key vectors and
+    // SAFETY: the last pair clamps its second read and skips its tail write.
+    // Key reads stop at the logical length. Admission requires complete
     // channel slices. Head grouping is exact and all grid tails are checked.
     let logits = unsafe {
         builder.shader(
@@ -1128,7 +1146,7 @@ MAIN_FUNCTION($0) {{
                 c"output",
                 Tensor::new([1, heads, queries, keys], Scalar::F32)?,
             )],
-            Some([queries as u32 / 2, heads as u32, keys as u32 / 4]),
+            Some(dense_score_grid(heads as u32, queries as u32, keys as u32)),
             Some([32, 1, 4]),
         )?
     };
@@ -1137,7 +1155,7 @@ MAIN_FUNCTION($0) {{
   float4 sum[{outputs}] = {{}};
 {SOFTMAX_PROBABILITIES}
     for (int j = 0; j < 4; ++j) {{
-      if (result[j] != 0.0f) {{
+      if (slice * 4 + j < {keys} && result[j] != 0.0f) {{
         #pragma unroll
         for (int d = 0; d < {outputs}; ++d) {{
           sum[d] += result[j] * args.values.Read(slice * 4 + j, y / {group}, d, 0);
@@ -1150,7 +1168,7 @@ MAIN_FUNCTION($0) {{
 "#
     );
     // SAFETY: each work item owns a complete output row. Keys and values
-    // share a token count divisible by four, so all four reads are valid.
+    // share the logical length checked even for a nonfinite softmax row.
     let out = unsafe {
         builder.shader(
             &source,
@@ -1976,6 +1994,22 @@ fn dense_prefill_vectors_keep_key_and_value_widths_independent() {
     assert!(dense_prefill_layout(2, 2, i32::MAX, 512, 512).is_none());
 }
 
+// At one float4 per SIMD lane the contiguous K/V layout pays for its
+// conversion even at shorter lengths. Other widths keep their prior cutoff.
+fn pair_dense_queries(queries: i32, keys: i32, depth: i32, vd: i32) -> bool {
+    (queries >= 1024 && queries % 2 == 0 && keys >= 1024)
+        || (queries >= 320 && keys >= 320 && depth == 128 && vd == 128)
+}
+
+#[test]
+fn dense_pairs_keep_short_cross_attention_on_the_single_row_path() {
+    assert!(pair_dense_queries(375, 375, 128, 128));
+    assert!(pair_dense_queries(751, 751, 128, 128));
+    assert!(!pair_dense_queries(751, 128, 128, 128));
+    assert!(!pair_dense_queries(751, 751, 128, 64));
+    assert!(pair_dense_queries(1024, 1024, 512, 512));
+}
+
 /// FlashAttention-2 prefill kernel for multi-query Metal
 /// attention (`queries >= 4`, `depth <= 512`, `vd <= 512`).
 ///
@@ -1992,6 +2026,7 @@ pub(crate) fn score_softmax_value_prefill(
     mask: Option<(crate::drift::builder::Value, i32, i32)>,
     causal: bool,
     causal_offset: i32,
+    window: i32,
     scale: f32,
     flat_key: Option<([i32; 4], super::FlatCache)>,
     flat_value: Option<([i32; 4], super::FlatCache)>,
@@ -2030,7 +2065,8 @@ pub(crate) fn score_softmax_value_prefill(
         (None, None) if allow_m4_dense_f32 => Some(M4KvSource::DenseF32),
         _ => None,
     };
-    if let Some(m4_source) = m4_source
+    if window <= 0
+        && let Some(m4_source) = m4_source
         && builder.supports_tensor_ops()?
         && m4_source.supports_prefill(queries, keys, depth, vd)
     {
@@ -2058,20 +2094,14 @@ pub(crate) fn score_softmax_value_prefill(
 
     // Adjacent dense queries visit identical K/V rows. Unroll them together
     // so each SIMD group can reuse both loads without changing reduction order.
-    let rows = if mask.is_none()
-        && !causal
-        && flat_key.is_none()
-        && flat_value.is_none()
-        && queries >= 1024
-        && queries % 2 == 0
-        && keys >= 1024
-    {
+    let dense =
+        window <= 0 && mask.is_none() && !causal && flat_key.is_none() && flat_value.is_none();
+    let rows = if dense && pair_dense_queries(queries, keys, depth, vd) {
         2
     } else {
         1
     };
-    let layout = dense_prefill_layout(rows, kv_heads, keys, depth, vd);
-    if let Some([k, v]) = layout
+    if dense
         && depth == vd
         && builder.supports_tensor_ops()?
         && let Some((source, tiles)) = crate::drift::graph::dense_float_source(
@@ -2079,6 +2109,9 @@ pub(crate) fn score_softmax_value_prefill(
             builder.max_workgroup_bytes()?,
         )
     {
+        // dense_float_source bounds both head-token products and requires
+        // complete vectors. Preserve the logical order when reshaping V.
+        let kv = [1, kv_heads * keys, depth / 4, 4];
         // Scale during the conversion to contiguous rows to retain the
         // overflow protection of the SIMD dot product.
         let pack = |builder: &mut crate::drift::builder::Builder,
@@ -2111,10 +2144,10 @@ MAIN_FUNCTION($0) {{
         };
         let q = [1, heads * queries, depth / 4, 4];
         let query = pack(builder, &query, q)?;
-        let key = pack(builder, &key, k)?;
-        let value = builder.reshape(&value, v)?;
+        let key = pack(builder, &key, kv)?;
+        let value = builder.reshape(&value, kv)?;
         // SAFETY: grouped heads are validated by AttentionSpec. Each group owns
-        // 32 complete output rows, with the final key tile slid in bounds.
+        // its output rows. Compact tiles suppress overlapping tail writes.
         let mut out = unsafe {
             builder.shader(
                 &source,
@@ -2126,6 +2159,7 @@ MAIN_FUNCTION($0) {{
         }?;
         return builder.reshape(&out.remove(0), [1, heads, queries, vd]);
     }
+    let layout = dense_prefill_layout(rows, kv_heads, keys, depth, vd);
     let (key, value) = if let Some([k, v]) = layout {
         (builder.reshape(&key, k)?, builder.reshape(&value, v)?)
     } else {
@@ -2163,25 +2197,25 @@ MAIN_FUNCTION($0) {{
 "#
             ),
         )
-    } else if causal {
-        (
-            format!("min({keys}, {causal_offset} + q + 1)"),
-            r#"
-    int t_lim = min(16, k_end - t0);
-    uint valid_mask = (t_lim >= 16) ? 0xffffu : ((1u << t_lim) - 1u);
-"#
-            .to_owned(),
-        )
     } else {
-        // Full bidirectional unmasked attention (DiT / MoT generation / ViT).
+        let end = if causal {
+            format!("min({keys}, {causal_offset} + q + 1)")
+        } else {
+            keys.to_string()
+        };
         (
-            format!("{keys}"),
+            end,
             r#"
     int t_lim = min(16, k_end - t0);
     uint valid_mask = (t_lim >= 16) ? 0xffffu : ((1u << t_lim) - 1u);
 "#
             .to_owned(),
         )
+    };
+    let start = if window > 0 {
+        format!("max(0, q - {})", window - 1)
+    } else {
+        "0".to_owned()
     };
 
     let source = format!(
@@ -2202,7 +2236,7 @@ MAIN_FUNCTION($0) {{
     #pragma unroll
     for (int i = 0; i < {q_per_lane}; ++i) {{
       int s = tid + i * 32;
-      q_reg[r][i] = (s < {d_slices}) ? (args.query.Read(q + r, head, s, 0) * {half_scale_lit}) : float4(0.0f);
+      q_reg[r][i] = (s < {d_slices}) ? (args.query.Read(min(q + r, {queries} - 1), head, s, 0) * {half_scale_lit}) : float4(0.0f);
     }}
     #pragma unroll
     for (int i = 0; i < {v_per_lane}; ++i) {{
@@ -2212,7 +2246,7 @@ MAIN_FUNCTION($0) {{
     l_i[r] = 0.0f;
   }}
   int k_end = {tile_loop_bound};
-  for (int t0 = 0; t0 < k_end; t0 += 16) {{
+  for (int t0 = {start}; t0 < k_end; t0 += 16) {{
 {tile_mask_build}
     while (valid_mask != 0u) {{
       int dt = int(ctz(valid_mask));
@@ -2254,7 +2288,7 @@ MAIN_FUNCTION($0) {{
     #pragma unroll
     for (int i = 0; i < {v_per_lane}; ++i) {{
       int s = tid + i * 32;
-      if (s < {v_slices}) {{
+      if (s < {v_slices} && q + r < {queries}) {{
         args.output.Write(o_reg[r][i], q + r, head, s, 0);
       }}
     }}
@@ -3470,6 +3504,7 @@ pub(super) fn compile_with_pages(
                 None,
                 right.is_some(),
                 past + lookahead,
+                window,
                 f32::from_bits(scale as u32),
                 None,
                 None,

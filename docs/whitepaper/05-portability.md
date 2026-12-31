@@ -1,6 +1,6 @@
 # 5 · One model, many executions
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:01:32-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:09:45-08:00`
 
 Part II follows **NXRT**, an inference runtime that loads models and
 executes them on CPUs, GPUs and specialized accelerators. It has two roles
@@ -68,7 +68,7 @@ carry the procedure** so that a compatible runtime can orchestrate it
 without a new model-family handler. This is what we mean by a
 **self-describing model**.
 
-[Inference metadata](../genai/INFERENCE_METADATA_DECISIONS.md) gives the
+[Inference metadata](../architecture/INFERENCE_METADATA.md) gives the
 model a contract beyond any individual graph. In a composite package,
 `pipeline.workflow` describes typed inputs and outputs, component calls,
 control flow, state carried between steps and the values to publish.

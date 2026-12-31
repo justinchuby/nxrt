@@ -40,7 +40,7 @@ mod group;
 mod half_attention;
 mod prepare;
 mod scatter_pairs;
-pub(crate) use half_attention::dense_float_source;
+pub(crate) use half_attention::{dense_float_source, dense_float_tiles};
 use nxrt_optimizer::selection;
 mod admission;
 mod fixed;
@@ -65,6 +65,7 @@ mod half_layout;
 mod half_projection;
 mod half_rms;
 mod math29;
+mod overlap;
 pub(crate) use math29::split::wire::FuseSplitGlu;
 pub(crate) mod prefix;
 mod row_layer;
@@ -533,7 +534,7 @@ pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
         ),
         "Gemm" => half_projection::Projection::parse(graph, node).is_some(),
         "Attention" => half_attention::admits(graph, node),
-        "RotaryEmbedding" => half_layout::indexed_rotary(graph, node),
+        "RotaryEmbedding" => half_layout::packed_rotary(graph, node),
         "RMSNormalization" => half_rms::epsilon(graph, node).is_some(),
         _ => math29::standalone(graph, node),
     };

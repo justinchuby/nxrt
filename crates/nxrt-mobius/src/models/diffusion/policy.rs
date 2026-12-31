@@ -12,11 +12,20 @@ pub mod edm;
 pub mod geometry;
 pub mod ipndm;
 pub mod schedule;
+pub mod unipc;
 
 const F: DataType = DataType::Float32;
 
 #[derive(Clone, Copy)]
 pub enum LatentShape {
+    /// One denoising state per clip in NTCHW order.
+    FrameMajor {
+        batch: usize,
+        frames: usize,
+        channels: usize,
+        height: usize,
+        width: usize,
+    },
     /// One denoising state per clip in NCTHW order.
     Volume {
         batch: usize,
@@ -109,6 +118,13 @@ impl LatentShape {
 
     fn extents(self, duplicate: bool) -> Result<Vec<usize>> {
         let mut shape = match self {
+            Self::FrameMajor {
+                batch,
+                frames,
+                channels,
+                height,
+                width,
+            } => vec![batch, frames, channels, height, width],
             Self::Volume {
                 batch,
                 channels,
@@ -150,6 +166,13 @@ impl LatentShape {
         self.extents(duplicate)?;
         let batch = g.symbol("batch")?;
         Ok(match self {
+            Self::FrameMajor { channels, .. } => vec![
+                batch,
+                g.symbol("frames")?,
+                channels.into(),
+                g.symbol("height")?,
+                g.symbol("width")?,
+            ],
             Self::Volume { channels, .. } => vec![
                 batch,
                 channels.into(),
@@ -241,12 +264,47 @@ impl LatentShape {
 
     /// Scale and optionally duplicate the batch. A training timestep can be fractional.
     pub fn prepare(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
-        self.prepare_rows(limits, guided, dtype, false)
+        self.prepare_rows(limits, guided, dtype, false, 4)
+    }
+
+    pub fn prepare_midpoint(self, limits: Limits, guided: bool) -> Result<Graph> {
+        self.prepare_rows(limits, guided, F, false, 7)
+    }
+
+    /// Prepare an unscaled flow state. The grid stores normalized time,
+    /// while the denoiser may embed time in training units.
+    pub fn prepare_flow(self, limits: Limits, time_scale: f32) -> Result<Graph> {
+        if !time_scale.is_finite() || time_scale <= 0. {
+            return Err(invalid("expected positive finite flow time scale"));
+        }
+        self.prepare_unscaled(limits, false, F, false, time_scale)
+    }
+
+    fn prepare_unscaled(
+        self,
+        limits: Limits,
+        guided: bool,
+        dtype: DataType,
+        shared: bool,
+        time_scale: f32,
+    ) -> Result<Graph> {
+        let mut g = GraphBuilder::new(limits);
+        let dims = self.dims(&mut g, guided)?;
+        let state = g.input("state", F, dims)?;
+        let row = schedule_row(&mut g, 4)?;
+        let mut op = g.ops();
+        let mut time = column(&mut op, &row, 0)?;
+        if time_scale != 1. {
+            time = op.onnx("Mul", &[(&time).into(), time_scale.into()], &[])?;
+        }
+        let sample = op.cast(&state, check_dtype(dtype)?)?;
+        prepare_batch(&mut g, &state, sample, time, guided, shared)?;
+        g.finish()
     }
 
     /// Keep one timestep per physical frame, shared by both guidance branches.
     pub fn prepare_clip(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
-        self.prepare_rows(limits, guided, dtype, true)
+        self.prepare_rows(limits, guided, dtype, true, 4)
     }
 
     fn prepare_rows(
@@ -255,11 +313,12 @@ impl LatentShape {
         guided: bool,
         dtype: DataType,
         shared: bool,
+        width: usize,
     ) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let dims = self.dims(&mut g, guided)?;
         let state = g.input("state", F, dims)?;
-        let row = schedule_row(&mut g, 4)?;
+        let row = schedule_row(&mut g, width)?;
         prepare_inputs(&mut g, &state, &row, guided, dtype, shared)?;
         g.finish()
     }
@@ -288,15 +347,28 @@ impl LatentShape {
 
     /// onnx-genai.solver-step@1. For an unguided call use the prediction dtype.
     pub fn solver(self, limits: Limits, estimate_type: DataType) -> Result<Graph> {
+        self.solver_rows(limits, estimate_type, false)
+    }
+
+    fn solver_rows(
+        self,
+        limits: Limits,
+        estimate_type: DataType,
+        unit_state: bool,
+    ) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let shape = self.dims(&mut g, false)?;
         let x = g.input("state", F, shape.clone())?;
         let dx = g.input("estimate", check_dtype(estimate_type)?, shape)?;
         let row = schedule_row(&mut g, 4)?;
         let mut op = g.ops();
-        let a = column(&mut op, &row, 2)?;
+        let state = if unit_state {
+            x
+        } else {
+            let a = column(&mut op, &row, 2)?;
+            op.mul(&x, &a)?
+        };
         let b = column(&mut op, &row, 3)?;
-        let state = op.mul(&x, &a)?;
         let estimate = op.cast(&dx, F)?;
         let update = op.mul(&estimate, &b)?;
         let next = op.add(&state, &update)?;
@@ -708,9 +780,92 @@ pub fn caption_text(
     )
 }
 
+/// Trim only columns masked for every row. Keep absolute positions intact,
+/// including internal padding, and bound the number of encoder shapes.
+pub fn masked_caption_prefix(limits: Limits, capacity: usize) -> Result<Graph> {
+    if !(2..=i32::MAX as usize).contains(&capacity) {
+        return Err(invalid("invalid caption capacity"));
+    }
+    let mut g = GraphBuilder::new(limits);
+    let batch = g.symbol("batch")?;
+    let ids = g.input("input_ids", DataType::Int64, vec![batch, capacity.into()])?;
+    let mut op = g.ops();
+    let length = Input::I64(capacity as i64);
+    let positions = op.onnx("Range", &[Input::I64(0), length, Input::I64(1)], &[])?;
+    let (ids, mask) = trim_caption(&mut op, &ids, &positions, length)?;
+    g.output("tokens", &ids)?;
+    g.output("mask", &mask)?;
+    g.finish()
+}
+
+/// Apply the requested length and EOS first. Only use this when both the
+/// encoder and the consumer ignore masked trailing positions.
+pub fn compact_caption_text(limits: Limits, capacity: usize, eos: i64) -> Result<Graph> {
+    prepare_text(limits, capacity, Some(eos), TextLayout::CompactCaption)
+}
+
+fn trim_caption(
+    op: &mut OpBuilder<'_>,
+    ids: &Value,
+    positions: &Value,
+    length: Input<'_>,
+) -> Result<(Value, Value)> {
+    let mask = caption_mask(op, ids)?;
+    let visible = op.mul(&mask, positions)?;
+    let last = op.onnx(
+        "ReduceMax",
+        &[(&visible).into()],
+        &[("keepdims", Attribute::Int(0))],
+    )?;
+    // A zero-based last index makes even a fully masked batch nonempty.
+    let blocks = op.onnx("Div", &[(&last).into(), Input::I64(32)], &[])?;
+    let blocks = op.onnx("Add", &[(&blocks).into(), Input::I64(1)], &[])?;
+    let extent = op.onnx("Mul", &[(&blocks).into(), Input::I64(32)], &[])?;
+    let extent = op.onnx("Min", &[(&extent).into(), length], &[])?;
+    let end = op.reshape_to(&extent, &[1])?;
+    let mut trim = |v: &Value| {
+        op.onnx(
+            "Slice",
+            &[
+                v.into(),
+                Input::Ints(&[0]),
+                (&end).into(),
+                Input::Ints(&[1]),
+            ],
+            &[],
+        )
+    };
+    Ok((trim(ids)?, trim(&mask)?))
+}
+
+/// Restore the fixed cross-attention extent after masked text encoding.
+pub fn restore_caption(limits: Limits, [batch, capacity, width]: [usize; 3]) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let tokens = g.symbol("active_tokens")?;
+    let caption = g.input("caption", F, vec![batch.into(), tokens, width.into()])?;
+    let mask = g.input("mask", DataType::Int64, vec![batch.into(), tokens])?;
+    let mut op = g.ops();
+    let shape = op.shape(&mask)?;
+    let length = column(&mut op, &shape, 1)?;
+    let capacity = i64::try_from(capacity).map_err(|_| invalid("caption length overflow"))?;
+    let pad = op.onnx("Sub", &[Input::I64(capacity), (&length).into()], &[])?;
+    let pad = op.reshape_to(&pad, &[1])?;
+    let pads = concatenate_dims(
+        &mut op,
+        &[Input::Ints(&[0, 0, 0, 0]), (&pad).into(), Input::Ints(&[0])],
+    )?;
+    let mask = op.cast(&mask, F)?;
+    let mask = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[-1])], &[])?;
+    let hidden = op.mul(&mask, &caption)?;
+    let hidden = op.onnx("Pad", &[(&hidden).into(), (&pads).into()], &[])?;
+    g.output("hidden", &hidden)?;
+    g.finish()
+}
+
 enum TextLayout {
     Flow { guidance: bool },
     Caption { mask_padding: bool },
+    CompactCaption,
 }
 
 fn prepare_text(
@@ -735,6 +890,11 @@ fn prepare_text(
     g.finish()
 }
 
+fn caption_mask(op: &mut OpBuilder<'_>, ids: &Value) -> Result<Value> {
+    let visible = op.onnx("Greater", &[ids.into(), Input::I64(0)], &[])?;
+    op.cast(&visible, DataType::Int64)
+}
+
 fn prepare_tokens(
     g: &mut GraphBuilder,
     ids: &Value,
@@ -753,7 +913,7 @@ fn prepare_tokens(
     let cap = i64::try_from(capacity).map_err(|_| invalid("text capacity overflow"))?;
     let minimum = match layout {
         TextLayout::Flow { .. } => 1,
-        TextLayout::Caption { .. } => 2,
+        TextLayout::Caption { .. } | TextLayout::CompactCaption => 2,
     };
     let positive = op.onnx(
         "GreaterOrEqual",
@@ -800,17 +960,21 @@ fn prepare_tokens(
         )?;
         let boundary = op.onnx("Equal", &[(&positions).into(), (&last).into()], &[])?;
         let replace = op.onnx("And", &[(&boundary).into(), (&clipped).into()], &[])?;
-        op.onnx(
+        let selected = op.onnx(
             "Where",
             &[(&replace).into(), Input::I64(eos), (&selected).into()],
             &[],
-        )?
+        )?;
+        if matches!(layout, TextLayout::CompactCaption) {
+            let (selected, mask) = trim_caption(&mut op, &selected, &positions, (&length).into())?;
+            return Ok((selected, mask, length));
+        }
+        selected
     } else {
         selected
     };
     let mask = if matches!(layout, TextLayout::Caption { mask_padding: true }) {
-        let visible = op.onnx("Greater", &[(&selected).into(), Input::I64(0)], &[])?;
-        op.cast(&visible, DataType::Int64)?
+        caption_mask(&mut op, &selected)?
     } else {
         let dims = op.shape(&selected)?;
         op.onnx("Expand", &[Input::I64(1), (&dims).into()], &[])?
@@ -945,6 +1109,18 @@ fn prepare_inputs(
     let scale = column(&mut op, row, 1)?;
     let scaled = op.mul(state, &scale)?;
     let sample = op.cast(&scaled, check_dtype(dtype)?)?;
+    prepare_batch(g, state, sample, t, guided, shared)
+}
+
+fn prepare_batch(
+    g: &mut GraphBuilder,
+    state: &Value,
+    sample: Value,
+    t: Value,
+    guided: bool,
+    shared: bool,
+) -> Result<()> {
+    let mut op = g.ops();
     let x = if guided {
         op.onnx(
             "Concat",
@@ -982,13 +1158,130 @@ mod tests {
         max_nodes: 32,
         max_inline_bytes: 256,
     };
-    fn session(g: Graph) -> InferenceSession {
+    pub(super) fn session(g: Graph) -> InferenceSession {
         InferenceSession::builder()
             .model_graph(g, Arc::new(nxrt_loader::WeightStore::new()))
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
     }
+    #[test]
+    fn discrete_midpoint_matches_diffusers_and_restarts_after_edit() {
+        let limits = Limits {
+            max_nodes: 256,
+            max_inline_bytes: 65536,
+        };
+        let shape = LatentShape::Spatial {
+            batch: 1,
+            channels: 1,
+            height: 1,
+            width: 1,
+        };
+        let mut update = session(edm::discrete_update(shape, limits).unwrap());
+        let mut prepare = session(shape.prepare_midpoint(limits, false).unwrap());
+        let sample = |v| Tensor::from_f32(&[1, 1, 1, 1], &[v]).unwrap();
+        // Diffusers 0.35.2, linear betas and epsilon = .31 x + .00012 t.
+        // The final case starts from the last three rows of a seven-step grid.
+        for (n, edit, times, expected) in [
+            (1, None, vec![999], vec![6.111281]),
+            (2, None, vec![999, 500], vec![1.8881543, 4.547664]),
+            (
+                4,
+                None,
+                vec![999, 749, 500, 250],
+                vec![0.5446044, 1.5334293, 2.7419407, 2.9541242],
+            ),
+            (
+                7,
+                Some(0.5),
+                vec![428, 285, 143],
+                vec![0.2890404, 0.321644, 0.3010603],
+            ),
+        ] {
+            let mut power = 1.;
+            let alpha = (0..1000)
+                .map(|j| {
+                    power *= 1. - (0.0001 + 0.0199 * j as f64 / 999.);
+                    power
+                })
+                .collect();
+            let mut grid = session(
+                schedule::Grid::DpmMidpoint { alpha }
+                    .build(limits, edit)
+                    .unwrap(),
+            );
+            let run = |grid: &mut InferenceSession, n| {
+                grid.run(&[("steps", &Tensor::from_i64(&[], &[n]).unwrap())])
+                    .ok()
+            };
+            assert!(run(&mut grid, 1000).is_none());
+            let outputs = run(&mut grid, n).unwrap();
+            assert_eq!(outputs[1].to_vec_i64(), [times.len() as i64]);
+            let rows = &outputs[0];
+            let mut state = sample(0.23);
+            let mut previous = sample(0.23);
+            for (i, (t, target)) in times.into_iter().zip(expected).enumerate() {
+                let step = Tensor::from_i64(&[], &[i as i64]).unwrap();
+                let point = prepare
+                    .run(&[("state", &state), ("step", &step), ("schedule", rows)])
+                    .unwrap();
+                assert_eq!(point[1].to_vec_f32(), [t as f32]);
+                let prediction = sample(0.31 * point[0].to_vec_f32()[0] + 0.00012 * t as f32);
+                [state, previous] = update
+                    .run(&[
+                        ("state", &state),
+                        ("step", &step),
+                        ("schedule", rows),
+                        ("prediction", &prediction),
+                        ("previous", &previous),
+                    ])
+                    .unwrap()
+                    .try_into()
+                    .ok()
+                    .unwrap();
+                let actual = state.to_vec_f32()[0];
+                assert!(
+                    (actual - target).abs() < 2e-5 * (1. + actual.abs()),
+                    "{n}/{i}: {actual} vs {target}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn cosine_sde_uses_angular_time_and_terminal_zero_noise() {
+        let schedule = edm::Schedule {
+            solver: edm::Solver::CosineSde,
+            min: 0.25,
+            max: 4.,
+            data: 1.,
+            spacing: edm::Spacing::Exponential,
+            velocity: true,
+        };
+        let limits = Limits {
+            max_nodes: 128,
+            max_inline_bytes: 1024,
+        };
+        let mut grid = session(schedule.grid([1, 1, 1], limits).unwrap());
+        let steps = Tensor::from_i64(&[], &[3]).unwrap();
+        let noise = Tensor::from_f32(&[1, 1, 1], &[1.]).unwrap();
+        let outputs = grid.run(&[("steps", &steps), ("noise", &noise)]).unwrap();
+        let rows = outputs[0].to_vec_f32();
+        assert_eq!(rows.len(), 21);
+        // Sigmas 4, 1, 1/4, 0. For the middle step the retained
+        // coefficient is 1/16, and the innovation has variance 15/256.
+        let middle = &rows[7..14];
+        let unit = std::f32::consts::FRAC_1_SQRT_2;
+        for (got, want) in
+            middle
+                .iter()
+                .zip([0.5, unit, 0.5, -unit, 0.0625, 0.5, 15_f32.sqrt() / 16.])
+        {
+            assert!((got - want).abs() < 2e-6, "{got} != {want}");
+        }
+        assert_eq!(rows[5], 0.);
+        assert_eq!(&rows[18..], &[0., 0., 0.]);
+    }
+
     #[test]
     fn edm_midpoint_matches_diffusers_across_requests() {
         use edm::{Schedule, Spacing};
@@ -997,14 +1290,19 @@ mod tests {
             max_inline_bytes: 1024,
         };
         let shape = [1, 1, 1];
-        let mut coordinate = session(edm::coordinate(shape, limits, false).unwrap());
-        let mut update = session(edm::update(shape, limits).unwrap());
+        let mut coordinate = session(
+            edm::Solver::Deterministic
+                .coordinate(shape, limits, false)
+                .unwrap(),
+        );
+        let mut update = session(edm::Solver::Deterministic.update(shape, limits).unwrap());
         let sample = |x| Tensor::from_f32(&shape, &[x]).unwrap();
         // Diffusers 0.35.2 EDMDPMSolverMultistepScheduler with noise 0.23
         // and a synthetic model returning 0.31 * scaled_sample + 0.12 * t.
         for (schedule, expected) in [
             (
                 Schedule {
+                    solver: edm::Solver::Deterministic,
                     min: 0.002,
                     max: 80.,
                     data: 0.5,
@@ -1015,6 +1313,7 @@ mod tests {
             ),
             (
                 Schedule {
+                    solver: edm::Solver::Deterministic,
                     min: 0.3,
                     max: 500.,
                     data: 1.,
@@ -1087,6 +1386,74 @@ mod tests {
                 previous.copy_from_slice(&row[3..]);
             }
             assert_eq!(previous, [1., 0.]);
+        }
+    }
+
+    #[test]
+    fn masked_caption_batches_trim_only_shared_trailing_padding() {
+        let mut prefix = session(masked_caption_prefix(LIMITS, 67).unwrap());
+        let mut restore = session(restore_caption(LIMITS, [2, 67, 2]).unwrap());
+
+        for (row, last, extent) in [(0, 31, 32), (1, 32, 64), (0, 66, 67), (1, 4, 32)] {
+            let mut ids = vec![0; 134];
+            ids[0] = 3;
+            ids[67] = 5;
+            ids[row * 67 + last] = 1;
+            let input = Tensor::from_i64(&[2, 67], &ids).unwrap();
+            let out = prefix.run(&[("input_ids", &input)]).unwrap();
+            let expected: Vec<_> = ids
+                .chunks_exact(67)
+                .flat_map(|x| x[..extent].iter().copied())
+                .collect();
+            assert_eq!(out[0].to_vec_i64(), expected);
+            let caption = Tensor::from_f32(&[2, extent, 2], &vec![2.; 4 * extent]).unwrap();
+            let padded = restore
+                .run(&[("caption", &caption), ("mask", &out[1])])
+                .unwrap();
+            let expected: Vec<_> = ids
+                .into_iter()
+                .flat_map(|x| [if x == 0 { 0. } else { 2. }; 2])
+                .collect();
+            assert_eq!(padded[0].to_vec_f32(), expected);
+        }
+    }
+
+    #[test]
+    fn compact_captions_keep_runtime_eos_and_longer_negative_rows() {
+        let mut graph = session(
+            compact_caption_text(
+                Limits {
+                    max_nodes: 48,
+                    ..LIMITS
+                },
+                96,
+                1,
+            )
+            .unwrap(),
+        );
+        let mut ids = vec![0; 192];
+        ids[..43].fill(7);
+        ids[43] = 1;
+        ids[96..99].copy_from_slice(&[2, 3, 1]);
+        let ids = Tensor::from_i64(&[2, 96], &ids).unwrap();
+        for (limit, extent) in [(96, 64), (35, 35), (16, 16), (96, 64)] {
+            let length = Tensor::from_i64(&[], &[limit]).unwrap();
+            let out = graph
+                .run(&[("input_ids", &ids), ("length", &length)])
+                .unwrap();
+            let mut expected = vec![0; 2 * extent];
+            let eos = 43.min(extent - 1);
+            expected[..eos].fill(7);
+            expected[eos] = 1;
+            expected[extent..extent + 3].copy_from_slice(&[2, 3, 1]);
+            assert_eq!(out[0].to_vec_i64(), expected);
+            assert_eq!(
+                out[1].to_vec_i64(),
+                expected
+                    .into_iter()
+                    .map(|x| i64::from(x > 0))
+                    .collect::<Vec<_>>()
+            );
         }
     }
 
@@ -1164,6 +1531,111 @@ mod tests {
     }
 
     #[test]
+    fn grid_specialization_preserves_rows_and_removes_only_unit_gains() {
+        use schedule::{FlowShift, Grid, Prediction, Solver, Spacing};
+        let shape = LatentShape::Spatial {
+            batch: 1,
+            channels: 1,
+            height: 1,
+            width: 2,
+        };
+        let discrete = |solver| Grid::Discrete {
+            alpha: vec![0.99, 0.9, 0.7, 0.4, 0.2, 0.1],
+            spacing: Spacing::Leading { offset: 0 },
+            solver,
+        };
+        let count = |g: &Graph, op: &str| g.nodes().values().filter(|n| n.op_type == op).count();
+        let steps = Tensor::from_i64(&[], &[3]).unwrap();
+        let state = Tensor::from_f32(&[1, 1, 1, 2], &[0.81, -0.43]).unwrap();
+        let estimate = Tensor::from_f32(&[1, 1, 1, 2], &[-0.21, 0.68]).unwrap();
+        for (grid, input_muls, solver_muls) in [
+            (
+                Grid::Flow {
+                    shift: FlowShift::Fixed(2.),
+                },
+                0,
+                1,
+            ),
+            (
+                Grid::FlowLinspace {
+                    shift: 3.,
+                    training_steps: 1000,
+                    time_scale: 1000.,
+                },
+                0,
+                1,
+            ),
+            (
+                discrete(Solver::Ddim {
+                    prediction: Prediction::Velocity,
+                    terminal_one: true,
+                }),
+                0,
+                2,
+            ),
+            (
+                discrete(Solver::Pndm {
+                    terminal_one: false,
+                }),
+                0,
+                2,
+            ),
+            (
+                discrete(Solver::Euler {
+                    prediction: Prediction::Epsilon,
+                }),
+                1,
+                1,
+            ),
+            (
+                discrete(Solver::Euler {
+                    prediction: Prediction::Velocity,
+                }),
+                1,
+                2,
+            ),
+        ] {
+            let step = grid.step(shape);
+            let prep = step.prepare(LIMITS, true, F, true).unwrap();
+            let solve = step.solver(LIMITS, F).unwrap();
+            assert_eq!(count(&prep, "Mul"), input_muls);
+            assert_eq!(count(&solve, "Mul"), solver_muls);
+            let half = step
+                .prepare(LIMITS, false, DataType::Float16, false)
+                .unwrap();
+            assert_eq!(count(&half, "Cast"), 1);
+            assert_eq!(count(&half, "Mul"), input_muls);
+            let mut prep = session(prep);
+            let mut solve = session(solve);
+            let mut generic = session(shape.prepare_clip(LIMITS, true, F).unwrap());
+            let mut reference = session(shape.solver(LIMITS, F).unwrap());
+            let limits = Limits {
+                max_nodes: 256,
+                max_inline_bytes: 4096,
+            };
+            let rows = session(grid.build(limits, None).unwrap())
+                .run(&[("steps", &steps)])
+                .unwrap()
+                .remove(0);
+            for i in 0..rows.shape[0] {
+                let index = Tensor::from_i64(&[], &[i as i64]).unwrap();
+                let feeds = [("state", &state), ("step", &index), ("schedule", &rows)];
+                let actual = prep.run(&feeds).unwrap();
+                let expected = generic.run(&feeds).unwrap();
+                for j in 0..2 {
+                    assert_eq!(actual[j].shape, expected[j].shape);
+                    assert_eq!(actual[j].to_vec_f32(), expected[j].to_vec_f32());
+                }
+                let args = [feeds[0], feeds[1], feeds[2], ("estimate", &estimate)];
+                assert_eq!(
+                    solve.run(&args).unwrap()[0].to_vec_f32(),
+                    reference.run(&args).unwrap()[0].to_vec_f32()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn scheduled_guidance_preserves_batch_and_unscaled_state() {
         let profile = LatentShape::Spatial {
             batch: 2,
@@ -1211,6 +1683,13 @@ mod tests {
         let table = Tensor::from_f32(&[1, 4], &[0.75, 0.5, 1., -0.25]).unwrap();
         let scale = Tensor::from_f32(&[], &[2.]).unwrap();
         for profile in [
+            LatentShape::FrameMajor {
+                batch: 1,
+                frames: 2,
+                channels: 2,
+                height: 4,
+                width: 6,
+            },
             LatentShape::Volume {
                 batch: 1,
                 channels: 2,
@@ -1235,6 +1714,7 @@ mod tests {
             let mut solve = session(profile.solver(LIMITS, F).unwrap());
             for (batch, h, w) in [(1, 4, 6), (3, 6, 2), (2, 4, 4), (1, 4, 6)] {
                 let dims = match profile {
+                    LatentShape::FrameMajor { .. } => vec![batch, h / 2, 2, h, w],
                     LatentShape::Volume { .. } => vec![batch, 2, h / 2, h, w],
                     LatentShape::Spatial { .. } => vec![batch, 2, h, w],
                     LatentShape::Packed { .. } => vec![batch, h * w / 4, 8],

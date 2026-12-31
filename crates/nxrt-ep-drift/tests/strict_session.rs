@@ -26548,6 +26548,18 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         let output = session.run(&[("left", &a), ("right", &b)])?;
         assert_eq!(output[0].to_vec_f32(), [6., 15., 28., 45., 6., 7., 8., 9.]);
     }
+    // Routed sessions expose the source graph. Check both the placement
+    // and the compiled region so a CPU-only partition cannot pass.
+    let check_partition = |session: &InferenceSession| -> anyhow::Result<()> {
+        if let Some(plan) = session.heterogeneous_plan() {
+            assert_eq!(plan.partitions.len(), 1);
+            assert!(plan.transfers.is_empty());
+            assert_eq!(plan.node_placement.len(), session.graph().num_nodes());
+        }
+        let node = compiled_partition(session)?;
+        assert!(nxrt_session::plugin_interop::plugin_shape_graph(node).is_some());
+        Ok(())
+    };
     // One-row GEMV reads the original [N,K] weights. Both K and N exercise
     // a partial four-value slice, and exporting the transpose keeps it live.
     for export_transpose in [false, true] {
@@ -26579,7 +26591,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
             .model_graph(model, Arc::new(Default::default()))
             .execution_provider(provider.clone())
             .build()?;
-        compiled_partition(&session)?;
+        check_partition(&session)?;
         let a = Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?;
         let b = Tensor::from_f32(
             &[3, 5],
@@ -26650,7 +26662,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .model_graph(packed, Arc::new(Default::default()))
         .execution_provider(provider.clone())
         .build()?;
-    compiled_partition(&packed_session)?;
+    check_partition(&packed_session)?;
     let mut bytes = Vec::new();
     for column in 0..columns {
         for _ in 0..depth / 32 {
@@ -26709,7 +26721,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .model_graph(model, Arc::new(Default::default()))
         .execution_provider(provider)
         .build()?;
-    compiled_partition(&session)?;
+    check_partition(&session)?;
     let outputs = session.run(&[
         ("x", &Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?),
         (

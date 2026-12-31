@@ -195,8 +195,8 @@ Admission is fail-closed:
 1. schema and semantic validation reject unknown core fields, missing values,
    invalid control flow, incompatible ports, undeclared effects, and malformed
    state;
-2. the workflow manifest declares every required capability, including those
-   derived from its structure;
+2. the reader derives requirements from workflow structure and checks
+   explicit contracts such as adapter ABIs and required extensions;
 3. known contracts enforce exact versions/actions/binding obligations;
 4. component substitution must satisfy contract, port ABI, effects, state,
    and equivalence;
@@ -413,7 +413,7 @@ compatibility keys use `output.row.<position>`, but consumers use the structured
 than parsing those names. Metadata never serializes a row identity — no `row_ids`, no `slot_ids`,
 no `request_epochs`. Under compaction the runtime applies one permutation to every request-aligned
 value and every row-scoped component, and associates output rows with requests through its own API.
-See [INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md#8-batching-varlen-and-paged-attention).
+See [inference metadata specification](../../specs/INFERENCE_METADATA.md#8-batching-varlen-and-paged-attention).
 
 ONNX port contracts may be omitted when the artifact is authoritative. Declare only semantic
 bindings, bounds/overrides, cross-component constraints, or adapter ports that ONNX cannot describe.
@@ -646,7 +646,7 @@ adapters:
           weight_key: layers.0.attention.q_proj
 ```
 
-### Runtime target discovery intent (schema v1.22)
+### Runtime target discovery intent
 
 `targets.kind: discover` declares an unresolved source contract, with the exact decoder
 `component`, `source_identity` (`exact_initializer_names` or
@@ -840,7 +840,7 @@ replaces `shared_buffer`: it states whether the graph is correct when past and p
 memory — a property of the graph, not a request to use one buffer — and defaults to `forbidden`.
 Legacy top-level `kv_cache` and `model.runtime_configurable.kv_cache` hints
 are rejected. See
-[INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md#12-state).
+[inference metadata specification](../../specs/INFERENCE_METADATA.md#12-state).
 Bare decoder documents use ordinary functional past/present dataflow; metadata attention family,
 dtype strings, or artifact custom-metadata tags never select shared-buffer execution. Explicit
 low-level ORT shared-buffer and static-cache APIs remain available as generic mechanisms, but are

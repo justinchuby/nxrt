@@ -31,12 +31,7 @@ pub(in crate::workflow) fn import_text_audio(
     );
     let config = o.config_limits;
     let index: AudioIndex = read_json(&root.join("model_index.json"), config)?;
-    declared_class(
-        "scheduler",
-        index.scheduler,
-        "diffusers",
-        &["EDMDPMSolverMultistepScheduler"],
-    )?;
+    let scheduler = declared_class("scheduler", index.scheduler, "diffusers", SCHEDULERS)?;
     declared_class("vae", index.vae, "diffusers", &["AutoencoderOobleck"])?;
     declared_class(
         "transformer",
@@ -121,6 +116,7 @@ pub(in crate::workflow) fn import_text_audio(
         "T5 context shorter than requested"
     );
     let tower = TextTower {
+        scheduler,
         stage: Stage {
             name: "t5",
             graph: t5.encoder.graph,
@@ -191,6 +187,7 @@ impl Assets {
 }
 
 pub(super) struct TextTower {
+    pub(super) scheduler: String,
     stage: Stage,
     output: String,
     length: usize,
@@ -217,12 +214,10 @@ impl TextTower {
             .iter()
             .try_fold(frames, |n, s| n.checked_mul(*s))
             .context("audio duration overflow")?;
-        let decoded = decoder
-            .ratios
-            .iter()
-            .rev()
-            .try_fold(frames, |n, s| n.checked_mul(*s)?.checked_sub(s % 2))
-            .context("audio sample count overflow")?;
+        let decoded = nxrt_mobius::models::diffusion::policy::geometry::decoded_samples(
+            frames,
+            &decoder.ratios,
+        )?;
         let dtype = match self.stage.ports()?.outputs[&self.output].dtype.as_str() {
             "float32" => DataType::Float32,
             "float16" => DataType::Float16,
@@ -248,6 +243,14 @@ impl TextTower {
             ),
             self.stage,
             Stage::learned("projection_model", projection)?,
+            Stage::policy(
+                "synthesis_window",
+                nxrt_mobius::models::diffusion::audio::oobleck::synthesis_window(
+                    limits,
+                    decoder.latent_channels,
+                    &decoder.ratios,
+                )?,
+            ),
             Stage::policy("crop", crop_audio(limits, decoder.channels)?),
             Stage::policy(
                 "select_context",

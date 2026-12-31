@@ -325,7 +325,15 @@ fn write_mapped_checkpoint_with_positions(
     extra: &[(&str, &[usize], &[f32])],
     positions: Option<(&str, &[i64])>,
 ) {
-    write_checkpoint_storage(root, weights, config, source_name, extra, positions, false);
+    write_checkpoint_storage(
+        root,
+        weights,
+        config,
+        source_name,
+        extra,
+        positions,
+        nxrt_ir::DataType::Float32,
+    );
 }
 
 fn write_checkpoint_storage(
@@ -335,7 +343,7 @@ fn write_checkpoint_storage(
     source_name: impl Fn(&str) -> Option<String>,
     extra: &[(&str, &[usize], &[f32])],
     positions: Option<(&str, &[i64])>,
-    bf16: bool,
+    storage: nxrt_ir::DataType,
 ) {
     fs::write(
         root.join("config.json"),
@@ -346,7 +354,14 @@ fn write_checkpoint_storage(
     let mut body = Vec::new();
     let mut append = |key: String, shape: &[usize], values: &[f32]| {
         let start = body.len();
-        let dtype = if bf16 {
+        let dtype = if storage == nxrt_ir::DataType::Float16 {
+            body.extend(
+                values
+                    .iter()
+                    .flat_map(|&x| half::f16::from_f32(x).to_le_bytes()),
+            );
+            "F16"
+        } else if storage == nxrt_ir::DataType::BFloat16 {
             body.extend(
                 values
                     .iter()
