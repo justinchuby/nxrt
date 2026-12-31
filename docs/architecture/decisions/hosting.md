@@ -1,11 +1,11 @@
 # Model hosting without a server
 
-Created `2026-12-31T06:57:18-08:00` · Last updated `2026-12-31T06:57:18-08:00`
+Created `2026-12-31T06:57:18-08:00` · Last updated `2026-12-31T07:08:36-08:00`
 
 **Decision · [#6973](https://github.com/justinchuby/nxrt/issues/6973).**
 Evolve `nxrt-serving` in place. Model Host names the job of its existing
 Rust `Runtime`. The public chat client and shared server memory provider
-exist today. General managed SDK entry points, externally supplied scopes
+exist today. General managed SDK entry points, externally supplied managers
 across all paths and the offline voice test below are targets.
 
 ## Two paths through one model contract
@@ -44,19 +44,19 @@ image classifier.
 ## Which objects can be shared?
 
 ```text
-          resource scope (authorities, limits and grants)
+          ResourceManager (shared domain limits and grants)
                 /              |                \
        Model Host A       Model Host B       direct caller
          /      \              |
        ASR      LM            TTS
 ```
 
-The application or broker delegates a scope before weights load. A scope
-identifies who can grant capacity. A host owns the registered model
+The application or broker binds a Resource Manager before weights load.
+Its scope identifies which authorities can grant capacity. A host owns the registered model
 lifecycle. An execution resource group can retain compatible backing,
 leases and provider owners under that authority. Sharing a budget implies
 neither shared storage nor permission to read another user's history.
-A host can create a local scope when none is required. A required scope
+A host can create a local manager by default. A required binding
 must propagate to every load, worker, invocation and reload or fail before
 expensive work. Do not multiply a budget by copying its limit.
 
@@ -69,29 +69,89 @@ only after the final lease and completion fence. Reload creates a fresh
 generation. A stale completion cannot update its replacement. One host
 shutting down cannot revoke another host's shared scope.
 
-## Where the governors fit
+## Who can make which decision?
 
-The scheduler orders ready work. A governor enforces a particular resource
-policy. Only a successful grant authorizes the corresponding use. Choose
-one authoritative ledger for each physical budget, including when different
-views share the same backing.
+**Resources determine what is possible. Scheduling determines what happens next.**
 
-| Existing mechanism | Responsibility and naming guidance |
+A plan estimates demand. The Resource Manager checks the relevant limits
+and issues leases. The Scheduler orders ready work within those constraints.
+The owner retains its lease until the last use completes. Planning and
+returning resources require no extra decision makers.
+
+```text
+     Application or embedding broker supplies intent and limits
+                               |
+        optional Model Host (registry, residency, workers)
+                    /                         \
+        Scheduler                         Resource Manager
+        choose ready work                 authorize capacity
+                    \                         /
+                     runnable work + leases
+                               |
+             Engine → workflow → sessions → EPs
+                               |
+                completion → release or retain
+```
+
+The diagram describes decisions. A direct caller can use the same manager
+without a host or queue. A static target may settle order and storage at
+build time. A browser may delegate both decisions. One manager is a
+shareable handle to authority within a scope. There is no process singleton.
+Cloning a handle preserves identity. An EP operation scope retains an
+existing grant and cannot mint another.
+
+- **Domain** identifies a shared capacity constraint. A CPU and accelerator
+  may consume the same physical pool under separate device limits. Charge
+  the backing once against the common pool and enforce every applicable
+  sublimit. Accounting compatibility alone never authorizes buffer sharing.
+- **Budget** gives limits. Planning can use capacity observations and
+  workload geometry. Keep KV arithmetic local to workloads that need it.
+  Unknown capacity stays unknown. A smaller limit may leave a reported
+  overage. Block incompatible growth and preserve live grants.
+- **Lease** records an authorized claim. Growth needs approval. A child
+  using an existing reservation spends within it. Partial logical release
+  cannot advertise unavailable physical pages. Retain asynchronous uses
+  through completion fences, including cancellation and failed submission
+  with uncertain completion.
+- **Policy** decides what to try under pressure. The host can evict an idle
+  entry, the scheduler can defer work and a storage owner can offer safe
+  reclaim. The ledger only credits confirmed returns. Thermal signals,
+  deadlines and bandwidth observations inform policy. Keep concurrency
+  permits and execution time distinct from bytes.
+
+For example, two models each plan for 400 MiB with 600 MiB remaining.
+Once one holds 400 MiB, the second must replan, wait or receive a refusal.
+A forecast of 200 MiB reclaim cannot fund that request. No private fallback
+on a failed shared grant.
+
+## Breaking changes and preserved contracts
+
+These are target responsibilities. The left column names implementation
+starting points. Remove redundant ownership paths and compatibility aliases.
+Keep independently useful mechanisms behind the smallest applicable contract.
+
+| Existing code | Target |
 | --- | --- |
-| [HostAdmission](../../../crates/nxrt-capi/src/admission.rs) | Optional concurrent-call gate. It neither reserves memory nor orders ready steps. |
-| [ResourceGovernor](../../../crates/nxrt-scheduler/src/governor.rs) | Resolves and reconfigures limits and derives a hot-tier KV byte budget. This planning policy cannot grant physical bytes. Consider a narrower name only after auditing its full public surface. |
-| [MemoryGovernor and LedgerGovernor](../../../crates/nxrt-memory-governor/src/lib.rs) | Authority identity, tier reservations, leases, growth, release and optional pressure handling. Keep this contract. |
-| [MemoryAuthorityProvider](../../../crates/nxrt-engine/src/memory_authority.rs) | Supplies compatible device and host/disk owners. ProcessMemoryManager coordinates identity and transactions. Sharing it alone cannot enforce a shared ceiling. |
-| [ServerMemoryAuthorities](../../../crates/nxrt-serving/src/state.rs) | Concrete provider already used on serving loads. Move to the host boundary and prefer SharedMemoryAuthorities when shared outside the server. Migrate users together. |
-| [EngineResourceGovernor](../../../crates/nxrt-engine/src/engine/governor.rs) and EngineMemoryGovernor | Integrate the budget policy, model reservations and selected tier owners for one engine. Preserve accounting through child allocations. |
-| [HostGovernor](../../../crates/nxrt-scheduler/src/pressure.rs) and [HostLeaseGovernor](../../../crates/nxrt-scheduler/src/host_lease.rs) | Host RAM pressure arbitration and its lease adapter. Host here denotes memory on the host machine. Verify that grants charge the same books before using this path. |
+| `ResourceGovernor` | Delete the controller. Derive a `ResourcePlan` from limits and measurements. Recompute on change. Apply actual limit changes through the resource owner. |
+| `EngineResourceGovernor`, `EngineMemoryGovernor` | Collapse into `EngineResources`, holding the plan, domain bindings and model leases. Engines consume delegated capacity. |
+| `ProcessMemoryManager`, `ServerMemoryAuthorities`, `MemoryAuthorityProvider` | Build `ResourceManager` around existing identity, transaction and limit machinery. Absorb the serving registry of authorities. Keep domain resolution internal where needed. Share the actual ledgers across compatible loads. |
+| `MemoryGovernor`, `LedgerGovernor` | Rename the memory grant contract to `MemoryAuthority` and the default implementation to `MemoryLedger`. These implement the manager's memory decisions. |
+| `HostGovernor`, `HostLeaseGovernor` | Fold host RAM arbitration into the memory implementation. Remove the separate adapter. Preserve priorities, tickets, cancellation, timeout, whole-allocation returns and pressure protocol conformance. |
+| `HostAdmission` | Rename to `ConcurrencyLimiter`. Retain optional fail-fast call permits and safe limit reduction. No memory or fairness guarantee. |
 
-For example, two engines can each derive a KV target of 400 MiB while
-their shared authority has only 600 MiB left. After a 400 MiB grant, the
-other request must shrink legally, wait outside allocator callbacks or
-receive a refusal. Allocating a second private ledger would silently admit
-800 MiB. Track estimates, reservations, resident bytes, pending releases
-and actual returns separately. Never charge a child twice for the same grant.
+Expose immediate `try_acquire` and optional cancellable `acquire` against
+the same books. An allocator callback cannot wait for reclaim, call IPC or
+run application policy under locks. A scheduler may await a ticket outside
+those locks. Cancellation racing a grant must leave exactly one owner or
+return the grant. Preserve atomicity across related limits and alias domains.
+Report planned, reserved, resident, reusable, pending and returned bytes
+separately.
+
+Keep the low-dependency memory contracts independent of scheduling and
+serving. No universal resource enum, mandatory async executor or new
+coordination crate is needed. Migrate affected callers, bindings, ABI
+versions, diagnostics, docs and protocol mappings together. Physical crate
+names can follow dependency boundaries.
 
 ## Prove the design offline
 

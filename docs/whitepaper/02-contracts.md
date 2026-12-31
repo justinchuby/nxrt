@@ -1,6 +1,6 @@
 # 2 · Contracts define the limits of autonomy
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:45:29-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:08:36-08:00`
 
 Consider a projection that adds bias and then applies an activation. An agent
 proposes folding all three operations into one kernel. The dimensions match,
@@ -71,6 +71,28 @@ If both feasibility and value were completely separable, we could examine
 a hundred choices per module independently. Real systems share caches,
 bandwidth, devices and users. Contracts let us do much of the search locally.
 Integration decides whether the local winners compose.
+
+## What decision would disappear?
+
+Ask three agents to prevent a model from exhausting memory. One adds a
+budget check to the loader. Another adds a controller to the engine. A
+third protects the server. Every patch can pass its own tests while two
+models spend the same last gigabyte. Each check saw the same free memory.
+
+**Every authority must own a distinct decision. Every resource must have
+a clear owner. Every abstraction must justify its existence.**
+
+Ask what decision a proposed object owns, which invariant it protects
+and what capability would disappear if an existing owner took its place.
+This is one way to regularize the search for better software. Count
+independent places that can grant the same capacity. A smaller class
+count alone tells us little.
+
+In [model hosting](../architecture/decisions/hosting.md), many callers
+may estimate demand. One authority must account for the contested bytes.
+The scheduler can choose a different caller without changing that fact.
+A test that races two requests against one budget protects this boundary
+even if every implementation behind it changes.
 
 ## Make the boundary useful to both sides
 

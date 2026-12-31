@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T06:57:18-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T07:08:36-08:00`
 
 **Any Model, Anywhere.**
 
@@ -172,11 +172,28 @@ own a prepared model directly or register it with the existing Rust
 and admission to ready work. A custom server and an offline voice assistant
 can both use the library. Neither HTTP nor a background service is required.
 
-A resource scope supplies budget authorities before loading. It can span
+A Resource Manager supplies budget authorities before loading. It can span
 several hosts and direct engines. Resource groups retain compatible backing
 and leases within those limits. Independent histories stay isolated. The
-scheduler orders work, memory governors grant capacity and execution
-owners report completion. No new scheduler or second ledger is implied.
+scheduler orders ready work. The manager grants leases against the
+applicable limits. Execution owners report completion.
+
+```text
+ Caller intent → optional Model Host → ready work → Scheduler
+                         |                              |
+               estimated demand                    selected work
+                         v                              |
+                Resource Manager → lease ───────────────┘
+                                      |
+                             Engine → EP → completion
+                                      |
+                                retain or release
+```
+
+These decisions also compose independently. A direct caller can acquire
+capacity without a queue. A static target can settle both at build time.
+A plan estimates, a lease authorizes, and a fence proves when a device
+has finished. See [decision rights and migration](decisions/hosting.md#breaking-changes-and-preserved-contracts).
 
 ## Language bindings and binary boundaries
 
@@ -289,9 +306,9 @@ mutable state.
 
 ### Connect independent loads to the same authority
 
-**Target.** An app or embedding host creates a resource scope and passes it
+**Target.** An app or embedding host binds a Resource Manager
 to each model load or preparation, including optional generation paths.
-The scope identifies the authorities that govern this work. It need not
+Its scope identifies the applicable budget authorities. It need not
 own the models or implement a new scheduler. Independently loaded models
 participate only when connected to those authorities. The diagram above
 assumes that connection. Sharing a process alone cannot establish it.

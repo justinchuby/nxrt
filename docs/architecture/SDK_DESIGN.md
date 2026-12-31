@@ -1,6 +1,6 @@
 # One SDK for packaged inference
 
-Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T06:57:18-08:00`
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T07:08:36-08:00`
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
 
@@ -175,7 +175,14 @@ inspected package (identity + descriptors)
 
 ## Several models in one application
 
-**Available today.** Pass the same optional `HostAdmission` to independent
+**Target.** A simple application uses direct execution or sets a host
+memory limit. Advanced callers can bind the same `ResourceManager` to
+multiple hosts and direct loads before preparation. Cloning the handle
+shares capacity accounting. Payload access and state sharing require
+separate permission. Rename the optional call gate to `ConcurrencyLimiter`
+across bindings. It can coexist with a shared budget.
+
+**Current API before the breaking rename.** Pass the same optional `HostAdmission` to independent
 [Swift inspections](../../mobile/apple/Sources/NXRTWorkflow/Model.swift)
 or [Kotlin inspections](../../mobile/android/src/workflow/kotlin/ai/nxrt/Model.kt).
 Use the same handle for supported direct sessions when appropriate.
@@ -213,13 +220,13 @@ Both paths inspect the same local package and expose the same supported
 tasks, stream events and commit semantics. Downloading from Hugging Face
 is optional. The managed API below is a proposal for bindings.
 
-**Target API sketch.** Let the host inject the same optional scope before
+**Target API sketch.** Let the host inject the same manager before
 preparation charges any weights. Carry the binding through preparation,
 driver creation and internal component calls. Keep task methods simple.
 
 ```text
-scope = resources(policy)
-host  = Runtime.builder().resources(scope).build()
+resources = ResourceManager.builder().hostMemory(ram).build()
+host  = Runtime.builder().resources(resources).build()
 asr   = host.load(speechPackage)
 lm    = host.load(languagePackage)
 tts   = host.load(voicePackage)
@@ -232,7 +239,7 @@ Independent packages retain separate workflows and histories. The caller
 chooses data flow and interruption policy. The host can also receive
 overlapping work from other tasks. A caller can request a deadline but
 cannot grant itself more capacity. Expose refusal, queue policy and
-unsupported controls explicitly. A required scope must propagate or fail
+unsupported controls explicitly. A required binding must propagate or fail
 before loading. Never silently fall back to a private budget. No mandatory
 process singleton. See [host arbitration](decisions/host.md#one-budget-across-independent-models).
 

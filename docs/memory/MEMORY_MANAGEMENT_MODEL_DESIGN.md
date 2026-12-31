@@ -6,7 +6,7 @@ require different decisions even when both allocations live on one device.
 
 | Question | Start here |
 |---|---|
-| Which governor can grant bytes across models? | [Model hosting and governors](../architecture/decisions/hosting.md#where-the-governors-fit) |
+| Who grants bytes across models? | [Resource Manager and leases](../architecture/decisions/hosting.md#who-can-make-which-decision) |
 | Who admits work and accounts for resident resources? | [Runtime ownership](../architecture/RUNTIME_ARCHITECTURE.md#dynamic-scheduling-and-resource-ownership) |
 | Who defines a state transition and when can another session see it? | [State decisions](../architecture/decisions/state.md) and [operator contract](../architecture/STATE_OPERATORS.md) |
 | Can a device allocation be reclaimed while a view survives? | [Tensor backing lifetime](../architecture/TENSOR_BACKING_LIFETIME.md) and [allocator release](ALLOCATOR_RELEASE.md) |
