@@ -1,11 +1,13 @@
 //! Execution of checked, expanded tensor programs against prepared graph sessions.
+pub use crate::processors::policy::{SelectionRequest, TokenSelector};
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_ir::DataType;
 use nxrt_metadata::program::{resolve::*, *};
 use nxrt_session::{HostTensorAllocator, InferenceSession, IoMeta, Tensor};
 use std::sync::Arc;
-pub use crate::processors::policy::{TokenSelector,SelectionRequest};
 mod execute;
+mod generate;
+pub use generate::{GeneratedTokens, TextGenerator};
 mod projection;
 pub use projection::RetainedProjection;
 mod steps;
@@ -70,6 +72,9 @@ impl Environment for NativeDrivers {
     fn driver(&self, contract: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
         if contract == nxrt_metadata::application::REGULAR_GRID {
             return Ok(());
+        }
+        if contract == generate::CONTRACT {
+            return generate::support(view, programs);
         }
         if contract == ctc::CONTRACT {
             return ctc::Ctc::bind(view, programs)
