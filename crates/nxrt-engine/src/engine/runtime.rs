@@ -529,7 +529,7 @@ impl Engine {
         reserve_output: bool,
         callbacks: crate::ServingCallbacks<'_>,
     ) -> anyhow::Result<GenerateResult> {
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
 
         self.workflow.require_execution_admitted()?;
         let prepared = self
@@ -2343,18 +2343,18 @@ impl Engine {
     }
 
     /// Access the engine-owned Resource Governor handle.
-    pub fn governor(&self) -> &EngineResourceGovernor {
+    pub fn resources(&self) -> &EngineResources {
         &self.governor
     }
 
     /// Convenience snapshot of configured and live resource state.
-    pub fn resource_snapshot(&self) -> GovernorSnapshot {
-        self.governor().snapshot()
+    pub fn resource_snapshot(&self) -> ResourceSnapshot {
+        self.resources().snapshot()
     }
 
     /// Bytes by which the device memory ledger exceeds its live ceiling.
     pub fn device_oversubscribed_bytes(&self) -> u64 {
-        self.governor().device_oversubscribed_bytes()
+        self.resources().device_oversubscribed_bytes()
     }
 
     /// Static weight placement computed from `device_policy` at model load.
@@ -2370,8 +2370,8 @@ impl Engine {
     pub fn set_vram_limit(
         &self,
         limit: ResourceLimit,
-    ) -> Result<GovernorReconfigureOutcome, EngineGovernorError> {
-        self.governor().set_vram_limit(limit)
+    ) -> Result<ResourceChange, EngineResourceError> {
+        self.resources().set_vram_limit(limit)
     }
 
     /// Cumulative KV page activity: allocations, frees, and evictions.

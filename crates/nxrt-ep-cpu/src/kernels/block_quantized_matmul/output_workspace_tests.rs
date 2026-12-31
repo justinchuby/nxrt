@@ -1010,7 +1010,7 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
         WorkspaceExecutionPreparation, WorkspaceTightFloor,
     };
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
 
     fn resolve<'k>(
         kernel: &'k BlockQuantizedMatMulKernel,
@@ -1059,7 +1059,7 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
     let budget = minimum.capacity.minimum() + dense_bytes as u64;
     let books = RecordingGovernor::new_host(budget);
     let memory = books.weight_memory(HolderId::new(91));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
     let resources = crate::CpuMemoryResources::new(memory.clone(), Default::default())
         .unwrap()
@@ -1216,15 +1216,15 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
     };
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryAuthorityId,
-        MemoryGovernor, MemoryLease, ProcessMemoryManager,
+        AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority,
+        MemoryAuthorityId, MemoryLease, MemoryLedger,
     };
     // Optional packing requires non-reclaiming range admission, not merely
     // spare quota. RecordingGovernor intentionally lacks that capability; on
     // native x86 its larger packing layout therefore cannot be upgraded even
     // with a roomy budget (zero-panel backends masked this fixture mistake).
     struct CountingRangeGovernor {
-        ledger: LedgerGovernor,
+        ledger: MemoryLedger,
         calls: std::sync::atomic::AtomicUsize,
     }
     impl CountingRangeGovernor {
@@ -1232,7 +1232,7 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
             self.calls.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
-    impl MemoryGovernor for CountingRangeGovernor {
+    impl MemoryAuthority for CountingRangeGovernor {
         fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
             self.ledger.authority_id(tier)
         }
@@ -1286,7 +1286,7 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
         let budget =
             minimum.capacity.minimum() + 256 + if roomy { preferred.bytes() as u64 } else { 0 };
         let books = Arc::new(CountingRangeGovernor {
-            ledger: LedgerGovernor::new(LeaseLedger::new_for_device(
+            ledger: MemoryLedger::new(LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
                 budget,
@@ -1296,7 +1296,7 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
         });
         let memory =
             crate::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(91)).unwrap();
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(memory.clone(), Default::default())
             .unwrap()

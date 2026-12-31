@@ -157,7 +157,7 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
     );
     decode_one(&mut engine_a)?;
     let committed_a = engine_a
-        .governor()
+        .resources()
         .leased_bytes_on(nxrt_memory_api::Tier::Device);
     let stats_a = nxrt_ep_cuda::global_offload_stats();
     assert_eq!(
@@ -195,7 +195,7 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
             // managed cap (one granule of granule-floor slack allowed). Measured
             // before decode so the ceiling reflects the admitted residency.
             let committed = engine
-                .governor()
+                .resources()
                 .leased_bytes_on(nxrt_memory_api::Tier::Device);
             assert!(
                 committed <= TINY_DEVICE_BUDGET_BYTES + 2 * 1024 * 1024,

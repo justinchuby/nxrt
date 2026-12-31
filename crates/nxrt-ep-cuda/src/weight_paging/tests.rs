@@ -559,7 +559,7 @@ fn zero_committed_byte_eviction_is_observable_no_progress() {
 #[test]
 fn failed_vmm_weight_fills_refund_fresh_and_reused_slot_charges() {
     use nxrt_memory_api::{DeviceKey, MemoryRole};
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     let mut env = EnvVarGuard::acquire();
     env.unset(crate::vmm_allocator::CUDA_PHYSICAL_HANDLE_POOL_BYTES_ENV);
@@ -568,7 +568,7 @@ fn failed_vmm_weight_fills_refund_fresh_and_reused_slot_charges() {
         return;
     };
     let granule = 2usize << 20;
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new(
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new(
         (granule * 2) as u64,
         0,
         0,
@@ -585,7 +585,7 @@ fn failed_vmm_weight_fills_refund_fresh_and_reused_slot_charges() {
         )
         .expect("no-pool VMM allocator"),
     );
-    let authority: Arc<dyn MemoryGovernor + Send + Sync> = governor.clone();
+    let authority: Arc<dyn MemoryAuthority + Send + Sync> = governor.clone();
     let release_queue = CudaDeferredReleaseQueue::new(
         Box::new(runtime.deferred_release_fences()),
         nxrt_cuda_memory::deferred_release::DEFAULT_DEFERRED_RELEASE_CAPACITY,
@@ -731,7 +731,7 @@ fn failed_vmm_weight_fills_refund_fresh_and_reused_slot_charges() {
 #[test]
 fn possible_in_flight_vmm_fills_quarantine_fresh_and_reused_destinations() {
     use nxrt_memory_api::{DeviceKey, MemoryRole};
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     #[derive(Debug)]
     struct DropProbe(Arc<AtomicBool>);
@@ -749,7 +749,7 @@ fn possible_in_flight_vmm_fills_quarantine_fresh_and_reused_destinations() {
         return;
     };
     let granule = 2usize << 20;
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new(
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new(
         (granule * 2) as u64,
         0,
         0,
@@ -766,7 +766,7 @@ fn possible_in_flight_vmm_fills_quarantine_fresh_and_reused_destinations() {
         )
         .expect("no-pool VMM allocator"),
     );
-    let authority: Arc<dyn MemoryGovernor + Send + Sync> = governor.clone();
+    let authority: Arc<dyn MemoryAuthority + Send + Sync> = governor.clone();
     let release_queue = CudaDeferredReleaseQueue::new(
         Box::new(runtime.deferred_release_fences()),
         nxrt_cuda_memory::deferred_release::DEFAULT_DEFERRED_RELEASE_CAPACITY,
@@ -888,7 +888,7 @@ fn possible_in_flight_vmm_fills_quarantine_fresh_and_reused_destinations() {
 #[test]
 fn concurrent_pinned_refill_state_machine_quarantines_only_unresolved_copies() {
     use nxrt_memory_api::{DeviceKey, MemoryRole};
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     #[derive(Debug)]
     struct DropProbe(Arc<AtomicBool>);
@@ -907,7 +907,7 @@ fn concurrent_pinned_refill_state_machine_quarantines_only_unresolved_copies() {
         return;
     };
     let granule = 2usize << 20;
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new(
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new(
         (granule * 2) as u64,
         0,
         0,
@@ -924,7 +924,7 @@ fn concurrent_pinned_refill_state_machine_quarantines_only_unresolved_copies() {
         )
         .expect("no-pool VMM allocator"),
     );
-    let authority: Arc<dyn MemoryGovernor + Send + Sync> = governor.clone();
+    let authority: Arc<dyn MemoryAuthority + Send + Sync> = governor.clone();
     let release_queue = CudaDeferredReleaseQueue::new(
         Box::new(runtime.deferred_release_fences()),
         nxrt_cuda_memory::deferred_release::DEFAULT_DEFERRED_RELEASE_CAPACITY,
@@ -1267,7 +1267,7 @@ fn concurrent_pinned_refill_state_machine_quarantines_only_unresolved_copies() {
 fn failed_vmm_fill_keeps_cleanup_residuals_charged_and_quarantined() {
     use nxrt_cuda_memory::release::{DriverFaultPlan, DriverOperation};
     use nxrt_memory_api::{DeviceKey, MemoryRole};
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     let mut env = EnvVarGuard::acquire();
     env.unset(crate::vmm_allocator::CUDA_PHYSICAL_HANDLE_POOL_BYTES_ENV);
@@ -1276,7 +1276,7 @@ fn failed_vmm_fill_keeps_cleanup_residuals_charged_and_quarantined() {
         return;
     };
     let granule = 2usize << 20;
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new(granule as u64, 0, 0)));
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new(granule as u64, 0, 0)));
     let mut allocator = crate::vmm_allocator::CudaVmmAllocator::new(
         runtime.cuda_context(),
         DeviceKey::device(0),
@@ -1291,7 +1291,7 @@ fn failed_vmm_fill_keeps_cleanup_residuals_charged_and_quarantined() {
         DriverFaultPlan::new().fail_nth(DriverOperation::Unmap, 1),
     ));
     let allocator = Arc::new(allocator);
-    let authority: Arc<dyn MemoryGovernor + Send + Sync> = governor.clone();
+    let authority: Arc<dyn MemoryAuthority + Send + Sync> = governor.clone();
     let residency = CudaWeightResidency::new(Arc::clone(&runtime), granule as u64)
         .with_vmm_admission(Arc::clone(&allocator), authority)
         .expect("install VMM admission");
@@ -1333,7 +1333,7 @@ fn failed_vmm_fill_keeps_cleanup_residuals_charged_and_quarantined() {
 #[test]
 fn vmm_weight_admission_reuses_owned_granules_without_runtime_alloc_free() {
     use nxrt_memory_api::{DeviceKey, MemoryRole};
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     let mut env = EnvVarGuard::acquire();
     env.set(
@@ -1345,7 +1345,7 @@ fn vmm_weight_admission_reuses_owned_granules_without_runtime_alloc_free() {
         return;
     };
     let granule = 2usize << 20;
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new(
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new(
         (granule * 2) as u64,
         0,
         0,
@@ -1362,7 +1362,7 @@ fn vmm_weight_admission_reuses_owned_granules_without_runtime_alloc_free() {
         )
         .expect("VMM allocator"),
     );
-    let authority: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync> = governor.clone();
+    let authority: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync> = governor.clone();
     // Both of these tests evict, and eviction is refused outright unless a
     // deferred-release queue is installed (see the guard in
     // `admit_with_eviction`). Production always installs one --
@@ -1449,7 +1449,7 @@ fn vmm_weight_admission_reuses_owned_granules_without_runtime_alloc_free() {
     assert!(live_global.mapped_physical_bytes >= granule as u64);
     assert!(live_global.budget_bytes >= granule as u64);
 
-    let second_authority: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync> =
+    let second_authority: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync> =
         governor.clone();
     let other = CudaWeightResidency::new(Arc::clone(&runtime), granule as u64)
         .with_vmm_admission(Arc::clone(&allocator), second_authority)
@@ -1509,7 +1509,7 @@ fn vmm_weight_admission_reuses_owned_granules_without_runtime_alloc_free() {
 #[test]
 fn vmm_retained_weight_key_keeps_a_stable_virtual_address_across_repage() {
     use nxrt_memory_api::{DeviceKey, MemoryRole};
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
     let mut env = EnvVarGuard::acquire();
     env.set(
@@ -1523,7 +1523,7 @@ fn vmm_retained_weight_key_keeps_a_stable_virtual_address_across_repage() {
     let granule = 2usize << 20;
     // Two granules of global headroom, but a one-granule weight budget: the
     // second key must evict the first, exercising the evict→repage path.
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new(
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new(
         (granule * 2) as u64,
         0,
         0,
@@ -1540,7 +1540,7 @@ fn vmm_retained_weight_key_keeps_a_stable_virtual_address_across_repage() {
         )
         .expect("VMM allocator"),
     );
-    let authority: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync> = governor.clone();
+    let authority: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync> = governor.clone();
     // See the note in the admission test above: the evict→repage cycle this
     // test exists to exercise is refused without a deferred-release queue,
     // which production always installs.
@@ -1639,7 +1639,7 @@ fn vmm_retained_weight_key_keeps_a_stable_virtual_address_across_repage() {
 #[test]
 fn adopting_a_governed_budget_makes_the_claim_visible_to_other_holders() {
     use nxrt_memory_api::{MemoryRole, Tier};
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     let Ok(runtime) = crate::runtime::CudaRuntime::new(0).map(std::sync::Arc::new) else {
         eprintln!("SKIPPED (no CUDA runtime): the governed weight-budget check did NOT run.");
@@ -1652,7 +1652,7 @@ fn adopting_a_governed_budget_makes_the_claim_visible_to_other_holders() {
         "before adoption the budget answers to nobody"
     );
 
-    let governor = LedgerGovernor::new(LeaseLedger::new(1000, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(1000, 0, 0));
     let granted = residency
         .adopt_governed_budget(&governor, Tier::Device, HolderId::new(4))
         .expect("700 of 1000 is affordable");
@@ -1674,14 +1674,14 @@ fn adopting_a_governed_budget_makes_the_claim_visible_to_other_holders() {
 #[test]
 fn a_budget_already_governed_is_not_reserved_again() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     let Ok(runtime) = crate::runtime::CudaRuntime::new(0).map(std::sync::Arc::new) else {
         eprintln!("SKIPPED (no CUDA runtime): the double-adoption check did NOT run.");
         return;
     };
     let residency = CudaWeightResidency::new(runtime, 400);
-    let governor = LedgerGovernor::new(LeaseLedger::new(1000, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(1000, 0, 0));
 
     residency
         .adopt_governed_budget(&governor, Tier::Device, HolderId::new(4))
@@ -2136,14 +2136,14 @@ fn ungoverned_cache_refuses_grow_and_shrink_leaving_budget_untouched() {
 #[test]
 fn governed_grow_moves_exactly_the_requested_bytes() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     let Ok(runtime) = crate::runtime::CudaRuntime::new(0).map(std::sync::Arc::new) else {
         eprintln!("SKIPPED (no CUDA runtime): the governed grow check did NOT run.");
         return;
     };
     let residency = CudaWeightResidency::new(runtime, 400);
-    let governor = LedgerGovernor::new(LeaseLedger::new(1000, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(1000, 0, 0));
     residency
         .adopt_governed_budget(&governor, Tier::Device, HolderId::new(9))
         .expect("400 of 1000 is affordable");
@@ -2165,14 +2165,14 @@ fn governed_grow_moves_exactly_the_requested_bytes() {
 #[test]
 fn governed_grow_beyond_capacity_fails_and_leaves_budget_unchanged() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
     let Ok(runtime) = crate::runtime::CudaRuntime::new(0).map(std::sync::Arc::new) else {
         eprintln!("SKIPPED (no CUDA runtime): the over-capacity grow check did NOT run.");
         return;
     };
     let residency = CudaWeightResidency::new(runtime, 400);
-    let governor = LedgerGovernor::new(LeaseLedger::new(1000, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(1000, 0, 0));
     residency
         .adopt_governed_budget(&governor, Tier::Device, HolderId::new(9))
         .expect("400 of 1000 is affordable");
@@ -2259,14 +2259,14 @@ fn resize_safe_point_fails_closed_for_multi_device() {
 #[test]
 fn repeated_grow_shrink_oscillation_returns_to_the_starting_budget() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     let Ok(runtime) = crate::runtime::CudaRuntime::new(0).map(std::sync::Arc::new) else {
         eprintln!("SKIPPED (no CUDA runtime): the oscillation check did NOT run.");
         return;
     };
     let residency = CudaWeightResidency::new(runtime, 400);
-    let governor = LedgerGovernor::new(LeaseLedger::new(1000, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(1000, 0, 0));
     residency
         .adopt_governed_budget(&governor, Tier::Device, HolderId::new(9))
         .expect("400 of 1000 is affordable");

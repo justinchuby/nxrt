@@ -392,7 +392,7 @@ mod tests {
     use super::*;
     use crate::resources::ResourceDomain;
     use nxrt_memory_governor::{
-        LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager,
+        AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger, ProcessMemoryLimits,
     };
     use std::sync::Arc;
 
@@ -474,12 +474,12 @@ mod tests {
         let image = super::super::code::NativeCodeImage::new(
             unsafe { libloading::Library::new(&path) }.unwrap(),
         );
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 2 << 20,
             ..ProcessMemoryLimits::UNLIMITED
         })
         .unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             2 << 20,
@@ -587,12 +587,12 @@ mod tests {
     }
     #[test]
     fn arena_context_preserves_actual_admission_error_and_healthy_retry() {
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 1024,
             ..ProcessMemoryLimits::UNLIMITED
         })
         .unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024,
@@ -629,12 +629,12 @@ mod tests {
 
     #[test]
     fn cold_group_releases_preferences_before_retrying_minima_and_never_replays_native_errors() {
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 1024,
             ..ProcessMemoryLimits::UNLIMITED
         })
         .unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024,

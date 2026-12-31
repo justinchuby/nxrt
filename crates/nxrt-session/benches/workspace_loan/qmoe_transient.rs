@@ -8,17 +8,17 @@ fn resources(
     limit: u64,
 ) -> (
     Arc<CpuExecutionProvider>,
-    Arc<LedgerGovernor>,
+    Arc<MemoryLedger>,
     HostWorkspacePool,
-    ProcessMemoryManager,
+    AllocationRegistry,
 ) {
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         limit,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, governor.clone()).unwrap();
     let memory = DerivedWeightMemory::governed(governor.as_ref(), HolderId::new(13)).unwrap();
     let resources = CpuMemoryResources::new(

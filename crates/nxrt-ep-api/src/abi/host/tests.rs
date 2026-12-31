@@ -768,10 +768,10 @@ fn cold_initializer_owners_survive_model_projection_and_all_runtime_release_call
     use crate::abi::runtime::{PluginKernelShared, PluginRuntime};
     use nxrt_ir::{TensorData, WeightRef};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     for external in [false, true] {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024,
@@ -1333,14 +1333,14 @@ fn retained_empty_initializer_accepts_overflowing_prefix_before_zero() {
 }
 
 fn model_domain() -> crate::resources::ResourceDomain {
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-    let manager = ProcessMemoryManager::new().unwrap();
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
+    let manager = AllocationRegistry::new().unwrap();
     let authority = manager
         .register_authority(
             nxrt_memory_api::DeviceKey::HOST,
             "graph model authority",
             Arc::new(()),
-            Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
                 128,
@@ -2530,18 +2530,16 @@ fn scratch_provider(
     budget: u64,
 ) -> (
     Arc<ScratchProvider>,
-    Arc<nxrt_memory_governor::LedgerGovernor>,
+    Arc<nxrt_memory_governor::MemoryLedger>,
 ) {
-    use nxrt_memory_governor::{
-        HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
-    };
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool, LeaseLedger, MemoryLedger};
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         nxrt_memory_api::DeviceKey::HOST,
         0,
         budget,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let provider = Arc::new(ScratchProvider {
         output_backing: None,
         live_outputs: AtomicUsize::new(0),
@@ -2674,7 +2672,7 @@ fn mlx_native_device_add_readback_and_quarantine() {
 
 #[test]
 fn host_scratch_cold_spills_keep_addresses_live_and_warm_uses_one_loan() {
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let (provider, books) = scratch_provider(256);
     let peak = Arc::new(AtomicUsize::new(0));
     let provider_owners = Arc::strong_count(&provider);
@@ -2770,7 +2768,7 @@ fn host_scratch_zero_requests_and_external_backing_do_not_borrow_from_provider()
 
 #[test]
 fn host_scratch_refusal_and_return_failure_preserve_funding_and_report_errors() {
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let (provider, books) = scratch_provider(64);
     let peak = Arc::new(AtomicUsize::new(0));
     let mut scratch = HostScratch::new(provider.as_ref(), peak.as_ref(), None);
@@ -2804,7 +2802,7 @@ fn host_scratch_refusal_and_return_failure_preserve_funding_and_report_errors() 
 
 #[test]
 fn host_scratch_returns_every_spill_and_preserves_the_first_return_error() {
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let (provider, books) = scratch_provider(256);
     let peak = AtomicUsize::new(0);
     let mut scratch = HostScratch::new(provider.as_ref(), &peak, None);
@@ -2832,7 +2830,7 @@ fn host_scratch_returns_every_spill_and_preserves_the_first_return_error() {
 
 #[test]
 fn poisoned_host_scratch_retires_its_loans_without_publishing_a_hint() {
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let (provider, books) = scratch_provider(256);
     let peak = AtomicUsize::new(0);
     let mut context = HostKernelContext::new(&[], &mut []).unwrap();
@@ -2921,7 +2919,7 @@ fn host_scratch_callbacks_validate_memory_info_and_keep_zero_requests_free() {
 }
 #[test]
 fn host_scratch_capacity_hint_is_optional_and_zero_branches_ignore_it() {
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let (provider, books) = scratch_provider(64);
     let peak = Arc::new(AtomicUsize::new(1024));
     let mut zero = HostScratch::new(provider.as_ref(), peak.as_ref(), None);

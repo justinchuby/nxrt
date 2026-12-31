@@ -695,7 +695,7 @@ fn check_configured_fixed_pair_replay(
     use fixed_pair_source::{authored_fixed, authored_transition};
     use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginOutputDisposition, PluginSessionOptions};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use std::collections::HashMap;
 
     let transition = profile == "transition-flash";
@@ -722,7 +722,7 @@ fn check_configured_fixed_pair_replay(
     )?);
     let new_ledger = || LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
     let build = |g, retained, ledger| -> SessionResult {
-        let governor = Arc::new(LedgerGovernor::new(ledger));
+        let governor = Arc::new(MemoryLedger::new(ledger));
         let cfg = if retained {
             PluginSessionOptions::new([(
                 "nxrt.pre_factory.cuda.fixed_pair_replay".into(),
@@ -1199,7 +1199,7 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
     const SHAPE: [usize; 4] = [1, 1, 2, 2];
     let mask_boundary = |dtype| {
@@ -1258,7 +1258,7 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
     let configured = |mask, value_dtype, budget| -> SessionResult {
         let memory = GovernedDeviceMemory::new(
             0,
-            Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::device(0),
                 budget,
                 0,
@@ -1451,13 +1451,13 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
     use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_ir::{ModelFunctionKey, dequantize_packed::Format, gguf_functions};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use prost::Message as _;
 
     let path = cuda_plugin_path()?;
     let memory = GovernedDeviceMemory::new(
         0,
-        Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::device(0),
             64 << 20,
             0,
@@ -4216,7 +4216,7 @@ fn check_governed_cuda_q8_cover(cover: Q8Cover) -> Result<(), Box<dyn std::error
     use nxrt_ep_api::{EpId, abi::GovernedDeviceMemory};
     use nxrt_ir::{DeviceId, Dim, dequantize_packed::Format, gguf_functions};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use nxrt_session::{ExecutionProviderOrder, OnnxLoadLimits, PlacementControl, RegionSelector};
 
     let portable_host_calls = matches!(cover, Q8Cover::PinnedDeviceAndHost);
@@ -4368,7 +4368,7 @@ fn check_governed_cuda_q8_cover(cover: Q8Cover) -> Result<(), Box<dyn std::error
             .with_host_region_compiler(compiler),
     );
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
-    let memory = GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone())))?;
+    let memory = GovernedDeviceMemory::new(0, Arc::new(MemoryLedger::new(ledger.clone())))?;
     // SAFETY: the hardware runner supplies the matching first-party CUDA plugin.
     let spec = unsafe {
         nxrt_session::plugin_interop::cuda::configured_device_spec(
@@ -5096,7 +5096,7 @@ fn governed_legacy_provider_with_host(
     cpu: Arc<CpuExecutionProvider>,
 ) -> Result<Arc<PluginExecutionProvider>, Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::GovernedDeviceMemory;
-    use nxrt_memory_governor::LedgerGovernor;
+    use nxrt_memory_governor::MemoryLedger;
 
     // SAFETY: the hardware runner supplies a trusted, ABI-matched Device plugin.
     let spec = unsafe {
@@ -5106,7 +5106,7 @@ fn governed_legacy_provider_with_host(
             "cuda_ep",
             DeviceType::Cuda,
             Default::default(),
-            GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger)))?,
+            GovernedDeviceMemory::new(0, Arc::new(MemoryLedger::new(ledger)))?,
             geometry,
         )
     }?;
@@ -5324,7 +5324,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
     use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
     use nxrt_memory_governor::{
-        HolderId, LeaseAccounting, LeaseLedger, MemoryAuthorityId, MemoryGovernor, MemoryLease,
+        HolderId, LeaseAccounting, LeaseLedger, MemoryAuthority, MemoryAuthorityId, MemoryLease,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -5345,7 +5345,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         }
     }
     struct Governor(Arc<Observed>);
-    impl MemoryGovernor for Governor {
+    impl MemoryAuthority for Governor {
         fn authority_id(&self, _: Tier) -> MemoryAuthorityId {
             LeaseAccounting::authority_id(self.0.ledger.as_ref()).unwrap()
         }

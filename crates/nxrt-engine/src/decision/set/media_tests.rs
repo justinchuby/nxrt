@@ -45,7 +45,7 @@ fn native_any_spoken_question_uses_only_the_declared_whole_request_independent_f
 }
 #[test]
 fn native_media_phase_admission_refuses_before_forward_and_permits_healthy_retry() {
-    let dir=media_fixture("joint","grouped_kinds","reject");let mut engine=engine(dir.path());let picture=image(dir.path());let audio=wave(16000);let memory=engine.governor().memory().clone();let holder=crate::engine::memory_plan::Holder::Activations;
+    let dir=media_fixture("joint","grouped_kinds","reject");let mut engine=engine(dir.path());let picture=image(dir.path());let audio=wave(16000);let memory=engine.resources().memory().clone();let holder=crate::engine::memory_plan::Holder::Activations;
     let blocker=memory.reserve(Tier::Host,memory.available(Tier::Host)-64,holder.role(),holder.id()).unwrap();let error=match engine.decide_batch(media_request(&engine,&picture,&audio)){Ok(_)=>panic!("large media phase must be refused"),Err(error)=>error};assert!(format!("{error:#}").contains("decision batch input staging"));assert_eq!(engine.native_component_run_count(),Some(0));drop(blocker);
     let result=engine.decide_batch(media_request(&engine,&picture,&audio)).unwrap();let(expected,usage)=media_reference(false,false,5,false,false,&[state_shift(&picture,&audio)]);assert_numeric(&result,&expected,usage);assert_eq!(engine.native_component_run_count(),Some(1));
 }

@@ -59,7 +59,7 @@ use nxrt_ep_cuda::{CudaExecutionProvider, GroupQueryAttentionKernel};
 use nxrt_ir::{DataType, compute_contiguous_strides};
 use nxrt_memory_api::{DeviceAllocator, DeviceKey, MemoryRole, SharedDevicePrefix, Tier};
 use nxrt_memory_governor::{
-    HolderId, KvFragmentation, LeaseLedger, LedgerGovernor, MemoryGovernor, ModelKvGeometry,
+    HolderId, KvFragmentation, LeaseLedger, MemoryAuthority, MemoryLedger, ModelKvGeometry,
     SharedPrefixCommitTarget, commit_shared_prefix_pair, evaluate_prefix_shareability,
 };
 
@@ -514,7 +514,7 @@ fn shared_peers_survive_request_local_private_fallback() {
     // Shared: one pinned prefix (K and V), charged once, mapped read-only //
     // into both sequences through the DeviceAllocator seam (#777).        //
     // ------------------------------------------------------------------ //
-    let shared_governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let shared_governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let shared_alloc = CudaVmmAllocator::new(
         context.clone(),
         DeviceKey::device(0),
@@ -739,7 +739,7 @@ fn shared_peers_survive_request_local_private_fallback() {
     }
 
     // Independent baseline: each request owns a full private KV cache.
-    let indep_governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let indep_governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let indep_alloc = CudaVmmAllocator::new(
         context.clone(),
         DeviceKey::device(0),

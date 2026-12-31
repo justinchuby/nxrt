@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
 use nxrt_ort::governed_allocator::{
@@ -39,8 +39,8 @@ fn ort_test_lock() -> &'static Mutex<()> {
 
 const BUDGET: u64 = 512 * 1024 * 1024;
 
-fn governed(budget: u64) -> (Box<GovernedAllocator>, LedgerGovernor) {
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, budget, 0));
+fn governed(budget: u64) -> (Box<GovernedAllocator>, MemoryLedger) {
+    let governor = MemoryLedger::new(LeaseLedger::new(0, budget, 0));
     let allocator = GovernedAllocator::new(
         MemoryInfo::cpu_device().expect("cpu device memory info"),
         Arc::new(governor.clone()),

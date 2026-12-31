@@ -1,7 +1,7 @@
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, RUNTIME_DOMAIN, static_shape};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 use nxrt_session::{InferenceSession, Tensor};
 use std::sync::Arc;
@@ -85,9 +85,9 @@ fn setup(
     echo: bool,
 ) -> (
     InferenceSession,
-    Arc<LedgerGovernor>,
+    Arc<MemoryLedger>,
     HostWorkspacePool,
-    ProcessMemoryManager,
+    AllocationRegistry,
 ) {
     setup_with_transpose(budget, int32, echo, false)
 }
@@ -98,17 +98,17 @@ fn setup_with_transpose(
     transposed: bool,
 ) -> (
     InferenceSession,
-    Arc<LedgerGovernor>,
+    Arc<MemoryLedger>,
     HostWorkspacePool,
-    ProcessMemoryManager,
+    AllocationRegistry,
 ) {
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         budget,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
         nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),

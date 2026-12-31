@@ -41,7 +41,7 @@ pub struct ProtocolTraceEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProtocolEvent {
-    /// Ticketed non-blocking pressure protocol (HostGovernor).
+    /// Ticketed non-blocking pressure protocol (HostLedger).
     Pressure(PressureEvent),
     /// Communicator buffer-ownership protocol (transport-held allocation
     /// leases; `specs/tla/BufferOwnership.tla`).

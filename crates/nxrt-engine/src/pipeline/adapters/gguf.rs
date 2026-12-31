@@ -1,7 +1,7 @@
 //! Bind normalized GGUF LoRA factors to model geometry and cache ownership.
 pub(super) mod inventory;
 
-use super::{Holder, JsonTarget, MemoryGovernor};
+use super::{Holder, JsonTarget, MemoryAuthority};
 use anyhow::{Context, ensure};
 use nxrt_metadata::{AdapterArtifact, AdapterScaleEncoding, AdapterWeightArtifact};
 use nxrt_model_io::{DecodedPair, ScalarFactorStorage, gguf_lora};
@@ -17,7 +17,7 @@ pub(super) struct ContainerIdentity {
 
 pub(super) fn inspect_header<T>(
     file: std::fs::File,
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
     inspect: impl FnOnce(gguf_lora::Header<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     gguf_lora::inspect_header(
@@ -101,7 +101,7 @@ pub(super) fn verify_identity(
     root: &Path,
     weight: &AdapterWeightArtifact,
     expected: ContainerIdentity,
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
 ) -> anyhow::Result<()> {
     let root = root
         .canonicalize()

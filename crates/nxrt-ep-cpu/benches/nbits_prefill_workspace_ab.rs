@@ -12,7 +12,7 @@ use nxrt_ep_cpu::{
 };
 use nxrt_ir::{Attribute, DataType, Node, NodeId};
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 use std::{hint::black_box, time::Instant};
 
 #[cfg(unix)]
@@ -73,7 +73,7 @@ fn nbits(m: usize, k: usize, n: usize, strided: bool, retained: bool, samples: u
     let block = 16usize;
     let blocks = k.div_ceil(block);
     let dense_bytes = k * n * 4;
-    let governor = LedgerGovernor::new(LeaseLedger::new(
+    let governor = MemoryLedger::new(LeaseLedger::new(
         0,
         if retained { dense_bytes as u64 } else { 0 },
         0,

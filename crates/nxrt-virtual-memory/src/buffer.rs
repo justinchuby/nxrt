@@ -34,7 +34,7 @@
 use std::sync::Arc;
 
 use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
-use nxrt_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{HolderId, MemoryAuthority, MemoryLease};
 
 use crate::VirtualMemoryError;
 use crate::backing::{HostBacking, PhysicalMemoryAccounting, ReservationBacking};
@@ -57,7 +57,7 @@ pub struct VirtualBuffer<B: ReservationBacking = HostBacking> {
     /// Bytes actually backed by physical memory. Always a multiple of the
     /// granularity and always at least `len`.
     committed: usize,
-    governor: Arc<dyn MemoryGovernor + Send + Sync>,
+    governor: Arc<dyn MemoryAuthority + Send + Sync>,
     tier: Tier,
     role: MemoryRole,
     holder: HolderId,
@@ -107,7 +107,7 @@ impl VirtualBuffer<HostBacking> {
     /// The device equivalent takes a backing; see [VirtualBuffer::with_backing].
     pub fn with_capacity(
         capacity: usize,
-        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn MemoryAuthority + Send + Sync>,
         tier: Tier,
         role: MemoryRole,
         holder: HolderId,
@@ -126,7 +126,7 @@ impl<B: ReservationBacking> VirtualBuffer<B> {
     pub fn with_backing(
         backing: B,
         capacity: usize,
-        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn MemoryAuthority + Send + Sync>,
         tier: Tier,
         role: MemoryRole,
         holder: HolderId,
@@ -304,7 +304,7 @@ fn round_up(granule: usize, bytes: usize) -> usize {
     bytes.div_ceil(granule) * granule
 }
 
-// `MemoryGovernor` is not `Debug` — it is a trait a third party implements, and
+// `MemoryAuthority` is not `Debug` — it is a trait a third party implements, and
 // requiring `Debug` of them to make this struct derivable would be the wrong
 // way round. Report what the buffer itself knows.
 impl<B: ReservationBacking> std::fmt::Debug for VirtualBuffer<B> {
@@ -325,13 +325,13 @@ mod tests {
     use super::*;
     use crate::granularity;
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryAuthorityId};
+    use nxrt_memory_governor::{LeaseLedger, MemoryAuthorityId, MemoryLedger};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const HOLDER: HolderId = HolderId::new(4);
 
-    fn buffer(capacity: usize, budget: u64) -> (VirtualBuffer, LedgerGovernor) {
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, budget, 0));
+    fn buffer(capacity: usize, budget: u64) -> (VirtualBuffer, MemoryLedger) {
+        let governor = MemoryLedger::new(LeaseLedger::new(0, budget, 0));
         let buffer = VirtualBuffer::with_capacity(
             capacity,
             Arc::new(governor.clone()),
@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn backing_accounting_accepts_the_same_authority_without_double_charge() {
-        let governor = LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::device(2),
             8192,
             0,
@@ -430,13 +430,13 @@ mod tests {
 
     #[test]
     fn backing_accounting_rejects_a_different_authority_before_reservation() {
-        let backing_governor = LedgerGovernor::new(LeaseLedger::new_for_device(
+        let backing_governor = MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::device(2),
             8192,
             0,
             0,
         ));
-        let buffer_governor = LedgerGovernor::new(LeaseLedger::new_for_device(
+        let buffer_governor = MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::device(2),
             8192,
             0,

@@ -210,7 +210,7 @@ mod tests {
     use super::*;
     use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
     use nxrt_session::HostTensorAllocator;
 
     fn context() -> anyhow::Result<(
@@ -218,8 +218,8 @@ mod tests {
         HostTensorAllocator,
         ProcessorAllocationScope,
     )> {
-        let manager = ProcessMemoryManager::new()?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new()?;
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             8192,

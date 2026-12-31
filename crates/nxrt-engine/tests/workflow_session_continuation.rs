@@ -1415,7 +1415,7 @@ fn native_component_close_allocation_failure_keeps_the_session_handle_and_contin
     let package = native_random_component_package()?;
     let expected = native_component_stream_reference(package.path())?;
     let policy = host_authority::shared_host_policy()?;
-    let mut engine = Engine::from_dir_with_memory_authority_provider(
+    let mut engine = Engine::from_dir_with_resources(
         package.path(),
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
@@ -1426,9 +1426,9 @@ fn native_component_close_allocation_failure_keeps_the_session_handle_and_contin
     )?;
     assert!(
         engine
-            .governor()
-            .process_memory_manager()
-            .is_same_instance(&policy.process_memory_manager())
+            .resources()
+            .allocation_registry()
+            .is_same_instance(&policy.allocation_registry())
     );
     let owner = engine.create_session()?;
     assert_eq!(
@@ -1438,7 +1438,7 @@ fn native_component_close_allocation_failure_keeps_the_session_handle_and_contin
         &[expected[0]]
     );
     let before = engine.session_token_count(owner)?;
-    let manager = engine.governor().process_memory_manager();
+    let manager = engine.resources().allocation_registry();
     let old_limit = manager.process_limit(Tier::Host);
     let before_bytes = manager.process_used(Tier::Host);
     manager.set_process_limit(Tier::Host, before_bytes)?;
@@ -1727,7 +1727,7 @@ fn local_checkpoint_retries_after_failed_admission_without_mixing_turns() -> any
     let advanced = workflow_file(&source, owner)?;
     let revision = source.observe_session_revision(owner)?;
     let version = source.session_version(owner)?;
-    let manager = source.governor().process_memory_manager();
+    let manager = source.resources().allocation_registry();
     let baseline = manager.process_used(Tier::Host);
     let limit = manager.process_limit(Tier::Host);
     manager.set_process_limit(Tier::Host, baseline)?;
@@ -1999,7 +1999,7 @@ fn workflow_file_corrupt_inventory_checksum_eof_and_quota_refuse_without_mutatio
         overflow,
         original[..original.len() - 1].to_vec(),
     ] {
-        let manager = engine.governor().process_memory_manager();
+        let manager = engine.resources().allocation_registry();
         let before = manager.process_used(Tier::Host);
         let error = engine
             .restore_workflow_session_state(owner, &mut &invalid[..], Default::default())
@@ -2016,7 +2016,7 @@ fn workflow_file_corrupt_inventory_checksum_eof_and_quota_refuse_without_mutatio
             "invalid file leaves every committed participant unchanged"
         );
     }
-    let manager = engine.governor().process_memory_manager();
+    let manager = engine.resources().allocation_registry();
     let old = manager.process_limit(Tier::Host);
     let before = manager.process_used(Tier::Host);
     manager.set_process_limit(Tier::Host, before)?;
@@ -2235,8 +2235,8 @@ fn workflow_file_explicit_limits_and_io_errors_refund_without_publication() -> a
         },
     ] {
         let used = engine
-            .governor()
-            .process_memory_manager()
+            .resources()
+            .allocation_registry()
             .process_used(Tier::Host);
         let mut input = std::io::Cursor::new(&saved);
         assert!(
@@ -2250,8 +2250,8 @@ fn workflow_file_explicit_limits_and_io_errors_refund_without_publication() -> a
         );
         assert_eq!(
             engine
-                .governor()
-                .process_memory_manager()
+                .resources()
+                .allocation_registry()
                 .process_used(Tier::Host),
             used
         );
@@ -2274,8 +2274,8 @@ fn workflow_file_explicit_limits_and_io_errors_refund_without_publication() -> a
         }
     }
     let used = engine
-        .governor()
-        .process_memory_manager()
+        .resources()
+        .allocation_registry()
         .process_used(Tier::Host);
     let mut input = FailingReader {
         data: &saved,
@@ -2287,8 +2287,8 @@ fn workflow_file_explicit_limits_and_io_errors_refund_without_publication() -> a
     assert!(format!("{error:#}").contains("injected reader failure"));
     assert_eq!(
         engine
-            .governor()
-            .process_memory_manager()
+            .resources()
+            .allocation_registry()
             .process_used(Tier::Host),
         used
     );
@@ -2308,8 +2308,8 @@ fn workflow_file_explicit_limits_and_io_errors_refund_without_publication() -> a
     assert!(format!("{error:#}").contains("discard partial output"));
     assert_eq!(
         engine
-            .governor()
-            .process_memory_manager()
+            .resources()
+            .allocation_registry()
             .process_used(Tier::Host),
         used
     );
@@ -2422,7 +2422,7 @@ fn workflow_import_fork_metadata_is_funded_and_survives_source_close_and_worker_
     let imported = destination.create_session()?;
     destination.restore_workflow_session_state(imported, &mut &saved[..], Default::default())?;
     drop(source);
-    let manager = destination.governor().process_memory_manager();
+    let manager = destination.resources().allocation_registry();
     let position = nxrt_engine::SessionPosition::new(destination.session_token_count(imported)?);
     let baseline = manager.process_used(Tier::Host);
     for _ in 0..3 {
@@ -2545,7 +2545,7 @@ fn pinned_fork_workflow_restores_one_cut_after_close_and_admission_failure() -> 
     engine.close_session(source)?;
     engine.close_session(child)?;
     engine.take_committed_workflow_publications();
-    let manager = engine.governor().process_memory_manager();
+    let manager = engine.resources().allocation_registry();
     let baseline = manager.process_used(Tier::Host);
     let limit = manager.process_limit(Tier::Host);
     manager.set_process_limit(Tier::Host, baseline)?;
@@ -2592,7 +2592,7 @@ fn session_path_workflow_retries_failed_staging_without_publishing() -> anyhow::
     engine.close_session(leaf)?;
     engine.take_committed_workflow_publications();
 
-    let manager = engine.governor().process_memory_manager();
+    let manager = engine.resources().allocation_registry();
     let baseline = manager.process_used(Tier::Host);
     let limit = manager.process_limit(Tier::Host);
     manager.set_process_limit(Tier::Host, baseline)?;
@@ -2648,7 +2648,7 @@ fn versioned_pin_workflow_retries_nested_selection_from_a_closed_child() -> anyh
     assert!(pin.promote_at_version(&mut engine, &base).is_err());
     assert!(pin.restore_at_version(&mut engine, &middle).is_err());
     engine.take_committed_workflow_publications();
-    let manager = engine.governor().process_memory_manager();
+    let manager = engine.resources().allocation_registry();
     let baseline = manager.process_used(Tier::Host);
     let limit = manager.process_limit(Tier::Host);
     manager.set_process_limit(Tier::Host, baseline)?;
@@ -2788,7 +2788,7 @@ fn workflow_selection_refunds_failed_kernel_capture_and_resumes_the_chosen_strea
     engine.close_session(imported)?;
     let parent_revision = engine.observe_session_revision(parent)?;
     let child_revision = engine.observe_session_revision(child)?;
-    let manager = engine.governor().process_memory_manager();
+    let manager = engine.resources().allocation_registry();
     let baseline = manager.process_used(Tier::Host);
     let limit = manager.process_limit(Tier::Host);
     manager.set_process_limit(Tier::Host, baseline)?;

@@ -440,11 +440,11 @@ reason.
   `ByteBudget` is already `Arc<Mutex<BudgetState>>` and documents itself as *"A
   shared, dynamic, cross-session KV byte budget"* whose clones "account against a
   single running total"
-  (`crates/nxrt-scheduler/src/byte_budget.rs:122-133`), `HostGovernor`
+  (`crates/nxrt-scheduler/src/byte_budget.rs:122-133`), `HostLedger`
   keeps its ledger behind `Mutex<Ledger>`
-  (`crates/nxrt-scheduler/src/pressure.rs:416-431`), and
-  `HostGovernorAccounting` bridges to it through `Mutex<Outstanding>`
-  (`crates/nxrt-scheduler/src/host_lease.rs:50-60`).
+  (`crates/nxrt-memory-governor/src/pressure.rs:416-431`), and
+  `HostLedgerAccounting` bridges to it through `Mutex<Outstanding>`
+  (`crates/nxrt-memory-governor/src/pressure/account.rs:50-60`).
 - **KV is one table per worker.** `PagedKvCache` owns a `PageTable` whose
   sequence ids are unique within that instance
   (`crates/nxrt-kv/src/paged_cache.rs:57-62`). `SessionPlacement` supplies
@@ -1532,7 +1532,7 @@ are per-worker.**
   session can blow the global ceiling" (`byte_budget.rs:122-133`). Each worker
   holds a clone. This is the one place a shared lock is correct, because the
   invariant being protected genuinely is global.
-- `HostGovernor`'s `Mutex<Ledger>` and `HostGovernorAccounting`'s
+- `HostLedger`'s `Mutex<Ledger>` and `HostLedgerAccounting`'s
   `Mutex<Outstanding>` are likewise already shared and already correct
   (`pressure.rs:416-431`, `host_lease.rs:50-60`).
 - `AdmissionCeiling::ceiling_bytes` is documented as "called on the admission
@@ -1549,7 +1549,7 @@ by `close_session`, by shard-local eviction, or by worker failure. The pairing o
 leaking the global budget: a failing worker's reservations are released by
 dropping its ledger holder registration, on its own thread, in step 3 of §7.
 
-The one honest caveat: `HostGovernorAccounting` releases whole allocations as a
+The one honest caveat: `HostLedgerAccounting` releases whole allocations as a
 byte credit accumulates, so a partial `shrink` returns nothing immediately
 (`host_lease.rs:26-37`). Under `W` workers that credit is per-adapter, so the
 worst-case unreturned residue scales with `W`. It is bounded by construction —
@@ -1819,7 +1819,7 @@ model checker over a simulated scheduler would not exercise the thread-affinity
 constraints that are the whole point. The house pattern is real threads with
 barriers — for example `crates/mlas-sys/tests/concurrent_dispatch.rs:57-105`
 (`std::thread::scope`, asserts no dispatch returns with unwritten slots),
-`crates/nxrt-scheduler/tests/pressure_conformance.rs:1011-1023` (spawns a
+`crates/nxrt-memory-governor/src/pressure/conformance.rs:1011-1023` (spawns a
 reclaim thread, asserts the waiter wakes), and
 `crates/nxrt-comm/tests/collective_ordering_conformance.rs:418-445`
 (per-rank threads, asserts the concurrent trace replays). These tests follow it.

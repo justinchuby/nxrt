@@ -37,7 +37,7 @@ use cudarc::driver::CudaContext;
 use cudarc::driver::sys as cu;
 use nxrt_cuda_memory::vmm_allocator::{CUDA_PHYSICAL_HANDLE_POOL_BYTES_ENV, CudaVmmAllocator};
 use nxrt_memory_api::{DeviceAllocator, DeviceKey, MemoryRole, VirtualBacking};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
 const HOLDER: HolderId = HolderId::new(716);
 const GRANULE: usize = 2 << 20;
@@ -167,7 +167,7 @@ fn captured_read_from_stable_va_tracks_repaged_physical_granules() {
         ),
     };
     context.bind_to_thread().expect("bind CUDA context");
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator = CudaVmmAllocator::new(
         context,
         DeviceKey::device(0),

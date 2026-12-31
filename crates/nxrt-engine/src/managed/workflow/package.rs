@@ -87,7 +87,7 @@ impl ManagedLoadOptions {
     pub fn for_host(
         config: &crate::EngineConfig,
         capacity: NonZeroUsize,
-    ) -> Result<(Self, crate::EngineResourceGovernor)> {
+    ) -> Result<(Self, crate::EngineResources)> {
         let governor = Self::host_governor(config, None)?;
         Ok((Self::native_owner(config, &governor, capacity)?, governor))
     }
@@ -119,10 +119,11 @@ impl ManagedLoadOptions {
     /// allocations and processor work share its memory authority.
     fn host_governor(
         config: &crate::EngineConfig,
-        provider: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
-    ) -> Result<crate::EngineResourceGovernor> {
+        provider: Option<Arc<crate::ResourceManager>>,
+    ) -> Result<crate::EngineResources> {
         use crate::DeviceCompatibilityDomain;
         Self::validate_host_config(config)?;
+        let provider = crate::resources::resolve(config, provider)?;
         let domain = DeviceCompatibilityDomain::Host;
         crate::engine::validate_shared_authority_limit(
             provider.as_ref(),
@@ -148,7 +149,7 @@ impl ManagedLoadOptions {
 
     fn native_owner(
         config: &crate::EngineConfig,
-        governor: &crate::EngineResourceGovernor,
+        governor: &crate::EngineResources,
         capacity: NonZeroUsize,
     ) -> Result<Self> {
         let cpu = Arc::new(
@@ -159,7 +160,7 @@ impl ManagedLoadOptions {
         let allocator = HostTensorAllocator::new(cpu.clone())?;
         let scope = crate::ProcessorAllocationScope::host(
             Arc::new(governor.memory().clone()),
-            &governor.process_memory_manager(),
+            &governor.allocation_registry(),
             allocator.clone(),
         )?;
         Ok(Self {
@@ -186,7 +187,7 @@ pub struct ManagedEngineBindings<'a> {
     /// External owners retain their grants. Unbound slots use `EngineConfig::managed_kv`.
     pub kv_owners: BTreeMap<&'a str, nxrt_session::state::KvOwner>,
     capacity: NonZeroUsize,
-    memory: crate::memory_authority::EngineMemoryGovernor,
+    memory: crate::memory_authority::DomainBindings,
 }
 
 impl<'a> ManagedEngineBindings<'a> {
@@ -202,7 +203,7 @@ impl<'a> ManagedEngineBindings<'a> {
         );
     }
 
-    fn new(capacity: NonZeroUsize, governor: &crate::EngineResourceGovernor) -> Self {
+    fn new(capacity: NonZeroUsize, governor: &crate::EngineResources) -> Self {
         Self {
             weights: None,
             prepared: BTreeMap::new(),
@@ -288,7 +289,7 @@ pub struct ManagedWorkerFactory {
     bindings: OwnerBindings,
     prepared: BTreeMap<String, Arc<PreparedCandidates>>,
     peer_domain: Arc<()>,
-    governor: Arc<crate::EngineResourceGovernor>,
+    governor: Arc<crate::EngineResources>,
     config: crate::EngineConfig,
     capacity: NonZeroUsize,
 }
@@ -299,7 +300,7 @@ impl PreparedWorkflowPackage {
     pub fn into_worker_factory(
         self,
         capacity: NonZeroUsize,
-        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        authority: Option<Arc<crate::ResourceManager>>,
     ) -> Result<ManagedWorkerFactory> {
         self.into_worker_factory_with(capacity, authority, |_| Ok(()))
     }
@@ -310,7 +311,7 @@ impl PreparedWorkflowPackage {
     pub fn into_worker_factory_with<'a>(
         mut self,
         capacity: NonZeroUsize,
-        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        authority: Option<Arc<crate::ResourceManager>>,
         configure: impl FnOnce(&mut ManagedEngineBindings<'a>) -> Result<()>,
     ) -> Result<ManagedWorkerFactory> {
         let (declaration, files) = ManagedWorkflow::prepare_package(
@@ -665,7 +666,7 @@ impl PreparedWorkflowPackage {
     pub fn into_engine(
         self,
         capacity: NonZeroUsize,
-        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        authority: Option<Arc<crate::ResourceManager>>,
     ) -> Result<crate::Engine> {
         self.into_engine_with(capacity, authority, |_| Ok(()))
     }
@@ -675,7 +676,7 @@ impl PreparedWorkflowPackage {
     pub fn into_engine_with<'a>(
         self,
         capacity: NonZeroUsize,
-        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        authority: Option<Arc<crate::ResourceManager>>,
         configure: impl FnOnce(&mut ManagedEngineBindings<'a>) -> Result<()>,
     ) -> Result<crate::Engine> {
         self.bind_engine(capacity, authority, configure, Delivery::Direct)
@@ -684,7 +685,7 @@ impl PreparedWorkflowPackage {
     fn bind_engine<'a>(
         self,
         capacity: NonZeroUsize,
-        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        authority: Option<Arc<crate::ResourceManager>>,
         configure: impl FnOnce(&mut ManagedEngineBindings<'a>) -> Result<()>,
         delivery: Delivery,
     ) -> Result<crate::Engine> {
@@ -725,7 +726,7 @@ impl ManagedWorkflow {
     fn into_generation_engine(
         self,
         config: &crate::EngineConfig,
-        governor: Arc<crate::EngineResourceGovernor>,
+        governor: Arc<crate::EngineResources>,
         peer_domain: Arc<()>,
     ) -> Result<crate::Engine> {
         // KV storage enforces its own capacity for every graph invocation.
@@ -762,7 +763,7 @@ impl crate::Engine {
         entrypoint: Option<&str>,
         config: &crate::EngineConfig,
         capacity: NonZeroUsize,
-        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        authority: Option<Arc<crate::ResourceManager>>,
     ) -> Result<Self> {
         let (assets, source) =
             PipelineAssets::load_entrypoint(root, entrypoint, &config.onnx_load_limits)

@@ -481,9 +481,9 @@ fn string_defaults_restore_and_string_control_flow_preserves_explicit_refusal() 
 fn default_override_allocation_refusal_recovers_and_retained_outputs_own_their_capacity() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
-    let manager = ProcessMemoryManager::new().unwrap();
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
+    let manager = AllocationRegistry::new().unwrap();
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         4096,

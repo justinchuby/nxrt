@@ -3379,14 +3379,14 @@ mod tests {
     fn check_replace_workspace(pattern: &str) -> anyhow::Result<()> {
         use nxrt_memory_api::{DeviceKey, Tier};
         use nxrt_memory_governor::{
-            LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits,
-            ProcessMemoryManager,
+            AllocationRegistry, LeaseLedger, MemoryAuthority as _, MemoryLedger,
+            ProcessMemoryLimits,
         };
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 32 * 1024 * 1024,
             ..ProcessMemoryLimits::UNLIMITED
         })?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             128 * 1024 * 1024,

@@ -4,7 +4,7 @@ use super::*;
 use nxrt_ep_api::{CapacityRange, WorkspaceAllocation};
 use nxrt_memory_api::DeviceKey;
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger,
 };
 
 struct OptionalEp {
@@ -33,9 +33,7 @@ impl Kernel for OptionalKernel {
         _: &[TensorMetadata],
         _: &[OutputMetadata],
     ) -> nxrt_ep_api::Result<nxrt_ep_api::WorkspacePreparation> {
-        Ok(nxrt_ep_api::WorkspacePreparation::Ready(
-            self.requirement(),
-        ))
+        Ok(nxrt_ep_api::WorkspacePreparation::Ready(self.requirement()))
     }
     fn workspace_requirement_for_execution(
         &self,
@@ -145,12 +143,7 @@ impl ExecutionProvider for OptionalEp {
     fn deallocate_workspace(&self, b: WorkspaceAllocation) -> nxrt_ep_api::Result<()> {
         self.cpu.deallocate_workspace(b)
     }
-    fn copy(
-        &self,
-        a: &DeviceBuffer,
-        b: &mut DeviceBuffer,
-        n: usize,
-    ) -> nxrt_ep_api::Result<()> {
+    fn copy(&self, a: &DeviceBuffer, b: &mut DeviceBuffer, n: usize) -> nxrt_ep_api::Result<()> {
         self.cpu.copy(a, b, n)
     }
     fn copy_async(
@@ -170,19 +163,18 @@ fn resources(
 ) -> (
     nxrt_ep_cpu::CpuMemoryResources,
     Arc<WorkspaceCountingAuthority>,
-    ProcessMemoryManager,
+    AllocationRegistry,
     HostWorkspacePool,
 ) {
     let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, budget, 0)),
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, budget, 0)),
         claims: AtomicUsize::new(0),
         returns: AtomicUsize::new(0),
     })));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
-        nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
-            .unwrap(),
+        nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
         Default::default(),
     )
     .unwrap()

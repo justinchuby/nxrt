@@ -2399,7 +2399,7 @@ fn run_gpu_capture_replay(
         .unwrap()
         .managed_settlement_wait()
         .unwrap();
-    let manager = ep.process_memory_manager();
+    let manager = ep.allocation_registry();
     let charged = || {
         manager
             .snapshot()

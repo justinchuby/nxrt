@@ -1,7 +1,7 @@
 //! Q2 for #777 — does the **real** production allocator and ledger charge a
 //! shared prefix granule **once**, keep it alive until the **last** sharer
 //! leaves, and cost the Nth sharer only its **private** bytes? Tested against
-//! `CudaVmmAllocator` and `LedgerGovernor` — no mock — because this is the most
+//! `CudaVmmAllocator` and `MemoryLedger` — no mock — because this is the most
 //! extreme sharing case in the system and the 0->1 / 1->0 granule-ref
 //! attribution (#740/#745) has never been exercised this way.
 //!
@@ -16,7 +16,7 @@
 //! granule, that granule is created once (ref 0->1), its refcount rises with
 //! each additional sharer, and it is released only when the last sharer drops it
 //! (ref 1->0). This test drives that attribution to the limit and reads the
-//! charge off the **real** `LedgerGovernor`, on the physical (owned) axis.
+//! charge off the **real** `MemoryLedger`, on the physical (owned) axis.
 //!
 //! The production analogue of "N sequences sharing one prefix granule" that the
 //! current allocator can express is N sub-granule allocations packed into one
@@ -29,7 +29,7 @@
 use cudarc::driver::CudaContext;
 use nxrt_cuda_memory::vmm_allocator::{CUDA_PHYSICAL_HANDLE_POOL_BYTES_ENV, CudaVmmAllocator};
 use nxrt_memory_api::{DeviceAllocator, DeviceKey, MemoryRole, Tier};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
 const HOLDER: HolderId = HolderId::new(777);
 
@@ -80,7 +80,7 @@ fn shared_prefix_granule_charged_once_alive_until_last_and_nth_sharer_is_free() 
     let device = 0;
     let granule = granularity(device);
 
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator = CudaVmmAllocator::new(
         context,
         DeviceKey::device(0),

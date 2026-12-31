@@ -1620,7 +1620,7 @@ mod factory_release_tests {
         };
         use nxrt_ir::DeviceType;
         use nxrt_memory_api::{DeviceKey, Tier};
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let dir = root
             .join("target")
@@ -1658,7 +1658,7 @@ mod factory_release_tests {
             };
             assert!(error(&legacy).contains("CreateEpFactories returned no factories"));
             let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 11, 0, 0);
-            let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
+            let governor = Arc::new(MemoryLedger::new(ledger.clone()));
             let weak = Arc::downgrade(&governor);
             assert!(super::super::GovernedDeviceMemory::new(8, governor.clone()).is_err());
             let memory = super::super::GovernedDeviceMemory::new(7, governor).unwrap();

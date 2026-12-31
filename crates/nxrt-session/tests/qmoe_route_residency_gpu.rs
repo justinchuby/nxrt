@@ -19,7 +19,7 @@ use nxrt_ep_cuda::coarse_residency::{COARSE_RESIDENCY_ENABLE_ENV, RollbackSafePo
 use nxrt_ep_cuda::weight_paging::DeviceOffloadPolicy;
 use nxrt_ir::DataType;
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{LeaseLedger, MemoryAuthority, MemoryLedger};
 use nxrt_session::{DeviceGraphCaptureResult, DeviceIoBinding, InferenceSession};
 
 const EXPERTS: usize = 4;
@@ -271,8 +271,8 @@ fn provider_or_skip(device: u32) -> Option<(Arc<CudaExecutionProvider>, Arc<Leas
         return None;
     }
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(device), 1 << 30, 1 << 30, 0);
-    let governor: Arc<dyn MemoryGovernor + Send + Sync> =
-        Arc::new(LedgerGovernor::new(Arc::clone(&ledger)));
+    let governor: Arc<dyn MemoryAuthority + Send + Sync> =
+        Arc::new(MemoryLedger::new(Arc::clone(&ledger)));
     let policy = DeviceOffloadPolicy {
         enabled: true,
         device_budget_bytes: Some(256 << 20),

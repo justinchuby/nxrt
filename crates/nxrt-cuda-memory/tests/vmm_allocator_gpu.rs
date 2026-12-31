@@ -23,7 +23,7 @@ use nxrt_cuda_memory::vmm_allocator::CudaVmmAllocator;
 use nxrt_memory_api::{
     AllocationCommitRange, DeviceAllocator, DeviceKey, MemoryRole, Tier, VirtualBacking,
 };
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
 const HOLDER: HolderId = HolderId::new(21);
 
@@ -51,14 +51,14 @@ fn driver_granularity(device_ordinal: i32) -> usize {
 
 /// An allocator over `capacity` bytes of address space, and the ledger behind
 /// it, or `None` on a machine with no driver.
-fn allocator(capacity: usize, device_bytes: u64) -> (CudaVmmAllocator, LedgerGovernor) {
+fn allocator(capacity: usize, device_bytes: u64) -> (CudaVmmAllocator, MemoryLedger) {
     let context = match CudaContext::new(0) {
         Ok(context) => context,
         Err(error) => panic!(
             "VMM allocator test requires a CUDA driver; CPU-only runs must leave this test ignored: {error}"
         ),
     };
-    let governor = LedgerGovernor::new(LeaseLedger::new(device_bytes, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(device_bytes, 0, 0));
     let allocator = CudaVmmAllocator::new(
         context,
         DeviceKey::device(0),
@@ -783,7 +783,7 @@ fn adoption_records_committed_bytes_even_when_the_tier_is_over_limit() {
             "VMM allocator test requires a CUDA driver; CPU-only runs must leave this test ignored: {error}"
         ),
     };
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 20, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 20, 0, 0));
     let existing = governor
         .reserve(
             Tier::Device,

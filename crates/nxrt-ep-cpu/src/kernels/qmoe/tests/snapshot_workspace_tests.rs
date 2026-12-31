@@ -285,7 +285,7 @@ fn staged_result_allows_exact_and_shifted_aliases_of_every_source() {
 fn all_snapshots_share_one_reused_owner_and_warm_loans_call_no_issuer() {
     in_single_pool(|| {
         use crate::kernels::testutil::RecordingGovernor;
-        use nxrt_memory_governor::{HostWorkspacePool, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool};
         let (kernel, originals) = fixture();
         let mut inputs = originals.each_ref().map(|input| copy(input, true));
         let actual = views(&inputs, |_| true);
@@ -295,7 +295,7 @@ fn all_snapshots_share_one_reused_owner_and_warm_loans_call_no_issuer() {
             .unwrap();
         let req = refine(&kernel, &actual, &mut output, Some(cached));
         let books = RecordingGovernor::new_host(req.capacity.minimum());
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
         let cpu = CpuExecutionProvider::with_resources(
             crate::CpuMemoryResources::default()

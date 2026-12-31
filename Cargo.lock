@@ -3116,6 +3116,8 @@ version = "0.1.0-dev.9"
 dependencies = [
  "criterion 0.8.2",
  "nxrt-memory-api",
+ "nxrt-protocol-trace",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 
@@ -3439,9 +3441,6 @@ version = "0.1.0-dev.9"
 dependencies = [
  "nxrt-kv",
  "nxrt-memory-api",
- "nxrt-memory-governor",
- "nxrt-protocol-trace",
- "serde_json",
  "thiserror 2.0.24",
  "tracing",
 ]
@@ -3516,6 +3515,7 @@ dependencies = [
  "nxrt-ort",
  "nxrt-preprocess",
  "nxrt-scheduler",
+ "nxrt-session",
  "nxrt-tracer",
  "onnx-model-package",
  "prost",

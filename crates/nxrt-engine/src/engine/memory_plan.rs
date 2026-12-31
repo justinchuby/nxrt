@@ -33,7 +33,7 @@
 //! constants with hand-picked numbers in two different files.
 
 use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
-use nxrt_memory_governor::{HolderId, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, MemoryAuthority};
 
 /// Declares the holder registry from one list, so the enum, [`Holder::ALL`] and
 /// [`Holder::id`] cannot disagree.
@@ -272,7 +272,7 @@ impl Holder {
 /// holder.
 #[derive(Debug)]
 pub(crate) struct ModelMemoryPlan {
-    governor: crate::memory_authority::EngineMemoryGovernor,
+    governor: crate::memory_authority::DomainBindings,
     entries: Vec<PlanEntry>,
     /// Device KV pool grants taken through [`ModelMemoryPlan::kv_pool`].
     ///
@@ -292,7 +292,7 @@ struct PlanEntry {
 
 #[cfg(feature = "native-cuda")]
 pub(crate) struct CudaOwnerLeases {
-    governor: crate::memory_authority::EngineMemoryGovernor,
+    governor: crate::memory_authority::DomainBindings,
     entries: Vec<PlanEntry>,
     kv_pool_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
@@ -382,7 +382,7 @@ impl ModelMemoryPlan {
     }
 
     /// A plan that leases from `governor`.
-    pub(crate) fn new(governor: crate::memory_authority::EngineMemoryGovernor) -> Self {
+    pub(crate) fn new(governor: crate::memory_authority::DomainBindings) -> Self {
         Self {
             governor,
             entries: Vec::new(),
@@ -425,7 +425,7 @@ impl ModelMemoryPlan {
     }
 
     fn adopt_native_provider_pool(
-        governor: &crate::memory_authority::EngineMemoryGovernor,
+        governor: &crate::memory_authority::DomainBindings,
         session: &crate::native_decode::NativeDecodeSession,
         holder: Holder,
     ) -> anyhow::Result<u64> {
@@ -523,7 +523,7 @@ impl ModelMemoryPlan {
     ///
     /// Deliberately not the tier total: the KV pool's lease lives inside
     /// `PagedKvCache` and the weight-residency pool's inside the execution
-    /// provider, so this misses both. `EngineResourceGovernor::leased_bytes_on`
+    /// provider, so this misses both. `EngineResources::leased_bytes_on`
     /// reads the ledger, which sees everything.
     ///
     /// Kept because the difference between the two is the property worth
@@ -587,8 +587,8 @@ impl ModelMemoryPlan {
 mod tests {
     use super::*;
 
-    fn governor(device_bytes: u64) -> crate::memory_authority::EngineMemoryGovernor {
-        crate::memory_authority::EngineMemoryGovernor::new(
+    fn governor(device_bytes: u64) -> crate::memory_authority::DomainBindings {
+        crate::memory_authority::DomainBindings::new(
             crate::DeviceMemoryAuthority::new(
                 crate::DeviceCompatibilityDomain::Cuda(0),
                 device_bytes,

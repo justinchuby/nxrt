@@ -119,7 +119,7 @@ pub struct EpHardwareProfile {
     /// Maximum supported elements in a single tensor, if bounded by hardware.
     pub max_tensor_elements: Option<u64>,
     /// Static hardware memory capacity ceiling (bytes), if known. Intersected
-    /// with live [`MemoryGovernor`] availability and caller budgets via `min`.
+    /// with live [`MemoryAuthority`] availability and caller budgets via `min`.
     pub memory_capacity_bytes: Option<u64>,
     /// Fixed per-partition dispatch / submission overhead when crossing into
     /// this EP (distinct from per-kernel `device_profile.launch_overhead`).

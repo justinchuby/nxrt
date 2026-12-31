@@ -2,9 +2,9 @@ use crate::{EvictionPolicy, ModelSpec};
 use nxrt_engine::EngineConfig;
 #[cfg(test)]
 use nxrt_engine::FimConfig;
-pub use nxrt_serving::state::{ParallelWorkerCount, parse_kv_cache_dtype};
 #[cfg(test)]
-pub use nxrt_serving::state::{ServerMemoryAuthorities, build_handle_with_authorities};
+pub use nxrt_serving::state::build_handle_with_authorities;
+pub use nxrt_serving::state::{ParallelWorkerCount, parse_kv_cache_dtype};
 use nxrt_serving::{Runtime, RuntimeConfig};
 use std::{path::Path, sync::Arc};
 #[derive(Clone)]

@@ -99,7 +99,7 @@ fn srt_timestamp(seconds: f32) -> String {
 enum SpeechExecution {
     Paired {
         model: Box<SpeechModel>,
-        governor: Box<nxrt_engine::EngineResourceGovernor>,
+        governor: Box<nxrt_engine::EngineResources>,
         mode: Option<String>,
         timing: bool,
     },

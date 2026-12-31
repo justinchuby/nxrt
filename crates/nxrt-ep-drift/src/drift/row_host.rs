@@ -456,7 +456,7 @@ pub(crate) mod test_storage {
     use nxrt_ep_api::EpError;
     use nxrt_memory_api::{DeviceKey, HostAllocator, MemoryRole, Tier};
     use nxrt_memory_governor::{
-        AllocationPublication, AllocationRequest, MemoryGovernor, ProcessMemoryManager,
+        AllocationPublication, AllocationRegistry, AllocationRequest, MemoryAuthority,
         RegisteredMemoryContext, RegisteredMemoryHolder, RegisteredMemoryMechanism,
         ScopedMemoryBinding,
     };
@@ -464,7 +464,7 @@ pub(crate) mod test_storage {
     /// Actual Host allocation receipts and exact model domain, without a CPU
     /// executor in the portable leaf's storage path.
     pub(crate) struct GovernedHost {
-        manager: ProcessMemoryManager,
+        manager: AllocationRegistry,
         context: RegisteredMemoryContext,
         mechanism: RegisteredMemoryMechanism,
         holder: RegisteredMemoryHolder,
@@ -474,8 +474,8 @@ pub(crate) mod test_storage {
 
     impl GovernedHost {
         pub(crate) fn new(
-            manager: &ProcessMemoryManager,
-            books: Arc<dyn MemoryGovernor + Send + Sync>,
+            manager: &AllocationRegistry,
+            books: Arc<dyn MemoryAuthority + Send + Sync>,
         ) -> anyhow::Result<Self> {
             let authority = manager.register_authority(
                 DeviceKey::HOST,

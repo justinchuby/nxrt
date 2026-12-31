@@ -3,7 +3,7 @@ use nxrt_ep_api::{EpConfig, EpError, Fence, Kernel, KernelMatch, StableInputBack
 use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_ir::{DeviceType, Node, Shape};
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 use std::sync::atomic::AtomicUsize;
 
 #[derive(Default)]
@@ -145,8 +145,8 @@ impl ExecutionProvider for ObservedCpu {
 struct Fixture {
     binding: DeviceIoBinding,
     memory: CpuBufferMemory,
-    manager: ProcessMemoryManager,
-    books: Arc<LedgerGovernor>,
+    manager: AllocationRegistry,
+    books: Arc<MemoryLedger>,
     observed: Arc<Observations>,
 }
 fn spec() -> DeviceBindingSpec {
@@ -165,8 +165,8 @@ fn spec() -> DeviceBindingSpec {
     }
 }
 fn fixture() -> Fixture {
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         512,

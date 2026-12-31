@@ -4,56 +4,23 @@
 //! host RAM and disk budgets, and every component that holds bytes leases them
 //! from it.
 //!
-//! ## Why this crate exists, and why it is this small
+//! ## Layering
 //!
-//! Before this contract there were three unrelated memory systems: a governor
-//! that tracked budgets but allocated nothing, a paged KV cache that owned real
-//! host buffers and never asked anyone, and per-backend decode state that owned
-//! the live KV. Nothing could schedule across them, because nothing could see
-//! all of them.
+//! The KV store, EPs and engine consume [`MemoryAuthority`] without a
+//! scheduling or serving dependency. Graph activation planning belongs to
+//! `nxrt-memory`. The scheduler chooses work. This crate authorizes leases,
+//! transactions and actual capacity returns.
 //!
-//! The contract lives in its own dependency-light crate for two reasons:
+//! [`MemoryLedger`] supplies the default grant contract. Clones keep the
+//! same [`LeaseLedger`]. An explicit [`BackingPool`] limits multiple ledgers
+//! that compete for physical storage while keeping device identities distinct.
+//! Use [`MemoryLedger::try_acquire`] on immediate paths. Wait on a
+//! [`MemoryRequest`] from a separate worker when policy allows deferral.
 //!
-//! * **Layering.** The KV store (`nxrt-kv`) must lease, and so must the
-//!   weight-offload cache in `nxrt-ep-cpu`. The scheduler implements the
-//!   governor and already depends on the KV store, so the contract cannot live
-//!   there without a cycle. It has to sit below everything that leases.
-//! * **Substitutability.** A third party supplying their own allocator should
-//!   implement against a crate they can read in one sitting, not against the
-//!   whole engine.
-//!
-//! Not to be confused with `nxrt-memory`, which plans *activation*
-//! buffer reuse within a single graph. That crate is a future lease holder
-//! ([`MemoryRole::Activation`]); this one decides whether it may hold anything.
-//!
-//! ## Where this sits
-//!
-//! This crate implements a slice of the memory architecture's Layer 3: the
-//! vocabulary a lease is expressed in, and a
-//! self-contained ledger for callers that have no governor.
-//!
-//! It exists as a separate crate for a layering reason that survives that
-//! design: `nxrt-kv` must lease, and `nxrt-scheduler` — where the
-//! canonical `HostGovernor` lives — already depends on `nxrt-kv`. The KV
-//! store therefore cannot lease from `HostGovernor` without a dependency cycle,
-//! so the vocabulary has to sit below both. It is also what a third party would
-//! implement against, which is why it depends only on the primitive
-//! `nxrt-memory-api` crate.
-//!
-//! Two divergences from the canonical design, stated rather than hidden:
-//!
-//! * **[`LeaseLedger`] holds all three tiers in one object.** The canonical
-//!   design separates a per-device governor from a per-machine one, because
-//!   device memory is exclusive while host RAM is shared by every device on the
-//!   machine. A single ledger per engine reproduces the problem that split
-//!   exists to prevent, one level down. Use it for a single-device engine or for
-//!   tests; multi-device belongs to `HostGovernor`.
-//! * **[`PressureResponder`] is weaker than the protocol already implemented.**
-//!   `nxrt-scheduler`'s `pressure` module implements a ticketed,
-//!   non-blocking protocol with cancellation, configuration generations and
-//!   priority arbitration, modelled in `specs/tla/PressureProtocol.tla`. This
-//!   synchronous trait is a placeholder for callers not yet routed through it,
-//!   not an alternative to it.
+//! Owners can offer synchronous safe returns through [`PressureResponder`].
+//! Enable the optional `pressure` feature for the ticketed HostLedger
+//! protocol, including priorities, cancellation and configuration generations.
+//! Its conformance model lives in `specs/tla/PressureProtocol.tla`.
 //!
 //! ## The invariants this crate enforces
 //!
@@ -81,7 +48,7 @@
 //!
 //! ```
 //! use nxrt_memory_api::{DeviceAllocator, MemoryError, MemoryRole, Tier};
-//! use nxrt_memory_governor::{MemoryGovernor, ProcessMemoryManager};
+//! use nxrt_memory_governor::{MemoryAuthority, AllocationRegistry};
 //! ```
 //!
 //! The previous mechanism export paths have been removed:
@@ -105,8 +72,8 @@ pub use payload_cache::{HostPayloadCache, HostPayloadCachePolicy};
 pub mod workspace;
 pub use workspace::{HostWorkspacePool, TightWorkspaceRequest};
 
-mod pressure;
-pub use pressure::{PressureRegistration, PressureRegistry};
+mod reclaim;
+pub use reclaim::{PressureRegistration, PressureRegistry};
 
 pub use large_alloc_cache::{
     DEFAULT_CACHE_BUDGET_BYTES, FALLBACK_FLOOR_BYTES, HostRetentionPolicy, LargeAllocCache,
@@ -114,16 +81,15 @@ pub use large_alloc_cache::{
     default_budget_bytes,
 };
 pub use manager::{
-    AllocationChargeMode, AllocationPublication, AllocationRequest, AllocationSettlementStatus,
-    AllocationSettlementToken, AllocationSettlementWait, AllocationStepError,
-    AllocationTransactionError, AuthorityMemorySnapshot, DeviceLossListener,
+    AllocationChargeMode, AllocationPublication, AllocationRegistry, AllocationRequest,
+    AllocationSettlementStatus, AllocationSettlementToken, AllocationSettlementWait,
+    AllocationStepError, AllocationTransactionError, AuthorityMemorySnapshot, DeviceLossListener,
     ExternalCapacityReservation, ExternalCapacitySnapshot, ManagedAllocation,
     ManagedAllocationSnapshot, ManagedAllocationState, ManagedPreparedRelease, ManagedReleaseError,
     MemoryContextOperation, MemoryContextScope, ProcessAuthorityId, ProcessMemoryLimits,
-    ProcessMemoryManager, ProcessMemorySnapshot, RegisteredMemoryAuthority,
-    RegisteredMemoryContext, RegisteredMemoryHolder, RegisteredMemoryMechanism, ReleaseHealth,
-    ScopedAllocationContext, ScopedMemoryBinding, ScopedVirtualBacking, SharedPhysicalIdentity,
-    WeakProcessMemoryManager,
+    ProcessMemorySnapshot, RegisteredMemoryAuthority, RegisteredMemoryContext,
+    RegisteredMemoryHolder, RegisteredMemoryMechanism, ReleaseHealth, ScopedAllocationContext,
+    ScopedMemoryBinding, ScopedVirtualBacking, SharedPhysicalIdentity, WeakAllocationRegistry,
 };
 mod capacity;
 pub use capacity::{CapacityRange, InvalidCapacityRange};
@@ -210,12 +176,41 @@ impl std::fmt::Display for HolderId {
     }
 }
 
+/// Physical backing shared by separately authorized domains. A pool carries
+/// capacity only. It never grants access to a sibling domain's allocations.
+#[derive(Clone, Debug)]
+pub struct BackingPool(Arc<LeaseLedger>);
+impl BackingPool {
+    pub fn new(bytes: u64) -> Self {
+        Self(LeaseLedger::new_for_device(DeviceKey::HOST, 0, bytes, 0))
+    }
+    pub fn used(&self) -> u64 {
+        self.0.used(Tier::Host)
+    }
+    pub fn limit(&self) -> u64 {
+        self.0.limit(Tier::Host)
+    }
+    pub fn set_limit(&self, bytes: u64) {
+        self.0.set_limit(Tier::Host, bytes)
+    }
+    pub fn peak(&self) -> u64 {
+        self.0.peak[Tier::Host.index()].load(Ordering::Acquire)
+    }
+    pub fn returned(&self) -> u64 {
+        self.0.returned[Tier::Host.index()].load(Ordering::Acquire)
+    }
+}
+
 /// Per-tier accounting shared by a governor and every lease it has granted.
 ///
 /// Concrete rather than a trait object so that dropping a [`MemoryLease`] stays
 /// infallible and allocation-free, which is what G2 requires.
 #[derive(Debug)]
 pub struct LeaseLedger {
+    backing: Option<(Tier, BackingPool)>,
+    peak: [AtomicU64; 3],
+    returned: [AtomicU64; 3],
+    changes: [acquire::Changes; 3],
     authority_id: MemoryAuthorityId,
     limits: [AtomicU64; 3],
     used: [AtomicU64; 3],
@@ -241,9 +236,21 @@ impl LeaseLedger {
         host_bytes: u64,
         disk_bytes: u64,
     ) -> Arc<Self> {
+        Self::with_backing(device, device_bytes, host_bytes, disk_bytes, None)
+    }
+    pub fn with_backing(
+        device: DeviceKey,
+        device_bytes: u64,
+        host_bytes: u64,
+        disk_bytes: u64,
+        backing: Option<(Tier, BackingPool)>,
+    ) -> Arc<Self> {
         let authority_id = MemoryAuthorityId::new(device);
         Arc::new(Self {
             authority_id,
+            backing,
+            peak: Default::default(),
+            returned: Default::default(),
             pressure: [Tier::Device, Tier::Host, Tier::Disk]
                 .map(|tier| PressureRegistry::new(authority_id, tier)),
             limits: [
@@ -254,10 +261,30 @@ impl LeaseLedger {
             used: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             mapped_allowance_reserved: std::array::from_fn(|_| AtomicU64::new(0)),
             mapped_growth_reserved: std::array::from_fn(|_| AtomicU64::new(0)),
+            changes: std::array::from_fn(|_| Default::default()),
             claim_gates: std::array::from_fn(|_| Mutex::new(())),
         })
     }
 
+    fn pool(&self, tier: Tier) -> Option<&LeaseLedger> {
+        self.backing
+            .as_ref()
+            .and_then(|(selected, pool)| (*selected == tier).then_some(pool.0.as_ref()))
+    }
+    fn changes_for(&self, tier: Tier) -> &acquire::Changes {
+        self.pool(tier).map_or(&self.changes[tier.index()], |pool| {
+            &pool.changes[Tier::Host.index()]
+        })
+    }
+    pub fn peak(&self, tier: Tier) -> u64 {
+        self.peak[tier.index()].load(Ordering::Acquire)
+    }
+    pub fn returned(&self, tier: Tier) -> u64 {
+        self.returned[tier.index()].load(Ordering::Acquire)
+    }
+    pub fn pending_growth(&self, tier: Tier) -> u64 {
+        self.mapped_growth_reserved[tier.index()].load(Ordering::Acquire)
+    }
     /// The same pressure capability used by initial, growth and sibling claims.
     pub fn pressure_registry(&self, tier: Tier) -> PressureRegistry {
         self.pressure[tier.index()].clone()
@@ -275,10 +302,11 @@ impl LeaseLedger {
 
     /// Bytes still grantable on `tier`.
     pub fn available(&self, tier: Tier) -> u64 {
-        self.limit(tier).saturating_sub(
-            self.used(tier)
-                .saturating_add(self.mapped_growth_reserved[tier.index()].load(Ordering::Acquire)),
-        )
+        let local = self
+            .limit(tier)
+            .saturating_sub(self.used(tier).saturating_add(self.pending_growth(tier)));
+        self.pool(tier)
+            .map_or(local, |pool| local.min(pool.available(Tier::Host)))
     }
 
     /// Bytes by which current leases exceed `tier`'s ceiling.
@@ -294,10 +322,11 @@ impl LeaseLedger {
     pub fn set_limit(&self, tier: Tier, bytes: u64) {
         let _gate = self.claim_gate(tier);
         self.limits[tier.index()].store(bytes, Ordering::Release);
+        self.changes_for(tier).notify();
     }
 
     /// Pause new claims on `tier` while an authority validates and commits a
-    /// limit change. Releases remain lock-free, so reclaim can run while this
+    /// limit change. Releases remain independent of the claim gate, so reclaim can run while this
     /// guard is held.
     pub fn pause_claims(&self, tier: Tier) -> LeaseLimitGuard<'_> {
         LeaseLimitGuard {
@@ -355,8 +384,7 @@ impl LeaseLedger {
             .map(|_| ())
     }
 
-    /// One atomic admission, without reclaim. Releases may race this claim;
-    /// each CAS retry recomputes the granted size from the observed books.
+    /// Serialize growth while allowing releases to race conservatively.
     fn try_claim_range_raw(
         &self,
         tier: Tier,
@@ -365,69 +393,67 @@ impl LeaseLedger {
     ) -> Result<u64, MemoryError> {
         let _gate = self.claim_gate(tier);
         let index = tier.index();
-        let mut used = self.used[index].load(Ordering::Acquire);
-        loop {
-            let limit = self.limits[index].load(Ordering::Acquire);
-            let minimum = capacity.minimum();
-            let next_minimum = used
-                .checked_add(minimum)
-                .ok_or(MemoryError::InvalidRequest {
-                    tier: tier.name(),
-                    requested: minimum,
-                    reason: "the request overflows the tier's byte counter",
-                })?;
-            let reserved = self.mapped_growth_reserved[index].load(Ordering::Acquire);
-            let available = limit.saturating_sub(used.saturating_add(reserved));
-            if next_minimum
-                .checked_add(reserved)
-                .is_none_or(|total| total > limit)
-            {
-                return Err(MemoryError::TierExhausted {
-                    tier: tier.name(),
-                    requested: minimum,
-                    used,
-                    limit,
-                    available,
-                    role,
-                });
-            }
-            let granted = capacity.preferred().min(available);
-            let next = used + granted; // granted <= limit - used
-            match self.used[index].compare_exchange_weak(
+        let used = self.used[index].load(Ordering::Acquire);
+
+        let limit = self.limits[index].load(Ordering::Acquire);
+        let minimum = capacity.minimum();
+        let next_minimum = used
+            .checked_add(minimum)
+            .ok_or(MemoryError::InvalidRequest {
+                tier: tier.name(),
+                requested: minimum,
+                reason: "the request overflows the tier's byte counter",
+            })?;
+        let reserved = self.mapped_growth_reserved[index].load(Ordering::Acquire);
+        let available = limit.saturating_sub(used.saturating_add(reserved));
+        if next_minimum
+            .checked_add(reserved)
+            .is_none_or(|total| total > limit)
+        {
+            return Err(MemoryError::TierExhausted {
+                tier: tier.name(),
+                requested: minimum,
                 used,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(granted),
-                Err(observed) => used = observed,
-            }
+                limit,
+                available,
+                role,
+            });
         }
+        let granted = capacity.preferred().min(available);
+        // Only releases race the local gate. Reserve parent last, then
+        // publish the infallible local increment. No rollback can race a
+        // sibling or publish a second physical credit.
+        let granted = if let Some(pool) = self.pool(tier) {
+            pool.try_claim_range_raw(
+                Tier::Host,
+                CapacityRange::new(minimum, granted).expect("validated range fits local capacity"),
+                role,
+            )?
+        } else {
+            granted
+        };
+        let before = self.used[index].fetch_add(granted, Ordering::AcqRel);
+        self.peak[index].fetch_max(before + granted, Ordering::Relaxed);
+        Ok(granted)
     }
 
     /// Record bytes that are already committed, even if the tier is over limit.
     fn record_claim(&self, tier: Tier, bytes: u64) -> Result<(), MemoryError> {
         let _gate = self.claim_gate(tier);
         let index = tier.index();
-        let mut used = self.used[index].load(Ordering::Acquire);
-        loop {
-            let Some(next) = used.checked_add(bytes) else {
-                return Err(MemoryError::InvalidRequest {
-                    tier: tier.name(),
-                    requested: bytes,
-                    reason: "the request overflows the tier's byte counter",
-                });
-            };
-            match self.used[index].compare_exchange_weak(
-                used,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(observed) => used = observed,
-            }
+        self.used(tier)
+            .checked_add(bytes)
+            .ok_or(MemoryError::InvalidRequest {
+                tier: tier.name(),
+                requested: bytes,
+                reason: "the request overflows the tier's byte counter",
+            })?;
+        if let Some(pool) = self.pool(tier) {
+            pool.record_claim(Tier::Host, bytes)?;
         }
+        let before = self.used[index].fetch_add(bytes, Ordering::AcqRel);
+        self.peak[index].fetch_max(before + bytes, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Give `bytes` back to `tier`. Infallible, as G2 requires.
@@ -444,7 +470,16 @@ impl LeaseLedger {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    let returned = used - next;
+                    self.returned[index].fetch_add(returned, Ordering::Relaxed);
+                    if let Some(pool) = self.pool(tier) {
+                        pool.release(Tier::Host, returned)
+                    } else {
+                        self.changes[index].notify();
+                    }
+                    return;
+                }
                 Err(observed) => used = observed,
             }
         }
@@ -524,17 +559,25 @@ impl LeaseLedger {
                 requested: bytes,
                 reason: "mapped-growth reservation overflows its byte counter",
             })?;
+        if let Some(pool) = self.pool(tier) {
+            pool.try_claim_raw(Tier::Host, bytes, _role)?;
+        }
         self.mapped_growth_reserved[index].store(reserved, Ordering::Release);
         Ok(bytes)
     }
 
     fn release_mapped_growth(&self, tier: Tier, bytes: u64) {
         let _gate = self.claim_gate(tier);
-        let _ = self.mapped_growth_reserved[tier.index()].try_update(
+        let before = self.mapped_growth_reserved[tier.index()].try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |reserved| Some(reserved.saturating_sub(bytes)),
         );
+        if let Some(pool) = self.pool(tier) {
+            pool.release(Tier::Host, bytes.min(before.unwrap_or(0)))
+        } else {
+            self.changes_for(tier).notify();
+        }
     }
 
     fn consume_mapped_growth(
@@ -545,11 +588,12 @@ impl LeaseLedger {
         physical_ceiling: u64,
     ) -> Result<(), MemoryError> {
         let _gate = self.claim_gate(tier);
-        let (used, reserved) =
-            self.checked_mapped_conversion(tier, bytes, role, physical_ceiling)?;
+        let (_, reserved) = self.checked_mapped_conversion(tier, bytes, role, physical_ceiling)?;
         let index = tier.index();
         self.mapped_growth_reserved[index].store(reserved, Ordering::Release);
-        self.used[index].store(used, Ordering::Release);
+        // Releases can race the claim gate. Preserve their deltas.
+        let before = self.used[index].fetch_add(bytes, Ordering::AcqRel);
+        self.peak[index].fetch_max(before + bytes, Ordering::Relaxed);
         Ok(())
     }
 
@@ -614,7 +658,7 @@ impl LeaseLedger {
             })?;
         // A proven rollback moves existing capacity back to the grant; it
         // cannot increase used + reserved. Only a later spend re-admits it.
-        self.used[index].store(used - bytes, Ordering::Release);
+        self.used[index].fetch_sub(bytes, Ordering::AcqRel);
         self.mapped_growth_reserved[index].store(next_reserved, Ordering::Release);
         Ok(())
     }
@@ -1784,6 +1828,7 @@ impl LeaseLimitGuard<'_> {
             return Err(used);
         }
         self.ledger.limits[self.tier.index()].store(bytes, Ordering::Release);
+        self.ledger.changes_for(self.tier).notify();
         Ok(())
     }
 }
@@ -1791,7 +1836,7 @@ impl LeaseLimitGuard<'_> {
 /// Where a [`MemoryLease`] gives its bytes back.
 ///
 /// The lease is deliberately *not* tied to [`LeaseLedger`]. A third party
-/// implementing [`MemoryGovernor`] has to be able to hand out leases, and a
+/// implementing [`MemoryAuthority`] has to be able to hand out leases, and a
 /// lease that could only be released into this crate's own ledger would make
 /// the trait unimplementable from outside — the accounting would have to be
 /// ours, which is the opposite of a substitutable component.
@@ -1852,7 +1897,7 @@ pub struct MemoryLease {
 impl MemoryLease {
     /// Build a lease over caller-supplied accounting.
     ///
-    /// This is what makes [`MemoryGovernor`] implementable from outside this
+    /// This is what makes [`MemoryAuthority`] implementable from outside this
     /// crate: an implementor charges its own books, then wraps the result here
     /// so the bytes are returned exactly once on drop, by the same rule
     /// everything else obeys.
@@ -2107,7 +2152,7 @@ pub trait PressureResponder: Send + Sync {
 }
 
 /// The authority that grants leases.
-pub trait MemoryGovernor {
+pub trait MemoryAuthority {
     /// Stable identity of the physical-memory books charged for `tier`.
     ///
     /// Composite governors must resolve the same per-tier ledger used by
@@ -2233,7 +2278,7 @@ pub trait MemoryGovernor {
 
     /// Record `bytes` on `tier` that are already committed for `role`.
     ///
-    /// Unlike [`reserve`](MemoryGovernor::reserve), this is not an admission
+    /// Unlike [`reserve`](MemoryAuthority::reserve), this is not an admission
     /// request. `reserve` asks "may I take these bytes?", which has a
     /// legitimate no. This states "I have taken these bytes", and refusing to
     /// record that fact does not un-commit memory; it only makes the ledger
@@ -2244,7 +2289,7 @@ pub trait MemoryGovernor {
     /// admission become conservative, whereas a refused record reproduces the
     /// two-sets-of-books bug this contract exists to remove.
     ///
-    /// The default delegates to [`reserve`](MemoryGovernor::reserve) so
+    /// The default delegates to [`reserve`](MemoryAuthority::reserve) so
     /// existing third-party governors keep compiling. Governors that own a
     /// real ledger should override this to record the accomplished fact.
     fn record_committed(
@@ -2262,7 +2307,7 @@ pub trait MemoryGovernor {
 
     /// Bytes by which current leases exceed `tier`'s ceiling.
     ///
-    /// This is separate from [`available`](MemoryGovernor::available) because
+    /// This is separate from [`available`](MemoryAuthority::available) because
     /// `available` is a grantable-byte count and therefore saturates at zero.
     /// Zero can mean exactly full or over by gigabytes; only the second is an
     /// accounting fault admission must surface.
@@ -2287,11 +2332,11 @@ pub trait MemoryGovernor {
 
 /// A governor backed by a [`LeaseLedger`].
 ///
-/// This is the reference implementation of [`MemoryGovernor`], complete enough
+/// This is the reference implementation of [`MemoryAuthority`], complete enough
 /// to use directly. An engine wanting richer policy wraps it rather than
 /// reimplementing the accounting.
 #[derive(Debug, Clone)]
-pub struct LedgerGovernor {
+pub struct MemoryLedger {
     ledger: Arc<LeaseLedger>,
     mapped_growth: MappedGrowthAuthority,
 }
@@ -2307,7 +2352,7 @@ impl MappedAllowanceAccounting for LedgerMappedAllowanceAccounting {
     }
 }
 
-impl LedgerGovernor {
+impl MemoryLedger {
     /// A governor over `ledger`.
     ///
     /// The authority identity belongs to the ledger, so every governor over the
@@ -2329,7 +2374,7 @@ impl LedgerGovernor {
     }
 }
 
-impl MemoryGovernor for LedgerGovernor {
+impl MemoryAuthority for MemoryLedger {
     fn configured_byte_limit(&self, tier: Tier) -> Option<u64> {
         Some(self.ledger.limit(tier))
     }
@@ -2523,7 +2568,7 @@ mod tests {
         max_reclaim: AtomicU64,
         priority: AtomicU32,
         targets: Mutex<Vec<u64>>,
-        reentrant: Option<LedgerGovernor>,
+        reentrant: Option<MemoryLedger>,
     }
 
     impl TestMappedHolder {
@@ -2539,7 +2584,7 @@ mod tests {
             }
         }
 
-        fn with_reentrant_governor(mut self, governor: LedgerGovernor) -> Self {
+        fn with_reentrant_governor(mut self, governor: MemoryLedger) -> Self {
             self.reentrant = Some(governor);
             self
         }
@@ -2585,7 +2630,7 @@ mod tests {
     }
 
     fn mapped_allowance(
-        governor: &LedgerGovernor,
+        governor: &MemoryLedger,
         bytes: u64,
         role: MemoryRole,
         holder: u64,
@@ -2597,7 +2642,7 @@ mod tests {
 
     #[test]
     fn mapped_growth_transfers_unused_allowance_before_reclaiming() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let victim = Arc::new(TestMappedHolder::new(
             mapped_allowance(&governor, 80, MemoryRole::Weights, 1),
             20,
@@ -2625,7 +2670,7 @@ mod tests {
 
     #[test]
     fn mapped_growth_claims_unassigned_allowance_for_sequential_arena_allocations() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let requester = mapped_allowance(
             &governor,
             0,
@@ -2662,7 +2707,7 @@ mod tests {
 
     #[test]
     fn unused_mapped_growth_returns_new_unassigned_allowance() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let requester = mapped_allowance(
             &governor,
             0,
@@ -2698,7 +2743,7 @@ mod tests {
         // (device=100, weights hold the full 100 mapped, KV zone starts empty).
         // A sequence must still reach its full reservation (30 here) by
         // reclaiming from the weight holder one KV growth bucket at a time.
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let weights = Arc::new(TestMappedHolder::new(
             mapped_allowance(&governor, 100, MemoryRole::Weights, 1),
             100,
@@ -2746,7 +2791,7 @@ mod tests {
 
     #[test]
     fn mapped_growth_refuses_after_unassigned_allowance_is_exhausted() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(20, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(20, 0, 0));
         let requester = mapped_allowance(
             &governor,
             0,
@@ -2778,7 +2823,7 @@ mod tests {
 
     #[test]
     fn unknown_mapped_growth_keeps_a_reservation_without_inventing_mapped_bytes() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(64, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(64, 0, 0));
         let requester = mapped_allowance(&governor, 0, MemoryRole::Weights, 2);
         governor
             .prepare_mapped_growth(&requester, 20)
@@ -2804,7 +2849,7 @@ mod tests {
 
     #[test]
     fn retained_mapped_growth_releases_operation_guard_and_keeps_residual_attributed() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(64, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(64, 0, 0));
         let requester = mapped_allowance(
             &governor,
             0,
@@ -2831,7 +2876,7 @@ mod tests {
 
     #[test]
     fn confirmed_context_discharges_all_mapped_allowance_clones_exactly_once() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let first = mapped_allowance(&governor, 100, MemoryRole::Weights, 1);
         let clone = first.clone();
         clone.confirm_context_terminated();
@@ -2847,7 +2892,7 @@ mod tests {
 
     #[test]
     fn failed_pinned_reclaim_rolls_back_allowances_and_reservation() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let victim = Arc::new(TestMappedHolder::new(
             mapped_allowance(&governor, 80, MemoryRole::Weights, 1),
             80,
@@ -2887,7 +2932,7 @@ mod tests {
 
     #[test]
     fn live_grant_blocks_ordinary_claims_and_requester_page_in() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let _owned = governor
             .reserve(Tier::Device, 40, MemoryRole::Weights, HolderId::new(7))
             .expect("standing ownership");
@@ -2919,8 +2964,37 @@ mod tests {
     }
 
     #[test]
+    fn shared_backing_survives_mapped_conversion_and_rollback() {
+        let backing = BackingPool::new(16);
+        let governor = MemoryLedger::new(LeaseLedger::with_backing(
+            DeviceKey::HOST,
+            16,
+            0,
+            0,
+            Some((Tier::Device, backing.clone())),
+        ));
+        let role = MemoryRole::KvCache;
+        let requester = mapped_allowance(&governor, 16, role, 2);
+        let mut owner = governor
+            .reserve(Tier::Device, 0, role, HolderId::new(2))
+            .unwrap();
+        let mut grant = governor.prepare_mapped_growth(&requester, 16).unwrap();
+        assert_eq!(backing.used(), 16);
+        owner
+            .grow_from_mapped_capacity(grant.physical_capacity(), 16)
+            .unwrap();
+        assert_eq!(backing.used(), 16);
+        owner
+            .shrink_to_mapped_capacity(grant.physical_capacity(), 16)
+            .unwrap();
+        assert_eq!(backing.used(), 16);
+        drop(grant);
+        assert_eq!((backing.used(), backing.returned()), (0, 16));
+    }
+
+    #[test]
     fn split_mapped_growth_funds_mixed_cached_and_new_backing_at_the_ceiling() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(16, 0, 0));
         let role = MemoryRole::KvCache;
         let holder = HolderId::new(2);
         let requester = mapped_allowance(&governor, 16, role, 2);
@@ -2951,8 +3025,8 @@ mod tests {
     #[test]
     fn split_mapped_growth_refuses_invalid_or_unfunded_plans_before_spend() {
         assert!(MappedGrowthBounds::new(4, 8).is_err());
-        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
-        let other = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(16, 0, 0));
+        let other = MemoryLedger::new(LeaseLedger::new(16, 0, 0));
         let external = mapped_allowance(&other, 16, MemoryRole::KvCache, 3);
         let requester = mapped_allowance(&governor, 16, MemoryRole::KvCache, 2);
         let occupied = governor
@@ -2990,7 +3064,7 @@ mod tests {
 
     #[test]
     fn split_mapped_growth_does_not_refund_cached_credit_twice_or_refund_retained_handles() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(16, 0, 0));
         let role = MemoryRole::KvCache;
         let holder = HolderId::new(2);
         let requester = mapped_allowance(&governor, 16, role, 2);
@@ -3054,7 +3128,7 @@ mod tests {
 
     #[test]
     fn failed_split_admission_cannot_release_an_earlier_unknown_mapping_reservation() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(16, 0, 0));
         let role = MemoryRole::KvCache;
         let holder = HolderId::new(2);
         let requester = mapped_allowance(&governor, 12, role, 2);
@@ -3088,7 +3162,7 @@ mod tests {
 
     #[test]
     fn mapped_grant_refund_cannot_replay_spend_from_another_lease() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(16, 0, 0));
         let role = MemoryRole::KvCache;
         let holder = HolderId::new(2);
         let requester = mapped_allowance(&governor, 16, role, 2);
@@ -3124,7 +3198,7 @@ mod tests {
 
     #[test]
     fn mapped_grant_cannot_refund_bytes_split_from_its_lease() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(16, 0, 0));
         let role = MemoryRole::KvCache;
         let holder = HolderId::new(2);
         let requester = mapped_allowance(&governor, 16, role, 2);
@@ -3154,7 +3228,7 @@ mod tests {
 
     #[test]
     fn grant_capacity_converts_exact_headroom_without_rechecking_it() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let _standing = governor
             .reserve(Tier::Device, 80, MemoryRole::Weights, HolderId::new(1))
             .expect("standing bytes");
@@ -3206,7 +3280,7 @@ mod tests {
 
     #[test]
     fn grant_reserves_future_reclaimed_capacity_before_it_is_free() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let mut standing = governor
             .reserve(Tier::Device, 100, MemoryRole::Weights, HolderId::new(1))
             .expect("full standing ownership");
@@ -3254,7 +3328,7 @@ mod tests {
         use std::thread;
         use std::time::Duration;
 
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let first_requester = mapped_allowance(&governor, 20, MemoryRole::KvCache, 1);
         let second_requester = mapped_allowance(
             &governor,
@@ -3294,7 +3368,7 @@ mod tests {
         use std::thread;
 
         for _ in 0..256 {
-            let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+            let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
             let requester = mapped_allowance(&governor, 100, MemoryRole::KvCache, 1);
             requester.try_map(80).expect("initial mapping");
             let grant = governor
@@ -3320,7 +3394,7 @@ mod tests {
 
     #[test]
     fn reclaim_callback_runs_outside_authority_and_claim_locks() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let victim = Arc::new(
             TestMappedHolder::new(
                 mapped_allowance(&governor, 80, MemoryRole::Weights, 1),
@@ -3346,7 +3420,7 @@ mod tests {
 
     #[test]
     fn allocator_commit_failure_restores_allowances_and_reservation() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let victim = Arc::new(TestMappedHolder::new(
             mapped_allowance(&governor, 80, MemoryRole::Weights, 1),
             80,
@@ -3379,7 +3453,7 @@ mod tests {
 
     #[test]
     fn registration_is_weak_explicit_and_priority_ordered() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let slow = Arc::new(TestMappedHolder::new(
             mapped_allowance(&governor, 40, MemoryRole::Weights, 1),
             40,
@@ -3429,7 +3503,7 @@ mod tests {
 
     #[test]
     fn mapped_allowances_coordinate_holders_without_double_charging_physical_bytes() {
-        let governor = LedgerGovernor::new(LeaseLedger::new(100, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(100, 0, 0));
         let first = governor
             .reserve_mapped_allowance(Tier::Device, 60, MemoryRole::Weights, HolderId::new(1))
             .expect("first zone");
@@ -3461,8 +3535,8 @@ mod tests {
             .expect("dropping zone returns authority capacity");
     }
 
-    fn governor(device: u64, host: u64, disk: u64) -> LedgerGovernor {
-        LedgerGovernor::new(LeaseLedger::new(device, host, disk))
+    fn governor(device: u64, host: u64, disk: u64) -> MemoryLedger {
+        MemoryLedger::new(LeaseLedger::new(device, host, disk))
     }
 
     const H: HolderId = HolderId::new(1);
@@ -3470,9 +3544,9 @@ mod tests {
     #[test]
     fn governors_over_one_ledger_share_authority_but_independent_ledgers_do_not() {
         let ledger = LeaseLedger::new(10, 0, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
-        let second_wrapper = LedgerGovernor::new(ledger);
-        let independent = LedgerGovernor::new(LeaseLedger::new(10, 0, 0));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
+        let second_wrapper = MemoryLedger::new(ledger);
+        let independent = MemoryLedger::new(LeaseLedger::new(10, 0, 0));
 
         assert_eq!(
             governor.authority_id(Tier::Device),
@@ -3536,7 +3610,7 @@ mod tests {
     #[test]
     fn shrinking_then_dropping_releases_each_byte_once() {
         let ledger = LeaseLedger::new(1000, 0, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
 
         {
             let mut lease = governor
@@ -3565,7 +3639,7 @@ mod tests {
     #[test]
     fn a_partly_shrunk_lease_returns_exactly_its_remainder_on_drop() {
         let ledger = LeaseLedger::new(1000, 0, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
 
         {
             let mut lease = governor
@@ -3597,7 +3671,7 @@ mod tests {
     #[test]
     fn repeated_lease_cycles_do_not_drift() {
         let ledger = LeaseLedger::new(4096, 0, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
 
         for round in 0..1000u64 {
             let bytes = 1 + round % 512;
@@ -3725,7 +3799,7 @@ mod tests {
 
         for _ in 0..100 {
             let ledger = LeaseLedger::new(100, 0, 0);
-            let governor = LedgerGovernor::new(Arc::clone(&ledger));
+            let governor = MemoryLedger::new(Arc::clone(&ledger));
             let barrier = Arc::new(Barrier::new(2));
             let reserve_barrier = Arc::clone(&barrier);
             let reserve_governor = governor.clone();
@@ -3899,7 +3973,7 @@ mod tests {
     #[test]
     fn dropping_a_grown_lease_returns_the_grown_total() {
         let ledger = LeaseLedger::new(1000, 0, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
         {
             let mut lease = governor
                 .reserve(Tier::Device, 100, MemoryRole::Weights, HolderId::new(1))
@@ -3914,3 +3988,9 @@ mod tests {
         );
     }
 }
+
+mod acquire;
+pub use acquire::{AcquireError, MemoryRequest};
+
+#[cfg(any(test, feature = "pressure"))]
+pub mod pressure;

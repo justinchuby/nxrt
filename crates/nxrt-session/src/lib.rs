@@ -2461,12 +2461,12 @@ fn amdgpu_plugin_provider(
 ///
 /// Forwards registered wheel search roots (`set_cuda_plugin_search_paths`),
 /// the target GPU `ordinal`, an optional [`nxrt_ep_api::offload::DeviceOffloadPolicy`],
-/// and an optional host [`nxrt_memory_governor::MemoryGovernor`] via
+/// and an optional host [`nxrt_memory_governor::MemoryAuthority`] via
 /// `nxrt_ep_query_extensions_v1` (`configure` + `create_governed_factory`).
 pub fn load_cuda_plugin_provider(
     ordinal: u32,
     offload_policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
-    governor: Option<std::sync::Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>>,
+    governor: Option<std::sync::Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>>,
     cpu: std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
     use crate::plugin_interop::cuda;
@@ -2518,7 +2518,7 @@ fn cuda_execution_provider(
     use crate::plugin_interop::cuda;
     use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceGeometry};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use std::sync::Arc;
 
     if nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().enabled {
@@ -2541,7 +2541,7 @@ fn cuda_execution_provider(
     }
     let ledger =
         LeaseLedger::new_for_device(DeviceKey::device(index), info.free_bytes as u64, 0, 0);
-    let memory = GovernedDeviceMemory::new(index, Arc::new(LedgerGovernor::new(ledger)))
+    let memory = GovernedDeviceMemory::new(index, Arc::new(MemoryLedger::new(ledger)))
         .map_err(|error| unavailable(&error))?;
     // SAFETY: discovery selects the trusted first-party CUDA plugin image.
     let spec =
@@ -3953,7 +3953,7 @@ impl InferenceSession {
 
     pub fn adopt_memory_governor(
         &self,
-        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        governor: &dyn nxrt_memory_governor::MemoryAuthority,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> Result<u64> {

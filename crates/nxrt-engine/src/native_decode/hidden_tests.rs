@@ -1,28 +1,24 @@
 use super::*;
 use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 use nxrt_session::{HostTensorAllocator, OwnedHostArray};
 use std::io::{Cursor, Read};
 use std::sync::Mutex;
 
 const LIMIT: u64 = 1024 * 1024;
-fn decoder() -> (
-    NativeDecodeSession,
-    ProcessMemoryManager,
-    Arc<LedgerGovernor>,
-) {
+fn decoder() -> (NativeDecodeSession, AllocationRegistry, Arc<MemoryLedger>) {
     let (native, manager, books, _) = decoder_with_memory();
     (native, manager, books)
 }
 fn decoder_with_memory() -> (
     NativeDecodeSession,
-    ProcessMemoryManager,
-    Arc<LedgerGovernor>,
+    AllocationRegistry,
+    Arc<MemoryLedger>,
     CpuBufferMemory,
 ) {
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         LIMIT,
@@ -217,7 +213,7 @@ struct PressureReader<'a> {
     inner: Cursor<&'a [u8]>,
     trigger: u64,
     context: HostTensorAllocator,
-    books: Arc<LedgerGovernor>,
+    books: Arc<MemoryLedger>,
     memory: CpuBufferMemory,
     blocker: Arc<Mutex<Option<OwnedHostArray<u8>>>>,
 }
@@ -470,7 +466,7 @@ fn read_target_payload(
     native: &NativeDecodeSession,
     source: &NativePastSnapshot,
     reader: &mut impl std::io::Read,
-    memory: &dyn nxrt_memory_governor::MemoryGovernor,
+    memory: &dyn nxrt_memory_governor::MemoryAuthority,
 ) -> anyhow::Result<TargetPayload> {
     let limits = NativeStateFileLimits::default();
     let layout = source.portable_layout(limits, memory)?;

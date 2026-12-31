@@ -10,7 +10,59 @@ Use the [lower-level example](../../crates/nxrt/examples/serving.rs) for
 application-owned execution or the [shared runtime example](../../crates/nxrt-serving/examples/chat_server.rs)
 for reusable serving behavior. HTTP stays in the adapter. The
 [Model Host design](../architecture/decisions/hosting.md) extends this same
-runtime to managed SDK use. The multi-model voice API is proposed work.
+runtime to managed SDK use.
+
+## Host local packages
+
+Run `cargo run -p nxrt-serving --example offline_assistant` for a complete
+[public consumer](../../crates/nxrt-serving/tests/support/assistant.rs).
+It constructs local deterministic packages and compares direct and hosted
+execution. Its workspace reservations simulate competing demand. Its timings
+measure coordination on the host CPU. Use measured model workloads to size
+a deployment.
+
+1. Start an empty host with `Runtime::builder().memory_limit(bytes).build().await?`.
+   To share a budget, create `ResourceManager::host_memory(bytes)?` once and
+   pass clones to each builder with `.resources(manager.clone())`.
+   Direct callers use `manager.bind(&mut config)?` before inspection.
+2. Call `host.inspect_package(path, &registry)?` and examine `descriptors()`.
+   Use `resolve(entry, (contract, version))?` to select an interface.
+   The registry contains trusted application extensions. Preparation can
+   still fail on changed assets, placement or budget.
+3. Use `finite().await?` for named tensors, transcription or synthesis.
+   Use `completion()`, `speech()`, `transducer()`, `tensor_map()`, `upload()`
+   or `preview()` for a stream worker. Call `start(request).await?` and
+   observe the terminal outcome even after requesting cancellation.
+   Release output leases to restore queue credit. Keep blocking waits off
+   async executor threads.
+4. Clone a prepared handle to share a generation with a trusted caller.
+   Prepare separately for independent users. Each worker accepts one call
+   at a time. A busy worker can refuse admission. Choose retries and
+   interruption at application boundaries. Unload closes admission to
+   every clone and waits for retirement. Prepare again for a fresh worker.
+   Shut down each host independently.
+
+For shared physical memory, pass a `BackingPool` and the precise device
+domains to `ResourceManager::shared_backing`. Each allocation consumes its
+local limit and one common charge. The pool never grants buffer access.
+On the same host ledger use `try_acquire` for immediate decisions or
+`request(...).acquire(deadline)` on a blocking worker. Cancel through a
+clone of the request. Before committing external effects, reserve sink
+credit and check the actual publication outcome.
+
+### Read the accounting
+
+| Question | Observation |
+| --- | --- |
+| What would fit? | `ResourcePlan::snapshot` reports a derived budget and reservation breakdown. It grants no capacity. |
+| What is charged? | `resources.host_ledger()?` reports used and available bytes. Its `ledger()` exposes peak, pending growth and cumulative returned bytes per tier. |
+| What is resident? | `resources.allocation_registry().snapshot()?` separates reservations, known physical and mapped bytes, and unknown allocations. |
+| What can be reused? | Consult the owning cache, for example `LargeAllocCacheStats::retained_bytes`. A retained block remains subject to its owner's reuse rules. |
+| Which returns are pending? | Mechanism snapshots report queued release and quarantined bytes. Neither is free capacity. |
+
+These are overlapping views. Do not sum them or infer process RSS from
+a lease counter. Compare the same authority across observations. A drop in
+one owner's usage can coincide with a new grant to another owner.
 
 ## Share the built-in server's runtime
 

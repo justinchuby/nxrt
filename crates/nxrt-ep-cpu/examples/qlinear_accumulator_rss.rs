@@ -14,7 +14,7 @@ use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, DerivedWeightMemory}
 use nxrt_ir::{DataType, DeviceId, Node, NodeId};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 use std::sync::{
     Arc, Barrier,
@@ -56,13 +56,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cap = env_usize("QLINEAR_HOST_BUDGET_MIB", 128)
         .checked_mul(1 << 20)
         .ok_or("QLINEAR_HOST_BUDGET_MIB exceeds addressable bytes; reduce the budget")?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         cap as u64,
         0,
     )));
-    let manager = ProcessMemoryManager::new()?;
+    let manager = AllocationRegistry::new()?;
     let workspace = HostWorkspacePool::governed(&manager, books.clone())?;
     let resources = CpuMemoryResources::new(
         DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))?,

@@ -288,7 +288,7 @@ impl PagedKvCache {
         quant_config: KvQuantConfig,
         layer_configs: Vec<LayerTensorConfig>,
         num_gpu_pages: usize,
-        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        governor: &dyn nxrt_memory_governor::MemoryAuthority,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> Result<Self, KvError> {
@@ -2686,10 +2686,10 @@ mod tests {
         budget: u64,
     ) -> (PagedKvCache, Arc<nxrt_memory_governor::LeaseLedger>) {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
         let ledger = LeaseLedger::new(0, budget, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
         let cache = PagedKvCache::new_leased(
             2,
             KvQuantConfig::homogeneous(KvDType::F32, 1),
@@ -2920,7 +2920,7 @@ mod tests {
     #[test]
     fn full_budget_refuses_cow_snapshot_before_allocation() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
         let config = PageTensorConfig {
             page_size: 2,
@@ -2930,7 +2930,7 @@ mod tests {
         let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
         let pool_bytes = PageTable::planned_pool_bytes(2, 1, &layer_configs, Some(&quant));
         let ledger = LeaseLedger::new(0, pool_bytes, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
             quant,
@@ -2972,7 +2972,7 @@ mod tests {
     #[test]
     fn full_budget_with_free_host_page_splits_without_rollback_storage() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
         let config = PageTensorConfig {
             page_size: 2,
@@ -2982,7 +2982,7 @@ mod tests {
         let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
         let pool_bytes = PageTable::planned_pool_bytes(2, 2, &layer_configs, Some(&quant));
         let ledger = LeaseLedger::new(0, pool_bytes, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
             quant,
@@ -3049,7 +3049,7 @@ mod tests {
         Arc<AtomicU64>,
     ) {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
         let config = PageTensorConfig {
             page_size: 2,
@@ -3061,7 +3061,7 @@ mod tests {
         let page_bytes = pool_bytes / 2;
         // Permit only the reusable destination's rollback snapshot.
         let ledger = LeaseLedger::new(0, pool_bytes + page_bytes, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
             quant,
@@ -3226,13 +3226,13 @@ mod tests {
     #[test]
     fn boundary_appends_charge_each_new_page_until_pool_drop() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
         // One hot slot. Each new backing needs a lasting grant, plus
         // temporary space for the previous page's migration.
         let bytes = 2 * 4 * size_of::<f32>() as u64;
         let ledger = LeaseLedger::new(0, bytes * 4, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             1,
             KvQuantConfig::homogeneous(KvDType::F32, 1),
@@ -3289,7 +3289,7 @@ mod tests {
     #[test]
     fn cow_persistent_growth_is_absorbed_into_pool_lease() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
         let config = PageTensorConfig {
             page_size: 2,
@@ -3299,7 +3299,7 @@ mod tests {
         let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
         let page_bytes = PageTable::planned_pool_bytes(2, 1, &layer_configs, Some(&quant));
         let ledger = LeaseLedger::new(0, page_bytes * 5, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
             quant,
@@ -3334,7 +3334,7 @@ mod tests {
     #[test]
     fn repeated_cow_growth_accumulates_exact_persistent_pool_bytes() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
         const GROWTHS: usize = 3;
         let config = PageTensorConfig {
@@ -3345,7 +3345,7 @@ mod tests {
         let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
         let page_bytes = PageTable::planned_pool_bytes(4, 1, &layer_configs, Some(&quant));
         let ledger = LeaseLedger::new(0, page_bytes * (GROWTHS as u64 + 4), 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             4,
             quant,
@@ -3383,7 +3383,7 @@ mod tests {
     #[test]
     fn failed_cow_growth_releases_persistent_preflight_after_page_drop() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
         let config = PageTensorConfig {
             page_size: 2,
@@ -3393,7 +3393,7 @@ mod tests {
         let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
         let page_bytes = PageTable::planned_pool_bytes(2, 1, &layer_configs, Some(&quant));
         let ledger = LeaseLedger::new(0, page_bytes * 5, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
             quant,

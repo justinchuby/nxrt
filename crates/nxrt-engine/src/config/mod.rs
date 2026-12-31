@@ -913,6 +913,8 @@ pub struct EngineConfig {
     pub kv_connector: KvConnectorConfig,
     /// Vendor-neutral hot, warm, and cold resource ceilings.
     pub limits: ResourceLimits,
+    /// Shared scope inherited by package and direct model loads.
+    pub resources: Option<std::sync::Arc<crate::ResourceManager>>,
     /// Finite raw/resident PCM policy, intersected with live host headroom before audio decoding.
     pub audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits,
     /// Directory containing `ffmpeg` and `ffprobe` for encoded video input.
@@ -1120,6 +1122,7 @@ impl Default for EngineConfig {
             kv_cache_block_tokens: None,
             kv_connector: KvConnectorConfig::default(),
             limits: ResourceLimits::default(),
+            resources: None,
             audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
             video_codec_dir: None,
             allow_runtime_override: false,

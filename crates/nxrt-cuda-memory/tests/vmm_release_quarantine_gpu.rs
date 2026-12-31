@@ -29,7 +29,7 @@ use nxrt_memory_api::{
     AllocationReleaseState, DeviceAllocator, DeviceKey, MemoryRole, QuarantineReason, Tier,
     VirtualBacking,
 };
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
 #[cfg(feature = "gpu-tests")]
 use nxrt_cuda_memory::test_support::TestStream;
@@ -57,7 +57,7 @@ impl DeferredReservationQueue for HeldTeardown {
 fn nonpooled_teardown_keeps_funding_until_release_is_confirmed() {
     for ordered in [true, false] {
         let context = CudaContext::new(0).expect("CUDA device 0 required");
-        let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
         let queue = Arc::new(HeldTeardown::default());
         let allocator = CudaVmmAllocator::new_with_reservation_queue(
             context,
@@ -141,7 +141,7 @@ fn failed_second_commit_retains_current_handle_only_when_cleanup_fails() {
     }
 }
 
-fn allocator(capacity: usize) -> (CudaVmmAllocator, LedgerGovernor, Arc<CudaContext>) {
+fn allocator(capacity: usize) -> (CudaVmmAllocator, MemoryLedger, Arc<CudaContext>) {
     let context = match CudaContext::new(0) {
         Ok(context) => context,
         Err(error) => panic!(
@@ -149,7 +149,7 @@ fn allocator(capacity: usize) -> (CudaVmmAllocator, LedgerGovernor, Arc<CudaCont
              test ignored (enable the `gpu-tests` feature on a CUDA runner): {error}"
         ),
     };
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator = CudaVmmAllocator::new(
         Arc::clone(&context),
         DeviceKey::device(0),

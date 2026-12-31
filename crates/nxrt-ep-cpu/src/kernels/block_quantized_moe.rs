@@ -2163,7 +2163,7 @@ mod tests {
     #[test]
     fn streamed_workspace_covers_projection_banks_and_accumulator_without_warm_issuer_calls() {
         use crate::kernels::testutil::RecordingGovernor;
-        use nxrt_memory_governor::{HolderId, HostWorkspacePool, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool};
         // Construct with one logical shard, then execute in a larger pool. A
         // scheduling change must never increase the admitted scratch bound.
         let pool_threads = rayon::ThreadPoolBuilder::new()
@@ -2216,7 +2216,7 @@ mod tests {
                         ..
                     } = validate_metadata(graph.node(node), None).unwrap();
                     let books = RecordingGovernor::new_host(1 << 20);
-                    let manager = ProcessMemoryManager::new().unwrap();
+                    let manager = AllocationRegistry::new().unwrap();
                     let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
                     let memory = books.weight_memory(HolderId::new(13));
                     let resources = crate::CpuMemoryResources::new(memory.clone(), Default::default())
@@ -2826,7 +2826,7 @@ mod tests {
     fn provider_moe_factories_share_atomic_projection_group_grants() {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let shapes = vec![
             Some((DataType::Float32, vec![1, H])),
             Some((DataType::Float32, vec![1, E])),
@@ -2839,7 +2839,7 @@ mod tests {
         ];
         let (graph, node) = model_node(&shapes, &attrs("identity", 1, false, 0));
         let bytes = (2 * H * H * 4) as u64;
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, bytes, 0));
         let provider = CpuExecutionProvider::with_resources(
             crate::CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap(),
@@ -3003,7 +3003,7 @@ mod tests {
                 (fc1_size * hidden + hidden * inter + if has_fc3 { inter * hidden } else { 0 }) * 4;
             let reference = make_kernel(dense_bytes);
             let streamed = make_kernel(dense_bytes - 1);
-            let governor = nxrt_memory_governor::LedgerGovernor::new(
+            let governor = nxrt_memory_governor::MemoryLedger::new(
                 nxrt_memory_governor::LeaseLedger::new(0, (dense_bytes - 1) as u64, 0),
             );
             let memory = crate::DerivedWeightMemory::governed(
@@ -3107,7 +3107,7 @@ mod tests {
                     "no partial fc1/fc2/fc3 expansion before whole-group grant"
                 );
                 assert_eq!(
-                    nxrt_memory_governor::MemoryGovernor::used(
+                    nxrt_memory_governor::MemoryAuthority::used(
                         &governor,
                         nxrt_memory_api::Tier::Host
                     ),

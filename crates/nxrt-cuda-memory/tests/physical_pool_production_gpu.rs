@@ -8,7 +8,7 @@ use nxrt_cuda_memory::virtual_memory::{
 };
 use nxrt_cuda_memory::vmm_allocator::{CUDA_PHYSICAL_HANDLE_POOL_BYTES_ENV, CudaVmmAllocator};
 use nxrt_memory_api::{DeviceAllocator, DeviceKey, MemoryRole, Tier, VirtualBacking};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 use std::sync::{Arc, Barrier};
 
 const HOLDER: HolderId = HolderId::new(736);
@@ -34,7 +34,7 @@ impl DeferredReservationQueue for ImmediateReservationQueue {
 #[test]
 fn isolated_pool_constructor_enforces_authority_device_and_location() {
     let context = CudaContext::new(0).expect("CUDA context");
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 8 << 30, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 8 << 30, 0));
     let role = MemoryRole::Weights;
     let pool = PhysicalHandlePool::new_isolated_at_location(
         Arc::clone(&context),
@@ -66,7 +66,7 @@ fn isolated_pool_constructor_enforces_authority_device_and_location() {
         .expect("commit one pool granule");
     assert_eq!(governor.used(Tier::Device), granularity as u64);
 
-    let other_governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 8 << 30, 0));
+    let other_governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 8 << 30, 0));
     let authority_error = CudaVmmAllocator::new_with_physical_pool_and_reservation_queue(
         Arc::clone(&context),
         DeviceKey::device(0),
@@ -157,7 +157,7 @@ fn production_allocators_share_handles_under_one_authority() {
         );
     }
 
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let first = CudaVmmAllocator::new(
         CudaContext::new(0).expect("first CUDA context wrapper"),
         DeviceKey::device(0),
@@ -249,7 +249,7 @@ fn production_allocators_share_handles_under_one_authority() {
         torn_down.creates, torn_down.releases, torn_down.pool_hits, torn_down.total_owned_bytes
     );
 
-    let tx_governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let tx_governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let tx_allocator = CudaVmmAllocator::new(
         CudaContext::new(0).expect("transaction CUDA context"),
         DeviceKey::device(0),
@@ -326,7 +326,7 @@ fn production_allocators_share_handles_under_one_authority() {
     }
 
     let arithmetic_governor =
-        LedgerGovernor::new(LeaseLedger::new((granule + 742 * 1024) as u64, 0, 0));
+        MemoryLedger::new(LeaseLedger::new((granule + 742 * 1024) as u64, 0, 0));
     let arithmetic_allocator = CudaVmmAllocator::new(
         CudaContext::new(0).expect("arithmetic CUDA context"),
         DeviceKey::device(0),
@@ -361,7 +361,7 @@ fn production_allocators_share_handles_under_one_authority() {
         assert!((arithmetic_allocator.release(held, granule, 256)).is_complete());
     }
 
-    let rollback_governor = LedgerGovernor::new(LeaseLedger::new(granule as u64, 0, 0));
+    let rollback_governor = MemoryLedger::new(LeaseLedger::new(granule as u64, 0, 0));
     let rollback_allocator = CudaVmmAllocator::new(
         CudaContext::new(0).expect("rollback CUDA context"),
         DeviceKey::device(0),
@@ -398,7 +398,7 @@ fn production_allocators_share_handles_under_one_authority() {
         unsafe { assert!((rollback_allocator.release(candidate, granule * 2, 256)).is_complete()) };
     }
 
-    let race_governor = Arc::new(LedgerGovernor::new(LeaseLedger::new(granule as u64, 0, 0)));
+    let race_governor = Arc::new(MemoryLedger::new(LeaseLedger::new(granule as u64, 0, 0)));
     let race_allocator = Arc::new(
         CudaVmmAllocator::new(
             CudaContext::new(0).expect("race CUDA context"),

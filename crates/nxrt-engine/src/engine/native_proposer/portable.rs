@@ -1,7 +1,7 @@
 //! Independently framed Draft payload; the owning Engine supplies the outer frame.
 use super::*;
 use crate::native_decode::{NativePastPortableLayout, NativeStateFileLimits};
-use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryAuthority, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
@@ -37,7 +37,7 @@ impl NativeDraftState {
     pub(crate) fn portable_layout(
         &self,
         limits: NativeStateFileLimits,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> anyhow::Result<NativeDraftPortableLayout> {
         let layout = NativeDraftPortableLayout {
             artifact: self.0.artifact.context("Native Draft portable export requires fixed-at-load artifact identity; enable native_state_files when loading this package")?,
@@ -89,7 +89,7 @@ impl NativeDraftExecutor {
         &self,
         layout: NativeDraftPortableLayout,
         limits: NativeStateFileLimits,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> anyhow::Result<ValidatedNativeDraftPortableLayout> {
         let physical = self.lock()?;
         Self::validate_portable_header(&physical, &layout, limits)?;
@@ -143,7 +143,7 @@ impl NativeDraftExecutor {
         &self,
         validated: ValidatedNativeDraftPortableLayout,
         reader: &mut impl Read,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
         raw_metadata: Arc<MemoryLease>,
         publication: crate::native_file_publication::NativeFileReadLease,
     ) -> anyhow::Result<NativeDraftState> {

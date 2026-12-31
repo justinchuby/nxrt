@@ -18,7 +18,7 @@ use nxrt_engine::GenerateConstraint;
 #[cfg(test)]
 use nxrt_engine::GeneratePrompt;
 use nxrt_engine::{
-    EngineGovernorError, GovernorSnapshot, PackageExecutionError, ResourceLimit, SamplingOverrides,
+    EngineResourceError, PackageExecutionError, ResourceLimit, ResourceSnapshot, SamplingOverrides,
     TokenLogprob, parse_resource_limit,
 };
 use nxrt_engine::{FinishReason, GenerateOptions, GenerateResult};

@@ -2,20 +2,20 @@ use super::*;
 use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
 use nxrt_ir::DeviceId;
 use nxrt_memory_api::{AllocationIdentity, DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 
 struct Fixture {
     executor: Executor,
     bindings: Vec<DeviceIoBinding>,
     memory: CpuBufferMemory,
-    manager: ProcessMemoryManager,
-    books: Arc<LedgerGovernor>,
+    manager: AllocationRegistry,
+    books: Arc<MemoryLedger>,
     identities: [AllocationIdentity; 2],
     values: [ValueId; 2],
 }
 fn fixture() -> Fixture {
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         4096,

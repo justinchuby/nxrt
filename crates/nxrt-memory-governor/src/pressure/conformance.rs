@@ -1,17 +1,21 @@
 //! Independent conformance replay checker + deterministic campaigns for the
 //! ticketed non-blocking pressure protocol.
 //!
-//! This test crate encodes the abstract `specs/tla/PressureProtocol.tla` state
+//! This test module encodes the abstract `specs/tla/PressureProtocol.tla` state
 //! machine as an INDEPENDENT reducer ([`PressureProtocol`]) that shares only the
 //! identity/event *definitions* with the implementation — never its transition
 //! code (`specs/tla/REFINEMENT.md` § "Independent Replay Checker"). The campaigns
-//! drive the real [`HostGovernor`], capture a lossless trace, and feed it to the
+//! drive the real [`HostLedger`], capture a lossless trace, and feed it to the
 //! generic [`ReplayChecker`], which must accept it and confirm every invariant
 //! after every transition and reject leftover active tickets at the end.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::pressure::{
+    HostAllocation, HostLedger, HostLedgerConfig, HostPageRequest, HostPriority, PressureTicket,
+    TicketPoll, TimeoutOutcome,
+};
 use nxrt_protocol_trace::checker::{
     AbstractProtocol, ActionResolution, BoundedTraceCollector, ConformanceFailure, FailureReason,
     ReplayChecker, TraceEnd, TraceIntegrityError, TraceSnapshot,
@@ -19,10 +23,6 @@ use nxrt_protocol_trace::checker::{
 use nxrt_protocol_trace::{
     LocalDeviceId, PhysicalAllocationId, PressureEvent, PressureGeneration, PressureRequestId,
     ProtocolEvent, ProtocolTraceEvent,
-};
-use nxrt_scheduler::pressure::{
-    HostAllocation, HostGovernor, HostGovernorConfig, HostPageRequest, HostPriority,
-    PressureTicket, TicketPoll, TimeoutOutcome,
 };
 
 // ─────────────────────── independent abstract reducer ──────────────────────
@@ -61,7 +61,7 @@ struct PressureAbstract {
 }
 
 impl PressureAbstract {
-    fn from_config(config: &HostGovernorConfig) -> Self {
+    fn from_config(config: &HostLedgerConfig) -> Self {
         let mut reclaimable = BTreeMap::new();
         let mut reclaimable_total = 0u64;
         for (device, bytes) in &config.initial_reclaimable {
@@ -456,7 +456,7 @@ fn dev(id: u32) -> LocalDeviceId {
 
 /// Replays a captured trace against a fresh independent abstract state built
 /// from `config`, asserting acceptance under a clean end.
-fn assert_conformant(config: &HostGovernorConfig, collector: &BoundedTraceCollector) {
+fn assert_conformant(config: &HostLedgerConfig, collector: &BoundedTraceCollector) {
     let checker = ReplayChecker::new(PressureProtocol);
     let initial = PressureAbstract::from_config(config);
     let report = checker
@@ -470,7 +470,7 @@ fn assert_conformant(config: &HostGovernorConfig, collector: &BoundedTraceCollec
 /// Cleans up any still-live tickets (claim+release, or drop-to-cancel) so the
 /// trace ends with no active entries, flushes cancellations, and asserts the
 /// implementation's own independent snapshot passes the invariant gate.
-fn drain_to_clean(governor: &HostGovernor, tickets: Vec<PressureTicket>) {
+fn drain_to_clean(governor: &HostLedger, tickets: Vec<PressureTicket>) {
     let mut claimed: Vec<HostAllocation> = Vec::new();
     let mut tickets = tickets;
     for ticket in tickets.iter_mut() {
@@ -492,9 +492,9 @@ fn drain_to_clean(governor: &HostGovernor, tickets: Vec<PressureTicket>) {
 /// Grant vs claim vs release, on an immediately-ready ticket.
 #[test]
 fn campaign_grant_claim_release() {
-    let config = HostGovernorConfig::new(8);
+    let config = HostLedgerConfig::new(8);
     let collector = Arc::new(BoundedTraceCollector::unbounded());
-    let governor = HostGovernor::with_sink(config.clone(), collector.clone()).unwrap();
+    let governor = HostLedger::with_sink(config.clone(), collector.clone()).unwrap();
 
     let mut ticket = governor
         .request_host_pages(HostPageRequest::pageable(dev(0), 8, 0))
@@ -513,10 +513,10 @@ fn campaign_grant_claim_release() {
 /// Cancel a pending ticket and cancel a granted-but-unclaimed ticket.
 #[test]
 fn campaign_cancel_pending_and_granted() {
-    let mut config = HostGovernorConfig::new(20);
+    let mut config = HostLedgerConfig::new(20);
     config.initial_reclaimable = vec![(dev(0), 20)];
     let collector = Arc::new(BoundedTraceCollector::unbounded());
-    let governor = HostGovernor::with_sink(config.clone(), collector.clone()).unwrap();
+    let governor = HostLedger::with_sink(config.clone(), collector.clone()).unwrap();
 
     // Pending (no free): drop -> CancelPending.
     let pending = governor
@@ -542,10 +542,10 @@ fn campaign_cancel_pending_and_granted() {
 /// Timeout on a pending request and timeout racing a published grant.
 #[test]
 fn campaign_timeout_pending_and_granted() {
-    let mut config = HostGovernorConfig::new(20);
+    let mut config = HostLedgerConfig::new(20);
     config.initial_reclaimable = vec![(dev(0), 20)];
     let collector = Arc::new(BoundedTraceCollector::unbounded());
-    let governor = HostGovernor::with_sink(config.clone(), collector.clone()).unwrap();
+    let governor = HostLedger::with_sink(config.clone(), collector.clone()).unwrap();
 
     let pending = governor
         .request_host_pages(HostPageRequest::pageable(dev(0), 12, 0))
@@ -575,10 +575,10 @@ fn campaign_timeout_pending_and_granted() {
 /// Reconfiguration fails every prior-generation pending request.
 #[test]
 fn campaign_reconfigure_invalidates_pending() {
-    let mut config = HostGovernorConfig::new(30);
+    let mut config = HostLedgerConfig::new(30);
     config.initial_reclaimable = vec![(dev(0), 30)];
     let collector = Arc::new(BoundedTraceCollector::unbounded());
-    let governor = HostGovernor::with_sink(config.clone(), collector.clone()).unwrap();
+    let governor = HostLedger::with_sink(config.clone(), collector.clone()).unwrap();
 
     let a = governor
         .request_host_pages(HostPageRequest::pageable(dev(0), 10, 0))
@@ -602,10 +602,10 @@ fn campaign_reconfigure_invalidates_pending() {
 /// Multiple variable-sized tickets from the same and different devices.
 #[test]
 fn campaign_multiple_variable_sized_tickets() {
-    let mut config = HostGovernorConfig::new(100);
+    let mut config = HostLedgerConfig::new(100);
     config.initial_reclaimable = vec![(dev(0), 40), (dev(1), 40)];
     let collector = Arc::new(BoundedTraceCollector::unbounded());
-    let governor = HostGovernor::with_sink(config.clone(), collector.clone()).unwrap();
+    let governor = HostLedger::with_sink(config.clone(), collector.clone()).unwrap();
 
     // free = 20 initially.
     let sizes = [(dev(0), 5u64), (dev(1), 7), (dev(0), 8), (dev(1), 3)];
@@ -628,10 +628,10 @@ fn campaign_multiple_variable_sized_tickets() {
 /// Cancellation-mailbox saturation and ticket drop during (would-be) wakeup.
 #[test]
 fn campaign_mailbox_saturation() {
-    let mut config = HostGovernorConfig::new(1000);
+    let mut config = HostLedgerConfig::new(1000);
     config.initial_reclaimable = vec![(dev(0), 1000)];
     let collector = Arc::new(BoundedTraceCollector::unbounded());
-    let governor = HostGovernor::with_sink(config.clone(), collector.clone()).unwrap();
+    let governor = HostLedger::with_sink(config.clone(), collector.clone()).unwrap();
 
     // Flood the mailbox: many pending tickets, all dropped without draining.
     let mut tickets = Vec::new();
@@ -657,9 +657,9 @@ fn campaign_mailbox_saturation() {
 /// Checked-arithmetic boundaries at zero, exact capacity, and maximum extent.
 #[test]
 fn campaign_arithmetic_boundaries() {
-    let config = HostGovernorConfig::new(16);
+    let config = HostLedgerConfig::new(16);
     let collector = Arc::new(BoundedTraceCollector::unbounded());
-    let governor = HostGovernor::with_sink(config.clone(), collector.clone()).unwrap();
+    let governor = HostLedger::with_sink(config.clone(), collector.clone()).unwrap();
 
     // Zero extent is rejected up front.
     assert!(
@@ -692,10 +692,10 @@ fn campaign_arithmetic_boundaries() {
 #[test]
 fn campaign_two_devices_under_pressure() {
     // capacity 24; both devices hold 12 reclaimable each; free starts at 0.
-    let mut config = HostGovernorConfig::new(24);
+    let mut config = HostLedgerConfig::new(24);
     config.initial_reclaimable = vec![(dev(0), 12), (dev(1), 12)];
     let collector = Arc::new(BoundedTraceCollector::unbounded());
-    let governor = HostGovernor::with_sink(config.clone(), collector.clone()).unwrap();
+    let governor = HostLedger::with_sink(config.clone(), collector.clone()).unwrap();
 
     // 1. GPU 0 pending ticket A for 10; GPU 1 pending ticket B for 8.
     let mut a = governor
@@ -769,10 +769,10 @@ fn campaign_two_devices_under_pressure() {
 /// Runs a seeded random campaign and returns the recorded trace so two runs can
 /// be compared for reproducibility.
 fn run_seeded_campaign(seed: u64) -> Vec<ProtocolTraceEvent> {
-    let mut config = HostGovernorConfig::new(64);
+    let mut config = HostLedgerConfig::new(64);
     config.initial_reclaimable = vec![(dev(0), 32), (dev(1), 32)];
     let collector = Arc::new(BoundedTraceCollector::unbounded());
-    let governor = HostGovernor::with_sink(config.clone(), collector.clone()).unwrap();
+    let governor = HostLedger::with_sink(config.clone(), collector.clone()).unwrap();
 
     let mut rng = SplitMix64::new(seed);
     let mut tickets: Vec<PressureTicket> = Vec::new();
@@ -871,10 +871,10 @@ fn campaign_seeded_is_reproducible() {
 
 // ─────────────────── self-tests: the checker rejects bad traces ─────────────
 
-fn valid_small_trace() -> (HostGovernorConfig, Vec<ProtocolTraceEvent>) {
-    let config = HostGovernorConfig::new(8);
+fn valid_small_trace() -> (HostLedgerConfig, Vec<ProtocolTraceEvent>) {
+    let config = HostLedgerConfig::new(8);
     let collector = Arc::new(BoundedTraceCollector::unbounded());
-    let governor = HostGovernor::with_sink(config.clone(), collector.clone()).unwrap();
+    let governor = HostLedger::with_sink(config.clone(), collector.clone()).unwrap();
     let mut ticket = governor
         .request_host_pages(HostPageRequest::pageable(dev(0), 8, 0))
         .unwrap();
@@ -894,7 +894,7 @@ fn snapshot_of(events: Vec<ProtocolTraceEvent>) -> TraceSnapshot {
 }
 
 fn run_checker(
-    config: &HostGovernorConfig,
+    config: &HostLedgerConfig,
     events: Vec<ProtocolTraceEvent>,
     end: TraceEnd,
 ) -> Result<(), ConformanceFailure> {
@@ -955,10 +955,10 @@ fn checker_rejects_reordered_event() {
 #[test]
 fn checker_rejects_leftover_active_ticket() {
     // A Submit with no terminal resolution leaves an active pending ticket.
-    let mut config = HostGovernorConfig::new(20);
+    let mut config = HostLedgerConfig::new(20);
     config.initial_reclaimable = vec![(dev(0), 20)];
     let collector = Arc::new(BoundedTraceCollector::unbounded());
-    let governor = HostGovernor::with_sink(config.clone(), collector.clone()).unwrap();
+    let governor = HostLedger::with_sink(config.clone(), collector.clone()).unwrap();
     let pending = governor
         .request_host_pages(HostPageRequest::pageable(dev(0), 10, 0))
         .unwrap();
@@ -1000,9 +1000,9 @@ fn checker_rejects_lossy_trace() {
 /// until a reclaim on another thread charges its allocation.
 #[test]
 fn blocking_wait_wakes_on_reclaim() {
-    let mut config = HostGovernorConfig::new(16);
+    let mut config = HostLedgerConfig::new(16);
     config.initial_reclaimable = vec![(dev(0), 16)];
-    let governor = HostGovernor::new(config).unwrap();
+    let governor = HostLedger::new(config).unwrap();
 
     let ticket = governor
         .request_host_pages(HostPageRequest::pageable(dev(0), 16, 0))

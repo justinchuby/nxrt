@@ -76,6 +76,8 @@ pub use processor_memory::{
 pub use processor_workspace::ProcessorWorkspace;
 pub mod managed;
 mod memory_authority;
+mod resources;
+pub use resources::ResourceManager;
 mod model_f32_weights;
 pub mod native_decode;
 pub mod native_decode_device;
@@ -139,23 +141,23 @@ pub use engine::graph_port_contracts;
 pub use engine::{
     AdaptivePConfig, DecisionSource, DevicePolicy, DevicePolicyParseError, DryConfig,
     DynamicTemperatureConfig, Eagle3Config, Engine, EngineConfig, EngineConfigError,
-    EngineDecodeBackend, EngineGovernorError, EngineResourceGovernor, FinishReason,
-    GenerateConstraint, GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult,
-    GenerateToken, GenerateTokenCallback, GenerationBudgetCap, GenerationTimings,
-    GrammarActivation, GrammarCollation, GrammarSpelling, GrammarTrigger, InvocationWorkerFactory,
-    KvConnectorBackend, KvConnectorConfig, LayerWeightBytes, LimitParseError, LogprobSource,
-    MemoryPolicyApplication, MemoryStrategy, MemoryStrategyDecision, MemoryStrategyPlan,
-    MirostatConfig, MirostatVersion, MtpCacheScope, MtpConfig, MtpHiddenLayout, MtpWeightSource,
-    NativeCpuEngineWorkerFactory, NgramDraftWidth, NgramKeyWidth, NgramMapConfig, NgramMapKind,
-    NgramMapMinHits, NgramModConfig, NgramModMatchWidth, NgramModMaximumDraft,
-    NgramModMinimumDraft, NgramSimpleConfig, PackageExecutionError, PrefillRequest, PrefillResult,
-    PrioritizedGenerateRequest, PrioritizedGenerateResult, RewindTokenCount,
-    RuntimeSamplingUnavailableReason, SamplerSequence, SamplerStage, SamplingOverrides,
-    ScheduledGenerateArrival, SessionForkError, SessionForkParticipant, SessionForkParticipantKind,
-    SessionForkPlan, SessionId, SessionPosition, SessionPrefillCarry, SessionPromptMode,
-    SpeculativeMode, TokenLogprob, ToolCallPolicy, TopLogprobs, WeightAccessPattern,
-    WeightPlacementReport, XtcConfig, package_execution_error, parse_device_policy,
-    parse_resource_limit, resolve_device_vram_limit_bytes,
+    EngineDecodeBackend, EngineResourceError, EngineResources, FinishReason, GenerateConstraint,
+    GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult, GenerateToken,
+    GenerateTokenCallback, GenerationBudgetCap, GenerationTimings, GrammarActivation,
+    GrammarCollation, GrammarSpelling, GrammarTrigger, InvocationWorkerFactory, KvConnectorBackend,
+    KvConnectorConfig, LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication,
+    MemoryStrategy, MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion,
+    MtpCacheScope, MtpConfig, MtpHiddenLayout, MtpWeightSource, NativeCpuEngineWorkerFactory,
+    NgramDraftWidth, NgramKeyWidth, NgramMapConfig, NgramMapKind, NgramMapMinHits, NgramModConfig,
+    NgramModMatchWidth, NgramModMaximumDraft, NgramModMinimumDraft, NgramSimpleConfig,
+    PackageExecutionError, PrefillRequest, PrefillResult, PrioritizedGenerateRequest,
+    PrioritizedGenerateResult, RewindTokenCount, RuntimeSamplingUnavailableReason, SamplerSequence,
+    SamplerStage, SamplingOverrides, ScheduledGenerateArrival, SessionForkError,
+    SessionForkParticipant, SessionForkParticipantKind, SessionForkPlan, SessionId,
+    SessionPosition, SessionPrefillCarry, SessionPromptMode, SpeculativeMode, TokenLogprob,
+    ToolCallPolicy, TopLogprobs, WeightAccessPattern, WeightPlacementReport, XtcConfig,
+    package_execution_error, parse_device_policy, parse_resource_limit,
+    resolve_device_vram_limit_bytes,
 };
 pub use fim::{FimConfig, InfillOrder};
 pub use logits::{
@@ -165,7 +167,6 @@ pub use logits::{
 };
 pub use memory_authority::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineMemoryAccounting, HostMemoryAuthority,
-    MemoryAuthorityProvider,
 };
 pub use native_decode::{
     CompressedRecordStateInfo, CompressedStateLoadRefusal, CompressedStatePathStats,
@@ -192,9 +193,9 @@ pub use nxrt_metadata::GenerationDefaults;
 pub use nxrt_metadata::is_single_decoder_workflow;
 pub use nxrt_model_io::PackagePreview;
 pub use nxrt_scheduler::{
-    FixedCapacity, GovernorReconfigureOutcome, GovernorSnapshot, HostEnvironment, ResourceLimit,
-    ResourceLimits, adaptive_host_ram_budget, adaptive_os_memory_reserve, resolve_host_ram_budget,
-    resolve_host_ram_limit, resolve_limit,
+    FixedCapacity, HostEnvironment, ResourceChange, ResourceLimit, ResourceLimits,
+    ResourceSnapshot, adaptive_host_ram_budget, adaptive_os_memory_reserve,
+    resolve_host_ram_budget, resolve_host_ram_limit, resolve_limit,
 };
 pub use platform_capacity::{
     adaptive_host_ram_budget_bytes, adaptive_host_ram_budget_bytes_with_reserve,
@@ -208,8 +209,8 @@ pub mod interop {
     pub use nxrt_ep_api::ExternalDeviceAllocation;
     pub use nxrt_ep_cpu::set_decode_thread_budget as set_cpu_decode_thread_budget;
 }
+pub use nxrt_memory_governor::AllocationRegistry;
 pub use nxrt_memory_governor::MappedGrowthMetrics;
-pub use nxrt_memory_governor::ProcessMemoryManager;
 
 /// Executor phase costs from the native runtime, as `(phase, total_ns, calls)`.
 ///

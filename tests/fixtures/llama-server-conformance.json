@@ -3742,7 +3742,7 @@
       "target": "test:audio_waveform",
       "test": "native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_head",
       "execution_contract": "Actual synthetic Native CPU authored waveform workflow, not production model/HTTP/browser proof",
-      "assertions": "Invalid media time preserves corrected retry; crops, media-clock conversion, rate2/dwell/reverse and backward physical chunks produce independent PCM, authored scaling and actual ONNX head values. The same actual ProcessMemoryManager and retained Host authority enforce zero-headroom refusal, exact failure/cancellation ledger rollback and final Engine-owner release to zero; this is not a claim that all temporary PCM is process-charged.",
+      "assertions": "Invalid media time preserves corrected retry; crops, media-clock conversion, rate2/dwell/reverse and backward physical chunks produce independent PCM, authored scaling and actual ONNX head values. The same actual AllocationRegistry and retained Host authority enforce zero-headroom refusal, exact failure/cancellation ledger rollback and final Engine-owner release to zero; this is not a claim that all temporary PCM is process-charged.",
       "source_markers": []
     },
     "gguf_files_quant": {

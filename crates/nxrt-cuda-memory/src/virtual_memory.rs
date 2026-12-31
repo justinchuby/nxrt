@@ -79,7 +79,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use cudarc::driver::sys as cu;
 use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, MappedPhysicalCapacityToken, MemoryAuthorityId, MemoryGovernor, MemoryLease,
+    HolderId, MappedPhysicalCapacityToken, MemoryAuthority, MemoryAuthorityId, MemoryLease,
 };
 use nxrt_virtual_memory::{PhysicalMemoryAccounting, ReservationBacking, VirtualMemoryError};
 
@@ -123,7 +123,7 @@ impl PhysicalLocation {
 // HostNuma pools use the Device authority to validate the context, and the Host
 // authority for pool sharing, admission and reclaim gates.
 fn physical_pool_authority(
-    governor: &dyn MemoryGovernor,
+    governor: &dyn MemoryAuthority,
     device_ordinal: i32,
     location: PhysicalLocation,
 ) -> Result<MemoryAuthorityId, MemoryError> {
@@ -1685,7 +1685,7 @@ impl PhysicalHandlePool {
         context: Arc<CudaContext>,
         device_ordinal: i32,
         max_retained_bytes: usize,
-        governor: &dyn MemoryGovernor,
+        governor: &dyn MemoryAuthority,
         holder: HolderId,
         role: MemoryRole,
     ) -> Result<Arc<Self>, MemoryError> {
@@ -1785,7 +1785,7 @@ impl PhysicalHandlePool {
         device_ordinal: i32,
         location: PhysicalLocation,
         max_retained_bytes: usize,
-        governor: &dyn MemoryGovernor,
+        governor: &dyn MemoryAuthority,
         holder: HolderId,
         role: MemoryRole,
     ) -> Result<Arc<Self>, MemoryError> {
@@ -1868,7 +1868,7 @@ impl PhysicalHandlePool {
         device_ordinal: i32,
         location: PhysicalLocation,
         max_retained_bytes: usize,
-        governor: &dyn MemoryGovernor,
+        governor: &dyn MemoryAuthority,
         holder: HolderId,
         role: MemoryRole,
     ) -> Result<Arc<Self>, MemoryError> {
@@ -3271,15 +3271,15 @@ fn rollback_pooled_maps(
 #[cfg(test)]
 mod authority_tests {
     use super::*;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
     struct TieredGovernor {
-        device: LedgerGovernor,
-        host: LedgerGovernor,
+        device: MemoryLedger,
+        host: MemoryLedger,
     }
 
     impl TieredGovernor {
-        fn books(&self, tier: Tier) -> &LedgerGovernor {
+        fn books(&self, tier: Tier) -> &MemoryLedger {
             match tier {
                 Tier::Device => &self.device,
                 Tier::Host | Tier::Disk => &self.host,
@@ -3287,7 +3287,7 @@ mod authority_tests {
         }
     }
 
-    impl MemoryGovernor for TieredGovernor {
+    impl MemoryAuthority for TieredGovernor {
         fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
             self.books(tier).authority_id(tier)
         }
@@ -3311,8 +3311,8 @@ mod authority_tests {
     #[test]
     fn pool_identity_uses_physical_tier_while_context_checks_device_books() {
         let governor = TieredGovernor {
-            device: LedgerGovernor::new(LeaseLedger::new(64, 0, 0)),
-            host: LedgerGovernor::new(LeaseLedger::new(0, 64, 0)),
+            device: MemoryLedger::new(LeaseLedger::new(64, 0, 0)),
+            host: MemoryLedger::new(LeaseLedger::new(0, 64, 0)),
         };
         let device = PhysicalLocation::Device { ordinal: 0 };
         let host = PhysicalLocation::HostNuma { node: 0 };

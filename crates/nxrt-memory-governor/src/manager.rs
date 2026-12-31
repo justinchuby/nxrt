@@ -1,6 +1,6 @@
 //! Process-scoped memory registration and allocation transaction coordination.
 //!
-//! [`ProcessMemoryManager`] is deliberately an orchestration layer. The
+//! [`AllocationRegistry`] is deliberately an orchestration layer. The
 //! [`BindingRegistry`] remains the single registration, selection, binding, and
 //! allocation-identity ledger. Governors remain the source of budget policy,
 //! holders remain the only components allowed to choose what they reclaim, and
@@ -36,7 +36,7 @@ use nxrt_memory_api::{
 };
 
 use crate::{
-    CapacityRange, HolderId, MemoryGovernor, MemoryLease, PressureRegistration, PressureResponder,
+    CapacityRange, HolderId, MemoryAuthority, MemoryLease, PressureRegistration, PressureResponder,
 };
 use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
 
@@ -236,7 +236,7 @@ struct AuthorityRecord {
     id: ProcessAuthorityId,
     registered: RegisteredAuthority,
     label: Arc<str>,
-    governor: Option<Arc<dyn MemoryGovernor + Send + Sync>>,
+    governor: Option<Arc<dyn MemoryAuthority + Send + Sync>>,
     memory_authority: Option<crate::MemoryAuthorityId>,
     process_delegations: Arc<Mutex<HashMap<Tier, ProcessQuotaLease>>>,
 }
@@ -264,7 +264,7 @@ impl fmt::Debug for AuthorityRecord {
 struct AuthorityPin {
     label: Arc<str>,
     _resource: Arc<dyn BindingResource>,
-    _governor: Option<Arc<dyn MemoryGovernor + Send + Sync>>,
+    _governor: Option<Arc<dyn MemoryAuthority + Send + Sync>>,
 }
 
 impl fmt::Debug for AuthorityPin {
@@ -522,11 +522,11 @@ impl ManagerInner {
 
 /// Process-level coordinator over one binding registry and multiple authorities.
 #[derive(Clone, Debug)]
-pub struct ProcessMemoryManager {
+pub struct AllocationRegistry {
     inner: Arc<ManagerInner>,
 }
 
-impl ProcessMemoryManager {
+impl AllocationRegistry {
     pub fn new() -> Result<Self, BindingError> {
         Self::with_limits(ProcessMemoryLimits::UNLIMITED)
     }
@@ -728,8 +728,8 @@ impl ProcessMemoryManager {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
-    pub fn downgrade(&self) -> WeakProcessMemoryManager {
-        WeakProcessMemoryManager {
+    pub fn downgrade(&self) -> WeakAllocationRegistry {
+        WeakAllocationRegistry {
             inner: Arc::downgrade(&self.inner),
         }
     }
@@ -775,7 +775,7 @@ impl ProcessMemoryManager {
         device: DeviceKey,
         label: impl Into<Arc<str>>,
         resource: Arc<dyn BindingResource>,
-        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn MemoryAuthority + Send + Sync>,
     ) -> Result<RegisteredMemoryAuthority, AllocationTransactionError> {
         let label = label.into();
         // Third-party callbacks run before the non-reentrant registration gate.
@@ -1601,15 +1601,15 @@ impl ProcessMemoryManager {
 
 /// Non-owning manager reference used by provider-context drain callbacks.
 #[derive(Clone, Debug)]
-pub struct WeakProcessMemoryManager {
+pub struct WeakAllocationRegistry {
     inner: Weak<ManagerInner>,
 }
 
-impl WeakProcessMemoryManager {
-    pub fn upgrade(&self) -> Option<ProcessMemoryManager> {
+impl WeakAllocationRegistry {
+    pub fn upgrade(&self) -> Option<AllocationRegistry> {
         self.inner
             .upgrade()
-            .map(|inner| ProcessMemoryManager { inner })
+            .map(|inner| AllocationRegistry { inner })
     }
 }
 
@@ -1644,7 +1644,7 @@ impl RegisteredMemoryContext {
     /// Handed to mechanisms that queue deferred releases — notably plugin
     /// allocators behind the nxmem ABI, which cannot depend on this crate.
     /// Each pin is one entry in the same transaction count
-    /// [`ProcessMemoryManager::remove_provider_context`] waits on, so an
+    /// [`AllocationRegistry::remove_provider_context`] waits on, so an
     /// outstanding release blocks teardown through the mechanism that already
     /// governs in-tree work rather than a parallel one.
     pub fn pin_source(&self) -> Arc<dyn ProviderContextPinSource> {
@@ -2031,7 +2031,7 @@ impl ScopedMemoryBinding {
         minimum: &AllocationRequest,
         capacity: CapacityRange,
         delegated: bool,
-        governor: &(dyn MemoryGovernor + Send + Sync),
+        governor: &(dyn MemoryAuthority + Send + Sync),
     ) -> Result<Option<(usize, ReservedCapacity)>, AllocationTransactionError> {
         let mut process = if delegated {
             None
@@ -4083,7 +4083,7 @@ pub struct ExternalCapacityReservation {
     _authority: RegisteredMemoryAuthority,
     _holder: RegisteredMemoryHolder,
     // Last: registrations remain live while every reservation settles.
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
 }
 impl ExternalCapacityReservation {
     pub fn bytes(&self) -> u64 {

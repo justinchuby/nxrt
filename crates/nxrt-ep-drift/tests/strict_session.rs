@@ -704,7 +704,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
     };
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
@@ -714,8 +714,8 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
     let runs = unsafe {
         diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_packed_matmul_runs")?
     };
-    let manager = ProcessMemoryManager::new()?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new()?;
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 << 20,
@@ -23891,7 +23891,7 @@ fn check_shared_boundary(
     use nxrt_ep_api::{EpId, ExecutionProvider as _};
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
     use nxrt_session::plugin_interop::{NativePluginSpec, PluginPlacement};
     use nxrt_session::{EpCandidate, PlacementControl, RegionSelector, hetero::HostRegionOffers};
     let funded = !matches!(backing, BoundaryBacking::Unfunded);
@@ -23899,9 +23899,9 @@ fn check_shared_boundary(
     let plugin = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
     );
-    let manager = ProcessMemoryManager::new()?;
+    let manager = AllocationRegistry::new()?;
     let host_books = || {
-        Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64 << 20,
@@ -24163,12 +24163,12 @@ fn strict_mapped_half_projection() -> anyhow::Result<()> {
     };
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
     let plugin = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
     );
-    let manager = ProcessMemoryManager::new()?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new()?;
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 << 20,

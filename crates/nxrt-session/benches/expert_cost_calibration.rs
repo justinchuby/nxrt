@@ -9,8 +9,8 @@ use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_ir::{DataType, TensorData, WeightRef};
 use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    CapacityRange, HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor,
-    ManagedAllocationState, MemoryAuthorityId, MemoryGovernor, MemoryLease, ProcessMemoryManager,
+    AllocationRegistry, CapacityRange, HolderId, HostWorkspacePool, LeaseLedger,
+    ManagedAllocationState, MemoryAuthority, MemoryAuthorityId, MemoryLease, MemoryLedger,
 };
 
 use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
@@ -426,7 +426,7 @@ fn files(data: &Data, c: &Config, owner: usize) -> Result<Files> {
 }
 // Benchmark-local observation of the actual issuer; no credit is fabricated.
 struct WorkspaceIssuer {
-    inner: LedgerGovernor,
+    inner: MemoryLedger,
     records: std::sync::Mutex<Vec<Value>>,
 }
 impl WorkspaceIssuer {
@@ -436,7 +436,7 @@ impl WorkspaceIssuer {
         );
     }
 }
-impl MemoryGovernor for WorkspaceIssuer {
+impl MemoryAuthority for WorkspaceIssuer {
     fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
         self.inner.authority_id(tier)
     }
@@ -526,7 +526,7 @@ impl MemoryGovernor for WorkspaceIssuer {
 }
 struct SessionCase {
     session: InferenceSession,
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     governor: Arc<WorkspaceIssuer>,
 }
 impl std::ops::Deref for SessionCase {
@@ -783,13 +783,13 @@ fn bank_manifest(files: &Files) -> Result<Value> {
     Ok(json!(banks))
 }
 fn session(c: &Config, files: &Files) -> Result<SessionCase> {
-    let manager = ProcessMemoryManager::new()?;
+    let manager = AllocationRegistry::new()?;
     let host_limit = u64::try_from(c.arena_bytes)?
         .checked_mul(8)
         .ok_or_else(|| reject("host capacity overflow"))?;
     let governor = Arc::new(WorkspaceIssuer {
         records: std::sync::Mutex::new(Vec::new()),
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             host_limit,
