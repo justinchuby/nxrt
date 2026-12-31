@@ -411,6 +411,10 @@ for (source, destination) in [(direct, packaged), (packaged, direct), (packaged,
 }
 print("NXRT state handoff passed")
 
+#if CHECK_GENAI || CHECK_WORKFLOW
+import NXRTWorkflow
+#endif
+
 #if CHECK_GENAI
 import NXRTGenAI
 
@@ -493,7 +497,6 @@ print("NXRT packaged generation passed")
 #endif
 
 #if CHECK_WORKFLOW
-import NXRTWorkflow
 
 func checkInspectedTensors(_ catalog: URL) async throws {
   let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -581,6 +584,7 @@ func checkGeneration(_ assets: URL) async throws {
   let fm = FileManager.default
   try fm.createDirectory(at: root, withIntermediateDirectories: false)
   defer { try? fm.removeItem(at: root) }
+  try fm.copyItem(at: assets.appendingPathComponent("dialog.jinja"), to: root.appendingPathComponent("dialog.jinja"))
   try fm.copyItem(at: assets.appendingPathComponent("generation.yaml"),
                   to: root.appendingPathComponent("inference_metadata.yaml"))
   for name in ["head.onnx.textproto", "text.json"] {
@@ -589,7 +593,7 @@ func checkGeneration(_ assets: URL) async throws {
   let admission = try ConcurrencyLimiter(limit: 1)
   let model = try await Model.inspect(root, admission: admission)
   guard let (key, view) = model.descriptors.first?.generation.first else { fatalError("Missing generation view") }
-  precondition(key == "reply" && view.status == "needs_preparation" && view.maxRows == 16)
+  precondition(view.chat == true && key == "reply" && view.status == "needs_preparation" && view.maxRows == 16)
   precondition(view.inputRows == 3 && view.vocabSize == 3 && view.stopIDs == [])
   let prepared = try await model.prepareTensors()
   func logits() async throws -> [Float]? {
@@ -629,6 +633,31 @@ func checkGeneration(_ assets: URL) async throws {
     return snapshots
   }
   precondition(rendered == ["a", "a k", "a k a", "a k a k"])
+  let history = [ChatMessage(.user, "a"), .init(.assistant, "k"), .init(.user, "a")]
+  func chat(_ options: ChatOptions, ceiling: Int = 5) async throws -> [String] {
+    try await prepared.withChat(history, interface: key, options: options, maxPromptTokens: ceiling,
+                                maxNewTokens: 4, samplingJSON: policy, queueItems: 1) { events in
+      var texts = [String]()
+      for try await event in events {
+        precondition(event.consumed == texts.count + ceiling && event.token == draw[texts.count])
+        guard let text = event.text else { fatalError("Missing chat text") }
+        texts.append(text)
+      }
+      return texts
+    }
+  }
+  let options = ChatOptions(maxRenderedBytes: 128, maxOperations: 4096)
+  for (limits, ceiling) in [(ChatOptions(maxRenderedBytes: 1, maxOperations: 4096), 4),
+                             (ChatOptions(maxRenderedBytes: 128, maxOperations: 1), 4),
+                             (options, 3)] {
+    do {
+      _ = try await chat(limits, ceiling: ceiling)
+      preconditionFailure("Chat limit ignored")
+    } catch is NXRTError {}
+  }
+  let conversation = try await chat(options, ceiling: 4)
+  let tools = try await chat(ChatOptions(maxRenderedBytes: 128, maxOperations: 4096, toolsJSON: #"[{"name":"a"}]"#))
+  precondition(conversation == rendered && tools == rendered)
   let replay = try await tokens(policy)
   let greedy = try await tokens(nil)
   let after = try await logits()

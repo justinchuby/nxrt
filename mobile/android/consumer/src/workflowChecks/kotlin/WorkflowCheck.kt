@@ -1,5 +1,7 @@
 package ai.nxrt.consumer
 
+import ai.nxrt.ChatMessage
+import ai.nxrt.ChatOptions
 import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
@@ -69,14 +71,14 @@ private fun checkProjection(context: Context) {
 private fun checkGeneration(context: Context) {
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "generation").toFile()
     try {
-        for ((asset, name) in listOf("generation.yaml" to "inference_metadata.yaml",
+        for ((asset, name) in listOf("generation.yaml" to "inference_metadata.yaml", "dialog.jinja" to "dialog.jinja",
             "completion/head.onnx.textproto" to "head.onnx.textproto", "completion/text.json" to "text.json")) {
             context.assets.open(asset).use { input -> root.resolve(name).outputStream().use { input.copyTo(it) } }
         }
         ConcurrencyLimiter(1).use { limiter ->
             Model.inspect(root.path, admission = limiter).use { model ->
                 val (key, view) = model.descriptors.single { it.contract == "nxrt.tensor" }.generation.entries.single()
-                check(key == "reply" && view.status == "needs_preparation" && view.maxRows == 16L)
+                check(view.chat == true && key == "reply" && view.status == "needs_preparation" && view.maxRows == 16L)
                 check(view.inputRows == 3L && view.vocabSize == 3L && view.stopIds == emptyList<Long>())
                 val prepared = model.prepareTensors()
                 val ids = Tensor.longs(longArrayOf(1, 1), longArrayOf(0))
@@ -103,6 +105,23 @@ private fun checkGeneration(context: Context) {
                             samplingJson = policy, renderText = true).toList()
                         check(rendered.map { it.copy(text = null) } == draw)
                         check(rendered.map { it.text } == listOf("a", "a k", "a k a", "a k a k"))
+                        val history = listOf(ChatMessage(ChatMessage.Role.USER, "a"),
+                            ChatMessage(ChatMessage.Role.ASSISTANT, "k"), ChatMessage(ChatMessage.Role.USER, "a"))
+                        fun chat(options: ChatOptions, ceiling: Int) =
+                            prepared.chat(history, key, options, ceiling, 4, queueItems = 1, samplingJson = policy)
+                        val options = ChatOptions(128, 4096)
+                        for ((limits, ceiling) in listOf(ChatOptions(1, 4096) to 4,
+                            ChatOptions(128, 1) to 4, options to 3)) {
+                            try {
+                                chat(limits, ceiling).toList()
+                                error("Chat limit ignored")
+                            } catch (_: NxrtException) {}
+                        }
+                        val tools = options.copy(toolsJson = """[{"name":"a"}]""")
+                        for ((limits, ceiling) in listOf(options to 4, tools to 5)) {
+                            val reply = chat(limits, ceiling).toList()
+                            check(reply == rendered.map { it.copy(consumed = it.consumed + ceiling - 1) })
+                        }
                         check(events(policy).toList() == draw)
                         check(events().toList().map { it.token } == listOf(1L, 1L, 1L, 1L))
                     }

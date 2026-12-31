@@ -1,6 +1,7 @@
 import Foundation
 import NXRT
 import NXRTGenAI
+import NXRTWorkflow
 import Testing
 
 private func loadDecoder() async throws -> GenerationModel {

@@ -29,6 +29,17 @@ typedef struct NxrtUtterances NxrtUtterances;
 
 typedef struct NxrtWorkflow NxrtWorkflow;
 
+/*
+ Start one independent completion with a fixed UTF-8 prompt.
+ Positive bounds for rendering a package-owned conversation template.
+ Optional tools_json is a NUL-terminated UTF-8 JSON tool declaration.
+ */
+typedef struct NxrtChatOptions {
+  size_t max_rendered_bytes;
+  uint64_t max_operations;
+  const char *tools_json;
+} NxrtChatOptions;
+
 typedef struct NxrtStepInfo {
   /*
    1 appends a transducer delta. 2 replaces the complete decoded text.
@@ -288,19 +299,22 @@ void nxrt_release_workflow_model(struct NxrtModel *model);
 struct NxrtStatus *nxrt_prepare_completion(struct NxrtModel *model);
 
 /*
- Start one independent completion with a fixed UTF-8 prompt.
  Supply a v3 generation interface on a prepared tensor program to receive
  token events. Set render_text to 1 for generated UTF-8 replacement snapshots
  or 0 for IDs only. Pass null and 0 on a prepared snapshot completion model.
+ Pass null chat for a raw prompt. With chat options, supply a named v3
+ interface and a UTF-8 JSON array of role/content messages in prompt.
  Pass a UTF-8 JSON sampling object to replace the package policy for this
  request, or zero sampling bytes to use the package policy. Include a seed
  in the sampling object for reproducible categorical selection.
  # Safety
- Borrow the optional NUL-terminated UTF-8 interface name, exclusive model and writable out slot. Prompt and
+ Borrow the optional NUL-terminated UTF-8 interface name, chat options
+ and their strings, exclusive model and writable out slot. Prompt and
  nonempty sampling buffers must be readable for their declared byte lengths.
  */
 struct NxrtStatus *nxrt_start_completion(struct NxrtModel *model,
                                          const char *interface_name,
+                                         const struct NxrtChatOptions *chat,
                                          const uint8_t *prompt,
                                          size_t length,
                                          const uint8_t *sampling,

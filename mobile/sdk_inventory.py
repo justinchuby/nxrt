@@ -235,6 +235,7 @@ def apple(root, version, suffix):
             swift.getinfo("sdk/native/tests/classifier.json")
             swift.getinfo("sdk/native/tests/projection.yaml")
             swift.getinfo("sdk/native/tests/generation.yaml")
+            swift.getinfo("sdk/native/tests/dialog.jinja")
             for member in ("inference_metadata.json", "text.json", "head.onnx.textproto"):
                 swift.getinfo(f"sdk/native/tests/completion/{member}")
             for module in ("Model", "Speech", "Utterances"):

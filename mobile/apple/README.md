@@ -318,6 +318,7 @@ is linked once. The default build leaves the generation engine out.
 ```swift
 import Foundation
 import NXRTGenAI
+import NXRTWorkflow
 
 func run(_ url: URL, prompt: String) async throws {
   try await GenerationModel.withModel(url) { model in

@@ -127,8 +127,9 @@ val tokens = prepared.tokens("a", interfaceName = "reply",
 ```
 
 The [example declaration](native/tests/generation.yaml) uses the graph and
-tokenizer in [completion](native/tests/completion). Install the declaration
-as `inference_metadata.yaml` alongside those two assets. The Rust driver
+tokenizer in [completion](native/tests/completion) and the
+[chat template](native/tests/dialog.jinja). Install the declaration
+as `inference_metadata.yaml` alongside those three assets. The Rust driver
 encodes the prompt and checks its token count. The last selected ID has
 yet to enter the model, so `consumed` excludes it. A stop ID is delivered
 with `stopped` set. Set `renderText: true` in Swift or `renderText = true`
@@ -143,11 +144,42 @@ ends. A call during an active stream fails immediately. Each request gets
 fresh history and a new selector. Pass a complete JSON object via Swift
 `samplingJSON` or Kotlin `samplingJson` to override the package policy for
 one run. The C API takes the interface name after the model argument to
-`nxrt_start_completion`. Pass `render_text` after the sampling length
+`nxrt_start_completion`. Pass null chat options for raw text. Pass `render_text` after the sampling length
 (1 for replacement text, 0 for IDs only or a null interface).
 Read token events with `nxrt_text_next` operation 3
 and release each lease before waiting for more credit. Pass a null name
 for the snapshot completion contract.
+
+### Chat on the same prepared program
+
+Check that the selected generation view declares `chat == true`. Supply
+the full history for each request. The Rust owner renders the package
+template and checks its byte, operation and prompt token limits before
+generation. Chat requests include replacement text by default.
+
+```swift
+import NXRTWorkflow
+
+let options = ChatOptions(maxRenderedBytes: 4096, maxOperations: 10000)
+let answer = try await prepared.withChat([ChatMessage(.user, "a")], interface: "reply",
+    options: options, maxPromptTokens: 8, maxNewTokens: 4) { events in
+  var text = ""
+  for try await event in events { text = event.text ?? "" }
+  return text
+}
+```
+
+```kotlin
+val answer = prepared.chat(listOf(ChatMessage(ChatMessage.Role.USER, "a")),
+    interfaceName = "reply", options = ChatOptions(4096, 10000),
+    maxPromptTokens = 8, maxNewTokens = 4).toList().last().text
+```
+
+In C, pass a pointer to `NxrtChatOptions` after the interface name. The
+prompt buffer then carries a UTF-8 JSON array of messages with `role`
+and `content`. Set `tools_json` to null or a JSON declaration for the
+template. Tool execution belongs to the caller. Use the same operation 3
+events and cancellation handle as for a raw prompt.
 
 ### Placement
 

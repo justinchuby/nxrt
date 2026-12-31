@@ -681,9 +681,33 @@ public struct CompletionModel: Sendable {
   }
 }
 
+/// A text turn in a complete conversation supplied to a package template.
+public struct ChatMessage: Encodable, Sendable, Equatable {
+  public enum Role: String, Encodable, Sendable { case system, user, assistant }
+  public let role: Role
+  public let content: String
+
+  public init(_ role: Role, _ content: String) {
+    self.role = role
+    self.content = content
+  }
+}
+
+public struct ChatOptions: Sendable {
+  public let maxRenderedBytes: Int
+  public let maxOperations: UInt64
+  public let toolsJSON: String?
+
+  public init(maxRenderedBytes: Int, maxOperations: UInt64, toolsJSON: String? = nil) {
+    self.maxRenderedBytes = maxRenderedBytes
+    self.maxOperations = maxOperations
+    self.toolsJSON = toolsJSON
+  }
+}
+
 private func startCompletion(_ model: Model, key: String?, prompt: String, maxPromptTokens: Int,
                              maxNewTokens: Int, samplingJSON: String?, queueItems: Int,
-                             outputBytes: Int, renderText: Bool = false) async throws -> StreamRun {
+                             outputBytes: Int, renderText: Bool = false, chat: ChatOptions? = nil) async throws -> StreamRun {
   guard key?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the generation key.") }
   guard maxPromptTokens > 0, maxNewTokens > 0, queueItems > 0, outputBytes > 0 else {
     throw NXRTError("Choose positive completion token and queue limits.")
@@ -693,9 +717,27 @@ private func startCompletion(_ model: Model, key: String?, prompt: String, maxPr
     let bytes = Array(prompt.utf8)
     guard samplingJSON?.isEmpty != true else { throw NXRTError("Supply a sampling JSON object.") }
     let policy = Array((samplingJSON ?? "").utf8)
-    try check(nxrt_start_completion(model, key, bytes, bytes.count, policy, policy.count,
-                                    renderText ? 1 : 0, maxPromptTokens, maxNewTokens,
-                                    queueItems, outputBytes, &handle), "Starting completion")
+    func start(_ options: UnsafePointer<NxrtChatOptions>?) throws {
+      try check(nxrt_start_completion(model, key, options, bytes, bytes.count, policy, policy.count,
+                                      renderText ? 1 : 0, maxPromptTokens, maxNewTokens,
+                                      queueItems, outputBytes, &handle), "Starting completion")
+    }
+    if let chat {
+      guard chat.maxRenderedBytes > 0, chat.maxOperations > 0 else {
+        throw NXRTError("Choose positive chat byte and operation limits.")
+      }
+      guard chat.toolsJSON?.utf8.contains(0) != true, chat.toolsJSON?.isEmpty != true else {
+        throw NXRTError("Supply nonempty JSON tool declarations without NUL.")
+      }
+      try (chat.toolsJSON ?? "").withCString { tools in
+        var options = NxrtChatOptions(max_rendered_bytes: chat.maxRenderedBytes,
+                                      max_operations: chat.maxOperations,
+                                      tools_json: chat.toolsJSON == nil ? nil : tools)
+        try start(&options)
+      }
+    } else {
+      try start(nil)
+    }
     return try StreamRun(handle: handle)
   }
 }
@@ -720,6 +762,27 @@ extension TensorModel {
     let run = try await startCompletion(model, key: interface, prompt: prompt, maxPromptTokens: maxPromptTokens,
                                         maxNewTokens: maxNewTokens, samplingJSON: samplingJSON,
                                         queueItems: queueItems, outputBytes: outputBytes, renderText: renderText)
+    return try await readTokens(run, renderText: renderText, onMetrics: onMetrics, body)
+  }
+
+  /// Render the full history once with the selected program's chat template.
+  public func withChat<T: Sendable>(
+    _ messages: [ChatMessage], interface: String, options: ChatOptions, maxPromptTokens: Int, maxNewTokens: Int,
+    samplingJSON: String? = nil, queueItems: Int = 2, outputBytes: Int = 4096,
+    renderText: Bool = true, onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
+    _ body: @Sendable @escaping (StreamEvents<TokenEvent>) async throws -> T
+  ) async throws -> T {
+    let json = String(decoding: try JSONEncoder().encode(messages), as: UTF8.self)
+    let run = try await startCompletion(model, key: interface, prompt: json, maxPromptTokens: maxPromptTokens,
+                                        maxNewTokens: maxNewTokens, samplingJSON: samplingJSON,
+                                        queueItems: queueItems, outputBytes: outputBytes, renderText: renderText, chat: options)
+    return try await readTokens(run, renderText: renderText, onMetrics: onMetrics, body)
+  }
+
+  private func readTokens<T: Sendable>(
+    _ run: StreamRun, renderText: Bool, onMetrics: (@Sendable (StreamMetrics) -> Void)?,
+    _ body: @Sendable @escaping (StreamEvents<TokenEvent>) async throws -> T
+  ) async throws -> T {
     return try await run.scope(onMetrics, produce: {}, read: {
       try run.nextStep(operation: 3) { text, info in
         TokenEvent(text: renderText ? text : nil, token: info.token, consumed: info.rows, stopped: info.stopped != 0)
