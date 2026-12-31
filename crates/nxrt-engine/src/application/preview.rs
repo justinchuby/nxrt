@@ -2,7 +2,7 @@
 //! behind a held payload and is independent of the cancellation request.
 use super::{
     PreviewModel, StreamRequest, StreamRun, TensorPacket,
-    transport::{self, Limits, Payload, Rejected, Worker},
+    transport::{self, Limits, Payload, Worker},
 };
 use crate::pipeline::{
     GenerationBoundary, GenerationCancelled, TurnTransaction, TurnTransactionOutcome,
@@ -105,14 +105,13 @@ impl WorkflowNodeHost for Sink<'_> {
         Ok(())
     }
     fn publish_provisional_output_publications(&mut self, frames: &[Frame]) -> Result<()> {
-        let control = self.owner.control();
         for frame in frames {
             let Frame::Revision(revision) = frame else {
                 anyhow::bail!(
                     "expected a provisional revision, use committed journal delivery for events"
                 )
             };
-            let mut value = revision.map_payload(|p| {
+            let value = revision.map_payload(|p| {
                 let shape = p
                     .shape()
                     .iter()
@@ -124,24 +123,15 @@ impl WorkflowNodeHost for Sink<'_> {
                     p.as_raw_bytes()?,
                 )?)
             })?;
-            loop {
-                let epoch = control.epoch();
-                match self.owner.try_publish(value) {
-                    Ok(()) => break,
-                    Err(Rejected::WouldBlock(v)) => {
-                        value = v;
-                        control.wait(epoch);
-                    }
-                    Err(Rejected::Closed(_)) => {
-                        return Err(GenerationCancelled {
-                            boundary: GenerationBoundary::BeforeOutputPublication,
-                        }
-                        .into());
-                    }
-                    Err(Rejected::Oversized { bytes, limit, .. }) => anyhow::bail!(
-                        "revision needs {bytes} bytes, increase preview capacity from {limit}"
-                    ),
+            if self
+                .owner
+                .publish_interruptible(value, "revision")?
+                .is_break()
+            {
+                return Err(GenerationCancelled {
+                    boundary: GenerationBoundary::BeforeOutputPublication,
                 }
+                .into());
             }
         }
         Ok(())

@@ -2,7 +2,7 @@
 //! host-selected operation never assumes that an axis is a temporal one.
 use super::{
     StreamRequest, StreamRun, TensorModel,
-    transport::{self, Input, Limits, Payload, Rejected, Worker},
+    transport::{self, Input, Limits, Payload, Worker},
 };
 use anyhow::{Result, ensure};
 use nxrt_session::Tensor;
@@ -100,21 +100,14 @@ impl TensorMap {
                     self.output
                 )
             };
-            let mut value = TensorPacket(tensor);
-            loop {
-                let epoch = control.epoch();
-                match owner.try_publish(value) {
-                    Ok(()) => break,
-                    Err(Rejected::WouldBlock(v)) => {
-                        value = v;
-                        control.wait(epoch);
-                    }
-                    Err(Rejected::Closed(_)) => return Ok(StreamOutcome::Cancelled),
-                    Err(Rejected::Oversized { bytes, limit, .. }) => anyhow::bail!(
-                        "output {:?} needs {bytes} bytes, increase output capacity from {limit}",
-                        self.output
-                    ),
-                }
+            if owner
+                .publish_interruptible(
+                    TensorPacket(tensor),
+                    format_args!("output {:?}", self.output),
+                )?
+                .is_break()
+            {
+                return Ok(StreamOutcome::Cancelled);
             }
         }
     }

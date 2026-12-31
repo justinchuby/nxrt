@@ -127,6 +127,23 @@ the declared silence and drops any remaining incomplete window. Cancellation
 discards private state without flushing. Callers choose a maximum window and
 optional blank gap for line breaks and own any transcript retention.
 
+[V3 token generation](../../crates/nxrt-engine/src/application/generation.rs)
+uses `StreamRunner<TokenStream>` with `ApplicationModel` as its owner. Prepare
+the application inside the runner closure. Each request supplies an interface
+name, prompt IDs, selection limit, policy overrides, a per-call program budget
+and output limits. The finite and streaming APIs share one selector loop.
+A `TokenEvent` carries the selected ID, the number of input rows consumed
+before that selection and a stop flag. A stop ID is visible and is never
+fed back. These events carry IDs only. Rendering text is a separate operation.
+
+The output queue charges `size_of::<TokenEvent>()` bytes per event until
+the reader drops its lease. A full queue stalls publication. Cancellation
+wakes the worker, discards private state and preserves any events already
+published. Read the terminal outcome before retrying on the same runner.
+The [replay test](../../crates/nxrt-engine/src/pipeline/workflow/program/tests/generate.rs)
+compares streamed greedy and seeded categorical requests to finite results
+after deleting the package and cancelling a stalled request.
+
 [Greedy completion](../../crates/nxrt-engine/src/application/completion.rs)
 accepts one fixed prompt and two token ceilings. The owner tokenizes, checks
 the decoder row budget and opens a fresh cursor per run. A continuing tensor

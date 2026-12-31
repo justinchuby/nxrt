@@ -316,3 +316,100 @@ fn disabled_generation_keeps_direct_and_projected_calls_on_one_model() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Result<()> {
+    use crate::application::{
+        StreamOutcome, StreamRun, StreamRunner, TokenEvent, TokenStream,
+        transport::{Delivery, Limits as QueueLimits},
+    };
+    fn next(run: &mut StreamRun<TokenStream>) -> Delivery<TokenEvent, StreamOutcome> {
+        loop {
+            let epoch = run.control.epoch();
+            match run.output.try_next() {
+                Delivery::Pending => run.control.wait(epoch),
+                value => return value,
+            }
+        }
+    }
+    let product = product(Requirement::Optional)?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("generation.nxrtpackage");
+    program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+    let expected = exercise(ApplicationModel::from_product(
+        &product,
+        Default::default(),
+        None,
+    )?)?;
+    drop(product);
+    let source = path.clone();
+    let mut runner = StreamRunner::<TokenStream>::prepare(
+        move || ApplicationModel::open(&source, Default::default()),
+        None,
+    )?;
+    std::fs::remove_file(path)?;
+    let request = |key: &str| TokenStream {
+        interface: key.to_owned(),
+        prompt: vec![1, 0],
+        limit: 6,
+        selection: Default::default(),
+        step: BUDGET,
+        output: QueueLimits {
+            bytes: std::mem::size_of::<TokenEvent>().try_into().unwrap(),
+            items: std::num::NonZeroUsize::MIN,
+        },
+    };
+    let mut invalid = request("generate");
+    invalid.output.bytes = std::num::NonZeroUsize::MIN;
+    assert!(runner.start(invalid).is_err());
+    let mut invalid = request("generate");
+    invalid.selection.sampling = Some(json!({"select":"unknown"}));
+    assert!(runner.start(invalid).is_err());
+    let mut blocked = runner.start(request("generate"))?;
+    let Delivery::Publication(held) = next(&mut blocked) else {
+        bail!("expected the first token")
+    };
+    assert_eq!((held.token, held.consumed, held.stopped), (1, 2, false));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while blocked.control.metrics().output.blocked_attempts == 0 {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "producer never blocked on the held lease"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(blocked.control.metrics().output.accepted, 1);
+    assert!(runner.start(request("generate")).is_err());
+    blocked.control.cancel();
+    assert!(
+        matches!(next(&mut blocked),Delivery::Terminal(outcome) if matches!(*outcome,StreamOutcome::Cancelled))
+    );
+    assert_eq!(held.token, 1);
+    drop(held);
+    for (key, answer) in ["generate", "sample"].into_iter().zip(expected) {
+        for _ in 0..2 {
+            let mut run = runner.start(request(key))?;
+            for (i, &id) in answer.selected.iter().enumerate() {
+                let Delivery::Publication(event) = next(&mut run) else {
+                    bail!("missing token {i}")
+                };
+                assert_eq!(
+                    *event,
+                    TokenEvent {
+                        token: id,
+                        consumed: i + 2,
+                        stopped: answer.stopped && i + 1 == answer.selected.len()
+                    }
+                );
+            }
+            assert!(
+                matches!(next(&mut run),Delivery::Terminal(outcome) if matches!(*outcome,StreamOutcome::Completed))
+            );
+            let output = run.control.metrics().output;
+            assert_eq!(output.accepted as usize, answer.selected.len());
+            assert_eq!(output.peak_items, 1);
+            assert_eq!(output.peak_bytes, std::mem::size_of::<TokenEvent>());
+        }
+    }
+    Ok(())
+}

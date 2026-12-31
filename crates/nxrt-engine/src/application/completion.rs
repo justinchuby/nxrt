@@ -2,7 +2,7 @@
 //! Every run gets its own history. Tokens and logits stay on the owner.
 use super::{
     ApplicationIo, Input, NoInput, StreamOutcome, StreamRequest, StreamRun,
-    transport::{self, Limits, Payload, Rejected, Worker},
+    transport::{self, Limits, Payload, Worker},
 };
 use crate::managed::{ManagedEntrypoint, ManagedLoadOptions, ManagedWorkflow};
 use anyhow::{Context, Result, ensure};
@@ -326,7 +326,7 @@ impl Completion {
             );
             let changed = text != previous;
             previous.clone_from(&text);
-            let mut step = Snapshot {
+            let step = Snapshot {
                 text,
                 changed,
                 stop,
@@ -335,19 +335,11 @@ impl Completion {
                 feedback_bytes,
                 elapsed,
             };
-            loop {
-                let epoch = control.epoch();
-                match owner.try_publish(step) {
-                    Ok(()) => break,
-                    Err(Rejected::Closed(_)) => return Ok(StreamOutcome::Cancelled),
-                    Err(Rejected::WouldBlock(value)) => {
-                        step = value;
-                        control.wait(epoch)
-                    }
-                    Err(Rejected::Oversized { bytes, limit, .. }) => anyhow::bail!(
-                        "text snapshot retains {bytes} bytes, increase output capacity from {limit}"
-                    ),
-                }
+            if owner
+                .publish_interruptible(step, "text snapshot")?
+                .is_break()
+            {
+                return Ok(StreamOutcome::Cancelled);
             }
             if stop {
                 break;
