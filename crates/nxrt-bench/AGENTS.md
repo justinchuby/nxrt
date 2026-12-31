@@ -80,3 +80,7 @@ decode the authored bytes, including per-block scales. Preserve every
 declared output rounding boundary when widening a reference intermediate.
 Report reference-only tolerances separately and never apply them to
 enabled versus disabled comparisons, replay or cross-build digests.
+
+Emit the independently checked enabled result before attempting a
+disabled control. A refused control must retain its unsupported status
+and cannot contribute a paired timing or disabled numerical result.

@@ -88,6 +88,11 @@ jobs:
           cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation -- \
             --ignored --exact drift::graph::fixed::immutable_call_matrix | tee "$RUNNER_TEMP/drift-immutable.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/drift-immutable.log"
+      - name: Compare MLX weight fixtures against ONNX on the host
+        run: |
+          export NXRT_MLX_ABLATION_FIXTURES="$RUNNER_TEMP/mlx-reference"
+          cargo test --locked -p nxrt-ep-mlx --test weight_reference -- --ignored --exact export_weight_references
+          "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_mlx_ablation.py --check-host "$NXRT_MLX_ABLATION_FIXTURES"
       - name: Verify actual CPU plans and outputs
         run: |
           cargo build --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench

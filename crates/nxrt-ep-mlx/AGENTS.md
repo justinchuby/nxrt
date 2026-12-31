@@ -84,3 +84,9 @@ fallbacks. Never serialize a binding. Rebind a retargeted descriptor and
 keep live shape, routing and device checks in the implementation.
 For dispatch changes, compare both plugin builds with the same bench
 using the MLX ablation script's `--baseline-library` and `--runs`.
+
+Keep weight fixture inputs and source exports shared between the
+portable weight_reference test and strict Metal replay. Compare the
+host arithmetic with ONNX before trusting plugin measurements. A
+refused disabled path can prove active correctness only. Require actual
+device evidence for placement, kernel hits and performance.
