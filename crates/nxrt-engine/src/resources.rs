@@ -8,6 +8,20 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// The last policy inherited by this configuration. A second bind may refresh
+/// inherited limits, but cannot turn a caller edit into a larger grant.
+#[derive(Debug, Clone)]
+pub struct ResourceBinding {
+    manager: Arc<ResourceManager>,
+    host: ResourceLimit,
+    device: ResourceLimit,
+}
+impl ResourceBinding {
+    pub fn manager(&self) -> Arc<ResourceManager> {
+        self.manager.clone()
+    }
+}
+
 #[derive(Debug)]
 pub struct ResourceManager {
     backing: Option<(
@@ -252,14 +266,14 @@ impl ResourceManager {
         Ok(Arc::new(manager))
     }
 
-    pub fn host_ledger(&self) -> anyhow::Result<nxrt_memory_governor::MemoryLedger> {
+    pub fn host_ledger(&self) -> anyhow::Result<crate::HostMemoryAuthority> {
         self.host_authority
             .lock()
             .map_err(|_| {
                 anyhow::anyhow!("Host resource lock poisoned, rebuild the resource scope")
             })?
             .as_ref()
-            .map(|h| h.ledger())
+            .cloned()
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "Host capacity is unknown, configure host_memory before requesting a lease"
@@ -267,35 +281,60 @@ impl ResourceManager {
             })
     }
 
+    /// Lowering the host limit preserves live grants and prevents new growth
+    /// until usage has fallen inside the new budget.
+    pub fn set_host_limit(&self, bytes: u64) -> anyhow::Result<()> {
+        self.host_ledger()?
+            .ledger()
+            .ledger()
+            .set_limit(nxrt_memory_api::Tier::Host, bytes);
+        Ok(())
+    }
+
     /// Bind all subsequent preparation, including nested package programs.
+    /// A shared domain has one ceiling. Refuse incompatible local limits
+    /// before modifying the configuration or opening any payloads.
     pub fn bind(self: &Arc<Self>, config: &mut crate::EngineConfig) -> anyhow::Result<()> {
+        let previous = config.resources.as_ref();
         anyhow::ensure!(
-            config
-                .resources
-                .as_ref()
-                .is_none_or(|r| Arc::ptr_eq(self, r)),
+            previous.is_none_or(|r| Arc::ptr_eq(self, &r.manager)),
             "engine already belongs to another resource scope, supply a fresh configuration"
         );
         let device = self.configured_limit()?;
-        if config.resources.is_none()
-            && config.limits.vram_limit != ResourceLimit::Auto
-            && config.limits.vram_limit != crate::ResourceLimits::default().vram_limit
+        let requested = config.limits.vram_limit;
+        if requested != ResourceLimit::Auto
+            && !previous.map_or_else(
+                || requested == crate::ResourceLimits::default().vram_limit,
+                |r| requested == r.device,
+            )
         {
-            self.validate_limit(&DeviceCompatibilityDomain::Host, config.limits.vram_limit)?;
+            self.validate_limit(&DeviceCompatibilityDomain::Host, requested)?;
         }
-        config.limits.vram_limit = device;
-        if let Some(host) = self
+        let requested = config.limits.host_ram_limit;
+        let mut host = requested;
+        if let Some(authority) = self
             .host_authority
             .lock()
             .map_err(|_| {
                 anyhow::anyhow!("Host resource lock poisoned, rebuild the resource scope")
             })?
             .as_ref()
-            && (config.resources.is_some() || config.limits.host_ram_limit == ResourceLimit::Auto)
         {
-            config.limits.host_ram_limit = ResourceLimit::Bytes(host.host_limit());
+            host = ResourceLimit::Bytes(authority.host_limit());
+            anyhow::ensure!(
+                requested == ResourceLimit::Auto
+                    || requested == host
+                    || previous.is_some_and(|r| r.host == requested),
+                "host_ram_limit {requested:?} conflicts with shared Host limit {host:?}, inherit with Auto or configure a separate resource scope"
+            );
         }
-        config.resources = Some(self.clone());
+        config.limits.host_ram_limit = host;
+        config.limits.vram_limit = device;
+        config.resources = Some(ResourceBinding {
+            manager: self.clone(),
+            host,
+            device,
+        });
         Ok(())
     }
 }
@@ -307,7 +346,7 @@ pub(crate) fn resolve(
     let Some(bound) = config.resources.as_ref() else {
         return Ok(supplied);
     };
-    let bound: crate::memory_authority::SharedDomains = bound.clone();
+    let bound: crate::memory_authority::SharedDomains = bound.manager();
     anyhow::ensure!(
         supplied
             .as_ref()
@@ -362,7 +401,7 @@ fn common_pool_enforces_both_limits_without_aliasing_devices() -> anyhow::Result
     let separate = ResourceManager::host_memory(500 * M)?;
     assert!(separate.bind(&mut bound).is_err());
     assert!(resolve(&bound, Some(separate)).is_err());
-    host.ledger().set_limit(Tier::Host, 480 * M);
+    manager.set_host_limit(480 * M)?;
     manager.bind(&mut bound)?;
     assert_eq!(bound.limits.host_ram_limit, ResourceLimit::Bytes(480 * M));
     let device = manager.authority(&gpu, 450 * M)?;
@@ -375,7 +414,7 @@ fn common_pool_enforces_both_limits_without_aliasing_devices() -> anyhow::Result
     assert_eq!(pool.used(), 400 * M);
     assert_eq!(host.available(Tier::Host), 200 * M);
     let reporting = crate::memory_authority::EngineMemoryAccounting::new(
-        crate::memory_authority::DomainBindings::with_local(device.clone(), host.clone()),
+        crate::memory_authority::DomainBindings::with_local(device.clone(), host.ledger()),
     );
     assert_eq!(reporting.host_snapshot().headroom, 200 * M);
     assert_eq!(reporting.device_snapshot().headroom, 50 * M);
@@ -399,6 +438,52 @@ fn common_pool_enforces_both_limits_without_aliasing_devices() -> anyhow::Result
     assert_eq!(
         (pool.used(), pool.peak(), pool.returned()),
         (0, 400 * M, 800 * M)
+    );
+    Ok(())
+}
+
+#[test]
+fn conflicting_binding_never_widens_a_callers_budget() -> anyhow::Result<()> {
+    let manager = ResourceManager::host_memory(600)?;
+    let mut cfg = crate::EngineConfig::default();
+    cfg.limits.host_ram_limit = ResourceLimit::Bytes(300);
+    for _ in 0..2 {
+        assert!(manager.bind(&mut cfg).is_err());
+        assert_eq!(cfg.limits.host_ram_limit, ResourceLimit::Bytes(300));
+        assert!(cfg.resources.is_none());
+    }
+    cfg.limits.host_ram_limit = ResourceLimit::Auto;
+    manager.bind(&mut cfg)?;
+    cfg.limits.host_ram_limit = ResourceLimit::Bytes(300);
+    assert!(manager.bind(&mut cfg).is_err());
+    assert_eq!(cfg.limits.host_ram_limit, ResourceLimit::Bytes(300));
+    Ok(())
+}
+
+#[test]
+fn shared_device_limit_changes_only_through_the_manager() -> anyhow::Result<()> {
+    use nxrt_memory_api::{MemoryRole, Tier};
+    use nxrt_memory_governor::{HolderId, MemoryAuthority};
+    let manager = ResourceManager::new(ResourceLimit::Bytes(600));
+    let domain = DeviceCompatibilityDomain::Host;
+    let device = manager.authority(&domain, 600)?;
+    let claim = || device.reserve(Tier::Device, 800, MemoryRole::Weights, HolderId::new(1));
+    assert!(claim().is_err());
+    manager.reconfigure_limit(ResourceLimit::Bytes(900))?;
+    let lease = claim()?;
+    assert!(
+        manager
+            .reconfigure_limit(ResourceLimit::Bytes(600))
+            .is_err()
+    );
+    assert_eq!(manager.configured_limit()?, ResourceLimit::Bytes(900));
+    assert_eq!(device.limit_bytes(), 900);
+    drop(lease);
+    manager.reconfigure_limit(ResourceLimit::Bytes(600))?;
+    assert!(claim().is_err());
+    assert_eq!(
+        manager.authority(&domain, 600)?.authority_id(),
+        device.authority_id()
     );
     Ok(())
 }

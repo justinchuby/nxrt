@@ -57,6 +57,39 @@ impl HostMemoryAuthority {
             )),
         }
     }
+    pub fn used(&self, tier: Tier) -> u64 {
+        self.local.used(tier)
+    }
+    pub fn available(&self, tier: Tier) -> u64 {
+        self.local.available(tier)
+    }
+    pub fn peak(&self, tier: Tier) -> u64 {
+        self.local.ledger().peak(tier)
+    }
+    pub fn returned(&self, tier: Tier) -> u64 {
+        self.local.ledger().returned(tier)
+    }
+    pub fn pending_growth(&self, tier: Tier) -> u64 {
+        self.local.ledger().pending_growth(tier)
+    }
+    pub fn try_acquire(
+        &self,
+        tier: Tier,
+        bytes: u64,
+        role: MemoryRole,
+        holder: HolderId,
+    ) -> Result<MemoryLease, MemoryError> {
+        self.local.try_acquire(tier, bytes, role, holder)
+    }
+    pub fn request(
+        &self,
+        tier: Tier,
+        bytes: u64,
+        role: MemoryRole,
+        holder: HolderId,
+    ) -> Arc<nxrt_memory_governor::MemoryRequest> {
+        self.local.request(tier, bytes, role, holder)
+    }
     pub fn host_limit(&self) -> u64 {
         self.local.ledger().limit(Tier::Host)
     }
@@ -173,7 +206,7 @@ impl DeviceMemoryAuthority {
     /// Lower the device limit after releasing any retained, unmapped CUDA
     /// handles. Mapped or otherwise leased bytes make the shrink fail without
     /// changing the old limit.
-    pub fn try_set_limit_bytes(&self, bytes: u64) -> anyhow::Result<()> {
+    pub(crate) fn try_set_limit_bytes(&self, bytes: u64) -> anyhow::Result<()> {
         let _mapped_growth = self.governor.pause_mapped_growth()?;
         let guard = self.pause_reconfiguration();
         #[cfg(feature = "native-cuda")]
@@ -200,7 +233,7 @@ impl DeviceMemoryAuthority {
     ///
     /// Resolve real device capacities and finish preflight on every ledger
     /// before trimming any pool. Leave unmeasured fractional limits unchanged.
-    pub fn reconfigure_all<'a>(
+    pub(crate) fn reconfigure_all<'a>(
         authorities: impl IntoIterator<Item = &'a Self>,
         limit: ResourceLimit,
     ) -> anyhow::Result<()> {

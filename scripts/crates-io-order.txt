@@ -13,6 +13,7 @@ nxrt-memory-api
 nxrt-loader
 onnx-std
 nxrt-optimizer
+nxrt-protocol-trace
 nxrt-memory-governor
 nxrt-virtual-memory
 nxrt-memory
@@ -36,7 +37,6 @@ nxrt-preprocess
 nxrt-router
 nxrt-comfyui-config
 nxrt-kv
-nxrt-protocol-trace
 nxrt-scheduler
 nxrt-regex-automata
 nxrt-fancy-regex

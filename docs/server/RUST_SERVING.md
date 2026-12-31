@@ -45,6 +45,8 @@ a deployment.
 For shared physical memory, pass a `BackingPool` and the precise device
 domains to `ResourceManager::shared_backing`. Each allocation consumes its
 local limit and one common charge. The pool never grants buffer access.
+Configure shared limits on the manager. A conflicting explicit engine limit
+fails at binding, including on repeat binding.
 On the same host ledger use `try_acquire` for immediate decisions or
 `request(...).acquire(deadline)` on a blocking worker. Cancel through a
 clone of the request. Before committing external effects, reserve sink
@@ -55,7 +57,7 @@ credit and check the actual publication outcome.
 | Question | Observation |
 | --- | --- |
 | What would fit? | `ResourcePlan::snapshot` reports a derived budget and reservation breakdown. It grants no capacity. |
-| What is charged? | `resources.host_ledger()?` reports used and available bytes. Its `ledger()` exposes peak, pending growth and cumulative returned bytes per tier. |
+| What is charged? | `resources.host_ledger()?` reports used and available bytes. It also exposes peak, pending growth and cumulative returned bytes per tier. |
 | What is resident? | `resources.allocation_registry().snapshot()?` separates reservations, known physical and mapped bytes, and unknown allocations. |
 | What can be reused? | Consult the owning cache, for example `LargeAllocCacheStats::retained_bytes`. A retained block remains subject to its owner's reuse rules. |
 | Which returns are pending? | Mechanism snapshots report queued release and quarantined bytes. Neither is free capacity. |
