@@ -71,3 +71,10 @@ projection at compilation as well as discovery. A name or cached tag
 alone cannot authorize exporter-specific arithmetic. When plugin and
 fallback both decline a model function, give the expanded body its own
 bounded preparation round before selecting kernels for its local opset.
+
+For fixed feedback, route successful synchronous and deferred completions
+through `ReadyFixedBundleStep::settled`. Check the write ticket after the
+provider settles and before handing back the candidate. Preserve provider
+errors during concurrent cancellation. Final publication must still
+arbitrate a later cancellation. Use protected outputs when callers need
+their original buffers on abort.

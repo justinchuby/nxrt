@@ -220,6 +220,60 @@ impl FeedbackSubmission for Submitted {
 }
 
 #[test]
+fn cancellation_while_settling_never_returns_ready() -> Result<()> {
+    let (mut first, mut next, source) = pair()?;
+    let head = StateHandle::new(first.origin.version(Box::new(source.clone())));
+    let old = head.pin()?;
+    let host = HostTensorAllocator::standalone();
+    let mut outputs = [host.zeros(Float32, vec![4])?, host.zeros(Float32, vec![4])?];
+    for submitted in [false, true] {
+        let ticket = head.reserve(old.version())?;
+        let receipt = ticket.receipt();
+        source.cancel.set(Some(ticket.cancellation()));
+        // Stage reads its base, finish reads its successor. Both complete
+        // their private output writes before cancelling the original ticket.
+        let mut driver = Driver::new(first.storage(), None);
+        driver.next_result = Some(Box::new(source.clone()));
+        first.kernel = Box::new(driver);
+        let plan = first.plan_step(ticket)?;
+        let result = if submitted {
+            plan.submit_preserving(&host, BOTH, &[], &mut outputs)?
+                .finish()
+        } else {
+            plan.stage_preserving(&host, BOTH, &[], &mut outputs)
+        };
+        assert!(
+            matches!(
+                result,
+                Err(SessionError::StateConflict(StateConflict::Cancelled))
+            ),
+            "cancelled provider completion returned the wrong outcome, submitted={submitted}"
+        );
+        drop(result);
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+        assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+        for out in &outputs {
+            assert_eq!(out.try_as_host_bytes()?, &[0; 16]);
+        }
+    }
+    assert_eq!(source.reads.get(), 2);
+    let limits = ResidentTransferLimits {
+        host_staging: 64,
+        ..BOTH
+    };
+    let pin = next
+        .plan_step(head.reserve(old.version())?)?
+        .submit_preserving(&host, limits, &[], &mut outputs)?
+        .finish()?
+        .publish()?;
+    assert_eq!(pin.version().epoch(), 1);
+    assert_eq!(source.reads.get(), 3);
+    assert_eq!(outputs[0].try_as_host_bytes()?, &[2; 16]);
+    assert_eq!(outputs[1].try_as_host_bytes()?, &[1; 16]);
+    Ok(())
+}
+
+#[test]
 fn cancelled_successor_cannot_advance_a_replacement_at_the_same_epoch() -> Result<()> {
     let (first, mut next, source) = pair()?;
     let host = HostTensorAllocator::standalone();
@@ -651,10 +705,11 @@ fn protected_outputs_share_the_budget_and_commit_with_the_ticket() -> Result<()>
 
 #[test]
 fn protected_outputs_discard_partial_provider_writes_and_move_the_host_writer() -> Result<()> {
-    struct Partial;
+    struct Partial(WriteCancellation);
     impl FeedbackSnapshot for Partial {
         fn read(&self, out: &mut [TensorMut]) -> EpResult<()> {
             nxrt_ep_api::tensor::host::write_dense_bytes(&mut out[0], &[9; 16])?;
+            assert_eq!(self.0.cancel(), WriteOutcome::Aborted);
             Err(EpError::KernelFailed("second output failed".into()))
         }
     }
@@ -666,10 +721,11 @@ fn protected_outputs_discard_partial_provider_writes_and_move_the_host_writer() 
     let reserve = || writer.reserve(saved.version());
     let mut outputs = [host.zeros(Float32, vec![4])?, host.zeros(Float32, vec![4])?];
     let mut driver = Driver::new(next.storage(), None);
-    driver.next_result = Some(Box::new(Partial));
+    let ticket = reserve()?;
+    driver.next_result = Some(Box::new(Partial(ticket.cancellation())));
     next.kernel = Box::new(driver);
     let failed = next
-        .plan_step_from_host(reserve()?)?
+        .plan_step_from_host(ticket)?
         .submit_preserving(&host, BOTH, &[], &mut outputs)?
         .finish()
         .err()

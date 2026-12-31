@@ -346,11 +346,7 @@ impl<Source> PreparedDispatch<'_, Source> {
         outputs: &mut [TensorMut],
     ) -> Result<ReadyFixedBundleStep<Source>> {
         let candidate = self.target.stage(self.base.get(), inputs, outputs)?;
-        Ok(ReadyFixedBundleStep {
-            ticket: self.ticket,
-            candidate,
-            outputs: (),
-        })
+        ReadyFixedBundleStep::settled(self.ticket, candidate, ())
     }
 
     fn submit<D>(
@@ -524,12 +520,7 @@ impl<Source> PendingFixedBundleStep<Source> {
         let result = pending
             .complete()
             .map_err(|e| origin.error("complete", e))?;
-        self.ticket.ensure_active()?;
-        Ok(ReadyFixedBundleStep {
-            ticket: self.ticket,
-            candidate: origin.version(result.state),
-            outputs: result.outputs,
-        })
+        ReadyFixedBundleStep::settled(self.ticket, origin.version(result.state), result.outputs)
     }
 
     /// Collect the final named ordinary outputs of any submitted chain
@@ -560,12 +551,7 @@ impl<Source> PendingFixedBundleStep<Source> {
         outputs
             .read(&mut staged.views()?)
             .map_err(|e| candidate.origin.error("read named outputs", e))?;
-        ticket.ensure_active()?;
-        Ok(ReadyFixedBundleStep {
-            ticket,
-            candidate,
-            outputs: staged,
-        })
+        ReadyFixedBundleStep::settled(ticket, candidate, staged)
     }
 
     /// Finish into private outputs. Skip output delivery if cancellation
@@ -576,11 +562,7 @@ impl<Source> PendingFixedBundleStep<Source> {
             return Err(conflict.into());
         }
         let candidate = self.pending.finish(outputs)?;
-        Ok(ReadyFixedBundleStep {
-            ticket: self.ticket,
-            candidate,
-            outputs: (),
-        })
+        ReadyFixedBundleStep::settled(self.ticket, candidate, ())
     }
 }
 
@@ -669,12 +651,7 @@ impl<Source> ReadyFixedBundleStep<Source> {
         self,
         outputs: FixedOutputReadback,
     ) -> Result<ReadyFixedBundleStep<Source, FixedOutputReadback>> {
-        self.ticket.ensure_active()?;
-        Ok(ReadyFixedBundleStep {
-            ticket: self.ticket,
-            candidate: self.candidate,
-            outputs,
-        })
+        ReadyFixedBundleStep::settled(self.ticket, self.candidate, outputs)
     }
 
     /// Continue on this or another program without publishing the intermediate
@@ -706,16 +683,27 @@ impl<Source> ReadyFixedBundleStep<Source> {
 }
 
 impl<Source, Outputs> ReadyFixedBundleStep<Source, Outputs> {
+    // A provider call can settle after cancellation or writer replacement.
+    // Propagate provider errors first. Only hand a successful result back to
+    // a live attempt. Publication still arbitrates a later cancellation.
+    fn settled(
+        ticket: WriteTicket<Source>,
+        candidate: FixedBundleVersion,
+        outputs: Outputs,
+    ) -> Result<Self> {
+        ticket.ensure_active()?;
+        Ok(Self {
+            ticket,
+            candidate,
+            outputs,
+        })
+    }
+
     /// Prepare a complete recovery copy under the same reservation.
     pub fn with_host_standby(self, host: &HostTensorAllocator, limit: usize) -> Result<Self> {
         self.ticket.ensure_active()?;
         let candidate = self.candidate.with_host_standby(host, limit)?;
-        self.ticket.ensure_active()?;
-        Ok(Self {
-            ticket: self.ticket,
-            candidate,
-            outputs: self.outputs,
-        })
+        Self::settled(self.ticket, candidate, self.outputs)
     }
 }
 
