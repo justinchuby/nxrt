@@ -1,0 +1,245 @@
+use super::*;
+use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ir::Dim::{Static, Symbolic};
+use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
+use nxrt_model_io::{ModelFormat, WeightExport, program};
+use nxrt_session::ExecutionProviderOrder;
+use serde_json::json;
+
+const DECL: &str = r#"
+schema_version: v3
+default: step
+components:
+  decoder: {graph: decoder.onnx}
+programs:
+  step:
+    inputs:
+      ids: {dtype: int64, shape: [1, n]}
+      pos: {dtype: int64, shape: [1, n]}
+      mask: {dtype: int64, shape: [1, total]}
+      cache: {dtype: int64, shape: [1, past]}
+    outputs:
+      logits: {dtype: float32, shape: [1, n, 4]}
+      cache: {dtype: int64, shape: [1, total]}
+    body:
+      - invoke:
+          component: decoder
+          inputs: {x: ids, prior: cache, positions: pos, attention: mask}
+          outputs: {scores: row, next: history}
+      - emit: {output: logits, value: row}
+      - emit: {output: cache, value: history}
+interfaces:
+  generate:
+    program: step
+    contract: pkg.nxrt.text.generate@1
+    parameters:
+      tokenizer: text.json
+      add_special: false
+      parse_special: false
+      ids: ids
+      positions: pos
+      mask: mask
+      logits: logits
+      feedback: matching_zero
+      vocab_size: 4
+      max_rows: 8
+      stop_ids: [3]
+      sampling: {select: greedy}
+"#;
+
+fn product() -> Result<program::Product> {
+    let mut g = Graph::new();
+    g.set_opset_import(String::new(), 17);
+    let n = Symbolic(g.intern_symbol("n"));
+    let past = Symbolic(g.intern_symbol("past"));
+    let total = Symbolic(g.intern_symbol("total"));
+    let mut port =
+        |name: &str, len| g.create_named_value(name, DataType::Int64, vec![Static(1), len]);
+    let x = port("x", n);
+    let prior = port("prior", past);
+    let pos = port("positions", n);
+    let mask = port("attention", total);
+    let next = port("next", total);
+    let masked = port("masked", total);
+    let current = port("current", n);
+    for v in [x, prior, pos, mask] {
+        g.add_input(v);
+    }
+    let scores = g.create_named_value("scores", DataType::Float32, vec![Static(1), n, Static(4)]);
+    g.add_output(scores);
+    g.add_output(next);
+    let table = g.create_named_value("table", DataType::Float32, static_shape([4, 4]));
+    let weights = [
+        0f32, 2., 1., 0., 0., 0., 2., 1., 0., 1., 0., 2., 0., 0., 0., 2.,
+    ];
+    g.set_initializer(
+        table,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![4, 4],
+            weights.into_iter().flat_map(f32::to_le_bytes).collect(),
+        ))),
+    );
+    for (index, (op, a, b, y)) in [
+        ("Concat", prior, x, next),
+        ("Mul", next, mask, masked),
+        ("GatherElements", masked, pos, current),
+        ("Gather", table, current, scores),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut node = Node::new(NodeId(index as _), op, vec![Some(a), Some(b)], vec![y]);
+        if matches!(op, "Concat" | "GatherElements") {
+            node.attributes.insert("axis".into(), Attribute::Int(1));
+        }
+        g.insert_node(node);
+    }
+    let tokenizer = json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2,"end":3},"unk_token":"a"}});
+    let mut doc = parse(DECL, Limits::default())?.document().clone();
+    let mut sample = doc.interfaces["generate"].clone();
+    sample.parameters.as_mut().unwrap().insert(
+        "sampling".into(),
+        json!({"select":"categorical","seed":42,"stages":[{"top_k":2},{"temperature":4}]}),
+    );
+    doc.interfaces.insert("sample".into(), sample);
+    ModelAssembly::new(
+        "decoder",
+        ComponentArtifact::from_graph(g),
+        Arc::new(nxrt_loader::WeightStore::new()),
+    )
+    .asset("text.json", tokenizer.to_string().into_bytes().into())?
+    .finish_program_in(doc.check(Limits::default())?, &NativeDrivers)
+    .map_err(Into::into)
+}
+
+fn exercise(product: &program::Product) -> Result<Vec<GeneratedTokens>> {
+    let resources = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new()?)).into();
+    let mut answers = vec![];
+    for key in ["generate", "sample"] {
+        let mut generator = TextGenerator::from_product(
+            product,
+            key,
+            &resources,
+            HostTensorAllocator::standalone(),
+        )?;
+        assert_eq!(generator.encode("a")?, [0]);
+        let mut run = |ids: &[u32], limit, request, cancel: &dyn Fn() -> bool| {
+            generator.generate(
+                ids,
+                limit,
+                request,
+                crate::ProcessorAllocationScope::standalone(1 << 22),
+                BUDGET,
+                cancel,
+            )
+        };
+        assert!(run(&[0], 9, Default::default(), &|| false).is_err());
+        assert!(run(&[4], 1, Default::default(), &|| false).is_err());
+        let count = std::cell::Cell::new(0);
+        assert!(
+            run(&[1, 0], 6, Default::default(), &|| {
+                count.set(count.get() + 1);
+                count.get() > 3
+            })
+            .is_err()
+        );
+        let answer = run(&[1, 0], 6, Default::default(), &|| false)?;
+        assert_eq!(answer, run(&[1, 0], 6, Default::default(), &|| false)?);
+        assert_eq!(answer.consumed, 1 + answer.selected.len());
+        let greedy = run(
+            &[1, 0],
+            6,
+            SelectionRequest {
+                sampling: Some(json!({"select":"greedy"})),
+                ..Default::default()
+            },
+            &|| false,
+        )?;
+        assert_eq!(
+            greedy,
+            GeneratedTokens {
+                selected: vec![1, 2, 3],
+                stopped: true,
+                consumed: 4
+            }
+        );
+        if key == "generate" {
+            assert_eq!(answer, greedy);
+        } else {
+            assert_ne!(answer, greedy);
+        }
+        answers.push(answer);
+    }
+    Ok(answers)
+}
+#[test]
+fn generation_reopens_moved_archive_with_both_selection_policies() -> Result<()> {
+    const REOPEN: &str = "NXRT_TEST_GENERATION_REOPEN";
+    if let Some(path) = std::env::var_os(REOPEN) {
+        let reopened = program::Inspection::discover(
+            std::path::Path::new(&path),
+            Limits::default(),
+            &Default::default(),
+        )?
+        .context("missing moved declaration")?
+        .prepare_in(None, &[], 4096, None, &NativeDrivers)?;
+        println!("generated={:?}", exercise(&reopened)?);
+        return Ok(());
+    }
+    let product = product()?;
+    let expected = exercise(&product)?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("original.nxrtpackage");
+    program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+    drop(product);
+    let moved = tmp.path().join("moved.nxrtpackage");
+    std::fs::rename(path, &moved)?;
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "generation_reopens_moved_archive_with_both_selection_policies",
+            "--nocapture",
+        ])
+        .env(REOPEN, &moved)
+        .current_dir(tmp.path())
+        .output()?;
+    ensure!(child.status.success(), "reader failed: {child:?}");
+    let stdout = String::from_utf8(child.stdout)?;
+    assert!(
+        stdout.contains(&format!("generated={expected:?}")),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn reject_invalid_generation_bindings_before_execution() -> Result<()> {
+    for (text, why) in [
+        (
+            DECL.replace("value: history", "value: cache"),
+            "graph result",
+        ),
+        (DECL.replace("[1, past]", "[1, total]"), "ambiguous"),
+        (
+            DECL.replace("positions: pos\n", "positions: ids\n"),
+            "distinct",
+        ),
+        (
+            DECL.replace("select: greedy", "select: greedy, stages: [{top_k: 1}]"),
+            "stages[0]",
+        ),
+        (DECL.replace("stop_ids: [3]", "stop_ids: [4]"), "stop_ids"),
+    ] {
+        let doc = parse(&text, Limits::default())?;
+        let doc = doc.document();
+        let error = NativeDrivers
+            .driver(
+                super::super::generate::CONTRACT,
+                &doc.interfaces["generate"],
+                &doc.programs,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+    }
+    Ok(())
+}

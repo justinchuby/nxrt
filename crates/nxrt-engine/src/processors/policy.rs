@@ -186,6 +186,9 @@ pub struct TokenSelector {
 }
 
 impl TokenSelector {
+    pub(crate) fn needs_text(&self) -> bool {
+        self.options.constraint.is_some()
+    }
     /// Bind the token-selection part of a generation interface. The caller
     /// resolves the tokenizer asset and graph ports before starting a row.
     pub fn bind(
@@ -226,54 +229,7 @@ impl TokenSelector {
             );
         }
         let default = params.get("sampling").context("missing sampling policy")?;
-        let effective = request.sampling.as_ref().unwrap_or(default);
-        if let Some(stages) = effective.get("stages").and_then(Value::as_array) {
-            ensure!(
-                stages.len() <= SamplerSequence::MAX_STAGES,
-                "sampling.stages exceeds 64 entries"
-            );
-        }
-        let policy = Policy::deserialize(effective).context("sampling")?;
-        let greedy = matches!(policy.select, Select::Greedy);
-        let miro = matches!(policy.select, Select::Mirostat);
-        ensure!(
-            miro == policy.mirostat.is_some() && (!miro || policy.stages.len() <= 1),
-            "sampling.mirostat requires select mirostat and at most one fixed temperature"
-        );
-        ensure!(
-            policy.adaptive_p.is_none() || matches!(policy.select, Select::Categorical),
-            "sampling.adaptive_p requires categorical selection"
-        );
-        let mut options = GenerateOptions {
-            greedy,
-            seed: request.seed.or(policy.seed),
-            constraint: request.constraint,
-            logit_bias: request.logit_bias,
-            eos_token_ids: stops,
-            sampler_order: Some(SamplerSequence::new(vec![]).map_err(anyhow::Error::msg)?),
-            ..Default::default()
-        };
-        if let Some(m) = policy.mirostat {
-            let version = match m.version {
-                1 => MirostatVersion::V1,
-                2 => MirostatVersion::V2,
-                _ => bail!("sampling.mirostat.version must be 1 or 2"),
-            };
-            options.mirostat = Some(MirostatConfig {
-                version,
-                tau: m.tau,
-                eta: m.eta,
-            });
-            if let Some(stage) = policy.stages.first() {
-                let Stage::Temperature(Temperature::Fixed(t)) =
-                    serde_json::from_value(stage.clone()).context("sampling.stages[0]")?
-                else {
-                    bail!("sampling.stages[0]: mirostat permits only fixed temperature")
-                };
-                options.temperature = t;
-            }
-        }
-        options.validate().context("sampling")?;
+        let SelectionPlan { options, stages } = lower(default, stops, request)?;
         let mut chain = build_processor_chain(
             &options,
             Some(tokenizer),
@@ -284,44 +240,19 @@ impl TokenSelector {
             None,
         )?;
         let mut infill = None;
-        if !miro {
-            for (index, value) in policy.stages.into_iter().enumerate() {
-                let append = || -> Result<()> {
-                    let stage: Stage = serde_json::from_value(value)?;
-                    ensure!(
-                        !greedy || matches!(stage, Stage::Penalties { .. } | Stage::Dry { .. }),
-                        "greedy permits only penalties and dry"
-                    );
-                    if matches!(stage, Stage::Infill(false)) {
-                        return Ok(());
-                    }
-                    if matches!(stage, Stage::Infill(true)) && infill.is_none() {
-                        let endings = terminal_token_ids(&options);
-                        let fallback = *endings.first().context("infill requires stop_ids")?;
-                        infill = Some(std::sync::Arc::new(InfillContract::new(
-                            tokenizer, endings, fallback,
-                        )?));
-                    }
-                    let mut local = GenerateOptions {
-                        seed: options.seed,
-                        ..Default::default()
-                    };
-                    let kind = stage.lower(&mut local);
-                    local.validate()?;
-                    append_sampler_stage(&mut chain, &local, kind, !greedy, infill.as_ref())
-                };
-                append().with_context(|| format!("sampling.stages[{index}]"))?;
+        for (index, kind, local) in stages {
+            if kind == SamplerStage::Infill && infill.is_none() {
+                let endings = terminal_token_ids(&options);
+                let fallback = *endings.first().context("infill requires stop_ids")?;
+                infill = Some(std::sync::Arc::new(InfillContract::new(
+                    tokenizer, endings, fallback,
+                )?));
             }
+            append_sampler_stage(&mut chain, &local, kind, !options.greedy, infill.as_ref())
+                .with_context(|| format!("sampling.stages[{index}]"))?;
         }
-        if let Some(a) = policy.adaptive_p {
-            let config = AdaptivePConfig {
-                target: a.target,
-                decay: a.decay,
-            };
-            config.validate().context("sampling.adaptive_p")?;
-            if a.target >= 0.0 {
-                chain.add(Box::new(AdaptivePProcessor::new(config)?));
-            }
+        if options.adaptive_p.target >= 0.0 {
+            chain.add(Box::new(AdaptivePProcessor::new(options.adaptive_p)?));
         }
         let rng = crate::sampling::SamplingRng::new(options.seed);
         Ok(Self {
@@ -360,6 +291,105 @@ impl TokenSelector {
         );
         Ok((token, self.options.eos_token_ids.contains(&token)))
     }
+}
+
+struct SelectionPlan {
+    options: GenerateOptions,
+    stages: Vec<(usize, SamplerStage, GenerateOptions)>,
+}
+pub(crate) fn validate_policy(default: &Value, stops: &[u32]) -> Result<()> {
+    lower(default, stops.to_vec(), SelectionRequest::default()).map(drop)
+}
+fn lower(default: &Value, stops: Vec<u32>, request: SelectionRequest) -> Result<SelectionPlan> {
+    let effective = request.sampling.as_ref().unwrap_or(default);
+    if let Some(stages) = effective.get("stages").and_then(Value::as_array) {
+        ensure!(
+            stages.len() <= SamplerSequence::MAX_STAGES,
+            "sampling.stages exceeds 64 entries"
+        );
+    }
+    let policy = Policy::deserialize(effective).context("sampling")?;
+    let greedy = matches!(policy.select, Select::Greedy);
+    let miro = matches!(policy.select, Select::Mirostat);
+    ensure!(
+        miro == policy.mirostat.is_some() && (!miro || policy.stages.len() <= 1),
+        "sampling.mirostat requires select mirostat and at most one fixed temperature"
+    );
+    ensure!(
+        policy.adaptive_p.is_none() || matches!(policy.select, Select::Categorical),
+        "sampling.adaptive_p requires categorical selection"
+    );
+    let mut options = GenerateOptions {
+        greedy,
+        seed: request.seed.or(policy.seed),
+        constraint: request.constraint,
+        logit_bias: request.logit_bias,
+        eos_token_ids: stops,
+        sampler_order: Some(SamplerSequence::new(vec![]).map_err(anyhow::Error::msg)?),
+        ..Default::default()
+    };
+    if let Some(m) = policy.mirostat {
+        let version = match m.version {
+            1 => MirostatVersion::V1,
+            2 => MirostatVersion::V2,
+            _ => bail!("sampling.mirostat.version must be 1 or 2"),
+        };
+        options.mirostat = Some(MirostatConfig {
+            version,
+            tau: m.tau,
+            eta: m.eta,
+        });
+        if let Some(stage) = policy.stages.first() {
+            let Stage::Temperature(Temperature::Fixed(t)) =
+                serde_json::from_value(stage.clone()).context("sampling.stages[0]")?
+            else {
+                bail!("sampling.stages[0]: mirostat permits only fixed temperature")
+            };
+            options.temperature = t;
+        }
+    }
+    options.validate().context("sampling")?;
+    let mut stages = Vec::new();
+    if !miro {
+        for (index, value) in policy.stages.into_iter().enumerate() {
+            let append = || -> Result<()> {
+                let stage: Stage = serde_json::from_value(value)?;
+                ensure!(
+                    !greedy || matches!(stage, Stage::Penalties { .. } | Stage::Dry { .. }),
+                    "greedy permits only penalties and dry"
+                );
+                if matches!(stage, Stage::Infill(false)) {
+                    return Ok(());
+                }
+                if matches!(stage, Stage::Infill(true)) {
+                    ensure!(
+                        !options.eos_token_ids.is_empty(),
+                        "infill requires stop_ids"
+                    );
+                }
+                let mut local = GenerateOptions {
+                    seed: options.seed,
+                    ..Default::default()
+                };
+                let kind = stage.lower(&mut local);
+                local.validate()?;
+                stages.push((index, kind, local));
+                Ok(())
+            };
+            append().with_context(|| format!("sampling.stages[{index}]"))?;
+        }
+    }
+    if let Some(a) = policy.adaptive_p {
+        options.adaptive_p = AdaptivePConfig {
+            target: a.target,
+            decay: a.decay,
+        };
+        options
+            .adaptive_p
+            .validate()
+            .context("sampling.adaptive_p")?;
+    }
+    Ok(SelectionPlan { options, stages })
 }
 
 #[cfg(test)]

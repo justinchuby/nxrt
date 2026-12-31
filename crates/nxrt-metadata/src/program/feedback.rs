@@ -99,68 +99,15 @@ impl Feedback {
         if feedback.bindings.is_empty() {
             return Err(error("supply at least one tensor feedback binding"));
         }
-        if p.publication != Publication::CommitOnly
-            || p.body.iter().skip(1).any(|step| {
-                !matches!(
-                    step,
-                    Step::Emit(Emit {
-                        mode: Mode::Replace,
-                        ..
-                    })
-                )
-            })
-        {
-            return Err(error(
-                "tensor feedback requires one direct call followed by committed replacement outputs",
-            ));
-        }
+        validate_successors(p, feedback.bindings.iter().map(|(k, b)| (k, &b.output)))?;
         let mut expected = p.clone();
         let Some(Step::Invoke(call)) = expected.body.first_mut() else {
             return Err(error("use a direct invocation for tensor feedback"));
         };
-        // Only a graph result can advance a feedback binding. Matching dtype
-        // and shape alone would also accept re-emitting the previous input.
-        let results = call
-            .outputs
-            .values()
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut sources = std::collections::BTreeMap::new();
-        for step in &p.body[1..] {
-            if let Step::Emit(emit) = step {
-                let result = match &emit.value {
-                    Some(Operand::Name(value)) if results.contains(value) => Some(value),
-                    _ => None,
-                };
-                sources
-                    .entry(&emit.output)
-                    .and_modify(|source| *source = None)
-                    .or_insert(result);
-            }
-        }
         let mut groups = Names::new();
-        let mut outputs = std::collections::BTreeSet::new();
         for (input, binding) in &feedback.bindings {
             let output = &binding.output;
             let hint = &binding.hints;
-            let Some(Some(source)) = sources.get(output) else {
-                return Err(error(format!(
-                    "bindings.{input}: publish {output} exactly once from a graph result"
-                )));
-            };
-            if !outputs.insert(source) {
-                return Err(error(format!(
-                    "bindings.{input}: choose a unique successor instead of {output}"
-                )));
-            }
-            if !call
-                .inputs
-                .values()
-                .any(|operand| matches!(operand,Operand::Name(name) if name==input))
-            {
-                return Err(error(format!(
-                    "bindings.{input}: feed the declared input to the graph"
-                )));
-            }
             if binding.graph_default {
                 if call.inputs.remove(input) != Some(Operand::Name(input.clone())) {
                     return Err(error(format!(
@@ -244,4 +191,72 @@ impl Feedback {
         }
         Ok(feedback)
     }
+}
+
+/// Check direct tensor feedback provenance independently of the extent
+/// recurrence and initialization policy of the consuming contract.
+pub fn validate_successors<'a>(
+    p: &Program,
+    pairs: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Result<(), MetadataError> {
+    if p.publication != Publication::CommitOnly
+        || p.body.iter().skip(1).any(|step| {
+            !matches!(
+                step,
+                Step::Emit(Emit {
+                    mode: Mode::Replace,
+                    ..
+                })
+            )
+        })
+    {
+        return Err(error(
+            "tensor feedback requires one direct call followed by committed replacement outputs",
+        ));
+    }
+    let Some(Step::Invoke(call)) = p.body.first() else {
+        return Err(error("use a direct invocation for tensor feedback"));
+    };
+    // Only a graph result can advance a feedback binding. Matching dtype
+    // and shape alone would also accept re-emitting the previous input.
+    let results = call
+        .outputs
+        .values()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut sources = std::collections::BTreeMap::new();
+    for step in &p.body[1..] {
+        if let Step::Emit(emit) = step {
+            let result = match &emit.value {
+                Some(Operand::Name(value)) if results.contains(value) => Some(value),
+                _ => None,
+            };
+            sources
+                .entry(&emit.output)
+                .and_modify(|source| *source = None)
+                .or_insert(result);
+        }
+    }
+    let mut outputs = std::collections::BTreeSet::new();
+    for (input, output) in pairs {
+        let Some(Some(source)) = sources.get(output) else {
+            return Err(error(format!(
+                "bindings.{input}: publish {output} exactly once from a graph result"
+            )));
+        };
+        if !outputs.insert(source) {
+            return Err(error(format!(
+                "bindings.{input}: choose a unique successor instead of {output}"
+            )));
+        }
+        if !call
+            .inputs
+            .values()
+            .any(|operand| matches!(operand,Operand::Name(name) if name==input))
+        {
+            return Err(error(format!(
+                "bindings.{input}: feed the declared input to the graph"
+            )));
+        }
+    }
+    Ok(())
 }

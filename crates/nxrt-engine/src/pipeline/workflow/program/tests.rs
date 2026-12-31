@@ -1,5 +1,6 @@
 use super::*;
 mod completion;
+mod generate;
 mod host;
 mod quantized_feedback;
 mod recovery_groups;
