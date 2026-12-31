@@ -100,6 +100,9 @@ of a specialized GGUF call. Resolve imported runtime revisions on existing
 nodes and require explicit revisions on graph-free rewrite proposals.
 Test registration and whole-graph replay separately. Count discovery on
 the actual reloaded compile and exercise every positional result.
+For terminal packed heads, share matrix geometry checks with emission.
+Preserve exposed logits alongside sampled tokens and keep multi-bank,
+gated and half-bias opportunities in compound selection.
 
 For packed projection compounds, preserve the GGUF format separately from
 activation arithmetic. Check both bank lengths against the logical shape and

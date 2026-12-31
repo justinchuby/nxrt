@@ -5124,3 +5124,65 @@ fn metal_spatial_source_ablation() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn terminal_projection_replay_checks_all_ports_and_preserves_selection() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, RUNTIME_DOMAIN, packed_matmul, sample_logits, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    g.set_opset_import(RUNTIME_DOMAIN, 1);
+    let x = g.create_value(DataType::Float32, static_shape([1, 32]));
+    let w = g.create_value(DataType::Uint8, static_shape([136]));
+    let c = g.create_value(DataType::Float32, static_shape([4]));
+    let params = g.create_value(DataType::Float32, static_shape([sample_logits::PARAMS_LEN]));
+    let [raw, scores] =
+        std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([1, 4])));
+    let token = g.create_value(DataType::Int32, static_shape([sample_logits::RESULT_LEN]));
+    g.set_inputs(vec![x, w, c, params]);
+    g.set_outputs(vec![raw, scores, token]);
+    let mut projection = Node::new(
+        NodeId(0),
+        packed_matmul::OP,
+        vec![Some(x), Some(w)],
+        vec![raw],
+    )
+    .with_domain(RUNTIME_DOMAIN);
+    projection
+        .attributes
+        .insert("format".into(), Attribute::String("gguf:q8_0".into()));
+    projection
+        .attributes
+        .insert("shape".into(), Attribute::Ints(vec![4, 32]));
+    g.insert_node(projection);
+    g.insert_node(Node::new(
+        NodeId(1),
+        "Add",
+        vec![Some(c), Some(raw)],
+        vec![scores],
+    ));
+    g.insert_node(
+        Node::new(
+            NodeId(2),
+            sample_logits::OP,
+            vec![Some(scores), Some(params)],
+            vec![token],
+        )
+        .with_domain(RUNTIME_DOMAIN),
+    );
+    assert_eq!(plan::lowered(&g, true)?.unwrap().steps.len(), 3);
+    assert!(plan::lowered(&g, false)?.is_none());
+    for (id, dims) in [
+        (w, vec![132]),
+        (x, vec![2, 32]),
+        (raw, vec![1, 1]),
+        (c, vec![5]),
+        (params, vec![6]),
+    ] {
+        let mut bad = g.clone();
+        bad.value_mut(id).set_shape(static_shape(dims));
+        assert!(plan::lowered(&bad, true)?.is_none());
+    }
+    g.set_opset_import(RUNTIME_DOMAIN, 2);
+    assert!(plan::lowered(&g, true)?.is_none());
+    Ok(())
+}
