@@ -348,9 +348,7 @@ fn operand(
     };
     let scale = ctx.resolve(&dq.inputs[1])?;
     let float8 = float8.map(|(_, format)| format);
-    // Fused kernels decode FP8 only for weights; FP8 activations use their ordinary DQ output.
-    if (float8.is_some() && !weight)
-        || (packing == 0 && float8.is_none() && !integer8(ctx.dtype_of(data)))
+    if (packing == 0 && float8.is_none() && !integer8(ctx.dtype_of(data)))
         || ctx.dtype_of(scale) != F32
         || !(shape.len() == 2 || (weight && shape.len() == 3))
     {
@@ -767,10 +765,7 @@ impl Product<'_> {
         if total == 0 || self.k == 0 {
             return Ok(Some((ctx.zeros(shape, F32)?, None)));
         }
-        if self.w.float8.is_some() {
-            if self.pattern.x.is_some() {
-                return Ok(None);
-            }
+        if self.w.float8.is_some() && self.pattern.x.is_none() {
             if let Some((y, path)) = self.float8_gemv(ctx, shape)? {
                 return Ok(Some((y, Some(path))));
             }
@@ -780,14 +775,18 @@ impl Product<'_> {
                 return Ok(Some((y, Some("mlx_fp8_dequant_matmul"))));
             }
         }
-        let exact = integer_exact(
-            ctx,
-            self.pattern,
-            self.x,
-            self.w,
-            self.trans_a,
-            self.trans_b,
-        )?;
+        // Byte storage does not imply integer arithmetic. Each FP8 side must
+        // be decoded independently before applying its zero point and scale.
+        let dual_fp8 = self.x.float8.is_some() || self.w.float8.is_some();
+        let exact = !dual_fp8
+            && integer_exact(
+                ctx,
+                self.pattern,
+                self.x,
+                self.w,
+                self.trans_a,
+                self.trans_b,
+            )?;
         // Retain the proven-integer/compensated paths for doubly quantized and packed4 inputs.
         if self.pattern.x.is_none() && self.w.packed == 0 {
             let header = self.weight_only_header();
@@ -815,7 +814,7 @@ impl Product<'_> {
                 )));
             }
         }
-        if self.w.float8.is_some() {
+        if self.w.float8.is_some() && self.pattern.x.is_none() {
             return Ok(None);
         }
         let Some(threads) = total.checked_mul(32) else {
@@ -824,10 +823,20 @@ impl Product<'_> {
         let indices = self
             .routing
             .map_or_else(|| ctx.scalar_i32(0), |r| r.indices);
+        let mut header = String::from(HEADER);
+        for (name, format) in [("mlx_x_code", self.x.float8), ("mlx_w_code", self.w.float8)] {
+            if let Some(f) = format {
+                header.push_str(&f.metal_scalar(name));
+            } else {
+                header.push_str(&format!(
+                    "inline float {name}(int q) {{ return float(q); }}\n"
+                ));
+            }
+        }
         let y = Kernel {
             name: c"mlx_qdq_matmul",
             source: SOURCE,
-            header: HEADER,
+            header: &header,
             templates: &self.simd_templates(exact),
             shape,
             dtype: F32,
@@ -848,6 +857,7 @@ impl Product<'_> {
         )?;
         let packed = self.x.packed != 0 || self.w.packed != 0;
         let path = match (packed, exact) {
+            (_, false) if dual_fp8 => "mlx_qdq_fp8_matmul",
             (true, true) => "mlx_qdq_packed4_integer_matmul",
             (true, false) => "mlx_qdq_packed4_matmul",
             (false, true) => "mlx_qdq_integer_matmul",
@@ -961,13 +971,9 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
     } else {
         None
     };
-    if pattern.x.is_some()
-        && quantized_x.is_none()
-        && (w.float8.is_none() || !node.domain.is_empty())
-    {
+    if pattern.x.is_some() && quantized_x.is_none() {
         return Ok(false);
     }
-    // Resolve ordinary DQ output for FP8 activations, rather than reading codes as integers.
     let x = if let Some(x) = quantized_x {
         x
     } else {

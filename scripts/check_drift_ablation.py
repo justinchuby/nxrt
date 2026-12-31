@@ -55,6 +55,7 @@ class Case:
     def write(self, path):
         graph = h.make_graph(self.nodes, self.name, self.inputs, self.outputs,
                              initializer=self.constants, value_info=self.info)
+        # export-precision: FP16 and BF16 synthetic probes compare exact projection kernels
         save(h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=12), path)
 
 

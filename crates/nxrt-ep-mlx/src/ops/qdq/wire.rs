@@ -3,7 +3,7 @@
 use super::*;
 use crate::engine::{OutRef, TensorRef};
 
-fn valid_operand(node: &NodeView, data: usize, scale: usize, weight: bool, rank: usize) -> bool {
+fn valid_operand(node: &NodeView, data: usize, scale: usize, rank: usize) -> bool {
     let (Some(codes), Some(scales)) = (node.input_info(data), node.input_info(scale)) else {
         return false;
     };
@@ -11,7 +11,7 @@ fn valid_operand(node: &NodeView, data: usize, scale: usize, weight: bool, rank:
         codes.dtype,
         ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
     ) || crate::engine::packed4_signed(codes.dtype).is_some()
-        || (weight && Format::from_onnx(codes.dtype).is_some());
+        || Format::from_onnx(codes.dtype).is_some();
     supported
         && codes.shape.len() == rank
         && scales.dtype == FLOAT
@@ -39,9 +39,9 @@ pub(in crate::ops) fn valid_wire(
     (!grouped || (y == FLOAT && transpose == 0))
         && matches!(transpose, 0 | 1)
         && weight_product_supported(Format::from_onnx(w.dtype).is_some(), cast, y)
-        && valid_operand(node, 1, 2, true, if grouped { 3 } else { 2 })
+        && valid_operand(node, 1, 2, if grouped { 3 } else { 2 })
         && if node.input_present(4) {
-            valid_operand(node, 0, 4, false, 2)
+            y == FLOAT && valid_operand(node, 0, 4, 2)
         } else {
             !node.input_present(5)
         }
