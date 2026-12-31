@@ -2310,6 +2310,16 @@ fn sdk_publishes_ordered_events_and_revisions_after_commit() -> anyhow::Result<(
         desc[0]["availability"]["io"]["families"]["pulse"]["kind"],
         "events"
     );
+    assert_eq!(desc[0]["availability"]["io"]["preview"], false);
+    assert!(
+        inspect()?
+            .resolve(None, Some(("nxrt.publications", 1)))?
+            .prepare_preview()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("commit_only")
+    );
     let mut model = inspected
         .resolve(None, Some(("nxrt.publications", 1)))?
         .prepare_publications()?;
@@ -2407,6 +2417,101 @@ fn sdk_publishes_ordered_events_and_revisions_after_commit() -> anyhow::Result<(
     );
     assert_eq!(first.transaction, *transaction);
     assert_eq!(last.transaction, *transaction);
+
+    use nxrt_engine::application::{
+        Preview, PreviewOutcome, Revision, Run, Session, TensorPacket, transport::Delivery,
+    };
+    use nxrt_engine::pipeline::{TurnAbortReason, TurnTransactionOutcome as Decision};
+    fn next(run: &mut Run<Preview>) -> Delivery<Revision, PreviewOutcome> {
+        loop {
+            let epoch = run.control.epoch();
+            match run.output.try_next() {
+                Delivery::Pending => run.control.wait(epoch),
+                value => return value,
+            }
+        }
+    }
+    let inspected = inspect()?;
+    let mut session = Session::<Preview>::prepare(
+        move || {
+            inspected
+                .resolve(None, Some(("nxrt.publications", 1)))?
+                .prepare_preview()
+        },
+        None,
+    )?;
+    let mut too_small = session.start(Preview {
+        inputs: vec![("pixels".into(), TensorPacket::copy(&input)?)],
+        queue: Limits {
+            bytes: 15.try_into()?,
+            ..limits
+        },
+        journal: limits,
+    })?;
+    let Delivery::Terminal(t) = next(&mut too_small) else {
+        panic!("oversized payload escaped")
+    };
+    assert!(matches!(
+        t.resolution,
+        Some(Decision::AbortToBaseline { .. })
+    ));
+    assert!(format!("{:#}", t.error.as_ref().unwrap()).contains("16 bytes"));
+    for cancel in [true, false] {
+        let mut run = session.start(Preview {
+            inputs: vec![("pixels".into(), TensorPacket::copy(&input)?)],
+            queue: Limits {
+                items: 1.try_into()?,
+                bytes: 16.try_into()?,
+            },
+            journal: limits,
+        })?;
+        let held = match next(&mut run) {
+            Delivery::Publication(frame) => frame,
+            Delivery::Terminal(t) => panic!("{t:?}"),
+            _ => panic!("missing revision"),
+        };
+        assert_eq!(
+            held.payload.as_ref().unwrap().to_vec_f32(),
+            [0., 2., 0., 3.]
+        );
+        let tx = held.transaction;
+        assert!(run.control.outcome().is_none());
+        if cancel {
+            run.control.cancel();
+            let Delivery::Terminal(t) = next(&mut run) else {
+                panic!("missing rollback")
+            };
+            let Some(Decision::AbortToBaseline {
+                transaction,
+                reason,
+                streams,
+                ..
+            }) = &t.resolution
+            else {
+                panic!("{t:?}")
+            };
+            assert_eq!(*transaction, tx);
+            assert_eq!(*reason, TurnAbortReason::Cancellation);
+            assert_eq!(streams[0].output, "draft");
+            assert_eq!(streams[0].head, 0);
+            assert!(t.error.is_some());
+            drop(held);
+        } else {
+            drop(held);
+            let Delivery::Publication(end) = next(&mut run) else {
+                panic!("missing finalization")
+            };
+            assert_eq!(end.operation, Op::Finalize);
+            let Delivery::Terminal(t) = next(&mut run) else {
+                panic!("missing commit")
+            };
+            assert!(
+                matches!(t.resolution,Some(Decision::Committed{transaction,..}) if transaction==tx),
+                "{t:?}"
+            );
+            assert!(t.error.is_none());
+        }
+    }
     Ok(())
 }
 
