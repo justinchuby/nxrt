@@ -27,18 +27,21 @@ pub(super) fn tokenizer_asset(
 }
 
 /// A source-bound decoder ready for file export, without a session or runtime rewrites.
-pub struct GgufExport {
-    pub graph: nxrt_ir::Graph,
-    pub weights: Arc<nxrt_loader::WeightStore>,
-    pub metadata: Option<nxrt_metadata::InferenceMetadata>,
+pub enum GgufExport {
+    Graph(Box<nxrt_ir::Graph>, Arc<nxrt_loader::WeightStore>),
+    Programs(Box<nxrt_model_io::program::Product>),
+}
+pub enum GgufTarget<'a> {
+    Graph,
+    Workflow(&'a str),
+    Package(&'a str),
 }
 
-/// Admit the same complete split set as Native generation. A graph-only export
-/// needs no tokenizer. A named workflow derives its stop IDs from member zero.
+/// Resolve all split members before constructing the shared decoder product.
 pub fn import_gguf_decoder(
     path: &Path,
     mapping: Arc<dyn ExternalMappingAdmission>,
-    workflow_artifact: Option<&str>,
+    target: GgufTarget<'_>,
 ) -> anyhow::Result<GgufExport> {
     let policy = super::GgufImportPolicy::default();
     let limits = nxrt_loader::OnnxLoadLimits::default();
@@ -57,7 +60,7 @@ pub fn import_gguf_decoder(
         || Ok(()),
     )?;
     validate_source_order(&selection, &group)?;
-    let decoder = onnx_gguf_importer::build(
+    let mut decoder = onnx_gguf_importer::build(
         &group,
         onnx_gguf_importer::BuildOptions {
             sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
@@ -69,16 +72,22 @@ pub fn import_gguf_decoder(
         },
     )
     .context("build a standalone GGUF decoder for ONNX export")?;
-    let metadata = if let Some(name) = workflow_artifact {
+    let assets = if matches!(target, GgufTarget::Package(_)) {
         let source = &sources[group.index().source_order[0]];
-        let tokenizer = tokenizer_asset(&group)
+        let t = tokenizer_asset(&group)
             .load_from_gguf_source(source)
-            .context(
-                "workflow export needs embedded GGUF tokenizer facts, or use -o for a graph alone",
-            )?;
-        let declaration = decoder.export_metadata(name, &tokenizer.facts)?;
-        nxrt_mobius::metadata::check_json_size(&declaration, policy.metadata_bytes.get())?;
-        Some(declaration)
+            .context("package generation requires the GGUF tokenizer, use -o for a bare graph")?;
+        ensure!(
+            t.tokenizer.canonical_serialized_bytes() <= policy.metadata_bytes.get() as u64,
+            "tokenizer exceeds the metadata byte budget"
+        );
+        Some(nxrt_mobius::assembly::program::DecoderAssets {
+            tokenizer: serde_json::to_vec(t.tokenizer.inner())?.into(),
+            stop_ids: t.facts.eos_token_id,
+            add_special: false,
+            parse_special: true,
+            sampling: serde_json::json!({"select":"greedy"}),
+        })
     } else {
         None
     };
@@ -91,11 +100,15 @@ pub fn import_gguf_decoder(
     for source in &sources {
         source.verify_unchanged()?;
     }
-    Ok(GgufExport {
-        graph,
-        weights,
-        metadata,
-    })
+    match target {
+        GgufTarget::Graph => Ok(GgufExport::Graph(Box::new(graph), weights)),
+        GgufTarget::Workflow(name) | GgufTarget::Package(name) => {
+            decoder.graph = graph;
+            let product =
+                nxrt_mobius::assembly::program::decoder_product(decoder, weights, name, assets)?;
+            Ok(GgufExport::Programs(Box::new(product)))
+        }
+    }
 }
 
 /// Resolve the container and model-family pairing at ingress. Execution only

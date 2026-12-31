@@ -5,6 +5,9 @@ use nxrt_ir::{DataType, Graph, ValueId, graph_rewrite::InitializerResolver};
 use nxrt_metadata::program::{resolve::*, *};
 use std::collections::BTreeSet;
 
+mod decoder;
+pub use decoder::{DecoderAssets, decoder_product};
+
 struct Facts<'a>(Names<Signature>, &'a dyn Environment);
 impl Environment for Facts<'_> {
     fn driver(&self, id: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {

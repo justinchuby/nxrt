@@ -1,27 +1,9 @@
 //! Request-local token generation over a tensor program. The program owns
 //! numerical computation. Only the driver advances the consumed history.
 use super::*;
+pub(super) use generation::CONTRACT;
+use generation::Generation;
 use nxrt_model_io::{TokenizationOptions, Tokenizer, program::Product};
-use serde::Deserialize;
-
-pub(super) const CONTRACT: &str = "pkg.nxrt.text.generate@1";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Parameters {
-    tokenizer: String,
-    add_special: bool,
-    parse_special: bool,
-    ids: String,
-    mask: Option<String>,
-    positions: Option<String>,
-    logits: String,
-    feedback: String,
-    max_rows: usize,
-    vocab_size: usize,
-    stop_ids: Vec<u32>,
-    sampling: serde_json::Value,
-}
 struct History {
     dtype: DataType,
     shape: Vec<usize>,
@@ -29,7 +11,7 @@ struct History {
 }
 struct Binding {
     entry: String,
-    ports: Parameters,
+    ports: Generation,
     history: Names<History>,
 }
 
@@ -41,27 +23,9 @@ pub(super) fn support(view: &Interface, programs: &Names<Program>) -> Outcome<()
 
 impl Binding {
     fn new(view: &Interface, programs: &Names<Program>) -> Result<Self> {
-        ensure!(
-            view.contract.as_deref() == Some(CONTRACT)
-                && view.programs.is_none()
-                && view.inputs.is_none()
-                && view.outputs.is_none(),
-            "bind one generation program with explicit parameter ports"
-        );
+        let b = Generation::decode(view)?;
         let entry = view.program.as_ref().context("supply a logits program")?;
         let p = programs.get(entry).context("unknown logits program")?;
-        let b: Parameters = serde_json::from_value(serde_json::to_value(&view.parameters)?)
-            .context("generation parameters")?;
-        ensure!(
-            b.feedback == "matching_zero"
-                && (1..=i64::MAX as usize).contains(&b.max_rows)
-                && (1..=u32::MAX as usize).contains(&b.vocab_size),
-            "use matching_zero with positive max_rows and vocab_size"
-        );
-        ensure!(
-            b.sampling.is_object() && b.stop_ids.iter().all(|id| (*id as usize) < b.vocab_size),
-            "declare sampling policy and in-range stop_ids"
-        );
         crate::processors::policy::validate_policy(&b.sampling, &b.stop_ids)?;
         let mut direct = std::collections::BTreeSet::new();
         let ids = &p.inputs.get(&b.ids).context("missing token IDs")?.shape;
@@ -217,12 +181,7 @@ impl TextGenerator {
                 "components.{name}: generation requires tensor-only graphs without effects"
             );
         }
-        let path = &binding.ports.tokenizer;
-        let source = product
-            .assets()
-            .get(path)
-            .with_context(|| format!("include tokenizer {path}"))?;
-        let tokenizer = Tokenizer::from_json_bytes(source.as_slice(), path)?;
+        let tokenizer = nxrt_model_io::program::generation_tokenizer(product, &binding.ports)?;
         let runtime = ProgramRuntime::from_product(
             product,
             &[&binding.entry],

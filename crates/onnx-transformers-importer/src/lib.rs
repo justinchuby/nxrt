@@ -551,56 +551,28 @@ pub fn import_for_export(
     }
     let imported = import_checkpoint(directory, admission, options)
         .context("import local Transformers decoder")?;
-    let metadata = target
-        .artifact()
-        .map(|name| decoder_export_metadata(directory, &imported.model, name))
-        .transpose()?;
+    if let Some(name) = target.artifact() {
+        let assets = if matches!(target, ExportTarget::Package(_)) {
+            Some(generation::assets(directory)?)
+        } else {
+            None
+        };
+        let product = nxrt_mobius::assembly::program::decoder_product(
+            imported.model,
+            imported.weights,
+            name,
+            assets,
+        )?;
+        return Ok(CheckpointExport::Programs(Box::new(product)));
+    }
     Ok(CheckpointExport::Single(Box::new(SingleGraphExport {
         graph: imported.model.graph,
         weights: imported.weights,
-        metadata,
+        metadata: None,
     })))
 }
 
-/// Bind an imported decoder to an ONNX workflow using the checkpoint's actual
-/// stop IDs. A plain graph export does not require tokenizer facts.
-pub fn decoder_export_metadata(
-    directory: &Path,
-    model: &BuiltModel,
-    artifact: &str,
-) -> Result<nxrt_metadata::InferenceMetadata> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum StopIds {
-        One(u32),
-        Many(Vec<u32>),
-    }
-    #[derive(Deserialize)]
-    struct Tokens {
-        eos_token_id: StopIds,
-        bos_token_id: Option<u32>,
-        pad_token_id: Option<u32>,
-    }
-    let tokens: Tokens = serde_json::from_slice(&read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?)
-        .context("workflow export needs eos_token_id in config.json as an integer or list, or export a graph alone with -o")?;
-    let facts = nxrt_metadata::TokenFacts {
-        eos_token_id: match tokens.eos_token_id {
-            StopIds::One(id) => vec![id],
-            StopIds::Many(ids) => ids,
-        },
-        bos_token_id: tokens.bos_token_id,
-        pad_token_id: tokens.pad_token_id,
-        ..Default::default()
-    };
-    ensure!(
-        facts
-            .eos_token_id
-            .iter()
-            .all(|&id| (id as usize) < model.output_vocab),
-        "config.json eos_token_id must be within the decoder output vocabulary"
-    );
-    Ok(model.export_metadata(artifact, &facts)?)
-}
+mod generation;
 
 struct DecoderDefinition {
     model: DenseDefinition,

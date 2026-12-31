@@ -306,6 +306,27 @@ fn checkpoint(
     use anyhow::Context;
     let budget = mapping_budget();
     let workflow = always || sidecar.is_some() || package.is_some();
+    let publish = |product: &nxrt_model_io::program::Product| -> anyhow::Result<()> {
+        if let Some(dir) = &package {
+            nxrt_model_io::program::write(
+                product,
+                dir,
+                ModelFormat::for_path(std::path::Path::new(name)),
+                mode,
+            )?;
+            println!("Wrote ONNX package to {}", dir.display());
+        } else {
+            let path = output
+                .as_ref()
+                .context("choose an ONNX output file or a package")?;
+            let json = nxrt_model_io::program::write_loose(product, path, mode)?;
+            println!("Wrote ONNX model to {}", path.display());
+            if let Some(sidecar) = &sidecar {
+                write_sidecar(sidecar, &json)?;
+            }
+        }
+        Ok(())
+    };
     let (graph, weights, metadata) = if source.is_dir() {
         use onnx_transformers_importer::ExportTarget;
         let target = if package.is_some() {
@@ -319,23 +340,7 @@ fn checkpoint(
             .with_context(|| format!("import Transformers checkpoint {}", source.display()))?;
         match imported {
             onnx_transformers_importer::CheckpointExport::Programs(product) => {
-                if let Some(dir) = package {
-                    nxrt_model_io::program::write(
-                        &product,
-                        &dir,
-                        ModelFormat::for_path(std::path::Path::new(name)),
-                        mode,
-                    )?;
-                    println!("Wrote ONNX package to {}", dir.display());
-                } else {
-                    let path = output.context("choose an ONNX output file or a package")?;
-                    let json = nxrt_model_io::program::write_loose(&product, &path, mode)?;
-                    println!("Wrote ONNX model to {}", path.display());
-                    if let Some(sidecar) = sidecar {
-                        write_sidecar(&sidecar, &json)?;
-                    }
-                }
-                return Ok(());
+                return publish(&product);
             }
             onnx_transformers_importer::CheckpointExport::Single(single) => {
                 (single.graph, single.weights, single.metadata)
@@ -354,10 +359,20 @@ fn checkpoint(
             }
         }
     } else {
-        let imported =
-            nxrt_engine::engine::import_gguf_decoder(source, budget, workflow.then_some(name))
-                .with_context(|| format!("import GGUF decoder {}", source.display()))?;
-        (imported.graph, imported.weights, imported.metadata)
+        use nxrt_engine::engine::{GgufExport, GgufTarget, import_gguf_decoder};
+        let target = if package.is_some() {
+            GgufTarget::Package(name)
+        } else if workflow {
+            GgufTarget::Workflow(name)
+        } else {
+            GgufTarget::Graph
+        };
+        match import_gguf_decoder(source, budget, target)
+            .with_context(|| format!("import GGUF decoder {}", source.display()))?
+        {
+            GgufExport::Graph(graph, weights) => (*graph, weights, None),
+            GgufExport::Programs(product) => return publish(&product),
+        }
     };
     let mut model = nxrt_loader::Model::new(&graph).with_weights(&weights);
     if let Some(metadata) = metadata {
