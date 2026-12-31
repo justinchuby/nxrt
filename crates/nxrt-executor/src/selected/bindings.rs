@@ -2538,7 +2538,7 @@ mod planned_workspace_node_tests {
         ] {
             let mut graph = Graph::new();
             let version = if domain == nxrt_ir::RUNTIME_DOMAIN {
-                24
+                1
             } else {
                 29
             };

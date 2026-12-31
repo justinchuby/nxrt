@@ -627,7 +627,7 @@ impl HostRegionCompiler for CpuExecutionProvider {
                 let opset = lowered.effective_opset(node)?;
                 leaf.context
                     .registry
-                    .lookup(&node.op_type, node.domain(), opset)?
+                    .lookup_node(node, opset)?
                     .lowered_host_work(&lowered, node)
             })
             .collect::<Option<Vec<_>>>()

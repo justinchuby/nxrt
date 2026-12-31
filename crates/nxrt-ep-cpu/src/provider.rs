@@ -416,11 +416,7 @@ impl CpuExecutionProvider {
         let Some(opset) = graph.effective_opset(node) else {
             return Ok(None);
         };
-        let Some(factory) = self
-            .context
-            .registry
-            .lookup(&node.op_type, node.domain(), opset)
-        else {
+        let Some(factory) = self.context.registry.lookup_node(node, opset) else {
             return Ok(None);
         };
         let builder = factory.expert_program(graph, node).map_err(|source| {
@@ -1076,7 +1072,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
         let specialized = specialized_gguf_node(node);
         let (node, opset) = specialized.as_ref().map_or((node, opset), |(s, o)| (s, *o));
-        let factory = self.context.registry.lookup(&node.op_type, node.domain(), opset)
+        let factory = self.context.registry.lookup_node(node, opset)
             .ok_or_else(|| EpError::KernelFailed(format!(
                 "CPU semantic-state inventory has no factory for node '{}' ({} opset{}); use a supported registered operator",
                 node.name, node.op_type, opset
@@ -1089,7 +1085,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         let (node, opset) = specialized.as_ref().map_or((node, opset), |(s, o)| (s, *o));
         self.context
             .registry
-            .lookup(&node.op_type, node.domain(), opset)
+            .lookup_node(node, opset)
             .map_or(nxrt_ep_api::NodeWeightDelivery::Resident, |factory| {
                 factory.weight_delivery(node)
             })
@@ -1106,7 +1102,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         let (node, opset) = specialized.as_ref().map_or((node, opset), |(s, o)| (s, *o));
         self.context
             .registry
-            .lookup(&node.op_type, node.domain(), opset)
+            .lookup_node(node, opset)
             .map_or(Ok(None), |factory| {
                 factory.prepare_static_constants(node, constant_inputs, constants)
             })
@@ -1227,11 +1223,10 @@ impl ExecutionProvider for CpuExecutionProvider {
         } else {
             op.domain()
         };
-        let Some(factory) = self
-            .context
-            .registry
-            .lookup(&op.op_type, op.domain(), opset)
-        else {
+        let Some(factory) = self.context.registry.lookup_node(op, opset) else {
+            if let Some(reason) = self.context.registry.call_mismatch(op, opset) {
+                return KernelMatch::unsupported(reason);
+            }
             if let Some(since) = self
                 .context
                 .registry
@@ -1495,11 +1490,7 @@ impl ExecutionProvider for CpuExecutionProvider {
                 (node, opset)
             }
         };
-        let Some(factory) = self
-            .context
-            .registry
-            .lookup(&node.op_type, node.domain(), opset)
-        else {
+        let Some(factory) = self.context.registry.lookup_node(node, opset) else {
             return Ok(Vec::new());
         };
         factory.expert_bank_metadata(graph, node)
@@ -1528,7 +1519,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         let factory = self
             .context
             .registry
-            .lookup(&op.op_type, op.domain(), opset)
+            .lookup_node(op, opset)
             .ok_or_else(|| EpError::NoEpForOp {
                 domain: if op.domain().is_empty() {
                     "ai.onnx".to_string()
@@ -4063,7 +4054,11 @@ mod tests {
             "QuickGelu",
             "Silu",
         ] {
-            let mut node = Node::new(nxrt_ir::NodeId(0), op, vec![], vec![]);
+            let mut node = crate::kernels::test_call(
+                nxrt_ir::NodeId(0),
+                op,
+                if op == "MatMul" { 2 } else { 3 },
+            );
             node.set_domain("com.microsoft");
             assert!(
                 !ep.supports_op(&node, 1, &[], &[], &[]).is_supported(),
@@ -4074,21 +4069,21 @@ mod tests {
 
         // The fused `FusedMatMulBias` (MatMul+Add) now has a CPU-private
         // kernel, so it is supported and instantiable.
-        let mut fmb = Node::new(nxrt_ir::NodeId(1), "FusedMatMulBias", vec![], vec![]);
+        let mut fmb = crate::kernels::test_call(nxrt_ir::NodeId(1), "FusedMatMulBias", 3);
         fmb.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fmb, 1, &[], &[], &[]).is_supported());
         assert!(ep.get_kernel(&fmb, &[], 1).is_ok());
 
         // The fused `FusedGemm` (MatMul+Add+Relu) now has a CPU-private
         // kernel too, so it is supported and instantiable.
-        let mut fg = Node::new(nxrt_ir::NodeId(2), "FusedGemm", vec![], vec![]);
+        let mut fg = crate::kernels::test_call(nxrt_ir::NodeId(2), "FusedGemm", 3);
         fg.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fg, 1, &[], &[], &[]).is_supported());
         assert!(ep.get_kernel(&fg, &[], 1).is_ok());
 
         // The fused `FusedAttention` (SDPA core) is supported in the CPU domain; its factory needs the synthesized `scale` attribute to
         // instantiate.
-        let mut fa = Node::new(nxrt_ir::NodeId(4), "FusedAttention", vec![], vec![]);
+        let mut fa = crate::kernels::test_call(nxrt_ir::NodeId(4), "FusedAttention", 3);
         fa.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fa, 1, &[], &[], &[]).is_supported());
         fa.attributes

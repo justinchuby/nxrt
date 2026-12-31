@@ -325,7 +325,66 @@ pub trait KernelFactory: Send + Sync {
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>>;
 }
 
+/// Positional contract for a single wire revision. Ranges describe a
+/// required prefix followed by optional slots. A custom check can express
+/// interleaved holes, repeated groups or dependencies between outputs.
+pub struct CallSignature {
+    min_slots: usize,
+    inputs: std::ops::RangeInclusive<usize>,
+    outputs: std::ops::RangeInclusive<usize>,
+    check: fn(&Node) -> bool,
+}
+
+impl CallSignature {
+    pub const fn new(
+        inputs: std::ops::RangeInclusive<usize>,
+        outputs: std::ops::RangeInclusive<usize>,
+    ) -> Self {
+        Self {
+            min_slots: *inputs.start(),
+            inputs,
+            outputs,
+            check: |_| true,
+        }
+    }
+
+    /// A required input after an optional hole increases the minimum
+    /// serialized length without making the intervening operands required.
+    pub const fn min_input_slots(mut self, count: usize) -> Self {
+        assert!(count >= *self.inputs.start() && count <= *self.inputs.end());
+        self.min_slots = count;
+        self
+    }
+
+    pub const fn checked(mut self, check: fn(&Node) -> bool) -> Self {
+        self.check = check;
+        self
+    }
+
+    fn admits(&self, node: &Node, revision: u64) -> bool {
+        fn valid<T>(slots: &[Option<T>], range: &std::ops::RangeInclusive<usize>) -> bool {
+            range.contains(&slots.len()) && slots[..*range.start()].iter().all(Option::is_some)
+        }
+        node.overload.is_empty()
+            && node
+                .version
+                .is_none_or(|v| u64::try_from(v) == Ok(revision))
+            && node.inputs().len() >= self.min_slots
+            && valid(node.inputs(), &self.inputs)
+            && valid(node.outputs(), &self.outputs)
+            && (self.check)(node)
+    }
+}
+
+/// Visibility is independent of the version and port contract.
+#[derive(Clone, Copy)]
+pub enum Exposure {
+    Native,
+    PluginAndNative,
+}
+
 struct Registration {
+    signature: Option<CallSignature>,
     key: OpKey,
     end_version: u64,
     native_only: bool,
@@ -395,6 +454,7 @@ impl OpRegistry {
         factory: Box<dyn KernelFactory>,
     ) {
         self.insert(Registration {
+            signature: None,
             key,
             end_version: u64::MAX,
             native_only: true,
@@ -412,12 +472,73 @@ impl OpRegistry {
         factory: Box<dyn KernelFactory>,
     ) {
         self.insert(Registration {
+            signature: None,
             key,
             end_version,
             native_only: false,
             planning,
             factory,
         });
+    }
+
+    /// Bind one exact schema to the original factory. No wrapping or
+    /// forwarding of provider-specific planning and weight hooks is needed.
+    pub fn register_exact(
+        &mut self,
+        key: OpKey,
+        signature: CallSignature,
+        exposure: Exposure,
+        planning: WorkspacePlanning,
+        factory: Box<dyn KernelFactory>,
+    ) {
+        self.insert(Registration {
+            end_version: key.since_version,
+            key,
+            signature: Some(signature),
+            native_only: matches!(exposure, Exposure::Native),
+            planning,
+            factory,
+        });
+    }
+
+    /// Explain a declined exact registration without constructing a kernel.
+    /// Call this on the cold path after lookup_node returns None.
+    pub fn call_mismatch(&self, node: &Node, opset: u64) -> Option<String> {
+        let entry = self.lookup_entry(&node.op_type, node.domain(), opset)?;
+        let signature = entry.signature.as_ref()?;
+        if signature.admits(node, opset) {
+            return None;
+        }
+        let name = format!("{}::{} at opset {opset}", node.domain(), node.op_type);
+        let count = node.inputs().len();
+        let min = signature.min_slots;
+        let max = *signature.inputs.end();
+        Some(if !(min..=max).contains(&count) {
+            format!("{name} expected {min} to {max} positional inputs, got {count}")
+        } else if !node.overload.is_empty()
+            || node.version.is_some_and(|v| u64::try_from(v) != Ok(opset))
+        {
+            format!(
+                "{name} requires the default overload and matching local revision, got {:?} and {:?}",
+                node.overload, node.version
+            )
+        } else {
+            format!(
+                "{name} has invalid positional slots ({count} inputs, {} outputs). Check required operands and paired outputs",
+                node.outputs().len()
+            )
+        })
+    }
+
+    /// Select an executable call. Use name-only lookup for catalog queries.
+    pub fn lookup_node(&self, node: &Node, opset: u64) -> Option<&dyn KernelFactory> {
+        let entry = self.lookup_entry(&node.op_type, node.domain(), opset)?;
+        if let Some(signature) = &entry.signature
+            && !signature.admits(node, opset)
+        {
+            return None;
+        }
+        Some(entry.factory.as_ref())
     }
 
     fn insert(&mut self, mut entry: Registration) {

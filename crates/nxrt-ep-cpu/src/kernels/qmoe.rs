@@ -8302,7 +8302,20 @@ mod tests {
         const H: usize = 16;
         const E: usize = 4;
         let attrs = attributes(4, 16, 2, true);
-        let (graph, node) = model_node("SelectedQuantizedExperts", &[], &[2, H], &attrs);
+        let (graph, node) = model_node(
+            "SelectedQuantizedExperts",
+            &[
+                Some((DataType::Float32, &[2, H])),
+                Some((DataType::Float32, &[2, E])),
+                Some((DataType::Uint8, &[E, H, H / 2])),
+                Some((DataType::Float32, &[E, H, 1])),
+                None,
+                Some((DataType::Uint8, &[E, H, H / 2])),
+                Some((DataType::Float32, &[E, H, 1])),
+            ],
+            &[2, H],
+            &attrs,
+        );
         let first = quantize(E, H, H, 4, 16, false);
         let down = quantize(E, H, H, 4, 16, false);
         let x = Owned::f32(&[2, H], &pseudo_random_values(2 * H, 13));

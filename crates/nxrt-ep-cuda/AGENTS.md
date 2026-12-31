@@ -78,3 +78,7 @@ the owned INT64 zero check before upload on both paths.
 Evaluate declared layouts in the recorded profile on the actual candidate
 and the decoded call. Validate eliminated intermediate views separately
 during source recognition. Keep live device strides checked at submission.
+
+Use `lookup_node` after GGUF specialization for execution, claims and
+weight metadata. Keep the exact shared packed call revision and positional
+contract from nxrt-ep-ops when adding CUDA-specific device checks.

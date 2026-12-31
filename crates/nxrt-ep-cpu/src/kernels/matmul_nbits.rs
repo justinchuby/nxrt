@@ -9762,7 +9762,7 @@ mod tests {
         (governor, resources)
     }
     fn governed_dense_node(k: usize, n: usize, bits: usize, block: usize) -> Node {
-        let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
+        let mut node = crate::kernels::test_call(NodeId(0), "MatMulNBits", 3);
         node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (name, value) in [("K", k), ("N", n), ("bits", bits), ("block_size", block)] {
             node.attributes
@@ -11979,7 +11979,7 @@ mod tests {
     fn shared_nbits_pack_registry_shares_packs_across_ep_instances_and_releases_on_drop() {
         let _probe = lock_dispatch_probe();
         use nxrt_ep_api::{ExecutionProvider, ImmutableConstantOwner, KernelConstantInput};
-        use nxrt_ir::{Attribute, DataType, Node, NodeId};
+        use nxrt_ir::{Attribute, DataType, NodeId};
         use nxrt_memory_api::Tier;
         use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
 
@@ -12027,7 +12027,7 @@ mod tests {
         let zp_t = Owned::u8(&[n, blocks.div_ceil(2)], zps.as_ref().unwrap());
         let a_t = Owned::f32(&[1, k], &a_vals);
 
-        let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
+        let mut node = crate::kernels::test_call(NodeId(0), "MatMulNBits", 3);
         node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(n as i64));
@@ -12620,7 +12620,7 @@ mod tests {
                 .map(|depth| (depth / block_size) as i32)
                 .collect::<Vec<_>>(),
         );
-        let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
+        let mut node = crate::kernels::test_call(NodeId(0), "MatMulNBits", 3);
         node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (key, value) in [("K", k), ("N", n), ("bits", 4), ("block_size", block_size)] {
             node.attributes

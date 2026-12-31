@@ -486,9 +486,20 @@ impl DeviceValidationRegistration {
     /// A successful callback certifies that no outstanding generation still
     /// needs this slot. Call only at final teardown, after any retry policy.
     pub fn retire_with<C: ?Sized + 'static>(
+        self,
+        context: &Arc<C>,
+        unregister: impl FnOnce(&C, &mut Self) -> Result<()>,
+    ) -> Result<()> {
+        // No caller can retry terminal retirement. Neither the registration
+        // destructor nor provider teardown is safe after a failed unregister.
+        self.retire_into(context, unregister, std::mem::forget)
+    }
+
+    fn retire_into<C: ?Sized + 'static>(
         mut self,
         context: &Arc<C>,
         unregister: impl FnOnce(&C, &mut Self) -> Result<()>,
+        quarantine: impl FnOnce((Self, Arc<C>)),
     ) -> Result<()> {
         let owner = self.owner.get();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -510,9 +521,7 @@ impl DeviceValidationRegistration {
                 EpError::KernelFailed(format!("provider panicked during unregister: {reason}"))
             }
         };
-        // There is no longer a caller that can retry retirement. Neither
-        // the registration destructor nor provider teardown is safe here.
-        let _quarantined = std::mem::ManuallyDrop::new((self, Arc::clone(context)));
+        quarantine((self, Arc::clone(context)));
         Err(EpError::Backend {
             operation: "unregister device validation owner",
             source: Box::new(ValidationRetirementError { owner, source }),
@@ -3961,8 +3970,15 @@ mod tests {
 
         let slot = registration(&pending);
         let id = slot.owner().get();
+        // The simulated stream ends at test teardown. Keep both owners
+        // through the assertions, then reclaim them under Miri.
+        let mut retained = None;
         let error = slot
-            .retire_with(&context, |_, _| Err(EpError::NotInitialized))
+            .retire_into(
+                &context,
+                |_, _| Err(EpError::NotInitialized),
+                |pair| retained = Some(pair),
+            )
             .unwrap_err();
         let message = error.to_string();
         assert!(
@@ -3981,6 +3997,9 @@ mod tests {
         assert_eq!(Arc::strong_count(&pending), 2);
         assert_eq!(Arc::strong_count(&context), 2);
         assert_eq!(Arc::strong_count(&retired), 1);
+        drop(retained);
+        assert_eq!(Arc::strong_count(&pending), 1);
+        assert_eq!(Arc::strong_count(&context), 1);
     }
 
     #[test]

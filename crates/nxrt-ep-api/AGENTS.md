@@ -54,3 +54,9 @@ itself and keep arena ownership checks for graph-owned attributes.
 Use `select_contiguous_node` for a single dense implementation when
 the owned schema already checks dtype and geometry. Keep competing
 variants and device-specific probes in the provider's KernelSpec.
+
+For detached leaf dispatch, bind exact private revisions to a
+`CallSignature` and the original factory. Keep visibility independent of
+slot checks. Use `lookup_node` for calls and `lookup` for catalog queries.
+Preserve version ranges for standard schemas. Keep the concrete operator
+contracts in the owning EP or shared operator crate.

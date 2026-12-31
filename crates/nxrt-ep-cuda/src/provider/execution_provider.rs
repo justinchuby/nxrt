@@ -620,7 +620,10 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
         // Keyed on (op_type, domain, opset) via the registry, the same single
         // source of truth the CPU EP uses.
-        let Some(factory) = self.registry.lookup(&op.op_type, op.domain(), opset) else {
+        let Some(factory) = self.registry.lookup_node(op, opset) else {
+            if let Some(reason) = self.registry.call_mismatch(op, opset) {
+                return KernelMatch::unsupported(reason);
+            }
             let domain = if op.domain().is_empty() {
                 "ai.onnx"
             } else {
@@ -1053,7 +1056,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             return self.weight_delivery(&executed, version);
         }
         self.registry
-            .lookup(&node.op_type, node.domain(), opset)
+            .lookup_node(node, opset)
             .map_or(nxrt_ep_api::NodeWeightDelivery::Resident, |factory| {
                 factory.weight_delivery(node)
             })
@@ -1065,10 +1068,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         node: &Node,
     ) -> Result<Vec<nxrt_ep_api::ExpertBankMetadata>> {
         if let Some((specialized, spec_opset)) = self.specialized_gguf_node(node) {
-            let Some(factory) =
-                self.registry
-                    .lookup(&specialized.op_type, specialized.domain(), spec_opset)
-            else {
+            let Some(factory) = self.registry.lookup_node(&specialized, spec_opset) else {
                 return Ok(Vec::new());
             };
             return factory.expert_bank_metadata(graph, &specialized);
@@ -1076,7 +1076,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         let Some(opset) = graph.effective_opset(node) else {
             return Ok(Vec::new());
         };
-        let Some(factory) = self.registry.lookup(&node.op_type, node.domain(), opset) else {
+        let Some(factory) = self.registry.lookup_node(node, opset) else {
             return Ok(Vec::new());
         };
         factory.expert_bank_metadata(graph, node)

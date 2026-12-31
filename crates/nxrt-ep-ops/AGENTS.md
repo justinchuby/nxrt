@@ -36,3 +36,7 @@ beside their implementation and chooses the order on its private graph.
 
 Use IR layout constraints for shared logical admission. Leave device
 alignment checks and the order of competing implementations to the provider.
+
+Keep exact shared private port contracts on `PrivateOp`. Both registration
+helpers must bind the same revision and signature. Preserve the provider's
+choice of plugin visibility.

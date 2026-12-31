@@ -4520,12 +4520,17 @@ mod tests {
         let bias = Owned::f64(&[1], &[0.5]);
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             let provider = crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                 node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
             let mut kernel = provider
-                .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 29)
+                .get_kernel(
+                    &node,
+                    &[vec![1, 2], vec![2, 1], vec![1]],
+                    if node.is_default_domain() { 29 } else { 1 },
+                )
                 .unwrap();
             kernel.set_constant_inputs(&[false, true, true]);
             let mut output = Owned::zeros(DataType::Float64, &[1, 1]);
@@ -4887,7 +4892,8 @@ mod tests {
                 let provider =
                     crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
                 assert_eq!(provider.backend(), CpuBackend::Accelerate);
-                let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+                let mut node =
+                    crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
                 if fused {
                     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
@@ -4993,7 +4999,8 @@ mod tests {
                 CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
                     .unwrap();
             let provider = crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             if fused {
                 node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
@@ -5202,7 +5209,8 @@ mod tests {
                     .unwrap();
             let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             assert_eq!(provider.backend(), CpuBackend::Accelerate);
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             if fused {
                 node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
@@ -5235,7 +5243,7 @@ mod tests {
                     .into(),
                 ),
             );
-            let mut forecast_node = node.clone();
+            let mut forecast_node = node.clone().with_outputs(vec![]);
             forecast_node.set_inputs(vec![Some(a_id), Some(b_id)]);
             graph.insert_node(forecast_node);
             assert_eq!(
@@ -5244,7 +5252,11 @@ mod tests {
                 "{op}: declared transpose footprint must cover the executed f32 route"
             );
             let mut kernel = provider
-                .get_kernel(&node, &[vec![1, 5], shape.clone()], 29)
+                .get_kernel(
+                    &node,
+                    &[vec![1, 5], shape.clone()],
+                    if node.is_default_domain() { 29 } else { 1 },
+                )
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let a = Owned::f32(&[1, 5], &[0.25; 5]);
@@ -5487,12 +5499,17 @@ mod tests {
                     .unwrap();
             let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             assert_eq!(provider.backend(), CpuBackend::Accelerate);
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             if op == "FusedMatMulBias" {
                 node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
             let mut kernel = provider
-                .get_kernel(&node, &[vec![1, 5], vec![5, 7]], 29)
+                .get_kernel(
+                    &node,
+                    &[vec![1, 5], vec![5, 7]],
+                    if node.is_default_domain() { 29 } else { 1 },
+                )
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let a = Owned::f16(&[1, 5], &[0.25; 5]);
@@ -5757,7 +5774,8 @@ mod tests {
             for slot in [0, 1] {
                 let provider =
                     crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
-                let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+                let mut node =
+                    crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
@@ -5766,11 +5784,19 @@ mod tests {
                 let b = Owned::f64(&[k, n], &vec![1.; k * n]);
                 let bias = Owned::f64(&[n], &vec![0.; n]);
                 let mut first = provider
-                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 29)
+                    .get_kernel(
+                        &node,
+                        &[vec![m, k], vec![k, n]],
+                        if node.is_default_domain() { 29 } else { 1 },
+                    )
                     .unwrap();
                 first.set_constant_inputs(&[slot == 0, slot == 1]);
                 let mut peer = provider
-                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 29)
+                    .get_kernel(
+                        &node,
+                        &[vec![m, k], vec![k, n]],
+                        if node.is_default_domain() { 29 } else { 1 },
+                    )
                     .unwrap();
                 peer.set_constant_inputs(&[slot == 0, slot == 1]);
                 for (index, strides) in [[4, 1], [1, 2], [4, 1]].iter().enumerate() {
@@ -5862,7 +5888,8 @@ mod tests {
                 let resources = CpuMemoryResources::new(memory, Default::default()).unwrap();
                 let provider =
                     crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
-                let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+                let mut node =
+                    crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
@@ -6789,7 +6816,8 @@ mod tests {
                 .with_cache_retention(crate::CpuCacheRetention::new(retained));
                 let provider =
                     crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
-                let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+                let mut node =
+                    crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
@@ -7146,7 +7174,8 @@ mod tests {
             ("MatMul", "ai.onnx"),
             ("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN),
         ] {
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             node.set_domain(domain);
             for (admitted, constant_a) in [(false, false), (true, false), (true, true)] {
                 let resources = crate::CpuMemoryResources::default()
@@ -7157,7 +7186,7 @@ mod tests {
                 let state = provider
                     .prepare_static_constants(
                         &node,
-                        29,
+                        if node.is_default_domain() { 29 } else { 1 },
                         &[constant_a, true],
                         &[
                             None,
@@ -7176,7 +7205,11 @@ mod tests {
                     assert!(prepack.weights.half_transposes.test_first().is_some());
                     let weights = prepack.weights.clone();
                     let mut runtime = provider
-                        .get_kernel(&node, &[vec![1, 5], vec![5, 7]], 29)
+                        .get_kernel(
+                            &node,
+                            &[vec![1, 5], vec![5, 7]],
+                            if node.is_default_domain() { 29 } else { 1 },
+                        )
                         .unwrap();
                     runtime.set_constant_inputs(&[constant_a, true]);
                     assert!(runtime.adopt_shareable_constant_state(state).unwrap());
