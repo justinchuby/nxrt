@@ -11,6 +11,7 @@ pub use discovery::{
 mod grid;
 pub mod synthesis;
 pub mod transport;
+mod upload;
 use crate::{
     Engine, EngineConfig, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
     managed::PreparedWorkflowPackage, pipeline::PipelineTensors,
@@ -22,6 +23,7 @@ use nxrt_metadata::application::{ApplicationProgram, Transform, Usage};
 use nxrt_model_io::Value;
 use nxrt_session::Tensor;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
+pub use upload::TensorUpload;
 
 pub type Fields = BTreeMap<String, Tensor>;
 pub enum Argument {
@@ -48,6 +50,16 @@ impl ApplicationSession {
             Some(package) => package.into_application_engine()?,
             None => Engine::from_dir(path, config)?,
         };
+        if let Some((name, output)) = engine.package_workflow().and_then(|w| {
+            w.outputs.iter().find(|(_, o)| {
+                !matches!(o.family, nxrt_metadata::WorkflowOutputFamily::Materialized)
+            })
+        }) {
+            bail!(
+                "outputs.{name}.family is {:?}, select nxrt.publications to preserve ordered records instead of requesting one result",
+                output.family
+            );
+        }
         let program = engine
             .metadata()
             .preprocessing
@@ -141,6 +153,18 @@ fn request() -> PipelineGenerateRequest {
     PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(Vec::new())))
 }
 
+fn validate_minimum(name: &str, t: &Tensor, minimum: Option<i64>) -> Result<()> {
+    if let Some(min) = minimum {
+        ensure!(
+            t.dtype == DataType::Int64
+                && t.shape.is_empty()
+                && t.to_vec_i64().first().is_some_and(|v| v >= &min),
+            "{name:?} requires an int64 scalar >= {min}"
+        );
+    }
+    Ok(())
+}
+
 fn tensor_request(io: &ApplicationIo, mut args: Inputs) -> Result<PipelineGenerateRequest> {
     let mut q = request();
     for (name, input) in &io.inputs {
@@ -157,14 +181,7 @@ fn tensor_request(io: &ApplicationIo, mut args: Inputs) -> Result<PipelineGenera
         let Argument::Tensor(t) = arg else {
             bail!("expected tensor for {name:?}")
         };
-        if let Some(min) = minimum {
-            ensure!(
-                t.dtype == DataType::Int64
-                    && t.shape.is_empty()
-                    && t.to_vec_i64().first().is_some_and(|v| v >= min),
-                "{name:?} requires an int64 scalar >= {min}"
-            );
-        }
+        validate_minimum(name, &t, *minimum)?;
         q = q.with_input(
             name,
             crate::pipeline::native_tensor_to_value("application", name, t)?,
