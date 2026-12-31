@@ -801,3 +801,34 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Load independently authored nodes on CI without a device. The kernel
+/// must reject a runtime recipe even if it has the same declared shape.
+#[cfg(all(test, feature = "fusion-ablation"))]
+#[test]
+#[ignore = "requires scripts/check_drift_ablation.py --immutable-calls fixtures"]
+fn immutable_call_matrix() -> anyhow::Result<()> {
+    let root = std::path::PathBuf::from(std::env::var_os("NXRT_DRIFT_TEST_MODELS").unwrap());
+    for (name, live, slots) in [
+        ("SumSquares-axis-1", 1, 2),
+        ("SumSquares-axis3", 1, 2),
+        ("PermutedGate-direct", 2, 3),
+        ("PermutedGate-empty", 2, 4),
+        ("PermutedGate-flat", 2, 4),
+    ] {
+        let bytes = std::fs::read(root.join(format!("{name}.onnx")))?;
+        let mut g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+        let id = g.nodes().keys().next().unwrap();
+        assert_eq!(g.nodes().len(), 1);
+        assert_eq!(g.node(id).inputs().len(), slots, "{name}");
+        check_dense_ports(&mut g, id);
+        assert!(standalone_graph_op(&g, g.node(id)), "{name}");
+        for param in g.node(id).input_values().skip(live) {
+            let mut dynamic = g.clone();
+            dynamic.remove_initializer(param);
+            dynamic.add_input(param);
+            assert!(!standalone_graph_op(&dynamic, dynamic.node(id)), "{name}");
+        }
+    }
+    Ok(())
+}

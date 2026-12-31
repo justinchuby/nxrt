@@ -16,6 +16,8 @@ from onnx import TensorProto as T, helper as h, save
 
 # Wire name, source rewrite, physical selector. ProjectedGLU shares SplitGLU's controls.
 RULES = {
+    "SumSquares": (None, "DriftL2Square"),
+    "PermutedGate": (None, "DriftPermutedGate"),
     "Snake": (None, "DriftSnake"),
     "PackedSwiGLU": ("DriftPackedSwiGluFusion", "DriftPackedSwiGlu"),
     "Q8SwiGLURouter": ("DriftSwiGluRouterFusion", "DriftSwiGluRouter"),
@@ -105,10 +107,33 @@ class Case:
         graph = h.make_graph(self.nodes, self.name, self.inputs, self.outputs,
                              initializer=self.constants, value_info=self.info)
         imports = [h.make_opsetid("", 29)]
-        if self.op == "Snake":
+        if self.source is None:
             imports.append(h.make_opsetid("pkg.nxrt._private.drift", 1))
         # export-precision: Synthetic ablations require the exact typed ports of each kernel.
         save(h.make_model(graph, opset_imports=imports, ir_version=12), path)
+
+
+def immutable_calls():
+    domain = "pkg.nxrt._private.drift"
+    for axis in (-1, 3):
+        c = Case("SumSquares", f"axis{axis}")
+        # Dyadic values make the ablation exact even with different reduction trees.
+        x = c.feed("x", [1, 1, 3, 128], T.FLOAT, (np.arange(384) % 13 - 6) / 8)
+        c.emit(c.op, [x, c.constant([axis])], "sum", [1, 1, 3, 1], T.FLOAT,
+               result=True, domain=domain)
+        yield c
+    for variant in ("direct", "empty", "flat"):
+        c = Case("PermutedGate", variant)
+        shape = [1, 1, 6, 8]
+        gate = c.fp("gate", [1, 1, 2, 3, 8])
+        data = c.fp("data", shape)
+        ports = [gate, data, c.constant(shape)]
+        if variant == "flat":
+            ports.append(c.constant([1, 1, -1]))
+        elif variant == "empty":
+            ports.append("")
+        c.emit(c.op, ports, "out", shape, T.FLOAT, result=True, domain=domain)
+        yield c
 
 
 def terminal_math():
@@ -541,22 +566,21 @@ def check(args, case, path, route):
 
 def run_suite(args, root):
     if args.terminal_math:
-        case = terminal_math()
-        path = root / (case.name + ".onnx")
-        case.write(path)
-        if not args.fixtures:
-            check(args, case, path, "compiler")
-        return
-    cases = [*projections(), *scatters(), *packed_projections(), *gates(), *rotations(), *streams(), *indices()]
-    if len({c.name for c in cases}) != 51 or len(cases) != 51:
-        raise RuntimeError("Expected 51 distinct Drift fixtures")
+        cases = [terminal_math()]
+    elif args.immutable_calls:
+        cases = list(immutable_calls())
+    else:
+        cases = [*projections(), *scatters(), *packed_projections(), *gates(), *rotations(), *streams(), *indices()]
+        if len({c.name for c in cases}) != 51 or len(cases) != 51:
+            raise RuntimeError("Expected 51 distinct Drift fixtures")
     failures = []
     for case in cases:
         path = root / (case.name + ".onnx")
         case.write(path)
         if args.fixtures:
             continue
-        for route in ("rewrite", "compiler", "plugin"):
+        routes = ("compiler",) if case.source is None else ("rewrite", "compiler", "plugin")
+        for route in routes:
             try:
                 check(args, case, path, route)
             except (RuntimeError, KeyError, ValueError) as error:
@@ -567,7 +591,10 @@ def run_suite(args, root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--terminal-math", action="store_true",
+    family = parser.add_mutually_exclusive_group()
+    family.add_argument("--immutable-calls", action="store_true",
+                        help="check private reductions and gates with fixed parameter inputs")
+    family.add_argument("--terminal-math", action="store_true",
                         help="check a pre-lowered Snake and 13 terminal math results")
     parser.add_argument("--fixtures", type=Path, help="only write the CI host test models")
     parser.add_argument("--bench", help="nxrt-bench built with ablate-drift")

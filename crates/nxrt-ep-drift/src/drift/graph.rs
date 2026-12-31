@@ -69,6 +69,7 @@ pub(crate) use math29::split::wire::FuseSplitGlu;
 pub(crate) mod prefix;
 mod row_layer;
 mod snake;
+mod standalone;
 mod transfer;
 pub(crate) use admission::*;
 
@@ -525,17 +526,10 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
         "TensorScatter" => fixed::narrow_tensor_scatter(graph, node),
-        // Resolve through the same typed registry as whole-graph replay.
-        // The single-call ABI clears initializer ownership, so immutable
-        // axes and reshape recipes require partition compilation. Products
-        // have a dedicated standalone implementation in GraphOp::resolve.
+        // Products have a dedicated standalone implementation in GraphOp::resolve.
         _ if node.domain() == crate::drift::DRIFT_DOMAIN => !matches!(
             fixed::select(graph, node),
-            None | Some(
-                fixed::Kernel::Product(_)
-                    | fixed::Kernel::SumSquares(_)
-                    | fixed::Kernel::Permuted(_)
-            )
+            None | Some(fixed::Kernel::Product(_))
         ),
         "Gemm" => half_projection::Projection::parse(graph, node).is_some(),
         "Attention" => half_attention::admits(graph, node),
@@ -546,7 +540,14 @@ pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     if !supported {
         return false;
     }
-    let slots = node.inputs();
+    let slots = match node.inputs() {
+        [slots @ .., None]
+            if matches!(fixed::select(graph, node), Some(fixed::Kernel::Permuted(_))) =>
+        {
+            slots
+        }
+        slots => slots,
+    };
     slots
         .iter()
         .enumerate()
@@ -561,7 +562,7 @@ pub(crate) fn prepare_graph_op(api: Api, graph: &Graph, node: &Node) -> Result<B
         .map_err(|e| invalid(format!("isolate Drift operation {}: {e}", node.name)))?;
     // The standalone ABI binds weights through its input slots on each run.
     region.clear_initializers();
-    prepare(api, &region)
+    standalone::prepare_call(api, graph, node, region)
 }
 
 pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
