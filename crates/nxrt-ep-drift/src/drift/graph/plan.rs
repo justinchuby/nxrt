@@ -674,10 +674,9 @@ impl<'g> Discovery<'g> {
             schedule.fixed(&mut signatures, id, op.call());
         }
         schedule.place(&mut self.terminal.scatter_pairs, Proof::ScatterPair);
-        schedule.place(
-            &mut self.terminal.tensor_scatter_pairs,
-            Proof::TensorScatterPair,
-        );
+        for (id, op) in self.terminal.tensor_scatter_pairs.drain() {
+            schedule.fixed(&mut signatures, id, op.call());
+        }
         for (id, sw) in self.gate.packed_swiglu_pairs.drain() {
             schedule.fixed(
                 &mut signatures,

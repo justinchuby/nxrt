@@ -1329,3 +1329,51 @@ intervals in both sessions and distinct plans. CPU exact Activation
 alone left Swish in both plans because LocalSwish took over. That arm
 returned unverified and omitted all timings. The CPU family control
 removed both alternatives. QNN coverage here is catalog discovery only.
+
+### Drift TensorScatter pairs
+
+`pkg.nxrt._private.drift::TensorScatterPair` v1 takes past A, updates A,
+past B, updates B and optional INT64 starts [batch]. It returns both
+updated caches in that order. The axis is normalized and positive.
+Circular mode is a 0/1 attribute. Omitted starts mean zero. Compatible
+FP32 updates can narrow into FP16 or saturating E4M3FN storage. A
+common geometry check covers the input ports, output sizes and vector
+alignment. A chain where B reads A's result cannot use this signature.
+
+`DriftTensorScatterFusion` rewrites terminal static outputs. Keep
+symbolic alias negotiation and consumer-dependent layouts in the
+partition compiler. It emits the same signature after specialization.
+In-place dispatch needs two live binding proofs. Neither a serialized
+attribute nor an old pointer authorizes mutation. Disabling
+`DriftTensorScatterPair` retains the call with independent writers and
+one shared bounds check. The narrow standard writer also works after
+a one-node opset upgrade when ports, normalized axis and mode agree.
+
+Run `tensor_pair_requires_independent_matching_writers` on host. With
+fusion-ablation and the Metal backend run the ignored
+`metal_reloaded_tensor_pair_checks_both_caches` and
+`metal_v5_tensor_scatter_whole_graph_linear_circular_and_in_place_kv`.
+These cover source-free replay with both kernel policies, rejection
+in batch two, retry, high INT64 offsets, a chained update and symbolic
+FP16 aliasing. The serialized replay itself uses independent outputs.
+
+Release `nxrt-bench ablate --ep drift --exact` results on Apple Silicon.
+Use two [2,2,128,64] caches and [2,2,3,64] updates at axis -2, opset 24.
+The half case uses FP32 updates with Cast before each standard writer.
+
+| Case and starts | Default / graph off µs | Default / kernel off µs |
+| --- | ---: | ---: |
+| FP32 implicit zero | 311.85 / 534.67 | 312.29 / 313.04 |
+| FP32 linear [2,125] | 324.04 / 552.48 | 317.27 / 319.19 |
+| FP32 circular [126,2³⁵+1] | 316.31 / 531.69 | 314.73 / 318.46 |
+| FP16 linear [2,125] | 288.21 / 1047.23 | 287.21 / 293.56 |
+
+Each cell uses four processes, 15 warmups and 151 runs. Timings used
+the default tq queue and `NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=0` on both
+arms after an initial process crashed during Metal binary archive teardown.
+All eight default-cache verification reruns passed with zero maximum
+absolute error. That rerun does not establish a fix for archive teardown.
+Median session build time across the 16 graph comparisons was 2.761 ms
+default and 2.554 ms disabled. Sessions share process caches. Graph-off
+includes scheduling and any separate Cast work. The smaller kernel
+differences do not establish a stable throughput gain.

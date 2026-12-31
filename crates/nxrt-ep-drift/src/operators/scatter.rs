@@ -1259,7 +1259,7 @@ impl TensorScatterBounds {
     }
 }
 
-struct TensorScatterGeometry {
+pub(crate) struct TensorScatterGeometry {
     batch: i32,
     prefix: i32,
     capacity: i32,
@@ -1271,11 +1271,11 @@ struct TensorScatterGeometry {
     elem_div: i32,
     scalar: crate::drift::builder::Scalar,
     ty: &'static str,
-    aligned_vector: bool,
+    pub(crate) aligned_vector: bool,
     circular: bool,
 }
 
-fn parse_tensor_scatter_geometry(
+pub(crate) fn parse_tensor_scatter_geometry(
     node: &Node,
     shape: &[usize],
     update_shape: &[usize],

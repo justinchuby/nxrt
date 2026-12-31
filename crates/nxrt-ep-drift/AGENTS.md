@@ -123,3 +123,9 @@ For DenseSwiGLU, store logical K × N operands. Reconstruct flat bindings
 for private inputs in mixed and fully lowered partitions. Probe subgroup
 and lane limits before consulting the tile policy. Keep graph selection
 and physical dispatch independently measurable.
+
+For paired cache writes, prove independence even when an update Cast is
+absorbed. Validate the original and converted writer's ports, normalized
+axis and mode before standalone dispatch. Keep alias permission local to
+current bindings. Test both cache results, a rejected second batch and
+retry, plus the separate-writer control.

@@ -4,6 +4,9 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+mod tensor_pair;
+pub(crate) use tensor_pair::FuseTensorPair;
+pub(super) use tensor_pair::{TensorPair, standalone as narrow_tensor_scatter};
 mod dense_swiglu;
 pub(super) use dense_swiglu::Dense;
 pub(crate) use dense_swiglu::FuseDense;
@@ -93,6 +96,7 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
 }
 
 pub(super) enum Kernel {
+    TensorPair(TensorPair),
     Dense(Dense),
     Index(NgramIndex),
     Ngram(Ngram),
@@ -126,6 +130,8 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         "Q8QKVGatedProjection" => {
             select_typed_node(&[qkv::JointKernel], graph, n, graph).map(|k| Kernel::Qkv(k.op))
         }
+        "TensorScatterPair" => select_typed_node(&[tensor_pair::Kernel], graph, n, graph)
+            .map(|k| Kernel::TensorPair(k.op)),
         "DenseSwiGLU" => {
             select_typed_node(&[dense_swiglu::Kernel], graph, n, graph).map(|k| Kernel::Dense(k.op))
         }

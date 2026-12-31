@@ -99,33 +99,28 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn tensor_scatter_pair(&mut self, (sa_id, sb_id): (NodeId, NodeId)) -> Result<()> {
-        let graph = self.plan.graph;
-        let na = graph.node(sa_id);
-        let nb = graph.node(sb_id);
-        let (da, ua, idx_opt) = match na.inputs() {
-            [Some(d), Some(u)] => (*d, *u, None),
-            [Some(d), Some(u), opt] => (*d, *u, *opt),
-            _ => return Err(unsupported(na, "paired TensorScatter missing inputs")),
-        };
-        let (db, ub) = match nb.inputs() {
-            [Some(d), Some(u)] | [Some(d), Some(u), _] => (*d, *u),
-            _ => return Err(unsupported(nb, "paired TensorScatter missing inputs")),
-        };
-        let out_a = na.outputs()[0].expect("paired tensor_scatter output a");
-        let out_b = nb.outputs()[0].expect("paired tensor_scatter output b");
-        let ua_src = self
-            .plan
-            .packed_update_casts
-            .get(&ua)
-            .copied()
-            .unwrap_or(ua);
-        let ub_src = self
-            .plan
-            .packed_update_casts
-            .get(&ub)
-            .copied()
-            .unwrap_or(ub);
+    pub(super) fn tensor_scatter_pair(
+        &mut self,
+        call: NodeId,
+        op: fixed::TensorPair,
+        selected: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let graph = self.revision.graph();
+        let node = graph.node(call);
+        let (da, db, ua_src, ub_src, idx_opt, out_a, out_b) = (
+            op.past_a,
+            op.past_b,
+            op.update_a,
+            op.update_b,
+            op.starts,
+            op.present_a,
+            op.present_b,
+        );
+        let dtype = graph.value(da).dtype();
+        let narrow = graph.value(ua_src).dtype() != dtype;
+        let descriptor = op.descriptor();
         let in_place = self.plan.in_place_scatter_outputs.contains(&out_a)
             && self.plan.in_place_scatter_outputs.contains(&out_b);
         let data_a = if in_place {
@@ -155,9 +150,9 @@ impl Emitter<'_, '_> {
         let upd_b = bind_value(graph, &mut self.builder, &mut self.inputs.values, ub_src)?;
         let shape = logical_shape(graph, da)?;
         let idx_shape = idx_opt.map(|i| logical_shape(graph, i)).transpose()?;
-        let upd_shape = logical_shape(graph, ua)?;
-        let (axis, circular) = crate::scatter::tensor_scatter_axis_mode(na, shape.len())
-            .ok_or_else(|| unsupported(na, "invalid TensorScatter axis or mode"))?;
+        let upd_shape = logical_shape(graph, ua_src)?;
+        let axis = op.axis as usize;
+        let circular = op.circular == 1;
         let report_invalid = idx_opt.is_some_and(|idx_id| {
             self.scratch.checked_tensor_scatter_indices.insert((
                 idx_id,
@@ -176,24 +171,67 @@ impl Emitter<'_, '_> {
             Some(wire) => *wire,
             None => tensor(graph, out_b)?,
         };
-        let (va, vb, status) = crate::scatter::emit_tensor_scatter_checked_pair(
-            &mut self.builder,
-            na,
-            data_a.as_ref(),
-            data_b.as_ref(),
-            idx_val.as_ref(),
-            &upd_a,
-            &upd_b,
-            &shape,
-            &upd_shape,
-            idx_shape.as_deref(),
-            graph.value(da).dtype(),
-            exp_a,
-            exp_b,
-            report_invalid,
-            self.plan.packed_update_casts.contains_key(&ua),
-        )
-        .map_err(|error| unsupported(nb, error))?;
+        let (va, vb, status) = if selected || enabled!(DriftTensorScatterPair, api) {
+            let result = crate::scatter::emit_tensor_scatter_checked_pair(
+                &mut self.builder,
+                &descriptor,
+                data_a.as_ref(),
+                data_b.as_ref(),
+                idx_val.as_ref(),
+                &upd_a,
+                &upd_b,
+                &shape,
+                &upd_shape,
+                idx_shape.as_deref(),
+                dtype,
+                exp_a,
+                exp_b,
+                report_invalid,
+                narrow,
+            )
+            .map_err(|err| unsupported(node, err))?;
+            committed!(DriftTensorScatterPair, api);
+            result
+        } else {
+            // Both writers have identical bounds. Only the first needs to
+            // produce a status word, including in the independent kernels.
+            let mut single = |past: Option<&Value>, update: &Value, expected, report| {
+                if let Some(past) = past {
+                    crate::scatter::emit_tensor_scatter_checked(
+                        &mut self.builder,
+                        &descriptor,
+                        past,
+                        update,
+                        idx_val.as_ref(),
+                        &shape,
+                        &upd_shape,
+                        idx_shape.as_deref(),
+                        dtype,
+                        expected,
+                        report,
+                        narrow,
+                    )
+                } else {
+                    crate::scatter::emit_tensor_scatter_checked_in_place(
+                        &mut self.builder,
+                        &descriptor,
+                        update,
+                        idx_val.as_ref(),
+                        &shape,
+                        &upd_shape,
+                        idx_shape.as_deref(),
+                        dtype,
+                        expected,
+                        report,
+                        narrow,
+                    )
+                }
+                .map_err(|err| unsupported(node, err))
+            };
+            let (a, status) = single(data_a.as_ref(), &upd_a, exp_a, report_invalid)?;
+            let (b, _) = single(data_b.as_ref(), &upd_b, exp_b, false)?;
+            (a, b, status)
+        };
         if let Some(status) = status {
             self.scratch.failed.push(status);
         }
