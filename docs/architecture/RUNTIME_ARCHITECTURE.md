@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T08:13:27-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T08:35:25-08:00`
 
 **Any Model, Anywhere.**
 
@@ -611,6 +611,20 @@ Only the model's route authorizes a contribution. An execution provider
 can keep a fully resident layer fused or use a prepared dispatch table
 without involving a host scheduler on every token. A model that benefits
 from neither prediction nor adaptation needs no predictor or history.
+
+### Which scheduling choices must always be safe?
+
+[Executable protocol models](../../specs/tla/README.md) let the scheduler
+choose any eligible device. A device can have free lanes yet lack a replica.
+Two individually affordable grants can leave no device able to finish a
+request. A new placement can accept work while old readers still own
+buffers. Check these cases before comparing latency or throughput.
+
+The implementation must expose the action at which authority changes.
+For instance, after a partition, a coordinator may reject old results and
+retry against separate storage. Old memory stays charged until completion
+or isolation. A timeout alone cannot return it to the pool. See the
+[trace mappings and proof boundary](../../specs/tla/REFINEMENT.md).
 
 ## Questions for a design review
 

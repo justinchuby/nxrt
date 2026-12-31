@@ -1,6 +1,6 @@
 # 2 · Contracts define the limits of autonomy
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:43:06-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:35:25-08:00`
 
 Consider a projection that adds bias and then applies an activation. An agent
 proposes folding all three operations into one kernel. The dimensions match,
@@ -92,6 +92,41 @@ When models share memory, many callers may estimate demand. One authority must a
 The scheduler can choose a different caller without changing that fact.
 A test that races two requests against one budget protects this boundary
 even if every implementation behind it changes.
+
+## Would the contract notice a broken implementation?
+
+An agent proposes evicting an idle model to make room for another. A
+pinned model must stay resident. The checker reports success. Before
+accepting the change, deliberately let the scheduler evict a pinned model.
+If the checker still reports success, what did we learn?
+
+In one real check, the property named *pinned stays resident* tested
+whether a service counter was nonnegative. Every legal counter value
+passed, including the one after a mistaken eviction. The useful question
+spans two states. Which pinned models were resident before the action,
+and are all of them still resident afterwards?
+
+```text
+Intended guarantee ──► state transitions ──► check bounded interleavings
+                              │                         │
+                         remove a guard            expect success
+                              ↓
+                    require a counterexample
+                              ↓
+                  replay the concrete scenario
+                              ↓
+                fix the contract or implementation
+```
+
+TLA+ lets us describe these choices while leaving the scheduling algorithm
+open. A model checker can try every allowed choice within small bounds.
+An implementation still has to demonstrate how its observable actions map
+to the model. An independent trace checker can reject a release that came
+too early, even if a particular run happened to return the right number.
+
+This adds a second test to the agent's loop. A candidate must satisfy the
+contract. The contract must also reject a known bad candidate. Otherwise
+an optimizer can improve the score by finding a gap in the evaluation.
 
 ## Make the boundary useful to both sides
 

@@ -111,8 +111,8 @@ TensorParallel/ExpertParallel strategy layer.
 
 General `FrozenPlan` execution, TensorParallel/ExpertParallel strategies, real
 device transports, and block-quantized reduction semantics remain later slices.
-TLC execution may be CI-deferred when Java is unavailable; deterministic Rust
-campaigns are the implementation-side refinement gate.
+[Protocol CI](../../.github/workflows/protocol-models.yml) checks both the
+TLC model and deterministic Rust campaigns.
 
 ## Verification result
 

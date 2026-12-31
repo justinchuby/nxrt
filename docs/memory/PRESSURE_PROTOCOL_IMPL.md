@@ -109,7 +109,7 @@ steal bytes already reserved for an older ticket.
 
 | Gate (REFINEMENT.md §Verification Gates) | Status |
 |------|--------|
-| 1. **Model gate** (exhaustive TLC on `.cfg`) | **Deferred to CI.** No `tla2tools.jar` present and `TLA2TOOLS_JAR` unset in this environment; per task constraints TLA/Java tooling must not be installed. `specs/tla/check.sh` must run in CI. Rust conformance campaigns are the implementation-side gate meanwhile. |
+| 1. **Model gate** (exhaustive TLC on `.cfg`) | [Protocol CI](../../.github/workflows/protocol-models.yml) checks `PressureProtocol` and the missing-charge mutation. |
 | 2. **Mapping gate** | **Pass** — table above. |
 | 3. **Conformance gate** | **Pass** — deterministic seeded campaigns emit lossless traces accepted by the independent `ReplayChecker`; invariants re-checked after every transition; leftover active tickets rejected at trace end. |
 | 4. **Invariant gate** | **Pass** — `snapshot()` independently recomputes ledger invariants. |
