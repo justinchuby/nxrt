@@ -41,6 +41,10 @@ Share private-reader proofs with optimizer selection. Preserve protected
 values and explicit graph outputs. Register alternative packed dot products
 in priority order with a portable scalar fallback.
 
+Keep the selected dense arithmetic invariant across workspace grants.
+When x86 FP32 NN panel storage falls short, preserve FMA order and KC
+boundaries. Check exact outputs and dispatch at both capacity tiers.
+
 Run block projection recovery before gate/up merging. Match the private
 packed dot on CPU. Keep a visible dequantized result available to its
 other users. Decode embedding rows after selection, including on fallback.
