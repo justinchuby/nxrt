@@ -188,3 +188,205 @@ fn fills_must_fit_the_declared_signature() {
         "unbound",
     );
 }
+
+mod resolution {
+    use super::*;
+    use nxrt_metadata::program::{resolve::*, *};
+
+    fn signature(inputs: &[(&str, Dtype, &[u64])], outputs: &[(&str, Dtype, &[u64])]) -> Signature {
+        let ports = |entries: &[(&str, Dtype, &[u64])]| {
+            entries
+                .iter()
+                .map(|(k, d, shape)| {
+                    (
+                        k.to_string(),
+                        TensorType {
+                            dtype: *d,
+                            shape: shape.iter().copied().map(Dim::Fixed).collect(),
+                        },
+                    )
+                })
+                .collect()
+        };
+        Signature {
+            inputs: ports(inputs),
+            outputs: ports(outputs),
+            ..Default::default()
+        }
+    }
+    struct Graphs(fn(&str, &mut Signature));
+    impl Environment for Graphs {
+        fn graph(&self, key: &str, _: &str) -> Outcome<Signature> {
+            use Dtype::*;
+            let mut sig = match key {
+                "score" => signature(&[("x", Float32, &[1, 16])], &[("y", Float32, &[1, 4])]),
+                "model" => signature(
+                    &[("frame", Float32, &[2])],
+                    &[("prediction", Float32, &[2])],
+                ),
+                "summarize" => signature(&[("frame", Float32, &[2])], &[("sum", Float32, &[])]),
+                "decoder" => {
+                    let mut s = signature(&[("token", Int64, &[])], &[("logits", Float32, &[10])]);
+                    s.state_inputs.insert(
+                        "past".into(),
+                        Transition {
+                            opaque_type: "pkg.nxrt.state.KVCache".into(),
+                            successor: Some("present".into()),
+                        },
+                    );
+                    s
+                }
+                "greedy" => signature(
+                    &[("logits", Float32, &[10])],
+                    &[("token", Int64, &[]), ("more", Bool, &[])],
+                ),
+                _ => return Err(Issue::Unavailable(format!("provide {key}"))),
+            };
+            (self.0)(key, &mut sig);
+            Ok(sig)
+        }
+    }
+    fn resolve(source: &str, change: fn(&str, &mut Signature)) -> Outcome<ResolvedPackage> {
+        parse(source, Limits::default())
+            .unwrap()
+            .resolve(&Graphs(change))
+    }
+    #[test]
+    fn direct_views_and_typed_expansion_do_not_depend_on_drivers() {
+        let p = resolve(CLASSIFY, |_, _| {}).unwrap();
+        let (view, plan) = p.projection("classify").unwrap();
+        assert_eq!(view.inputs.as_ref().unwrap()["sample"], "features");
+        assert_eq!(plan.outputs[0].0, "scores");
+        let p = resolve(FORECAST, |_, _| {}).unwrap();
+        let plan = p.program("forecast").unwrap();
+        let [
+            Instruction::Loop {
+                setup, carry, body, ..
+            },
+            Instruction::Invoke { inputs, .. },
+            Instruction::Emit { .. },
+        ] = &plan.body[..]
+        else {
+            panic!()
+        };
+        assert_eq!(inputs[0], carry[0].dest);
+        let [Instruction::Branch { results, .. }] = &setup[..] else {
+            panic!()
+        };
+        assert_eq!(plan.types[results[0].1.0].dtype, Dtype::Int64);
+        assert!(matches!(
+            &body[..],
+            [
+                Instruction::Invoke { .. },
+                Instruction::Emit {
+                    mode: Mode::Event,
+                    ..
+                }
+            ]
+        ));
+        let p = resolve(GENERATE, |_, _| {}).unwrap();
+        assert!(p.projection("generate_ids").is_ok());
+        assert!(matches!(
+            p.interfaces()["complete"],
+            Err(Issue::Unavailable(_))
+        ));
+        let err = resolve(
+            &GENERATE.replace("requirement: optional", "requirement: required"),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("org.example.completion@1"));
+    }
+    #[test]
+    fn checks_graph_evidence_and_cross_component_constraints() {
+        let err = resolve(GENERATE, |key, s| {
+            if key == "decoder" {
+                s.state_inputs.get_mut("past").unwrap().successor = None
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("state.history"));
+        let err = resolve(GENERATE, |key, s| {
+            if key == "greedy" {
+                s.inputs.get_mut("logits").unwrap().shape[0] = Dim::Fixed(11)
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("step.logits"));
+        let err = resolve(FORECAST, |key, s| {
+            if key == "model" {
+                s.effects.insert("rng".into());
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("rng"));
+        let err = resolve(CLASSIFY, |_, s| {
+            s.outputs.clear();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("ordinary inputs"));
+        let err = resolve(
+            &FORECAST.replace(
+                "frame: {dtype: float32, shape: [2]}",
+                "frame: {dtype: float32, shape: [3]}",
+            ),
+            |key, s| {
+                if key == "model" {
+                    s.inputs.get_mut("frame").unwrap().shape[0] = Dim::Symbol("size".into())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("advance.inputs.frame"));
+    }
+    #[test]
+    fn a_missing_step_only_disables_its_dependents() {
+        let mut doc = parse(CLASSIFY, Limits::default())
+            .unwrap()
+            .document()
+            .clone();
+        doc.components.insert(
+            "text".into(),
+            Component::Host {
+                host: "org.example.assemble@1".into(),
+                parameters: Names::new(),
+                slots: Names::new(),
+            },
+        );
+        let mut peer = doc.programs["predict"].clone();
+        let Step::Invoke(i) = &mut peer.body[0] else {
+            panic!()
+        };
+        i.component = "text".into();
+        doc.programs.insert("peer".into(), peer);
+        doc.extensions.insert(
+            "org.example.extra@1".into(),
+            Extension {
+                parameters: Names::new(),
+                requirement: Requirement::Optional,
+            },
+        );
+        let p = doc
+            .clone()
+            .check(Limits::default())
+            .unwrap()
+            .resolve(&Graphs(|_, _| {}))
+            .unwrap();
+        assert!(p.projection("classify").is_ok());
+        let err = p.program("peer").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("workflow step implementing org.example.assemble@1")
+        );
+        doc.extensions
+            .get_mut("org.example.extra@1")
+            .unwrap()
+            .requirement = Requirement::Required;
+        assert!(matches!(
+            doc.check(Limits::default())
+                .unwrap()
+                .resolve(&Graphs(|_, _| {})),
+            Err(Issue::Unavailable(_))
+        ));
+    }
+}

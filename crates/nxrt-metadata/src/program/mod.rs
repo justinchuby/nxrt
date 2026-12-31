@@ -9,6 +9,7 @@ pub type Parameters = Names<serde_json::Value>;
 
 mod check;
 mod parse;
+pub mod resolve;
 mod scope;
 pub use check::{CheckedDocument, Limits};
 pub use parse::parse;

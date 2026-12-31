@@ -5,7 +5,12 @@
 The [Rust program reader](../crates/nxrt-metadata/src/program/mod.rs)
 checks v3 declarations, lexical scopes, bindings and expansion budgets.
 Use the same checks on programmatic declarations with `Document::check`.
-This step does not prove graph signatures, available capabilities or execution.
+Then call `CheckedDocument::resolve` with an immutable
+[environment](../crates/nxrt-metadata/src/program/resolve/mod.rs) to bind
+graph signatures, host steps, protocols and application drivers. Inspect
+`ResolvedPackage::programs` and `interfaces` for individual availability.
+The resulting typed plans contain expanded control flow and register
+indices. Admission and execution still require runtime resources.
 The package entry points, [published schema](../schema/README.md) and
 importers still target [v2](INFERENCE_METADATA_V2.md) during cutover.
 The YAML examples supply metadata only. Supply matching graphs for execution.
