@@ -1,7 +1,6 @@
 //! Model-independent discovery. A finite tensor interface does not prove
 //! incremental input, even for recurrent graphs or symbolic time axes.
 use super::classification::{self, ClassificationInterface, Classifier};
-use super::completion::{self, CompletionInterface, CompletionModel};
 use super::entailment::{self, EntailmentInterface, EntailmentModel};
 use super::foreground::{self, ForegroundInterface, ForegroundModel};
 use super::synthesis::{self, SynthesisInterface, Synthesizer};
@@ -28,7 +27,6 @@ pub enum Interface {
         delivery: &'static str,
     },
     Speech(SpeechInterface),
-    Completion(CompletionInterface),
     Entailment(EntailmentInterface),
     Acoustic(AcousticInterface),
     Transducer(Box<Profile>),
@@ -335,9 +333,6 @@ impl InspectedModel {
             (transducer::ID, |m, _| {
                 Profile::read(m).map(Box::new).map(Interface::Transducer)
             }),
-            (completion::ID, |m, io| {
-                CompletionInterface::read(m, io).map(Interface::Completion)
-            }),
             (entailment::ID, |m, io| {
                 EntailmentInterface::read(m, io).map(Interface::Entailment)
             }),
@@ -597,20 +592,6 @@ impl Selection {
         }
     }
 
-    pub fn prepare_completion(mut self) -> Result<CompletionModel> {
-        let Availability::NeedsPreparation {
-            io: Interface::Completion(io),
-        } = self.model.descriptors.remove(self.index).availability
-        else {
-            bail!("select a text generation interface before preparing the decoder")
-        };
-        let (options, _governor) = crate::managed::ManagedLoadOptions::for_host(
-            &self.model.config,
-            std::num::NonZeroUsize::MIN,
-        )?;
-        io.bind(self.model.package.into_workflow()?, options)
-    }
-
     pub fn prepare_transducer(mut self) -> Result<Transducer> {
         let Availability::NeedsPreparation {
             io: Interface::Transducer(profile),
@@ -855,11 +836,6 @@ impl InspectedModel {
 
     pub fn prepare_speech(self) -> Result<SpeechModel> {
         self.resolve(None, Some((paired::ID, 1)))?.prepare_speech()
-    }
-
-    pub fn prepare_completion(self) -> Result<CompletionModel> {
-        self.resolve(None, Some((completion::ID, 1)))?
-            .prepare_completion()
     }
 
     pub fn prepare_transducer(self) -> Result<Transducer> {

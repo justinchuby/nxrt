@@ -6,10 +6,9 @@
 
 The [architecture](../../docs/architecture/INFERENCE_METADATA.md#who-chooses-the-next-token)
 separates driver selection from authored selection. The tiny catalogue
-shows two optional views over one logits program. The mobile completion
-driver shares the Rust policy compiler and token selector with v3 programs.
-The snapshot completion path still reads a versioned extension. Discovery
-of the tokenizer alone does not establish driver support.
+shows two optional views over one logits program. The mobile SDK and hosted
+applications use the same Rust driver for token IDs and replacement
+snapshots. Discovery of the tokenizer alone does not establish driver support.
 
 ## Use a Rust application model
 

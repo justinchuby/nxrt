@@ -231,10 +231,8 @@ def apple(root, version, suffix):
             swift.getinfo("sdk/native/tests/classifier.json")
             swift.getinfo("sdk/native/tests/projection.yaml")
             swift.getinfo("sdk/native/generation.nxrtpackage")
-            swift.getinfo("sdk/native/tests/generation.yaml")
-            swift.getinfo("sdk/native/tests/dialog.jinja")
-            for member in ("inference_metadata.json", "text.json", "head.onnx.textproto"):
-                swift.getinfo(f"sdk/native/tests/completion/{member}")
+            for member in ("inference_metadata.yaml", "dialog.jinja", "text.json", "head.onnx.textproto"):
+                swift.getinfo(f"sdk/native/tests/generation/{member}")
             for module in ("Model", "Speech", "Utterances"):
                 swift.getinfo(f"sdk/apple/Sources/NXRTWorkflow/{module}.swift")
             swift.getinfo("sdk/apple/Sources/NXRTWorkflow/Generation.swift")

@@ -644,46 +644,6 @@ extension StreamRun {
   }
 }
 
-extension Model {
-  public func prepareCompletion() async throws -> CompletionModel {
-    try await worker.perform { try check(nxrt_prepare_completion($0), "Preparing completion") }
-    return CompletionModel(model: self)
-  }
-}
-
-public struct TextSnapshot: Sendable {
-  public let text: String
-  public let elapsed: Duration
-  public let token: UInt32
-  public let stopped, changed: Bool
-  public let rows, feedbackBytes: Int
-}
-
-public struct CompletionModel: Sendable {
-  fileprivate let model: Model
-
-  /// Each snapshot replaces the entire text, including the prompt.
-  /// A sampling JSON object replaces the package policy for this run only.
-  public func withSnapshots<T: Sendable>(
-    _ prompt: String, maxPromptTokens: Int, maxNewTokens: Int,
-    samplingJSON: String? = nil,
-    queueItems: Int = 2, outputBytes: Int = 1024 * 1024,
-    onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
-    _ body: @Sendable @escaping (StreamEvents<TextSnapshot>) async throws -> T
-  ) async throws -> T {
-    let run = try await startCompletion(model, key: nil, prompt: prompt, maxPromptTokens: maxPromptTokens,
-                                        maxNewTokens: maxNewTokens, samplingJSON: samplingJSON,
-                                        queueItems: queueItems, outputBytes: outputBytes)
-    return try await run.scope(onMetrics, produce: {}, read: {
-      try run.nextStep(operation: 2) { text, info in
-        TextSnapshot(text: text, elapsed: .nanoseconds(info.elapsed_ns), token: info.token,
-                     stopped: info.stopped != 0, changed: info.changed != 0,
-                     rows: info.rows, feedbackBytes: info.feedback_bytes)
-      }
-    }, body)
-  }
-}
-
 /// A text turn in a complete conversation supplied to a package template.
 public struct ChatMessage: Encodable, Sendable, Equatable {
   public enum Role: String, Encodable, Sendable { case system, user, assistant }
@@ -708,10 +668,10 @@ public struct ChatOptions: Sendable {
   }
 }
 
-private func startCompletion(_ model: Model, key: String?, prompt: String, maxPromptTokens: Int,
+private func startTokens(_ model: Model, key: String, prompt: String, maxPromptTokens: Int,
                              maxNewTokens: Int, samplingJSON: String?, queueItems: Int,
                              outputBytes: Int, rendering: TokenRendering = .ids, chat: ChatOptions? = nil) async throws -> StreamRun {
-  guard key?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the generation key.") }
+  guard !key.utf8.contains(0) else { throw NXRTError("Remove NUL from the generation key.") }
   guard maxPromptTokens > 0, maxNewTokens > 0, queueItems > 0, outputBytes > 0 else {
     throw NXRTError("Choose positive completion token and queue limits.")
   }
@@ -721,9 +681,9 @@ private func startCompletion(_ model: Model, key: String?, prompt: String, maxPr
     guard samplingJSON?.isEmpty != true else { throw NXRTError("Supply a sampling JSON object.") }
     let policy = Array((samplingJSON ?? "").utf8)
     func start(_ options: UnsafePointer<NxrtChatOptions>?) throws {
-      try check(nxrt_start_completion(model, key, options, bytes, bytes.count, policy, policy.count,
+      try check(nxrt_start_tokens(model, key, options, bytes, bytes.count, policy, policy.count,
                                       rendering.rawValue, maxPromptTokens, maxNewTokens,
-                                      queueItems, outputBytes, &handle), "Starting completion")
+                                      queueItems, outputBytes, &handle), "Starting token stream")
     }
     if let chat {
       guard chat.maxRenderedBytes > 0, chat.maxOperations > 0 else {
@@ -771,7 +731,7 @@ extension TensorModel {
     rendering: TokenRendering = .ids, onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
     _ body: @Sendable @escaping (StreamEvents<TokenEvent>) async throws -> T
   ) async throws -> T {
-    let run = try await startCompletion(model, key: interface, prompt: prompt, maxPromptTokens: maxPromptTokens,
+    let run = try await startTokens(model, key: interface, prompt: prompt, maxPromptTokens: maxPromptTokens,
                                         maxNewTokens: maxNewTokens, samplingJSON: samplingJSON,
                                         queueItems: queueItems, outputBytes: outputBytes, rendering: rendering)
     return try await readTokens(run, rendering: rendering, onMetrics: onMetrics, body)
@@ -785,7 +745,7 @@ extension TensorModel {
     _ body: @Sendable @escaping (StreamEvents<TokenEvent>) async throws -> T
   ) async throws -> T {
     let json = String(decoding: try JSONEncoder().encode(messages), as: UTF8.self)
-    let run = try await startCompletion(model, key: interface, prompt: json, maxPromptTokens: maxPromptTokens,
+    let run = try await startTokens(model, key: interface, prompt: json, maxPromptTokens: maxPromptTokens,
                                         maxNewTokens: maxNewTokens, samplingJSON: samplingJSON,
                                         queueItems: queueItems, outputBytes: outputBytes, rendering: rendering, chat: options)
     return try await readTokens(run, rendering: rendering, onMetrics: onMetrics, body)

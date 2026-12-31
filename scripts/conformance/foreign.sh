@@ -34,5 +34,5 @@ for lang in c c++; do
     echo "Lifecycle conformance ($lang)"
     "$compiler" -x "$lang" -std="$standard" "${flags[@]}" scripts/conformance/lifecycle.c \
         "${link[@]}" -o "$driver"
-    "$driver" tests/fixtures/tiny-llm mobile/native/generation.nxrtpackage
+    "$driver" tests/fixtures/tiny-llm mobile/native/generation.nxrtpackage mobile/native/tests/generation
 done

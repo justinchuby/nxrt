@@ -179,11 +179,12 @@ program budget uses the finite tensor budget. The finite and streaming APIs
 share one selector loop.
 A `TokenEvent` carries the selected ID, the number of input rows consumed
 before that selection and a stop flag. A stop ID is visible and is never
-fed back. Set `TokenStream.render_text` to decode the selected prefix on the
-owner. The optional replacement snapshot excludes the prompt and stop ID.
-It may revise previous characters. Each rendered event decodes the full
-generated prefix, so total decoding work can grow quadratically. Leave it
-off for ID consumers. Both modes share the same selection and feedback.
+fed back. Set `TokenStream.rendering` to `TokenRendering::Generated` for the
+generated suffix or `TokenRendering::WithPrompt` to include the prompt.
+Each replacement snapshot excludes the stop ID. The tokenizer can revise
+earlier characters, so each rendered event decodes its entire prefix.
+Total decoding work can grow quadratically. Use `TokenRendering::Ids`
+to skip rendering. Events report execution time and logical feedback bytes.
 
 The output queue charges `size_of::<TokenEvent>()` plus the UTF-8 snapshot length until
 the reader drops its lease. A full queue stalls publication. Cancellation
@@ -193,15 +194,11 @@ The [replay test](../../crates/nxrt-engine/src/pipeline/workflow/program/tests/g
 compares streamed greedy and seeded categorical requests to finite results
 after deleting the package and cancelling a stalled request.
 
-[Text completion](../../crates/nxrt-engine/src/application/completion.rs)
-accepts one fixed prompt, two token ceilings and an optional replacement
-sampling policy. Rust compiles the package or request policy before opening
-the run and owns a fresh selector and RNG per request. The owner tokenizes, checks
-the decoder row budget and opens a fresh cursor per run. A continuing tensor
-decoder consumes only new input IDs. A decoder without matching feedback
-recomputes the prefix. Each snapshot replaces the full decoded text because
-decoding can revise a trailing partial character. Stop tokens preserve text.
-`nxrt_text_next` identifies append versus replace and lends UTF-8 until
+The [generation driver](../../crates/nxrt-engine/src/application/generation.rs)
+checks the row budget and binds a fresh selector and RNG per request.
+A decoder with matching feedback consumes only new input IDs. A decoder
+without feedback recomputes the prefix. C callers select a named interface
+with `nxrt_start_tokens`. Each `nxrt_text_next` step lends UTF-8 until
 `nxrt_release_text_step`. Readers release each step before waiting for more.
 
 ## Reproduce the transport checks

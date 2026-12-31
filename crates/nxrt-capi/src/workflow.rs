@@ -1,16 +1,16 @@
 //! Optional managed workflow ABI. One worker owns a sequence and its tensors.
-pub mod completion;
 pub mod decoder;
 pub mod preview;
 pub mod publications;
 pub mod speech;
 pub mod stream;
+pub mod text_stream;
 pub mod utterances;
 use super::state::{create, inputs, invalid, text};
 use super::{OrtErrorCode, OrtSessionOptions, OrtStatus, OrtValue, admission, guard};
 use nxrt_engine::application::{
     FiniteModel, GenerationView, InspectedModel, PreviewModel, PublicationModel, StreamRunner,
-    TensorModel, TensorPacket, completion::CompletionModel,
+    TensorModel, TensorPacket,
 };
 use nxrt_engine::managed::HostWorkflow;
 use nxrt_engine::transcription::{paired::SpeechModel, transducer::Transducer};
@@ -263,7 +263,6 @@ enum ModelState {
     Preview(Box<StreamRunner<PreviewModel>>),
     Upload(Box<StreamRunner<TensorModel>>),
     TensorStream(Box<StreamRunner<TensorModel>>),
-    Completion(Box<StreamRunner<CompletionModel>>),
     Decoder(Box<StreamRunner<nxrt_engine::Engine>>),
     Transducer(Box<StreamRunner<Transducer>>),
     Speech(Box<StreamRunner<SpeechModel>>),

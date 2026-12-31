@@ -59,45 +59,6 @@ typedef struct NxrtPackagePreview {
 } NxrtPackagePreview;
 
 /*
- Start one independent completion with a fixed UTF-8 prompt.
- Positive bounds for rendering a package-owned conversation template.
- Optional tools_json is a NUL-terminated UTF-8 JSON tool declaration.
- */
-typedef struct NxrtChatOptions {
-  size_t max_rendered_bytes;
-  uint64_t max_operations;
-  const char *tools_json;
-} NxrtChatOptions;
-
-typedef struct NxrtStepInfo {
-  /*
-   1 appends a transducer delta. 2 replaces the complete decoded text.
-   3 delivers an ID, consumed rows and optional generated replacement text.
-   4 appends an incremental decoder fragment and delivers its token ID.
-   */
-  int32_t operation;
-  /*
-   Decoder terminal reason at status 2.
-   */
-  enum NxrtFinish finish;
-  const uint8_t *text;
-  size_t text_len;
-  uint64_t elapsed_ns;
-  /*
-   Set on final padding steps of an append stream.
-   */
-  int32_t flushing;
-  /*
-   Replacement fields. Stop tokens leave the text unchanged.
-   */
-  uint32_t token;
-  int32_t stopped;
-  int32_t changed;
-  size_t rows;
-  size_t feedback_bytes;
-} NxrtStepInfo;
-
-/*
  Choose one valid vocabulary ID from the processed logits. Borrow both
  arrays only for this invocation. The generated prefix excludes the prompt.
  */
@@ -216,6 +177,44 @@ typedef struct NxrtStreamMetrics {
   int64_t first_publication_ns;
   int64_t cancellation_to_outcome_ns;
 } NxrtStreamMetrics;
+
+/*
+ Positive bounds for rendering a package-owned conversation template.
+ Optional tools_json is a NUL-terminated UTF-8 JSON tool declaration.
+ */
+typedef struct NxrtChatOptions {
+  size_t max_rendered_bytes;
+  uint64_t max_operations;
+  const char *tools_json;
+} NxrtChatOptions;
+
+typedef struct NxrtStepInfo {
+  /*
+   1 appends a transducer delta.
+   3 delivers an ID, consumed rows and optional replacement text.
+   4 appends an incremental decoder fragment and delivers its token ID.
+   */
+  int32_t operation;
+  /*
+   Decoder terminal reason at status 2.
+   */
+  enum NxrtFinish finish;
+  const uint8_t *text;
+  size_t text_len;
+  uint64_t elapsed_ns;
+  /*
+   Set on final padding steps of an append stream.
+   */
+  int32_t flushing;
+  /*
+   Token fields. Stop tokens leave the text unchanged.
+   */
+  uint32_t token;
+  int32_t stopped;
+  int32_t changed;
+  size_t rows;
+  size_t feedback_bytes;
+} NxrtStepInfo;
 
 typedef struct NxrtUtterance {
   const float *samples;
@@ -362,58 +361,6 @@ struct NxrtStatus *nxrt_run_tensor_model(struct NxrtModel *workflow,
  Release a live model once on the owner thread after all calls finish, or pass null.
  */
 void nxrt_release_workflow_model(struct NxrtModel *model);
-
-/*
- Prepare all declared completion programs on one owner.
- # Safety
- Exclusively borrow an inspected model on the owner thread.
- */
-struct NxrtStatus *nxrt_prepare_completion(struct NxrtModel *model);
-
-/*
- Supply a v3 generation interface on a prepared tensor program to receive
- token events. Set render_text to 1 for generated UTF-8 replacement snapshots
- or 2 to include the prompt. Use 0 for IDs only. Pass null and 0 on a prepared snapshot completion model.
- Pass null chat for a raw prompt. With chat options, supply a named v3
- interface and a UTF-8 JSON array of role/content messages in prompt.
- Pass a UTF-8 JSON sampling object to replace the package policy for this
- request, or zero sampling bytes to use the package policy. Include a seed
- in the sampling object for reproducible categorical selection.
- # Safety
- Borrow the optional NUL-terminated UTF-8 interface name, chat options
- and their strings, exclusive model and writable out slot. Prompt and
- nonempty sampling buffers must be readable for their declared byte lengths.
- */
-struct NxrtStatus *nxrt_start_completion(struct NxrtModel *model,
-                                         const char *interface_name,
-                                         const struct NxrtChatOptions *chat,
-                                         const uint8_t *prompt,
-                                         size_t length,
-                                         const uint8_t *sampling,
-                                         size_t sampling_len,
-                                         int32_t render_text,
-                                         size_t max_prompt,
-                                         size_t max_new,
-                                         size_t items,
-                                         size_t bytes,
-                                         struct NxrtStreamRun **out);
-
-/*
- Status 0 pending, 1 step, 2 completed, 3 cancelled, 4 end.
- UTF-8 is valid until nxrt_release_text_step returns its queue credit.
- # Safety
- Borrow a live run with one reader and independent writable output slots.
- */
-struct NxrtStatus *nxrt_text_next(const struct NxrtStreamRun *run,
-                                  struct NxrtTextStep **out,
-                                  struct NxrtStepInfo *info,
-                                  int32_t *status);
-
-/*
- # Safety
- Pass null or an owned text step exactly once after copying its text.
- */
-void nxrt_release_text_step(struct NxrtTextStep *step);
 
 /*
  Open an independent decoder directory or managed text package on a worker.
@@ -801,6 +748,51 @@ struct NxrtStatus *nxrt_upload_next(const struct NxrtStreamRun *run,
                                     struct NxrtValue **out,
                                     size_t count,
                                     int32_t *status);
+
+/*
+ Supply a v3 generation interface on a prepared tensor program to receive
+ token events. Set render_text to 1 for generated UTF-8 replacement snapshots
+ or 2 to include the prompt. Use 0 for IDs only.
+ Pass null chat for a raw prompt. With chat options, supply a named v3
+ interface and a UTF-8 JSON array of role/content messages in prompt.
+ Pass a UTF-8 JSON sampling object to replace the package policy for this
+ request, or zero sampling bytes to use the package policy. Include a seed
+ in the sampling object for reproducible categorical selection.
+ # Safety
+ Borrow the NUL-terminated UTF-8 interface name, optional chat options
+ and their strings, exclusive model and writable out slot. Prompt and
+ nonempty sampling buffers must be readable for their declared byte lengths.
+ */
+struct NxrtStatus *nxrt_start_tokens(struct NxrtModel *model,
+                                     const char *interface_name,
+                                     const struct NxrtChatOptions *chat,
+                                     const uint8_t *prompt,
+                                     size_t length,
+                                     const uint8_t *sampling,
+                                     size_t sampling_len,
+                                     int32_t render_text,
+                                     size_t max_prompt,
+                                     size_t max_new,
+                                     size_t items,
+                                     size_t bytes,
+                                     struct NxrtStreamRun **out);
+
+/*
+ Status 0 pending, 1 step, 2 completed, 3 cancelled, 4 end.
+ UTF-8 is valid until nxrt_release_text_step returns its queue credit.
+ # Safety
+ Borrow a live run with one reader and independent writable output slots.
+ */
+struct NxrtStatus *nxrt_text_next(const struct NxrtStreamRun *run,
+                                  struct NxrtTextStep **out,
+                                  struct NxrtStepInfo *info,
+                                  int32_t *status);
+
+/*
+ # Safety
+ Pass null or an owned text step exactly once after copying its text.
+ */
+void nxrt_release_text_step(struct NxrtTextStep *step);
 
 /*
  Open a mono PCM segmenter from a UTF-8 JSON policy. Limit bounds the

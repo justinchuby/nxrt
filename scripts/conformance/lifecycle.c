@@ -203,8 +203,57 @@ static void check_chat(const char *archive) {
     nxrt_release_workflow_model(model);
 }
 
+static void check_tokens(const char *path) {
+    NxrtModel *model = NULL;
+    assert(!nxrt_inspect_workflow_model(path, NULL, NULL, 0, &model));
+    assert(!nxrt_prepare_tensor_model(model, NULL, "nxrt.tensor", 1));
+    const uint8_t prompt[] = {'a'};
+    const char *keys[] = {NULL, "", "missing", "reply"};
+    NxrtStreamRun *run = NULL;
+    for (size_t i = 0; i < 4; ++i) {
+        NxrtStatus *error = nxrt_start_tokens(model, keys[i], NULL, prompt, 1,
+            NULL, 0, i == 3 ? 3 : 0, 1, 1, 1, 256, &run);
+        assert(error && !run);
+        nxrt_release_status(error);
+    }
+    for (int render = 0; render <= 2; ++render) {
+        assert(!nxrt_start_tokens(model, "reply", NULL, prompt, 1, NULL, 0,
+                                  render, 1, 1, 1, 256, &run));
+        NxrtStreamWait *waiter = NULL;
+        assert(!nxrt_stream_waiter(run, &waiter));
+        int count = 0;
+        for (;;) {
+            NxrtTextStep *step = NULL;
+            NxrtStepInfo info;
+            int32_t status = -1;
+            assert(!nxrt_text_next(run, &step, &info, &status));
+            if (status == 0) {
+                assert(!nxrt_stream_wait(waiter));
+                continue;
+            }
+            if (status == 2) {
+                assert(!step && count == 1);
+                break;
+            }
+            count++;
+            assert(status == 1 && step && count == 1);
+            assert(info.operation == 3 && info.rows == 1 && info.token == 1);
+            assert(!info.stopped && !info.feedback_bytes && info.changed == (render != 0));
+            const char *expected = render == 2 ? "a k" : render == 1 ? "k" : "";
+            assert(info.text_len == strlen(expected));
+            if (info.text_len) assert(!memcmp(info.text, expected, info.text_len));
+            nxrt_release_text_step(step);
+        }
+        nxrt_release_stream_waiter(waiter);
+        nxrt_release_stream_run(run);
+        run = NULL;
+    }
+    nxrt_release_workflow_model(model);
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc == 4);
+    check_tokens(argv[3]);
     check_chat(argv[2]);
     for (int i = 0; i < 4; i++) {
         Counts unused = {0, 0}, rejected = {0, 0}, accepted = {0, 0};

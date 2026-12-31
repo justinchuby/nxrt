@@ -39,9 +39,8 @@ cp ../native/generation.nxrtpackage "$work/src/workflowChecks/assets/"
 if [[ -n "${NXRT_TINY_STORIES:-}" ]]; then
     python3 ../native/stage_stories.py "$NXRT_TINY_STORIES" "$work/src/workflowChecks/assets/tiny-stories"
 fi
-mkdir -p "$work/src/workflowChecks/assets/completion"
-cp ../native/tests/completion/{head.onnx.textproto,inference_metadata.json,text.json} "$work/src/workflowChecks/assets/completion/"
-cp ../native/tests/{classifier.json,publications.json,revisions.json,projection.yaml,generation.yaml,dialog.jinja} "$work/src/workflowChecks/assets/"
+cp -R ../native/tests/generation "$work/src/workflowChecks/assets/"
+cp ../native/tests/{classifier.json,publications.json,revisions.json,projection.yaml} "$work/src/workflowChecks/assets/"
 cp ../catalog/workflows/normalize/inference_metadata.json "$work/src/workflowChecks/assets/"
 cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/sdkChecks/kotlin/"
 gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleRelease "$@"
