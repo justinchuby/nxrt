@@ -280,78 +280,32 @@ pub fn direct_program(entry: &str, key: &str, path: &str, graph: &Graph) -> Resu
             "opaque graph ports require explicit state bindings",
         ));
     }
-    let mut invoke = Invoke {
-        component: key.into(),
-        inputs: Names::new(),
-        outputs: Names::new(),
-    };
-    let mut p = Program {
-        inputs: Names::new(),
-        outputs: Names::new(),
-        constants: Names::new(),
-        body: vec![],
-        publication: Publication::CommitOnly,
-    };
-    for (name, t) in inputs {
-        invoke
-            .inputs
-            .insert(name.clone(), Operand::Name(name.clone()));
-        p.inputs.insert(
-            name,
-            Input {
-                dtype: t.dtype,
-                shape: t.shape,
-                default: None,
-                present_as: None,
-            },
-        );
-    }
-    let mut index = 0;
-    for (name, t) in outputs {
-        let local = loop {
-            let candidate = format!("result_{index}");
-            index += 1;
-            if !p.inputs.contains_key(&candidate) {
-                break candidate;
-            }
-        };
-        invoke.outputs.insert(name.clone(), local.clone());
-        p.outputs.insert(
-            name.clone(),
-            Output {
-                dtype: t.dtype,
-                shape: t.shape,
-                family: Family::Materialized,
-                optional: false,
-                protocol: None,
-            },
-        );
-        p.body.push(Step::Emit(Emit {
-            output: name,
-            value: Some(Operand::Name(local)),
-            mode: Mode::Replace,
-            axis: None,
-            parameters: None,
-        }));
-    }
-    p.body.insert(0, Step::Invoke(invoke));
-    Ok(Document {
-        schema_version: Revision::V3,
-        default: Some(entry.into()),
-        programs: Names::from([(entry.into(), p)]),
-        components: Names::from([(
-            key.into(),
-            Component::Graph {
-                graph: path.into(),
-                slots: Names::new(),
-            },
-        )]),
-        functions: Names::new(),
-        interfaces: Names::new(),
-        state: Names::new(),
-        groups: Names::new(),
-        extensions: Names::new(),
+    let mut doc = builder::DocumentBuilder::new();
+    let graph = doc.graph(key, path).map_err(invalid)?;
+    doc.program(entry, |p| {
+        let mut feeds = Names::new();
+        for (name, ty) in inputs {
+            feeds.insert(name.clone(), p.input(&name, ty)?);
+        }
+        let values = p.invoke(&graph, feeds, outputs.keys().cloned())?;
+        for (name, t) in outputs {
+            p.output(
+                &name,
+                Output {
+                    dtype: t.dtype,
+                    shape: t.shape,
+                    family: Family::Materialized,
+                    optional: false,
+                    protocol: None,
+                },
+            )?;
+            p.emit(&name, &values[&name], Mode::Replace, None)?;
+        }
+        Ok(())
     })
+    .map_err(invalid)?;
+    doc.default_program(entry).map_err(invalid)?;
+    Ok(doc.into_document())
 }
 
 /// Provide two ordinary entry points over one graph. Only the initial

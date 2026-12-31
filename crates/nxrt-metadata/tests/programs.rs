@@ -214,6 +214,170 @@ mod resolution {
             ..Default::default()
         }
     }
+    fn tensor(dtype: Dtype, shape: &[u64]) -> TensorType {
+        TensorType {
+            dtype,
+            shape: shape.iter().copied().map(Dim::Fixed).collect(),
+        }
+    }
+    fn materialized(shape: &[u64]) -> Output {
+        Output {
+            dtype: Dtype::Float32,
+            shape: tensor(Dtype::Float32, shape).shape,
+            family: Family::Materialized,
+            optional: false,
+            protocol: None,
+        }
+    }
+    #[test]
+    fn workflow_only_builder_matches_classifier_and_checks_final_facts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc = builder::DocumentBuilder::new();
+        let score = doc.graph("score", "graphs/classifier.onnx")?;
+        assert!(doc.graph("score", "other.onnx").is_err());
+        doc.program("predict", |p| {
+            let x = p.input("features", tensor(Dtype::Float32, &[1, 16]))?;
+            let result = p.invoke(&score, Names::from([("x".into(), x)]), ["y".into()])?;
+            p.output("scores", materialized(&[1, 4]))?;
+            p.emit("scores", &result["y"], Mode::Replace, None)
+        })?;
+        assert!(doc.program("predict", |_| Ok(())).is_err());
+        doc.default_program("predict")?;
+        doc.project(
+            "classify",
+            "predict",
+            [("sample", "features")],
+            [("confidence", "scores")],
+        )?;
+        let checked = doc.finish(Limits::default())?;
+        let expected = parse(
+            &CLASSIFY.replace("predictions", "result_0"),
+            Limits::default(),
+        )?;
+        assert_eq!(checked.document(), expected.document());
+        checked
+            .clone()
+            .resolve(&Graphs(|_, _| {}))?
+            .projection("classify")?;
+        assert!(
+            checked
+                .resolve(&Graphs(
+                    |_, sig| sig.outputs.get_mut("y").unwrap().shape[1] = Dim::Fixed(5)
+                ))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn builder_enforces_lexical_handles_and_carries() -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc = builder::DocumentBuilder::new();
+        let advance = doc.graph("model", "step.onnx")?;
+        let foreign = builder::DocumentBuilder::new().graph("model", "step.onnx")?;
+        let mut prior = None;
+        doc.program("run", |p| {
+            let seed = p.input("result_0", tensor(Dtype::Float32, &[2]))?;
+            prior = Some(seed.clone());
+            let limit = p.input("count", tensor(Dtype::Int64, &[]))?;
+            let flag = p.input("enabled", tensor(Dtype::Bool, &[]))?;
+            assert!(p.invoke(&foreign, Names::new(), []).is_err());
+            assert!(
+                p.branch(
+                    &flag,
+                    |_| Ok(Names::from([("x".into(), seed.clone())])),
+                    |_| Ok(Names::new())
+                )
+                .is_err()
+            );
+            let mut escaped = None;
+            let result = p.repeat(
+                &limit,
+                &flag,
+                Names::from([("frame".into(), seed.clone())]),
+                |body, carry| {
+                    let prediction = body.invoke(&advance, carry.clone(), ["prediction".into()])?;
+                    let value = prediction["prediction"].clone();
+                    escaped = Some(value.clone());
+                    Ok(Names::from([("frame".into(), value)]))
+                },
+            )?;
+            p.output("final", materialized(&[2]))?;
+            assert!(
+                p.emit("final", escaped.as_ref().unwrap(), Mode::Replace, None)
+                    .is_err()
+            );
+            let selected = p.branch(
+                &flag,
+                |_| Ok(result),
+                |_| Ok(Names::from([("frame".into(), seed)])),
+            )?;
+            p.emit("final", &selected["frame"], Mode::Replace, None)
+        })?;
+        assert!(
+            doc.program("peer", |p| {
+                p.input("result_0", tensor(Dtype::Float32, &[2]))?;
+                p.emit("final", prior.as_ref().unwrap(), Mode::Replace, None)
+            })
+            .is_err()
+        );
+        doc.finish(Limits::default())?
+            .resolve(&Graphs(|_, _| {}))?
+            .program("run")?;
+        Ok(())
+    }
+    #[test]
+    fn builder_calls_keep_returns_private_and_formals_local()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc = builder::DocumentBuilder::new();
+        let advance = doc.graph("model", "step.onnx")?;
+        let ty = tensor(Dtype::Float32, &[2]);
+        let formal = Formal {
+            inputs: Names::from([("frame".into(), ty.clone())]),
+            outputs: Names::from([("prediction".into(), ty.clone())]),
+            slots: Names::new(),
+            contract: None,
+        };
+        let id = "org.example.step@1";
+        doc.define(
+            id,
+            Names::from([("worker".into(), formal)]),
+            Names::from([("frame".into(), ty.clone())]),
+            |body, components, inputs| {
+                assert!(
+                    body.invoke(&advance, inputs.clone(), ["prediction".into()])
+                        .is_err()
+                );
+                let y =
+                    body.invoke(&components["worker"], inputs.clone(), ["prediction".into()])?;
+                Ok(Names::from([(
+                    "next".into(),
+                    (ty.clone(), y["prediction"].clone()),
+                )]))
+            },
+        )?;
+        doc.program("pair", |p| {
+            let mut x = p.input("seed", ty)?;
+            p.output("answer", materialized(&[2]))?;
+            p.sequence(|body| {
+                for _ in 0..2 {
+                    let next = body.call(
+                        id,
+                        Names::from([("worker".into(), advance.clone())]),
+                        Names::from([("frame".into(), x.clone())]),
+                        Names::new(),
+                    )?;
+                    x = next["next"].clone();
+                }
+                Ok(())
+            })?;
+            p.emit("answer", &x, Mode::Replace, None)
+        })?;
+        let checked = doc.finish(Limits::default())?;
+        assert_eq!(checked.document().programs["pair"].outputs.len(), 1);
+        checked.resolve(&Graphs(|_, _| {}))?.program("pair")?;
+        Ok(())
+    }
+
     struct Graphs(fn(&str, &mut Signature));
     impl Environment for Graphs {
         fn graph(&self, key: &str, _: &str) -> Outcome<Signature> {

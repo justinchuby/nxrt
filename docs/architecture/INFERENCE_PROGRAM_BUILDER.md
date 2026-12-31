@@ -1,6 +1,6 @@
 # Building portable inference programs
 
-Created `2026-12-31T11:22:35-08:00` · Last updated `2026-12-31T11:22:35-08:00`
+Created `2026-12-31T11:22:35-08:00` · Last updated `2026-12-31T11:43:21-08:00`
 
 **V3 API design** · [Workflow architecture](INFERENCE_METADATA.md) · [Authoring contract](../../specs/inference/AUTHORING.md)
 
@@ -37,42 +37,53 @@ that dependency boundary. A bare graph can skip this path entirely.
 
 ## Author a classifier
 
-The following Rust sketches propose API semantics. The method names are
-illustrative. The [classifier fixture](../../specs/inference/examples/classify.yaml)
-is the wire-level example. Compare the two after renaming private values.
+The [builder](../../crates/nxrt-metadata/src/program/builder.rs) produces the
+[classifier fixture](../../specs/inference/examples/classify.yaml) up to private
+names. The [executable test](../../crates/nxrt-metadata/tests/programs.rs)
+also checks an incompatible final graph.
 
 ```rust,ignore
+use nxrt_metadata::program::{builder::DocumentBuilder, *};
+
 let mut doc = DocumentBuilder::new();
-let x = tensor(F32, [1, 16]);
-let y = tensor(F32, [1, 4]);
 let score = doc.graph("score", "graphs/classifier.onnx")?;
-let mut p = doc.program("predict")?;
-let features = p.input("features", x)?;
-let result = p.invoke(score, [("x", features)], ["y"])?;
-p.emit("scores", y, result.port("y")?, Replace)?;
-p.finish()?;
+doc.program("predict", |p| {
+    let x = p.input("features", TensorType {
+        dtype: Dtype::Float32,
+        shape: vec![Dim::Fixed(1), Dim::Fixed(16)],
+    })?;
+    let result = p.invoke(&score, Names::from([("x".into(), x)]), ["y".into()])?;
+    p.output("scores", Output {
+        dtype: Dtype::Float32,
+        shape: vec![Dim::Fixed(1), Dim::Fixed(4)],
+        family: Family::Materialized,
+        optional: false,
+        protocol: None,
+    })?;
+    p.emit("scores", &result["y"], Mode::Replace, None)
+})?;
 doc.default_program("predict")?;
 doc.project("classify", "predict",
     [("sample", "features")], [("confidence", "scores")])?;
-let checked = doc.finish(limits)?;
+let checked = doc.finish(Limits::default())?;
 ```
 
 The caller chooses the public names and the graph port names. The builder
 chooses the private name connecting `y` to `scores`. Removing the projection
-leaves the typed program callable. `finish` on a program closes its scope.
+leaves the typed program callable. Returning from the program closure closes its scope.
 Finishing the document calls the same `Document::check` as parsed input.
 It can succeed before the graph exists. An unresolved port is an outstanding
 check, never evidence that the graph matches.
 
-When Mobius has the graph, supply known signatures to the same construction
-path. For example, replace the graph registration above with the following
-adapter and infer the two public tensor types from the named ports.
+When the public ports follow the final graph ports, Mobius derives the
+types from that graph and invokes the same builder.
 
 ```rust,ignore
-let score = mobius::register_graph(&mut doc, "score", path, &graph)?;
-// Build predict and classify as above. Keep the original initializer owner.
+let doc = nxrt_mobius::assembly::program::direct_program(
+    "predict", "score", "graphs/classifier.onnx", component.graph(),
+)?;
 let product = ModelAssembly::new("score", component, weights)
-    .finish_program(doc.finish(limits)?)?;
+    .finish_program(doc.check(Limits::default())?)?;
 ```
 
 The [existing Mobius helpers](../../crates/nxrt-mobius/src/assembly/program.rs)
@@ -99,12 +110,16 @@ estimate private. Returning the estimate handle from the body instead of a
 declared carry must fail even if another scope uses the same spelling.
 
 ```rust,ignore
-let refined = p.repeat(limit, condition, [("latent", initial)], |body, carry| {
-    let estimate = body.invoke(denoiser, [("x", carry["latent"])], ["estimate"])?;
-    let step = body.invoke(solver, [("input", estimate.port("estimate")?)], ["next"])?;
-    body.next([("latent", step.port("next")?)])
+let initial = Names::from([("latent".into(), initial)]);
+let refined = p.repeat(&limit, &condition, initial, |body, carry| {
+    let estimate = body.invoke(&denoiser,
+        Names::from([("x".into(), carry["latent"].clone())]), ["estimate".into()])?;
+    let step = body.invoke(&solver,
+        Names::from([("input".into(), estimate["estimate"].clone())]), ["next".into()])?;
+    Ok(Names::from([("latent".into(), step["next"].clone())]))
 })?;
-p.emit("image_latent", latent_type, refined["latent"], Replace)?;
+p.output("image_latent", latent_output)?;
+p.emit("image_latent", &refined["latent"], Mode::Replace, None)?;
 ```
 
 Reuse the [scope and execution rules](../../specs/inference/EXECUTION.md)
