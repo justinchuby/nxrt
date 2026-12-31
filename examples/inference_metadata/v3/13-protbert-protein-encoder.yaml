@@ -1,0 +1,18 @@
+# Source: examples/inference_metadata/catalogue/13-protbert-protein-encoder.yaml
+schema_version: v3
+default: main
+components:
+  encoder: {graph: protbert/encoder.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.residue_ids: {dtype: int64, shape: [batch, residues]}
+      request.attention_mask: {dtype: int64, shape: [batch, residues]}
+    outputs:
+      embeddings: {dtype: float32, shape: [batch, residues, hidden]}
+    body:
+    - invoke:
+        component: encoder
+        inputs: {input_ids: request.residue_ids, attention_mask: request.attention_mask}
+        outputs: {last_hidden_state: protein.embeddings}
+    - {emit: {output: embeddings, value: protein.embeddings}}

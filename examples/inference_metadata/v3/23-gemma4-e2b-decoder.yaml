@@ -1,0 +1,49 @@
+# Source: examples/inference_metadata/catalogue/23-gemma4-e2b-decoder.yaml
+schema_version: v3
+default: main
+components:
+  decoder: {graph: gemma4_e2b/decoder.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.input_ids: {dtype: int64, shape: [batch, sequence]}
+      request.full_key_0: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      request.full_value_0: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      request.full_key_1: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      request.full_value_1: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      request.sliding_key_0: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+      request.sliding_value_0: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+    outputs:
+      logits: {dtype: float16, shape: [batch, sequence, vocab]}
+      next_full_key_0: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      next_full_value_0: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      next_full_key_1: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      next_full_value_1: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      next_sliding_key_0: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+      next_sliding_value_0: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+    body:
+    - invoke:
+        component: decoder
+        inputs:
+          input_ids: request.input_ids
+          full_key_0: request.full_key_0
+          full_value_0: request.full_value_0
+          full_key_1: request.full_key_1
+          full_value_1: request.full_value_1
+          sliding_key_0: request.sliding_key_0
+          sliding_value_0: request.sliding_value_0
+        outputs:
+          logits: decoder.logits
+          next_full_key_0: decoder.full_key_0
+          next_full_value_0: decoder.full_value_0
+          next_full_key_1: decoder.full_key_1
+          next_full_value_1: decoder.full_value_1
+          next_sliding_key_0: decoder.sliding_key_0
+          next_sliding_value_0: decoder.sliding_value_0
+    - {emit: {output: logits, value: decoder.logits}}
+    - {emit: {output: next_full_key_0, value: decoder.full_key_0}}
+    - {emit: {output: next_full_value_0, value: decoder.full_value_0}}
+    - {emit: {output: next_full_key_1, value: decoder.full_key_1}}
+    - {emit: {output: next_full_value_1, value: decoder.full_value_1}}
+    - {emit: {output: next_sliding_key_0, value: decoder.sliding_key_0}}
+    - {emit: {output: next_sliding_value_0, value: decoder.sliding_value_0}}

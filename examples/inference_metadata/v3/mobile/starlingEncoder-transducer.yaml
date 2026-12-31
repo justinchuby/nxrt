@@ -1,0 +1,673 @@
+# Source: mobile/catalog/workflows/starlingEncoder/transducer.json
+schema_version: v3
+default: encode
+components:
+  starlingFeatures: {graph: features.onnx.textproto}
+  starlingEncoder: {graph: encoder.onnx}
+  starlingDecoder: {graph: decoder.onnx}
+  starlingJoiner: {graph: joiner.onnx}
+programs:
+  encode:
+    inputs:
+      cache0: {dtype: float32, shape: [128, 1, 128]}
+      cache1: {dtype: float32, shape: [1, 1, 128, 144]}
+      cache2: {dtype: float32, shape: [128, 1, 48]}
+      cache3: {dtype: float32, shape: [128, 1, 48]}
+      cache4: {dtype: float32, shape: [1, 192, 15]}
+      cache5: {dtype: float32, shape: [1, 192, 15]}
+      cache6: {dtype: float32, shape: [128, 1, 128]}
+      cache7: {dtype: float32, shape: [1, 1, 128, 144]}
+      cache8: {dtype: float32, shape: [128, 1, 48]}
+      cache9: {dtype: float32, shape: [128, 1, 48]}
+      cache10: {dtype: float32, shape: [1, 192, 15]}
+      cache11: {dtype: float32, shape: [1, 192, 15]}
+      cache12: {dtype: float32, shape: [64, 1, 128]}
+      cache13: {dtype: float32, shape: [1, 1, 64, 288]}
+      cache14: {dtype: float32, shape: [64, 1, 48]}
+      cache15: {dtype: float32, shape: [64, 1, 48]}
+      cache16: {dtype: float32, shape: [1, 384, 15]}
+      cache17: {dtype: float32, shape: [1, 384, 15]}
+      cache18: {dtype: float32, shape: [64, 1, 128]}
+      cache19: {dtype: float32, shape: [1, 1, 64, 288]}
+      cache20: {dtype: float32, shape: [64, 1, 48]}
+      cache21: {dtype: float32, shape: [64, 1, 48]}
+      cache22: {dtype: float32, shape: [1, 384, 15]}
+      cache23: {dtype: float32, shape: [1, 384, 15]}
+      cache24: {dtype: float32, shape: [32, 1, 128]}
+      cache25: {dtype: float32, shape: [1, 1, 32, 576]}
+      cache26: {dtype: float32, shape: [32, 1, 48]}
+      cache27: {dtype: float32, shape: [32, 1, 48]}
+      cache28: {dtype: float32, shape: [1, 768, 7]}
+      cache29: {dtype: float32, shape: [1, 768, 7]}
+      cache30: {dtype: float32, shape: [32, 1, 128]}
+      cache31: {dtype: float32, shape: [1, 1, 32, 576]}
+      cache32: {dtype: float32, shape: [32, 1, 48]}
+      cache33: {dtype: float32, shape: [32, 1, 48]}
+      cache34: {dtype: float32, shape: [1, 768, 7]}
+      cache35: {dtype: float32, shape: [1, 768, 7]}
+      cache36: {dtype: float32, shape: [32, 1, 128]}
+      cache37: {dtype: float32, shape: [1, 1, 32, 576]}
+      cache38: {dtype: float32, shape: [32, 1, 48]}
+      cache39: {dtype: float32, shape: [32, 1, 48]}
+      cache40: {dtype: float32, shape: [1, 768, 7]}
+      cache41: {dtype: float32, shape: [1, 768, 7]}
+      cache42: {dtype: float32, shape: [32, 1, 128]}
+      cache43: {dtype: float32, shape: [1, 1, 32, 576]}
+      cache44: {dtype: float32, shape: [32, 1, 48]}
+      cache45: {dtype: float32, shape: [32, 1, 48]}
+      cache46: {dtype: float32, shape: [1, 768, 7]}
+      cache47: {dtype: float32, shape: [1, 768, 7]}
+      cache48: {dtype: float32, shape: [16, 1, 256]}
+      cache49: {dtype: float32, shape: [1, 1, 16, 768]}
+      cache50: {dtype: float32, shape: [16, 1, 96]}
+      cache51: {dtype: float32, shape: [16, 1, 96]}
+      cache52: {dtype: float32, shape: [1, 1024, 7]}
+      cache53: {dtype: float32, shape: [1, 1024, 7]}
+      cache54: {dtype: float32, shape: [16, 1, 256]}
+      cache55: {dtype: float32, shape: [1, 1, 16, 768]}
+      cache56: {dtype: float32, shape: [16, 1, 96]}
+      cache57: {dtype: float32, shape: [16, 1, 96]}
+      cache58: {dtype: float32, shape: [1, 1024, 7]}
+      cache59: {dtype: float32, shape: [1, 1024, 7]}
+      cache60: {dtype: float32, shape: [16, 1, 256]}
+      cache61: {dtype: float32, shape: [1, 1, 16, 768]}
+      cache62: {dtype: float32, shape: [16, 1, 96]}
+      cache63: {dtype: float32, shape: [16, 1, 96]}
+      cache64: {dtype: float32, shape: [1, 1024, 7]}
+      cache65: {dtype: float32, shape: [1, 1024, 7]}
+      cache66: {dtype: float32, shape: [16, 1, 256]}
+      cache67: {dtype: float32, shape: [1, 1, 16, 768]}
+      cache68: {dtype: float32, shape: [16, 1, 96]}
+      cache69: {dtype: float32, shape: [16, 1, 96]}
+      cache70: {dtype: float32, shape: [1, 1024, 7]}
+      cache71: {dtype: float32, shape: [1, 1024, 7]}
+      cache72: {dtype: float32, shape: [16, 1, 256]}
+      cache73: {dtype: float32, shape: [1, 1, 16, 768]}
+      cache74: {dtype: float32, shape: [16, 1, 96]}
+      cache75: {dtype: float32, shape: [16, 1, 96]}
+      cache76: {dtype: float32, shape: [1, 1024, 7]}
+      cache77: {dtype: float32, shape: [1, 1024, 7]}
+      cache78: {dtype: float32, shape: [32, 1, 128]}
+      cache79: {dtype: float32, shape: [1, 1, 32, 576]}
+      cache80: {dtype: float32, shape: [32, 1, 48]}
+      cache81: {dtype: float32, shape: [32, 1, 48]}
+      cache82: {dtype: float32, shape: [1, 768, 7]}
+      cache83: {dtype: float32, shape: [1, 768, 7]}
+      cache84: {dtype: float32, shape: [32, 1, 128]}
+      cache85: {dtype: float32, shape: [1, 1, 32, 576]}
+      cache86: {dtype: float32, shape: [32, 1, 48]}
+      cache87: {dtype: float32, shape: [32, 1, 48]}
+      cache88: {dtype: float32, shape: [1, 768, 7]}
+      cache89: {dtype: float32, shape: [1, 768, 7]}
+      cache90: {dtype: float32, shape: [32, 1, 128]}
+      cache91: {dtype: float32, shape: [1, 1, 32, 576]}
+      cache92: {dtype: float32, shape: [32, 1, 48]}
+      cache93: {dtype: float32, shape: [32, 1, 48]}
+      cache94: {dtype: float32, shape: [1, 768, 7]}
+      cache95: {dtype: float32, shape: [1, 768, 7]}
+      cache96: {dtype: float32, shape: [32, 1, 128]}
+      cache97: {dtype: float32, shape: [1, 1, 32, 576]}
+      cache98: {dtype: float32, shape: [32, 1, 48]}
+      cache99: {dtype: float32, shape: [32, 1, 48]}
+      cache100: {dtype: float32, shape: [1, 768, 7]}
+      cache101: {dtype: float32, shape: [1, 768, 7]}
+      cache102: {dtype: float32, shape: [64, 1, 128]}
+      cache103: {dtype: float32, shape: [1, 1, 64, 288]}
+      cache104: {dtype: float32, shape: [64, 1, 48]}
+      cache105: {dtype: float32, shape: [64, 1, 48]}
+      cache106: {dtype: float32, shape: [1, 384, 15]}
+      cache107: {dtype: float32, shape: [1, 384, 15]}
+      cache108: {dtype: float32, shape: [64, 1, 128]}
+      cache109: {dtype: float32, shape: [1, 1, 64, 288]}
+      cache110: {dtype: float32, shape: [64, 1, 48]}
+      cache111: {dtype: float32, shape: [64, 1, 48]}
+      cache112: {dtype: float32, shape: [1, 384, 15]}
+      cache113: {dtype: float32, shape: [1, 384, 15]}
+      cache114: {dtype: float32, shape: [1, 128, 3, 19]}
+      cache115: {dtype: int64, shape: [1]}
+      pcm: {dtype: float32, shape: [7440]}
+    outputs:
+      encoder_out: {dtype: float32, shape: [1, 8, 512]}
+      cache0: {dtype: float32, shape: [Slicenew_cached_key_0_dim_0, 1, 128]}
+      cache1: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_0_dim_2, 144]}
+      cache2: {dtype: float32, shape: [Slicenew_cached_val1_0_dim_0, 1, 48]}
+      cache3: {dtype: float32, shape: [Slicenew_cached_val2_0_dim_0, 1, 48]}
+      cache4: {dtype: float32, shape: [1, 192, Slicenew_cached_conv1_0_dim_2]}
+      cache5: {dtype: float32, shape: [1, 192, Slicenew_cached_conv2_0_dim_2]}
+      cache6: {dtype: float32, shape: [Slicenew_cached_key_1_dim_0, 1, 128]}
+      cache7: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_1_dim_2, 144]}
+      cache8: {dtype: float32, shape: [Slicenew_cached_val1_1_dim_0, 1, 48]}
+      cache9: {dtype: float32, shape: [Slicenew_cached_val2_1_dim_0, 1, 48]}
+      cache10: {dtype: float32, shape: [1, 192, Slicenew_cached_conv1_1_dim_2]}
+      cache11: {dtype: float32, shape: [1, 192, Slicenew_cached_conv2_1_dim_2]}
+      cache12: {dtype: float32, shape: [Slicenew_cached_key_2_dim_0, 1, 128]}
+      cache13: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_2_dim_2, 288]}
+      cache14: {dtype: float32, shape: [Slicenew_cached_val1_2_dim_0, 1, 48]}
+      cache15: {dtype: float32, shape: [Slicenew_cached_val2_2_dim_0, 1, 48]}
+      cache16: {dtype: float32, shape: [1, 384, Slicenew_cached_conv1_2_dim_2]}
+      cache17: {dtype: float32, shape: [1, 384, Slicenew_cached_conv2_2_dim_2]}
+      cache18: {dtype: float32, shape: [Slicenew_cached_key_3_dim_0, 1, 128]}
+      cache19: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_3_dim_2, 288]}
+      cache20: {dtype: float32, shape: [Slicenew_cached_val1_3_dim_0, 1, 48]}
+      cache21: {dtype: float32, shape: [Slicenew_cached_val2_3_dim_0, 1, 48]}
+      cache22: {dtype: float32, shape: [1, 384, Slicenew_cached_conv1_3_dim_2]}
+      cache23: {dtype: float32, shape: [1, 384, Slicenew_cached_conv2_3_dim_2]}
+      cache24: {dtype: float32, shape: [Slicenew_cached_key_4_dim_0, 1, 128]}
+      cache25: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_4_dim_2, 576]}
+      cache26: {dtype: float32, shape: [Slicenew_cached_val1_4_dim_0, 1, 48]}
+      cache27: {dtype: float32, shape: [Slicenew_cached_val2_4_dim_0, 1, 48]}
+      cache28: {dtype: float32, shape: [1, 768, Slicenew_cached_conv1_4_dim_2]}
+      cache29: {dtype: float32, shape: [1, 768, Slicenew_cached_conv2_4_dim_2]}
+      cache30: {dtype: float32, shape: [Slicenew_cached_key_5_dim_0, 1, 128]}
+      cache31: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_5_dim_2, 576]}
+      cache32: {dtype: float32, shape: [Slicenew_cached_val1_5_dim_0, 1, 48]}
+      cache33: {dtype: float32, shape: [Slicenew_cached_val2_5_dim_0, 1, 48]}
+      cache34: {dtype: float32, shape: [1, 768, Slicenew_cached_conv1_5_dim_2]}
+      cache35: {dtype: float32, shape: [1, 768, Slicenew_cached_conv2_5_dim_2]}
+      cache36: {dtype: float32, shape: [Slicenew_cached_key_6_dim_0, 1, 128]}
+      cache37: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_6_dim_2, 576]}
+      cache38: {dtype: float32, shape: [Slicenew_cached_val1_6_dim_0, 1, 48]}
+      cache39: {dtype: float32, shape: [Slicenew_cached_val2_6_dim_0, 1, 48]}
+      cache40: {dtype: float32, shape: [1, 768, Slicenew_cached_conv1_6_dim_2]}
+      cache41: {dtype: float32, shape: [1, 768, Slicenew_cached_conv2_6_dim_2]}
+      cache42: {dtype: float32, shape: [Slicenew_cached_key_7_dim_0, 1, 128]}
+      cache43: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_7_dim_2, 576]}
+      cache44: {dtype: float32, shape: [Slicenew_cached_val1_7_dim_0, 1, 48]}
+      cache45: {dtype: float32, shape: [Slicenew_cached_val2_7_dim_0, 1, 48]}
+      cache46: {dtype: float32, shape: [1, 768, Slicenew_cached_conv1_7_dim_2]}
+      cache47: {dtype: float32, shape: [1, 768, Slicenew_cached_conv2_7_dim_2]}
+      cache48: {dtype: float32, shape: [Slicenew_cached_key_8_dim_0, 1, 256]}
+      cache49: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_8_dim_2, 768]}
+      cache50: {dtype: float32, shape: [Slicenew_cached_val1_8_dim_0, 1, 96]}
+      cache51: {dtype: float32, shape: [Slicenew_cached_val2_8_dim_0, 1, 96]}
+      cache52: {dtype: float32, shape: [1, 1024, Slicenew_cached_conv1_8_dim_2]}
+      cache53: {dtype: float32, shape: [1, 1024, Slicenew_cached_conv2_8_dim_2]}
+      cache54: {dtype: float32, shape: [Slicenew_cached_key_9_dim_0, 1, 256]}
+      cache55: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_9_dim_2, 768]}
+      cache56: {dtype: float32, shape: [Slicenew_cached_val1_9_dim_0, 1, 96]}
+      cache57: {dtype: float32, shape: [Slicenew_cached_val2_9_dim_0, 1, 96]}
+      cache58: {dtype: float32, shape: [1, 1024, Slicenew_cached_conv1_9_dim_2]}
+      cache59: {dtype: float32, shape: [1, 1024, Slicenew_cached_conv2_9_dim_2]}
+      cache60: {dtype: float32, shape: [Slicenew_cached_key_10_dim_0, 1, 256]}
+      cache61: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_10_dim_2, 768]}
+      cache62: {dtype: float32, shape: [Slicenew_cached_val1_10_dim_0, 1, 96]}
+      cache63: {dtype: float32, shape: [Slicenew_cached_val2_10_dim_0, 1, 96]}
+      cache64: {dtype: float32, shape: [1, 1024, Slicenew_cached_conv1_10_dim_2]}
+      cache65: {dtype: float32, shape: [1, 1024, Slicenew_cached_conv2_10_dim_2]}
+      cache66: {dtype: float32, shape: [Slicenew_cached_key_11_dim_0, 1, 256]}
+      cache67: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_11_dim_2, 768]}
+      cache68: {dtype: float32, shape: [Slicenew_cached_val1_11_dim_0, 1, 96]}
+      cache69: {dtype: float32, shape: [Slicenew_cached_val2_11_dim_0, 1, 96]}
+      cache70: {dtype: float32, shape: [1, 1024, Slicenew_cached_conv1_11_dim_2]}
+      cache71: {dtype: float32, shape: [1, 1024, Slicenew_cached_conv2_11_dim_2]}
+      cache72: {dtype: float32, shape: [Slicenew_cached_key_12_dim_0, 1, 256]}
+      cache73: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_12_dim_2, 768]}
+      cache74: {dtype: float32, shape: [Slicenew_cached_val1_12_dim_0, 1, 96]}
+      cache75: {dtype: float32, shape: [Slicenew_cached_val2_12_dim_0, 1, 96]}
+      cache76: {dtype: float32, shape: [1, 1024, Slicenew_cached_conv1_12_dim_2]}
+      cache77: {dtype: float32, shape: [1, 1024, Slicenew_cached_conv2_12_dim_2]}
+      cache78: {dtype: float32, shape: [Slicenew_cached_key_13_dim_0, 1, 128]}
+      cache79: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_13_dim_2, 576]}
+      cache80: {dtype: float32, shape: [Slicenew_cached_val1_13_dim_0, 1, 48]}
+      cache81: {dtype: float32, shape: [Slicenew_cached_val2_13_dim_0, 1, 48]}
+      cache82: {dtype: float32, shape: [1, 768, Slicenew_cached_conv1_13_dim_2]}
+      cache83: {dtype: float32, shape: [1, 768, Slicenew_cached_conv2_13_dim_2]}
+      cache84: {dtype: float32, shape: [Slicenew_cached_key_14_dim_0, 1, 128]}
+      cache85: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_14_dim_2, 576]}
+      cache86: {dtype: float32, shape: [Slicenew_cached_val1_14_dim_0, 1, 48]}
+      cache87: {dtype: float32, shape: [Slicenew_cached_val2_14_dim_0, 1, 48]}
+      cache88: {dtype: float32, shape: [1, 768, Slicenew_cached_conv1_14_dim_2]}
+      cache89: {dtype: float32, shape: [1, 768, Slicenew_cached_conv2_14_dim_2]}
+      cache90: {dtype: float32, shape: [Slicenew_cached_key_15_dim_0, 1, 128]}
+      cache91: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_15_dim_2, 576]}
+      cache92: {dtype: float32, shape: [Slicenew_cached_val1_15_dim_0, 1, 48]}
+      cache93: {dtype: float32, shape: [Slicenew_cached_val2_15_dim_0, 1, 48]}
+      cache94: {dtype: float32, shape: [1, 768, Slicenew_cached_conv1_15_dim_2]}
+      cache95: {dtype: float32, shape: [1, 768, Slicenew_cached_conv2_15_dim_2]}
+      cache96: {dtype: float32, shape: [Slicenew_cached_key_16_dim_0, 1, 128]}
+      cache97: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_16_dim_2, 576]}
+      cache98: {dtype: float32, shape: [Slicenew_cached_val1_16_dim_0, 1, 48]}
+      cache99: {dtype: float32, shape: [Slicenew_cached_val2_16_dim_0, 1, 48]}
+      cache100: {dtype: float32, shape: [1, 768, Slicenew_cached_conv1_16_dim_2]}
+      cache101: {dtype: float32, shape: [1, 768, Slicenew_cached_conv2_16_dim_2]}
+      cache102: {dtype: float32, shape: [Slicenew_cached_key_17_dim_0, 1, 128]}
+      cache103: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_17_dim_2, 288]}
+      cache104: {dtype: float32, shape: [Slicenew_cached_val1_17_dim_0, 1, 48]}
+      cache105: {dtype: float32, shape: [Slicenew_cached_val2_17_dim_0, 1, 48]}
+      cache106: {dtype: float32, shape: [1, 384, Slicenew_cached_conv1_17_dim_2]}
+      cache107: {dtype: float32, shape: [1, 384, Slicenew_cached_conv2_17_dim_2]}
+      cache108: {dtype: float32, shape: [Slicenew_cached_key_18_dim_0, 1, 128]}
+      cache109: {dtype: float32, shape: [1, 1, Slicenew_cached_nonlin_attn_18_dim_2, 288]}
+      cache110: {dtype: float32, shape: [Slicenew_cached_val1_18_dim_0, 1, 48]}
+      cache111: {dtype: float32, shape: [Slicenew_cached_val2_18_dim_0, 1, 48]}
+      cache112: {dtype: float32, shape: [1, 384, Slicenew_cached_conv1_18_dim_2]}
+      cache113: {dtype: float32, shape: [1, 384, Slicenew_cached_conv2_18_dim_2]}
+      cache114:
+        dtype: float32
+        shape:
+        - 1
+        - Slicenew_embed_states_dim_1
+        - Slicenew_embed_states_dim_2
+        - Slicenew_embed_states_dim_3
+      cache115: {dtype: int64, shape: [1]}
+    body:
+    - invoke:
+        component: starlingFeatures
+        inputs: {pcm: pcm}
+        outputs: {x: r.x}
+    - invoke:
+        component: starlingEncoder
+        inputs:
+          x: r.x
+          cached_key_0: cache0
+          cached_nonlin_attn_0: cache1
+          cached_val1_0: cache2
+          cached_val2_0: cache3
+          cached_conv1_0: cache4
+          cached_conv2_0: cache5
+          cached_key_1: cache6
+          cached_nonlin_attn_1: cache7
+          cached_val1_1: cache8
+          cached_val2_1: cache9
+          cached_conv1_1: cache10
+          cached_conv2_1: cache11
+          cached_key_2: cache12
+          cached_nonlin_attn_2: cache13
+          cached_val1_2: cache14
+          cached_val2_2: cache15
+          cached_conv1_2: cache16
+          cached_conv2_2: cache17
+          cached_key_3: cache18
+          cached_nonlin_attn_3: cache19
+          cached_val1_3: cache20
+          cached_val2_3: cache21
+          cached_conv1_3: cache22
+          cached_conv2_3: cache23
+          cached_key_4: cache24
+          cached_nonlin_attn_4: cache25
+          cached_val1_4: cache26
+          cached_val2_4: cache27
+          cached_conv1_4: cache28
+          cached_conv2_4: cache29
+          cached_key_5: cache30
+          cached_nonlin_attn_5: cache31
+          cached_val1_5: cache32
+          cached_val2_5: cache33
+          cached_conv1_5: cache34
+          cached_conv2_5: cache35
+          cached_key_6: cache36
+          cached_nonlin_attn_6: cache37
+          cached_val1_6: cache38
+          cached_val2_6: cache39
+          cached_conv1_6: cache40
+          cached_conv2_6: cache41
+          cached_key_7: cache42
+          cached_nonlin_attn_7: cache43
+          cached_val1_7: cache44
+          cached_val2_7: cache45
+          cached_conv1_7: cache46
+          cached_conv2_7: cache47
+          cached_key_8: cache48
+          cached_nonlin_attn_8: cache49
+          cached_val1_8: cache50
+          cached_val2_8: cache51
+          cached_conv1_8: cache52
+          cached_conv2_8: cache53
+          cached_key_9: cache54
+          cached_nonlin_attn_9: cache55
+          cached_val1_9: cache56
+          cached_val2_9: cache57
+          cached_conv1_9: cache58
+          cached_conv2_9: cache59
+          cached_key_10: cache60
+          cached_nonlin_attn_10: cache61
+          cached_val1_10: cache62
+          cached_val2_10: cache63
+          cached_conv1_10: cache64
+          cached_conv2_10: cache65
+          cached_key_11: cache66
+          cached_nonlin_attn_11: cache67
+          cached_val1_11: cache68
+          cached_val2_11: cache69
+          cached_conv1_11: cache70
+          cached_conv2_11: cache71
+          cached_key_12: cache72
+          cached_nonlin_attn_12: cache73
+          cached_val1_12: cache74
+          cached_val2_12: cache75
+          cached_conv1_12: cache76
+          cached_conv2_12: cache77
+          cached_key_13: cache78
+          cached_nonlin_attn_13: cache79
+          cached_val1_13: cache80
+          cached_val2_13: cache81
+          cached_conv1_13: cache82
+          cached_conv2_13: cache83
+          cached_key_14: cache84
+          cached_nonlin_attn_14: cache85
+          cached_val1_14: cache86
+          cached_val2_14: cache87
+          cached_conv1_14: cache88
+          cached_conv2_14: cache89
+          cached_key_15: cache90
+          cached_nonlin_attn_15: cache91
+          cached_val1_15: cache92
+          cached_val2_15: cache93
+          cached_conv1_15: cache94
+          cached_conv2_15: cache95
+          cached_key_16: cache96
+          cached_nonlin_attn_16: cache97
+          cached_val1_16: cache98
+          cached_val2_16: cache99
+          cached_conv1_16: cache100
+          cached_conv2_16: cache101
+          cached_key_17: cache102
+          cached_nonlin_attn_17: cache103
+          cached_val1_17: cache104
+          cached_val2_17: cache105
+          cached_conv1_17: cache106
+          cached_conv2_17: cache107
+          cached_key_18: cache108
+          cached_nonlin_attn_18: cache109
+          cached_val1_18: cache110
+          cached_val2_18: cache111
+          cached_conv1_18: cache112
+          cached_conv2_18: cache113
+          embed_states: cache114
+          processed_lens: cache115
+        outputs:
+          encoder_out: r.encoder_out
+          new_cached_key_0: r.cache0
+          new_cached_nonlin_attn_0: r.cache1
+          new_cached_val1_0: r.cache2
+          new_cached_val2_0: r.cache3
+          new_cached_conv1_0: r.cache4
+          new_cached_conv2_0: r.cache5
+          new_cached_key_1: r.cache6
+          new_cached_nonlin_attn_1: r.cache7
+          new_cached_val1_1: r.cache8
+          new_cached_val2_1: r.cache9
+          new_cached_conv1_1: r.cache10
+          new_cached_conv2_1: r.cache11
+          new_cached_key_2: r.cache12
+          new_cached_nonlin_attn_2: r.cache13
+          new_cached_val1_2: r.cache14
+          new_cached_val2_2: r.cache15
+          new_cached_conv1_2: r.cache16
+          new_cached_conv2_2: r.cache17
+          new_cached_key_3: r.cache18
+          new_cached_nonlin_attn_3: r.cache19
+          new_cached_val1_3: r.cache20
+          new_cached_val2_3: r.cache21
+          new_cached_conv1_3: r.cache22
+          new_cached_conv2_3: r.cache23
+          new_cached_key_4: r.cache24
+          new_cached_nonlin_attn_4: r.cache25
+          new_cached_val1_4: r.cache26
+          new_cached_val2_4: r.cache27
+          new_cached_conv1_4: r.cache28
+          new_cached_conv2_4: r.cache29
+          new_cached_key_5: r.cache30
+          new_cached_nonlin_attn_5: r.cache31
+          new_cached_val1_5: r.cache32
+          new_cached_val2_5: r.cache33
+          new_cached_conv1_5: r.cache34
+          new_cached_conv2_5: r.cache35
+          new_cached_key_6: r.cache36
+          new_cached_nonlin_attn_6: r.cache37
+          new_cached_val1_6: r.cache38
+          new_cached_val2_6: r.cache39
+          new_cached_conv1_6: r.cache40
+          new_cached_conv2_6: r.cache41
+          new_cached_key_7: r.cache42
+          new_cached_nonlin_attn_7: r.cache43
+          new_cached_val1_7: r.cache44
+          new_cached_val2_7: r.cache45
+          new_cached_conv1_7: r.cache46
+          new_cached_conv2_7: r.cache47
+          new_cached_key_8: r.cache48
+          new_cached_nonlin_attn_8: r.cache49
+          new_cached_val1_8: r.cache50
+          new_cached_val2_8: r.cache51
+          new_cached_conv1_8: r.cache52
+          new_cached_conv2_8: r.cache53
+          new_cached_key_9: r.cache54
+          new_cached_nonlin_attn_9: r.cache55
+          new_cached_val1_9: r.cache56
+          new_cached_val2_9: r.cache57
+          new_cached_conv1_9: r.cache58
+          new_cached_conv2_9: r.cache59
+          new_cached_key_10: r.cache60
+          new_cached_nonlin_attn_10: r.cache61
+          new_cached_val1_10: r.cache62
+          new_cached_val2_10: r.cache63
+          new_cached_conv1_10: r.cache64
+          new_cached_conv2_10: r.cache65
+          new_cached_key_11: r.cache66
+          new_cached_nonlin_attn_11: r.cache67
+          new_cached_val1_11: r.cache68
+          new_cached_val2_11: r.cache69
+          new_cached_conv1_11: r.cache70
+          new_cached_conv2_11: r.cache71
+          new_cached_key_12: r.cache72
+          new_cached_nonlin_attn_12: r.cache73
+          new_cached_val1_12: r.cache74
+          new_cached_val2_12: r.cache75
+          new_cached_conv1_12: r.cache76
+          new_cached_conv2_12: r.cache77
+          new_cached_key_13: r.cache78
+          new_cached_nonlin_attn_13: r.cache79
+          new_cached_val1_13: r.cache80
+          new_cached_val2_13: r.cache81
+          new_cached_conv1_13: r.cache82
+          new_cached_conv2_13: r.cache83
+          new_cached_key_14: r.cache84
+          new_cached_nonlin_attn_14: r.cache85
+          new_cached_val1_14: r.cache86
+          new_cached_val2_14: r.cache87
+          new_cached_conv1_14: r.cache88
+          new_cached_conv2_14: r.cache89
+          new_cached_key_15: r.cache90
+          new_cached_nonlin_attn_15: r.cache91
+          new_cached_val1_15: r.cache92
+          new_cached_val2_15: r.cache93
+          new_cached_conv1_15: r.cache94
+          new_cached_conv2_15: r.cache95
+          new_cached_key_16: r.cache96
+          new_cached_nonlin_attn_16: r.cache97
+          new_cached_val1_16: r.cache98
+          new_cached_val2_16: r.cache99
+          new_cached_conv1_16: r.cache100
+          new_cached_conv2_16: r.cache101
+          new_cached_key_17: r.cache102
+          new_cached_nonlin_attn_17: r.cache103
+          new_cached_val1_17: r.cache104
+          new_cached_val2_17: r.cache105
+          new_cached_conv1_17: r.cache106
+          new_cached_conv2_17: r.cache107
+          new_cached_key_18: r.cache108
+          new_cached_nonlin_attn_18: r.cache109
+          new_cached_val1_18: r.cache110
+          new_cached_val2_18: r.cache111
+          new_cached_conv1_18: r.cache112
+          new_cached_conv2_18: r.cache113
+          new_embed_states: r.cache114
+          new_processed_lens: r.cache115
+    - {emit: {output: encoder_out, value: r.encoder_out}}
+    - {emit: {output: cache0, value: r.cache0}}
+    - {emit: {output: cache1, value: r.cache1}}
+    - {emit: {output: cache2, value: r.cache2}}
+    - {emit: {output: cache3, value: r.cache3}}
+    - {emit: {output: cache4, value: r.cache4}}
+    - {emit: {output: cache5, value: r.cache5}}
+    - {emit: {output: cache6, value: r.cache6}}
+    - {emit: {output: cache7, value: r.cache7}}
+    - {emit: {output: cache8, value: r.cache8}}
+    - {emit: {output: cache9, value: r.cache9}}
+    - {emit: {output: cache10, value: r.cache10}}
+    - {emit: {output: cache11, value: r.cache11}}
+    - {emit: {output: cache12, value: r.cache12}}
+    - {emit: {output: cache13, value: r.cache13}}
+    - {emit: {output: cache14, value: r.cache14}}
+    - {emit: {output: cache15, value: r.cache15}}
+    - {emit: {output: cache16, value: r.cache16}}
+    - {emit: {output: cache17, value: r.cache17}}
+    - {emit: {output: cache18, value: r.cache18}}
+    - {emit: {output: cache19, value: r.cache19}}
+    - {emit: {output: cache20, value: r.cache20}}
+    - {emit: {output: cache21, value: r.cache21}}
+    - {emit: {output: cache22, value: r.cache22}}
+    - {emit: {output: cache23, value: r.cache23}}
+    - {emit: {output: cache24, value: r.cache24}}
+    - {emit: {output: cache25, value: r.cache25}}
+    - {emit: {output: cache26, value: r.cache26}}
+    - {emit: {output: cache27, value: r.cache27}}
+    - {emit: {output: cache28, value: r.cache28}}
+    - {emit: {output: cache29, value: r.cache29}}
+    - {emit: {output: cache30, value: r.cache30}}
+    - {emit: {output: cache31, value: r.cache31}}
+    - {emit: {output: cache32, value: r.cache32}}
+    - {emit: {output: cache33, value: r.cache33}}
+    - {emit: {output: cache34, value: r.cache34}}
+    - {emit: {output: cache35, value: r.cache35}}
+    - {emit: {output: cache36, value: r.cache36}}
+    - {emit: {output: cache37, value: r.cache37}}
+    - {emit: {output: cache38, value: r.cache38}}
+    - {emit: {output: cache39, value: r.cache39}}
+    - {emit: {output: cache40, value: r.cache40}}
+    - {emit: {output: cache41, value: r.cache41}}
+    - {emit: {output: cache42, value: r.cache42}}
+    - {emit: {output: cache43, value: r.cache43}}
+    - {emit: {output: cache44, value: r.cache44}}
+    - {emit: {output: cache45, value: r.cache45}}
+    - {emit: {output: cache46, value: r.cache46}}
+    - {emit: {output: cache47, value: r.cache47}}
+    - {emit: {output: cache48, value: r.cache48}}
+    - {emit: {output: cache49, value: r.cache49}}
+    - {emit: {output: cache50, value: r.cache50}}
+    - {emit: {output: cache51, value: r.cache51}}
+    - {emit: {output: cache52, value: r.cache52}}
+    - {emit: {output: cache53, value: r.cache53}}
+    - {emit: {output: cache54, value: r.cache54}}
+    - {emit: {output: cache55, value: r.cache55}}
+    - {emit: {output: cache56, value: r.cache56}}
+    - {emit: {output: cache57, value: r.cache57}}
+    - {emit: {output: cache58, value: r.cache58}}
+    - {emit: {output: cache59, value: r.cache59}}
+    - {emit: {output: cache60, value: r.cache60}}
+    - {emit: {output: cache61, value: r.cache61}}
+    - {emit: {output: cache62, value: r.cache62}}
+    - {emit: {output: cache63, value: r.cache63}}
+    - {emit: {output: cache64, value: r.cache64}}
+    - {emit: {output: cache65, value: r.cache65}}
+    - {emit: {output: cache66, value: r.cache66}}
+    - {emit: {output: cache67, value: r.cache67}}
+    - {emit: {output: cache68, value: r.cache68}}
+    - {emit: {output: cache69, value: r.cache69}}
+    - {emit: {output: cache70, value: r.cache70}}
+    - {emit: {output: cache71, value: r.cache71}}
+    - {emit: {output: cache72, value: r.cache72}}
+    - {emit: {output: cache73, value: r.cache73}}
+    - {emit: {output: cache74, value: r.cache74}}
+    - {emit: {output: cache75, value: r.cache75}}
+    - {emit: {output: cache76, value: r.cache76}}
+    - {emit: {output: cache77, value: r.cache77}}
+    - {emit: {output: cache78, value: r.cache78}}
+    - {emit: {output: cache79, value: r.cache79}}
+    - {emit: {output: cache80, value: r.cache80}}
+    - {emit: {output: cache81, value: r.cache81}}
+    - {emit: {output: cache82, value: r.cache82}}
+    - {emit: {output: cache83, value: r.cache83}}
+    - {emit: {output: cache84, value: r.cache84}}
+    - {emit: {output: cache85, value: r.cache85}}
+    - {emit: {output: cache86, value: r.cache86}}
+    - {emit: {output: cache87, value: r.cache87}}
+    - {emit: {output: cache88, value: r.cache88}}
+    - {emit: {output: cache89, value: r.cache89}}
+    - {emit: {output: cache90, value: r.cache90}}
+    - {emit: {output: cache91, value: r.cache91}}
+    - {emit: {output: cache92, value: r.cache92}}
+    - {emit: {output: cache93, value: r.cache93}}
+    - {emit: {output: cache94, value: r.cache94}}
+    - {emit: {output: cache95, value: r.cache95}}
+    - {emit: {output: cache96, value: r.cache96}}
+    - {emit: {output: cache97, value: r.cache97}}
+    - {emit: {output: cache98, value: r.cache98}}
+    - {emit: {output: cache99, value: r.cache99}}
+    - {emit: {output: cache100, value: r.cache100}}
+    - {emit: {output: cache101, value: r.cache101}}
+    - {emit: {output: cache102, value: r.cache102}}
+    - {emit: {output: cache103, value: r.cache103}}
+    - {emit: {output: cache104, value: r.cache104}}
+    - {emit: {output: cache105, value: r.cache105}}
+    - {emit: {output: cache106, value: r.cache106}}
+    - {emit: {output: cache107, value: r.cache107}}
+    - {emit: {output: cache108, value: r.cache108}}
+    - {emit: {output: cache109, value: r.cache109}}
+    - {emit: {output: cache110, value: r.cache110}}
+    - {emit: {output: cache111, value: r.cache111}}
+    - {emit: {output: cache112, value: r.cache112}}
+    - {emit: {output: cache113, value: r.cache113}}
+    - {emit: {output: cache114, value: r.cache114}}
+    - {emit: {output: cache115, value: r.cache115}}
+  predict:
+    inputs:
+      y: {dtype: int64, shape: [1, 2]}
+    outputs:
+      decoder_out: {dtype: float32, shape: [1, 512]}
+    body:
+    - invoke:
+        component: starlingDecoder
+        inputs: {y: y}
+        outputs: {decoder_out: r.decoder_out}
+    - {emit: {output: decoder_out, value: r.decoder_out}}
+  join:
+    inputs:
+      encoder_out: {dtype: float32, shape: [1, 512]}
+      decoder_out: {dtype: float32, shape: [1, 512]}
+    outputs:
+      logit: {dtype: float32, shape: [1, 16000]}
+    body:
+    - invoke:
+        component: starlingJoiner
+        inputs: {encoder_out: encoder_out, decoder_out: decoder_out}
+        outputs: {logit: r.logit}
+    - {emit: {output: logit, value: r.logit}}
+interfaces:
+  transducer:
+    programs: {encode: encode, predict: predict, join: join}
+    contract: pkg.nxrt.speech.transducer@1
+    parameters:
+      sample_rate: 16000
+      window: 7440
+      hop: 5120
+      reflect: 120
+      flush: 16000
+      pcm: pcm
+      frames: encoder_out
+      feedback: matching_zero
+      history: y
+      seed:
+      - -1
+      - 0
+      prediction: decoder_out
+      frame: encoder_out
+      context: decoder_out
+      scores: logit
+      classes: 16000
+      tokens: tokens.txt
+      extra_rows: 16
+      skip:
+      - 0
+      - 10
+      silent:
+      - 1
+      - 2
+      - 3
+      - 4
+      - 5
+      - 6
+      - 7
+      - 8
+      - 9
+      word_marker: ▁

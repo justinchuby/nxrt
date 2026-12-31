@@ -1,0 +1,17 @@
+# Source: mobile/catalog/workflows/kolam/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  kolam: {graph: model.onnx}
+programs:
+  main:
+    inputs:
+      noise: {dtype: float32, shape: [1, 100]}
+    outputs:
+      picture: {dtype: float32, shape: [1, 64, 64]}
+    body:
+    - invoke:
+        component: kolam
+        inputs: {z: noise}
+        outputs: {picture: r.picture}
+    - {emit: {output: picture, value: r.picture}}

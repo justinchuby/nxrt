@@ -1,0 +1,85 @@
+# Source: tests/fixtures/onnx_genai_workflows/decision_sets/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  head: {graph: model.onnx.textproto}
+programs:
+  main:
+    inputs:
+      set.tokens: {dtype: int64, shape: [1, sequence]}
+      set.token_spans: {dtype: int64, shape: [sequence, 4]}
+      set.attention_bias: {dtype: float32, shape: [1, 1, sequence, sequence]}
+      set.answer_positions: {dtype: int64, shape: [questions]}
+      set.label_ids: {dtype: int64, shape: [offered, label_tokens]}
+      set.label_mask: {dtype: int64, shape: [offered, label_tokens]}
+      set.label_questions: {dtype: int64, shape: [offered]}
+    outputs:
+      probabilities: {dtype: float32, shape: [offered]}
+      label_logits: {dtype: float32, shape: [questions, 32]}
+      prompt_tokens: {dtype: int64, shape: []}
+    body:
+    - invoke:
+        component: head
+        inputs:
+          tokens: set.tokens
+          token_spans: set.token_spans
+          attention_bias: set.attention_bias
+          answer_positions: set.answer_positions
+          label_ids: set.label_ids
+          label_mask: set.label_mask
+          label_questions: set.label_questions
+        outputs:
+          probabilities: head.probabilities
+          label_logits: head.label_logits
+          prompt_tokens: head.prompt_tokens
+    - {emit: {output: probabilities, value: head.probabilities}}
+    - {emit: {output: label_logits, value: head.label_logits}}
+    - {emit: {output: prompt_tokens, value: head.prompt_tokens}}
+interfaces:
+  decide:
+    program: main
+    contract: pkg.nxrt.decision@4
+    parameters:
+      tokenizer:
+        algorithm: word_level
+        vocab_size: 32
+        artifacts:
+        - {location: tokenizer.json}
+        special_tokens: {bos_token_id: 2, eos_token_id: [3]}
+      results: {probabilities: probabilities, label_logits: label_logits, prompt_tokens: prompt_tokens}
+      input_policy:
+        state: payload_or_null
+        instructions: {kind: required, payload: text}
+        default_type: choice
+        choice: {kind: dynamic, minimum: 2, order: request, descriptions: payload, nonempty_keys: true}
+        score: {minimum: 2, maximum: 3, descriptions: payload, legend: structured}
+        noul:
+          order: false_first
+          criteria: {kind: strict, descriptions: payload}
+      max_options: 3
+      variants: direct
+      choice_confidence: uniform_margin
+      score_confidence: mode_distance
+      score: expected_level
+      set:
+        execution: {mode: packed, max_questions: 2, spoken: reject}
+        media_order: declared_mixed
+        attention: causal
+        recipe:
+          shared: {source: rendered, template: '{{ state }}'}
+          question: {source: rendered, template: '{{ instructions }}'}
+          option: {source: rendered, template: '{{ option.description }}'}
+          answer: {source: literal, text: the, parse_special: false}
+        inputs:
+          token_spans: set.token_spans
+          attention_bias: set.attention_bias
+          answer_positions: set.answer_positions
+          label_ids: set.label_ids
+          label_mask: set.label_mask
+          label_questions: set.label_questions
+        span_codes: {shared: 0, choice: 1, score: 2, noul: 3, option: 4, answer: 5}
+        labels:
+        - hello
+        - world
+        - the
+      tokens: set.tokens

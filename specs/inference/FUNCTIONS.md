@@ -30,7 +30,7 @@ and a selector to the same reusable loop.
 
 - `inputs` maps formal values to enclosing values or typed literals.
   `outputs` maps publication ports to enclosing output ports with identical
-  types, publication families and revision protocol identities. Forward operations in order. A call does
+  types, optionality, publication families and revision protocol identities. Forward operations in order. A call does
   not buffer a stream into a tensor. Use an empty map for no publications.
 - `returns` exports ordinary values for further computation. Each definition
   entry specifies a source visible on every successful exit and its type.

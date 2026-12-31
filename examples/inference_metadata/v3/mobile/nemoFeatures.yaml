@@ -1,0 +1,19 @@
+# Source: mobile/catalog/workflows/nemoFeatures/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  nemoFeatures: {graph: model.onnx.textproto}
+programs:
+  main:
+    inputs:
+      pcm: {dtype: float32, shape: [1, samples]}
+    outputs:
+      audio_signal: {dtype: float32, shape: [1, 80, frames]}
+      length: {dtype: int64, shape: [1]}
+    body:
+    - invoke:
+        component: nemoFeatures
+        inputs: {pcm: pcm}
+        outputs: {audio_signal: r.audio_signal, length: r.length}
+    - {emit: {output: audio_signal, value: r.audio_signal}}
+    - {emit: {output: length, value: r.length}}

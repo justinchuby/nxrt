@@ -1,0 +1,36 @@
+# Source: mobile/catalog/workflows/mms/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  mms: {graph: model.onnx}
+programs:
+  main:
+    inputs:
+      input_ids: {dtype: int64, shape: [1, sequence_length]}
+      attention_mask: {dtype: int64, shape: [1, sequence_length]}
+    outputs:
+      waveform: {dtype: float32, shape: [1, n_samples]}
+    body:
+    - invoke:
+        component: mms
+        inputs: {input_ids: input_ids, attention_mask: attention_mask}
+        outputs: {waveform: r.waveform}
+    - {emit: {output: waveform, value: r.waveform}}
+interfaces:
+  characters:
+    program: main
+    contract: pkg.nxrt.synthesis.characters@1
+    parameters:
+      ids: input_ids
+      mask: attention_mask
+      waveform: waveform
+      vocabulary: vocab.json
+      blank: 0
+      alphabet: abcdefghijklmnopqrstuvwxyz'-
+      separators: ' .,?!
+
+        '
+      lowercase_ascii: true
+      max_utf8_bytes: 100
+      sample_rate: 16000
+      private_nodes: true

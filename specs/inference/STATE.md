@@ -26,15 +26,30 @@ values. An importer may wrap a proven transition in a typed graph. It must
 preserve observable semantics or decline conversion. Never infer roles from
 a filename, port spelling or matching dimensions.
 
+For graph-visible histories, follow the [tensor feedback rules](../contracts/TENSOR_STATE_BINDING.md).
+Track derived state against its source version. A consumer's rollback cannot
+truncate an unrelated read-only source. Reclaim history only after proving
+that no branch, checkpoint, in-flight reader or promised recovery needs it.
+Resolve actual recoverable cuts at runtime. A group declaration alone does
+not authorize truncating a recurrent matrix or rewinding an external effect.
+
 A group names a nonempty `members` list of slots. A slot belongs to at most
-one group. Ungrouped slots are managed independently. Optional `fork`
+one group. An ungrouped slot is an independent singleton with no fork
+permission. It can be checkpointed and restored if the provider supports
+those operations. Optional `fork`
 defaults to false. Optional `recover_with` lists groups that must restore
 with the requesting group. Follow outgoing edges transitively. If A
 lists B and B lists nobody, restoring A includes B and restoring B alone
 is allowed. Declare reciprocal edges for inseparable recovery. Permission
 does not guarantee availability. Fork, restore or checkpoint must check
 all participating live resources and effects before changing any of them.
-A child starts at one consistent cut. Later writes must be isolated.
+Checkpoint and restore both take the outgoing recovery closure at one
+consistent cut. Reject an incomplete or incompatible snapshot before
+mutation. Fork takes the same closure and requires fork permission on
+**every** included group. A fork of A cannot acquire B by implication
+when B denies fork. Forking B alone does not pull in A. For a cycle,
+all members must pass. Later writes must be isolated. Ordinary read-only
+sharing of immutable data grants no fork or mutation authority.
 
 One program invocation is one turn. Record its input versions, affected
 effect domains and output baselines. Serialize conflicting access or

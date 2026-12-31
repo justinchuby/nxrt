@@ -1,0 +1,45 @@
+# Source: examples/inference_metadata/catalogue/07-stable-diffusion-text-to-image.yaml
+schema_version: v3
+default: main
+components:
+  text_encoder: {graph: stable_diffusion/text_encoder.onnx.textproto}
+  denoiser: {graph: stable_diffusion/denoiser.onnx.textproto}
+  decoder: {graph: stable_diffusion/decoder.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.latent: {dtype: float32, shape: [batch, 4, latent_height, latent_width]}
+      request.max_iterations: {dtype: int64, shape: [1], default: 20}
+      request.input_ids: {dtype: int64, shape: [batch, prompt_sequence]}
+    outputs:
+      image: {dtype: float32, shape: [batch, 3, height, width]}
+    constants:
+      package.continue: {dtype: bool, shape: [1], fill: true}
+    body:
+    - loop:
+        setup:
+        - invoke:
+            component: text_encoder
+            inputs: {input_ids: request.input_ids}
+            outputs: {encoder_hidden_states: conditioning.text}
+        limit: request.max_iterations
+        while: package.continue
+        index: loop.iteration
+        carry:
+          latent: {initial: request.latent, next: body.latent}
+        body:
+        - invoke:
+            component: denoiser
+            inputs: {sample: latent, step: loop.iteration, encoder_hidden_states: conditioning.text}
+            outputs: {next_sample: body.latent}
+    - invoke:
+        component: decoder
+        inputs: {latent: latent}
+        outputs: {image: decoded.output}
+    - {emit: {output: image, value: decoded.output}}
+interfaces:
+  display:
+    program: main
+    contract: pkg.nxrt.visual@1
+    parameters:
+      image: {output: image, range: negative_one_to_one}
