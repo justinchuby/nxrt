@@ -1149,7 +1149,13 @@ unsafe fn session_config(
     };
     let prefix = format!("ep.{}.", provider.to_ascii_lowercase());
     for &key in keys {
-        let name = std::ffi::CString::new(format!("{prefix}{key}"))
+        // Only explicit consumers can request the unprefixed extension key.
+        let name = if key == nxrt_ep_api::abi::extensions::FUSION_OPTIONS_V1 {
+            key.to_owned()
+        } else {
+            format!("{prefix}{key}")
+        };
+        let name = std::ffi::CString::new(name)
             .map_err(|_| fail_status("CreateEp: invalid provider option name"))?;
         let mut present = 0;
         // SAFETY: CreateEp owns a live options handle throughout this call.
@@ -1703,6 +1709,7 @@ mod tests {
             for (name, value) in [
                 (c"ep.test.label", c"测试"),
                 (c"ep.test.empty", c""),
+                (c"nxrt.fusion.v1", c"diagnostic"),
                 (c"ep.other.label", c"other"),
                 (c"ep.test.undeclared", c"unused"),
             ] {
@@ -1711,13 +1718,19 @@ mod tests {
                         .is_null()
                 );
             }
-            let keys = ["label", "empty", "missing"];
+            let keys = [
+                "label",
+                "empty",
+                "missing",
+                nxrt_ep_api::abi::extensions::FUSION_OPTIONS_V1,
+            ];
             let config = session_config(Some(api), "Test", &keys, options).unwrap();
             assert_eq!(
                 config.options,
                 HashMap::from([
                     ("label".to_owned(), "测试".to_owned()),
-                    ("empty".to_owned(), String::new())
+                    ("empty".to_owned(), String::new()),
+                    ("nxrt.fusion.v1".to_owned(), "diagnostic".to_owned())
                 ])
             );
             assert!(

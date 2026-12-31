@@ -80,3 +80,7 @@ omitted use within the region. Never specialize an overridable default.
 Use a registered diagnostics role for each shared rule. Keep the rule's
 subject in its name. An unknown role prevents discovery of the entire
 provider catalog. Exercise the shared catalog through nxrt-bench validation.
+
+Keep the optional diagnostic report store safe Rust. Each provider supplies
+its catalog and owns the store and registration lifetimes. Do not add a
+global provider list or put ABI pointer handling in the optimizer.

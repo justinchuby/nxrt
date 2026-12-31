@@ -1,4 +1,6 @@
 //! Optional, instance-local diagnostics. Providers own their private rules.
+mod diagnostics;
+pub use diagnostics::{Diagnostics, Registration};
 use nxrt_ir::Graph;
 use nxrt_ir::graph_rewrite::{
     ClosedReplacement, DeviceClosedReplacement, FusionBoundary, OptimizationPass, PassContext,

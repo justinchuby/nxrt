@@ -92,3 +92,17 @@ nxrt_optimizer::fusion_rules! {
     DriftResizeConv, "DriftResizeConv", "compiler";
     DriftGroupSwish, "DriftGroupSwish", "compiler";
 }
+
+pub(crate) static DIAGNOSTICS: nxrt_optimizer::ablation::Diagnostics =
+    nxrt_optimizer::ablation::Diagnostics::new(Rules::catalog, Rules::RULES);
+
+/// # Safety
+/// A non-null output must be writable for capacity bytes.
+pub(crate) unsafe extern "C" fn query(id: u64, out: *mut u8, capacity: usize) -> usize {
+    // SAFETY: forward the V1 caller's output contract.
+    unsafe {
+        nxrt_ep_api::abi::extensions::respond_fusion_diagnostics(out, capacity, || {
+            DIAGNOSTICS.payload(id)
+        })
+    }
+}

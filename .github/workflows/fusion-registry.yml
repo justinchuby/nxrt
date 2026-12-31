@@ -49,7 +49,8 @@ jobs:
       - name: Verify actual CPU plans and outputs
         run: |
           cargo build --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench
-          python3 scripts/check_fusion_registry.py --bench target/debug/nxrt-bench
+          cargo build --locked -p nxrt-ep-drift --no-default-features --features fusion-ablation
+          python3 scripts/check_fusion_registry.py --bench target/debug/nxrt-bench --drift-library target/debug/libnxrt_ep_drift.so
       - name: Type-check Linux provider adapters without GPU hardware
         run: |
           cargo check --locked -p nxrt-ep-amdgpu -p nxrt-ep-cpu -p nxrt-ep-drift -p nxrt-ep-cuda

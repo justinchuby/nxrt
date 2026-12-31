@@ -2497,7 +2497,8 @@ pub trait ExecutionProvider: Send + Sync {
 
     /// Bare option names accepted by a fresh plugin instance. The outbound
     /// adapter reads only these keys from the provider's ep.<name>. namespace
-    /// during CreateEp and passes their values to initialize. Shared device
+    /// during CreateEp and passes their values to initialize. An explicit
+    /// FUSION_OPTIONS_V1 entry requests the global extension key. Shared device
     /// contexts are configured at factory creation instead.
     fn plugin_session_option_keys(&self) -> &'static [&'static str] {
         &[]

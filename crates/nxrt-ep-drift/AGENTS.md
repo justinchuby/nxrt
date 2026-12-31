@@ -136,3 +136,9 @@ For private operators, check the effective domain opset after ONNX reload.
 Exercise the final revision after binding upgrades. Require the expected
 call, zero new source discoveries and numerical execution after reload.
 Keep export pruning and serialization out of normal compilation.
+
+Keep V1 diagnostics behind fusion-ablation. Create fresh policy state for
+each diagnostic plugin instance and retain its registration until drop.
+Test compiler choices with the dynamic plugin and actual partition plans.
+Use the same placement criteria in both arms, including subgroup support,
+aligned group geometry and exclusive ownership for spatial Swish.

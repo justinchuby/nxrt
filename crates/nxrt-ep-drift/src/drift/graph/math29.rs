@@ -805,7 +805,7 @@ mod tests {
             for dt in [DataType::Float16, DataType::BFloat16, DataType::Float32] {
                 let mut g = graph(op, dt, None);
                 assert!(
-                    admits_source(&g) && admits_default_whole_partition(&g),
+                    admits_source(&g) && admits_default_whole_partition(&g, true),
                     "{op} {dt:?}"
                 );
                 assert_eq!(

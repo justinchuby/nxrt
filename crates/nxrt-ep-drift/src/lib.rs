@@ -258,6 +258,7 @@ struct DriftNode {
 
 use mldrift_sys::v5::NxrtDriftInputMapping as InputMapping;
 
+#[derive(Clone)]
 struct Backend {
     primitive_api: drift::Api,
     name: String,
@@ -1134,6 +1135,8 @@ fn matmul_shape(shapes: &[Vec<usize>]) -> Option<MatMulShape> {
 /// Adapter tensors at the plugin ABI are host allocations. GPU computation and
 /// internal tensors are owned by the selected ML Drift library.
 struct DriftProvider {
+    #[cfg(feature = "fusion-ablation")]
+    diagnostic: Option<nxrt_optimizer::ablation::Registration>,
     backend: Arc<Backend>,
     host_backing: Arc<dyn DeviceAllocator>,
     row_host: Arc<dyn ExecutionProvider>,
@@ -1158,6 +1161,8 @@ impl DriftProvider {
             Arc::clone(&host_backing),
         ));
         Ok(Self {
+            #[cfg(feature = "fusion-ablation")]
+            diagnostic: None,
             backend: Arc::new(backend),
             host_backing,
             row_host: Arc::new(row_host),
@@ -1194,6 +1199,8 @@ impl DriftProvider {
         // that executor prevents the enclosing control-flow node re-claiming
         // itself while its graph kernel is still being built.
         Self {
+            #[cfg(feature = "fusion-ablation")]
+            diagnostic: None,
             backend: Arc::clone(&self.backend),
             host_backing: Arc::clone(&self.host_backing),
             row_host: Arc::clone(&self.row_host),
@@ -1328,7 +1335,10 @@ impl DriftProvider {
             }
             return false;
         }
-        if !drift::graph::admits_default_whole_partition(graph) {
+        if !drift::graph::admits_default_whole_partition(
+            graph,
+            self.backend.builder_api.supports_subgroup(),
+        ) {
             if trace && graph.nodes().len() > 20 {
                 eprintln!(
                     "drift-admits-whole-rejected stage=admits_default_whole_partition nodes={} detail={}",
@@ -1378,7 +1388,23 @@ impl ExecutionProvider for DriftProvider {
     fn device_id(&self) -> DeviceId {
         DeviceId::cpu()
     }
-    fn initialize(&mut self, _: &EpConfig) -> Result<()> {
+    #[cfg(feature = "fusion-ablation")]
+    fn plugin_session_option_keys(&self) -> &'static [&'static str] {
+        &[nxrt_ep_api::abi::extensions::FUSION_OPTIONS_V1]
+    }
+
+    fn initialize(&mut self, _config: &EpConfig) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(request) = _config
+            .options
+            .get(nxrt_ep_api::abi::extensions::FUSION_OPTIONS_V1)
+        {
+            let (guard, policy) = fusion::DIAGNOSTICS
+                .register(request)
+                .map_err(|e| EpError::KernelFailed(format!("Drift fusion diagnostics: {e}")))?;
+            Arc::make_mut(&mut self.backend).primitive_api.ablation = policy;
+            self.diagnostic = Some(guard);
+        }
         Ok(())
     }
     fn shutdown(&mut self) -> Result<()> {
@@ -3449,6 +3475,12 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         get_shared_tensor_allocator: Some(shared_tensor::nxrt_get_shared_tensor_allocator),
         ..NxrtEpExtensionsV1::default()
     };
+    #[cfg(feature = "fusion-ablation")]
+    let table = NxrtEpExtensionsV1 {
+        capabilities: table.capabilities | nxrt_ep_api::abi::extensions::CAP_FUSION_DIAGNOSTICS_V1,
+        fusion_diagnostics: Some(fusion::query),
+        ..table
+    };
     // SAFETY: forwarded directly from caller contract.
     unsafe { respond_extensions_v1(out, error_buf, error_capacity, table) }
 }
@@ -3477,6 +3509,29 @@ pub unsafe extern "C" fn CreateEpFactories(
             DriftProvider::with_native_compiler(backend).map_err(|error| error.to_string())
         });
         match provider {
+            // Diagnostic sessions need independent policy and counters. Keep
+            // the backend library and host allocator alive across instances.
+            #[cfg(feature = "fusion-ablation")]
+            Ok(provider) => unsafe {
+                nxrt_ep_plugin::factory::create_ep_factories_with_device_support(
+                    api_base,
+                    factories,
+                    capacity,
+                    count,
+                    move || {
+                        Box::new(DriftProvider {
+                            backend: Arc::clone(&provider.backend),
+                            graph_compiler: provider.graph_compiler.clone(),
+                            host_backing: Arc::clone(&provider.host_backing),
+                            row_host: Arc::clone(&provider.row_host),
+                            diagnostic: None,
+                        })
+                    },
+                    Vec::new(),
+                    nxrt_ep_plugin::device::DeviceSupport::cpu_only(),
+                )
+            },
+            #[cfg(not(feature = "fusion-ablation"))]
             Ok(provider) => unsafe {
                 nxrt_ep_plugin::factory::create_ep_factories_for_shared_ep(
                     api_base,

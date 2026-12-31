@@ -33,6 +33,35 @@ fn swish(graph: &Graph, mid: ValueId) -> Option<Activation> {
     .then_some(Activation { id, output, alpha })
 }
 
+// Only a private, aligned spatial affine epilogue warrants starting a
+// whole partition for a normalization without another compute anchor.
+pub(super) fn spatial_candidate(graph: &Graph, node: &Node) -> Option<Activation> {
+    if node.op_type != "GroupNormalization"
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+    {
+        return None;
+    }
+    let version = graph.effective_opset(node)?;
+    graph_channel_norm(graph, node, version)?;
+    let ([Some(input), Some(gain), Some(bias)], [Some(output)]) = (node.inputs(), node.outputs())
+    else {
+        return None;
+    };
+    let activation = swish(graph, *output)?;
+    let shape = logical_shape(graph, *input).ok()?;
+    if shape.len() != 4 || shape != logical_shape(graph, *output).ok()? {
+        return None;
+    }
+    let shapes = [
+        shape,
+        logical_shape(graph, *gain).ok()?,
+        logical_shape(graph, *bias).ok()?,
+    ];
+    let matrix = crate::region::Normalization::new(node, version, &shapes)?.group_matrix()?;
+    aligned(tensor(graph, *input).ok()?.shape(), matrix).then_some(activation)
+}
+
 pub(super) fn lower(
     graph: &Graph,
     node: &Node,
@@ -280,10 +309,19 @@ pub(super) fn activated(shape: &[usize], alpha: f32) -> (Graph, ValueId) {
 #[test]
 fn spatial_swish_requires_a_private_single_consumer() {
     let (mut graph, mid) = activated(&[2, 4, 16, 32], 0.75);
+    assert!(admits_default_whole_partition(&graph, true));
+    assert!(!admits_default_whole_partition(&graph, false));
+    for shape in [[2, 4, 8, 8], [2, 4, 128, 9]] {
+        assert!(!admits_default_whole_partition(
+            &activated(&shape, 1.).0,
+            true
+        ));
+    }
     let matched = swish(&graph, mid).unwrap();
     assert_eq!(matched.alpha, 0.75);
     assert_eq!(matched.output, graph.outputs()[0]);
     graph.add_output(mid);
+    assert!(!admits_default_whole_partition(&graph, true));
     assert!(swish(&graph, mid).is_none());
     graph.set_outputs(vec![matched.output]);
     let other = graph.create_value(DataType::Float32, nxrt_ir::static_shape([2, 4, 16, 32]));

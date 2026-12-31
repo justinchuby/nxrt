@@ -39,3 +39,6 @@ side effects, then construct the winner. Propagate construction failures.
 Resolve detached rewrite proposals with `select_typed_node`. The provisional
 ID may still point to the old operator. Use `select_typed` for an installed
 call. Keep the implementation that passed admission through preparation.
+
+Preserve V1 diagnostic size probes and copy only a complete response into
+caller storage. Leave catalog construction and session policy to the EP.

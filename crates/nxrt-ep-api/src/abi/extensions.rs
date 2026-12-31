@@ -75,6 +75,30 @@ pub const CAP_FUSION_DIAGNOSTICS_V1: u64 = 1 << 19;
 pub type FusionDiagnosticsV1 = unsafe extern "C" fn(u64, *mut u8, usize) -> usize;
 pub const FUSION_OPTIONS_V1: &str = "nxrt.fusion.v1";
 
+/// Implement the V1 size probe and copy contract without exposing Rust
+/// object lifetimes across plugin boundaries. Fail closed on encoder panic.
+///
+/// # Safety
+/// A non-null output must be writable for capacity bytes and disjoint
+/// from the owned response.
+pub unsafe fn respond_fusion_diagnostics(
+    out: *mut u8,
+    capacity: usize,
+    payload: impl FnOnce() -> Option<Vec<u8>> + std::panic::UnwindSafe,
+) -> usize {
+    std::panic::catch_unwind(|| {
+        let bytes = payload()?;
+        if !out.is_null() && capacity >= bytes.len() {
+            // SAFETY: capacity covers the response and the caller owns out.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+        }
+        Some(bytes.len())
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(usize::MAX)
+}
+
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
 pub const CAP_V1_BASE_MASK: u64 = CAP_CONFIGURE_V1

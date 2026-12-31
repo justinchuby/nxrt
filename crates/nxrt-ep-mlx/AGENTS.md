@@ -36,3 +36,7 @@ span before suppressing any producer.
 Use the EP API registration table for operator handlers and ordered
 admission for alternative Metal implementations. Keep descriptor selection
 and capture boundaries intact when a physical kernel declines.
+
+Use the provider-local Diagnostics instance for V1 registration and
+queries. Hold the registration on the EP. Report successful execution
+after lazy specialization and keep compiler policy local to the instance.

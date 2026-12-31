@@ -1503,6 +1503,66 @@ two-node spatial fixtures. The session selected standalone operators.
 Keep these separate from whole-graph compiler evidence. Do not report
 a timing or a verified session hit for those runs.
 
+#### Dynamic spatial controls
+
+The Drift and MLX plugins each own an independent
+[`Diagnostics`](../../crates/nxrt-optimizer/src/ablation/diagnostics.rs)
+instance. Session creation installs an observed policy before optimization.
+A registration guard removes the report when the EP drops. The optional
+V1 query copies a complete catalog or report into caller storage.
+A normal Drift build still uses its original shared factory and exposes
+no fusion callback. Diagnostic Drift uses a fresh provider per session
+so one arm cannot disable rules in another. The backend library stays
+loaded and both arms use the same device capabilities.
+
+The plugin route uses `--ep ml_drift --plugin --library PLUGIN`. The
+in-process adapter uses `--ep drift --library BACKEND`. Their placement
+paths differ. Only the former tests the plugin's partition compiler.
+Default admission now recognizes the aligned FP32 GroupNormalization
+and private Swish epilogue on subgroup devices. Smaller or unaligned
+groups and visible intermediate results do not grant admission by
+themselves. The disabled arm goes through the same placement decision.
+
+To reproduce on Apple Silicon, set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the
+trusted Metal runtime. Use a Python environment with onnx and numpy.
+The script clears the whole-partition override for each subprocess.
+
+```sh
+cargo build --release --locked -p nxrt-bench --no-default-features --features fusion-ablation --bin nxrt-bench
+cargo build --release --locked -p nxrt-ep-drift --features fusion-ablation
+tq run python3 scripts/check_drift_spatial_ablation.py \
+  --bench target/release/nxrt-bench --library target/release/libnxrt_ep_drift.dylib
+```
+
+Each case requires one changed dispatch, one skip in the disabled arm,
+one nonempty executable partition per arm and different plans. The input
+sequence repeats integers from -9 through 9 divided by 16. Check every
+element with absolute tolerance 1e-5 and zero relative tolerance.
+
+Release plugin measurements on Apple Silicon Metal used the global
+`tq` queue, an isolated pipeline cache and the CLI built without its
+in-process Drift adapter. With `--runs 80` and five warmups, the median
+of three run medians was as follows. All twelve comparisons had zero
+maximum absolute difference.
+
+| Compiler rule | Inputs | Enabled µs | Disabled µs |
+| --- | --- | ---: | ---: |
+| DriftResizeConv | [2,32,3,12], [32,32,3,3] | 349.00 | 352.08 |
+| DriftChannelsLastFilter, Conv | [2,5,4,9], [3,2,3,5] | 323.48 | 308.02 |
+| DriftChannelsLastFilter, ConvTranspose | same inputs | 337.40 | 342.06 |
+| DriftGroupSwish | [2,4,16,32], two groups | 349.92 | 352.63 |
+
+The small forward Conv was slower with the fold in all three runs.
+Keep profitability open. These are within-build comparisons including
+session overhead. They do not bound changes between revisions.
+
+An additional dynamic-plugin sweep verified 21 compiler controls for
+rounded projections, split gates, dense pairs and both scatter families
+(maximum absolute error 3.73e-9). The corresponding 21 provider rewrite
+controls were unverified because the partition compiler saw the original
+graph. Keep the in-process checks for those graph passes. Do not combine
+the two routes into a single hit count.
+
 #### Release ablation sample
 
 Use opset 29 and FP16 and BF16. For projection use X [1,129,128],
