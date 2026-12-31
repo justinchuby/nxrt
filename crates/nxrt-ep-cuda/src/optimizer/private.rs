@@ -13,6 +13,7 @@ pub(crate) enum StandaloneCudaRewrite {
     SiluMul,
     GateUpQ4,
     Projection,
+    GatedLinear,
     HalfWeight,
     MatMulBias,
     GemmRelu,
@@ -137,6 +138,7 @@ impl StandaloneCudaRewrite {
             RSQRT_OP => (Self::RoundedRsqrt, 1, 1),
             L2_OP => (Self::RoundedL2, 1, 1),
             SILU_MUL_OP => (Self::SiluMul, 2, 1),
+            gates::OP => (Self::GatedLinear, n.inputs().len(), 2),
             projection::OP => (Self::Projection, n.inputs().len(), 1),
             GATE_UP_OP => (Self::GateUpQ4, n.inputs().len(), 1),
             DECOMPOSED_SILU_OP => (Self::NarrowSilu, 1, 1),
@@ -154,7 +156,7 @@ impl StandaloneCudaRewrite {
             || n.outputs().len() != outputs
             || n.inputs().iter().enumerate().any(|(i, v)| {
                 v.is_none()
-                    && op != Self::Projection
+                    && !matches!(op, Self::Projection | Self::GatedLinear)
                     && !(op == Self::GateUpQ4 && inputs == 8 && i == 5)
             })
             || n.outputs().contains(&None)
@@ -164,6 +166,9 @@ impl StandaloneCudaRewrite {
                 .any(|(i, v)| n.inputs().contains(v) || n.outputs()[..i].contains(v))
         {
             return None;
+        }
+        if op == Self::GatedLinear {
+            return gates::valid(n).then_some(op);
         }
         if op == Self::Projection {
             projection::geometry(n)?;
@@ -249,7 +254,7 @@ impl StandaloneCudaRewrite {
 
     fn accepts_inputs(self, node: &Node, s: &[Shape], t: &[DataType]) -> bool {
         use DataType::{BFloat16, Float32};
-        if !matches!(self, Self::GateUpQ4 | Self::Projection)
+        if !matches!(self, Self::GateUpQ4 | Self::Projection | Self::GatedLinear)
             && (s.len() != node.inputs().len() || t.len() != s.len())
         {
             return false;
@@ -266,6 +271,7 @@ impl StandaloneCudaRewrite {
                             node.attr("round_square").and_then(Attribute::as_int) == Some(1),
                         ))
             }
+            Self::GatedLinear => gates::outputs(node, s, t).is_some(),
             Self::Projection => projection::accepts(node, s, t),
             Self::GateUpQ4 => gate_inputs(node, s, t),
             Self::SiluMul => {
@@ -342,6 +348,15 @@ impl StandaloneCudaRewrite {
             let value = g.try_value(id)?;
             shapes.push(value.tensor_shape()?.clone());
             types.push(value.tensor_dtype()?);
+        }
+        if op == Self::GatedLinear {
+            for (id, (shape, dtype)) in n.output_values().zip(gates::outputs(n, &shapes, &types)?) {
+                let output = g.try_value(id)?;
+                if output.tensor_dtype() != Some(dtype) || output.tensor_shape() != Some(&shape) {
+                    return None;
+                }
+            }
+            return Some(op);
         }
         if !op.accepts_inputs(n, &shapes, &types) {
             return None;

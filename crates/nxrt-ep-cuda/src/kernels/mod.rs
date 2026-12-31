@@ -730,6 +730,7 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         | ("CompressedSparseAttention", _)
         | ("SparseKvGather", _)
         | ("DsaIndexSelect", _)
+        | (linear_attention::gates::OP, crate::CUDA_DOMAIN)
         | ("LinearAttention", _) => CUDA_ATTENTION_DTYPES,
 
         ("Transpose", "") => nxrt_ir::transpose::DTYPES,
@@ -921,6 +922,17 @@ fn register_fused_projection(
 
 // Internal standalone rewrite targets must not enter the ORT registry descriptor projection.
 pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<CudaRuntime>) {
+    reg.register_exact(
+        OpKey::new(linear_attention::gates::OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::registry::CallSignature::new(3..=8, 2..=2)
+            .min_input_slots(6)
+            .checked(crate::optimizer::StandaloneCudaRewrite::matches),
+        nxrt_ep_api::registry::Exposure::Native,
+        nxrt_ep_api::WorkspacePlanning::Metadata,
+        Box::new(linear_attention::LinearAttentionFactory {
+            runtime: runtime.clone(),
+        }),
+    );
     register_native_projection(
         reg,
         Box::new(matmul_nbits::MatMulNBitsFactory {

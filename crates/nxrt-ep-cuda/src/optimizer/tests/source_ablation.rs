@@ -221,7 +221,7 @@ fn cuda_graph_passes_respect_policy_and_reload() {
     probe(
         Rules::CudaLinearAttentionGatingFusion,
         gated_delta_la_graph(4, true),
-        0,
+        1,
     );
     // Additional input form for the same cleanup registration.
     check(

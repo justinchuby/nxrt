@@ -313,9 +313,7 @@ static BIAS_GELU: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in CUDA BiasGelu pattern must compile; fix its textual definition")
 });
 
-use crate::kernels::linear_attention::{
-    FUSE_BETA_SIGMOID_ATTR, FUSE_DECAY_SOFTPLUS_ATTR, FUSE_NEG_EXP_ATTR,
-};
+use crate::kernels::linear_attention::gates;
 use crate::runtime::CudaDeviceCapabilities;
 
 pub(crate) const SILU_MUL_FUSION_ATTR: &str = "_cuda_silu_mul";
@@ -442,7 +440,7 @@ pub(crate) fn cuda_optimization_passes(
         // pristine exported form (before the cast-dropping passes run). Drops a
         // handful of tiny per-layer elementwise nodes from the captured decode
         // graph; byte-identical (the kernel reproduces each op's rounding).
-        Box::new(CudaLinearAttentionGatingFusion),
+        Box::new(CudaLinearAttentionGatingFusion(target)),
         Box::new(CudaFoldConstantTranspose),
         Box::new(CudaFoldConstantCast),
         // Fuse the per-layer Q/K/V projections into one wider MatMulNBits while
@@ -1138,12 +1136,12 @@ fn scalar_float(graph: &Graph, value: ValueId, dtype: DataType) -> Option<f32> {
 ///
 /// * **`beta = Sigmoid(x)`** — the delta-rule mixing gate. The kernel already
 ///   consumes `beta`; the fold rewires it onto the pre-`Sigmoid` value and marks
-///   [`FUSE_BETA_SIGMOID_ATTR`], so the kernel applies the sigmoid inline.
+///   [`gates::BETA`], so the kernel applies the sigmoid inline.
 /// * **`g = exp(neg_exp_A · Softplus(a + dt_bias))`** — the per-head decay gate.
 ///   The exported chain is `Add(a, dt_bias) → Softplus → Mul(neg_exp_A, ·) →
 ///   [Cast]`, feeding the kernel's `exp`. The fold rewires the decay slot onto
 ///   `a`, appends `dt_bias` and `neg_exp_A` as trailing inputs, and marks
-///   [`FUSE_DECAY_SOFTPLUS_ATTR`]; the kernel recomputes the whole chain.
+///   [`gates::DECAY`]; the kernel recomputes the whole chain.
 ///
 /// ## Byte-identity
 ///
@@ -1164,8 +1162,8 @@ fn scalar_float(graph: &Graph, value: ValueId, dtype: DataType) -> Option<f32> {
 /// shape. Each rewritten gate requires its whole chain to be single-consumer and
 /// not a graph output, so no value another node still observes is removed. When
 /// any condition fails the gate is left exactly as exported.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CudaLinearAttentionGatingFusion;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CudaLinearAttentionGatingFusion(CudaRewriteTarget);
 
 /// Environment opt-out for [`CudaLinearAttentionGatingFusion`], mirroring the
 /// other CUDA-fusion switches. Any value other than unset/empty/`0` restores the
@@ -1202,13 +1200,15 @@ struct DecaySoftplusFold {
 }
 
 impl CudaLinearAttentionGatingFusion {
-    /// A `LinearAttention` node (standard or `com.microsoft` domain) with at
-    /// least the `q, k, v, past, decay, beta` slots and no trajectory output.
+    /// A `LinearAttention` node (standard or `com.microsoft` domain) with
+    /// exactly the `q, k, v, past, decay, beta` slots and no trajectory output.
     fn is_gated_delta_la(node: &Node) -> bool {
         node.op_type == "LinearAttention"
             && matches!(node.domain(), MICROSOFT_DOMAIN | "" | "ai.onnx")
-            && node.inputs().len() >= 6
+            && node.inputs().len() == 6
             && node.outputs().len() == 2
+            && !node.has_runtime_artifact()
+            && node.overload.is_empty()
     }
 
     /// Match `beta = Sigmoid(raw)` where `raw` shares `io_dtype`.
@@ -1237,7 +1237,17 @@ impl CudaLinearAttentionGatingFusion {
             return Ok(None);
         };
         let raw = capture_value(&matched, "raw")?;
-        Ok((graph.value(raw).dtype() == io_dtype).then_some(BetaSigmoidFold { sigmoid_id, raw }))
+        let sigmoid = graph.node(sigmoid_id);
+        if sigmoid.has_runtime_artifact()
+            || !sigmoid.overload.is_empty()
+            || !sigmoid.attributes.is_empty()
+        {
+            return Ok(None);
+        }
+        Ok((graph.value(raw).dtype() == io_dtype
+            && graph.value(beta).dtype() == io_dtype
+            && graph.value(raw).tensor_shape() == graph.value(beta).tensor_shape())
+        .then_some(BetaSigmoidFold { sigmoid_id, raw }))
     }
 
     /// Match `decay = [Cast](Mul(neg_exp_A, Softplus(Add(a, dt_bias))))` with an
@@ -1264,9 +1274,23 @@ impl CudaLinearAttentionGatingFusion {
                 },
                 |matched| {
                     for &node in matched.nodes() {
-                        for output in graph.node(node).output_values() {
+                        let step = graph.node(node);
+                        if step.has_runtime_artifact() || !step.overload.is_empty() {
+                            return Ok(false);
+                        }
+                        if step.op_type == "Cast" {
+                            if step.attr("to").and_then(Attribute::as_int)
+                                != Some(io_dtype.to_onnx() as i64)
+                            {
+                                return Ok(false);
+                            }
+                        } else if !step.attributes.is_empty() {
+                            return Ok(false);
+                        }
+                        for output in step.output_values() {
                             let consumers = graph.consumers(output);
-                            if graph.outputs().contains(&output)
+                            if graph.value(output).dtype() != io_dtype
+                                || graph.outputs().contains(&output)
                                 || consumers.len() != 1
                                 || (consumers[0] != la_id
                                     && !matched.nodes().contains(&consumers[0]))
@@ -1327,8 +1351,8 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
-        // The fold adds kernel-private inputs and attributes that a serialized
-        // graph (EP context export) cannot express on the standard op.
+        // Portable export retains the original gate chains. Native partitions
+        // serialize the revisioned CUDA call and ORT keeps its shape schema.
         if linear_attention_gating_disabled() || ctx.requires_serializable_graph() {
             return Ok(());
         }
@@ -1337,12 +1361,31 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
             .iter()
             .filter_map(|(id, node)| Self::is_gated_delta_la(node).then_some(id))
             .collect();
+        let native = matches!(self.0, CudaRewriteTarget::Standalone);
+        if la_ids.is_empty() || (native && graph.opset_import(CUDA_DOMAIN).is_some_and(|v| v != 1))
+        {
+            return Ok(());
+        }
+        use nxrt_optimizer::selection::{Candidate, Selection};
+        let order = graph
+            .topological_order()
+            .map_err(|e| OptimizerError::from(vec![e]))?;
+        let mut selection = Selection::new(graph, &order);
+        let mut skipped = std::collections::HashSet::new();
         let session = MatchSession::new(graph)?;
         let mut plans = Vec::new();
         for la_id in la_ids {
             let Some(la) = graph.try_node(la_id) else {
                 continue;
             };
+            let standard = match (la.is_default_domain(), graph.effective_opset(la)) {
+                (true, Some(v @ 27..=29)) => Some(v),
+                (false, Some(1)) => None,
+                _ => continue,
+            };
+            if !gates::source_attributes(la, standard) {
+                continue;
+            }
             // The kernel widens every input to f32 and rounds folded gates back
             // through this storage dtype, so all folded operands must match it.
             let Some(io_dtype) = la.inputs()[0].map(|v| graph.value(v).dtype()) else {
@@ -1361,56 +1404,60 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
             };
             let beta_slot = beta_slot.filter(|&value| single_use(value));
             let decay_slot = decay_slot.filter(|&value| single_use(value));
-            // Only fold decay when no trailing operands are present yet, so the
-            // rewrite owns input slots 6/7.
-            let decay_foldable = la.inputs().len() == 6;
-
             let beta_fold = match beta_slot {
                 Some(beta) => Self::match_beta_sigmoid(graph, &session, beta, la_id, io_dtype)?,
                 None => None,
             };
-            let decay_fold = if decay_foldable {
-                match decay_slot {
-                    Some(decay) => {
-                        Self::match_decay_softplus(graph, &session, decay, la_id, io_dtype)?
-                    }
-                    None => None,
-                }
-            } else {
-                None
+            let decay_fold = match decay_slot {
+                Some(decay) => Self::match_decay_softplus(graph, &session, decay, la_id, io_dtype)?,
+                None => None,
             };
             if beta_fold.is_none() && decay_fold.is_none() {
                 continue;
             }
-            plans.push((la_id, beta_fold, decay_fold));
-        }
-        let changed = !plans.is_empty();
-        for (la_id, beta_fold, decay_fold) in plans {
-            let la = graph.node(la_id);
-            let mut new_la = la.clone();
+            let flags = gates::Gates {
+                beta: beta_fold.is_some(),
+                decay: decay_fold.is_some(),
+                log: decay_fold.as_ref().is_some_and(|f| f.fuse_neg_exp),
+            };
+            let mut call = la.clone();
             let mut dead = Vec::new();
             if let Some(fold) = beta_fold {
-                new_la.set_input(5, Some(fold.raw));
-                new_la
-                    .attributes
-                    .insert(FUSE_BETA_SIGMOID_ATTR.into(), Attribute::Int(1));
+                call.set_input(5, Some(fold.raw));
                 dead.push(fold.sigmoid_id);
             }
             if let Some(fold) = decay_fold {
-                new_la.set_input(4, Some(fold.a));
-                new_la.push_input(Some(fold.dt_bias));
-                new_la.push_input(Some(fold.neg_exp_a));
-                new_la
-                    .attributes
-                    .insert(FUSE_DECAY_SOFTPLUS_ATTR.into(), Attribute::Int(1));
-                if fold.fuse_neg_exp {
-                    new_la
-                        .attributes
-                        .insert(FUSE_NEG_EXP_ATTR.into(), Attribute::Int(1));
-                }
+                call.set_input(4, Some(fold.a));
+                call.push_input(Some(fold.dt_bias));
+                call.push_input(Some(fold.neg_exp_a));
                 dead.extend(fold.dead);
             }
-            graph.replace_node(la_id, new_la);
+            // Check both targets against the same arithmetic and port contract.
+            let mut wire = call.clone();
+            StandaloneCudaRewrite::stamp(&mut wire, gates::OP);
+            flags.write(&mut wire, standard);
+            if StandaloneCudaRewrite::candidate(graph, &wire).is_none()
+                || !selection.commit(
+                    Candidate::new(la_id, dead.iter().copied()),
+                    &mut skipped,
+                    || true,
+                )
+            {
+                continue;
+            }
+            if native {
+                call = wire
+            } else {
+                call.set_runtime_artifact(Arc::new(flags))
+            }
+            plans.push((la_id, call, dead));
+        }
+        let changed = !plans.is_empty();
+        if changed && native {
+            graph.ensure_opset_import(CUDA_DOMAIN, 1);
+        }
+        for (la_id, call, dead) in plans {
+            graph.replace_node(la_id, call);
             graph.remove_nodes(&dead);
         }
 
@@ -9874,6 +9921,14 @@ mod tests {
         graph.set_opset_import(String::new(), 17);
         graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
+        let value = |g: &mut Graph, name: &str, dtype: DataType, h: usize| {
+            let shape = match name {
+                "past" | "present" => static_shape([1, h, 1, 1]),
+                "exp_out" | "neg_exp_A" => static_shape([h]),
+                _ => static_shape([1, 1, h]),
+            };
+            g.create_named_value(name, dtype, shape)
+        };
         let q = value(&mut graph, "q", DataType::Float32, heads);
         let k = value(&mut graph, "k", DataType::Float32, heads);
         let v = value(&mut graph, "v", DataType::Float32, heads);
@@ -9982,6 +10037,10 @@ mod tests {
             vec![out, present],
         );
         la.set_domain(MICROSOFT_DOMAIN);
+        for key in ["q_num_heads", "kv_num_heads"] {
+            la.attributes
+                .insert(key.into(), Attribute::Int(heads as i64));
+        }
         graph.insert_node(la);
         graph.add_output(out);
         graph.add_output(present);
@@ -10000,7 +10059,7 @@ mod tests {
             let dt_bias = value_id_by_name(&graph, "dt_bias");
             let neg_exp_a = value_id_by_name(&graph, "neg_exp_A");
 
-            CudaLinearAttentionGatingFusion
+            CudaLinearAttentionGatingFusion(CudaRewriteTarget::Standalone)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
 
@@ -10015,17 +10074,10 @@ mod tests {
             let la = graph
                 .nodes()
                 .values()
-                .find(|n| n.op_type == "LinearAttention")
+                .find(|n| n.op_type == gates::OP)
                 .unwrap();
-            assert_eq!(
-                la.attr(FUSE_BETA_SIGMOID_ATTR).and_then(Attribute::as_int),
-                Some(1)
-            );
-            assert_eq!(
-                la.attr(FUSE_DECAY_SOFTPLUS_ATTR)
-                    .and_then(Attribute::as_int),
-                Some(1)
-            );
+            assert_eq!(la.attr(gates::BETA).and_then(Attribute::as_int), Some(1));
+            assert_eq!(la.attr(gates::DECAY).and_then(Attribute::as_int), Some(1));
             // beta slot rewired onto the pre-Sigmoid value; decay slot onto `a`;
             // dt_bias / neg_exp_A appended as trailing operands.
             assert_eq!(la.inputs()[5], Some(raw));
@@ -10040,36 +10092,86 @@ mod tests {
     fn folds_gates_into_standard_domain_linear_attention() {
         // GGUF imports and opset-29 exports emit the standard-domain op.
         let _env = EnvVarGuard::without_var(LINEAR_ATTENTION_GATING_DISABLE_ENV);
-        let mut graph = gated_delta_la_graph(4, false);
-        let (la_id, la) = graph
-            .nodes()
-            .iter()
-            .find(|(_, n)| n.op_type == "LinearAttention")
-            .map(|(id, n)| (id, n.clone()))
-            .unwrap();
-        let mut standard = la;
-        standard.set_domain("");
-        standard.version = Some(29);
-        graph.replace_node(la_id, standard);
-
-        CudaLinearAttentionGatingFusion
-            .run(&mut graph, &PassContext::new())
-            .unwrap();
-
-        for op in ["Sigmoid", "Softplus", "Add", "Mul"] {
-            assert!(graph.nodes().values().all(|n| n.op_type != op), "{op}");
+        for past in [true, false] {
+            let mut graph = gated_delta_la_graph_ext(4, false, true);
+            graph.set_opset_import("", 29);
+            let id = graph.value(graph.outputs()[0]).producer().unwrap();
+            let mut source = graph.node(id).clone();
+            source.set_domain("");
+            source.version = Some(29);
+            // Two Q/K heads of width two feed four recurrent heads of width one.
+            for (key, count) in [("q_num_heads", 2), ("kv_num_heads", 2), ("v_num_heads", 4)] {
+                source.attributes.insert(key.into(), Attribute::Int(count));
+            }
+            let b = Dim::Symbolic(graph.create_symbol(Some("batch".into())));
+            let seq = Dim::Symbolic(graph.create_symbol(Some("time".into())));
+            for mut v in graph.values_mut() {
+                match v.shape().len() {
+                    3 => v.set_shape(vec![b, seq, Dim::Static(4)]),
+                    4 => {
+                        v.set_shape(vec![b, Dim::Static(4), Dim::Static(2), Dim::Static(1)]);
+                        if past {
+                            v.set_dtype(DataType::Float16)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !past {
+                source.set_input(3, None);
+            }
+            graph.replace_node(id, source);
+            let mut ort = graph.clone();
+            CudaLinearAttentionGatingFusion(CudaRewriteTarget::OrtPlugin)
+                .run(&mut ort, &PassContext::new())
+                .unwrap();
+            let checkpoint = ort.node(id);
+            assert_eq!(checkpoint.op_type, "LinearAttention");
+            assert!(checkpoint.attr(gates::BETA).is_none());
+            let flags = gates::Gates::read(checkpoint);
+            assert_eq!(
+                flags,
+                gates::Gates {
+                    beta: true,
+                    decay: true,
+                    log: true
+                }
+            );
+            drop(ort);
+            CudaLinearAttentionGatingFusion(CudaRewriteTarget::Standalone)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            let graph = reload(graph);
+            let call = node_producing(&graph, graph.outputs()[0]);
+            assert_eq!(call.domain(), CUDA_DOMAIN);
+            assert_eq!(call.op_type, gates::OP);
+            assert_eq!(call.inputs()[3].is_some(), past);
+            assert_eq!(gates::Gates::read(call), flags);
+            assert!(StandaloneCudaRewrite::needs_sizing(&graph, call).unwrap());
+            let mut bad = call.clone();
+            bad.attributes
+                .insert("standard_opset".into(), Attribute::Int(28));
+            assert!(!StandaloneCudaRewrite::matches(&bad));
+            let mut bad = call.clone();
+            bad.attributes.remove(gates::DECAY);
+            assert!(!StandaloneCudaRewrite::matches(&bad));
+            let mut bad = call.clone();
+            bad.set_input(7, None);
+            assert!(!StandaloneCudaRewrite::matches(&bad));
+            let mut public = call.clone();
+            public.set_domain("");
+            public.op_type = "LinearAttention".into();
+            public.attributes.insert(
+                "com.microsoft.cuda_fuse_beta_sigmoid".into(),
+                Attribute::Int(1),
+            );
+            assert_eq!(gates::Gates::read(&public), gates::Gates::default());
+            let id = call.id();
+            let present = graph.outputs()[1];
+            let mut wrong = graph;
+            wrong.value_mut(present).set_dtype(DataType::BFloat16);
+            assert!(!StandaloneCudaRewrite::selected(&wrong, wrong.node(id)));
         }
-        let la = graph
-            .nodes()
-            .values()
-            .find(|n| n.op_type == "LinearAttention")
-            .unwrap();
-        assert_eq!(la.domain(), "");
-        assert_eq!(la.inputs().len(), 8);
-        assert_eq!(
-            la.attr(FUSE_BETA_SIGMOID_ATTR).and_then(Attribute::as_int),
-            Some(1)
-        );
     }
 
     #[test]
@@ -10079,7 +10181,7 @@ mod tests {
             |graph: &Graph, op: &str| graph.nodes().values().filter(|n| n.op_type == op).count();
         // EP context export keeps the exported gate chains.
         let mut graph = gated_delta_la_graph(4, false);
-        CudaLinearAttentionGatingFusion
+        CudaLinearAttentionGatingFusion(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new().with_serializable_graph())
             .unwrap();
         assert_eq!(
@@ -10098,7 +10200,7 @@ mod tests {
         let beta = la.inputs()[5];
         la.set_input(4, beta);
         graph.replace_node(la_id, la);
-        CudaLinearAttentionGatingFusion
+        CudaLinearAttentionGatingFusion(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(count(&graph, "Sigmoid"), 1);
@@ -10115,7 +10217,7 @@ mod tests {
             let dt_bias = value_id_by_name(&graph, "dt_bias");
             let a_log = value_id_by_name(&graph, "A_log");
 
-            CudaLinearAttentionGatingFusion
+            CudaLinearAttentionGatingFusion(CudaRewriteTarget::Standalone)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
 
@@ -10131,18 +10233,11 @@ mod tests {
             let la = graph
                 .nodes()
                 .values()
-                .find(|n| n.op_type == "LinearAttention")
+                .find(|n| n.op_type == gates::OP)
                 .unwrap();
-            assert_eq!(
-                la.attr(FUSE_DECAY_SOFTPLUS_ATTR)
-                    .and_then(Attribute::as_int),
-                Some(1)
-            );
+            assert_eq!(la.attr(gates::DECAY).and_then(Attribute::as_int), Some(1));
             // The new marker signals the kernel to compute `-exp(A_log)` inline.
-            assert_eq!(
-                la.attr(FUSE_NEG_EXP_ATTR).and_then(Attribute::as_int),
-                Some(1)
-            );
+            assert_eq!(la.attr(gates::LOG).and_then(Attribute::as_int), Some(1));
             // The neg_exp_A slot now carries the raw `A_log` initializer.
             assert_eq!(la.inputs()[4], Some(a));
             assert_eq!(la.inputs().len(), 8);
@@ -10160,20 +10255,16 @@ mod tests {
         // disables the fusion process-wide.
         let _env = EnvVarGuard::without_var(LINEAR_ATTENTION_GATING_DISABLE_ENV);
         let mut graph = gated_delta_la_graph(4, false);
-        CudaLinearAttentionGatingFusion
+        CudaLinearAttentionGatingFusion(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         let la = graph
             .nodes()
             .values()
-            .find(|n| n.op_type == "LinearAttention")
+            .find(|n| n.op_type == gates::OP)
             .unwrap();
-        assert_eq!(
-            la.attr(FUSE_DECAY_SOFTPLUS_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
-        assert!(la.attr(FUSE_NEG_EXP_ATTR).is_none());
+        assert_eq!(la.attr(gates::DECAY).and_then(Attribute::as_int), Some(1));
+        assert!(la.attr(gates::LOG).is_none());
     }
 
     #[test]
@@ -10188,7 +10279,7 @@ mod tests {
         graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(beta)], vec![sink]));
         graph.add_output(sink);
 
-        CudaLinearAttentionGatingFusion
+        CudaLinearAttentionGatingFusion(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -10199,15 +10290,11 @@ mod tests {
         let la = graph
             .nodes()
             .values()
-            .find(|n| n.op_type == "LinearAttention")
+            .find(|n| n.op_type == gates::OP)
             .unwrap();
-        assert!(la.attr(FUSE_BETA_SIGMOID_ATTR).is_none());
+        assert!(la.attr(gates::BETA).is_none());
         // Decay still folds independently.
-        assert_eq!(
-            la.attr(FUSE_DECAY_SOFTPLUS_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
+        assert_eq!(la.attr(gates::DECAY).and_then(Attribute::as_int), Some(1));
         assert_eq!(la.inputs().len(), 8);
     }
 
@@ -10218,7 +10305,8 @@ mod tests {
         // so no concurrent test observes the disable flag; the guard restores the
         // prior value on drop.
         let _env = EnvVarGuard::with_var(LINEAR_ATTENTION_GATING_DISABLE_ENV, "1");
-        let result = CudaLinearAttentionGatingFusion.run(&mut graph, &PassContext::new());
+        let result = CudaLinearAttentionGatingFusion(CudaRewriteTarget::Standalone)
+            .run(&mut graph, &PassContext::new());
         result.unwrap();
         for op in ["Sigmoid", "Softplus", "Add", "Mul", "Cast"] {
             assert!(
@@ -10231,8 +10319,8 @@ mod tests {
             .values()
             .find(|n| n.op_type == "LinearAttention")
             .unwrap();
-        assert!(la.attr(FUSE_BETA_SIGMOID_ATTR).is_none());
-        assert!(la.attr(FUSE_DECAY_SOFTPLUS_ATTR).is_none());
+        assert!(la.attr(gates::BETA).is_none());
+        assert!(la.attr(gates::DECAY).is_none());
         assert_eq!(la.inputs().len(), 6);
     }
     #[test]
