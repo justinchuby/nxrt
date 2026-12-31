@@ -1,6 +1,7 @@
 //! Bind logical inputs to a package and execute its admitted workflow.
 //! Package-owned transforms can reuse their request-local staging buffers
 //! between invocations. The workflow retains its own Loop and Carry semantics.
+mod canvas;
 pub mod classification;
 pub mod completion;
 mod discovery;

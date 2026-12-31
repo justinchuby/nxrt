@@ -218,6 +218,13 @@ final class DownloadTests: XCTestCase {
     let scores = try await run("mobilenet", ["input": input], "output")
     XCTAssertEqual(try scores.floats().count, 1000)
     try await compare("mobilenet", input, scores)
+    let source = try await Photo.source(nil)
+    try await Photo.withImageModel(root.appendingPathComponent("mobilenet.onnx"), admission: host) { classifier in
+      let result = try await classifier.classify(source)
+      XCTAssertEqual(result.preview.width, 224)
+      XCTAssertEqual(result.preview.height, 224)
+      XCTAssertTrue(result.subject.contains("cat") || result.subject == "tabby", result.labels)
+    }
     let recipe = try Speech.resource("workflows").appendingPathComponent("u2netp/input.onnx.textproto")
     let front = try await Session.load(recipe)
     var color = Data(count: 320 * 320 * 3)
@@ -235,6 +242,10 @@ final class DownloadTests: XCTestCase {
     let black = Tensor(dataType: 2, shape: [1, 320, 320, 3], bytes: Data(count: 320 * 320 * 3))
     let mask = try await Stage.withModel("u2netp", graph, admission: host) { model in
       let foreground = try await model.prepareForeground()
+      let sample = try await foreground.segmentAligned(source.rgb)
+      XCTAssertEqual(sample.canvas.shape, [1, 320, 320, 3])
+      XCTAssertEqual(sample.canvas.bytes.prefix(960), Data(count: 960))
+      XCTAssertEqual(sample.mask.shape, [1, 1, 320, 320])
       return try await foreground.segment(black)
     }
     let dynamic = try await Stage.withModel("u2netp", graph, admission: host) { model in

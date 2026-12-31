@@ -146,9 +146,24 @@ private object ModelNative {
 /** Class indices in descending score order with aligned probabilities. */
 class Classification internal constructor(val indices: LongArray, val probabilities: FloatArray)
 
+class ClassifiedImage internal constructor(val canvas: Tensor, val labels: List<String>, val ranking: Classification)
+
 class ClassificationModel internal constructor(private val tensors: TensorModel) {
+    /** Classify packed sRGB8 [1,H,W,3] with declared geometry and display labels. */
+    fun classifyImage(rgb: Tensor): ClassifiedImage {
+        val result = tensors.run(mapOf("input" to rgb), listOf("indices", "probabilities", "labels", "canvas"))
+        val ranking = decode(result)
+        val names = result.getValue("labels").data.decodeToString(throwOnInvalidSequence = true).split('\n')
+        check(names.size == ranking.indices.size) { "Expected one label per ranked class." }
+        return ClassifiedImage(result.getValue("canvas"), names, ranking)
+    }
+
     fun classify(input: Tensor): Classification {
         val result = tensors.run(mapOf("input" to input), listOf("indices", "probabilities"))
+        return decode(result)
+    }
+
+    private fun decode(result: Map<String, Tensor>): Classification {
         val indices = result.getValue("indices").toLongArray()
         val probabilities = result.getValue("probabilities").toFloatArray()
         check(indices.isNotEmpty() && indices.size == probabilities.size) {
@@ -159,7 +174,14 @@ class ClassificationModel internal constructor(private val tensors: TensorModel)
 }
 
 /** Maps an RGB8 canvas to one aligned plane of foreground probabilities. */
+class AlignedMask internal constructor(val canvas: Tensor, val mask: Tensor)
+
 class ForegroundModel internal constructor(private val tensors: TensorModel) {
+    fun segmentAligned(rgb: Tensor): AlignedMask {
+        val result = tensors.run(mapOf("rgb" to rgb), listOf("canvas", "mask"))
+        return AlignedMask(result.getValue("canvas"), result.getValue("mask"))
+    }
+
     fun segment(rgb: Tensor) = tensors.run(mapOf("rgb" to rgb), listOf("mask")).getValue("mask")
 }
 

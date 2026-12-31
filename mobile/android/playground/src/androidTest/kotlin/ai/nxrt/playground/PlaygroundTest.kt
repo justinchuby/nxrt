@@ -222,9 +222,22 @@ class PlaygroundTest {
             val scores = run("mobilenet", input, "output")
             check(scores.toFloatArray().size == 1000)
             compare("mobilenet", input.getValue("input"), scores)
+            val source = runBlocking { context.photo(null, lab = false) }
+            context.withClassifier(File(root, "mobilenet.onnx"), host) {
+                val (preview, prediction) = it.predict(source)
+                check(preview.width == 224 && preview.height == 224)
+                check("cat" in prediction.subject || prediction.subject == "tabby") { prediction.labels }
+            }
             val graph = File(root, "u2netp.onnx")
             val black = Tensor(2, longArrayOf(1, 320, 320, 3), ByteArray(320 * 320 * 3))
-            val mask = Stage.withModel("u2netp", graph, admission = host) { it.prepareForeground().segment(black) }
+            val mask = Stage.withModel("u2netp", graph, admission = host) {
+                val model = it.prepareForeground()
+                val sample = model.segmentAligned(source.input())
+                check(sample.canvas.shape.contentEquals(longArrayOf(1, 320, 320, 3)))
+                check(sample.canvas.data.take(960).all { byte -> byte.toInt() == 0 })
+                check(sample.mask.shape.contentEquals(longArrayOf(1, 1, 320, 320)))
+                model.segment(black)
+            }
             Stage.withModel("u2netp", graph, admission = host) { model ->
                 val tensors = model.prepareTensors(contract = "pkg.nxrt.foreground")
                 val dynamic = tensors.run(mapOf("rgb" to black), listOf("mask")).getValue("mask")
