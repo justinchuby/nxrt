@@ -67,6 +67,24 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testEntailment() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("decision")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned text pair model and tokenizer in the simulator cache.")
+    let decision = try XCTUnwrap(Decision.pins)
+    let host = try HostAdmission(limit: 1)
+    for (ticket, team) in [(billingTicket, "Billing"), ("My computer crashes when I open the app.", "Technical")] {
+      let lines = try await decision.analyze(root: root, admission: host, ticket: ticket, claim: "The customer wants a refund.")
+      XCTAssertEqual(lines.first, "Suggested team · " + team)
+    }
+    do {
+      _ = try await decision.analyze(root: root, admission: host, ticket: String(repeating: "word ", count: 128), claim: "test")
+      XCTFail("The tokenizer must not truncate a long premise.")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("128"), error.localizedDescription)
+    }
+  }
+
+  @MainActor
   func testTransducer() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("transducer")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned transducer and WAVs on the simulator.")

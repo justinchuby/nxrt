@@ -1,6 +1,7 @@
 //! Model-independent discovery. A finite tensor interface does not prove
 //! incremental input, even for recurrent graphs or symbolic time axes.
 use super::classification::{self, ClassificationInterface, Classifier};
+use super::entailment::{self, EntailmentInterface, EntailmentModel};
 use super::foreground::{self, ForegroundInterface, ForegroundModel};
 use super::synthesis::{self, SynthesisInterface, Synthesizer};
 use super::{ApplicationIo, ApplicationSession, EngineConfig, PreparedWorkflowPackage, interface};
@@ -26,6 +27,7 @@ pub enum Interface {
         delivery: &'static str,
     },
     Speech(SpeechInterface),
+    Entailment(EntailmentInterface),
     Acoustic(AcousticInterface),
     Transducer(Box<Profile>),
     Classification(ClassificationInterface),
@@ -175,6 +177,9 @@ impl InspectedModel {
         let drivers: &[(&str, Project)] = &[
             (transducer::ID, |m, _| {
                 Profile::read(m).map(Box::new).map(Interface::Transducer)
+            }),
+            (entailment::ID, |m, io| {
+                EntailmentInterface::read(m, io).map(Interface::Entailment)
             }),
             (acoustic::ID, |m, io| {
                 AcousticInterface::read(m, io).map(Interface::Acoustic)
@@ -338,6 +343,7 @@ impl InspectedModel {
 pub enum FiniteModel {
     Tensors(TensorModel),
     Registered(Box<dyn super::TensorExecutor>),
+    Entailment(Box<EntailmentModel>),
     Acoustic(AcousticModel),
     Classification(Classifier),
     Foreground(ForegroundModel),
@@ -352,6 +358,7 @@ impl FiniteModel {
         match self {
             Self::Registered(model) => model.run(inputs, outputs),
             Self::Tensors(model) => model.run(inputs, outputs),
+            Self::Entailment(model) => model.run(inputs, outputs),
             Self::Acoustic(model) => model.run(inputs, outputs),
             Self::Classification(model) => model.run(inputs, outputs),
             Self::Foreground(model) => model.run(inputs, outputs),
@@ -370,6 +377,10 @@ impl Selection {
         }
         match self.descriptor().contract {
             "nxrt.tensor" => self.prepare_tensors().map(FiniteModel::Tensors),
+            entailment::ID => self
+                .prepare_entailment()
+                .map(Box::new)
+                .map(FiniteModel::Entailment),
             acoustic::ID => self.prepare_acoustic().map(FiniteModel::Acoustic),
             classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
             foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
@@ -390,6 +401,20 @@ impl Selection {
             std::num::NonZeroUsize::MIN,
         )?;
         profile.bind(self.model.package, options)
+    }
+
+    pub fn prepare_entailment(mut self) -> Result<EntailmentModel> {
+        let Availability::NeedsPreparation {
+            io: Interface::Entailment(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select an entailment interface before preparing text pairs")
+        };
+        let text = self
+            .model
+            .package
+            .text_artifact(&io.tokenizer, "pair tokenizer")?;
+        io.bind(&text, || self.model.prepare_tensors(None))
     }
 
     pub fn prepare_acoustic(mut self) -> Result<AcousticModel> {
@@ -584,6 +609,11 @@ impl InspectedModel {
     pub fn prepare_transducer(self) -> Result<Transducer> {
         self.resolve(None, Some((transducer::ID, 1)))?
             .prepare_transducer()
+    }
+
+    pub fn prepare_entailment(self) -> Result<EntailmentModel> {
+        self.resolve(None, Some((entailment::ID, 1)))?
+            .prepare_entailment()
     }
 
     pub fn prepare_acoustic(self) -> Result<AcousticModel> {

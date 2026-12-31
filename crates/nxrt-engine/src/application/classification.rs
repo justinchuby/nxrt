@@ -93,11 +93,19 @@ pub struct Ranking {
     pub probabilities: Vec<f32>,
 }
 
-fn rank(scores: &[f32]) -> Result<Ranking> {
+pub(super) fn softmax(scores: &[f32]) -> Result<Vec<f32>> {
     ensure!(
         !scores.is_empty() && scores.iter().all(|v| v.is_finite()),
         "expected a nonempty row of finite logits, check input normalization and model output"
     );
+    let peak = f64::from(scores.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+    let weight = |value: f32| (f64::from(value) - peak).exp();
+    let total: f64 = scores.iter().map(|&v| weight(v)).sum();
+    Ok(scores.iter().map(|&v| (weight(v) / total) as f32).collect())
+}
+
+fn rank(scores: &[f32]) -> Result<Ranking> {
+    let probs = softmax(scores)?;
     let mut indices = (0..i64::try_from(scores.len())?).collect::<Vec<_>>();
     indices.sort_unstable_by(|&a, &b| {
         scores[b as usize]
@@ -105,13 +113,7 @@ fn rank(scores: &[f32]) -> Result<Ranking> {
             .expect("finite")
             .then(a.cmp(&b))
     });
-    let peak = f64::from(scores[indices[0] as usize]);
-    let weight = |value: f32| (f64::from(value) - peak).exp();
-    let total: f64 = scores.iter().map(|&v| weight(v)).sum();
-    let probabilities = indices
-        .iter()
-        .map(|&i| (weight(scores[i as usize]) / total) as f32)
-        .collect();
+    let probabilities = indices.iter().map(|&i| probs[i as usize]).collect();
     Ok(Ranking {
         indices,
         probabilities,

@@ -104,6 +104,10 @@ public final class Model: Sendable {
     return PublicationModel(model: self)
   }
 
+  public func prepareEntailment() async throws -> EntailmentModel {
+    EntailmentModel(tensors: try await prepareTensors(contract: "pkg.nxrt.text.entailment"))
+  }
+
   public func prepareCTC() async throws -> CTCModel {
     CTCModel(tensors: try await prepareTensors(contract: "pkg.nxrt.speech.ctc"))
   }
@@ -288,4 +292,29 @@ public struct TransducerCapability: Decodable, Sendable {
     case sampleRate = "sample_rate"
     case hop, window, flush
   }
+}
+
+public struct Entailment: Sendable {
+  public let entailmentLogit: Float
+  public let entailment, neutral, contradiction: Float
+}
+
+public struct EntailmentModel: Sendable {
+  fileprivate let tensors: TensorModel
+
+  public func compare(premise: String, hypothesis: String) async throws -> Entailment {
+    func text(_ value: String) -> Tensor {
+      let data = Data(value.utf8)
+      return Tensor(dataType: 2, shape: [Int64(data.count)], bytes: data)
+    }
+    let result = try await tensors.run(["premise": text(premise), "hypothesis": text(hypothesis)],
+                                       outputs: ["probabilities", "entailment_logit"])
+    guard let scores = try result["probabilities"]?.floats(), scores.count == 3,
+          let logits = try result["entailment_logit"]?.floats(), logits.count == 1 else {
+      throw NXRTError("Expected three probabilities and one entailment logit. Check the native SDK version.")
+    }
+    return Entailment(entailmentLogit: logits[0], entailment: scores[0], neutral: scores[1], contradiction: scores[2])
+  }
+
+  public func close() async { await tensors.close() }
 }

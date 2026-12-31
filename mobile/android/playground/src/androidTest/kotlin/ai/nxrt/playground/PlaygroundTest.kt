@@ -104,6 +104,23 @@ class PlaygroundTest {
         check("00:" in lines && "lamps" in lines) { lines }
     }
 
+    @Test fun entailment() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "decision")
+        val decision = Decision(context)
+        ai.nxrt.HostAdmission(1).use { host ->
+            runBlocking {
+                for ((ticket, team) in listOf(billingTicket to "Billing", "My computer crashes when I open the app." to "Technical")) {
+                    val lines = decision.analyze(root, host, ticket, "The customer wants a refund.")
+                    assertEquals("Suggested team · $team", lines.first())
+                }
+                val error = runCatching { decision.analyze(root, host, "word ".repeat(128), "test") }.exceptionOrNull()
+                assertTrue(error.toString(), error?.message?.contains("128") == true)
+            }
+        }
+    }
+
     @Test fun transducer() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
