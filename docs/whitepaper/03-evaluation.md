@@ -1,6 +1,6 @@
 # 3 · What counts as an improvement?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:46:36-08:00`
 
 A laptop application loads a model, answers one question and exits. A server
 keeps the same model resident for days. Both teams ask us to make inference
@@ -17,6 +17,58 @@ B recovers its extra 200 ms of preparation after 100 calls. It wins on elapsed
 time after that point if the workload stays stable. On a device where the
 extra memory displaces another active model, the simple calculation breaks
 down. If it exceeds a hard admission limit, B is ineligible.
+
+## How to win the benchmark and lose the product
+
+Give an agent a benchmark that always makes 1,000 calls per load. It picks B.
+Even counting preparation, B takes 3,220 ms against A's 5,020 ms. Run the
+benchmark a thousand more times and we can become very confident about
+the wrong deployment decision.
+
+Suppose 99 out of 100 launches make ten calls each. One makes 1,000.
+We care about elapsed time per launch, with each launch weighted equally.
+The difference in milliseconds for a launch of $n$ calls is
+
+$$
+T_B(n)-T_A(n) = 200-2n.
+$$
+
+The benchmark estimates a saving of 1,800 ms. The average launch makes
+19.9 calls, so B **costs an extra 160.2 ms per launch**. Every measurement
+was accurate. We silently let the benchmark choose our users.
+
+This is **software overfitting**. Repeated selection rewards whatever
+works on the cases the optimizer sees. Even an agent that never reads a
+model name can specialize an entire system to the quirks of one test rig.
+
+We can measure the effect on a proposed change. Let $P_0$ be the baseline
+and define the cost difference $d(w)=\ell(P,w)-\ell(P_0,w)$. Compare the
+average change on development cases with the change on independent cases.
+
+$$
+G(P;P_0)=
+\overline{d}_{\mathrm{held\ out}} -
+\overline{d}_{\mathrm{development}}.
+$$
+
+A positive gap means the improvement travels less well than we expected.
+With elapsed milliseconds as the loss, the gap is 1,960.2 ms per launch. A gap can also
+reflect noise or a shift in workload mix. Break it down by device, shape
+and lifetime before blaming the code. A zero gap can describe two equally
+bad regressions, so always report both differences.
+
+## What should NXRT learn?
+
+If the application knows how often it will reuse a component, it can supply
+that information. If it does not, the runtime might begin with A and pay
+for B only when it expects **enough future calls** to recover the remaining
+preparation cost. The first hundred calls are already gone. Replaying
+recorded sessions with no access to future requests tests whether the
+policy could really have made the right decision at the time.
+
+Keeping both paths adds code, memory pressure and tests. This is where the
+complexity term in [chapter 1](01-search.md) earns its place. Compare the
+adaptive policy with the best simple policy on the same deployments.
 
 ## Keep the objectives visible
 
@@ -38,7 +90,7 @@ second implementation also costs review, validation and binary space, so
 an extra point on the Pareto frontier does not automatically earn a place
 in the product.
 
-## Defend against software overfitting
+## Protect the next experiment
 
 A benchmark rewards a branch keyed on the model's filename. An unfamiliar
 model with identical operations gets nothing. Instead, discover the property
@@ -57,4 +109,4 @@ independently and run both implementations under the corrected evaluation.
 Otherwise the optimizer can improve its score simply by moving the finish
 line.
 
-[Contents](README.md) · [Next — Two loops](04-evolution.md)
+[Contents](README.md) · [Next — Designing the optimizer](04-evolution.md)

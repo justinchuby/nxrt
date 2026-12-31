@@ -1,6 +1,6 @@
 # 9 · What would convince us?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:46:08-08:00`
 
 NXRT faces two separate tests. Can it run a workload well? Does the proposed
 development method help people and agents improve it? A fast runtime can
@@ -61,6 +61,13 @@ hardware, agent versions, time and review budgets.
   regressions, review effort, cross-module edits and held-out performance
   separately. Repeat after combining independently accepted changes.
 
+Then give a fresh agent a related task on a different device. Let it
+inherit the first round's repository and decision records, with no access
+to the original agents. Measure time to a reproducible baseline, whether
+it repeats a disproved hypothesis and how much of the earlier evaluation
+still applies. This tests whether the process accumulates useful knowledge
+across generations of agents.
+
 If the second condition only wins on visible benchmarks, loses its gains
 after integration, or costs more to keep current than it saves, the thesis
 needs revision. If it helps, vary one part of the method at a time to learn
@@ -80,6 +87,10 @@ to startup over the lifetime of a real deployment. Then run the surviving
 changes together. We want the next agent to inherit both a better program
 and a better way to decide what belongs in it.
 
-**Specify the invariants. Optimize the implementation. Evolve the architecture.**
+If an agent can rewrite a module in an afternoon, the most valuable thing
+we wrote the night before may be the test that tells us when to throw the
+rewrite away.
+
+**Specify the invariants. Make the contracts explicit. Leave the implementation open.**
 
 [Contents](README.md) · [Return to the thesis](01-search.md)
