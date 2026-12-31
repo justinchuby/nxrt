@@ -1269,6 +1269,18 @@ fn metal_group_conv_keeps_per_batch_conditioning() -> anyhow::Result<()> {
             .collect();
         for gated in [false, true] {
             let g = normalized_conv(dtype, gated);
+            let g = if gated {
+                let reloaded = crate::drift::rewrite::reload(g);
+                assert!(
+                    reloaded
+                        .nodes()
+                        .values()
+                        .any(|n| n.op_type == crate::layer_normalization::GROUP_SWISH)
+                );
+                reloaded
+            } else {
+                g
+            };
             let mut args = vec![x.as_slice(), &w, &bias, &eye];
             if gated {
                 args.push(&offsets);

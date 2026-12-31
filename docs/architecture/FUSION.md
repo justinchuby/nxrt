@@ -2171,6 +2171,51 @@ Graph-off includes partition scheduling, expansion and standalone
 index processing. These measurements do not establish a stable
 kernel-only improvement or a model-level speedup.
 
+### Drift graph kernels across an ONNX boundary
+
+Three graph passes previously needed provider-owned Rust objects. Their
+version 1 calls in `pkg.nxrt._private.drift` now use the public operands
+and attributes below. [GraphOp](../../crates/nxrt-ep-drift/src/registry.rs)
+checks device capabilities at claim and preparation. The producer and the
+decoder both require dense ports. An explicit incompatible stride prevents
+contraction, including when the port is a result.
+
+| Source control and call | Serialized contract | Reconstruction |
+| --- | --- | --- |
+| DriftGroupNormSwish → [GroupNormSwish](../../crates/nxrt-ep-drift/src/operators/layer_normalization.rs) | X, optional residual, scale, bias → Y. Retain the GroupNormalization attributes, norm_opset and Swish alpha. Residual modes 0, 1 and 2 mean absent, dense and per-channel. | Check affine convention, residual geometry, homogeneous FP16 or BF16 and output shape. Require Metal subgroups and tensor operations for BF16. |
+| DriftIndexedAttention → [IndexedAttention](../../crates/nxrt-ep-drift/src/operators/attention/indexed.rs) | Q, K pool, V pool, optional mask, optional row bounds, optional lengths, live table → context and optional log normalizer. Carry attention_opset, context Attention attributes and four flags has_mask, has_bounds, has_lengths and repeat_key. | Reconstruct logical time from table columns and page size. Derive physical bindings from current ports and check mask broadcasting, signed bounds and output geometry. A one-column short mask and an explicitly repeated key have distinct semantics. Oversized scores and log normalizers require an eligible streaming kernel. |
+| DriftComputePrefix → [ComputePrefix](../../crates/nxrt-ep-drift/src/drift/graph/prefix.rs) | A physical partition with an ONNX graph attribute named body. Formal inputs and outputs are positional. | Reapply inherited imports when needed, check types, shapes and body admission, and compile the partition. Inner value IDs need not equal outer IDs. The body intentionally retains computation for specialization. |
+
+[Independent rewrites](../../crates/nxrt-ep-drift/src/drift/rewrite.rs)
+use optimizer Selection before atomic installation, retaining each selected
+slot. This covers cast views, compare/select, region formation, half
+convolution, sigmoid products, activated normalization, prefixes and the
+closed stream and transposed-matrix passes. IndexedAttention keeps a
+joint IR transaction because several calls can bypass the same projected
+page or mask. A shared producer can disappear only once and only when
+every reader is accounted for.
+
+Run `cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation`.
+The three controls below check a single disabled skip with unchanged
+ONNX bytes and a single active change. They drop the producing graph and
+decode freshly loaded calls. Each present port is also tested with invalid
+strides.
+
+- `group_swish_only_replaces_private_supported_edges` checks FP16, BF16,
+  FP32 rejection and a malformed residual declaration.
+- `private_reads_keep_the_dynamic_table_across_reload` checks table type,
+  missing roles and reconstructed attention geometry.
+- `only_chain_before_value_sized_slice_is_hoisted` checks two outputs,
+  a missing body and invalid arity.
+
+The [Metal replay job](../../.github/workflows/drift-ep.yml) exercises
+the four indexed tests for live table rebinding, masks, scalar expansion
+and row bounds. It also runs `metal_group_conv_keeps_per_batch_conditioning`
+and `metal_reloaded_prefix_binds_formal_inputs_by_position`. These compare
+decoded execution with numerical expectations. The host controls check
+source selection only. They do not time the original and disabled graphs
+or establish a throughput improvement.
+
 ### Drift fixed operator migration batch
 
 This batch removes the compiler proof enum and body expansion from Drift.

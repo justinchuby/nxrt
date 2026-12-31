@@ -9,8 +9,8 @@ use nxrt_ir::Graph;
 /// A successful graph lookup carries the validated arguments into preparation.
 /// Both callbacks resolve against their current graph, including after rewrites.
 pub(super) enum GraphOp<'a> {
-    Indexed(&'a attention::indexed::Plan),
-    Prefix(&'a Graph),
+    Indexed(Box<attention::indexed::Plan>),
+    Prefix(Box<std::borrow::Cow<'a, Graph>>),
     Standalone,
     PrivateMatMul(fused_matmul::DenseProduct),
     OnnxMatrixProduct,
@@ -29,17 +29,56 @@ pub(super) enum GraphOp<'a> {
 }
 
 impl<'a> GraphOp<'a> {
-    pub(super) fn resolve(
-        graph: &Graph,
+    pub(super) fn resolve<'device>(
+        graph: &'a Graph,
         node: &'a Node,
         opset: u64,
-        supports_whole_graph: impl FnOnce() -> bool,
+        device: impl FnOnce() -> &'device Backend,
     ) -> Option<Self> {
-        if let Some(plan) = attention::indexed::Plan::resolve(graph, node) {
-            return Some(Self::Indexed(plan));
-        }
-        if let Some(body) = drift::graph::prefix::body(graph, node) {
-            return Some(Self::Prefix(body));
+        // A serialized call can originate on another device. Repeat the
+        // same capability checks at claim and construction, before lowering.
+        if node.domain() == drift::DRIFT_DOMAIN {
+            match node.op_type.as_str() {
+                attention::indexed::OP => {
+                    if opset != 1 {
+                        return None;
+                    }
+                    let backend = device();
+                    if !backend.supports_whole_graph() {
+                        return None;
+                    }
+                    let plan = attention::indexed::Plan::decode(
+                        graph,
+                        node,
+                        backend.builder_api.supports_subgroup(),
+                    )?;
+                    return Some(Self::Indexed(Box::new(plan)));
+                }
+                drift::graph::prefix::OP => {
+                    if opset != 1 || !device().supports_whole_graph() {
+                        return None;
+                    }
+                    return Some(Self::Prefix(Box::new(drift::graph::prefix::body(
+                        graph, node,
+                    )?)));
+                }
+                layer_normalization::GROUP_SWISH => {
+                    if opset != 1 {
+                        return None;
+                    }
+                    let spec = layer_normalization::Spec::claim_channel(node, graph, opset)?;
+                    let backend = device();
+                    if backend.name != "metal"
+                        || !backend.builder_api.supports_subgroup()
+                        || (graph.value(node.inputs()[0]?).dtype() == DataType::BFloat16
+                            && !backend.builder_api.supports_tensor_ops())
+                    {
+                        return None;
+                    }
+                    return Some(Self::Normalization(spec));
+                }
+                _ => {}
+            }
         }
         if region::is_region(node) {
             return Some(Self::Region);
@@ -47,7 +86,7 @@ impl<'a> GraphOp<'a> {
         if region::is_cast_view(node) {
             return Some(Self::CastView);
         }
-        if drift::graph::standalone_graph_op(graph, node) && supports_whole_graph() {
+        if drift::graph::standalone_graph_op(graph, node) && device().supports_whole_graph() {
             return Some(Self::Standalone);
         }
         if opset == 1
@@ -134,7 +173,7 @@ impl<'a> GraphOp<'a> {
         match self {
             Self::Indexed(plan) => plan.prepare(Arc::clone(backend)),
             Self::Prefix(body) => {
-                provider.prepare_graph(body, request.execution_resources, request.scope)
+                provider.prepare_graph(&body, request.execution_resources, request.scope)
             }
             Self::Standalone => {
                 drift::graph::prepare_graph_op(backend.primitive_api.clone(), graph, node)

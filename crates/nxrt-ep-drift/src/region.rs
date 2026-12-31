@@ -438,7 +438,7 @@ impl OptimizationPass for FuseCastViews {
                 Some((vec![id, cast.id()], fused))
             })
             .collect();
-        graph.try_replace_node_groups(groups, Some((DOMAIN, 1)))?;
+        crate::drift::rewrite::install(graph, groups)?;
         Ok(())
     }
 }
@@ -496,7 +496,7 @@ impl OptimizationPass for FuseCompareSelect {
                 Some((vec![compare.id(), select.id()], fused))
             })
             .collect();
-        graph.try_replace_node_groups(groups, Some((DOMAIN, 1)))?;
+        crate::drift::rewrite::install(graph, groups)?;
         Ok(())
     }
 }
@@ -569,7 +569,7 @@ impl OptimizationPass for FuseRegions {
                 groups.push((group, replacement));
             }
         }
-        graph.try_replace_node_groups(groups, Some((DOMAIN, 1)))?;
+        crate::drift::rewrite::install(graph, groups)?;
         Ok(())
     }
 }
@@ -2763,7 +2763,7 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for HalfConvFusion {
             .map(|proposal| (proposal.source_nodes, proposal.replacement))
             .collect();
         if !groups.is_empty() {
-            graph.try_replace_node_groups(groups, Some((HALF_CONV_DOMAIN, 1)))?;
+            crate::drift::rewrite::install(graph, groups)?;
         }
         Ok(())
     }

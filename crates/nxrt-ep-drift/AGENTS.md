@@ -62,6 +62,15 @@ Binding-dependent upgrades must recheck the original selection and publish
 the replacement signature. Never serialize a storage view or source arena ID.
 Drop the producing graph before exercising the serialized revision.
 
+Use `drift::rewrite::install` for independent graph replacements. Keep
+shared projection retirement atomic across every affected reader. Preserve
+only logical port roles and operator attributes on indexed attention and
+activated normalization. Derive physical dimensions from the current graph
+and recheck the target device at lookup. Bind a ComputePrefix graph body
+by formal port order. Its values use a separate namespace after loading.
+Run the three source controls and the six registry replay fixtures together.
+Never store the Rust decoder, a shader descriptor or an arena ID on the node.
+
 Register fixed calls in `drift/graph/fixed.rs` and schedule their full ONNX
 signatures with `Schedule::fixed`. Recheck typed admission at dispatch.
 Ablating a serialized call must execute its semantics without running source

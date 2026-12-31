@@ -55,6 +55,18 @@ pub(crate) fn is_drift_op(node: &Node, op: &str) -> bool {
         && !node.has_runtime_artifact()
 }
 
+/// These kernels bind dense buffers. Check the provisional replacement
+/// before deleting any producers and repeat the proof on the decoded graph.
+pub(crate) fn dense_call(graph: &Graph, node: &Node, op: &str) -> bool {
+    node.domain() == DRIFT_DOMAIN
+        && node.op_type == op
+        && graph.effective_opset(node) == Some(1)
+        && graph.opset_import(DRIFT_DOMAIN).is_none_or(|v| v == 1)
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, node)
+}
+
 /// Build a version-1 replacement node in `pkg.nxrt._private.drift`.
 pub(super) fn drift_node(
     id: NodeId,
@@ -78,8 +90,94 @@ pub(super) fn apply_closed_replacements(
         .into_iter()
         .map(|replacement| (replacement.source_nodes, replacement.replacement))
         .collect();
-    graph.try_replace_node_groups(groups, Some((DRIFT_DOMAIN, 1)))?;
+    install(graph, groups)
+}
+
+/// Offer independent private calls in provider priority order. Keep the
+/// original slot chosen by the caller. Selection owns overlap, captures,
+/// missing operands and contraction order for the entire graph revision.
+pub(crate) fn install(
+    graph: &mut Graph,
+    groups: Vec<(Vec<NodeId>, Node)>,
+) -> nxrt_ir::graph_rewrite::Result<()> {
+    nxrt_optimizer::selection::rewrite_batch(graph, DRIFT_DOMAIN, 1, |_, batch| {
+        for (members, node) in groups {
+            if let Some(&slot) = members.last() {
+                batch.offer_at(slot, members, node)?;
+            }
+        }
+        Ok(())
+    })?;
     Ok(())
+}
+
+/// Run the disabled control first on the very same source. Its exported
+/// bytes must be unchanged, including imports and result order.
+#[cfg(test)]
+pub(crate) fn controlled(pass: &dyn nxrt_ir::graph_rewrite::OptimizationPass, g: &mut Graph) {
+    use nxrt_ir::graph_rewrite::PassContext;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        use nxrt_optimizer::ablation::Ablation;
+        let rule = Rules::RULES
+            .iter()
+            .find(|r| r.key().1 == pass.name())
+            .unwrap();
+        let encode =
+            |graph: &Graph| nxrt_loader::encode_model(&nxrt_loader::Model::new(graph)).unwrap();
+        let before = encode(g);
+        for enabled in [false, true] {
+            let policy = if enabled {
+                Ablation::default()
+            } else {
+                Ablation::default().without_exact([rule.clone()])
+            }
+            .with_registry(Rules::RULES)
+            .observed();
+            policy.run(pass, g, &PassContext::new()).unwrap();
+            let stats = policy.snapshot();
+            let counts = &stats[rule];
+            assert_eq!(
+                (counts.changed, counts.skipped),
+                (usize::from(enabled), usize::from(!enabled)),
+                "{}",
+                pass.name()
+            );
+            assert_eq!(encode(g) != before, enabled, "{}", pass.name());
+        }
+    }
+    #[cfg(not(feature = "fusion-ablation"))]
+    pass.run(g, &PassContext::new()).unwrap();
+    g.validate().unwrap();
+}
+
+/// Exercise the actual ONNX boundary with no retained source or provider object.
+#[cfg(test)]
+pub(crate) fn reload(graph: Graph) -> Graph {
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+    drop(graph);
+    let mut loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+    let call = loaded
+        .nodes()
+        .values()
+        .find(|n| n.domain() == DRIFT_DOMAIN)
+        .expect("missing private call")
+        .clone();
+    assert!(dense_call(&loaded, &call, &call.op_type));
+    for port in call.input_values().chain(call.output_values()) {
+        let old = loaded.value(port).layout.clone();
+        let rank = loaded.value(port).shape().len();
+        loaded
+            .value_mut(port)
+            .set_layout(nxrt_ir::TensorLayout::strided(vec![0; rank.max(1)]));
+        assert!(
+            !dense_call(&loaded, &call, &call.op_type),
+            "strided {port:?}"
+        );
+        loaded.value_mut(port).set_layout(old);
+    }
+    loaded
 }
 
 #[cfg(test)]
