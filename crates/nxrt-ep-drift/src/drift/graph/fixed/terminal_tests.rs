@@ -67,6 +67,14 @@ fn append(g: &mut Graph, x: ValueId, op: &str) -> NodeId {
     g.insert_node(Node::new(NodeId(0), op, inputs, vec![out]))
 }
 
+fn chain(g: &mut Graph, y: ValueId) -> ValueId {
+    let index = g.outputs().len();
+    append(g, y, "Softmax");
+    let probabilities = g.remove_output(index);
+    append(g, probabilities, "CumSum");
+    g.remove_output(index)
+}
+
 #[test]
 fn terminal_math_checks_all_ports_and_preserves_unlowered_regions() -> anyhow::Result<()> {
     let mut base = Graph::new();
@@ -126,6 +134,34 @@ fn terminal_math_checks_all_ports_and_preserves_unlowered_regions() -> anyhow::R
         n.set_input(0, None);
         assert!(plan::replay_standard(&g, &n).is_none(), "{op}");
     }
+    let mut branched = base.clone();
+    let prefix = chain(&mut branched, y);
+    for &op in OPS {
+        append(&mut branched, prefix, op);
+    }
+    let encoded = nxrt_loader::encode_model(&nxrt_loader::Model::new(&branched))?;
+    drop(branched);
+    let mut loaded = nxrt_loader::load_model_ir_bytes(&encoded, &Default::default())?;
+    assert!(plan::lowered(&loaded, true)?.is_some());
+    let scan = loaded
+        .nodes()
+        .values()
+        .find(|n| {
+            n.op_type == "CumSum" && n.output_values().any(|v| !loaded.consumers(v).is_empty())
+        })
+        .unwrap();
+    let shared = scan.outputs()[0].unwrap();
+    loaded.add_output(shared);
+    assert!(plan::lowered(&loaded, true)?.is_some());
+    let id = loaded
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "LayerNormalization")
+        .unwrap()
+        .id();
+    loaded.replace_input(id, 1, Some(shared));
+    assert!(plan::lowered(&loaded, true)?.is_none());
+
     let sq = base.create_value(DataType::Float32, static_shape([1, 2, 3, 5]));
     base.insert_node(Node::new(
         NodeId(0),
@@ -142,13 +178,34 @@ fn terminal_math_checks_all_ports_and_preserves_unlowered_regions() -> anyhow::R
 #[test]
 #[ignore = "requires Metal"]
 fn metal_reloaded_snake_with_terminal_math() -> anyhow::Result<()> {
+    for chained in [false, true] {
+        run_terminal_math(chained)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+fn run_terminal_math(chained: bool) -> anyhow::Result<()> {
     use crate::drift::tests::decoder_block::{host_run, snake_graph};
     let mut g = snake_graph(1);
     let y = g.remove_output(0);
+    let y = if chained { chain(&mut g, y) } else { y };
     for &op in OPS {
         append(&mut g, y, op);
     }
     let x: Vec<f32> = (1..=30).map(|i| (i % 7 + 1) as f32 / 4.).collect();
+    let input = x.clone();
+    let mut x = x;
+    if chained {
+        for row in x.chunks_mut(5) {
+            let z = row.iter().map(|v| v.exp()).sum::<f32>();
+            let mut cumulative = 0.;
+            for value in row {
+                cumulative += value.exp() / z;
+                *value = cumulative;
+            }
+        }
+    }
     let reference = |op: &str| -> Vec<f32> {
         if op == "GlobalAveragePool" {
             return x.chunks(15).map(|r| r.iter().sum::<f32>() / 15.).collect();
@@ -196,7 +253,7 @@ fn metal_reloaded_snake_with_terminal_math() -> anyhow::Result<()> {
     };
     let expected: Vec<_> = OPS.iter().map(|op| reference(op)).collect();
     check_replay(g, crate::fusion::Rules::DriftSnake, "Snake", |exe| {
-        let mut data = vec![x.clone(), vec![0.; 5], vec![1.; 5]];
+        let mut data = vec![input.clone(), vec![0.; 5], vec![1.; 5]];
         data.extend(expected.iter().map(|v| vec![f32::NAN; v.len()]));
         let outputs = (3..data.len()).collect::<Vec<_>>();
         host_run(exe, &mut data, &[0, 1, 2], &outputs)?;

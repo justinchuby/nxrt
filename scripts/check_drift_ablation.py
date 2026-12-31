@@ -136,10 +136,10 @@ def immutable_calls():
         yield c
 
 
-def terminal_math():
+def terminal_math(chained=False):
     # A serialized private input has no source rewrite to disable.
     # Keep each standard result public so none can be removed as dead.
-    c = Case("Snake", "terminal")
+    c = Case("Snake", "chain" if chained else "terminal")
     shape = [1, 2, 3, 5]
     x = c.feed("x", shape, T.FLOAT, np.arange(1, 31, dtype="<f4") % 7 / 4 + 0.25)
     zero = c.feed("phase", [1, 1, 1, 5], T.FLOAT, np.zeros(5))
@@ -148,6 +148,9 @@ def terminal_math():
     scale = c.feed("scale", [5], T.FLOAT, np.full(5, 1.5))
     bias = c.feed("bias", [5], T.FLOAT, np.full(5, 0.25))
     axes, axis = c.constant([-1]), c.constant(-1)
+    if chained:
+        probabilities = c.emit("Softmax", [y], "probabilities", shape, T.FLOAT)
+        y = c.emit("CumSum", [probabilities, axis], "prefix", shape, T.FLOAT)
     for op in ("ReduceSum", "ReduceProd", "ReduceMean", "ReduceMin", "ReduceMax",
                "ReduceSumSquare", "ReduceL2", "GlobalAveragePool", "CumSum", "CumProd",
                "Softmax", "LayerNormalization", "RMSNormalization"):
@@ -566,7 +569,7 @@ def check(args, case, path, route):
 
 def run_suite(args, root):
     if args.terminal_math:
-        cases = [terminal_math()]
+        cases = [terminal_math(), terminal_math(chained=True)]
     elif args.immutable_calls:
         cases = list(immutable_calls())
     else:

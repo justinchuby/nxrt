@@ -839,9 +839,12 @@ The earlier standalone path declined the private reduction, so there
 is no equivalent before/after latency comparison.
 
 [Terminal math](../../crates/nxrt-ep-drift/src/drift/graph/plan/terminal_math.rs)
-accepts graph results with no readers when the primary operand comes
-directly from a private call or graph boundary. A standard producer still
-goes through discovery so a square feeding ReduceSum can fuse. Replay and
+admits chains of reductions, scans, Softmax and normalization rooted at
+private results or graph boundaries. An intermediate may also be public.
+Every reader must use it as the primary data operand only. Each node
+checks adjacent edges without walking the whole chain, and direct planning
+requires all nodes to qualify. An ordinary product feeding ReduceSum
+still goes through discovery so the square and reduction can fuse. Replay and
 emission use the same reduction axis planner, channel Softmax predicate,
 LayerNormalization parameters and RMS decoder. Axes are immutable INT64
 vectors for reductions and scalars for scans. Only unobservable literals
@@ -852,7 +855,7 @@ cover ReduceSum, ReduceProd, ReduceMean, ReduceMin, ReduceMax,
 ReduceSumSquare, ReduceL2, GlobalAveragePool, CumSum, CumProd, Softmax,
 LayerNormalization and RMSNormalization. The Metal test compares all
 13 public FP32 results with an independent reference after source
-destruction. It requires zero discovery invocations on reload and
+destruction, both directly and after a shared Softmax and CumSum prefix. It requires zero discovery invocations on reload and
 distinct partitions with the Snake kernel enabled and disabled.
 The additional FP16 and BF16 normalization and INT64 extrema and CumSum
 port checks are host admission evidence only.
@@ -872,6 +875,13 @@ standard operators. All 13 results were byte-identical on reload.
 Maximum absolute error between the two kernels was zero. Warm medians
 were 4.096 ms enabled and 4.137 ms disabled on this synthetic graph.
 There is no old-version timing for the declined graph.
+
+The later chain extension ran both fixtures on Apple Silicon using the
+same command. With 151 runs per arm, direct fan-out took 3.631 / 3.644 ms
+and the shared Softmax and CumSum prefix took 4.187 / 4.162 ms (Snake
+enabled / disabled). Both retained all 13 outputs on reload with zero
+maximum absolute error between arms. The different graphs do different
+work. These timings measure the Snake toggle, not a chain replay speedup.
 
 Repeat the 51 shared fixtures with the saved 0246b3321 release as A.
 All 1,224 trials matched plans, target counters and within-build errors.
@@ -2187,7 +2197,8 @@ backend and run the ignored Drift suite through the machine queue.
 ```sh
 tq run cargo test --lib -p nxrt-ep-drift --features fusion-ablation -- \
   --ignored --test-threads=1 --skip causal_conv::state::tests::probe:: \
-  --skip whole_graph_original_gguf_q8_projection --skip source_ablation_matrix
+  --skip whole_graph_original_gguf_q8_projection --skip source_ablation_matrix \
+  --skip immutable_call_matrix
 ```
 
 The first three rows exercise serialization, source destruction, reload,
@@ -2343,6 +2354,19 @@ bytes. The enabled rule must produce one typed winner, which the direct
 planner must accept after serialization and reload. For Q8ProjectionPair
 with visible raw K, the rewritten graph must also retain one Add to
 publish biased K. This host check excludes execution.
+
+Generate the source and immutable fixtures separately. The source test
+requires an exact inventory and rejects extra files.
+
+```sh
+models="$(mktemp -d)"
+python3 scripts/check_drift_ablation.py --fixtures "$models/source"
+python3 scripts/check_drift_ablation.py --immutable-calls --fixtures "$models/immutable"
+NXRT_DRIFT_TEST_MODELS="$models/source" cargo test --locked -p nxrt-ep-drift \
+    --lib --features fusion-ablation source_ablation_matrix -- --ignored
+NXRT_DRIFT_TEST_MODELS="$models/immutable" cargo test --locked -p nxrt-ep-drift \
+    --lib --features fusion-ablation immutable_call_matrix -- --ignored
+```
 
 On an Apple Silicon Mac with the trusted Metal backend path in
 `NXRT_ML_DRIFT_BACKEND_LIBRARY` and Python with numpy and onnx installed, run the matrix as follows.
