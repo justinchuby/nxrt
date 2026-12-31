@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from ablation_outputs import paired_timings
+
 import numpy as np
 from onnx import TensorProto as T, helper as h, save
 
@@ -521,6 +523,8 @@ def measure(args, case, path, route):
         cmd.extend(["--runs", str(args.runs), "--warmup", "5"])
     else:
         cmd.append("--verify-only")
+    if getattr(args, "baseline_bench", None):
+        cmd.append("--output-digest")
     for name, values in case.data.items():
         data = path.parent / name
         values.tofile(data)
@@ -574,11 +578,12 @@ def measure(args, case, path, route):
     result = {"model": case.name, "route": route, "rule": key,
               **({"reloaded_outputs": reloads[0]["outputs"]} if reloads else {}),
               **{k: control[k] for k in ("max_abs", "default_ms", "disabled_ms",
-                                         "default_startup", "disabled_startup") if k in control}}
+                                         "default_startup", "disabled_startup",
+                                         "default_output_sha256", "disabled_output_sha256") if k in control}}
     if args.runs and not all(math.isfinite(result[k]) and result[k] > 0
                              for k in ("default_ms", "disabled_ms")):
         raise RuntimeError(f"invalid measured durations: {result}")
-    return result, ([r["plan"] for r in rows], counts)
+    return result, ([r["plan"] for r in rows], counts, active["profile"])
 
 
 def check(args, case, path, route):
@@ -595,16 +600,11 @@ def check(args, case, path, route):
         reference, evidence = trials[0]
         for index, (row, trace) in enumerate(trials[1:], 1):
             if trace != evidence or row["max_abs"] != reference["max_abs"]:
-                raise RuntimeError(f"trial {index} ({sequence[index]}) changed the plan, "
+                raise RuntimeError(f"trial {index} ({sequence[index]}) changed the build profile, plan, "
                                    "rule counts or maximum absolute error")
         result = {k: v for k, v in reference.items() if k in
                   ("model", "route", "rule", "max_abs", "reloaded_outputs")}
-        result["order"] = sequence
-        for key in ("default_ms", "disabled_ms"):
-            samples = [row[key] for row, _ in trials]
-            a, b = (statistics.median(x for x, label in zip(samples, sequence) if arm == label)
-                    for arm in "AB")
-            result[key] = {"samples": samples, "baseline": a, "candidate": b, "ratio": b / a}
+        result.update(paired_timings((row for row, _ in trials), sequence, len(case.outputs)))
     print(json.dumps(result), flush=True)
 
 

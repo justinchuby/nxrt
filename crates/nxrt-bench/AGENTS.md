@@ -63,3 +63,8 @@ For a GGUF FP32 reference, explicitly request both FP32 packed activation
 arithmetic and FP32 KV storage. Record the requested policy separately
 from the compiled projection attributes. A plugin may leave packed CPU
 projections outside its partitions.
+
+For paired build comparisons, qualify enabled and disabled outputs
+independently across every trial. Compare ordered dtype, shape and byte
+digests outside the timed region. Equal within-build errors alone can
+hide a change shared by both arms. Withhold ratios if evidence is missing.

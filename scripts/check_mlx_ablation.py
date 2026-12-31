@@ -2,12 +2,13 @@
 import argparse
 import json
 import math
-import statistics
 import os
 import subprocess
 import tempfile
 import sys
 from pathlib import Path
+
+from ablation_outputs import paired_timings
 
 import numpy as np
 import onnx
@@ -166,6 +167,8 @@ def measure(args, kind, rule, kernel, library, label, path, feeds):
     cmd = [args.bench, "ablate", "--ep", "mlx", "--library", library,
            "--model", path, "--fusion", key, "--exact", "--atol", "0", "--rtol", "0", *feeds]
     cmd += ["--warmup", "5", "--runs", str(args.runs)] if args.runs else ["--verify-only"]
+    if args.baseline_library:
+        cmd.append("--output-digest")
     env = os.environ.copy()
     # Opaque regions prove capture but cannot attest to individual kernel dispatches.
     env["ONNXRUNTIME_EP_MLX_NO_COMPILE"] = "0" if kind == "regional" else "1"
@@ -208,6 +211,9 @@ def measure(args, kind, rule, kernel, library, label, path, feeds):
             if not math.isfinite(value) or value <= 0:
                 raise RuntimeError(f"{label}: invalid {metric} {value}")
             row[metric] = value
+        if args.baseline_library:
+            for arm in ("default", "disabled"):
+                row[f"{arm}_output_sha256"] = off.get(f"{arm}_output_sha256")
     return row, evidence
 
 
@@ -228,13 +234,10 @@ def check(args, root, kind, rule, kernel, source=None):
         if any(trace != reference for _, trace in trials[1:]):
             raise RuntimeError(f"{result['case']}: plugin changed plans or rule counts")
         # No timing for empty dispatch or a refused control.
+        if any(("default_ms" in row) != ("default_ms" in result) for row, _ in trials):
+            raise RuntimeError(f"{label}: inconsistent timing eligibility")
         if "default_ms" in result:
-            result = dict(result, order=order)
-            for metric in ("default_ms", "disabled_ms"):
-                samples = [row[metric] for row, _ in trials]
-                a = statistics.median((samples[0], samples[3]))
-                b = statistics.median(samples[1:3])
-                result[metric] = {"samples": samples, "baseline": a, "candidate": b, "ratio": b / a}
+            result.update(paired_timings((row for row, _ in trials), order))
     print(json.dumps(result), flush=True)
 
 

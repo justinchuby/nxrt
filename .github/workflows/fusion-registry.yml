@@ -6,6 +6,8 @@ on:
       - 'crates/*/Cargo.toml'
       - 'crates/nxrt-session/tests/**'
       - 'scripts/check_fusion_registry.py'
+      - 'scripts/ablation_outputs.py'
+      - 'scripts/test_ablation_outputs.py'
       - 'scripts/check_cpu_ablation.py'
       - 'scripts/check_dense_checkpoint.py'
       - 'scripts/compare_checkpoint_logits.py'
@@ -45,6 +47,7 @@ jobs:
       - name: Audit pass names and compiler selectors
         run: |
           python3 scripts/check_fusion_registry.py
+          python3 scripts/test_ablation_outputs.py
           python3 -m venv "$RUNNER_TEMP/fusion-audit"
           "$RUNNER_TEMP/fusion-audit/bin/python" -m pip install tree-sitter==0.25.2 tree-sitter-rust==0.24.0 numpy onnx
           "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_fusion_patterns.py
