@@ -38,7 +38,10 @@ struct Weight {
     config_location: Option<String>,
 }
 
-fn decode<T: serde::de::DeserializeOwned>(p: &Parameters, field: &str) -> Result<T, MetadataError> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(
+    p: &Parameters,
+    field: &str,
+) -> Result<T, MetadataError> {
     T::deserialize(MapDeserializer::<_, serde_json::Error>::new(
         p.iter().map(|(k, v)| (k.as_str(), v)),
     ))
@@ -74,6 +77,22 @@ pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
             Some("pkg.nxrt.speech.encoder_decoder@1") => {
                 if let Some(alignment) = decode::<Speech>(p, &field)?.alignment {
                     add(alignment.tokenizer, format!("{field}.alignment.tokenizer"))?;
+                }
+            }
+            Some(endpoints::TOOLS) => add(
+                endpoints::tools(doc, view, p, &field)?,
+                format!("{field}.tokenizer"),
+            )?,
+            Some(endpoints::DECISION) => {
+                for (i, file) in endpoints::decision(doc, view, p, &field)?
+                    .artifacts
+                    .into_iter()
+                    .enumerate()
+                {
+                    add(
+                        file.location,
+                        format!("{field}.tokenizer.artifacts[{i}].location"),
+                    )?;
                 }
             }
             _ => {}
