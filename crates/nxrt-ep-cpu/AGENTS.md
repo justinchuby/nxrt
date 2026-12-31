@@ -86,3 +86,7 @@ FP32 projection, permit split-byte SDOT only after exact reconstruction of
 every activation. Otherwise retain the original input for the FP32 kernel.
 Test small lanes next to large outliers in both single-row and tiled paths.
 Keep explicit Q8 activation policies separate.
+
+## [Prepared execution](../../docs/architecture/FUSION.md#execution-roadmap-after-lowering)
+
+For prepared dispatch comparisons hold the production kernel, precision, worker count and allocation policy fixed. Verify the winning rule and output bytes before timing. Measure worker coordination separately and exercise changed views and workspace grants.

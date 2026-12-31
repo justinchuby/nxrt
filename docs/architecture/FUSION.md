@@ -469,6 +469,34 @@ regional.rs verifies capture of the Add and Relu range on a real GPU.
 - P5. Exercise malformed declarations, graph mutation, round trips, execution
   parity, isolated ablation and paired release performance before landing.
 
+### Execution roadmap after lowering
+
+Track [#6928](https://github.com/justinchuby/nxrt/issues/6928) alongside
+P0–P5. Start with CPU MatMul → Add → Relu in
+[`fused_gemm_parity`](../../crates/nxrt-session/tests/fused_gemm_parity.rs).
+Follow the actual winning call through dispatch, workspace and completion.
+Record each result against a revision. An open item stays open until its
+evidence is linked. Each phase can land independently.
+
+| Phase | Production change or decision | Required evidence |
+| --- | --- | --- |
+| P6 | Select implementation and storage together. Compare packing, layout conversion, launches, copies, synchronization, scratch and reuse at the original boundary. Keep deterministic EP ordering and explicit restrictions. | Show which kernel ran. Vary rows, strides, layout, workspace and competing offers. Exercise an escaping intermediate. Check capacity, alignment, aliases, write authority and completed readers before overwriting. Only a capability decline allows another candidate. |
+| P7 | Identify invariant work still repeated by warmed NodePlan dispatch. Reuse the smallest stable decision in the existing executor. Keep current buffers, output requests, positions and dependencies in the invocation. | Compare warmed execution with direct calls to the same production kernels and any proposed prepared path. Hold precision, allocation policy and workers fixed. Separate worker coordination. Test changed addresses, stale revisions with reused IDs, guard misses before effects and bounded variants. |
+| P8 | Check portability and decide whether to generalize. Preserve dynamic steps at routing or shape boundaries. Keep placement in Session and publication in Engine. | Cover dynamic rows, independent owners, state cancellation, an image workload and an available accelerator. Check disabled and no-op controls, placement fallback and completion on failure. Distinguish source binding, private reload and target-specific artifact invalidation. Mark unavailable devices unverified. |
+
+For each experiment record commands, revision, features, hardware, parity,
+cold preparation, first invocation, interleaved warm distributions, application
+latency or throughput, peak and retained storage, misses and variants. Separate
+diagnostic runs from release timing. Divide extra preparation time by positive
+per-call savings to estimate break-even for short and resident uses. Remove
+losing paths. A measured decision to keep current dispatch is valid.
+
+Direct binding preserves the source and its exact revision. It cannot replace
+the independent reload test for a semantic Drift contraction. Verify coverage
+exactly once, including effects, and restore a legal cover before submission on
+a guard miss. After submission keep owners until completion, even on failure
+or cancellation. Never replay a state change as part of a retry.
+
 ### Implementing a contraction
 
 Use [typed views](../../crates/nxrt-ir/src/operator.rs) for fixed signatures

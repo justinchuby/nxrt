@@ -60,3 +60,7 @@ on decline. Never require diagnostics for placement or execution.
 Apply source-domain lowering before placement in the root graph and each
 control-flow body. Preserve the parent's opset constraints and lexical captures.
 Leave recognition and kernel recovery to the provider.
+
+## [Prepared execution](../../docs/architecture/FUSION.md#execution-roadmap-after-lowering)
+
+Price competing regions on original boundaries including conversions, transfers, synchronization and live storage. Revalidate changed offers. Keep placement and fallback outside a prepared region. Test independent invocations and cancellation with pending work.
