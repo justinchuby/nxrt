@@ -3892,6 +3892,60 @@ MLX also declines additional private attributes. Its strict session test
 runs the plain call first and checks the provider decline after adding
 the rounding flag.
 
+#### Grouped expert projection scheduling (#6928 P6)
+
+The CPU [grouped linear helper](../../crates/nxrt-ep-cpu/src/kernels/moe.rs)
+receives an existing destination. Its [transposed-weight GEMM](../../crates/nxrt-ep-cpu/src/kernels/matmul.rs)
+writes short products directly into that storage and avoids scheduling
+workers. The serial bound counts
+M × N × max(K, 1), including a store for each empty dot product. Keep
+four-row x86 bands on the original path because the tiled reduction can
+differ from the remainder dot. Larger projections keep their existing
+parallel paths. An experiment writing single-row strips directly into
+disjoint output slices did not show a consistent benefit and was removed.
+
+Build `cargo test -p nxrt-ep-cpu --release --lib --no-run` and set
+`EXE` to its reported test executable. Use the same build profile on both
+sides. The resident-pool diagnostic times original strips, direct block
+and live dispatch in alternating order. The two-worker six-row case
+normally distributes rows, so compare dispatch across builds there.
+Use the routed sweep as a separate correctness and cost check. Its time
+includes fixtures and assertions.
+
+```sh
+tq run "$EXE" bench_expert_projection_dispatch --ignored --nocapture --test-threads=1
+tq run env RAYON_NUM_THREADS=8 "$EXE" prefetch_matches_serial_across_routing_and_budget_sweep --test-threads=1
+```
+
+On Apple M5 Ultra (Virtual), compare c787e55f3 plus only the diagnostic
+against the threshold change. Keep OMP and Accelerate at one thread.
+Two and eight worker pools were explicit. Interleaving eight processes
+in ABBABAAB order gave the following medians of per-process dispatch
+medians in microseconds. The diagnostic checked every arm against the
+same output, including exact equality on AArch64.
+
+| M × K × N | 2 workers before → after | 8 workers before → after |
+| --- | --- | --- |
+| 1 × 32 × 64 | 0.379 → 0.170 | 73.06 → 0.161 |
+| 2 × 64 × 32 | 0.464 → 0.316 | 120.69 → 0.384 |
+| 6 × 32 × 64 | 0.994 → 0.566 | 133.08 → 0.533 |
+| 1 × 128 × 128 | 3.66 → 1.77 | 187.87 → 1.71 |
+| 1 × 256 × 128 | 7.63 → 4.47 | 241.99 → 4.32 |
+| 1 × 256 × 256 | 12.45 → 8.07 | 298.47 → 8.13 |
+| 1 × 512 × 512 | 39.59 → 39.19 | 363.15 → 320.11 |
+| 1 × 1024 × 1024 | 103.08 → 102.53 | 475.70 → 493.89 |
+| 1 × 2048 × 1536 | 298.02 → 297.46 | 540.16 → 578.17 |
+
+The last three shapes retain the previous schedule. The last eight-worker
+case ranged from 510–600 µs before and 507–594 µs after. An earlier
+ABBA run interleaved with the routed sweep had a candidate outlier at
+18.53 ms with its forced strip control at 20.35 ms. Large-shape timing
+remains noisy. In that ABBA run the eight-worker routed sweep took
+20.07, 0.90, 0.98 and 18.04 seconds, preserving serial versus prefetched
+output and cache statistics. The new branch adds no preparation, packing
+or retained allocation. These are virtual host fixture results. Bare
+metal, x86 and application throughput still require separate verification.
+
 #### Projection worker sensitivity
 
 Use the projection protocol above and the
