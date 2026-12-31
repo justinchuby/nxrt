@@ -543,4 +543,124 @@ func checkClassifier(_ native: URL) async throws {
 }
 try await checkClassifier(file.deletingLastPathComponent())
 print("NXRT classification passed")
+
+#if targetEnvironment(simulator)
+private enum SpeechFailure: Error { case mismatch(String) }
+
+private struct Packets: AsyncSequence, AsyncIteratorProtocol, Sendable {
+  let pcm: [Float]
+  let widths: [Int]
+  var offset = 0
+  var packet = 0
+
+  func makeAsyncIterator() -> Self { self }
+
+  mutating func next() async -> [Float]? {
+    guard offset < pcm.count else { return nil }
+    let end = Swift.min(offset + widths[packet % widths.count], pcm.count)
+    defer { offset = end; packet += 1 }
+    return Array(pcm[offset..<end])
+  }
+}
+
+private struct Reference: Decodable {
+  struct Unit: Decodable {
+    let text: String
+    let start, end: UInt64
+  }
+  let text, stop: String
+  let origin, end: UInt64
+  let rate: UInt32
+  let units: [Unit]
+}
+
+private func oneCaption(_ speech: SpeechModel, pcm: [Float], widths: [Int]? = nil,
+                        options: SpeechModel.Options) async throws -> CaptionWindow {
+  try await speech.withCaptions(Packets(pcm: pcm, widths: widths ?? [pcm.count]), options: options) { captions in
+    var it = captions.makeAsyncIterator()
+    guard let result = try await it.next(), try await it.next() == nil else {
+      throw SpeechFailure.mismatch("Expected one complete speech window")
+    }
+    return result
+  }
+}
+
+private func checkSpeech(_ root: URL) async throws {
+  let data = try Data(contentsOf: root.appendingPathComponent("expected.json"))
+  let fixture = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+  let model = try await Model.inspect(root.appendingPathComponent("speech.nxrtpackage"))
+  do {
+    guard let capability = model.speech,
+          let reference = fixture?["descriptor"] as? NSDictionary,
+          let contract = reference["contract"] as? String,
+          let descriptors = try JSONSerialization.jsonObject(with: model.descriptorData) as? [NSDictionary],
+          descriptors.filter({ $0["contract"] as? String == contract }) == [reference] else {
+      throw SpeechFailure.mismatch("Speech descriptor differs from Rust")
+    }
+    let speech = try await model.prepareSpeech()
+    for language in ["en", "zh", "ja"] {
+      guard let record = fixture?[language] else { throw SpeechFailure.mismatch("Missing reference for \(language)") }
+      let expected = try JSONDecoder().decode(Reference.self, from: JSONSerialization.data(withJSONObject: record))
+      let bytes = try Data(contentsOf: root.appendingPathComponent(language + ".pcm"))
+      let pcm = bytes.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+      var options = SpeechModel.Options(sampleRate: expected.rate, maxWindowSamples: capability.windowSamples)
+      options.origin = expected.origin
+      options.timing = true
+      options.queueItems = 1
+      options.inputBytes = bytes.count
+      if language == "en" {
+        var invalidRate = options
+        invalidRate.sampleRate = 1
+        var tooSmall = options
+        tooSmall.inputBytes = 4
+        for bad in [invalidRate, tooSmall] {
+          do {
+            _ = try await oneCaption(speech, pcm: [0, 0], options: bad)
+            throw SpeechFailure.mismatch("Invalid speech request accepted")
+          } catch let error as NXRTError {
+            precondition(!error.message.isEmpty)
+          }
+        }
+        let second = try await Model.inspect(root.appendingPathComponent("speech.nxrtpackage"))
+        let peer = try await second.prepareSpeech()
+        var other = options
+        other.origin = 0
+        async let peerResult = oneCaption(peer, pcm: pcm, options: other)
+        let primary = try await oneCaption(speech, pcm: pcm, options: options)
+        let independent = try await peerResult
+        await second.close()
+        await second.close()
+        precondition(primary.transcript == independent.transcript && independent.coverage.lowerBound == 0)
+        precondition(primary.coverage.lowerBound == options.origin)
+        guard let a = primary.units?.first, let b = independent.units?.first,
+              a.samples.lowerBound == b.samples.lowerBound + options.origin else {
+          throw SpeechFailure.mismatch("Independent caption clocks disagree")
+        }
+      }
+      for widths in [[16], [272], [1600], [7, 131, 10, 1001, 911, 993], [pcm.count]] {
+        let window = try await oneCaption(speech, pcm: pcm, widths: widths, options: options)
+        guard window.transcript.utf8.elementsEqual(expected.text.utf8),
+              window.stop == .end, expected.stop == "end", window.sampleRate == expected.rate,
+              window.context == expected.origin..<expected.end, window.coverage == window.context,
+              let units = window.units, units.count == expected.units.count else {
+          throw SpeechFailure.mismatch("Caption mismatch for \(language) with packets \(widths)")
+        }
+        for (unit, ref) in zip(units, expected.units) {
+          guard unit.text.utf8.elementsEqual(ref.text.utf8), unit.samples == ref.start..<ref.end else {
+            throw SpeechFailure.mismatch("Alignment mismatch for \(language) at \(ref.start) with packets \(widths)")
+          }
+        }
+      }
+    }
+  } catch {
+    await model.close()
+    throw error
+  }
+  await model.close()
+}
+if let path = ProcessInfo.processInfo.environment["NXRT_SPEECH_FIXTURES"] {
+  try await checkSpeech(URL(fileURLWithPath: path))
+  print("NXRT speech passed")
+}
+#endif
 #endif

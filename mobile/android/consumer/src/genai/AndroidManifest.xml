@@ -1,0 +1,4 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <instrumentation android:name=".Check" android:targetPackage="ai.nxrt.consumer" />
+    <instrumentation android:name=".SpeechCheck" android:targetPackage="ai.nxrt.consumer" />
+</manifest>

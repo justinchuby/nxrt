@@ -244,6 +244,55 @@ package directly in the app cache as `speech.nxrtpackage` and run
 The Android test passed with an 8 GiB emulator. The default host admission
 limit on a 3 GiB emulator rejected the encoder activation allocation.
 
+### Compare distributed speech consumers to Rust
+
+Use the same local paired package and three WAV files as the opt-in
+`cohere_asr_v2_speech_run` importer test. Set `NXRT_SPEECH` to the absolute
+package path and `NXRT_SAMPLE` to the directory containing `en.wav`, `zh.wav`
+and `ja.wav`. The log includes the complete transcript and alignments.
+Use only test recordings intended for local logging.
+
+```bash
+set -o pipefail
+work=$(mktemp -d)
+bazelisk test -c opt //:onnx-transformers-importer-test-llama_native \
+    --test_env=NXRT_SPEECH --test_env=NXRT_SAMPLE --test_env=NXRT_SPEECH_TRACE=1 \
+    --test_arg=--ignored --test_arg=cohere_asr_v2_speech_run --test_arg=--nocapture \
+    --test_output=all --test_timeout=600 2>&1 | tee "$work/trace.log"
+python3 mobile/stage_speech.py "$work/trace.log" "$NXRT_SAMPLE" "$NXRT_SPEECH" "$work/speech"
+```
+
+With the local SwiftPM distribution staged by `mobile/apple/stage-swift.sh --genai`,
+run the standalone consumer on the iOS simulator.
+
+```bash
+NXRT_SWIFT_DISTRIBUTION="$PWD/mobile/apple/Artifacts/release-genai" \
+NXRT_SPEECH_FIXTURES="$work/speech" mobile/apple/check-ios.sh --simulator
+```
+
+For Android, stage Maven artifacts and run `mobile/android/check-maven.sh`
+once with `ANDROID_SERIAL` set to the emulator. Use an emulator with an
+empty fixture directory. The shell must allow the app to traverse the newly
+created directory. Keep the large model outside the measured APK.
+
+```bash
+(
+    set -eu
+    [[ "$ANDROID_SERIAL" == emulator-* ]]
+    test "$(adb -s "$ANDROID_SERIAL" shell getprop ro.kernel.qemu)" = 1
+    files=/sdcard/Android/data/ai.nxrt.consumer/files
+    adb -s "$ANDROID_SERIAL" shell "mkdir -p $files && mkdir $files/speech && chmod 755 $files/speech"
+    adb -s "$ANDROID_SERIAL" push "$work/speech/"{expected.json,en.pcm,zh.pcm,ja.pcm,speech.nxrtpackage} "$files/speech/"
+    NXRT_CHECK_SPEECH=1 mobile/android/check-maven.sh
+)
+```
+
+Both consumers check the complete speech descriptor and compare the UTF-8
+transcript, stop reason, coverage and every aligned unit against Rust at
+1, 17 and 100 ms, irregular packet sizes and a single buffer. They also
+exercise rejection, reuse and two independent source clocks. The streaming
+tests use capacity one in both directions.
+
 ### Segment audio for a clip recognizer
 
 For a recognizer that re-encodes a growing clip, both apps use `Utterances`

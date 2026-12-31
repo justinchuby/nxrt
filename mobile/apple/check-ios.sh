@@ -111,8 +111,15 @@ for platform in iphoneos iphonesimulator; do
             exit 1
         fi
         if [[ "$platform" == iphonesimulator && -n "$simulator" ]]; then
+            if [[ "$variant" == genai && -n "${NXRT_SPEECH_FIXTURES:-}" ]]; then
+                export SIMCTL_CHILD_NXRT_SPEECH_FIXTURES="$NXRT_SPEECH_FIXTURES"
+            fi
             xcrun simctl spawn "$simulator" "$binary" "$version" \
                 "$distribution/native/relu.onnx.textproto" "$distribution/catalog/mnist.json" | tee "$dir/result"
+            if [[ "$variant" == genai && -n "${NXRT_SPEECH_FIXTURES:-}" ]]; then
+                grep -qx 'NXRT speech passed' "$dir/result"
+                unset SIMCTL_CHILD_NXRT_SPEECH_FIXTURES
+            fi
             python3 mobile/check-startup.py "$platform/$variant" < "$dir/result"
             if [[ "$variant" == core ]]; then
                 xcrun simctl spawn "$simulator" "$binary" --replay "$replay" "$model" "$window" "$work/replay-case.json" | tee "$dir/replay"
