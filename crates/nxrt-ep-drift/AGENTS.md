@@ -206,3 +206,9 @@ Validate terminal math chains one edge at a time. Only a data input
 may consume an intermediate. Keep both the direct fan-out and shared
 prefix in the Metal and ablation matrices. Retain a negative test for
 arithmetic producers that could still fuse with a reduction.
+
+When adding a post-binding fixture, declare each expected source control
+and count in graph/replay/controls.rs. Keep required decoders invariant.
+Use the provider registry for source passes and compare committed plans.
+Include the exact fixture in the Metal CI replay list. Document which
+ports have active versus disabled numerical evidence.
