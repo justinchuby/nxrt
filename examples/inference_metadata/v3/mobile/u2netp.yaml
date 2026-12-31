@@ -1,0 +1,30 @@
+# Source: mobile/catalog/workflows/u2netp/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  normalize: {graph: input.onnx.textproto}
+  u2netp: {graph: model.onnx}
+programs:
+  main:
+    inputs:
+      canvas: {dtype: uint8, shape: [1, 320, 320, 3]}
+    outputs:
+      mask: {dtype: float32, shape: [1, 1, 320, 320]}
+    body:
+    - invoke:
+        component: normalize
+        inputs: {rgb: canvas}
+        outputs: {input: image}
+    - invoke:
+        component: u2netp
+        inputs: {input.1: image}
+        outputs: {'1959': r.mask}
+    - {emit: {output: mask, value: r.mask}}
+interfaces:
+  foreground:
+    program: main
+    contract: pkg.nxrt.foreground@1
+    parameters:
+      rgb: canvas
+      mask: mask
+      canvas: {mode: letterbox, pad_rgb: [0, 0, 0]}

@@ -1,0 +1,30 @@
+# Source: examples/inference_metadata/catalogue/14-weathernext-rollout.yaml
+schema_version: v3
+default: main
+components:
+  model: {graph: weathernext/forecast_step.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.forcing: {dtype: float32, shape: [batch, forcing_variables, latitude, longitude]}
+      request.atmosphere: {dtype: float32, shape: [batch, variables, levels, latitude, longitude]}
+      request.max_iterations: {dtype: int64, shape: [1], default: 10}
+    outputs:
+      forecast: {dtype: float32, shape: [batch, variables, levels, latitude, longitude]}
+      next_atmosphere: {dtype: float32, shape: [batch, variables, levels, latitude, longitude]}
+    constants:
+      package.continue: {dtype: bool, shape: [1], fill: true}
+    body:
+    - loop:
+        limit: request.max_iterations
+        while: package.continue
+        carry:
+          atmosphere: {initial: request.atmosphere, next: body.atmosphere}
+          forecast: {initial: request.atmosphere, next: body.forecast}
+        body:
+        - invoke:
+            component: model
+            inputs: {atmosphere: atmosphere, forcing: request.forcing}
+            outputs: {next_atmosphere: body.atmosphere, forecast: body.forecast}
+    - {emit: {output: forecast, value: forecast}}
+    - {emit: {output: next_atmosphere, value: atmosphere}}

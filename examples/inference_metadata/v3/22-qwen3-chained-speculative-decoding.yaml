@@ -1,0 +1,65 @@
+# Source: examples/inference_metadata/catalogue/22-qwen3-chained-speculative-decoding.yaml
+schema_version: v3
+default: main
+components:
+  proposer: {graph: proposer/model.onnx.textproto}
+  verifier: {graph: verifier/model.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.input_ids: {dtype: int64, shape: [batch, sequence]}
+      request.target_cache: {dtype: float16, shape: [batch, kv_heads, sequence, head_dim]}
+      request.draft_cache: {dtype: float16, shape: [batch, kv_heads, sequence, head_dim]}
+      request.recycled_hidden: {dtype: float16, shape: [batch, sequence, hidden]}
+    outputs:
+      logits: {dtype: float16, shape: [batch, proposal, target_vocab]}
+      next_target_cache: {dtype: float16, shape: [batch, kv_heads, sequence, head_dim]}
+      next_draft_cache: {dtype: float16, shape: [batch, kv_heads, sequence, head_dim]}
+      next_recycled_hidden: {dtype: float16, shape: [batch, sequence, hidden]}
+    body:
+    - invoke:
+        component: proposer
+        inputs:
+          inputs_embeds: request.recycled_hidden
+          fused_hidden: request.recycled_hidden
+          recycled_hidden: request.recycled_hidden
+          past_key_values: request.draft_cache
+        outputs:
+          draft_logits: draft.logits
+          next_hidden: draft.next_hidden
+          present_key_values: draft.present
+    - invoke:
+        component: verifier
+        inputs: {input_ids: request.input_ids, past_key_values: request.target_cache}
+        outputs: {logits: target.logits, present_key_values: target.present}
+    - {emit: {output: logits, value: target.logits}}
+    - {emit: {output: next_target_cache, value: target.present}}
+    - {emit: {output: next_draft_cache, value: draft.present}}
+    - {emit: {output: next_recycled_hidden, value: draft.next_hidden}}
+interfaces:
+  speculate:
+    program: main
+    contract: pkg.nxrt.speculation@1
+    parameters:
+      proposer: proposer
+      target: verifier
+      proposal_execution:
+        kind: chained
+        token_embedding_input: inputs_embeds
+        logits_output: draft_logits
+        recurrent:
+        - {state: draft_cache, input: past_key_values, output: present_key_values}
+        - {state: recycled_hidden, input: recycled_hidden, output: next_hidden}
+      port_bindings: {target_hidden_context: fused_hidden}
+      shared_weights:
+      - {component: verifier, initializer: target_embedding.f32}
+      vocabulary: {kind: mapped, artifact: draft_to_target.i64}
+      max_proposal_width: 6
+      distribution_preserving: true
+      verification:
+        target_output: {component: verifier, output: logits}
+        accepted_path: {kind: runtime, binding: accepted_prefix}
+      candidates:
+        target_cache: {input: request.target_cache, output: next_target_cache}
+        draft_cache: {input: request.draft_cache, output: next_draft_cache}
+        recycled_hidden: {input: request.recycled_hidden, output: next_recycled_hidden}

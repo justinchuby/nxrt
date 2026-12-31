@@ -1,0 +1,18 @@
+# Source: mobile/catalog/workflows/starlingJoiner/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  starlingJoiner: {graph: model.onnx}
+programs:
+  main:
+    inputs:
+      encoder_out: {dtype: float32, shape: [1, 512]}
+      decoder_out: {dtype: float32, shape: [1, 512]}
+    outputs:
+      logit: {dtype: float32, shape: [1, 16000]}
+    body:
+    - invoke:
+        component: starlingJoiner
+        inputs: {encoder_out: encoder_out, decoder_out: decoder_out}
+        outputs: {logit: r.logit}
+    - {emit: {output: logit, value: r.logit}}

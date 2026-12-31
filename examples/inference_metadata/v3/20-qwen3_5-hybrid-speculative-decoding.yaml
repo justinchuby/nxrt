@@ -1,0 +1,62 @@
+# Source: examples/inference_metadata/catalogue/20-qwen3_5-hybrid-speculative-decoding.yaml
+schema_version: v3
+default: main
+components:
+  proposer: {graph: qwen3_5_hybrid/draft_decoder.onnx.textproto}
+  target_decoder: {graph: qwen3_5_hybrid/target_decoder.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.input_ids: {dtype: int64, shape: [batch, sequence]}
+      request.attention_key: {dtype: float16, shape: [batch, kv_heads, sequence, head_dim]}
+      request.attention_value: {dtype: float16, shape: [batch, kv_heads, sequence, head_dim]}
+      request.linear_accumulator: {dtype: float32, shape: [batch, linear_heads, key_feature, value_feature]}
+      request.causal_conv_history: {dtype: float16, shape: [batch, channels, kernel_history]}
+    outputs:
+      target_logits: {dtype: float16, shape: [batch, proposal, vocab]}
+      next_attention_key: {dtype: float16, shape: [batch, kv_heads, sequence, head_dim]}
+      next_attention_value: {dtype: float16, shape: [batch, kv_heads, sequence, head_dim]}
+      next_linear_accumulator: {dtype: float32, shape: [batch, linear_heads, key_feature, value_feature]}
+      next_causal_conv_history: {dtype: float16, shape: [batch, channels, kernel_history]}
+    body:
+    - invoke:
+        component: proposer
+        inputs: {input_ids: request.input_ids}
+        outputs: {draft_tokens: draft.tokens}
+    - invoke:
+        component: target_decoder
+        inputs:
+          input_ids: draft.tokens
+          past_key: request.attention_key
+          past_value: request.attention_value
+          linear_state: request.linear_accumulator
+          conv_state: request.causal_conv_history
+        outputs:
+          logits: target.logits
+          present_key: target.attention_key
+          present_value: target.attention_value
+          next_linear_state: target.linear_accumulator
+          next_conv_state: target.causal_conv_history
+    - {emit: {output: target_logits, value: target.logits}}
+    - {emit: {output: next_attention_key, value: target.attention_key}}
+    - {emit: {output: next_attention_value, value: target.attention_value}}
+    - {emit: {output: next_linear_accumulator, value: target.linear_accumulator}}
+    - {emit: {output: next_causal_conv_history, value: target.causal_conv_history}}
+interfaces:
+  speculate:
+    program: main
+    contract: pkg.nxrt.speculation@1
+    parameters:
+      proposer: proposer
+      target: target_decoder
+      vocabulary: {kind: identical}
+      max_proposal_width: 4
+      distribution_preserving: true
+      verification:
+        target_output: {component: target_decoder, output: logits}
+        accepted_path: {kind: runtime, binding: accepted_prefix}
+      candidates:
+        attention_key: {input: request.attention_key, output: next_attention_key}
+        attention_value: {input: request.attention_value, output: next_attention_value}
+        linear_accumulator: {input: request.linear_accumulator, output: next_linear_accumulator}
+        causal_conv_history: {input: request.causal_conv_history, output: next_causal_conv_history}

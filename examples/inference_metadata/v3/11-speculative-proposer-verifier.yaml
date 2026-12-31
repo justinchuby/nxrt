@@ -1,0 +1,37 @@
+# Source: examples/inference_metadata/catalogue/11-speculative-proposer-verifier.yaml
+schema_version: v3
+default: main
+components:
+  proposer: {graph: speculative/proposer.onnx.textproto}
+  verifier: {graph: speculative/verifier.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.input_ids: {dtype: int64, shape: [batch, sequence]}
+    outputs:
+      tokens: {dtype: int64, shape: [batch, accepted_sequence]}
+    body:
+    - invoke:
+        component: proposer
+        inputs: {input_ids: request.input_ids}
+        outputs: {draft_tokens: draft.tokens}
+    - invoke:
+        component: verifier
+        inputs: {prompt_tokens: request.input_ids, draft_tokens: draft.tokens}
+        outputs: {accepted_tokens: verified.tokens}
+    - {emit: {output: tokens, value: verified.tokens}}
+interfaces:
+  speculate:
+    program: main
+    contract: pkg.nxrt.speculation@1
+    parameters:
+      proposer: proposer
+      target: verifier
+      vocabulary: {kind: identical}
+      max_proposal_width: 4
+      distribution_preserving: true
+      verification:
+        target_output: {component: verifier, output: accepted_tokens}
+        accepted_path:
+          kind: component
+          value: {component: verifier, output: accepted_tokens}

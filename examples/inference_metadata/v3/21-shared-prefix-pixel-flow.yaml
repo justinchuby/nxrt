@@ -1,0 +1,315 @@
+# Source: examples/inference_metadata/catalogue/21-shared-prefix-pixel-flow.yaml
+schema_version: v3
+default: main
+components:
+  flow_schedule: {graph: policies/flow_schedule.onnx.textproto}
+  image_noise_geometry: {graph: policies/image_noise_geometry.onnx.textproto}
+  latent_scale: {graph: policies/latent_scale.onnx.textproto}
+  image_noise: {graph: policies/image_noise.onnx.textproto}
+  image_preprocess:
+    host: onnx-genai.image-preprocess@1
+    parameters:
+      transforms:
+      - {op: decode_rgb, outputs: [image.decoded]}
+      - op: resize
+        inputs:
+        - image.decoded
+        outputs:
+        - image.resized
+        mode: pixel_area
+        interpolation: lanczos3
+        min_pixels: 262144
+        max_pixels: 4194304
+        size_multiple: 32
+      - op: rescale
+        inputs:
+        - image.resized
+        outputs:
+        - image.rescaled
+        scale: 0.00392156862745098
+      - op: normalize
+        inputs:
+        - image.rescaled
+        outputs:
+        - image.normalized
+        mean:
+        - 0.485
+        - 0.456
+        - 0.406
+        std:
+        - 0.229
+        - 0.224
+        - 0.225
+      outputs:
+      - source: image.normalized
+        name: image.pixel_values
+        content: pixels
+        dtype: float16
+        contract: {dtype: float16, shape: [1, 3, source_image_height, source_image_width]}
+  vision_encoder: {graph: vision_encoder/model.onnx.textproto}
+  empty_image_features: {graph: policies/empty_image_features.onnx.textproto}
+  embedding: {graph: embedding/model.onnx.textproto}
+  prefix_initializer: {graph: policies/prefix_initializer.onnx.textproto}
+  decoder: {graph: decoder/model.onnx.textproto}
+  cache_cast_0: {graph: policies/cache_cast_0.onnx.textproto}
+  cache_cast_1: {graph: policies/cache_cast_1.onnx.textproto}
+  schedule_lookup: {graph: policies/schedule_lookup.onnx.textproto}
+  image_gen_embedding: {graph: image_gen_embedding/model.onnx.textproto}
+  image_grid_positions: {graph: policies/image_grid_positions.onnx.textproto}
+  cache_freeze_0: {graph: policies/cache_freeze_0.onnx.textproto}
+  cache_freeze_1: {graph: policies/cache_freeze_1.onnx.textproto}
+  image_gen_denoiser: {graph: image_gen_denoiser/model.onnx.textproto}
+  guidance_combine: {graph: policies/guidance_combine.onnx.textproto}
+  x0_velocity: {graph: policies/x0_velocity.onnx.textproto}
+  solver_step: {graph: policies/solver_step.onnx.textproto}
+  image_output_clamp: {graph: policies/image_output_clamp.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.prompt_tokens: {dtype: int64, shape: [1, sequence_len]}
+      request.negative_prompt_tokens: {dtype: int64, shape: [1, negative_sequence_len]}
+      request.image: {dtype: uint8, shape: [encoded_bytes], present_as: request.image_present}
+      request.image_mask: {dtype: bool, shape: [1, sequence_len], default: false}
+      request.negative_image_mask: {dtype: bool, shape: [1, negative_sequence_len], default: false}
+      request.latent: {dtype: float32, shape: [1, 3, height, width], present_as: request.latent_present}
+      request.seed: {dtype: int64, shape: [1], default: 0}
+      request.width: {dtype: int64, shape: [1], default: 512}
+      request.height: {dtype: int64, shape: [1], default: 512}
+      request.guidance_scale: {dtype: float32, shape: [1], default: 2.0}
+      request.max_iterations: {dtype: int64, shape: [1], default: 2}
+      request.text_only: {dtype: bool, shape: [1], default: false}
+    outputs:
+      logits: {dtype: float32, shape: [1, sequence_len, 64], optional: true}
+      image: {dtype: float32, shape: [1, 3, height, width], optional: true}
+    constants:
+      package.active: {dtype: bool, shape: [1], fill: true}
+      package.rng_offset: {dtype: int64, shape: [1], fill: 0}
+      package.one: {dtype: float32, shape: [1], fill: 1.0}
+      package.loop_0_active: {dtype: bool, shape: [1], fill: true}
+    body:
+    - invoke:
+        component: flow_schedule
+        inputs: {}
+        outputs: {schedule: flow.schedule}
+    - invoke:
+        component: image_noise_geometry
+        inputs: {height: request.height, width: request.width}
+        outputs:
+          row_shape: image.row_shape
+          token_height: image.token_height
+          token_width: image.token_width
+          noise_scale: image.noise_scale
+    - branch:
+        when: request.latent_present
+        then:
+        - invoke:
+            component: latent_scale
+            inputs: {tensor: request.latent, scale: package.one}
+            outputs: {scaled: latent.provided}
+        else:
+        - invoke:
+            component: image_noise
+            inputs: {seed: request.seed, offset: package.rng_offset, row_shape: image.row_shape}
+            outputs: {noise: latent.standard_normal, next_offset: image.next_rng_offset}
+        - invoke:
+            component: latent_scale
+            inputs: {tensor: latent.standard_normal, scale: image.noise_scale}
+            outputs: {scaled: latent.generated}
+        results: {latent.initial: [latent.provided, latent.generated]}
+    - branch:
+        when: request.image_present
+        then:
+        - invoke:
+            component: image_preprocess
+            inputs: {encoded: request.image}
+            outputs: {pixel_values: image.pixel_values}
+        - invoke:
+            component: vision_encoder
+            inputs: {pixel_values: image.pixel_values}
+            outputs: {image_features: image.features.present}
+        else:
+        - invoke:
+            component: empty_image_features
+            inputs: {}
+            outputs: {features: image.features.empty}
+        results: {image.features: [image.features.present, image.features.empty]}
+    - invoke:
+        component: empty_image_features
+        inputs: {}
+        outputs: {features: image.features.unconditional}
+    - invoke:
+        component: embedding
+        inputs:
+          input_ids: request.prompt_tokens
+          image_features: image.features
+          image_mask: request.image_mask
+        outputs: {inputs_embeds: prefix.conditional.embeds}
+    - invoke:
+        component: embedding
+        inputs:
+          input_ids: request.negative_prompt_tokens
+          image_features: image.features.unconditional
+          image_mask: request.negative_image_mask
+        outputs: {inputs_embeds: prefix.unconditional.embeds}
+    - invoke:
+        component: prefix_initializer
+        inputs: {prompt_tokens: request.prompt_tokens}
+        outputs:
+          attention_mask: prefix.conditional.attention_mask
+          position_ids: prefix.conditional.position_ids
+          body_attention_mask: prefix.conditional.body_attention_mask
+          body_position_ids: prefix.conditional.body_position_ids
+          token_slot: prefix.conditional.token_slot
+          past_key_values.0.key: prefix.conditional.empty.past_key_values.0.key
+          past_key_values.0.value: prefix.conditional.empty.past_key_values.0.value
+    - invoke:
+        component: decoder
+        inputs:
+          inputs_embeds: prefix.conditional.embeds
+          attention_mask: prefix.conditional.attention_mask
+          position_ids: prefix.conditional.position_ids
+          past_key_values.0.key: prefix.conditional.empty.past_key_values.0.key
+          past_key_values.0.value: prefix.conditional.empty.past_key_values.0.value
+        outputs:
+          logits: prefix.conditional.logits
+          present.0.key: prefix.conditional.present.0.key
+          present.0.value: prefix.conditional.present.0.value
+    - invoke:
+        component: cache_cast_0
+        inputs: {value: prefix.conditional.present.0.key}
+        outputs: {cast: prefix.conditional.cache.0}
+    - invoke:
+        component: cache_cast_1
+        inputs: {value: prefix.conditional.present.0.value}
+        outputs: {cast: prefix.conditional.cache.1}
+    - invoke:
+        component: prefix_initializer
+        inputs: {prompt_tokens: request.negative_prompt_tokens}
+        outputs:
+          attention_mask: prefix.unconditional.attention_mask
+          position_ids: prefix.unconditional.position_ids
+          body_attention_mask: prefix.unconditional.body_attention_mask
+          body_position_ids: prefix.unconditional.body_position_ids
+          token_slot: prefix.unconditional.token_slot
+          past_key_values.0.key: prefix.unconditional.empty.past_key_values.0.key
+          past_key_values.0.value: prefix.unconditional.empty.past_key_values.0.value
+    - invoke:
+        component: decoder
+        inputs:
+          inputs_embeds: prefix.unconditional.embeds
+          attention_mask: prefix.unconditional.attention_mask
+          position_ids: prefix.unconditional.position_ids
+          past_key_values.0.key: prefix.unconditional.empty.past_key_values.0.key
+          past_key_values.0.value: prefix.unconditional.empty.past_key_values.0.value
+        outputs:
+          logits: prefix.unconditional.logits
+          present.0.key: prefix.unconditional.present.0.key
+          present.0.value: prefix.unconditional.present.0.value
+    - invoke:
+        component: cache_cast_0
+        inputs: {value: prefix.unconditional.present.0.key}
+        outputs: {cast: prefix.unconditional.cache.0}
+    - invoke:
+        component: cache_cast_1
+        inputs: {value: prefix.unconditional.present.0.value}
+        outputs: {cast: prefix.unconditional.cache.1}
+    - branch:
+        when: request.text_only
+        then:
+        - {emit: {output: logits, value: prefix.conditional.logits}}
+        else:
+        - loop:
+            setup: []
+            limit: request.max_iterations
+            while: loop_0_active
+            index: loop.iteration
+            carry:
+              latent: {initial: latent.initial, next: latent.next}
+              conditional_cache_0: {initial: prefix.conditional.cache.0, next: conditional_cache_0.next}
+              conditional_cache_1: {initial: prefix.conditional.cache.1, next: conditional_cache_1.next}
+              unconditional_cache_0: {initial: prefix.unconditional.cache.0, next: unconditional_cache_0.next}
+              unconditional_cache_1: {initial: prefix.unconditional.cache.1, next: unconditional_cache_1.next}
+              loop_0_active: {initial: package.loop_0_active, next: package.active}
+            body:
+            - invoke:
+                component: schedule_lookup
+                inputs: {schedule: flow.schedule, step: loop.iteration}
+                outputs: {timestep: flow.timestep}
+            - invoke:
+                component: image_gen_embedding
+                inputs: {latent: latent, timestep: flow.timestep, noise_scale: image.noise_scale}
+                outputs: {image_embeds: flow.image_embeds}
+            - invoke:
+                component: image_grid_positions
+                inputs: {latent: latent, prompt_tokens: request.prompt_tokens}
+                outputs: {position_ids: flow.position_ids, token_grid: flow.token_grid}
+            - invoke:
+                component: cache_freeze_0
+                inputs: {value: conditional_cache_0}
+                outputs: {cast: conditional_cache_0.next}
+            - invoke:
+                component: cache_freeze_1
+                inputs: {value: conditional_cache_1}
+                outputs: {cast: conditional_cache_1.next}
+            - invoke:
+                component: image_gen_denoiser
+                inputs:
+                  image_embeds: flow.image_embeds
+                  position_ids: flow.position_ids
+                  token_grid: flow.token_grid
+                  past_key_values.0.key: conditional_cache_0
+                  past_key_values.0.value: conditional_cache_1
+                outputs:
+                  predicted_image: flow.conditional.x0
+                  present.0.key: flow.discard.conditional.0
+                  present.0.value: flow.discard.conditional.1
+            - invoke:
+                component: cache_freeze_0
+                inputs: {value: unconditional_cache_0}
+                outputs: {cast: unconditional_cache_0.next}
+            - invoke:
+                component: cache_freeze_1
+                inputs: {value: unconditional_cache_1}
+                outputs: {cast: unconditional_cache_1.next}
+            - invoke:
+                component: image_gen_denoiser
+                inputs:
+                  image_embeds: flow.image_embeds
+                  position_ids: flow.position_ids
+                  token_grid: flow.token_grid
+                  past_key_values.0.key: unconditional_cache_0
+                  past_key_values.0.value: unconditional_cache_1
+                outputs:
+                  predicted_image: flow.unconditional.x0
+                  present.0.key: flow.discard.unconditional.0
+                  present.0.value: flow.discard.unconditional.1
+            - invoke:
+                component: guidance_combine
+                inputs:
+                  unconditional: flow.unconditional.x0
+                  conditional: flow.conditional.x0
+                  scale: request.guidance_scale
+                outputs: {estimate: flow.x0}
+            - invoke:
+                component: x0_velocity
+                inputs: {sample: latent, x0: flow.x0, timestep: flow.timestep}
+                outputs: {velocity: flow.velocity}
+            - invoke:
+                component: solver_step
+                inputs:
+                  sample: latent
+                  derivative: flow.velocity
+                  step: loop.iteration
+                  schedule: flow.schedule
+                outputs: {next_state: latent.next}
+        - invoke:
+            component: image_output_clamp
+            inputs: {tensor: latent}
+            outputs: {clamped: image.clamped}
+        - {emit: {output: image, value: image.clamped}}
+interfaces:
+  display:
+    program: main
+    contract: pkg.nxrt.visual@1
+    parameters:
+      image: {output: image, range: negative_one_to_one}

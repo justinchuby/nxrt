@@ -1,0 +1,117 @@
+# Source: mobile/catalog/workflows/tiny/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  tiny: {graph: model.onnx}
+programs:
+  main:
+    inputs:
+      input_ids: {dtype: int64, shape: [1, sequence_length]}
+      cache0: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache1: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache2: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache3: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache4: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache5: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache6: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache7: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache8: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache9: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache10: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache11: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache12: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache13: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache14: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      cache15: {dtype: float32, shape: [1, 16, past_sequence_length, 4]}
+      attention_mask: {dtype: int64, shape: [1, history_next]}
+      position_ids: {dtype: int64, shape: [1, sequence_length]}
+    outputs:
+      logits: {dtype: float32, shape: [1, sequence_length, 50257]}
+      cache0: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache1: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache2: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache3: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache4: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache5: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache6: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache7: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache8: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache9: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache10: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache11: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache12: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache13: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache14: {dtype: float32, shape: [1, 16, history_next, 4]}
+      cache15: {dtype: float32, shape: [1, 16, history_next, 4]}
+    body:
+    - invoke:
+        component: tiny
+        inputs:
+          input_ids: input_ids
+          past_key_values.0.key: cache0
+          past_key_values.0.value: cache1
+          past_key_values.1.key: cache2
+          past_key_values.1.value: cache3
+          past_key_values.2.key: cache4
+          past_key_values.2.value: cache5
+          past_key_values.3.key: cache6
+          past_key_values.3.value: cache7
+          past_key_values.4.key: cache8
+          past_key_values.4.value: cache9
+          past_key_values.5.key: cache10
+          past_key_values.5.value: cache11
+          past_key_values.6.key: cache12
+          past_key_values.6.value: cache13
+          past_key_values.7.key: cache14
+          past_key_values.7.value: cache15
+          attention_mask: attention_mask
+          position_ids: position_ids
+        outputs:
+          logits: r.logits
+          present.0.key: r.cache0
+          present.0.value: r.cache1
+          present.1.key: r.cache2
+          present.1.value: r.cache3
+          present.2.key: r.cache4
+          present.2.value: r.cache5
+          present.3.key: r.cache6
+          present.3.value: r.cache7
+          present.4.key: r.cache8
+          present.4.value: r.cache9
+          present.5.key: r.cache10
+          present.5.value: r.cache11
+          present.6.key: r.cache12
+          present.6.value: r.cache13
+          present.7.key: r.cache14
+          present.7.value: r.cache15
+    - {emit: {output: logits, value: r.logits}}
+    - {emit: {output: cache0, value: r.cache0}}
+    - {emit: {output: cache1, value: r.cache1}}
+    - {emit: {output: cache2, value: r.cache2}}
+    - {emit: {output: cache3, value: r.cache3}}
+    - {emit: {output: cache4, value: r.cache4}}
+    - {emit: {output: cache5, value: r.cache5}}
+    - {emit: {output: cache6, value: r.cache6}}
+    - {emit: {output: cache7, value: r.cache7}}
+    - {emit: {output: cache8, value: r.cache8}}
+    - {emit: {output: cache9, value: r.cache9}}
+    - {emit: {output: cache10, value: r.cache10}}
+    - {emit: {output: cache11, value: r.cache11}}
+    - {emit: {output: cache12, value: r.cache12}}
+    - {emit: {output: cache13, value: r.cache13}}
+    - {emit: {output: cache14, value: r.cache14}}
+    - {emit: {output: cache15, value: r.cache15}}
+interfaces:
+  greedy:
+    program: main
+    contract: pkg.nxrt.text.greedy@1
+    parameters:
+      tokenizer: text.json
+      add_special: false
+      parse_special: true
+      ids: input_ids
+      mask: attention_mask
+      positions: position_ids
+      logits: logits
+      feedback: matching_zero
+      max_rows: 95

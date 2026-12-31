@@ -1,0 +1,43 @@
+# Source: examples/inference_metadata/catalogue/05-wav2vec2-ctc.yaml
+schema_version: v3
+default: main
+components:
+  encoder: {graph: wav2vec2/encoder_ctc.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.input_values: {dtype: float32, shape: [batch, samples]}
+      request.attention_mask: {dtype: int64, shape: [batch, samples]}
+    outputs:
+      logits: {dtype: float32, shape: [batch, frames, vocab]}
+      frame_lengths: {dtype: int64, shape: [batch]}
+    body:
+    - invoke:
+        component: encoder
+        inputs: {input_values: request.input_values, attention_mask: request.attention_mask}
+        outputs: {logits: ctc.logits, frame_lengths: ctc.lengths}
+    - {emit: {output: logits, value: ctc.logits}}
+    - {emit: {output: frame_lengths, value: ctc.lengths}}
+interfaces:
+  transcribe:
+    program: main
+    contract: pkg.nxrt.ctc@1
+    parameters:
+      kind: ctc
+      blank_id: 0
+      collapse_repeats: true
+      time_axis: 1
+      class_axis: 2
+      lengths: frame_lengths
+      vocabulary:
+        source: inline
+        size: 4
+        tokens:
+        - <blank>
+        - A
+        - B
+        - '|'
+        word_delimiter: '|'
+        ignored_tokens:
+        - <blank>
+      scores: logits

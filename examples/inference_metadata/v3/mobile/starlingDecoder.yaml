@@ -1,0 +1,17 @@
+# Source: mobile/catalog/workflows/starlingDecoder/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  starlingDecoder: {graph: model.onnx}
+programs:
+  main:
+    inputs:
+      y: {dtype: int64, shape: [1, 2]}
+    outputs:
+      decoder_out: {dtype: float32, shape: [1, 512]}
+    body:
+    - invoke:
+        component: starlingDecoder
+        inputs: {y: y}
+        outputs: {decoder_out: r.decoder_out}
+    - {emit: {output: decoder_out, value: r.decoder_out}}
