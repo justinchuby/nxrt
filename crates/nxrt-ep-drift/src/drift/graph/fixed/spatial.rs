@@ -62,7 +62,7 @@ impl Operator<'_> for Spatial {
             return None;
         };
         if n.op_type == "GroupSwish" {
-            let (mut node, v) = parent(n, "GroupNormalization")?;
+            let (mut node, v) = parent(g, n, "GroupNormalization")?;
             let alpha = node.attributes.remove("swish_alpha")?.as_float()?;
             if !alpha.is_finite()
                 || !matches!(node.inputs(), [Some(_), Some(_), Some(_)])
@@ -86,7 +86,7 @@ impl Operator<'_> for Spatial {
             1 => true,
             _ => return None,
         };
-        let (mut node, _) = parent(n, if transposed { "ConvTranspose" } else { "Conv" })?;
+        let (mut node, _) = parent(g, n, if transposed { "ConvTranspose" } else { "Conv" })?;
         node.attributes.remove("transposed");
         let ohwi = match node.attributes.remove("filter_ohwi")?.as_int()? {
             0 => false,

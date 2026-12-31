@@ -501,7 +501,8 @@ pub(super) fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId>
                     && node.inputs().iter().skip(4).take(2).all(Option::is_none)
                     && matches!(node.outputs(), [Some(_)])
             };
-            private_read && crate::attention::AttentionSpec::parse(node, graph.effective_opset(node).unwrap_or(0)).is_some()
+            private_read && (crate::attention::AttentionSpec::parse(node, graph.effective_opset(node).unwrap_or(0)).is_some()
+            || matches!(fixed::select(graph,node),Some(fixed::Kernel::Sparse(_))))
         })).then_some((*output, *input))
     }).collect()
 }

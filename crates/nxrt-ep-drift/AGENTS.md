@@ -131,3 +131,8 @@ absorbed. Validate the original and converted writer's ports, normalized
 axis and mode before standalone dispatch. Keep alias permission local to
 current bindings. Test both cache results, a rejected second batch and
 retry, plus the separate-writer control.
+
+For private operators, check the effective domain opset after ONNX reload.
+Exercise the final revision after binding upgrades. Require the expected
+call, zero new source discoveries and numerical execution after reload.
+Keep export pruning and serialization out of normal compilation.

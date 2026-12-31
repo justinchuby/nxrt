@@ -43,10 +43,9 @@ impl<'g> Revision<'g> {
             .ok_or_else(|| unsupported(g.node(id), "unsupported binding-dependent signature"))?;
         Ok(())
     }
-    pub(super) fn finish(self) -> Result<()> {
+    pub(super) fn finish(self) -> Result<std::borrow::Cow<'g, Graph>> {
         self.0
             .finish()
-            .map(|_| ())
             .map_err(|e| invalid(format!("Invalid Drift region ports after binding: {e}")))
     }
 }

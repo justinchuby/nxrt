@@ -2270,6 +2270,8 @@ fn metal_v5_whole_graph_router_preserves_ties_and_denominator_floor() -> anyhow:
             }
             graph.insert_node(node);
         }
+        #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+        let graph = crate::drift::graph::replay::bound(graph, "NormalizedRouter")?;
         let executable = crate::drift::graph::compile(&device, &graph)?;
         let mut samples = vec![0.0; rows * 128];
         let mut expected_weights = vec![expected_weight; 4];
@@ -3941,6 +3943,12 @@ fn metal_v5_whole_graph_causal_conv_state_stays_on_device() -> anyhow::Result<()
         for id in [y, y_next, state_next] {
             graph.add_output(id);
         }
+        #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+        let graph = if with_prefix {
+            crate::drift::graph::replay::bound(graph, "ConvInputPrefix")?
+        } else {
+            graph
+        };
         let executable = crate::drift::graph::compile(&device, &graph)?;
         let mut values = vec![
             if with_prefix {
@@ -5875,6 +5883,8 @@ fn check_writeback_grouped_rms(device: Option<&Device>) -> anyhow::Result<()> {
     let Some(device) = device else {
         return super::assert_single_shader(&g_wb);
     };
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let g_wb = crate::drift::graph::replay::bound(g_wb, "Writeback")?;
     let exec_wb = crate::drift::graph::compile(device, &g_wb)?;
     let orig_v: Vec<f32> = (0..flat)
         .map(|i| ((i * 5 % 17) as f32 - 8.0) * 0.25)
@@ -7738,6 +7748,8 @@ fn check_grouped_shared_down(run_metal: bool) -> anyhow::Result<()> {
 
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let g = crate::drift::graph::replay::bound(g, "SharedDown")?;
     let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &g)?;
 
     let orig_v: Vec<f32> = (0..flat)
@@ -8389,6 +8401,8 @@ fn check_conv_la_gated_rms(permuted: bool, device: Option<Device>) -> anyhow::Re
     let Some(device) = device else {
         return super::assert_single_shader(&g);
     };
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let g = crate::drift::graph::replay::bound(g, "LinearAttention")?;
     let exec = crate::drift::graph::compile(&device, &g)?;
     let cxv: Vec<f32> = (0..total_ch)
         .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.08)
@@ -8678,6 +8692,8 @@ fn check_router_packed_grouped(device: Option<Device>) -> anyhow::Result<()> {
         assert_eq!(ports(&export_indices)?, separate);
         return Ok(());
     };
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let g_fused = crate::drift::graph::replay::bound(g_fused, "RoutedExpert")?;
     let exe_fused = crate::drift::graph::compile(&device, &g_fused)?;
     let exe_ref = crate::drift::graph::compile(&device, &g_ref)?;
 
@@ -9578,6 +9594,12 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
             )
             .is_some();
             assert_eq!(matches, !shared);
+            #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+            let graph = if !shared {
+                crate::drift::graph::replay::bound(graph.clone(), "StreamTail")?
+            } else {
+                graph.clone()
+            };
             let executable = crate::drift::graph::compile(&device, &graph)?;
             let mut outputs = vec![y.span(0..16)?];
             if shared {
@@ -12253,6 +12275,8 @@ fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::
 
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let graph = crate::drift::graph::replay::bound(graph, "PackedRhsScores")?;
     let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
 
     let vq: Vec<f32> = (0..queries * heads * depth)
@@ -12390,6 +12414,8 @@ fn metal_v5_causal_conv_token_major_prefill_matches_reference() -> anyhow::Resul
         .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
     graph.insert_node(t_out);
 
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let graph = crate::drift::graph::replay::bound(graph, "TokenMajorConv")?;
     let executable = crate::drift::graph::compile(&device, &graph)?;
     let vsrc: Vec<f32> = (0..seq * channels)
         .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.1)
@@ -13941,6 +13967,8 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
         graph.insert_node(attn);
         graph.add_output(out_id);
 
+        #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+        let graph = crate::drift::graph::replay::bound(graph, "SparseAttention")?;
         let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
         let vq: Vec<f32> = (0..heads * queries * depth)
             .map(|i| (((i * 19 + 5) % 23) as f32 - 11.0) * 0.08)
