@@ -1,35 +1,5 @@
 use super::*;
-pub(super) fn dtype(d: DataType) -> Option<Dtype> {
-    Some(match d {
-        DataType::Float32 => Dtype::Float32,
-        DataType::Uint8 => Dtype::Uint8,
-        DataType::Int8 => Dtype::Int8,
-        DataType::Uint16 => Dtype::Uint16,
-        DataType::Int16 => Dtype::Int16,
-        DataType::Int32 => Dtype::Int32,
-        DataType::Int64 => Dtype::Int64,
-        DataType::String => Dtype::String,
-        DataType::Bool => Dtype::Bool,
-        DataType::Float16 => Dtype::Float16,
-        DataType::Float64 => Dtype::Float64,
-        DataType::Uint32 => Dtype::Uint32,
-        DataType::Uint64 => Dtype::Uint64,
-        DataType::Complex64 => Dtype::Complex64,
-        DataType::Complex128 => Dtype::Complex128,
-        DataType::BFloat16 => Dtype::Bfloat16,
-        DataType::Float8E4M3FN => Dtype::Float8e4m3fn,
-        DataType::Float8E4M3FNUZ => Dtype::Float8e4m3fnuz,
-        DataType::Float8E5M2 => Dtype::Float8e5m2,
-        DataType::Float8E5M2FNUZ => Dtype::Float8e5m2fnuz,
-        DataType::Uint4 => Dtype::Uint4,
-        DataType::Int4 => Dtype::Int4,
-        DataType::Float4E2M1 => Dtype::Float4e2m1,
-        DataType::Float8E8M0 => Dtype::Float8e8m0,
-        DataType::Uint2 => Dtype::Uint2,
-        DataType::Int2 => Dtype::Int2,
-        _ => return None,
-    })
-}
+use nxrt_mobius::assembly::program::dtype_from_ir as dtype;
 pub(super) fn extent(d: &Dim, symbols: &Names<usize>) -> Result<usize> {
     Ok(match d {
         Dim::Fixed(n) => usize::try_from(*n)?,

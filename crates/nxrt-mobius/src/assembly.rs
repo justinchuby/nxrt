@@ -1,6 +1,7 @@
 //! Validate portable model products after graph construction and source admission.
 //! Owners are supplied by the caller; assembly never opens a file or runs a graph.
 mod opaque;
+pub mod program;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -48,13 +49,13 @@ enum Components<W> {
 
 /// A final graph (or a named set of components), admitted backing and one
 /// canonical metadata contract. Materializers consume or borrow this product.
-pub struct ModelArtifact<W> {
+pub struct ModelArtifact<W, M = InferenceMetadata> {
     components: Components<W>,
-    metadata: Option<InferenceMetadata>,
+    metadata: Option<M>,
     assets: BTreeMap<String, TensorBytes>,
 }
 
-impl<W> ModelArtifact<W> {
+impl<W, M> ModelArtifact<W, M> {
     /// Component supplied to ModelAssembly::new, independent of registry ordering.
     pub fn primary_id(&self) -> &str {
         match &self.components {
@@ -91,7 +92,7 @@ impl<W> ModelArtifact<W> {
         )
     }
 
-    pub fn metadata(&self) -> Option<&InferenceMetadata> {
+    pub fn metadata(&self) -> Option<&M> {
         self.metadata.as_ref()
     }
 
@@ -100,7 +101,7 @@ impl<W> ModelArtifact<W> {
     }
 
     /// Consume the natural single-graph representation without cloning any graph.
-    pub fn into_single(self) -> Result<(ModelComponent<W>, Option<InferenceMetadata>)> {
+    pub fn into_single(self) -> Result<(ModelComponent<W>, Option<M>)> {
         match self.components {
             Components::Single(_, component) if self.assets.is_empty() => {
                 Ok((*component, self.metadata))

@@ -42,6 +42,14 @@ binding requires a supplied owner and cannot claim offline completeness.
    reachable entry at resolution and resource admission at invocation.
    A dangling graph reference is a structural error on every host.
 
+The [Mobius assembler](../../crates/nxrt-mobius/src/assembly/program.rs)
+provides `direct_program` for an explicitly requested ordinary graph.
+Use `Document::check` and `ModelAssembly::finish_program` after the last
+rewrite. The resulting product retains the original weight owners and
+the resolved document. It checks component membership, graph port types,
+initializer payloads and opaque successor lineage without running an EP.
+File publication still needs to establish external data and asset closure.
+
 ## One declaration per selected model
 
 A manifest selects a representation and locates its declaration. It cannot
