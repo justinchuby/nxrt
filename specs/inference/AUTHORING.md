@@ -80,6 +80,9 @@ mapping scope. Pass the primary component explicitly. Use `open_with_assets`
 with the names and aggregate budget required by the selected contract.
 Only requested auxiliary assets are retained in the reopened product.
 An export with external bindings by name needs those bindings separately.
+Use `ProgramRuntime::from_product` for both in-memory and reopened products.
+It prepares graph sessions with the supplied resources and one owner per
+logical state slot. It checks the resulting signatures before running a turn.
 
 ## Conformance
 

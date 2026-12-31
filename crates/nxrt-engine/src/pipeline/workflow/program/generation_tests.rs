@@ -15,7 +15,7 @@ fn builder() -> GraphBuilder {
         max_inline_bytes: 512,
     })
 }
-fn decoder(owner: KvOwner) -> Result<InvocationSession> {
+fn decoder_graph() -> Result<nxrt_ir::Graph> {
     let mut g = builder();
     let a = g.kv_state_input("past")?;
     let x = g.input("token", DataType::Int64, vec![])?;
@@ -39,14 +39,17 @@ fn decoder(owner: KvOwner) -> Result<InvocationSession> {
     let logits = g.ops().reshape_to(&mean, &[2])?;
     g.kv_state_output("present", &next)?;
     g.output("logits", &logits)?;
+    Ok(g.finish()?)
+}
+fn decoder(owner: KvOwner) -> Result<InvocationSession> {
     Ok(InvocationSession::new(
-        g.finish()?,
+        decoder_graph()?,
         Arc::new(nxrt_loader::WeightStore::new()),
         ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new()?)),
         &[("past", owner)],
     )?)
 }
-fn selector() -> Result<InferenceSession> {
+fn selector_graph() -> Result<nxrt_ir::Graph> {
     let mut g = builder();
     let x = g.input("logits", DataType::Float32, vec![2.into()])?;
     let total = g.ops().onnx(
@@ -71,13 +74,13 @@ fn selector() -> Result<InferenceSession> {
         .onnx("Less", &[(&token).into(), (&nine).into()], &[])?;
     g.output("token", &token)?;
     g.output("more", &more)?;
-    Ok(InferenceSession::from_graph(g.finish()?)?)
+    Ok(g.finish()?)
 }
 fn generate(source: &str) -> Result<ProgramRuntime> {
     with_owner(source, KvOwner::dense(16.try_into()?))
 }
 fn with_owner(source: &str, owner: KvOwner) -> Result<ProgramRuntime> {
-    let greedy = selector()?;
+    let greedy = InferenceSession::from_graph(selector_graph()?)?;
     let allocator = greedy.host_tensor_allocator()?;
     ProgramRuntime::bind_with_state(
         parse(source, Limits::default())?,
@@ -251,5 +254,59 @@ fn measure_steady_state_turns() -> Result<()> {
             samples[94]
         );
     }
+    Ok(())
+}
+
+#[test]
+fn offline_generation_matches_in_memory_and_retains_owner_after_drop() -> Result<()> {
+    use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
+    use nxrt_model_io::{ModelFormat, WeightExport, program};
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let product = ModelAssembly::new(
+        "decoder",
+        ComponentArtifact::from_graph(decoder_graph()?),
+        weights.clone(),
+    )
+    .component(
+        "greedy",
+        ComponentArtifact::from_graph(selector_graph()?),
+        weights,
+    )?
+    .finish_program(parse(SOURCE, Limits::default())?)?;
+    let temp = tempfile::tempdir()?;
+    let archive = temp.path().join("program.nxrtpackage");
+    program::write(
+        &product,
+        &archive,
+        ModelFormat::Binary,
+        WeightExport::External,
+    )?;
+    let resources = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new()?)).into();
+    let prepare = |model: &program::Product| -> Result<_> {
+        let owners = Names::from([("history".into(), KvOwner::dense(16.try_into()?).into())]);
+        ProgramRuntime::from_product(
+            model,
+            &resources,
+            &owners,
+            Names::new(),
+            HostTensorAllocator::standalone(),
+        )
+    };
+    let mut direct = prepare(&product)?;
+    drop(product);
+    let mut reopened = prepare(&program::open(
+        &archive,
+        "decoder",
+        Limits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
+    )?)?;
+    for (x, n) in [(7, 3), (9, 1)] {
+        assert_eq!(
+            turn(&mut direct, x, n, &|| false)?,
+            turn(&mut reopened, x, n, &|| false)?
+        );
+        assert_eq!(history(&direct)?, history(&reopened)?);
+    }
+    assert_eq!(history(&reopened)?, [7., 8., 9.]);
     Ok(())
 }
