@@ -227,6 +227,7 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         } else {
             match fixed::select(graph, n) {
                 Some(fixed::Kernel::Pair(op)) => pairs.push(op),
+                Some(fixed::Kernel::Routed(op)) => pairs.push(op.projection()),
                 Some(_) => {}
                 None => return Ok(None),
             }
@@ -530,7 +531,14 @@ impl<'g> Discovery<'g> {
         schedule.place(&mut self.state.stream_tails, Proof::StreamTail);
         schedule.place(&mut self.gate.rotary_rms_pairs, Proof::RotaryRms);
         schedule.place(&mut self.quantized.q8_qkv_gates, Proof::QkvGate);
-        schedule.place(&mut self.quantized.q8_swiglu_routers, Proof::SwiGluRouter);
+        let mut signatures = HashMap::new();
+        for (id, (sw, ports)) in self.quantized.q8_swiglu_routers.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::Routed::new(&sw, ports).into_node(),
+            );
+        }
         schedule.place(&mut self.gate.rotary_layouts, Proof::Rotary);
         schedule.place(&mut self.expert.routers, Proof::Router);
         for (id, router) in self.expert.fused_router_grouped.drain() {
@@ -542,7 +550,7 @@ impl<'g> Discovery<'g> {
             Proof::SharedDown,
         );
         schedule.place(&mut self.projection.direct_filters, Proof::Filter);
-        let mut signatures = HashMap::new();
+
         for (&id, &op) in &self.gate.permuted_gates {
             schedule.fixed(&mut signatures, id, op.into_node());
         }
@@ -590,7 +598,13 @@ impl<'g> Discovery<'g> {
             &mut self.terminal.tensor_scatter_pairs,
             Proof::TensorScatterPair,
         );
-        schedule.place(&mut self.gate.packed_swiglu_pairs, Proof::PackedSwiGlu);
+        for (id, sw) in self.gate.packed_swiglu_pairs.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::Packed::from_match(&sw).into_node(),
+            );
+        }
         schedule.place(&mut self.quantized.q8_gated_projs, Proof::GatedProjection);
         schedule.place(&mut self.quantized.q8_input_gated_projs, Proof::InputGate);
         for (&id, m) in &self.gate.gated_norms {

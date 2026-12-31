@@ -4,11 +4,16 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+mod packed_swiglu;
+pub(crate) use packed_swiglu::{FusePacked, FuseRouter};
+pub(super) use packed_swiglu::{Packed, Routed};
 mod gated_rms;
 pub(super) use gated_rms::{GateLayout, GatedNorm, encoded_parameter};
 mod permuted_gate;
 pub(super) use permuted_gate::PermutedGate;
 pub(super) enum Kernel {
+    Packed(Packed),
+    Routed(Routed),
     Gated(GatedNorm),
     Permuted(PermutedGate),
     Product(TransposedProduct),
@@ -24,6 +29,10 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         crate::fused_matmul::OP => {
             select_typed_node(&[DenseProduct], graph, n, graph).map(|k| Kernel::Product(k.op))
         }
+        "PackedSwiGLU" => select_typed_node(&[packed_swiglu::Banks], graph, n, graph)
+            .map(|k| Kernel::Packed(k.op)),
+        "Q8SwiGLURouter" => select_typed_node(&[packed_swiglu::Router], graph, n, graph)
+            .map(|k| Kernel::Routed(k.op)),
         "GatedRMS" => {
             select_typed_node(&[gated_rms::Normalize], graph, n, graph).map(|k| Kernel::Gated(k.op))
         }
@@ -86,6 +95,8 @@ impl nxrt_ep_api::registry::KernelSpec for HeadReduction {
 
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 mod tests;
+#[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+pub(in crate::drift) use tests::check_replay;
 
 #[test]
 fn replay_checks_reduction_axis_and_arithmetic_ports() -> anyhow::Result<()> {

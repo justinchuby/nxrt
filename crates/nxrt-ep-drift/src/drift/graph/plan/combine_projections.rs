@@ -133,14 +133,11 @@ impl Discovery<'_> {
                     &mut self.gate.packed_swiglu_pairs,
                     sw_id,
                     || {
-                        upgrade!(
-                            DriftSwiGluRouter,
-                            api,
-                            self.layout.selection,
-                            self.layout.skipped_views,
-                            anchor,
-                            [other],
-                            graph.node(other).output_values()
+                        self.layout.selection.upgrade(
+                            selection::Candidate::new(anchor, [other])
+                                .publish(graph.node(other).output_values()),
+                            &mut self.layout.skipped_views,
+                            || enabled!(DriftSwiGluRouter, api),
                         )
                     },
                 ) {

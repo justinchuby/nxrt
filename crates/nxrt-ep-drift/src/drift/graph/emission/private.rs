@@ -187,7 +187,6 @@ operators! {
     StreamTail(crate::drift::stream_writeback::ProjectionTail) => |ep, id, value| ep.stream_tail(id, value);
     RotaryRms((RotaryLayout, RotaryLayout)) => |ep, id, value| ep.rotary_rms(id, value);
     QkvGate((Q8SplitGate, Q8KvPair, NodeId)) => |ep, id, value| ep.qkv_gate(id, value);
-    SwiGluRouter((PackedSwiGluPair, [ProjectionPort; 2])) => |ep, _id, value| ep.swi_glu_router(value);
     Rotary(crate::drift::rotary_layout::RotaryLayout) => |ep, id, value| ep.rotary(id, value);
     Router(RouterProjection) => |ep, _id, value| ep.router(value);
     RoutedExpert((RouterProjection, Option<(Q8ScalarGate, usize)>)) => |ep, id, (router, down)| ep.routed_expert(id, router, down);
@@ -206,7 +205,6 @@ operators! {
     HalfPair(Q8HalfPair) => |ep, id, value| ep.half_pair(id, value);
     ScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.scatter_pair(value);
     TensorScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.tensor_scatter_pair(value);
-    PackedSwiGlu(PackedSwiGluPair) => |ep, _id, value| ep.packed_swi_glu(value);
     GatedProjection(Q8ScalarGate) => |ep, _id, value| ep.gated_projection(value);
     InputGate(Q8VectorInputGate) => |ep, id, value| ep.input_gate(id, value);
     TokenMajorConv(plan::TokenMajorConv) => |ep, id, token| ep.causal_conv(id, Some(token));

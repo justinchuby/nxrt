@@ -1441,6 +1441,12 @@ impl ExecutionProvider for DriftProvider {
             passes.push(Box::new(nxrt_optimizer::packed_matmul::PackedBiasEpilogue(
                 packed_matmul::accepts,
             )));
+            if self.backend.builder_api.supports_subgroup()
+                && whole_partition_enabled()
+                && self.backend.supports_whole_graph()
+            {
+                passes.push(Box::new(drift::graph::FusePacked));
+            }
             passes.push(Box::new(
                 nxrt_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
                     packed_matmul::parallel::accepts,
@@ -1468,6 +1474,9 @@ impl ExecutionProvider for DriftProvider {
             // projection has had a chance to claim them.
             if whole_partition_enabled() && self.backend.supports_whole_graph() {
                 passes.push(Box::new(drift::graph::FuseProjectionPair));
+                if is_metal {
+                    passes.push(Box::new(drift::graph::FuseRouter));
+                }
                 passes.push(Box::new(drift::graph::FuseGatedRms));
             }
             passes.push(Box::new(drift::transpose_matmul::Fuse));
@@ -1749,7 +1758,7 @@ impl ExecutionProvider for DriftProvider {
         }
         let gguf_projection = nxrt_ep_ops::gguf::specialize_packed_mul_mat(node);
         let packed_node = gguf_projection.as_ref().unwrap_or(node);
-        if packed_matmul::matches(packed_node) {
+        if packed_matmul::matches_at(packed_node, opset) {
             if self.backend.name != "metal" {
                 return KernelMatch::unsupported("ML Drift packed MatMul requires Metal");
             }
@@ -2596,7 +2605,7 @@ impl ExecutionProvider for DriftProvider {
         }
         let gguf_projection = nxrt_ep_ops::gguf::specialize_packed_mul_mat(node);
         let packed_node = gguf_projection.as_ref().unwrap_or(node);
-        if packed_matmul::matches(packed_node) {
+        if packed_matmul::matches_at(packed_node, opset) {
             return packed_matmul::prepare(packed_node, Arc::clone(&self.backend));
         }
         let gguf_mlp = nxrt_ep_ops::gguf::specialize_packed_expert_mlp(node)

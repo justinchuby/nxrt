@@ -841,3 +841,75 @@ the random check, use Python random.Random(6859) for 4096, 128 and 8192
 uniform samples in [-3,3] in input order, written as little-endian FP32
 via `--input`. Use the first 4096 gate values for direct and grouped cases.
 These timings do not measure model throughput.
+
+### Drift packed SwiGLU and shared router
+
+The Drift domain at version 1 now has two executable signatures.
+
+- `PackedSwiGLU(x, gate_weights, up_weights) -> output` uses integer attribute
+  `bits` equal to 4 or 8 for GGUF Q4_0 or Q8_0. Both banks store N rows of K
+  elements in flat UINT8 buffers. The final dimensions of x and output
+  define K and N. The call computes Swish(x @ gate_weights.T) multiplied
+  by (x @ up_weights.T) with FP32 activations. Integer activation arithmetic
+  is a separate contract and cannot be dropped.
+- `Q8SwiGLURouter(x, gate_weights, up_weights, router, scalar_weights)`
+  returns that Q8_0 product, router scores and sigmoid gate in that order.
+  The last two products use the ProjectionPair contract. No workgroup size,
+  bank address or source projection ID is serialized.
+
+The provider probes closed projection replacements before parallel grouping.
+Only the winning regions change. The router pass composes the typed calls
+after ProjectionPair. The whole-graph compiler can also discover the compound
+directly. A disabled router kernel can dispatch both smaller kernels. A
+disabled packed kernel executes separate projections and elementwise ops.
+The graph and compiler counters track different choices.
+
+Run the following in the default benchmark queue with the built Metal library.
+The packed and router tests in `drift/tests/decoder_block.rs` check provider
+order, then encode the whole-graph winner, discard discovery and source state,
+and compile the decoded graph with and without the corresponding kernel.
+They compare all outputs to FP32 references. The Q4 case includes a tail
+slice. Host tests cover observable projections, inherited versions and
+integer activation rejection.
+
+```sh
+tq run env NXRT_ML_DRIFT_BACKEND_LIBRARY="$METAL" cargo test -p nxrt-ep-drift \
+  --lib --features fusion-ablation -- --ignored --test-threads=1 \
+  metal_v5_whole_graph_q4_0_swiglu_and_scalar_gate \
+  metal_v5_whole_graph_q8_swiglu_and_scalar_gate \
+  metal_v5_whole_graph_swiglu_router_and_rotary_pair
+```
+
+For release ablation use the ProjectionPair bench build. Use opset 29 and
+declare intermediate shapes. Each bank goes through DequantizePacked with
+shape [512,1024] and format `gguf:q4_0` or `gguf:q8_0`, Transpose and MatMul
+with shared x [1,1,1024]. Feed gate then up to SwiGLU. Repeat with the two
+chains each replaced by `pkg.nxrt._private::PackedMatMul` version 1. For the
+Q8 router add MatMul(x,Transpose(wr)) and Sigmoid(MatMul(x,ws)) and publish
+the three outputs in signature order. Supply raw inputs in order x, wg, wu,
+then wr [64,1024] and ws [1024,1] for the router. Reset Python random.Random(6859)
+per model. Use little-endian FP32 uniform(-0.125,0.125) for float inputs.
+For each of 16384 blocks per bank write FP16 scale 1/256 then randbytes(16)
+or randbytes(32) respectively.
+
+```sh
+tq run nxrt-bench ablate --ep drift --library "$METAL" --model "$MODEL" \
+  --fusion "drift/$RULE" --exact --warmup 15 --runs 151 \
+  --input x=x.raw --input wg=wg.raw --input wu=wu.raw
+```
+
+Append `--input wr=wr.raw --input ws=ws.raw` for the router. Use
+`DriftPackedSwiGluFusion` or `DriftSwiGluRouterFusion` for the graph.
+Remove the Fusion suffix for the corresponding kernel. Both input forms
+passed all six exact controls with distinct plans and one skip per control.
+Kernel maximum absolute differences were 4.66e-10, 3.58e-7 and zero.
+
+| DequantizePacked source | Default µs | Graph rule off µs | Max absolute difference |
+| --- | ---: | ---: | ---: |
+| Q4_0 | 335.08 | 1023.88 | 6.99e-10 |
+| Q8_0 | 396.69 | 774.96 | 4.77e-7 |
+| Q8_0 with router | 453.42 | 845.54 | 0 |
+
+These are medians of four process medians per graph on one Apple Silicon
+Metal host. Disabling the router pass retains both smaller calls. These
+micrographs do not establish end-to-end model throughput.
