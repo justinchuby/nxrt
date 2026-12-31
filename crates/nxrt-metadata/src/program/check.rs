@@ -177,6 +177,10 @@ impl Document {
     }
 
     fn check_view(&self, view: &Interface) -> ResultOf<()> {
+        if view.contract.as_deref() == Some(crate::application::REGULAR_GRID) {
+            crate::application::ApplicationProgram::from_interface(view, &self.programs)
+                .map_err(error)?;
+        }
         if view.contract.as_deref() == Some(feedback::CONTRACT) {
             feedback::Feedback::decode(view, &self.programs)?;
             if let Some(roles) = &view.programs {

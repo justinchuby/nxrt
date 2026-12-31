@@ -13,7 +13,9 @@ pub use discovery::{
     Availability, Descriptor, FiniteModel, InspectedModel, Interface, PreviewModel,
     PublicationModel, Selection, SpeechInterface, TensorModel,
 };
+mod forecast;
 mod grid;
+pub use forecast::{ForecastLimits, GridForecast};
 mod preview;
 pub use preview::{NoInput, Preview, PreviewOutcome, Revision};
 mod registry;
@@ -112,30 +114,8 @@ impl ApplicationModel {
             transform: self.program.as_ref().map(|p| &p.transform),
         })?)
     }
-    fn validate_args(&self, args: &Inputs) -> Result<()> {
-        for name in args.keys() {
-            ensure!(
-                self.io.inputs.contains_key(name),
-                "unknown application input {name:?}, inspect ApplicationModel::io()"
-            );
-        }
-        for group in &self.io.exactly_one {
-            ensure!(
-                group.iter().filter(|n| args.contains_key(*n)).count() == 1,
-                "supply exactly one input from {group:?}"
-            );
-        }
-        for group in &self.io.at_most_one {
-            ensure!(
-                group.iter().filter(|n| args.contains_key(*n)).count() <= 1,
-                "supply at most one input from {group:?}"
-            );
-        }
-        Ok(())
-    }
-
     pub fn run(&mut self, args: Inputs) -> Result<Fields> {
-        self.validate_args(&args)?;
+        validate_args(&self.io, &args)?;
         match &self.program {
             None => run_tensors(&mut self.engine, &self.io, args),
             Some(program) => {
@@ -143,13 +123,35 @@ impl ApplicationModel {
                 let steps = bound.count(Usage::Iterations)?;
                 match &program.transform {
                     Transform::RegularGrid(spec) => {
-                        let adapter = grid::bind(spec, &bound, steps)?;
+                        let adapter = grid::bind(spec, &bound, steps, None)?;
                         iterate(&mut self.engine, steps, adapter)
                     }
                 }
             }
         }
     }
+}
+
+fn validate_args(io: &ApplicationIo, args: &Inputs) -> Result<()> {
+    for name in args.keys() {
+        ensure!(
+            io.inputs.contains_key(name),
+            "unknown application input {name:?}, inspect ApplicationModel::io()"
+        );
+    }
+    for group in &io.exactly_one {
+        ensure!(
+            group.iter().filter(|n| args.contains_key(*n)).count() == 1,
+            "supply exactly one input from {group:?}"
+        );
+    }
+    for group in &io.at_most_one {
+        ensure!(
+            group.iter().filter(|n| args.contains_key(*n)).count() <= 1,
+            "supply at most one input from {group:?}"
+        );
+    }
+    Ok(())
 }
 
 fn interface(

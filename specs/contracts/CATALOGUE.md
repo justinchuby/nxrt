@@ -19,6 +19,26 @@ They do not advertise installed support.
 | `pkg.nxrt.synthesis.characters@1` | Check UTF-8 limit, alphabet, separators, ASCII case policy, vocabulary and blank, then bind IDs and mask. Return waveform at the declared rate. Reject unsupported characters and invalid sample rates. |
 | `org.example.utterances@1` | Resolve the named paired recognizer without cycles. Honor sample rate, frame size, silence threshold, retained silence, minimum, maximum and increasing draft thresholds in samples. Replace drafts and finalize once. Reject clock mismatch. |
 
+### Regular grid forecasts
+
+`pkg.nxrt.regular_grid@1` selects one stateless, effect-free program.
+Its parameters are the [typed application bindings](../../crates/nxrt-metadata/src/application.rs)
+and a `regular_grid` transform. Bind three required FP32 inputs by public
+name for grid features, global features and noise. Bind one materialized
+FP32 prediction. All four share a symbolic leading row dimension. Derive
+channel counts from field order, history, forcing and level counts. Reject
+mismatched geometry, incomplete feedback and ambiguous clock or noise sources.
+
+Each request owns its ensemble rows, random draws and physical history.
+Supply either target timestamps or explicit forcings. Explicit noise excludes
+a seed. For each step, normalize the history, prepare clocks and samples,
+invoke the public step and apply predicted differences or absolute values
+in physical units. Publish selected targets after the full horizon succeeds.
+Cancellation discards the private trajectory. The Rust driver
+`GridForecast::bind` accepts a prepared program runtime and an interface name.
+`ForecastLimits` bounds the horizon, ensemble rows, published bytes and
+per-step work. Direct calls to the normalized step require no driver.
+
 ## Host steps
 
 `onnx-genai.image-preprocess@1` binds encoded bytes to the ordered image

@@ -36,6 +36,9 @@ pub use recovery::{BranchState, Checkpoint};
 struct Graphs<'a>(&'a Names<InferenceSession>, &'a Names<Signature>);
 impl Environment for Graphs<'_> {
     fn driver(&self, contract: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
+        if contract == nxrt_metadata::application::REGULAR_GRID {
+            return Ok(());
+        }
         tensor_feedback::support(contract, view, programs)
     }
     fn graph(&self, key: &str, path: &str) -> Outcome<Signature> {
@@ -208,6 +211,9 @@ impl ProgramRuntime {
     }
     pub fn set_strategy(&mut self, strategy: Strategy) {
         self.strategy = strategy;
+    }
+    pub(crate) fn allocator(&self) -> HostTensorAllocator {
+        self.allocator.clone()
     }
     pub fn package(&self) -> &ResolvedPackage {
         &self.resolved

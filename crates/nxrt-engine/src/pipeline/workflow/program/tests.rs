@@ -382,3 +382,214 @@ fn graph_owned_default_survives_overrides_and_reload() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+    use crate::application::{Argument, Binding, ForecastLimits, GridForecast};
+    use nxrt_metadata::{
+        application::{ApplicationProgram, Transform},
+        schema::{FieldSource, GridField, GridOrigin, GridTarget, GridTransform},
+    };
+    fn declaration() -> ApplicationProgram {
+        ApplicationProgram {
+            inputs: [
+                ("fields".into(), Binding::Fields),
+                ("clock".into(), Binding::FirstTimestamp),
+                ("forcing".into(), Binding::ExternalFeatures),
+                ("samples".into(), Binding::RandomSamples),
+                (
+                    "horizon".into(),
+                    Binding::Iterations {
+                        default: 2,
+                        minimum: 1,
+                        maximum: Some(8),
+                    },
+                ),
+                (
+                    "ensemble".into(),
+                    Binding::Replicas {
+                        default: 2,
+                        minimum: 1,
+                        maximum: None,
+                    },
+                ),
+                ("random".into(), Binding::Seed { default: 1 }),
+                ("select".into(), Binding::OutputSelection),
+                ("final".into(), Binding::FinalOnly { default: false }),
+            ]
+            .into(),
+            transform: Transform::RegularGrid(GridTransform {
+                height: 1,
+                width: 1,
+                history: 1,
+                pressure_levels_hpa: vec![],
+                noise_channels: 1,
+                step_seconds: 3600,
+                inputs: vec![
+                    GridField {
+                        name: "field".into(),
+                        source: FieldSource::History,
+                        mean: vec![0.],
+                        scale: vec![1.],
+                        fill: None,
+                    },
+                    GridField {
+                        name: "year".into(),
+                        source: FieldSource::YearCos,
+                        mean: vec![0.],
+                        scale: vec![1.],
+                        fill: None,
+                    },
+                ],
+                targets: vec![GridTarget {
+                    name: "field".into(),
+                    origin: GridOrigin::Latest,
+                    scale: vec![1.],
+                }],
+                grid_port: "plane".into(),
+                global_port: "context".into(),
+                noise_port: "noise".into(),
+                prediction_port: "delta".into(),
+            }),
+        }
+    }
+    fn fields() -> Result<crate::application::Inputs> {
+        Ok([
+            (
+                "fields".into(),
+                Argument::Fields(
+                    [("field".into(), Tensor::from_f32(&[1, 1, 1, 1], &[3.])?)].into(),
+                ),
+            ),
+            (
+                "clock".into(),
+                Argument::Tensor(Tensor::from_i64(&[1], &[1700000000])?),
+            ),
+        ]
+        .into())
+    }
+    #[test]
+    fn physical_grid_binds_public_step_and_commits_whole_request() -> Result<()> {
+        use nxrt_ir::Dim::{Static, Symbolic};
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 17);
+        let b = Symbolic(g.intern_symbol("batch"));
+        let one = Static(1);
+        let f = DataType::Float32;
+        let x = g.create_named_value("plane", f, vec![b, Static(3), one, one]);
+        let context = g.create_named_value("context", f, vec![b, Static(2)]);
+        let noise = g.create_named_value("noise", f, vec![b, one]);
+        for input in [x, context, noise] {
+            g.add_input(input);
+        }
+        let y = g.create_named_value("delta", f, vec![b, one, one, one]);
+        g.add_output(y);
+        let ix = g.create_named_value("index", DataType::Int64, vec![one]);
+        g.set_initializer(
+            ix,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                vec![0; 8],
+            ))),
+        );
+        let mut node = Node::new(NodeId(0), "Gather", vec![Some(x), Some(ix)], vec![y]);
+        node.attributes.insert("axis".into(), Attribute::Int(1));
+        g.insert_node(node);
+        let mut doc =
+            nxrt_mobius::assembly::program::direct_program("step", "graph", "grid.onnx", &g)?;
+        doc.interfaces.insert(
+            "physical".into(),
+            declaration()
+                .interface("step")
+                .map_err(anyhow::Error::msg)?,
+        );
+        let mut invalid = doc.clone();
+        invalid
+            .programs
+            .get_mut("step")
+            .unwrap()
+            .inputs
+            .get_mut("noise")
+            .unwrap()
+            .shape[1] = Dim::Fixed(7);
+        assert!(
+            invalid
+                .check(Limits::default())
+                .unwrap_err()
+                .to_string()
+                .contains("noise")
+        );
+        use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
+        use nxrt_model_io::{ModelFormat, WeightExport, program};
+        let product = ModelAssembly::new(
+            "graph",
+            ComponentArtifact::from_graph(g),
+            Arc::new(nxrt_loader::WeightStore::new()),
+        )
+        .finish_program(doc.check(Limits::default())?)?;
+        let passive = product.metadata().unwrap();
+        assert!(passive.program("step").is_ok());
+        assert!(matches!(
+            passive.interfaces()["physical"],
+            Err(Issue::Unavailable(_))
+        ));
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("grid.nxrtpackage");
+        program::write(&product, &file, ModelFormat::Binary, WeightExport::External)?;
+        let opened = program::open(&file, "graph", Limits::default(), &Default::default())?;
+        let resources = nxrt_session::ExecutionProviderOrder::new(Arc::new(
+            nxrt_ep_cpu::CpuExecutionProvider::new()?,
+        ))
+        .into();
+        let mut rt = ProgramRuntime::from_product(
+            &opened,
+            &resources,
+            &Names::new(),
+            Names::new(),
+            HostTensorAllocator::standalone(),
+        )?;
+        drop(opened);
+        let mut app = GridForecast::bind(&mut rt, "physical")?;
+        assert!(app.io().inputs.contains_key("ensemble"));
+        let limits = ForecastLimits {
+            steps: 2,
+            rows: 2,
+            output_bytes: 16,
+            step: BUDGET,
+        };
+        for low in [
+            ForecastLimits { steps: 1, ..limits },
+            ForecastLimits { rows: 1, ..limits },
+            ForecastLimits {
+                output_bytes: 15,
+                ..limits
+            },
+        ] {
+            assert!(app.run(fields()?, low, &|| false).is_err());
+        }
+        let polls = std::cell::Cell::new(0);
+        assert!(
+            app.run(fields()?, limits, &|| {
+                polls.set(polls.get() + 1);
+                polls.get() > 6
+            })
+            .is_err()
+        );
+        let output = app.run(fields()?, limits, &|| false)?;
+        assert_eq!(output["field"].shape, [2, 1, 2, 1, 1]);
+        assert_eq!(output["field"].to_vec_f32(), [6., 6., 12., 12.]);
+        let mut args = fields()?;
+        args.insert("final".into(), Argument::Flag(true));
+        let last = app.run(
+            args,
+            ForecastLimits {
+                output_bytes: 8,
+                ..limits
+            },
+            &|| false,
+        )?;
+        assert_eq!(last["field"].to_vec_f32(), [12., 12.]);
+        Ok(())
+    }
+}

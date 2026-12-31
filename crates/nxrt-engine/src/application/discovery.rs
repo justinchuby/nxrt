@@ -745,7 +745,7 @@ impl TensorModel {
         inputs: &[(&str, &nxrt_session::Tensor)],
     ) -> Result<crate::pipeline::WorkflowExecutionPlan<'_>> {
         let args = self.arguments(inputs)?;
-        self.0.validate_args(&args)?;
+        super::validate_args(&self.0.io, &args)?;
         let request = super::tensor_request(&self.0.io, args)?;
         let plan = self.0.engine.prepare_pipeline(request)?;
         crate::execution_metrics::uncovered_operation();
