@@ -5448,7 +5448,8 @@ mod tests {
                     reason: "test",
                 },
                 qdq: None,
-                lut4: None,
+                #[cfg(feature = "fusion-ablation")]
+                lookup_rewrite: false,
                 packed_weight: None,
                 gdn_updates_cols: None,
             };
@@ -5533,7 +5534,8 @@ mod tests {
             subgraphs: Vec::new(),
             compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
             qdq: None,
-            lut4: None,
+            #[cfg(feature = "fusion-ablation")]
+            lookup_rewrite: false,
             packed_weight: None,
             gdn_updates_cols: None,
         };
@@ -5604,7 +5606,8 @@ mod tests {
             subgraphs: Vec::new(),
             compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
             qdq: None,
-            lut4: None,
+            #[cfg(feature = "fusion-ablation")]
+            lookup_rewrite: false,
             packed_weight: None,
             gdn_updates_cols: None,
         };

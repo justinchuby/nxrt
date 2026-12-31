@@ -724,6 +724,32 @@ fn build_graph(
     Ok(nodes)
 }
 
+/// Rebuild a standalone operator with ordinary initializer ownership.
+/// No source matcher, compiled partition or dynamic library survives this call.
+#[cfg(all(test, feature = "fusion-ablation"))]
+pub(crate) fn replay_fixture(graph: &nxrt_ir::Graph, input: &str, output: &str) -> Vec<NodeDesc> {
+    nxrt_ep_api::abi::with_ort_graph(graph, |api, raw| {
+        // SAFETY: both captures use the same live projection. build_graph
+        // copies initializer bytes before leaving the callback.
+        let snapshot = unsafe { OrtGraphSnapshot::from_ort(api, raw) }?;
+        let sidecars = unsafe { GraphSidecars::capture(api, raw, &snapshot, &HashMap::new()) }?;
+        build_graph(
+            &Default::default(),
+            api,
+            &snapshot,
+            &sidecars,
+            &HashMap::from([(input.into(), 0)]),
+            &HashMap::from([(output.into(), 0)]),
+            &HashSet::new(),
+            &HashMap::new(),
+            true,
+            false,
+        )
+    })
+    .expect("project reloaded graph")
+    .expect("build reloaded call")
+}
+
 fn tensor_ref(name: String, source: Src, ctx_index: usize, init: Option<InitData>) -> TensorRef {
     TensorRef {
         name,

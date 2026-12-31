@@ -412,6 +412,7 @@ fn register_builtin_ops(registry: &mut OpRegistry) {
     crate::ops::reduction::register(registry);
     crate::ops::shape::register(registry);
     crate::ops::matmul::register(registry);
+    crate::ops::lut4::register(registry);
     // signal/random/recurrent/ssm/misc/controlflow
     crate::ops::signal::register(registry);
     crate::ops::random::register(registry);

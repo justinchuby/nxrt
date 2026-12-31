@@ -1,6 +1,9 @@
 //! Private frozen, blocked 4-bit lookup decoding with precision-preserving MatMul.
 //! Recognition proves the standard ONNX producer chain; public ONNX remains unchanged.
 
+mod wire;
+pub(crate) use wire::register;
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::sync::Arc;
@@ -18,9 +21,9 @@ const INT64: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE
 const UINT8: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
 
 #[derive(Clone)]
-pub(crate) struct LookupMatMul {
-    packed: TensorRef,
-    scales: TensorRef,
+struct LookupMatMul<T = TensorRef> {
+    packed: T,
+    scales: T,
     book: [f32; 16],
     rows: i32,
     cols: i32,
@@ -28,18 +31,6 @@ pub(crate) struct LookupMatMul {
     transpose: bool,
     rounding: i64,
     output_type: ort::ONNXTensorElementDataType,
-}
-
-impl LookupMatMul {
-    pub(crate) fn visit_dependencies_mut(&mut self, visit: &mut dyn FnMut(&mut TensorRef)) {
-        visit(&mut self.packed);
-        visit(&mut self.scales);
-    }
-
-    pub(crate) fn visit_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
-        visit(&self.packed);
-        visit(&self.scales);
-    }
 }
 
 fn constant_metadata(input: &TensorRef, require_payload: bool) -> Option<&InitData> {
@@ -316,17 +307,7 @@ pub(crate) fn recognize(
     };
     for (node, pattern) in nodes.iter_mut().zip(found) {
         if let Some(pattern) = pattern {
-            // Internal dependencies drive compiled-region boundaries. Other consumers still
-            // depend on the original decode chain, including externally visible weights.
-            node.inputs = vec![
-                node.inputs[0].clone(),
-                pattern.packed.clone(),
-                pattern.scales.clone(),
-            ];
-            node.lut4 = Some(Box::new(pattern));
-            node.compile_shape_safety = CompileShapeSafety::EagerOnly {
-                reason: "packed lookup MatMul validates live geometry and dispatches a specialized kernel",
-            };
+            pattern.lower(node);
         }
     }
     prune_decoders(nodes, graph_outputs, &candidates);
@@ -500,7 +481,7 @@ pub(crate) fn partition_regions(views: &[NodeView], supported: &[bool]) -> Vec<V
 
 const SOURCE: &str = include_str!("../metal/lut4/source.metal");
 
-fn compute_dtype(pattern: &LookupMatMul) -> mlx::mlx_dtype {
+fn compute_dtype(pattern: &LookupMatMul<&TensorRef>) -> mlx::mlx_dtype {
     match pattern.output_type {
         ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => mlx::mlx_dtype__MLX_FLOAT16,
         ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => mlx::mlx_dtype__MLX_BFLOAT16,
@@ -510,7 +491,7 @@ fn compute_dtype(pattern: &LookupMatMul) -> mlx::mlx_dtype {
 
 fn rounded_weight(
     ctx: &mut TranslationContext,
-    pattern: &LookupMatMul,
+    pattern: &LookupMatMul<&TensorRef>,
     weight: mlx::mlx_array,
 ) -> Result<mlx::mlx_array, MlxError> {
     if pattern.rounding == 0 {
@@ -529,7 +510,7 @@ fn rounded_weight(
 // execution, keeping the temporary weight local to this graph evaluation.
 fn decoded_gemm(
     ctx: &mut TranslationContext,
-    pattern: &LookupMatMul,
+    pattern: &LookupMatMul<&TensorRef>,
     x: mlx::mlx_array,
 ) -> Result<mlx::mlx_array, MlxError> {
     // The canonical decoded matrix is independent of transpose and the final
@@ -548,8 +529,8 @@ fn decoded_gemm(
         ctx.mark_fast("lookup4 reused decode + MLX GEMM");
         return decoded_weight_gemm(ctx, pattern, x, weight);
     }
-    let packed = ctx.resolve(&pattern.packed)?;
-    let scales = ctx.resolve(&pattern.scales)?;
+    let packed = ctx.resolve(pattern.packed)?;
+    let scales = ctx.resolve(pattern.scales)?;
     let key = format!("__lookup4_book__{:?}", pattern.book.map(f32::to_bits));
     let book = if let Some(value) = ctx.cache_get(&key) {
         value
@@ -587,7 +568,7 @@ fn decoded_gemm(
 
 fn decoded_weight_gemm(
     ctx: &mut TranslationContext,
-    pattern: &LookupMatMul,
+    pattern: &LookupMatMul<&TensorRef>,
     x: mlx::mlx_array,
     weight: mlx::mlx_array,
 ) -> Result<mlx::mlx_array, MlxError> {
@@ -598,10 +579,11 @@ fn decoded_weight_gemm(
     ctx.binary(mlx::mlx_matmul, x, weight)
 }
 
-pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<bool, MlxError> {
-    let Some(pattern) = &node.lut4 else {
-        return Ok(false);
-    };
+fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<(), MlxError> {
+    let pattern = &wire::decode(node).ok_or_else(|| format!(
+        "Lookup4MatMul {:?} has invalid v1 attributes or immutable weight ports. Re-export a matching UINT8 bank, FP32 scales and 16-entry codebook",
+        node.name
+    ))?;
     let x = ctx.resolve(&node.inputs[0])?;
     let mut shape = ctx.shape_of(x);
     let k = if pattern.transpose {
@@ -653,8 +635,8 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         let weight = if let Some(cached) = ctx.cache_get(&key) {
             cached
         } else {
-            let p = ctx.raw_host(&pattern.packed)?;
-            let s = ctx.raw_host(&pattern.scales)?;
+            let p = ctx.raw_host(pattern.packed)?;
+            let s = ctx.raw_host(pattern.scales)?;
             let size = i64::from(pattern.rows)
                 .checked_mul(i64::from(pattern.cols))
                 .ok_or("lookup4 MatMul: weight size overflows")?;
@@ -672,9 +654,9 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
                 return Err("lookup4 MatMul: live immutable packed/scale dtype or extent differs from the recognized weight recipe".into());
             }
             for (input, expected) in [
-                (&pattern.packed, p.count),
+                (pattern.packed, p.count),
                 (
-                    &pattern.scales,
+                    pattern.scales,
                     s.count
                         .checked_mul(4)
                         .ok_or("lookup4 MatMul: scale byte count overflows")?,
@@ -714,8 +696,8 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         decoded_gemm(ctx, pattern, x)?
     } else {
         let x = ctx.contiguous(x)?;
-        let packed = ctx.resolve(&pattern.packed)?;
-        let scales = ctx.resolve(&pattern.scales)?;
+        let packed = ctx.resolve(pattern.packed)?;
+        let scales = ctx.resolve(pattern.scales)?;
         let book_key = format!("__lookup4_book__{:?}", pattern.book.map(f32::to_bits));
         let book = if let Some(cached) = ctx.cache_get(&book_key) {
             cached
@@ -804,7 +786,11 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         ctx.keep(output.get(0))
     };
     ctx.bind(&node.outputs[0], y);
-    Ok(true)
+    #[cfg(feature = "fusion-ablation")]
+    if node.lookup_rewrite && m > 0 {
+        ctx.record_dispatch(crate::fusion::Rules::MlxLut4);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -834,10 +820,7 @@ mod tests {
     }
 
     #[cfg(feature = "fusion-ablation")]
-    #[test]
-    fn lookup_control_preserves_shared_and_observable_decoders() {
-        use crate::fusion::Rules;
-        use nxrt_optimizer::ablation::Ablation;
+    fn lookup_source() -> Vec<NodeDesc> {
         let mut nodes = Vec::new();
         let ints = |xs: &[i64]| {
             initializer(
@@ -872,7 +855,12 @@ mod tests {
         let x = emit(
             "Cast",
             "bytes",
-            vec![initializer("packed", vec![0; 8], UINT8, 8)],
+            vec![initializer(
+                "packed",
+                vec![0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0],
+                UINT8,
+                8,
+            )],
         );
         let hi = emit("Div", "hi", vec![x.clone(), ints(&[16])]);
         let lo = emit("Mod", "lo", vec![x, ints(&[16])]);
@@ -883,12 +871,23 @@ mod tests {
         let values = emit(
             "Gather",
             "values",
-            vec![initializer("book", vec![0; 64], FLOAT, 16), idx],
+            vec![
+                initializer(
+                    "book",
+                    (0..16).flat_map(|i| (i as f32).to_le_bytes()).collect(),
+                    FLOAT,
+                    16,
+                ),
+                idx,
+            ],
         );
         let scales = emit(
             "Unsqueeze",
             "s",
-            vec![initializer("scales", vec![0; 4], FLOAT, 1), ints(&[1])],
+            vec![
+                initializer("scales", 0.5f32.to_le_bytes().to_vec(), FLOAT, 1),
+                ints(&[1]),
+            ],
         );
         let scaled = emit("Mul", "scaled", vec![values, scales]);
         let flat = emit("Reshape", "flat", vec![scaled, ints(&[-1])]);
@@ -905,6 +904,123 @@ mod tests {
         };
         emit("MatMul", "y", vec![a.clone(), w.clone()]);
         emit("MatMul", "z", vec![a, w]);
+        nodes
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn selected_lookup_replays_after_dropping_source_and_plan() -> anyhow::Result<()> {
+        use nxrt_ir::{
+            Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
+        };
+        use nxrt_loader::{Model, encode_model, load_model_ir_bytes};
+        use nxrt_optimizer::ablation::Ablation;
+        let bytes = {
+            let mut nodes = lookup_source();
+            recognize(&Ablation::default(), &mut nodes, &HashSet::new());
+            assert_eq!(nodes.len(), 2);
+            let call = &nodes[0];
+            // Export the selected descriptor without consulting the matcher or
+            // privately decoded recipe. Copy only standard ONNX fields.
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 29);
+            graph.set_opset_import(&call.domain, call.since_version as u64);
+            let mut inputs = Vec::new();
+            for input in &call.inputs {
+                let id = if let Some(data) = &input.init {
+                    let dtype = match data.dtype {
+                        UINT8 => DataType::Uint8,
+                        FLOAT => DataType::Float32,
+                        other => panic!("unexpected initializer {other}"),
+                    };
+                    let id =
+                        graph.create_named_value(&input.name, dtype, static_shape([data.count]));
+                    graph.set_initializer(
+                        id,
+                        WeightRef::Inline(Arc::new(TensorData::from_raw(
+                            dtype,
+                            vec![data.count],
+                            data.owned.as_deref().unwrap().to_vec(),
+                        ))),
+                    );
+                    id
+                } else {
+                    let id = graph.create_named_value(
+                        &input.name,
+                        DataType::Float32,
+                        static_shape([1, 4]),
+                    );
+                    graph.add_input(id);
+                    id
+                };
+                inputs.push(Some(id));
+            }
+            let y = graph.create_named_value(
+                &call.outputs[0].name,
+                DataType::Float32,
+                static_shape([1, 4]),
+            );
+            graph.add_output(y);
+            let mut op = Node::new(NodeId(0), call.op_type.clone(), inputs, vec![y])
+                .with_domain(&call.domain);
+            for (k, &v) in &call.ints {
+                op.attributes.insert(k.clone(), Attribute::Int(v));
+            }
+            for (k, v) in &call.int_arrays {
+                op.attributes.insert(k.clone(), Attribute::Ints(v.clone()));
+            }
+            graph.insert_node(op);
+            encode_model(&Model::new(&graph))?
+        };
+        let graph = load_model_ir_bytes(&bytes, &Default::default())?;
+        drop(bytes);
+        let mut calls = crate::plan_builder::replay_fixture(&graph, "a", "y");
+        drop(graph);
+        assert_eq!(calls.len(), 1);
+        let mut call = calls.pop().unwrap();
+        assert!(!call.lookup_rewrite);
+        // Bind the fixture on the MLX CPU stream, independently of a host ABI.
+        call.inputs[0].source = Src::Intermediate;
+        call.outputs[0].external = false;
+        let stream = Stream::new_default_cpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let values = [1f32, 0., 0., 0.];
+        let a = ctx.from_host(values.as_ptr().cast(), &[1, 4], F32);
+        ctx.bind(
+            &OutRef {
+                name: "a".into(),
+                external: false,
+                ctx_index: 0,
+                otype: FLOAT,
+            },
+            a,
+        );
+        crate::registry::translate(&mut ctx, &call).unwrap();
+        let mut y = TensorRef::absent();
+        y.name = "y".into();
+        y.source = Src::Intermediate;
+        let out = ctx.resolve(&y).unwrap();
+        let out = ctx.contiguous_eval(out).unwrap();
+        assert_eq!(ctx.shape_of(out), [1, 4]);
+        // SAFETY: the evaluated FP32 array above owns four contiguous values.
+        let data = unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(out), 4) };
+        assert_eq!(data, [0.5, 1., 1.5, 2.]);
+        Ok(())
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn lookup_control_preserves_shared_and_observable_decoders() {
+        use crate::fusion::Rules;
+        use nxrt_optimizer::ablation::Ablation;
+        let nodes = lookup_source();
         let off = Ablation::default()
             .without_exact([Rules::MlxLut4])
             .observed();
@@ -912,7 +1028,7 @@ mod tests {
         let len = nodes.len();
         recognize(&off, &mut original, &HashSet::new());
         assert_eq!(original.len(), len);
-        assert!(original.iter().all(|n| n.lut4.is_none()));
+        assert!(original.iter().all(|n| n.domain != wire::DOMAIN));
         assert_eq!(off.snapshot()[&Rules::MlxLut4].skipped, 2);
         for visible in [false, true] {
             let policy = Ablation::default().observed();
@@ -924,7 +1040,10 @@ mod tests {
             };
             recognize(&policy, &mut graph, &outputs);
             assert_eq!(graph.len(), if visible { len } else { 2 });
-            assert_eq!(graph.iter().filter(|n| n.lut4.is_some()).count(), 2);
+            assert_eq!(
+                graph.iter().filter(|n| wire::decode(n).is_some()).count(),
+                2
+            );
             let counts = policy.snapshot();
             assert_eq!(counts[&Rules::MlxLut4].proposals, 2);
             assert_eq!(counts[&Rules::MlxLut4].changed, 0);
@@ -1002,8 +1121,8 @@ mod tests {
                 node.name = "same_name_in_both_branches".into();
                 node.inputs = vec![input.clone()];
                 node.outputs = vec![output("y")];
-                node.lut4 = Some(Box::new(pattern));
-                assert!(execute(&mut ctx, &node).unwrap());
+                pattern.lower(&mut node);
+                crate::registry::translate(&mut ctx, &node).unwrap();
                 let mut yref = TensorRef::absent();
                 yref.name = "y".into();
                 yref.source = Src::Intermediate;

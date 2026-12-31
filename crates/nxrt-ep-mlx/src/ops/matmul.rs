@@ -308,11 +308,6 @@ fn cdist_op(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<(), MlxErro
 }
 
 fn matmul_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
-    if super::lut4::execute(ctx, n)? {
-        #[cfg(feature = "fusion-ablation")]
-        ctx.record_dispatch(crate::fusion::Rules::MlxLut4);
-        return Ok(());
-    }
     if super::packed::execute(ctx, n)? {
         #[cfg(feature = "fusion-ablation")]
         ctx.record_dispatch(crate::fusion::packed_rule(n));
