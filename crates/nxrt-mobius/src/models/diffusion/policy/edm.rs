@@ -97,25 +97,7 @@ impl Schedule {
             &[(&active).into(), (&ratio).into(), Input::F32(0.)],
             &[],
         )?;
-        // Midpoint correction h_i / (2 h_{i-1}). Clamping the next index
-        // makes the final correction zero. Startup has no usable history.
-        let later = op.onnx("Gather", &[(&log).into(), (&next).into()], &[])?;
-        let h = op.sub(&log, &later)?;
-        let prev = op.onnx("Sub", &[(&i).into(), Input::I64(1)], &[])?;
-        let prev = op.onnx("Gather", &[(&h).into(), (&prev).into()], &[])?;
-        let valid = op.onnx("Greater", &[(&prev).into(), Input::F32(0.)], &[])?;
-        let safe = op.onnx(
-            "Where",
-            &[(&valid).into(), (&prev).into(), Input::F32(1.)],
-            &[],
-        )?;
-        let relative = op.div(&h, &safe)?;
-        let half = op.onnx("Mul", &[(&relative).into(), Input::F32(0.5)], &[])?;
-        let correction = op.onnx(
-            "Where",
-            &[(&valid).into(), (&half).into(), Input::F32(0.)],
-            &[],
-        )?;
+        let correction = midpoint_correction(&mut op, &log, &next, &i)?;
         let (rows, count) =
             schedule::rows_and_count(&mut op, [time, scale, skip, gain, ratio, correction])?;
         g.output("rows", &rows)?;
@@ -141,6 +123,29 @@ pub fn update(shape: [usize; 3], limits: Limits) -> Result<Graph> {
     let state = input("state")?;
     let prediction = input("prediction")?;
     let previous = input("previous")?;
+    midpoint_update(g, row, state, prediction, previous, false)
+}
+
+/// Variance-preserving DPM-Solver++ carries the previous clean prediction.
+/// Noise and signal have independent gains, unlike the EDM parameterization.
+pub fn discrete_update(shape: LatentShape, limits: Limits) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let dims = shape.dims(&mut g, false)?;
+    let row = schedule_row(&mut g, WIDTH + 1)?;
+    let state = g.input("state", F, dims.clone())?;
+    let prediction = g.input("prediction", F, dims.clone())?;
+    let previous = g.input("previous", F, dims)?;
+    midpoint_update(g, row, state, prediction, previous, true)
+}
+
+fn midpoint_update(
+    mut g: GraphBuilder,
+    row: Value,
+    state: Value,
+    prediction: Value,
+    previous: Value,
+    separate_gain: bool,
+) -> Result<Graph> {
     let mut op = g.ops();
     let skip = column(&mut op, &row, 2)?;
     let gain = column(&mut op, &row, 3)?;
@@ -152,11 +157,44 @@ pub fn update(shape: [usize; 3], limits: Limits) -> Result<Graph> {
     let diff = op.sub(&current, &previous)?;
     let adjust = op.mul(&diff, &correction)?;
     let estimate = op.add(&current, &adjust)?;
-    let weight = op.onnx("Sub", &[Input::F32(1.), (&ratio).into()], &[])?;
+    let weight = if separate_gain {
+        column(&mut op, &row, 6)?
+    } else {
+        op.onnx("Sub", &[Input::F32(1.), (&ratio).into()], &[])?
+    };
     let clean = op.mul(&estimate, &weight)?;
     let retained = op.mul(&state, &ratio)?;
     let next = op.add(&retained, &clean)?;
     g.output("next", &next)?;
     g.output("current", &current)?;
     g.finish()
+}
+
+pub(super) fn midpoint_correction(
+    op: &mut OpBuilder<'_>,
+    log: &Value,
+    next: &Value,
+    i: &Value,
+) -> Result<Value> {
+    // Midpoint correction h_i / (2 h_{i-1}). Clamping the next index
+    // makes the final correction zero. Startup has no usable history.
+    let later = op.onnx("Gather", &[log.into(), next.into()], &[])?;
+    let h = op.sub(log, &later)?;
+    let prev = op.onnx("Sub", &[i.into(), Input::I64(1)], &[])?;
+    let prev = op.onnx("Gather", &[(&h).into(), (&prev).into()], &[])?;
+    let valid = op.onnx("Greater", &[(&prev).into(), Input::F32(0.)], &[])?;
+    let safe = op.onnx(
+        "Where",
+        &[(&valid).into(), (&prev).into(), Input::F32(1.)],
+        &[],
+    )?;
+    let relative = op.div(&h, &safe)?;
+    let half = op.onnx("Mul", &[(&relative).into(), Input::F32(0.5)], &[])?;
+    let correction = op.onnx(
+        "Where",
+        &[(&valid).into(), (&half).into(), Input::F32(0.)],
+        &[],
+    )?;
+
+    Ok(correction)
 }

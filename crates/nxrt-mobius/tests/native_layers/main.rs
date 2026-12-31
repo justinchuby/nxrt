@@ -242,6 +242,12 @@ fn diffusion_schedules_build_only_the_requested_grid_and_gains() {
     };
     for (grid, edit) in [
         (
+            Grid::DpmMidpoint {
+                alpha: vec![0.99, 0.9, 0.8, 0.7],
+            },
+            Some(EditStrength::Request { default: 0.5 }),
+        ),
+        (
             Grid::Flow {
                 shift: FlowShift::Fixed(2.),
             },

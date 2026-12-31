@@ -76,7 +76,7 @@ pub fn import_conditioned_image_flow(
     assemble(root, Captions::Flow(text_tokens), admission, o)
 }
 
-/// DDIM with precomputed PixArt or Latte caption states.
+/// DDIM or deterministic DPM-Solver++ with precomputed PixArt or Latte caption states.
 pub fn import_conditioned_patch(
     root: &Path,
     text_tokens: usize,
@@ -129,37 +129,45 @@ pub(super) fn assemble(
             && text_tokens.is_none_or(|n| (1..=MAX_TEXT_TOKENS).contains(&n)),
         "invalid flow steps or caption length"
     );
-    let class = match profile {
-        Profile::DiT => "DiTTransformer2DModel",
-        Profile::Sd3 => "SD3Transformer2DModel",
-        Profile::Aura => "AuraFlowTransformer2DModel",
-        Profile::PixArtAlpha | Profile::PixArtSigma => "PixArtTransformer2DModel",
-        Profile::Latte => "LatteTransformer3DModel",
+    let classes: &[&str] = match profile {
+        Profile::DiT => &["DiTTransformer2DModel"],
+        Profile::Sd3 => &["SD3Transformer2DModel"],
+        Profile::Aura => &["AuraFlowTransformer2DModel"],
+        Profile::PixArtAlpha | Profile::PixArtSigma => crate::patch::PIXART_CLASSES,
+        Profile::Latte => &["LatteTransformer3DModel"],
     };
     let sd3 = profile == Profile::Sd3;
-    let read = |dir: &str, role, declaration, name: &str| {
-        let class = recipe::declared_class(dir, declaration, "diffusers", &[name])?;
+    let read = |dir: &str, role, declaration, classes: &[&str]| {
+        let class = recipe::declared_class(dir, declaration, "diffusers", classes)?;
         Component::read(root.join(dir), role, class, cfg)
     };
     let model = read(
         "transformer",
         Role::Denoiser,
         index.transformer.clone(),
-        class,
+        classes,
     )?;
-    let vae = read("vae", Role::Autoencoder, index.vae.clone(), "AutoencoderKL")?;
+    let vae = read(
+        "vae",
+        Role::Autoencoder,
+        index.vae.clone(),
+        &["AutoencoderKL"],
+    )?;
     let scheduler = read(
         "scheduler",
         Role::Scheduler,
         index.scheduler.clone(),
         if discrete {
-            "DDIMScheduler"
+            &["DDIMScheduler", crate::schedule::DPM]
         } else {
-            "FlowMatchEulerDiscreteScheduler"
+            &["FlowMatchEulerDiscreteScheduler"]
         },
     )?;
+    let midpoint = scheduler.class == crate::schedule::DPM;
     let sampling_grid = || {
-        if discrete {
+        if midpoint {
+            scheduler.midpoint_grid(o.steps)
+        } else if discrete {
             scheduler.sampling_grid(o.steps)
         } else {
             scheduler.training_flow(!sd3)
@@ -276,9 +284,21 @@ pub(super) fn assemble(
         sampling_grid,
         &mut stages,
     )?;
+    let prepare_graph = |guided| {
+        if midpoint {
+            shape.prepare_midpoint(limits, guided)
+        } else {
+            step.prepare(limits, guided, f, false)
+        }
+    };
+    let solver = if midpoint {
+        nxrt_mobius::models::diffusion::policy::edm::discrete_update(shape, limits)?
+    } else {
+        step.solver(limits, f)?
+    };
     stages.extend([
-        Stage::policy("prepare", step.prepare(limits, guided, f, false)?),
-        Stage::policy("solver", step.solver(limits, f)?),
+        Stage::policy("prepare", prepare_graph(guided)?),
+        Stage::policy("solver", solver),
     ]);
     let mut requests = requests.map_primary_and_latent(|request| {
         scheduled(
@@ -475,10 +495,7 @@ pub(super) fn assemble(
         transform("pixels", limits, &image, 0.5, 0.5, true)?,
     ]);
     let positive = if guided && (dit || assets.is_some()) {
-        stages.push(Stage::policy(
-            "prepare_positive",
-            step.prepare(limits, false, f, false)?,
-        ));
+        stages.push(Stage::policy("prepare_positive", prepare_graph(false)?));
         Some(prepare("prepare_positive"))
     } else {
         None
@@ -490,13 +507,19 @@ pub(super) fn assemble(
     if video {
         pixels.shape[0] = TensorDimension::Symbol("decoded_frames".into());
     }
+    let wf = if midpoint {
+        wf.state("previous", state_cell(state.clone(), "initial_noise"))
+    } else {
+        wf
+    };
     let wf = wf
         .state("state", state_cell(state, "initial_noise"))
         .output_raw("image", rgb_output(pixels, video))
-        .step(first_order_loop(
+        .step(denoising_loop(
             prediction,
             guided.then_some("guidance_scale"),
             positive,
+            midpoint,
         )?);
     let (wf, source) = if video {
         // Keep the complete state for all temporal attention. Avoid a full

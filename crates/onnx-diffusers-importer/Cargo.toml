@@ -10,6 +10,8 @@ categories = ["science", "parser-implementations"]
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
+prost.workspace = true
 nxrt-loader.workspace = true
 nxrt-ir.workspace = true
 nxrt-mobius.workspace = true

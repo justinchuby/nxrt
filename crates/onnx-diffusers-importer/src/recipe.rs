@@ -316,7 +316,11 @@ impl Component {
             _ => "config.json",
         };
         let config_path = dir.join(filename);
-        let config: Value = read_json(&config_path, limits)?;
+        let config: Value = if role == Scheduler && classes == [schedule::DPM] {
+            schedule::read_midpoint_config(&config_path, limits)?
+        } else {
+            read_json(&config_path, limits)?
+        };
         ensure!(
             config.is_object()
                 && config.get("auto_map").is_none()

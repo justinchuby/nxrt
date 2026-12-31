@@ -222,10 +222,10 @@ pub(super) fn assemble(
             "state",
             state_cell(contract("float32", &dims)?, "initial_noise"),
         )
-        .step(first_order_loop(
+        .step(denoising_loop(
             prediction(),
             o.guidance_scale.map(|_| "guidance_scale"),
-            None,
+            None, false,
         )?);
     finish_video(wf, primary, stages, image, dtype, limits, assets)
 }

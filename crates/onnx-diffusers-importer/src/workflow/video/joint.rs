@@ -187,6 +187,6 @@ pub(super) fn assemble(
         ],
         [("noise_pred", "prediction")],
     );
-    let wf = wf.step(first_order_loop(prediction, None, None)?);
+    let wf = wf.step(denoising_loop(prediction, None, None, false)?);
     finish_video(wf, primary, stages, image, f, limits, None)
 }

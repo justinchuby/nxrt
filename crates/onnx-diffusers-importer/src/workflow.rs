@@ -2070,23 +2070,44 @@ fn solve(base: &str, estimate: &str) -> WorkflowStep {
     )
 }
 
-fn first_order_loop(
+fn denoising_loop(
     prediction: WorkflowStep,
     scale: Option<&str>,
     positive: Option<WorkflowStep>,
+    midpoint: bool,
 ) -> Result<WorkflowStep> {
     let (mut body, estimate) = if let Some(scale) = scale {
         guided_prediction(prepare("prepare"), [prediction], positive, scale, [])
     } else {
         (vec![prepare("prepare"), prediction], "prediction")
     };
-    body.push(solve("state", estimate));
     let carry = WorkflowCarry {
         cell: "state".into(),
         initial: Some("initial_noise".into()),
         next: "updated".into(),
     };
-    sampling_loop(body, vec![carry])
+    let mut carries = vec![carry];
+    if midpoint {
+        body.push(invoke(
+            "solver",
+            [
+                ("state", "state"),
+                ("prediction", estimate),
+                ("previous", "previous"),
+                ("step", "index"),
+                ("schedule", "schedule"),
+            ],
+            [("next", "updated"), ("current", "clean")],
+        ));
+        carries.push(WorkflowCarry {
+            cell: "previous".into(),
+            initial: Some("initial_noise".into()),
+            next: "clean".into(),
+        });
+    } else {
+        body.push(solve("state", estimate));
+    }
+    sampling_loop(body, carries)
 }
 
 fn guided_prediction(

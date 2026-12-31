@@ -56,6 +56,9 @@ impl Solver {
 }
 
 pub enum Grid {
+    /// Cumulative training signal powers for epsilon prediction, linspace
+    /// spacing and second-order DPM-Solver++ with a zero final sigma.
+    DpmMidpoint { alpha: Vec<f64> },
     Discrete {
         alpha: Vec<f64>,
         spacing: Spacing,
@@ -330,7 +333,7 @@ impl Step {
             self.shape
                 .prepare_unscaled(limits, guided, dtype, shared, 1.)
         } else {
-            self.shape.prepare_rows(limits, guided, dtype, shared)
+            self.shape.prepare_rows(limits, guided, dtype, shared, 4)
         }
     }
 
@@ -378,6 +381,7 @@ impl Grid {
     /// Specialize only exact unit columns. All other gains stay request-dependent.
     pub fn step(&self, shape: LatentShape) -> Step {
         let (unit_input, unit_state) = match self {
+            Self::DpmMidpoint { .. } => (true, false),
             Self::Flow { .. } | Self::FlowLinspace { .. } => (true, true),
             Self::Discrete { solver, .. } => match solver {
                 Solver::Euler { prediction } => (false, *prediction == Prediction::Epsilon),
@@ -539,6 +543,11 @@ impl Grid {
         let retry = self.uses_history();
         let max = match &self {
             Self::Flow { .. } | Self::FlowLinspace { .. } => 10000,
+            Self::DpmMidpoint { alpha } => {
+                // Include the clean endpoint in linspace, then discard it.
+                // More steps would repeat a coordinate and give zero log distance.
+                alpha.len().saturating_sub(1).min(10000)
+            }
             Self::Discrete { alpha, spacing, .. } => {
                 if retry && !matches!(spacing, Spacing::Leading { .. }) {
                     return Err(invalid("PNDM requires leading spacing"));
@@ -582,6 +591,19 @@ impl Grid {
         let shape = op.shape(&seq)?;
         let unit = op.onnx("Expand", &[(&one).into(), (&shape).into()], &[])?;
         let (time, scale, state, estimate, sigma, source, noise) = match self {
+            Self::DpmMidpoint { alpha } => {
+                let (rows, count, source, noise) =
+                    midpoint_rows(&mut op, &alpha, &steps, &seq, &top, unit)?;
+                g.output("rows", &rows)?;
+                g.output("evaluations", &count)?;
+                g.output("sigma", &one)?;
+                g.output("source_gain", &source)?;
+                g.output("noise_gain", &noise)?;
+                if let Some(ids) = time_ids {
+                    g.output("time_ids", &ids)?;
+                }
+                return g.finish();
+            }
             Self::FlowLinspace {
                 shift,
                 training_steps,
@@ -910,4 +932,59 @@ fn initialize_graph(limits: Limits, shape: LatentShape, edit: bool) -> Result<Gr
     }
     g.output("mixed", &mixed)?;
     g.finish()
+}
+
+fn midpoint_rows(
+    op: &mut OpBuilder<'_>,
+    alpha: &[f64],
+    steps: &Value,
+    seq: &Value,
+    top: &Value,
+    unit: Value,
+) -> Result<(Value, Value, Value, Value)> {
+    let sigmas: Vec<_> = alpha
+        .iter()
+        .map(|&a| ((1. - a) / a).sqrt() as f32)
+        .collect();
+    if alpha.len() > 100000
+        || !sigmas.iter().all(|&x| x > 0. && (x * x).is_finite())
+        || !sigmas.windows(2).all(|s| s[0].ln() < s[1].ln())
+    {
+        return Err(invalid("expected finite, increasing DPM noise levels"));
+    }
+    let rank = op.onnx("Add", &[seq.into(), Input::I64(1)], &[])?;
+    let idx = rounded_ratio(op, &rank, alpha.len() as i64 - 1, steps)?;
+    let time = op.cast(&idx, F)?;
+    let training = table(op, sigmas.into_iter())?;
+    let raw = gather(op, &training, &idx)?;
+    let log = op.onnx("Log", &[(&raw).into()], &[])?;
+    let i = op.sub(top, seq)?;
+    let next = op.onnx("Add", &[(&i).into(), Input::I64(1)], &[])?;
+    let next = op.onnx("Min", &[(&next).into(), top.into()], &[])?;
+    let correction = edm::midpoint_correction(op, &log, &next, &i)?;
+    let active = op.onnx("Greater", &[seq.into(), Input::I64(0)], &[])?;
+    let following = gather(op, &raw, &next)?;
+    let following = op.onnx(
+        "Where",
+        &[(&active).into(), (&following).into(), Input::F32(0.)],
+        &[],
+    )?;
+    // raw = sigma / alpha. Recover signal and noise on the unit circle.
+    let norm = |op: &mut OpBuilder<'_>, x: &Value| {
+        let square = op.mul(x, x)?;
+        let v = op.add(&square, &unit)?;
+        op.onnx("Sqrt", &[(&v).into()], &[])
+    };
+    let skip = norm(op, &raw)?;
+    let end = norm(op, &following)?;
+    let source = op.div(&unit, &skip)?;
+    let noise = op.div(&raw, &skip)?;
+    let gain = op.onnx("Neg", &[(&raw).into()], &[])?;
+    let relative = op.div(&following, &raw)?;
+    let residual = op.sub(&unit, &relative)?;
+    let weight = op.div(&residual, &end)?;
+    let scaled = op.mul(&relative, &skip)?;
+    let ratio = op.div(&scaled, &end)?;
+    let (rows, count) = rows_and_count(op, [time, unit, skip, gain, ratio, correction, weight])?;
+    Ok((rows, count, column(op, &source, 0)?, column(op, &noise, 0)?))
 }

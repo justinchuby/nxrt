@@ -264,7 +264,11 @@ impl LatentShape {
 
     /// Scale and optionally duplicate the batch. A training timestep can be fractional.
     pub fn prepare(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
-        self.prepare_rows(limits, guided, dtype, false)
+        self.prepare_rows(limits, guided, dtype, false, 4)
+    }
+
+    pub fn prepare_midpoint(self, limits: Limits, guided: bool) -> Result<Graph> {
+        self.prepare_rows(limits, guided, F, false, 7)
     }
 
     /// Prepare an unscaled flow state. The grid stores normalized time,
@@ -300,7 +304,7 @@ impl LatentShape {
 
     /// Keep one timestep per physical frame, shared by both guidance branches.
     pub fn prepare_clip(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
-        self.prepare_rows(limits, guided, dtype, true)
+        self.prepare_rows(limits, guided, dtype, true, 4)
     }
 
     fn prepare_rows(
@@ -309,11 +313,12 @@ impl LatentShape {
         guided: bool,
         dtype: DataType,
         shared: bool,
+        width: usize,
     ) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let dims = self.dims(&mut g, guided)?;
         let state = g.input("state", F, dims)?;
-        let row = schedule_row(&mut g, 4)?;
+        let row = schedule_row(&mut g, width)?;
         prepare_inputs(&mut g, &state, &row, guided, dtype, shared)?;
         g.finish()
     }
@@ -1159,6 +1164,88 @@ mod tests {
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
+    }
+    #[test]
+    fn discrete_midpoint_matches_diffusers_and_restarts_after_edit() {
+        let limits = Limits {
+            max_nodes: 256,
+            max_inline_bytes: 65536,
+        };
+        let shape = LatentShape::Spatial {
+            batch: 1,
+            channels: 1,
+            height: 1,
+            width: 1,
+        };
+        let mut update = session(edm::discrete_update(shape, limits).unwrap());
+        let mut prepare = session(shape.prepare_midpoint(limits, false).unwrap());
+        let sample = |v| Tensor::from_f32(&[1, 1, 1, 1], &[v]).unwrap();
+        // Diffusers 0.35.2, linear betas and epsilon = .31 x + .00012 t.
+        // The final case starts from the last three rows of a seven-step grid.
+        for (n, edit, times, expected) in [
+            (1, None, vec![999], vec![6.111281]),
+            (2, None, vec![999, 500], vec![1.8881543, 4.547664]),
+            (
+                4,
+                None,
+                vec![999, 749, 500, 250],
+                vec![0.5446044, 1.5334293, 2.7419407, 2.9541242],
+            ),
+            (
+                7,
+                Some(0.5),
+                vec![428, 285, 143],
+                vec![0.2890404, 0.321644, 0.3010603],
+            ),
+        ] {
+            let mut power = 1.;
+            let alpha = (0..1000)
+                .map(|j| {
+                    power *= 1. - (0.0001 + 0.0199 * j as f64 / 999.);
+                    power
+                })
+                .collect();
+            let mut grid = session(
+                schedule::Grid::DpmMidpoint { alpha }
+                    .build(limits, edit)
+                    .unwrap(),
+            );
+            let run = |grid: &mut InferenceSession, n| {
+                grid.run(&[("steps", &Tensor::from_i64(&[], &[n]).unwrap())])
+                    .ok()
+            };
+            assert!(run(&mut grid, 1000).is_none());
+            let outputs = run(&mut grid, n).unwrap();
+            assert_eq!(outputs[1].to_vec_i64(), [times.len() as i64]);
+            let rows = &outputs[0];
+            let mut state = sample(0.23);
+            let mut previous = sample(0.23);
+            for (i, (t, target)) in times.into_iter().zip(expected).enumerate() {
+                let step = Tensor::from_i64(&[], &[i as i64]).unwrap();
+                let point = prepare
+                    .run(&[("state", &state), ("step", &step), ("schedule", rows)])
+                    .unwrap();
+                assert_eq!(point[1].to_vec_f32(), [t as f32]);
+                let prediction = sample(0.31 * point[0].to_vec_f32()[0] + 0.00012 * t as f32);
+                [state, previous] = update
+                    .run(&[
+                        ("state", &state),
+                        ("step", &step),
+                        ("schedule", rows),
+                        ("prediction", &prediction),
+                        ("previous", &previous),
+                    ])
+                    .unwrap()
+                    .try_into()
+                    .ok()
+                    .unwrap();
+                let actual = state.to_vec_f32()[0];
+                assert!(
+                    (actual - target).abs() < 2e-5 * (1. + actual.abs()),
+                    "{n}/{i}: {actual} vs {target}"
+                );
+            }
+        }
     }
     #[test]
     fn edm_midpoint_matches_diffusers_across_requests() {
