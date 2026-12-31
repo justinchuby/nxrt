@@ -1,5 +1,7 @@
 # 4 · Two loops of development
 
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 A stable contract makes a local optimization possible. A contract held fixed
 forever can make a better design impossible.
 
@@ -11,7 +13,7 @@ history in pages may spend much of its time satisfying the interface.
 
 This is a question about what callers actually need. Some need the explicit
 tensor. Others only need to pass a valid successor to the next operation.
-The distinction belongs in an architectural decision.
+The architect has to decide which of those obligations the interface should impose.
 
 ## The inner loop changes the implementation
 

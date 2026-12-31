@@ -1,5 +1,7 @@
 # Building a portable model
 
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 **Decision.** Resolve each fact where the evidence for it exists. A weight
 file can tell us the stored shape of a matrix. It cannot tell us which
 output is safe to publish to a chat client.

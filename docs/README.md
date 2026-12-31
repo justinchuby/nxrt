@@ -4,6 +4,11 @@ Start here to find a current guide or contract. Follow the [archive](archive/REA
 for superseded proposals, or the [benchmark index](benchmarks/README.md) for
 dated performance evidence.
 
+The white paper, runtime architecture and decision notes show ISO 8601
+timestamps with a UTC offset. Keep the original creation time when editing
+a page. Update its last-modified time when revising the text. Check the
+cited build and measurement date separately when assessing performance.
+
 ## Start here
 
 | If you want | Read |

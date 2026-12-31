@@ -1,5 +1,7 @@
 # 2 · Contracts define the limits of autonomy
 
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 Consider a projection that adds bias and then applies an activation. An agent
 proposes folding all three operations into one kernel. The dimensions match,
 and the return type is unchanged. Is that enough?
@@ -28,16 +30,16 @@ what the common path pays when the feature is unused. Sometimes a longer,
 isolated implementation removes several fragile exceptions elsewhere.
 Counting lines alone would penalize that improvement.
 
-**Divide the search.** A contract between roles lets independent agents
-replace internals without coordinating every edit.
+**Divide the search.** A shared contract lets agents replace
+implementations independently without coordinating every edit.
 
 ```text
                     shared operator semantics
-                    /          |           \\
+                    /          |           \
              CPU kernels   GPU lowering   NPU compiler
                  |              |               |
              local tests    local tests     local tests
-                    \\           |           /
+                    \           |           /
                    integrated workload evaluation
 ```
 

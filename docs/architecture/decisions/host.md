@@ -1,5 +1,7 @@
 # Cooperative scheduling on a shared machine
 
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 **Design target.** An application can run a single graph in-process with
 no host adapter. A browser or OS may know that a tab became hidden, an
 audio deadline is approaching or a device budget is shrinking. Let it
@@ -26,7 +28,7 @@ device queues ──► completion ──► progress, reclaim and deadline repo
 
 A service authenticates clients and chooses effective priorities. A sandboxed
 client cannot grant itself device access or inspect another tenant's cache.
-Keep identifiers scoped to the broker. On process death stop admitting work
+Keep identifiers scoped to the broker. When a client exits, stop admitting work
 for that scope. Retire unique resources after outstanding uses complete.
 A late message from an old epoch cannot restore a revoked grant.
 

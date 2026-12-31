@@ -1,5 +1,7 @@
 # 3 · What counts as an improvement?
 
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 A laptop application loads a model, answers one question and exits. A server
 keeps the same model resident for days. Both teams ask us to make inference
 faster. They may rationally choose opposite implementations.
@@ -11,7 +13,7 @@ Consider two **illustrative** candidates, ignoring costs common to both.
 | A | 20 ms | 5 ms | 0 MiB |
 | B | 220 ms | 3 ms | 128 MiB |
 
-B recovers its 200 ms preparation cost after 100 calls. It wins on elapsed
+B recovers its extra 200 ms of preparation after 100 calls. It wins on elapsed
 time after that point if the workload stays stable. On a device where the
 extra memory displaces another active model, the simple calculation breaks
 down. If it exceeds a hard admission limit, B is ineligible.

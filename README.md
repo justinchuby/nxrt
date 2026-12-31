@@ -321,6 +321,7 @@ Start with the [documentation index](docs/README.md). Design documents can
 include proposed work; use implementation notes, tests, and dated validation
 records to establish what a particular revision supports.
 
+- [White paper · Designing for continuous optimization](docs/whitepaper/README.md).
 - [Runtime architecture and design principles](docs/architecture/RUNTIME_ARCHITECTURE.md) and [inference contracts](docs/architecture/DESIGN.md).
 - [Crate boundaries and inventory](docs/architecture/CRATE_BOUNDARIES.md).
 - [Execution-provider conformance](docs/execution/EP_CONFORMANCE.md) and [claim diagnostics](docs/execution/EP_CLAIM_DIAGNOSTICS.md).

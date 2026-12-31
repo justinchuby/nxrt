@@ -1,11 +1,13 @@
 # 7 · State outlives a call
 
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 A coding assistant has read a repository. It generates a tool call and
 waits. The tool returns a long log. The user then asks to explore two
 different fixes from the same point.
 
 The useful object is the history that both alternatives can safely continue.
-A pointer to the decoder's temporary buffers says little about that history.
+A pointer to the decoder's buffers leaves important questions unanswered.
 Who owns it while the tool runs? Can one branch overwrite a page the other
 still reads? What happens if verification accepts only part of a proposal?
 

@@ -14,7 +14,7 @@ those decisions to Native execution and the more specific contracts below.
 - Prepare reusable implementations inside execution providers. The runtime
   admits calls and coordinates live resources across components and sessions.
 - Runtime behavior is selected by typed features and capabilities, never model names.
-- Invalid or unsupported packages fail at load and document input cannot panic.
+- Reject invalid packages at load time. Malformed input must never cause a panic.
 - Side effects, state, RNG, placement, and package boundaries are explicit.
 
 ## Execution architecture

@@ -1,5 +1,7 @@
 # How NXRT prepares computation and schedules inference
 
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 **Any Model, Anywhere.**
 
 **Keep the core small. Make capabilities composable. Pay only for what you use.**
@@ -271,7 +273,7 @@ where the backend permits it.
 
 Move invariant work out of the per-node loop. Keep a dynamic step at a
 data-dependent shape, branch or routing decision and resume prepared work
-after it. An incorrect guard must fail before effects. After a partial
+after it. Check the guards before any observable effect. After a partial
 submission, honor the transaction's recovery and retry rules before any
 re-execution. Replaying computation never replays an old state transition.
 

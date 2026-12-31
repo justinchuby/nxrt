@@ -1,5 +1,7 @@
 # 6 · The cost of a prepared call
 
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 Imagine hand-writing the inner loop of a model. The weights are already
 packed. The buffer offsets are known. The loop calls a handful of tuned
 kernels. A general runtime should be able to approach that cost when it
@@ -22,7 +24,7 @@ portable graph → required validation → eligible region
                      recognition, optional rewrites, kernel choices
                                            |
                                prepared executable
-                                 /             \\
+                                 /             \
                        call A bindings      call B bindings
 ```
 
@@ -38,12 +40,13 @@ JIT, intermediate language for loops or scheduling DSL would need to justify
 its cost independently. A sequence of calls to handwritten kernels is a
 perfectly useful compilation result.
 
-## How much preparation pays?
+## When does preparation pay off?
 
 The repository's [decoder experiment](../benchmarks/decoder-plans.md)
 compared one dynamic CPU session with two specialized sessions prepared
-from the same graph. On an M5 Ultra running SmolLM2-135M with a 32-token
-prompt and 16 greedy output tokens, the reported medians were:
+from the same graph. The release build at `d72e66334` ran SmolLM2-135M on
+an M5 Ultra with a 32-token prompt and 16 greedy output tokens. The table
+shows medians over six processes per case. Throughput includes prefill.
 
 | Plan | Cold preparation | Warm generated tokens/s |
 | --- | ---: | ---: |

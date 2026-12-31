@@ -1,5 +1,7 @@
 # 5 · One model, many executions
 
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 > **Any Model, Anywhere.**
 >
 > **Keep the core small. Make capabilities composable. Pay only for what you use.**
@@ -50,9 +52,9 @@ Both routes should reach the same underlying computation.
 Consider a text-only request to a multimodal package. A seekable
 `.nxrtpackage` archive can expose a stored weight range without unpacking
 the vision encoder. Opening the archive, authenticating what will be used
-and admitting executable code are different decisions. A template formats
-a conversation. It gives the package no authority to install a new worker
-or bypass the host's limits.
+and admitting executable code are different decisions. A chat template
+formats messages for the existing generation path. It needs no separate
+worker or decoding loop.
 
 ```text
                      model package
@@ -62,7 +64,7 @@ or bypass the host's limits.
                   workflow and assets
                            |
                  prepared implementations
-                  /         |          \\
+                  /         |          \
                CPU         GPU        accelerator
 ```
 

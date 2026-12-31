@@ -1,7 +1,9 @@
 # 1 · The program is the search space
 
-Imagine giving three agents the same assignment on Friday evening. Make a
-model run faster on a laptop. By Monday, one has rewritten a matrix kernel,
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
+On Friday evening, you ask three agents to make the same model run faster
+on a laptop. By Monday, one has rewritten a matrix kernel,
 one has cached its inputs, and one has moved half the work into model load.
 Each reports a faster benchmark.
 
@@ -28,7 +30,7 @@ subject to  each required contract Cᵢ(P) holding
 ```
 
 Choose the direction of each quality measure so that higher is better.
-A lower latency can be represented by its negative. In practice we keep the
+For example, use negative latency when maximizing a score. In practice we keep the
 original units and report trade-offs. Several candidates may be worth keeping.
 
 In this framing, the program is what we vary. An AI agent acts as an

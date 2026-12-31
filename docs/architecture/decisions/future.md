@@ -1,5 +1,7 @@
 # How little runtime can a deployment need?
 
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 **Thought experiment.** Suppose an agent can write an excellent program
 for every model and hardware becomes cheap enough to dedicate a chip to
 each task. Why would anyone install a general inference engine?

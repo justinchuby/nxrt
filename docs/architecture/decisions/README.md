@@ -1,5 +1,7 @@
 # Runtime design decisions
 
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 Read these notes after the [architecture overview](../RUNTIME_ARCHITECTURE.md)
 or alongside [Part II of the white paper](../../whitepaper/05-portability.md).
 Each begins with a decision a developer has to make. The worked examples
@@ -20,7 +22,7 @@ API and backend coverage.
 worked example illustrates that boundary. A proposal needs implementation
 and validation on the named route. Research has a higher bar still. It
 should have a falsifiable benefit before any public interface depends on it.
-Issue numbers above preserve provenance. The reasoning lives here.
+The issue numbers identify the original discussions for readers who want the history.
 
 ## One request across all six decisions
 

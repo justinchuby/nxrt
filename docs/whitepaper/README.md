@@ -1,8 +1,10 @@
 # Designing for continuous optimization
 
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 *A white paper on agent-driven software engineering and the architecture of NXRT*
 
-**Working draft · December 2026**
+**Working draft**
 
 ## Abstract
 

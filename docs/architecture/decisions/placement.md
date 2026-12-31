@@ -1,5 +1,7 @@
 # Topology and residency
 
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 **Design target.** Keep three questions independent. Where is the operation
 executed? Which part of a logical value is available there? Where are the
 bytes resident now? Moving one operation to a GPU, splitting it across
@@ -49,7 +51,7 @@ contracting dimension. Each rank can apply an elementwise activation locally.
                     add bias once
 ```
 
-Each partial result has the final shape. Feeding either directly into a
+Each partial result has the final shape. Only their sum contains the full projection. Feeding either directly into a
 nonlinear consumer would silently change the answer. Use an all-reduce for
 a replicated sum or reduce-scatter for a compatible sharded consumer.
 All-gather can reconstruct shards but does not sum partial contributions.

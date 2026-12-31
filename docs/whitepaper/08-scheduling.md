@@ -1,5 +1,7 @@
 # 8 · Scheduling a changing machine
 
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 An image generator is midway through a diffusion loop when the user starts
 live captions. The best implementation of a denoising step may already be
 compiled. That fact alone cannot tell the machine whether to start it now.
@@ -35,7 +37,7 @@ become idle. The runtime can consider reclaiming those weights, waiting,
 or selecting a smaller workspace variant at the next safe boundary.
 Estimate the cost of waiting against repacking, transfers, synchronization
 and displaced work. An indivisible device call may prevent meeting the
-deadline. Report that limitation honestly.
+deadline. Report the earliest safe boundary so the host can choose another route.
 
 The resource manager participates throughout. Preparation describes
 requirements and accounts for retained artifacts. Admission checks peak

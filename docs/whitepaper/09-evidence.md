@@ -1,15 +1,16 @@
 # 9 · What would convince us?
 
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 NXRT faces two separate tests. Can it run a workload well? Does the proposed
 development method help people and agents improve it? A fast runtime can
 answer the first question while leaving the second open.
 
 ## A speedup with the wrong explanation
 
-In a CPU dispatch investigation of inline shape and stride storage (commit
-`607dba714`),
-the reported instruction count at graph depth 100 fell from 2,518.4 to
-2,309.2 per node. The initial explanation said a stride calculation had
+After commit `607dba714` moved intermediate shapes and strides inline,
+the CPU dispatch study reported a drop at graph depth 100 from 2,518.4 to
+2,309.2 instructions per node. The initial explanation said a stride calculation had
 disappeared. A later check found that its own instruction count had risen
 from 51.5 to 75.2 per node.
 
@@ -26,8 +27,7 @@ the mechanism. Instruction counts alone do not establish elapsed time.
 ## A local optimization exposes a second lifetime
 
 On build `4cd8f83f1`, a contributor compared 64 and 256 generated tokens
-from the same 512-token prompt to estimate
-marginal driver calls per token. On Windows 11 ARM64 under WDDM, serving
+from the same 512-token prompt to estimate marginal driver calls per token. On Windows 11 ARM64 under WDDM, serving
 Qwen2.5-3B-Instruct Q4_K_M, a 1 GiB physical-handle pool brought the reported
 create and release counts from about 42 each to zero. Mapping and unmapping
 still occurred about 43 times each per token.

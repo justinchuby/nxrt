@@ -1,5 +1,7 @@
 # Ownership and recovery across calls
 
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
 **Decision.** Make state evolution visible in the graph and keep the storage
 private. A read consumes a specific version. A write computes a successor.
 The caller or transaction chooses what becomes visible. This lets an EP
