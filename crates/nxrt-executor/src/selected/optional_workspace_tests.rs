@@ -311,14 +311,14 @@ fn empty_session_demand_still_has_no_admission_or_owner() {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[test]
-fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls() {
+fn real_dense_session_retains_native_without_warm_issuer_calls() {
     if !nxrt_ep_cpu::backend::has_simd_x86() {
         return;
     }
     if std::env::var_os("NXRT_SESSION_DENSE_OPTIONAL_CHILD").is_none() {
         let (_, module) = module_path!().split_once("::").unwrap();
         let name = format!(
-            "{module}::real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls"
+            "{module}::real_dense_session_retains_native_without_warm_issuer_calls"
         );
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
@@ -448,14 +448,9 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
                             .filter(|o| o.family == KernelFamily::MatMulF32)
                             .collect();
                         assert_eq!(observed.len(), 1);
-                        assert_eq!(
-                            observed[0].isa,
-                            if budget == preferred {
-                                Isa::Avx2Fma
-                            } else {
-                                Isa::Scalar
-                            }
-                        );
+                        // Both Gemm and MatMul use DensePlan::run_available.
+                        // A short panel loan selects unpacked AVX2/FMA.
+                        assert_eq!(observed[0].isa, Isa::Avx2Fma, "{op}, budget={budget}");
                     }
                     drop(executor);
                     pool.trim_idle(u64::MAX).unwrap();
