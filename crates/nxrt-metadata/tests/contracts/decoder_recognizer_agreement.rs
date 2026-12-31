@@ -87,6 +87,8 @@ const MATRIX: &[Row] = &[
     tensor_stage("mobile/catalog/workflows/starlingFeatures/inference_metadata.json"),
     tensor_stage("mobile/catalog/workflows/starlingJoiner/inference_metadata.json"),
     tensor_stage("mobile/catalog/workflows/tiny/inference_metadata.json"),
+    // The native smoke fixture maps application pixels to scores in one graph.
+    tensor_stage("mobile/native/tests/workflow/inference_metadata.json"),
     // The foreground workflow runs its RGB preprocessor and mask graph.
     row(
         "mobile/catalog/workflows/u2netp/inference_metadata.json",
