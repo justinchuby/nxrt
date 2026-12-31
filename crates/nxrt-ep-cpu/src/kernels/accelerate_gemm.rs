@@ -384,16 +384,19 @@ pub fn neon_gemv_col_parallel(x: &[f32], bt: &[f32], y: &mut [f32], k: usize, n:
         return;
     }
 
-    // Rayon par_chunks_mut: fork-join over contiguous output slices.
+    rayon_columns(y, n, |start, dst| {
+        neon_gemv_batch(&bt[start * k..], x, dst, dst.len(), k);
+    });
+}
+
+// Share the actual partition and join with the no-math scheduling control.
+#[inline]
+fn rayon_columns(y: &mut [f32], n: usize, run: impl Fn(usize, &mut [f32]) + Send + Sync) {
     use rayon::prelude::*;
-    let threads = rayon::current_num_threads();
-    let chunk = n.div_ceil(threads).max(1);
+    let chunk = n.div_ceil(rayon::current_num_threads()).max(1);
     y.par_chunks_mut(chunk)
         .enumerate()
-        .for_each(|(t, y_chunk)| {
-            let n0 = t * chunk;
-            neon_gemv_batch(&bt[n0 * k..], x, y_chunk, y_chunk.len(), k);
-        });
+        .for_each(|(t, dst)| run(t * chunk, dst));
 }
 
 /// 4-row batched NEON GEMV: compute 4 dot products simultaneously, sharing
@@ -1142,6 +1145,81 @@ fn neon_dot4_bt(x: &[f32], bt: &[f32], col: usize, k: usize) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run in a fresh process with RAYON_NUM_THREADS set before startup.
+    /// Keep the caller outside the pool, as in the direct projection probe.
+    #[test]
+    #[ignore = "release timing under the shared benchmark queue"]
+    fn projection_fork_join() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let (k, n) = (512usize, 1024usize);
+        let workers = rayon::current_num_threads();
+        assert!((2..=n).contains(&workers), "set RAYON_NUM_THREADS=4");
+        assert!(crate::kernels::matmul_nbits::spmd_decode_active().is_none());
+        let chunk = n.div_ceil(workers);
+        let x = vec![0.5; k];
+        let bt = vec![0.125; k * n];
+        let mut y = vec![0.; n];
+        let mark = |start: usize, dst: &mut [f32]| dst[0] = black_box(start + 1) as f32;
+        let dot = |start: usize, dst: &mut [f32]| {
+            neon_gemv_batch(&bt[start * k..], &x, dst, dst.len(), k);
+        };
+        let run = |arm, y: &mut [f32]| match arm {
+            0 => y
+                .chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(i, dst)| mark(i * chunk, dst)),
+            1 => rayon_columns(y, n, mark),
+            2 => y
+                .chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(i, dst)| dot(i * chunk, dst)),
+            3 => rayon_columns(y, n, dot),
+            _ => unreachable!(),
+        };
+        neon_gemv_col_parallel(&x, &bt, &mut y, k, n);
+        assert_eq!(y, vec![32.; n]);
+        for arm in 0..4 {
+            y.fill(0.);
+            run(arm, &mut y);
+            for (i, &v) in y.iter().enumerate() {
+                let expected = if arm >= 2 {
+                    32.
+                } else if i % chunk == 0 {
+                    (i + 1) as f32
+                } else {
+                    0.
+                };
+                assert_eq!(v, expected, "arm={arm} index={i}");
+            }
+        }
+
+        let names = ["serial-marker", "rayon-marker", "serial-dot", "rayon-dot"];
+        for sample in 0..=10 {
+            for i in 0..4 {
+                let arm = if sample % 2 == 0 { i } else { 3 - i };
+                let start = Instant::now();
+                let mut calls = 0u64;
+                loop {
+                    for _ in 0..32 {
+                        run(arm, black_box(&mut y));
+                        black_box(&y);
+                    }
+                    calls += 32;
+                    if start.elapsed() >= Duration::from_millis(20) {
+                        break;
+                    }
+                }
+                let ns = start.elapsed().as_secs_f64() * 1e9 / calls as f64;
+                println!(
+                    "fork-join {workers} {chunk} {sample} {} {calls} {ns:.3}",
+                    names[arm]
+                );
+            }
+        }
+    }
 
     fn reference_gemv(x: &[f32], b: &[f32], k: usize, n: usize) -> Vec<f32> {
         let mut y = vec![0.0f32; n];
