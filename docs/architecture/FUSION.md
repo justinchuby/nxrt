@@ -534,6 +534,62 @@ a rejection test. Family entries need coverage of their members.
 Keep evidence with the owning provider. Shared infrastructure must have no
 private name inventory. Hardware unavailable on the test host remains unverified.
 
+### Family layout admission (P2–P4)
+
+[KernelSpec](../../crates/nxrt-ep-api/src/registry.rs) declares
+`PORT_LAYOUT` once for the implementation family. For every present
+input and output, the registry looks up the actual proposed value and
+checks every common constraint. It performs this walk before decoding
+the schema or probing an implementation. A detached proposal may share
+an ID with a live source operator that has different ports. Optional
+holes have no value to check and retain their positions for decoding.
+
+The default empty list requires live values only. A family supporting
+both strided and row-major variants must leave the stronger condition
+to the individual variant. Declared alignment does not prove a bound
+pointer or authorize aliasing. Physical geometry, device capability and
+ownership checks remain local to the provider.
+
+| Registration | Remaining provider responsibilities |
+| --- | --- |
+| [Drift](../../crates/nxrt-ep-drift/src/drift/graph/fixed.rs) | Source candidates before private import, codec and operand geometry, layout checks on residual standard nodes |
+| [CUDA recorded pairs](../../crates/nxrt-ep-cuda/src/fixed_pair_replay.rs) and [standalone calls](../../crates/nxrt-ep-cuda/src/optimizer/private.rs) | Query profiles, eliminated views and immutable packed owners |
+| [ANE pairs](../../crates/nxrt-ep-ane/src/prefill/chain.rs) and [residual boundaries](../../crates/nxrt-ep-ane/src/prefill/residual.rs) | Prefill shape, bank capacity, placement and operator profile |
+| [AMDGPU cache](../../crates/nxrt-ep-amdgpu/src/cache_attention.rs), recurrent, Swish, phase and residual calls | Mask fanout, state roles, dense source metadata, device recording and submission |
+
+`common_layout_precedes_decode_and_variant_probes` checks a detached
+proposal with a hole and an extra bias. A bad stride or alignment at
+any port leaves both counters at zero. Restoring the declarations
+permits one decode and stops at the second implementation. The Drift
+host matrix perturbs and restores each present port of each reloaded
+winner, including optional biases, indices and secondary outputs.
+Separate host tests do the same for SumSquares (including its axes),
+27 pointwise cases and 14 view configurations.
+
+Build each revision with `cargo build --locked --release -p nxrt-ep-drift
+--features fusion-ablation` and then `cargo build --locked --release
+-p nxrt-bench --features ablate-drift --bin nxrt-bench`. Keep separate
+release directories A (d1acdb842) and B (candidate). With the same
+`NXRT_ML_DRIFT_BACKEND_LIBRARY` for both builds, run
+
+```sh
+tq run python3 scripts/check_drift_ablation.py --runs 51 \
+    --baseline-bench "$A/nxrt-bench" --baseline-library "$A/libnxrt_ep_drift.dylib" \
+    --bench "$B/nxrt-bench" --library "$B/libnxrt_ep_drift.dylib"
+```
+
+All 51 models × 3 routes × 8 trials (ABBABAAB) agreed on plans, target
+rule counts and maximum absolute error. The 408 reloads compared 648
+outputs byte for byte within their respective builds. Median candidate
+to baseline time ratios across models were 1.0046 (rewrite), 0.9988
+(compiler) and 0.9982 (plugin) with fusion enabled. Disabled ratios
+were 1.0036, 0.9941 and 0.9981. Rechecking all 11 model/route pairs
+above 1.05 in either arm with reversed build order and 151 runs
+gave ratios at most 1.016 enabled and 1.017 disabled (rounded).
+The largest original increase, FP16 ProjectedGLU GeGLU on the
+plugin, went from 1.1405 to 0.965. These are short Metal fixtures.
+They do not establish model throughput or device parity on other EPs.
+
 ### Declared layouts at selection (P0–P4)
 
 [LayoutConstraint](../../crates/nxrt-ir/src/layout.rs) checks a single

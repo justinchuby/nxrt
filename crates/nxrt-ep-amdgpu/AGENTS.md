@@ -70,6 +70,6 @@ Advertise only Device-local controls through the optional strict plugin
 catalog. Keep the registration and disable list off shared HIP contexts.
 Use Native strict Device ownership for masked recording modes.
 
-Use `LayoutConstraint::Contiguous` on declared dense operands, including
-both residual inputs. Keep concrete launch geometry and packed ownership
+Declare `LayoutConstraint::Contiguous` in `KernelSpec::PORT_LAYOUT`
+for dense families, including both residual inputs. Keep concrete launch geometry and packed ownership
 checks local to the kernel.

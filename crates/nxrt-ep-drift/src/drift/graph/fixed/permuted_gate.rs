@@ -64,6 +64,8 @@ pub(super) struct Permuted;
 impl nxrt_ep_api::registry::KernelSpec for Permuted {
     type Op<'g> = PermutedGate;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &PermutedGate, g: &Graph) -> bool {
         op.geometry(g).is_some()
     }

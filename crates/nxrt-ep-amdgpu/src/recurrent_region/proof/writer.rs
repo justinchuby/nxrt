@@ -121,6 +121,8 @@ pub(super) struct DenseWriter;
 impl nxrt_ep_api::registry::KernelSpec for DenseWriter {
     type Op<'g> = WriterCall;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, call: &WriterCall, graph: &Graph) -> bool {
         call.shape_operands.len() <= OWNED_I64_SHAPE_OPERAND_LIMIT
             && call

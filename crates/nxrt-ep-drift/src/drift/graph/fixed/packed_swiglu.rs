@@ -117,6 +117,8 @@ pub(super) struct Banks;
 impl nxrt_ep_api::registry::KernelSpec for Banks {
     type Op<'g> = Packed;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Packed, g: &Graph) -> bool {
         op.matrix(g).is_some()
     }
@@ -126,6 +128,8 @@ pub(super) struct Router;
 impl nxrt_ep_api::registry::KernelSpec for Router {
     type Op<'g> = Routed;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Routed, g: &Graph) -> bool {
         op.packed().matrix(g).is_some()
             && op.projection().admitted(g)

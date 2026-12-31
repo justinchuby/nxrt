@@ -118,6 +118,8 @@ pub(super) struct Normalize;
 impl nxrt_ep_api::registry::KernelSpec for Normalize {
     type Op<'g> = Flat;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Flat, g: &Graph) -> bool {
         op.geometry(g).is_some()
     }
@@ -126,6 +128,8 @@ pub(super) struct AddNormalize;
 impl nxrt_ep_api::registry::KernelSpec for AddNormalize {
     type Op<'g> = Residual;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Residual, g: &Graph) -> bool {
         op.geometry(g).is_some()
     }

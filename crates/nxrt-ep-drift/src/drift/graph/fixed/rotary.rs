@@ -133,6 +133,8 @@ pub(super) struct Single;
 impl nxrt_ep_api::registry::KernelSpec for Single {
     type Op<'g> = Rotary;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Rotary, g: &Graph) -> bool {
         op.layout(g).is_some()
     }
@@ -141,6 +143,8 @@ pub(super) struct Joint;
 impl nxrt_ep_api::registry::KernelSpec for Joint {
     type Op<'g> = Paired;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Paired, g: &Graph) -> bool {
         op.layouts(g).is_some()
     }

@@ -47,7 +47,11 @@ Keep accepts_owned_device_call disabled by default. A provider's ability
 to decode a wire call is independent of its graph kernel claim and the
 host's authority to place or retain initializer storage.
 
-At typed selection, check all present value IDs before invoking decoders.
+At typed selection, check all present value IDs and the family's
+`KernelSpec::PORT_LAYOUT` before invoking decoders. Use the conjunction
+only for requirements shared by every port and implementation. A family
+with different per-slot needs can leave the list empty and apply its own
+checks in `admits`. Keep device probes after layout and schema validation.
 Provisional node IDs may name a source node. Decode the proposed node
 itself and keep arena ownership checks for graph-owned attributes.
 

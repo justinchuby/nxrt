@@ -115,6 +115,13 @@ fn implementation_priority_is_local_and_declines_do_not_claim() {
 pub trait KernelSpec {
     type Op<'g>: nxrt_ir::operator::Operator<'g>;
     type Context: ?Sized;
+
+    /// Requirements shared by this family on every present input and output.
+    /// The registry checks these on the proposed node before decoding once.
+    /// Keep per-slot requirements and device-specific choices in `admits`.
+    /// An empty list only requires live value IDs.
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] = &[];
+
     fn admits(&self, op: &Self::Op<'_>, context: &Self::Context) -> bool;
 }
 
@@ -144,11 +151,11 @@ pub fn select_typed_node<'k, 'g, T: KernelSpec>(
     use nxrt_ir::operator::Operator;
     // A detached candidate can reuse an anchor ID, but its value ports must
     // already belong to the graph before any schema consults tensor facts.
-    if node
-        .input_values()
-        .chain(node.output_values())
-        .any(|id| graph.try_value(id).is_none())
-    {
+    if node.input_values().chain(node.output_values()).any(|id| {
+        graph
+            .try_value(id)
+            .is_none_or(|v| !T::PORT_LAYOUT.iter().all(|c| c.accepts_value(v)))
+    }) {
         return None;
     }
     let op = T::Op::decode(graph, node)?;
@@ -166,16 +173,18 @@ pub fn select_contiguous_node<O: for<'g> nxrt_ir::operator::Operator<'g>>(
     graph: &nxrt_ir::Graph,
     node: &nxrt_ir::Node,
 ) -> Option<O> {
-    struct Contiguous<'n, O>(&'n nxrt_ir::Node, std::marker::PhantomData<O>);
-    impl<O: for<'g> nxrt_ir::operator::Operator<'g>> KernelSpec for Contiguous<'_, O> {
+    struct Contiguous<O>(std::marker::PhantomData<O>);
+    impl<O: for<'g> nxrt_ir::operator::Operator<'g>> KernelSpec for Contiguous<O> {
         type Op<'g> = O;
-        type Context = nxrt_ir::Graph;
-        fn admits(&self, _: &O, graph: &Self::Context) -> bool {
-            nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, self.0)
+        type Context = ();
+        const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+            &[nxrt_ir::LayoutConstraint::Contiguous];
+        fn admits(&self, _: &O, _: &()) -> bool {
+            true
         }
     }
-    let entries = [Contiguous(node, std::marker::PhantomData::<O>)];
-    select_typed_node(&entries, graph, node, graph).map(|choice| choice.op)
+    let entries = [Contiguous(std::marker::PhantomData::<O>)];
+    select_typed_node(&entries, graph, node, &()).map(|choice| choice.op)
 }
 
 impl<T: KernelSpec> KernelTable<T> {
@@ -710,6 +719,61 @@ mod tests {
             y: missing,
             ..candidate
         }));
+    }
+
+    #[test]
+    fn common_layout_precedes_decode_and_variant_probes() {
+        use nxrt_ir::{Graph, LayoutConstraint, NodeId, TensorLayout};
+        use std::cell::Cell;
+        use std::num::NonZeroUsize;
+        thread_local! {static DECODES: Cell<usize> = const {Cell::new(0)};}
+        struct Call;
+        impl nxrt_ir::operator::Operator<'_> for Call {
+            fn decode(_: &Graph, _: &Node) -> Option<Self> {
+                DECODES.with(|n| n.set(n.get() + 1));
+                Some(Self)
+            }
+        }
+        struct Variant(u8);
+        impl KernelSpec for Variant {
+            type Op<'g> = Call;
+            type Context = Cell<u8>;
+            const PORT_LAYOUT: &'static [LayoutConstraint] = &[
+                LayoutConstraint::Contiguous,
+                LayoutConstraint::Aligned(NonZeroUsize::new(16).unwrap()),
+            ];
+            fn admits(&self, _: &Call, count: &Cell<u8>) -> bool {
+                count.set(count.get() + 1);
+                self.0 == 1
+            }
+        }
+        let mut g = Graph::new();
+        let [x, b, y] =
+            std::array::from_fn(|_| g.create_value(DataType::Float32, nxrt_ir::static_shape([2])));
+        let id = g.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y]));
+        // This provisional call has a bias absent from the installed node.
+        let proposal = Node::new(id, "Candidate", vec![Some(x), None, Some(b)], vec![y]);
+        let variants = [Variant(0), Variant(1), Variant(2)];
+        let probes = Cell::new(0);
+        for port in [x, b, y] {
+            for layout in [
+                TensorLayout::strided(vec![2]),
+                TensorLayout {
+                    alignment: 8,
+                    ..Default::default()
+                },
+            ] {
+                g.value_mut(port).set_layout(layout);
+                assert!(select_typed_node(&variants, &g, &proposal, &probes).is_none());
+            }
+            g.value_mut(port).set_layout(TensorLayout::strided(vec![1]));
+        }
+        assert_eq!(DECODES.with(Cell::get), 0);
+        assert_eq!(probes.get(), 0);
+        let chosen = select_typed_node(&variants, &g, &proposal, &probes).unwrap();
+        assert_eq!(chosen.implementation.0, 1);
+        assert_eq!(DECODES.with(Cell::get), 1);
+        assert_eq!(probes.get(), 2);
     }
 
     struct DummyFactory(u64);

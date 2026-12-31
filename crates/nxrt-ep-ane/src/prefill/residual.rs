@@ -96,7 +96,6 @@ impl<'g> nxrt_ir::operator::Operator<'g> for Boundary<'g> {
             || g.effective_opset(n) != Some(1)
             || g.opset_import(nxrt_ir::RUNTIME_DOMAIN)
                 .is_some_and(|v| v != 1)
-            || !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, n)
             || n.output_values().any(|v| n.inputs().contains(&Some(v)))
         {
             return None;
@@ -158,6 +157,8 @@ struct BoundaryKernel;
 impl nxrt_ep_api::registry::KernelSpec for BoundaryKernel {
     type Op<'g> = Boundary<'g>;
     type Context = Profile;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, b: &Boundary<'_>, profile: &Profile) -> bool {
         match b.projection.op_type.as_str() {
             "BlockQuantizedSwiGLU" => candidate(b.graph, &b.projection),

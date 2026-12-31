@@ -41,6 +41,8 @@ pub(super) struct DenseProduct;
 impl nxrt_ep_api::registry::KernelSpec for DenseProduct {
     type Op<'g> = TransposedProduct;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
 
     fn admits(&self, op: &TransposedProduct, graph: &Graph) -> bool {
         if op.trans_b != 1 {

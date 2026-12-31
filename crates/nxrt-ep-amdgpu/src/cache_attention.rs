@@ -151,6 +151,8 @@ struct DenseCache;
 impl KernelSpec for DenseCache {
     type Op<'g> = CacheCall;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, call: &CacheCall, graph: &Graph) -> bool {
         check_slots(graph, call.slots, &call.spec, call.binding).is_ok()
     }
@@ -163,13 +165,13 @@ struct DenseMask;
 impl KernelSpec for DenseMask {
     type Op<'g> = MaskCall;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, call: &MaskCall, graph: &Graph) -> bool {
         let a = graph.value(call.raw);
         let b = graph.value(call.mask);
         a.dtype() == DataType::Int64
             && b.dtype() == DataType::Bool
-            && dense(a.shape(), &a.layout)
-            && dense(b.shape(), &b.layout)
             && matches!(a.shape(),[batch,total] if b.shape()==[*batch,1.into(),1.into(),*total])
     }
 }

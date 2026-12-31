@@ -125,6 +125,8 @@ pub(super) struct Kernel;
 impl nxrt_ep_api::registry::KernelSpec for Kernel {
     type Op<'g> = ElementsPair;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &ElementsPair, g: &Graph) -> bool {
         op.valid(g).is_some()
     }

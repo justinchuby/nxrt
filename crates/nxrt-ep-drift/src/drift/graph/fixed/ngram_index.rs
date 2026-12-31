@@ -60,6 +60,8 @@ pub(super) struct Lookup;
 impl nxrt_ep_api::registry::KernelSpec for Lookup {
     type Op<'g> = NgramIndex;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &NgramIndex, g: &Graph) -> bool {
         op.geometry(g).is_some()
     }

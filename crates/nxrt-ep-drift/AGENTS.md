@@ -164,6 +164,9 @@ Use `--verify-reload` on the in-process rewrite arm to qualify the
 private graph and its compiled partition together. Keep source-only
 plugin checks separate. They cannot attest to a private graph export.
 
+Declare shared row-major requirements in `KernelSpec::PORT_LAYOUT`.
+Preserve layout checks on source proposals that precede the private
+opset import. Check terminal standard operands during direct replay.
 Qualify each present port of a reloaded dense call. Perturb one layout
 at a time, require rejection, restore the original layout and execute
 the restored graph. Keep physical filter packing in the binding stage.

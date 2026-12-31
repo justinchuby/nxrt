@@ -209,6 +209,8 @@ struct RecorderKernel;
 impl KernelSpec for RecorderKernel {
     type Op<'g> = Plan;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, call: &Plan, g: &Graph) -> bool {
         call.literals
             .iter()

@@ -292,6 +292,8 @@ struct ProductKernel;
 impl KernelSpec for Plain {
     type Op<'g> = Split;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Split, g: &Graph) -> bool {
         Spec::from(*op).decode(g, 0).is_some()
     }
@@ -299,6 +301,8 @@ impl KernelSpec for Plain {
 impl KernelSpec for ProductKernel {
     type Op<'g> = Projected;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Projected, g: &Graph) -> bool {
         Spec::from(*op).decode(g, 0).is_some()
     }

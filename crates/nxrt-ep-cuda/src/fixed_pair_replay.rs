@@ -121,8 +121,7 @@ impl Geometry {
 nxrt_ir::define_operator!(Pair, crate::CUDA_DOMAIN, OP,1,
     inputs [pk,pv,uk,uv,q,pos,zero],optional [],outputs [nk,nv,y],optional [],attributes []);
 
-pub(crate) struct CheckedPair<'g> {
-    node: &'g Node,
+pub(crate) struct CheckedPair {
     geometry: Geometry,
     query_dim: Dim,
 }
@@ -163,7 +162,7 @@ fn query_shape(
         })
 }
 
-impl<'g> nxrt_ir::operator::Operator<'g> for CheckedPair<'g> {
+impl<'g> nxrt_ir::operator::Operator<'g> for CheckedPair {
     fn decode(graph: &'g Graph, node: &'g Node) -> Option<Self> {
         let Pair {
             pk,
@@ -284,7 +283,6 @@ impl<'g> nxrt_ir::operator::Operator<'g> for CheckedPair<'g> {
         }
 
         Some(Self {
-            node,
             geometry,
             query_dim,
         })
@@ -292,12 +290,11 @@ impl<'g> nxrt_ir::operator::Operator<'g> for CheckedPair<'g> {
 }
 
 impl KernelSpec for Profile {
-    type Op<'g> = CheckedPair<'g>;
+    type Op<'g> = CheckedPair;
     type Context = Graph;
-    fn admits(&self, pair: &CheckedPair<'_>, graph: &Graph) -> bool {
-        if !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, pair.node) {
-            return false;
-        }
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
+    fn admits(&self, pair: &CheckedPair, _: &Graph) -> bool {
         let Geometry {
             query_heads,
             query_rows,
@@ -408,7 +405,6 @@ impl OptimizationPass for Fuse {
             let CheckedPair {
                 geometry,
                 query_dim,
-                ..
             } = selected;
             let Geometry {
                 capacity,

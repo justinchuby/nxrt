@@ -122,6 +122,8 @@ pub(super) struct SplitKernel;
 impl nxrt_ep_api::registry::KernelSpec for SplitKernel {
     type Op<'g> = Split;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Split, g: &Graph) -> bool {
         op.geometry(g).is_some()
     }
@@ -130,6 +132,8 @@ pub(super) struct JointKernel;
 impl nxrt_ep_api::registry::KernelSpec for JointKernel {
     type Op<'g> = Qkv;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Qkv, g: &Graph) -> bool {
         let (q, kv) = op.parts();
         ![q.out0, q.out1]

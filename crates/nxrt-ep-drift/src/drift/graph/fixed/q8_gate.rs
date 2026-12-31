@@ -72,6 +72,8 @@ pub(super) struct Project;
 impl nxrt_ep_api::registry::KernelSpec for Project {
     type Op<'g> = GatedProjection;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &GatedProjection, g: &Graph) -> bool {
         op.geometry(g).is_some()
     }

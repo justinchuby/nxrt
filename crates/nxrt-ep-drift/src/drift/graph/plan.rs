@@ -158,9 +158,7 @@ pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
     if !n.is_default_domain()
         || !n.overload.is_empty()
         || n.has_runtime_artifact()
-        || n.input_values()
-            .chain(n.output_values())
-            .any(|id| graph.try_value(id).is_none())
+        || !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, n)
     {
         return None;
     }

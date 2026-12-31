@@ -360,16 +360,14 @@ struct NativeKernel(NodeId);
 impl KernelSpec for NativeKernel {
     type Op<'g> = StandaloneCudaRewrite;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &Self::Op<'_>, g: &Graph) -> bool {
         let n = g.node(self.0);
-        if *op == StandaloneCudaRewrite::GateUpQ4
-            && n.inputs().iter().enumerate().any(|(slot, v)| {
-                matches!(slot, 1..=4 | 6 | 7) && !v.is_some_and(|id| packed_owner(g, id))
+        *op != StandaloneCudaRewrite::GateUpQ4
+            || n.inputs().iter().enumerate().all(|(slot, v)| {
+                !matches!(slot, 1..=4 | 6 | 7) || v.is_some_and(|id| packed_owner(g, id))
             })
-        {
-            return false;
-        }
-        nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, n)
     }
 }
 

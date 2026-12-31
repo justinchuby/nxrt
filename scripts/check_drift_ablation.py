@@ -5,6 +5,7 @@ import json
 import math
 import os
 import random
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -408,7 +409,7 @@ def indices():
     yield c
 
 
-def check(args, case, path, route):
+def measure(args, case, path, route):
     source, physical = case.source, case.physical
     key = "drift/" + (source if route == "rewrite" else physical)
     cmd = [args.bench, "ablate", "--model", path, "--fusion", key, "--exact",
@@ -463,11 +464,41 @@ def check(args, case, path, route):
                  and (wire in graphs[0]) == (route == "compiler"))
     if not valid:
         raise RuntimeError(f"unexpected plan: {run.stdout}")
-    print(json.dumps({"model": case.name, "route": route, "rule": key,
-                      **({"reloaded_outputs": reloads[0]["outputs"]} if reloads else {}),
-                      **{k: control[k] for k in ("max_abs", "default_ms", "disabled_ms",
-                                                 "default_startup", "disabled_startup")
-                         if k in control}}), flush=True)
+    result = {"model": case.name, "route": route, "rule": key,
+              **({"reloaded_outputs": reloads[0]["outputs"]} if reloads else {}),
+              **{k: control[k] for k in ("max_abs", "default_ms", "disabled_ms",
+                                         "default_startup", "disabled_startup") if k in control}}
+    if args.runs and not all(math.isfinite(result[k]) and result[k] > 0
+                             for k in ("default_ms", "disabled_ms")):
+        raise RuntimeError(f"invalid measured durations: {result}")
+    return result, ([r["plan"] for r in rows], counts)
+
+
+def check(args, case, path, route):
+    if not getattr(args, "baseline_bench", None):
+        result, _ = measure(args, case, path, route)
+    else:
+        # Pair within a case to balance order without waiting for a full
+        # sweep between builds. Keep enabled and disabled times separate.
+        baseline = argparse.Namespace(**vars(args))
+        baseline.bench, baseline.library = args.baseline_bench, args.baseline_library
+        sequence = "ABBABAAB"
+        trials = [measure(baseline if arm == "A" else args, case, path, route)
+                  for arm in sequence]
+        reference, evidence = trials[0]
+        for index, (row, trace) in enumerate(trials[1:], 1):
+            if trace != evidence or row["max_abs"] != reference["max_abs"]:
+                raise RuntimeError(f"trial {index} ({sequence[index]}) changed the plan, "
+                                   "rule counts or maximum absolute error")
+        result = {k: v for k, v in reference.items() if k in
+                  ("model", "route", "rule", "max_abs", "reloaded_outputs")}
+        result["order"] = sequence
+        for key in ("default_ms", "disabled_ms"):
+            samples = [row[key] for row, _ in trials]
+            a, b = (statistics.median(x for x, label in zip(samples, sequence) if arm == label)
+                    for arm in "AB")
+            result[key] = {"samples": samples, "baseline": a, "candidate": b, "ratio": b / a}
+    print(json.dumps(result), flush=True)
 
 
 def run_suite(args, root):
@@ -495,7 +526,13 @@ if __name__ == "__main__":
     parser.add_argument("--bench", help="nxrt-bench built with ablate-drift")
     parser.add_argument("--library", help="Drift plugin built with fusion-ablation")
     parser.add_argument("--runs", type=int, default=0)
+    parser.add_argument("--baseline-bench", help="paired comparison baseline nxrt-bench (A)")
+    parser.add_argument("--baseline-library", help="paired comparison baseline Drift plugin (A)")
     options = parser.parse_args()
+    if options.baseline_bench or options.baseline_library:
+        if not (options.baseline_bench and options.baseline_library and
+                options.runs > 0 and not options.fixtures):
+            parser.error("paired comparison requires both baseline paths and --runs > 0 without --fixtures")
     if options.fixtures:
         options.fixtures.mkdir(parents=True, exist_ok=True)
         run_suite(options, options.fixtures)

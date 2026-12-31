@@ -75,8 +75,9 @@ profile, resource ownership and launch handles out of the serialized call.
 Exercise the strict Device adapter with the source pass removed. Require
 the owned INT64 zero check before upload on both paths.
 
-Evaluate declared layouts in the recorded profile on the actual candidate
-and the decoded call. Validate eliminated intermediate views separately
+Declare row-major ports in `KernelSpec::PORT_LAYOUT` for recorded
+profiles and standalone rewrites. Check immutable bank ownership and
+profile geometry in the provider. Validate eliminated intermediate views separately
 during source recognition. Keep live device strides checked at submission.
 
 Use `lookup_node` after GGUF specialization for execution, claims and

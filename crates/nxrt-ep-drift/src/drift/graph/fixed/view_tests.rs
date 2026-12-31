@@ -145,7 +145,8 @@ fn replay_requires_exact_view_shapes_slots_and_immutable_parameters() -> anyhow:
         let mut n = node(&mut graph, y, &case);
         let mut candidate = graph.clone();
         candidate.add_output(n.outputs()[0].unwrap());
-        candidate.insert_node(n.clone());
+        let node_id = candidate.insert_node(n.clone());
+        check_dense_ports(&mut candidate, node_id);
         assert!(plan::lowered(&candidate, true)?.is_some(), "{}", case.op);
         for (i, param) in case.params.iter().enumerate() {
             let id = n.inputs()[i + 1].unwrap();

@@ -89,6 +89,8 @@ struct DenseSwish;
 impl nxrt_ep_api::registry::KernelSpec for DenseSwish {
     type Op<'g> = SwishCall;
     type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
     fn admits(&self, op: &SwishCall, g: &Graph) -> bool {
         op.y != op.gate && op.y != op.up && check_metadata(g, [op.gate, op.up, op.y])
     }
