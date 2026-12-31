@@ -45,7 +45,10 @@ class ComparisonAcceptance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "placement"):
             self.run_comparison()
         self.native["scope"] = "native_plugin_actual_checkpoint_forward"
+        self.native.update(gguf_kv_storage="float16", gguf_packed_activation_preference="float32")
         result = self.run_comparison()
+        self.assertEqual(result["gguf_kv_storage"], "float16")
+        self.assertEqual(result["gguf_packed_activation_preference"], "float32")
         self.assertEqual(result["requested_plugin"], "sample")
         self.assertEqual(result["compiled_plugin_partitions"], 2)
         with self.stdout.open("a") as output:

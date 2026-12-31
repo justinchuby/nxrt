@@ -34,7 +34,7 @@ fn dot4(acc: int32x4_t, weights: [int8x16_t; 4], x: int8x16_t) -> int32x4_t {
 /// standalone kernel's separate even/odd FMA chains and final addition.
 ///
 /// The caller checks NEON, FP16 and dotprod, and supplies four complete weight
-/// rows and four split15 rows of `blocks` blocks each.
+/// rows and four losslessly split activation rows of `blocks` blocks each.
 #[target_feature(enable = "neon,fp16,dotprod")]
 pub(super) unsafe fn project_tile(
     packed: &[u8],

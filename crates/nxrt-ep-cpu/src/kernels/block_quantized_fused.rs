@@ -1047,7 +1047,7 @@ impl BlockQuantizedMultiMatMulKernel {
             });
         }
         // On aarch64, standalone Float32 Q8_0 routes through `project_q8_0_f32_neon`
-        // (15-bit SDOT8/SDOT4 reductions whose rounding depends on bank width and
+        // (split-byte SDOT8/SDOT4 reductions whose rounding depends on bank width and
         // chunk partition) whenever it does not take the dense weight cache
         // (`workspace.is_none()`, non-constant weights, or `K * N >= 16_384`).
         // Mirror that exact selection rule so fused multi-matmul preserves

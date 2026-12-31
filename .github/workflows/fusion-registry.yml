@@ -7,6 +7,11 @@ on:
       - 'crates/nxrt-session/tests/**'
       - 'scripts/check_fusion_registry.py'
       - 'scripts/check_cpu_ablation.py'
+      - 'scripts/check_dense_checkpoint.py'
+      - 'scripts/compare_checkpoint_logits.py'
+      - 'crates/nxrt-bench/examples/native_checkpoint_probe.rs'
+      - 'crates/onnx-gguf-importer/tests/fixtures/*_f32.gguf'
+      - 'crates/onnx-gguf-importer/tests/fixtures/*_f32_golden.json'
       - 'scripts/check_drift_ablation.py'
       - 'scripts/check_mlx_ablation.py'
       - 'scripts/test_step.sh'
@@ -92,3 +97,9 @@ jobs:
         run: |
           . ./scripts/test_step.sh
           run_test_step "nxrt-ep-ane fusion" cargo test --locked -p nxrt-ep-ane --features fusion-ablation --lib prefill::
+      - name: Check dense Native checkpoint arithmetic on Arm
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          cargo build --locked -p nxrt-bench --features checkpoint --example native_checkpoint_probe
+          python3 scripts/check_dense_checkpoint.py --probe target/debug/examples/native_checkpoint_probe
