@@ -1,5 +1,6 @@
 """Exercise direct catalogue programs with small matching graphs."""
 
+import json
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -75,3 +76,23 @@ def test_indexed_scatter(tmp_path):
         np.testing.assert_array_equal(result["next_cache"], original)
         np.testing.assert_array_equal(result["logits"].reshape(-1), ids)
         initial = result["next_cache"]
+
+
+def test_guided_image_and_latent(tmp_path):
+    fixture = CATALOGUE.parents[2] / "tests/fixtures/comfyui_workflows/txt2img_sd15"
+    ref = json.loads((fixture / "reference.json").read_text())
+    path = tmp_path / "guided.nxrtpackage"
+    with ZipFile(path, "w") as z:
+        z.write(next(CATALOGUE.glob("28-*.yaml")), "inference_metadata.yaml")
+        for f in fixture.rglob("*.onnx.textproto"):
+            z.write(f, f.relative_to(fixture))
+    run = nxrt.load(path, program="main")
+    inputs = {
+        "request.input_ids": np.asarray([ref["prompt_tokens"]], np.int64),
+        "request.negative_input_ids": np.asarray([ref["negative_tokens"]], np.int64),
+    }
+    for _ in range(2):
+        result = run.run(inputs)
+        for name in ("image", "latent"):
+            expected = np.asarray(ref[name]).reshape(ref[name + "_shape"])
+            np.testing.assert_allclose(result[name], expected, rtol=0, atol=ref["tolerance"])

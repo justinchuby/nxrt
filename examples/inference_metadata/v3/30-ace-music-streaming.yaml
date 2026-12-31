@@ -3,30 +3,9 @@ schema_version: v3
 default: main
 components:
   text_tower: {graph: text_tower.onnx.textproto}
-  lm_prelude:
-    graph: opaque/lm_prelude.onnx
-    slots:
-      prelude_kv: {input: past_kv, successor: next_kv}
-      prelude_ssm: {input: past_ssm, successor: next_ssm}
-      prelude_conv: {input: past_conv, successor: next_conv}
-  lm_recurrent_block_pass0:
-    graph: opaque/lm_recurrent_block.onnx
-    slots:
-      recur_pass0_kv: {input: past_kv, successor: next_kv}
-      recur_pass0_ssm: {input: past_ssm, successor: next_ssm}
-      recur_pass0_conv: {input: past_conv, successor: next_conv}
-  lm_recurrent_block_pass1:
-    graph: opaque/lm_recurrent_block.onnx
-    slots:
-      recur_pass1_kv: {input: past_kv, successor: next_kv}
-      recur_pass1_ssm: {input: past_ssm, successor: next_ssm}
-      recur_pass1_conv: {input: past_conv, successor: next_conv}
-  lm_coda:
-    graph: opaque/lm_coda.onnx
-    slots:
-      coda_kv: {input: past_kv, successor: next_kv}
-      coda_ssm: {input: past_ssm, successor: next_ssm}
-      coda_conv: {input: past_conv, successor: next_conv}
+  lm_prelude: {graph: lm_prelude.onnx.textproto}
+  lm_recurrent_block: {graph: lm_recurrent_block.onnx.textproto}
+  lm_coda: {graph: lm_coda.onnx.textproto}
   token_policy: {graph: token_policy.onnx.textproto}
   window_gate: {graph: window_gate.onnx.textproto}
   dit_step: {graph: dit_step.onnx.textproto}
@@ -54,6 +33,9 @@ programs:
         family: revisions
         protocol: org.example.chunks@1
     constants:
+      empty.kv: {dtype: float32, shape: [1, 2, 0, 8], fill: 0.0}
+      empty.ssm: {dtype: float32, shape: [1, 2, 4, 4], fill: 0.0}
+      empty.conv: {dtype: float32, shape: [1, 16, 4], fill: 0.0}
       empty.tokens: {dtype: int64, shape: [1, 0], fill: 0}
       empty.audio: {dtype: float32, shape: [1, 2, 0], fill: 0}
       package.sequence_capacity: {dtype: int64, shape: [1], fill: 1024}
@@ -76,6 +58,22 @@ programs:
         limit: request.max_iterations
         while: active
         carry:
+          prelude.k: {initial: empty.kv, next: next.prelude.k, bound: {axis: 2, max: package.sequence_capacity}}
+          prelude.v: {initial: empty.kv, next: next.prelude.v, bound: {axis: 2, max: package.sequence_capacity}}
+          prelude.ssm: {initial: empty.ssm, next: next.prelude.ssm}
+          prelude.conv: {initial: empty.conv, next: next.prelude.conv}
+          pass0.k: {initial: empty.kv, next: next.pass0.k, bound: {axis: 2, max: package.sequence_capacity}}
+          pass0.v: {initial: empty.kv, next: next.pass0.v, bound: {axis: 2, max: package.sequence_capacity}}
+          pass0.ssm: {initial: empty.ssm, next: next.pass0.ssm}
+          pass0.conv: {initial: empty.conv, next: next.pass0.conv}
+          pass1.k: {initial: empty.kv, next: next.pass1.k, bound: {axis: 2, max: package.sequence_capacity}}
+          pass1.v: {initial: empty.kv, next: next.pass1.v, bound: {axis: 2, max: package.sequence_capacity}}
+          pass1.ssm: {initial: empty.ssm, next: next.pass1.ssm}
+          pass1.conv: {initial: empty.conv, next: next.pass1.conv}
+          coda.k: {initial: empty.kv, next: next.coda.k, bound: {axis: 2, max: package.sequence_capacity}}
+          coda.v: {initial: empty.kv, next: next.coda.v, bound: {axis: 2, max: package.sequence_capacity}}
+          coda.ssm: {initial: empty.ssm, next: next.coda.ssm}
+          coda.conv: {initial: empty.conv, next: next.coda.conv}
           sequence:
             initial: request.input_ids
             next: step.token
@@ -88,20 +86,63 @@ programs:
         body:
         - invoke:
             component: lm_prelude
-            inputs: {input_ids: sequence}
-            outputs: {hidden: step.prelude_h, init_state: step.init_state}
+            inputs:
+              input_ids: sequence
+              past_key.0: prelude.k
+              past_value.0: prelude.v
+              ssm_in.0: prelude.ssm
+              conv_in.0: prelude.conv
+            outputs:
+              hidden: step.prelude_h
+              init_state: step.init_state
+              present_key.0: next.prelude.k
+              present_value.0: next.prelude.v
+              ssm_out.0: next.prelude.ssm
+              conv_out.0: next.prelude.conv
         - invoke:
-            component: lm_recurrent_block_pass0
-            inputs: {state_in: step.init_state, prelude_write: step.prelude_h}
-            outputs: {hidden: step.recur0_h}
+            component: lm_recurrent_block
+            inputs:
+              state_in: step.init_state
+              prelude_write: step.prelude_h
+              past_key.0: pass0.k
+              past_value.0: pass0.v
+              ssm_in.0: pass0.ssm
+              conv_in.0: pass0.conv
+            outputs:
+              hidden: step.recur0_h
+              present_key.0: next.pass0.k
+              present_value.0: next.pass0.v
+              ssm_out.0: next.pass0.ssm
+              conv_out.0: next.pass0.conv
         - invoke:
-            component: lm_recurrent_block_pass1
-            inputs: {state_in: step.recur0_h, prelude_write: step.prelude_h}
-            outputs: {hidden: step.recur1_h}
+            component: lm_recurrent_block
+            inputs:
+              state_in: step.recur0_h
+              prelude_write: step.prelude_h
+              past_key.0: pass1.k
+              past_value.0: pass1.v
+              ssm_in.0: pass1.ssm
+              conv_in.0: pass1.conv
+            outputs:
+              hidden: step.recur1_h
+              present_key.0: next.pass1.k
+              present_value.0: next.pass1.v
+              ssm_out.0: next.pass1.ssm
+              conv_out.0: next.pass1.conv
         - invoke:
             component: lm_coda
-            inputs: {hidden: step.recur1_h}
-            outputs: {logits: step.logits}
+            inputs:
+              hidden: step.recur1_h
+              past_key.0: coda.k
+              past_value.0: coda.v
+              ssm_in.0: coda.ssm
+              conv_in.0: coda.conv
+            outputs:
+              logits: step.logits
+              present_key.0: next.coda.k
+              present_value.0: next.coda.v
+              ssm_out.0: next.coda.ssm
+              conv_out.0: next.coda.conv
         - invoke:
             component: token_policy
             inputs: {logits: step.logits}
@@ -149,32 +190,6 @@ programs:
     - {emit: {output: tokens, mode: finalize}}
     - {emit: {output: audio, mode: finalize}}
     publication: provisional_revisions
-state:
-  prelude_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
-  prelude_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
-  prelude_conv: {type: pkg.nxrt.state.History, initial: empty}
-  recur_pass0_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
-  recur_pass0_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
-  recur_pass0_conv: {type: pkg.nxrt.state.History, initial: empty}
-  recur_pass1_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
-  recur_pass1_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
-  recur_pass1_conv: {type: pkg.nxrt.state.History, initial: empty}
-  coda_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
-  coda_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
-  coda_conv: {type: pkg.nxrt.state.History, initial: empty}
-groups:
-  prelude_kv: {members: [prelude_kv]}
-  prelude_ssm: {members: [prelude_ssm]}
-  prelude_conv: {members: [prelude_conv]}
-  recur_pass0_kv: {members: [recur_pass0_kv]}
-  recur_pass0_ssm: {members: [recur_pass0_ssm]}
-  recur_pass0_conv: {members: [recur_pass0_conv]}
-  recur_pass1_kv: {members: [recur_pass1_kv]}
-  recur_pass1_ssm: {members: [recur_pass1_ssm]}
-  recur_pass1_conv: {members: [recur_pass1_conv]}
-  coda_kv: {members: [coda_kv]}
-  coda_ssm: {members: [coda_ssm]}
-  coda_conv: {members: [coda_conv]}
 interfaces:
   listen_main:
     program: main

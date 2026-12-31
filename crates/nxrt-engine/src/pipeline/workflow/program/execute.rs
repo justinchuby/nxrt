@@ -14,6 +14,8 @@ pub(super) struct Frame<'a> {
     outputs: Vec<Option<Arc<Tensor>>>,
     events: Vec<(usize, Arc<Tensor>)>,
     calls: Vec<usize>,
+    pub(super) sink: Option<(RevisionId, &'a mut dyn RevisionSink)>,
+    streams: Vec<Option<revisions::Stream>>,
     pub(super) strategy: Strategy,
     pub(super) candidate: Option<Arc<StateSlots>>,
 }
@@ -41,6 +43,8 @@ impl<'a> Frame<'a> {
             outputs: vec![None; plan.outputs.len()],
             events: vec![],
             calls: vec![0; bindings.len()],
+            sink: None,
+            streams: vec![],
             strategy: Strategy::default(),
         }
     }
@@ -114,6 +118,21 @@ impl<'a> Frame<'a> {
         for (r, x) in &self.plan.fills {
             self.fill(*r, x)?;
         }
+        if program
+            .outputs
+            .values()
+            .any(|o| o.family == Family::Revisions)
+        {
+            self.streams = self
+                .plan
+                .outputs
+                .iter()
+                .map(|(k, _)| {
+                    (program.outputs[k].family == Family::Revisions)
+                        .then(revisions::Stream::default)
+                })
+                .collect();
+        }
         self.block(&self.plan.body)?;
         let names: Vec<_> = self
             .plan
@@ -131,6 +150,12 @@ impl<'a> Frame<'a> {
             .collect();
         let mut values = Names::new();
         for (i, (name, t)) in self.plan.outputs.iter().enumerate() {
+            if let Some(Some(stream)) = self.streams.get(i) {
+                ensure!(
+                    stream.complete(),
+                    "outputs.{name}: finalize the stream before committing"
+                );
+            }
             if let Some(value) = self.outputs[i].take() {
                 check(t, &value, &mut self.symbols, None)
                     .with_context(|| format!("outputs.{name}"))?;
@@ -272,6 +297,8 @@ impl<'a> Frame<'a> {
                     carry,
                     index,
                     body,
+                    local_symbols,
+                    ..
                 } => {
                     self.block(setup)?;
                     let n = count(self.get(*limit)?)?;
@@ -292,6 +319,9 @@ impl<'a> Frame<'a> {
                             break;
                         }
                         self.tick()?;
+                        for symbol in local_symbols {
+                            self.symbols.remove(symbol);
+                        }
                         if let Some(r) = index {
                             self.budget.charge(8)?;
                             self.set(
@@ -312,11 +342,42 @@ impl<'a> Frame<'a> {
                     mode,
                     value,
                     axis,
-                    ..
+                    parameters,
                 } => {
-                    let value = self
-                        .get(value.context("revision requires an installed protocol")?)?
-                        .clone();
+                    let data = value.map(|r| self.get(r).cloned()).transpose()?;
+                    if let Some(Some(stream)) = self.streams.get_mut(*output) {
+                        let name = &self.plan.outputs[*output].0;
+                        ensure!(
+                            parameters.as_ref().is_none_or(Names::is_empty),
+                            "outputs.{name}: remove unsupported chunk parameters"
+                        );
+                        self.budget.events = self
+                            .budget
+                            .events
+                            .checked_sub(1)
+                            .context("revision budget exhausted, increase event capacity")?;
+                        let sequence = stream.advance(
+                            name,
+                            *mode,
+                            *axis,
+                            data.as_deref(),
+                            self.outputs[*output].as_deref(),
+                        )?;
+                        if let Some((id, sink)) = &mut self.sink {
+                            sink.stage(Update {
+                                id: *id,
+                                stream: name,
+                                sequence,
+                                mode: *mode,
+                                axis: *axis,
+                                value: data.as_deref(),
+                            })?;
+                        }
+                        if *mode == Mode::Finalize {
+                            continue;
+                        }
+                    }
+                    let value = data.context("emit requires a value")?;
                     match mode {
                         Mode::Event => self.event(*output, value)?,
                         Mode::Replace => self.outputs[*output] = Some(value),

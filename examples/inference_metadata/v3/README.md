@@ -116,8 +116,9 @@ caption → condition → token loop → music codes
                                           PCM ← trim ← codec window loop
 ```
 
-The recurrent passes in 26, 27 and 30 bind the same graph to different
-slot sets. Sharing a graph must never share the two passes' histories.
+The recurrent passes in 26 and 27 bind the same graph to different
+slot sets. Example 30 uses the checked-in tensor graph twice with separate
+key, value, SSM and convolution carries. Sharing a graph must never share the two passes' histories.
 The token payload and its next input are different from an accumulated
 sequence. A growing or shrinking carry is bounded independently of the
 published token list. Empty replacements define both outputs on zero trips.
@@ -181,11 +182,12 @@ A reference probe never counts as a native run.
 
 | Fixtures | Evidence possible from this checkout | Additional requirement for native parity |
 | --- | --- | --- |
-| 01–19, 21, 23, 25 | Structure | Matching model packages, assets and providers. Test optional interfaces separately. |
+| 01–17, 19, 21, 23, 25 | Structure | Matching model packages, assets and providers. Test optional interfaces separately. |
 | 20, 22, 24 | Structure and public role bindings | Actual graph signatures, new exports where indicated, accepted-prefix and replay oracle |
 | 26, 27, 29 | Structure | Opaque graph exports or verified explicit tensor paths, matching drivers and weights |
-| 28 | Structure and reference image and latent | Native graph and workflow execution |
-| 30 | Structure and reference tokens and PCM with tensor stand-ins | Actual opaque lineage and native publication tests |
+| 18 | Two Native indexed writes and batched versus independent rows | Real decoder weights |
+| 28 | Native guided image and latent match the reference arrays | Real checkpoint and converter parity |
+| 30 | Native tensor feedback, three PCM windows, final-window rejection and retry | Opaque storage and real-time playback remain untested |
 | All Mobile documents | Structure, plus two frontend windows for Starling | Staged model assets, target drivers and per-stream clock and cancellation checks |
 
 The [tool](../../../specs/contracts/examples/tools.yaml) and
@@ -193,7 +195,8 @@ The [tool](../../../specs/contracts/examples/tools.yaml) and
 bindings are separate specification fixtures outside the catalogue count.
 The tool graph is a placeholder. The decision fixture references the
 [existing package](../../../tests/fixtures/onnx_genai_workflows/decision_sets).
-Only structural checks are claimed for these declarations.
+The direct tensor paths run with an echo graph and the packed decision head.
+Application driver coverage is separate.
 
 ## Reproduce the checks
 
@@ -208,10 +211,11 @@ python3 examples/inference_metadata/v3/reference.py
 The first check compares source coverage, ordered graph calls, bindings,
 scope, publication paths, slot membership and selected speech contracts.
 The second runs 28 and 30 through ONNX ReferenceEvaluator against the
-repository reference arrays. It substitutes the original ACE tensor graphs
-and keeps distinct feedback dictionaries for each instance. It also checks
+repository reference arrays. The ACE graph arguments and successors are explicit loop carries. It also checks
 two overlapping Starling windows against the encoder input signature.
 The encoder, predictor and joiner weights are external. Neither check
 implements v3 admission or proves opaque graph support, real-time delivery,
-driver correctness or EP performance. Replace these fixture probes with
-native conformance tests when the [reader lands](https://github.com/justinchuby/nxrt/issues/7007).
+driver correctness or EP performance. Run the Native ACE test with
+`bazelisk test //:nxrt-engine-test-ace_music_v1_flash_e2e`. For guided diffusion,
+run `pytest crates/nxrt-python/tests/test_program_catalogue.py` with the
+compiled extension.
