@@ -170,6 +170,6 @@ validation run passed:
   and [CPU owned-byte settlement tests](../../crates/nxrt-ep-cpu/src/buffer_memory.rs).
 
 See [Native workflow execution](../architecture/NATIVE_ONLY.md#workflow-components) for
-backend capability boundaries and [Native session state](../NATIVE_SESSION_STATE.md)
+backend capability boundaries and [Native session state](../state/NATIVE_SESSION_STATE.md)
 for persistence, identity and restore semantics. Those contracts do not imply
 that unrelated payload categories have become governed.

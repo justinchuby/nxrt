@@ -168,7 +168,7 @@ receipts must be read at their tested revision; this document does not claim an
 unexecuted cross-product passed.
 
 External ordinary GGUF adapters can be registered at Native CPU server startup
-through `nxrt serve` and the standalone server; see [startup files](LORA_SERVING.md#startup-files).
+through `nxrt serve` and the standalone server; see [startup files](../../server/LORA_SERVING.md#startup-files).
 Broader model/device/storage combinations and unsupported graph semantics require
 separately declared capabilities. Training-only or altered
 adapter algorithms, full Python regex matching and architecture reconstruction

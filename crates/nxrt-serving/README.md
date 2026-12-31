@@ -20,12 +20,12 @@ async fn chat(path: &std::path::Path) -> anyhow::Result<()> {
 
 In a service, build once, share the runtime across handlers and shut down
 after draining requests. Dropping an unfinished stream cancels its generation.
-See the [Axum service](examples/chat_server.rs) and [serving guide](../../docs/RUST_SERVING.md).
+See the [Axum service](examples/chat_server.rs) and [serving guide](../../docs/server/RUST_SERVING.md).
 
 To share committed prefixes across independent requests within an authorized
 group, run `cargo run -p nxrt-serving --example scoped_prefixes` and follow
-the [partitioning guide](../../docs/RUST_SERVING.md#partition-prefix-reuse-across-requests).
+the [partitioning guide](../../docs/server/RUST_SERVING.md#partition-prefix-reuse-across-requests).
 
 To reject late tool results after a conversation edit, run
 `cargo run -p nxrt-serving --example versioned_chat` and follow
-the [versioned chat guide](../../docs/RUST_SERVING.md#resume-after-a-tool-wait).
+the [versioned chat guide](../../docs/server/RUST_SERVING.md#resume-after-a-tool-wait).

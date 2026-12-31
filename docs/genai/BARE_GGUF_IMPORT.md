@@ -7,7 +7,7 @@ source roles into those builders. This path
 uses neither a generated ONNX file nor a writable conversion-cache directory.
 Ordinary ONNX/package resolution retains its existing confinement rules.
 
-The [architecture coverage inventory](genai/MOBIUS_ARCHITECTURE_COVERAGE.md) lists
+The [architecture coverage inventory](MOBIUS_ARCHITECTURE_COVERAGE.md) lists
 the accepted structural profiles and their numerical evidence. Additional
 architectures, experts, sliding-window/rotary modes and companion components
 require complete typed implementations. Unsupported source semantics
@@ -91,7 +91,7 @@ dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf --revision
 Use the returned local path for `--dflash-model`. The pair must agree on
 token IDs, required target block inputs, and shared embedding and head
 geometry. Per-file generation, partial rollback, and greedy parity are
-tracked in the [compatibility ledger](LLAMA_CPP_COMPATIBILITY.md#muse-glimmer-15-dflash-2).
+tracked in the [compatibility ledger](../server/LLAMA_CPP_COMPATIBILITY.md#muse-glimmer-15-dflash-2).
 
 ### NemoChonk Nano
 
@@ -471,7 +471,7 @@ Q8_K for supported K-quant weights (including Q2_K on CPU, but not on CUDA),
 then Q8_0 for supported Q4_0/Q5_0/Q8_0 weights. Each projection selects the
 first choice its execution provider implements; other weight formats retain
 Float32 arithmetic. See the
-[provider capability table](quantization/PACKED_ACTIVATION_ARITHMETIC.md).
+[provider capability table](../quantization/PACKED_ACTIVATION_ARITHMETIC.md).
 The import records the choice in the graph's
 `pkg.nxrt.packed_activation_arithmetic` model metadata, where execution
 providers read it. Select it with `GgufImportPolicy::packed_activation_arithmetic`

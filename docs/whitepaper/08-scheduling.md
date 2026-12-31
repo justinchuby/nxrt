@@ -1,9 +1,9 @@
 # 8 · Scheduling a changing machine
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:57:07-08:00`
 
 **Design target.** The examples and timelines in this chapter describe
-how coordination should work. The [current serving paths](../PARALLEL_SERVING.md)
+how coordination should work. The [current serving paths](../server/PARALLEL_SERVING.md)
 depend on the selected profile. Running two models independently does
 not establish safe migration under contention.
 

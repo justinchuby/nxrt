@@ -24,7 +24,7 @@ cover observable masks, different biases and rejected short key axes.
 
 ## Check tiered prefix recovery
 
-Run the [shorter-block fallback](../../NATIVE_SESSION_STATE.md#when-a-stored-block-cannot-be-restored)
+Run the [shorter-block fallback](../../state/NATIVE_SESSION_STATE.md#when-a-stored-block-cannot-be-restored)
 from the repository root with no external model or ORT installation.
 
 ```sh
@@ -40,7 +40,7 @@ longest blocks. Both a named turn and a continuous batch slot must read
 three blocks, restore six rows and produce the cold reference tokens.
 The KV case checks lazy lookup, length, signature and the exclusive floor.
 
-For [mixed in-memory and tiered selection](../../NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit),
+For [mixed in-memory and tiered selection](../../state/NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit),
 run the `recurrent_joint_prefix_` command in the walkthrough. Expect three
 passes. Two use a hybrid decoder to check edits, commit, cancellation and
 ties. The third supplies the selector with checkpoints from one CPU bank.
@@ -52,7 +52,7 @@ the tie without a block read.
 
 ## Check automatic recurrent reuse
 
-Run the [two-session example](../../NATIVE_SESSION_STATE.md#reuse-a-checkpoint-without-repeating-the-hint)
+Run the [two-session example](../../state/NATIVE_SESSION_STATE.md#reuse-a-checkpoint-without-repeating-the-hint)
 against the bundled hybrid decoder and check the underlying radix lookup.
 
 ```sh
@@ -71,7 +71,7 @@ including splits inside compressed edges.
 
 ## Check recurrent checkpoint ownership
 
-Run [the two-session example](../../NATIVE_SESSION_STATE.md#reuse-a-recurrent-checkpoint-under-memory-pressure)
+Run [the two-session example](../../state/NATIVE_SESSION_STATE.md#reuse-a-recurrent-checkpoint-under-memory-pressure)
 from the repository root using the bundled Native CPU fixture.
 
 ```sh
@@ -92,7 +92,7 @@ a longer live prefix.
 
 ## Check CPU prefix storage
 
-Run the [CPU restore cases](../../NATIVE_SESSION_STATE.md#storage-and-publication)
+Run the [CPU restore cases](../../state/NATIVE_SESSION_STATE.md#storage-and-publication)
 from the repository root. They use local fixtures and need no model download.
 
 ```sh
@@ -115,7 +115,7 @@ Expect three passes covering storage and rollback.
 
 ## Check model identity across reloads
 
-Test [persistent block identity](../../NATIVE_SESSION_STATE.md#reusing-blocks-across-model-loads)
+Test [persistent block identity](../../state/NATIVE_SESSION_STATE.md#reusing-blocks-across-model-loads)
 with the repository's tiny CPU decoder.
 
 ```sh
@@ -133,7 +133,7 @@ starts cold and then reuses six rows within that engine.
 ## Check conditioned prefix reuse
 
 Run from the repository root with ORT unavailable. The tests build a tiny
-GGUF adapter and use local CPU fixtures. See [the Rust example](../../NATIVE_SESSION_STATE.md#share-conditioned-prefixes).
+GGUF adapter and use local CPU fixtures. See [the Rust example](../../state/NATIVE_SESSION_STATE.md#share-conditioned-prefixes).
 
 ```sh
 bazelisk test //:nxrt-engine-test \
@@ -167,7 +167,7 @@ bazelisk test //:nxrt-engine-test \
   --test_arg=workflow_file_binds_loaded_tensor_inputs --test_output=all --nocache_test_results
 ```
 
-Expect one pass. The test changes [one packaged tensor](../../NATIVE_SESSION_STATE.md#ordinary-native-component-files)
+Expect one pass. The test changes [one packaged tensor](../../state/NATIVE_SESSION_STATE.md#ordinary-native-component-files)
 from 8192 to 4096 without changing its path, type, shape or length. Restore
 stops after the eight-byte marker and 32-byte identity. Failed migration
 preserves both session versions and their saved bytes. A relocated copy with
@@ -632,7 +632,7 @@ selection into a grandparent without the intermediate. Rewinding across
 the inherited prefix removes the live branch's selection rights while
 an exact saved cut remains valid.
 
-[Serving path selection](../../NATIVE_SESSION_STATE.md#select-a-nested-result-under-serving-leases)
+[Serving path selection](../../state/NATIVE_SESSION_STATE.md#select-a-nested-result-under-serving-leases)
 uses two intermediate leases. Block dispatch and drop the caller before
 admission, then repeat with a lost reply after publication. Check all
 leases through completion, unchanged intermediates, the next root output,
@@ -647,7 +647,7 @@ new snapshot. A private opaque package admits local forks independently
 of portable export. A [tensor-only workflow](../../../crates/nxrt-engine/tests/workflow_session_continuation.rs)
 checks both sides of preparation when the position stays at zero.
 
-[Local pin accounting](../../NATIVE_SESSION_STATE.md#measure-storage-held-by-local-pins)
+[Local pin accounting](../../state/NATIVE_SESSION_STATE.md#measure-storage-held-by-local-pins)
 checks shared pages before and after closing a writer. Reject duplicate
 handles, foreign registries and colliding IDs on different workers. Queue
 a query behind a busy worker, then cancel, lease or close a selected name.
@@ -680,7 +680,7 @@ workflow case truncates a Disk checkpoint and then loses the reply while
 restoring a valid one. Verify exclusive publication, release the Disk
 grant and match the second turn of an uninterrupted session.
 
-Run the [serving restore estimates](../../NATIVE_SESSION_STATE.md#estimate-restore-costs-on-serving-workers).
+Run the [serving restore estimates](../../state/NATIVE_SESSION_STATE.md#estimate-restore-costs-on-serving-workers).
 Hold the target queue while a parent advances on a peer. Its old point
 must be stale when the target starts work. Cancel a second queued query
 and release its last checkpoint handle before unblocking the worker.
@@ -803,7 +803,7 @@ without a new writer. Verify both slots when only one changed between imports. R
 cut without publishing and return page counts to baseline. The
 [fixed bundle test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 rolls three calls under a zero snapshot budget and rejects a fourth.
-[Run both cases](../../STATEFUL_INFERENCE.md#keep-selected-calls-private-until-a-decision).
+[Run both cases](../../state/STATEFUL_INFERENCE.md#keep-selected-calls-private-until-a-decision).
 
 The [workflow tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
 stage four turns on dense and paged KV with H/C, an accumulator, pending
@@ -848,7 +848,7 @@ A fresh mapping must read the bytes again. The session test verifies that
 changing a single interior byte on a replacement mapping changes the
 EPContext key and leaves the original key intact.
 
-For [a single publication into a named session](../../NATIVE_SESSION_STATE.md#choose-a-nested-result-on-one-engine),
+For [a single publication into a named session](../../state/NATIVE_SESSION_STATE.md#choose-a-nested-result-on-one-engine),
 select a live descendant and a pin after its leaf closes. Keep all
 intermediate versions current. Verify an out-of-order path, a replaced
 ancestor, Native rollback after CPU KV writes, and a failed workflow
@@ -881,7 +881,7 @@ the store and require a six-row SSD hit in a second session. During priority
 suspension require zero publications until the terminal response. Test
 private proposer state and request conditioning independently.
 
-[Combine live, radix and tiered checkpoints](../../NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit)
+[Combine live, radix and tiered checkpoints](../../state/NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit)
 under one semantic boundary. Check the selected row count, a cancelled
 replacement and retry, exact block reuse, ties without a second block
 read, and a middle edit against cold output.

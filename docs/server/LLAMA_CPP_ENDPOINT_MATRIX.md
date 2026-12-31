@@ -15,7 +15,7 @@ WebSocket protocol, not an ordinary GET handler. Root UI/static assets and dynam
 Vertex AI path rewrites are outside this static registration inventory.
 
 See [compatibility behavior and remaining gaps](LLAMA_CPP_COMPATIBILITY.md) and
-[implementation/validation notes](LLAMA_CPP_IMPLEMENTATION.md) for semantic evidence.
+[behavioral acceptance matrix](LLAMA_CPP_BEHAVIOR_MATRIX.md) for assertion coverage.
 
 | Method | Path | Registration | Local handler | Upstream source |
 | --- | --- | --- | --- | --- |

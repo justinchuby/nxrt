@@ -837,7 +837,7 @@ a native contract violation requires state reset. It declares a default mode and
 model-authored conditioning template with explicit voice/language policies.
 Its outputs are final PCM/token vectors, response completion and input-readiness
 bools, and actual per-quantum token counts. The exact operation and tensor contracts are
-specified in [Realtime audio](../REALTIME.md). These fields require v1.13 at
+specified in [Realtime audio](../server/REALTIME.md). These fields require v1.13 at
 both parser and typed admission boundaries, including unsupported ignorable
 versions; newer ignorable task ABIs are otherwise skipped.
 
@@ -2444,7 +2444,7 @@ are opaque application uint8 vectors; workflow steps own vision preprocessing.
 The core document declares v2. The shared encoded-image
 endpoint resolver also serves reranking, with no model-name inference or
 backward aliases. Task-owned media does not become an ordinary chat Media role.
-See [SystemOne](../SYSTEMONE.md) for preparation, request order, limits and usage.
+See [SystemOne](../server/SYSTEMONE.md) for preparation, request order, limits and usage.
 
 ### 10.8 Reusable audio preprocessing
 
@@ -2507,7 +2507,7 @@ when reading waveform instead of borrowing an unrelated branch's analysis rate.
 Unsupported operations fail during compilation instead of silently doing nothing.
 These existing fields need no schema bump; pre-release metadata callers must
 author the transforms they need. Both admitted audio adapter ABIs execute these
-semantics. See [executable audio preprocessing](../AUDIO_PREPROCESSING.md).
+semantics. See [executable audio preprocessing](AUDIO_PREPROCESSING.md).
 
 ## Executable frame transcription profiles
 
@@ -2521,7 +2521,7 @@ input authority. The executing package resolves tokenizer class names itself.
 CTC repeat/blank order, ignored classes, delimiter rendering and per-request
 output budgets execute independently of any autoregressive generation path.
 The existing serialized fields require no schema or adapter ABI bump. See
-[file transcription](../TRANSCRIPTION.md) for the wire protocol, usage units,
+[file transcription](../server/TRANSCRIPTION.md) for the wire protocol, usage units,
 resource bounds and remaining generative-audio work.
 
 

@@ -445,7 +445,7 @@ All choices are optional. Use the [component policy](#managed-workflow-component
 for an invoked ONNX component. Bind a store once per logical KV slot.
 Prefill and decode sessions using that slot receive the same owner. Two
 calls to `bind_kv_store` for different slots create distinct authorities
-even with the same pool. For [direct session moves](../NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines),
+even with the same pool. For [direct session moves](../state/NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines),
 clone `bindings.kv_owners[slot_id]` after the first binding and insert
 that owner into the second engine's `kv_owners` for the same slot.
 Only do this within a trusted sharing domain. The owner's capacity must
@@ -556,7 +556,7 @@ retaining the full set of source graphs.
 
 For an idle session on a live owner, a serving host can use
 `EngineDriver::migrate_session` to move the session and its routing
-entry to another worker. Enable [managed workflow files](../NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots)
+entry to another worker. Enable [managed workflow files](../state/NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots)
 in the deployment and authorize every slot group in the package. Migration
 uses a bounded Host buffer by default. Explicit Disk storage requires
 a spill budget. Select `SessionTransferStorage::SharedSlots` to retain the
@@ -565,7 +565,7 @@ immutable slot frame across sibling workers without copying KV payloads.
 an in-process reload under the same memory authority. The pin keeps the
 original allocations live even while parked.
 Save a
-[workflow recovery point](../NATIVE_SESSION_STATE.md#serving-worker-recovery)
+[workflow recovery point](../state/NATIVE_SESSION_STATE.md#serving-worker-recovery)
 after each committed turn you need to protect. With a current point,
 `migrate_checkpoint` skips the export and keeps the destination protected.
 To keep the parent and start a child on a peer, Rust hosts can call
@@ -576,13 +576,13 @@ a healthy peer in the same process. For a planned unload, use
 `park_checkpoint` with a Host or Disk point. Shared slots cannot cross
 a model reload in `SharedSlots` mode. Use `MigratableSlots` to keep
 a pin across a compatible reload. After loading the package under the same
-key and server budgets, use [`resume_checkpoint`](../NATIVE_SESSION_STATE.md#unload-and-reload-between-turns)
+key and server budgets, use [`resume_checkpoint`](../state/NATIVE_SESSION_STATE.md#unload-and-reload-between-turns)
 on the new handle. An incompatible workflow leaves the point parked.
 
 Send `X-Session-Id` to reuse a committed history. For plain workflow chat
 with prompt continuation, send the additional content in the last message.
 For a Native decoder, send the full message list on every turn, including
-system instructions and earlier replies. See the [session input guide](../RUST_SERVING.md#open-and-resume-a-named-session).
+system instructions and earlier replies. See the [session input guide](../server/RUST_SERVING.md#open-and-resume-a-named-session).
 The response reports
 `session_token_count`, the logical position used for branching. This
 can differ from the number of rows in the underlying KV store.
