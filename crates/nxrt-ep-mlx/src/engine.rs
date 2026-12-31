@@ -254,6 +254,43 @@ pub struct NodeDesc {
     pub gdn_updates_cols: Option<i64>,
 }
 
+pub(crate) fn schedule_uses(nodes: &[NodeDesc], names: &mut HashSet<String>) {
+    for node in nodes {
+        node.visit_runtime_dependencies(&mut |input| {
+            names.insert(input.name.clone());
+        });
+    }
+    nested_captures(nodes, names);
+}
+
+/// Lexical captures are readers even if their only use is in a private
+/// descriptor. Local definitions shadow outer names throughout a body.
+pub(crate) fn nested_captures(nodes: &[NodeDesc], names: &mut HashSet<String>) {
+    for node in nodes {
+        for body in &node.subgraphs {
+            // Only lexical captures escape a body scope. Local formals,
+            // produced values and initializers can shadow outer names, even
+            // inside private descriptors or a deeper nested body.
+            let mut captures: HashSet<_> = body.output_names.iter().cloned().collect();
+            schedule_uses(&body.nodes, &mut captures);
+            for name in body.input_names.iter().chain(&body.local_initializer_names) {
+                captures.remove(name);
+            }
+            for inner in &body.nodes {
+                for output in &inner.outputs {
+                    captures.remove(&output.name);
+                }
+                inner.visit_runtime_dependencies(&mut |input| {
+                    if input.source == Src::Initializer {
+                        captures.remove(&input.name);
+                    }
+                });
+            }
+            names.extend(captures);
+        }
+    }
+}
+
 impl NodeDesc {
     /// Values actually consumed at runtime, including private fusion metadata.
     /// Certified grouped packed kernels cannot fall back to decoded weights.
@@ -267,6 +304,10 @@ impl NodeDesc {
                 visit(input);
             }
         }
+        self.visit_private_dependencies(visit);
+    }
+
+    pub(crate) fn visit_private_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
         if let Some(pattern) = &self.packed_weight {
             pattern.visit_dependencies(visit);
         }

@@ -262,7 +262,11 @@ impl<'a> Producers<'a> {
     }
 }
 
-pub(crate) fn recognize(nodes: &mut Vec<NodeDesc>, graph_outputs: &HashSet<String>) {
+pub(crate) fn recognize(
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
+    nodes: &mut Vec<NodeDesc>,
+    graph_outputs: &HashSet<String>,
+) {
     if std::env::var_os("ONNXRUNTIME_EP_MLX_NO_LUT4_FUSION")
         .is_some_and(|v| v != "0" && !v.is_empty())
     {
@@ -278,8 +282,18 @@ pub(crate) fn recognize(nodes: &mut Vec<NodeDesc>, graph_outputs: &HashSet<Strin
         );
         let found = nodes
             .iter()
-            .map(|n| producers.recognize(n))
+            .map(|n| {
+                let candidate = producers.recognize(n)?;
+                #[cfg(feature = "fusion-ablation")]
+                if !ablation.propose(crate::fusion::Rules::MlxLut4) {
+                    return None;
+                }
+                Some(candidate)
+            })
             .collect::<Vec<_>>();
+        if found.iter().all(Option::is_none) {
+            return;
+        }
         let indices: HashMap<_, _> = nodes
             .iter()
             .enumerate()
@@ -315,36 +329,42 @@ pub(crate) fn recognize(nodes: &mut Vec<NodeDesc>, graph_outputs: &HashSet<Strin
             };
         }
     }
-    fn captured_names(nodes: &[NodeDesc], used: &mut HashSet<String>) {
-        for node in nodes {
-            used.extend(node.inputs.iter().map(|v| v.name.clone()));
-            for child in &node.subgraphs {
-                used.extend(child.output_names.iter().cloned());
-                captured_names(&child.nodes, used);
+    prune_decoders(nodes, graph_outputs, &candidates);
+}
+
+// A consumer can keep a weight alive through a private dependency after
+// its ordinary ports change. Include those reads at every lexical depth.
+pub(super) fn prune_decoders(
+    nodes: &mut Vec<NodeDesc>,
+    graph_outputs: &HashSet<String>,
+    candidates: &HashSet<usize>,
+) {
+    let mut used = HashSet::new();
+    crate::engine::nested_captures(nodes, &mut used);
+    let mut producers = HashMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        for out in &n.outputs {
+            if !out.name.is_empty() && producers.insert(out.name.as_str(), i).is_some() {
+                return;
             }
         }
     }
-    let mut used = graph_outputs.clone();
-    for node in nodes.iter() {
-        used.extend(
-            node.outputs
-                .iter()
-                .filter(|v| v.external)
-                .map(|v| v.name.clone()),
-        );
-        for child in &node.subgraphs {
-            used.extend(child.output_names.iter().cloned());
-            captured_names(&child.nodes, &mut used);
-        }
-    }
-    let mut keep = vec![true; nodes.len()];
-    for (index, node) in nodes.iter().enumerate().rev() {
-        if candidates.contains(&index) && node.outputs.iter().all(|v| !used.contains(&v.name)) {
-            keep[index] = false;
-        } else {
-            used.extend(node.inputs.iter().map(|v| v.name.clone()));
-        }
-    }
+    let keep = nxrt_optimizer::selection::live_schedule(
+        nodes.len(),
+        |i| {
+            !candidates.contains(&i)
+                || nodes[i].outputs.iter().any(|v| {
+                    v.external || graph_outputs.contains(&v.name) || used.contains(v.name.as_str())
+                })
+        },
+        |i, add| {
+            nodes[i].visit_runtime_dependencies(&mut |v| {
+                if let Some(&parent) = producers.get(v.name.as_str()) {
+                    add(parent);
+                }
+            })
+        },
+    );
     let mut index = 0;
     nodes.retain(|_| {
         let retain = keep[index];
@@ -811,6 +831,104 @@ mod tests {
             owned: Some(owned),
         });
         value
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn lookup_control_preserves_shared_and_observable_decoders() {
+        use crate::fusion::Rules;
+        use nxrt_optimizer::ablation::Ablation;
+        let mut nodes = Vec::new();
+        let ints = |xs: &[i64]| {
+            initializer(
+                "literal",
+                xs.iter().flat_map(|x| x.to_ne_bytes()).collect(),
+                INT64,
+                xs.len(),
+            )
+        };
+        let mut emit = |op: &str, name: &str, inputs: Vec<TensorRef>| {
+            let mut n = NodeDesc::new(op.into(), String::new(), 29, CompileShapeSafety::Shapeless);
+            n.inputs = inputs;
+            if op == "Cast" {
+                n.ints.insert("to".into(), i64::from(INT64));
+            }
+            if op == "Concat" {
+                n.ints.insert("axis".into(), 1);
+            }
+            n.outputs.push(OutRef {
+                name: name.into(),
+                external: false,
+                ctx_index: 0,
+                otype: FLOAT,
+            });
+            nodes.push(n);
+            TensorRef {
+                name: name.into(),
+                source: Src::Intermediate,
+                ..TensorRef::absent()
+            }
+        };
+        let x = emit(
+            "Cast",
+            "bytes",
+            vec![initializer("packed", vec![0; 8], UINT8, 8)],
+        );
+        let hi = emit("Div", "hi", vec![x.clone(), ints(&[16])]);
+        let lo = emit("Mod", "lo", vec![x, ints(&[16])]);
+        let h = emit("Unsqueeze", "h", vec![hi, ints(&[1])]);
+        let l = emit("Unsqueeze", "l", vec![lo, ints(&[1])]);
+        let codes = emit("Concat", "codes", vec![h, l]);
+        let idx = emit("Reshape", "idx", vec![codes, ints(&[-1, 16])]);
+        let values = emit(
+            "Gather",
+            "values",
+            vec![initializer("book", vec![0; 64], FLOAT, 16), idx],
+        );
+        let scales = emit(
+            "Unsqueeze",
+            "s",
+            vec![initializer("scales", vec![0; 4], FLOAT, 1), ints(&[1])],
+        );
+        let scaled = emit("Mul", "scaled", vec![values, scales]);
+        let flat = emit("Reshape", "flat", vec![scaled, ints(&[-1])]);
+        let slice = emit(
+            "Slice",
+            "slice",
+            vec![flat, ints(&[0]), ints(&[16]), ints(&[0])],
+        );
+        let w = emit("Reshape", "w", vec![slice, ints(&[4, 4])]);
+        let a = TensorRef {
+            name: "a".into(),
+            source: Src::CtxInput,
+            ..TensorRef::absent()
+        };
+        emit("MatMul", "y", vec![a.clone(), w.clone()]);
+        emit("MatMul", "z", vec![a, w]);
+        let off = Ablation::default()
+            .without_exact([Rules::MlxLut4])
+            .observed();
+        let mut original = nodes.clone();
+        let len = nodes.len();
+        recognize(&off, &mut original, &HashSet::new());
+        assert_eq!(original.len(), len);
+        assert!(original.iter().all(|n| n.lut4.is_none()));
+        assert_eq!(off.snapshot()[&Rules::MlxLut4].skipped, 2);
+        for visible in [false, true] {
+            let policy = Ablation::default().observed();
+            let mut graph = nodes.clone();
+            let outputs = if visible {
+                HashSet::from(["w".to_string()])
+            } else {
+                HashSet::new()
+            };
+            recognize(&policy, &mut graph, &outputs);
+            assert_eq!(graph.len(), if visible { len } else { 2 });
+            assert_eq!(graph.iter().filter(|n| n.lut4.is_some()).count(), 2);
+            let counts = policy.snapshot();
+            assert_eq!(counts[&Rules::MlxLut4].proposals, 2);
+            assert_eq!(counts[&Rules::MlxLut4].changed, 0);
+        }
     }
 
     #[test]

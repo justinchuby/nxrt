@@ -328,34 +328,6 @@ fn eligible(node: &NodeDesc) -> bool {
     structurally_eligible(node, false)
         && crate::compiled::general_enabled(false, std::slice::from_ref(node))
 }
-fn uses(nodes: &[NodeDesc], names: &mut HashSet<String>) {
-    for node in nodes {
-        node.visit_runtime_dependencies(&mut |input| {
-            names.insert(input.name.clone());
-        });
-        for body in &node.subgraphs {
-            // Only lexical captures escape a body scope. Local formals,
-            // produced values and initializers can shadow outer names, even
-            // inside private descriptors or a deeper nested body.
-            let mut captures: HashSet<_> = body.output_names.iter().cloned().collect();
-            uses(&body.nodes, &mut captures);
-            for name in body.input_names.iter().chain(&body.local_initializer_names) {
-                captures.remove(name);
-            }
-            for inner in &body.nodes {
-                for output in &inner.outputs {
-                    captures.remove(&output.name);
-                }
-                inner.visit_runtime_dependencies(&mut |input| {
-                    if input.source == Src::Initializer {
-                        captures.remove(&input.name);
-                    }
-                });
-            }
-            names.extend(captures);
-        }
-    }
-}
 
 impl Schedule {
     #[cfg(test)]
@@ -575,7 +547,7 @@ impl Schedule {
                 continue;
             }
             let mut live = HashSet::new();
-            uses(&nodes[end..], &mut live);
+            crate::engine::schedule_uses(&nodes[end..], &mut live);
             let outputs: Vec<_> = nodes[start..end]
                 .iter()
                 .flat_map(|n| &n.outputs)

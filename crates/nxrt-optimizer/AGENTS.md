@@ -17,6 +17,10 @@ An internalized edge must have exactly one reader and no external visibility.
 Keep the arithmetic equivalence proof in the caller. Late extensions must
 preserve the original selection identity and every live port.
 
+For provider-owned schedules, keep liveness generic. Callers identify
+required entries and enumerate the selected implementation's dependencies,
+including hidden reads. Keep provider descriptors and capture policy local.
+
 ## Does not own
 - EP-specific hardware fusions (those live inside each EP's claim/compile pass per Rule 2), execution, or source-format branching.
 

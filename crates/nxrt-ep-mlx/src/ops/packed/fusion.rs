@@ -59,6 +59,7 @@ impl LazyPackedProducers {
                 uses.entry(&input.name).or_default().push((i, slot));
             }
         }
+        let protected = protected_values(nodes);
         let mut chains = Vec::new();
         for (consumer, node) in nodes.iter().enumerate() {
             let Some(pattern) = &node.packed_weight else {
@@ -83,7 +84,7 @@ impl LazyPackedProducers {
                         index,
                         0,
                         uses.get(value).map(Vec::as_slice).unwrap_or_default(),
-                        || producer.outputs[0].external || nested_desc_captures_name(nodes, value),
+                        || producer.outputs[0].external || protected.contains(value),
                     )
                 {
                     break;
@@ -776,35 +777,19 @@ fn nested_view_captures_name(views: &[NodeView], name: &str) -> bool {
     false
 }
 
-fn nested_desc_captures_name(nodes: &[NodeDesc], name: &str) -> bool {
-    let mut pending = nodes
-        .iter()
-        .flat_map(|node| node.subgraphs.iter())
-        .collect::<Vec<_>>();
-    while let Some(body) = pending.pop() {
-        let shadowed = body.input_names.iter().any(|local| local == name)
-            || body.nodes.iter().any(|node| {
-                node.outputs.iter().any(|out| out.name == name)
-                    || node
-                        .inputs
-                        .iter()
-                        .any(|input| input.name == name && input.source == Src::Initializer)
-            });
-        if shadowed {
-            continue;
-        }
-        if body.output_names.iter().any(|value| value == name)
-            || body.nodes.iter().any(|node| {
-                node.inputs
-                    .iter()
-                    .any(|input| input.source != Src::Absent && input.name == name)
-            })
-        {
-            return true;
-        }
-        pending.extend(body.nodes.iter().flat_map(|node| node.subgraphs.iter()));
+// The ordinary slot count alone cannot prove exclusivity after
+// another consumer has moved a read into a private certificate.
+fn protected_values(nodes: &[NodeDesc]) -> std::collections::HashSet<String> {
+    let mut protected = std::collections::HashSet::new();
+    crate::engine::nested_captures(nodes, &mut protected);
+    for n in nodes {
+        n.visit_private_dependencies(&mut |v| {
+            if v.source == Src::Intermediate {
+                protected.insert(v.name.clone());
+            }
+        });
     }
-    false
+    protected
 }
 
 pub(crate) fn body_region_rejection(body: &crate::registry::GraphView) -> Option<String> {
@@ -847,7 +832,7 @@ fn routed_packed_source(
     node: &NodeDesc,
     producers: &HashMap<&str, &NodeDesc>,
     boundaries: &std::collections::HashSet<String>,
-    scope_nodes: &[NodeDesc],
+    protected: &std::collections::HashSet<String>,
 ) -> Option<bool> {
     if node.op_type != "GroupedMatMul" || !node.domain.is_empty() {
         return None;
@@ -860,9 +845,7 @@ fn routed_packed_source(
             return None;
         }
         internal &= source.outputs.iter().all(|out| {
-            !out.external
-                && !boundaries.contains(&out.name)
-                && !nested_desc_captures_name(scope_nodes, &out.name)
+            !out.external && !boundaries.contains(&out.name) && !protected.contains(&out.name)
         });
         match source.op_type.as_str() {
             "DequantizePacked" => {
@@ -942,6 +925,7 @@ fn recognize_scoped(
             })
             .collect();
         let routing = RoutingGraph::new(&producers);
+        let protected = protected_values(nodes);
         (
             nodes
                 .iter()
@@ -949,7 +933,7 @@ fn recognize_scoped(
                 .collect::<Vec<_>>(),
             nodes
                 .iter()
-                .map(|node| routed_packed_source(node, &producers, boundaries, nodes))
+                .map(|node| routed_packed_source(node, &producers, boundaries, &protected))
                 .collect::<Vec<_>>(),
         )
     };
@@ -1551,6 +1535,65 @@ mod certification_tests {
         let mut grouped = node("GroupedMatMul", &["x", "decoded", "indices"], "y");
         grouped.ints.insert("transB".into(), 1);
         vec![decode, grouped]
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn controls_apply_to_certified_consumers_only() {
+        use crate::fusion::Rules;
+        use nxrt_optimizer::ablation::Ablation;
+        for (op, rule) in [
+            ("MatMul", Rules::MlxPackedMatMul),
+            ("Gemm", Rules::MlxPackedMatMul),
+            ("Gather", Rules::MlxPackedGather),
+            ("Conv", Rules::MlxPackedConv),
+            ("GroupedMatMul", Rules::MlxPackedGrouped),
+        ] {
+            let mut graph = source(256);
+            if op != "GroupedMatMul" {
+                graph.pop();
+                let shape = if op == "Conv" {
+                    vec![1, 4, 256]
+                } else {
+                    vec![4, 256]
+                };
+                graph[0].int_arrays.insert("shape".into(), shape);
+                if op == "Conv" {
+                    let mut view = node("Transpose", &["decoded"], "filter");
+                    view.int_arrays.insert("perm".into(), vec![1, 2, 0]);
+                    graph.push(view);
+                }
+                let ports = match op {
+                    "Gather" => ["decoded", "indices"],
+                    "Conv" => ["x", "filter"],
+                    _ => ["x", "decoded"],
+                };
+                graph.push(node(op, &ports, "y"));
+            }
+            for enabled in [true, false] {
+                let mut nodes = graph.clone();
+                let policy = if enabled {
+                    Ablation::default()
+                } else {
+                    Ablation::default().without_exact([rule.clone()])
+                }
+                .observed();
+                let result = recognize_scoped(&policy, &mut nodes, true, &Default::default());
+                assert_eq!(result.is_err(), !enabled && op == "GroupedMatMul", "{op}");
+                assert_eq!(
+                    nodes.last().unwrap().packed_weight.is_some(),
+                    enabled,
+                    "{op}"
+                );
+                let snapshot = policy.snapshot();
+                assert_eq!(snapshot.len(), 1);
+                let count = &snapshot[&rule];
+                assert_eq!(
+                    (count.proposals, count.skipped, count.changed),
+                    (1, usize::from(!enabled), 0)
+                );
+            }
+        }
     }
 
     #[test]
@@ -2844,7 +2887,7 @@ mod certification_tests {
         });
         let mut nodes = source(256);
         nodes.push(outer_if);
-        assert!(nested_desc_captures_name(&nodes, "decoded"));
+        assert!(protected_values(&nodes).contains("decoded"));
         let outputs = std::collections::HashSet::from(["y".into(), "outer_alias".into()]);
         let error = recognize_in_scope(&mut nodes, true, &outputs).unwrap_err();
         assert!(error.contains("internal decoded values=false"), "{error}");
@@ -2852,7 +2895,7 @@ mod certification_tests {
         // A formal binding in the middle scope shadows the ancestor for all
         // deeper bodies, even when their aliases use the same spelling.
         nodes[2].subgraphs[0].input_names.push("decoded".into());
-        assert!(!nested_desc_captures_name(&nodes, "decoded"));
+        assert!(!protected_values(&nodes).contains("decoded"));
         recognize_in_scope(&mut nodes, true, &outputs).unwrap();
     }
 }
