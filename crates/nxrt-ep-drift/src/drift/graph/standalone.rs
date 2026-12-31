@@ -2,6 +2,55 @@
 //! Keep the typed wire signature intact, including Constant-produced inputs.
 use super::*;
 
+pub(super) fn positional_reads(graph: &Graph, node: &Node) -> bool {
+    matches!(
+        fixed::select(graph, node),
+        Some(fixed::Kernel::KvPair(_) | fixed::Kernel::Qkv(_) | fixed::Kernel::Mixed(_))
+    )
+}
+
+/// Graph extraction takes each source value once. The standalone ABI
+/// instead binds every argument by slot. Give subsequent reads their own
+/// formal value so a later invocation cannot silently reuse the first port.
+pub(super) fn isolate_call(graph: &Graph, node: &Node) -> Result<Graph> {
+    let mut inputs = Vec::with_capacity(node.inputs().len());
+    for id in node.input_values() {
+        if !inputs.contains(&id) {
+            inputs.push(id);
+        }
+    }
+    let outputs = node.output_values().collect::<Vec<_>>();
+    let mut region = graph
+        .isolate_region(&[node.id()], &inputs, &outputs)
+        .map_err(|e| invalid(format!("isolate Drift operation {}: {e}", node.name)))?;
+    region.clear_initializers();
+    if inputs.len() != node.input_values().count() {
+        if !positional_reads(graph, node) || node.inputs().iter().any(Option::is_none) {
+            return Err(invalid("unsupported repeated Drift input"));
+        }
+        inputs.clear();
+        for (slot, id) in node.input_values().enumerate() {
+            if inputs.contains(&id) {
+                let original = graph.value(id);
+                let port = region.create_value(original.dtype(), original.shape().to_vec());
+                region.value_mut(port).set_layout(original.layout.clone());
+                region
+                    .value_mut(port)
+                    .set_declared_type(original.declared_type.clone());
+                region.replace_input(node.id(), slot, Some(port));
+                inputs.push(port);
+            } else {
+                inputs.push(id);
+            }
+        }
+        region.set_inputs(inputs);
+        region
+            .validate()
+            .map_err(|e| invalid(format!("invalid positional Drift call: {e:?}")))?;
+    }
+    Ok(region)
+}
+
 pub(super) fn prepare_call(
     api: Api,
     graph: &Graph,

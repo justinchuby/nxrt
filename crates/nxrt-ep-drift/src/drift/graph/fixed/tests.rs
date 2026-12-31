@@ -766,3 +766,99 @@ fn check_parameter_call(api: Api, graph: &Graph, name: &str) -> anyhow::Result<(
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_shared_projection_ports_rebind_by_slot() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{Attribute, DeviceId, RUNTIME_DOMAIN, packed_matmul};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    g.set_opset_import(RUNTIME_DOMAIN, 1);
+    let x = g.create_value(DataType::Float32, static_shape([1, 512]));
+    const BYTES: usize = 4 * 16 * 34;
+    let w = g.create_value(DataType::Uint8, static_shape([BYTES]));
+    let c = g.create_value(DataType::Float32, static_shape([4]));
+    let [k, v, a, b] =
+        std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([1, 4])));
+    g.set_inputs(vec![x, w, c]);
+    g.set_outputs(vec![b, a]);
+    let mut pair = Node::new(
+        NodeId(0),
+        packed_matmul::PARALLEL_OP,
+        vec![Some(x), Some(w), Some(w)],
+        vec![k, v],
+    )
+    .with_domain(RUNTIME_DOMAIN);
+    pair.attributes.insert("depth".into(), Attribute::Int(512));
+    pair.attributes
+        .insert("widths".into(), Attribute::Ints(vec![4, 4]));
+    pair.attributes.insert(
+        "weight_dtypes".into(),
+        Attribute::Ints(vec![DataType::Uint8 as i64; 2]),
+    );
+    g.insert_node(pair);
+    for (input, out) in [(k, a), (v, b)] {
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(input), Some(c)],
+            vec![out],
+        ));
+    }
+    FuseQ8Pair.run(&mut g, &PassContext::new())?;
+    assert_eq!(g.num_nodes(), 1);
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g))?;
+    drop(g);
+    let g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    let n = g.nodes().values().next().unwrap();
+    assert!(standalone_graph_op(&g, n));
+    assert_eq!(n.inputs().len(), 5);
+    assert_eq!(n.inputs()[1], n.inputs()[2]);
+    assert_eq!(n.inputs()[3], n.inputs()[4]);
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    // SAFETY: the operator supplies the trusted Metal test backend.
+    let device = unsafe { Device::open(std::path::Path::new(&path), 0)? };
+    let kernel = prepare_graph_op(device.api().clone(), &g, n)?;
+    let bank = |q| {
+        let mut data = [q; BYTES];
+        for block in data.chunks_exact_mut(34) {
+            block[..2].copy_from_slice(&half::f16::from_f32(1. / 512.).to_bits().to_le_bytes());
+        }
+        data
+    };
+    let (left, right) = (bank(2), bank(5));
+    let x = [1f32; 512];
+    let bias = [1f32; 4];
+    let other = [-2f32; 4];
+    for (w2, c2, expected) in [
+        (&left, &bias, 3.),
+        (&right, &bias, 6.),
+        (&left, &other, 0.),
+        (&right, &other, 3.),
+    ] {
+        let view = |ptr, dtype, shape, strides| {
+            TensorView::new(DevicePtr(ptr), dtype, shape, strides, DeviceId::cpu())
+        };
+        let inputs = [
+            view(x.as_ptr().cast(), DataType::Float32, &[1, 512], &[512, 1]),
+            view(left.as_ptr().cast(), DataType::Uint8, &[BYTES], &[1]),
+            view(w2.as_ptr().cast(), DataType::Uint8, &[BYTES], &[1]),
+            view(bias.as_ptr().cast(), DataType::Float32, &[4], &[1]),
+            view(c2.as_ptr().cast(), DataType::Float32, &[4], &[1]),
+        ];
+        let mut results = [[f32::NAN; 4]; 2];
+        let mut outs = results.each_mut().map(|row| {
+            TensorMut::new(
+                DevicePtrMut(row.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[1, 4],
+                &[4, 1],
+                DeviceId::cpu(),
+            )
+        });
+        kernel.execute(&inputs, &mut outs)?;
+        assert_eq!(results, [[3.; 4], [expected; 4]]);
+    }
+    Ok(())
+}

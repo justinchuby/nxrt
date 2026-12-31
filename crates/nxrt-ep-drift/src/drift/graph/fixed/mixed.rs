@@ -267,7 +267,7 @@ impl OptimizationPass for FuseMixed {
             }
             op.absorb_bias(g, id, &mut selection, &mut skipped, || true);
             let call = op.call();
-            if unique_inputs(&call) {
+            if call.inputs().iter().all(Option::is_some) {
                 calls.push((id, call));
             }
         }

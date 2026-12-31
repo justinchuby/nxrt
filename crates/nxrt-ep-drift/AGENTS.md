@@ -100,6 +100,11 @@ of a specialized GGUF call. Resolve imported runtime revisions on existing
 nodes and require explicit revisions on graph-free rewrite proposals.
 Test registration and whole-graph replay separately. Count discovery on
 the actual reloaded compile and exercise every positional result.
+Keep repeated read-only values in the ONNX call. For standalone execution,
+isolate each distinct value once and give each repeated argument its own
+formal input. Require typed admission and a rebind test before extending
+this to another kernel. Preserve distinct outputs and state alias guards.
+
 For terminal packed heads, share matrix geometry checks with emission.
 Preserve exposed logits alongside sampled tokens and keep multi-bank,
 gated and half-bias opportunities in compound selection.

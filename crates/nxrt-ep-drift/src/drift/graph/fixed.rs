@@ -693,10 +693,10 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
         ("PackedSwiGLU", FusePacked.name(), 2),
         ("Q8SwiGLURouter", FuseRouter.name(), 1),
         ("Q8GatedProjection", FuseQ8Gate.name(), 3),
-        ("Q8ProjectionPair", FuseQ8Pair.name(), 3),
-        ("Q8HalfPair", FuseMixed.name(), 3),
+        ("Q8ProjectionPair", FuseQ8Pair.name(), 5),
+        ("Q8HalfPair", FuseMixed.name(), 4),
         ("Q8SplitGate", FuseSplit.name(), 1),
-        ("Q8QKVGatedProjection", FuseJoint.name(), 2),
+        ("Q8QKVGatedProjection", FuseJoint.name(), 4),
         ("ProjectionPair", FuseProjectionPair.name(), 2),
         ("GatedRMS", super::FuseGatedRms.name(), 3),
         ("FlatStreamRMS", FuseStreamRms.name(), 1),
@@ -712,14 +712,8 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
         if path.extension().is_none_or(|ext| ext != "onnx") {
             continue;
         }
-        let name = path
-            .file_stem()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split_once('-')
-            .unwrap()
-            .0;
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        let name = stem.split_once('-').unwrap().0;
         let (_, target, _) = expected
             .iter()
             .find(|(op, _, _)| *op == name)
@@ -797,6 +791,19 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
                         "{path:?}"
                     );
                 } else {
+                    if stem.contains("-shared-") {
+                        let n = reloaded.node(id);
+                        assert!(standalone_graph_op(&reloaded, n));
+                        assert!(!unique_inputs(n));
+                        let formal = standalone::isolate_call(&reloaded, n)?;
+                        assert!(unique_inputs(formal.node(id)));
+                        assert_eq!(
+                            formal.inputs(),
+                            formal.node(id).input_values().collect::<Vec<_>>()
+                        );
+                        assert_eq!(formal.node(id).outputs(), n.outputs());
+                        assert!(plan::lowered(&formal, true)?.is_some());
+                    }
                     check_dense_ports(&mut reloaded, id);
                     assert!(plan::lowered(&reloaded, true)?.is_some(), "{path:?}");
                 }

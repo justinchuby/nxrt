@@ -185,7 +185,6 @@ impl Q8KvPair {
             return None;
         };
         if a != b
-            || wa == wb
             || logical_shape(g, *x).ok()?.last() != Some(&meta.depth)
             || logical_shape(g, *oa).ok()?.last() != Some(&a)
         {
@@ -245,7 +244,7 @@ impl OptimizationPass for FuseQ8Pair {
             }
             pair.absorb_bias(g, id, &mut selection, &mut skipped, || true);
             let call = pair.call();
-            if unique_inputs(&call) {
+            if call.inputs().iter().all(Option::is_some) {
                 calls.push((id, call));
             }
         }
