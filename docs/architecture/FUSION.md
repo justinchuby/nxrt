@@ -2756,8 +2756,12 @@ The mock matrix `qdq_regions_report_only_finalized_units` checks 13
 non-weight signatures with the matching source rule disabled on reload.
 It compares vendor operations, parameters, dimensions, types and encodings,
 and rejects changed layout, malformed quantization vectors and NaN scales.
-Ten cases also check encoded output against hand-computed values. Split,
-Transpose and Gelu have structural coverage only. The INT4 block-32 test
+All 13 cases check exact encoded outputs against hand-computed values after
+source compilation, fresh ONNX reload and mock context binary restore.
+The mock reads the vendor permutation, split axis and split indices from
+the ABI. A last-axis split checks both output ports. Gelu uses the Gaussian
+CDF. These tests do not establish hardware accuracy or speed.
+The separate INT4 block-32 test
 compares output bytes on a fresh HTP mock and verifies a GPU mock selects
 Dequantize followed by MatMul for the same serialized graph.
 `replay_signed_blocks_and_live_rhs_without_source_matches` checks signed

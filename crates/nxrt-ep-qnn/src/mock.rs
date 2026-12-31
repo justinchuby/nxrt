@@ -72,13 +72,16 @@ struct MockTensorRecord {
     static_bytes: Vec<u8>,
 }
 
+mod layout;
+
 struct MockOpRecord {
     op_type: String,
     transpose_in0: bool,
     transpose_in1: bool,
     axis: u32,
     softmax_beta: f32,
-    reduce_axes: Vec<u32>,
+    // Exactly one of axes, perm or split_index, determined by op_type.
+    index_parameter: Vec<u32>,
     tile_multiples: Vec<u32>,
     slice_ranges: Vec<i32>,
     pad_amount: Vec<u32>,
@@ -676,7 +679,7 @@ unsafe extern "C" fn mock_graph_add_node(
     let mut transpose_in1 = false;
     let mut axis = 0;
     let mut softmax_beta = 1.0;
-    let mut reduce_axes = Vec::new();
+    let mut index_parameter = Vec::new();
     let mut tile_multiples = Vec::new();
     let mut slice_ranges = Vec::new();
     let mut pad_amount = Vec::new();
@@ -700,8 +703,10 @@ unsafe extern "C" fn mock_graph_add_node(
                     && sc.dataType == QNN_DATATYPE_INT_32
                 {
                     axis = unsafe { sc.__bindgen_anon_1.int32Value } as u32;
-                } else if matches!(op_type.as_str(), "Softmax" | "Concat" | "Argmax" | "Argmin")
-                    && pname == "axis"
+                } else if matches!(
+                    op_type.as_str(),
+                    "Softmax" | "Concat" | "Argmax" | "Argmin" | "Split"
+                ) && pname == "axis"
                     && sc.dataType == QNN_DATATYPE_UINT_32
                 {
                     axis = unsafe { sc.__bindgen_anon_1.uint32Value };
@@ -725,6 +730,8 @@ unsafe extern "C" fn mock_graph_add_node(
                 && matches!(
                     (op_type.as_str(), pname.as_ref()),
                     ("ReduceMax" | "ReduceSum" | "ReduceMean", "axes")
+                        | ("Transpose", "perm")
+                        | ("Split", "split_index")
                         | ("Tile", "multiples")
                         | ("Pad", "pad_amount")
                         | ("StridedSlice", "ranges")
@@ -754,7 +761,7 @@ unsafe extern "C" fn mock_graph_add_node(
                     .chunks_exact(4)
                     .map(|x| u32::from_le_bytes(x.try_into().unwrap()));
                 match pname.as_ref() {
-                    "axes" => reduce_axes = words.collect(),
+                    "axes" | "perm" | "split_index" => index_parameter = words.collect(),
                     "multiples" => tile_multiples = words.collect(),
                     "pad_amount" => pad_amount = words.collect(),
                     "ranges" => slice_ranges = words.map(|w| w as i32).collect(),
@@ -794,7 +801,7 @@ unsafe extern "C" fn mock_graph_add_node(
         transpose_in1,
         axis,
         softmax_beta,
-        reduce_axes,
+        index_parameter,
         tile_multiples,
         slice_ranges,
         pad_amount,
@@ -1424,7 +1431,7 @@ unsafe extern "C" fn mock_graph_execute(
                 };
                 let dims = &g.tensors[output].dims;
                 if width == 0
-                    || op.reduce_axes != [leading.len() as u32]
+                    || op.index_parameter != [leading.len() as u32]
                     || dims.split_last() != Some((&1, leading))
                 {
                     return MOCK_ERR_INVALID_ARG;
@@ -1455,14 +1462,14 @@ unsafe extern "C" fn mock_graph_execute(
                 let out_dims = &g.tensors[output].dims;
                 let keep_dims = out_dims.len() == dims.len();
                 if op
-                    .reduce_axes
+                    .index_parameter
                     .iter()
                     .any(|&axis| axis as usize >= dims.len())
                 {
                     return MOCK_ERR_INVALID_ARG;
                 }
                 let reduce: Vec<_> = (0..dims.len())
-                    .map(|i| op.reduce_axes.contains(&(i as u32)))
+                    .map(|i| op.index_parameter.contains(&(i as u32)))
                     .collect();
                 let expected: Vec<_> = dims
                     .iter()
@@ -1514,6 +1521,48 @@ unsafe extern "C" fn mock_graph_execute(
                 }
                 shapes.insert(output.clone(), out_dims.clone());
                 values.insert(output.clone(), out);
+            }
+            "Transpose" | "Split" | "Gelu" if op.input_names.len() != 1 => {
+                return MOCK_ERR_INVALID_ARG;
+            }
+            "Transpose" | "Split" | "Gelu" if values.contains_key(&op.input_names[0]) => {
+                let input = &op.input_names[0];
+                let data = &values[input];
+                let Some(dims) = shapes.get(input) else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                let Some(targets) = op
+                    .output_names
+                    .iter()
+                    .map(|name| g.tensors.get(name).map(|tensor| tensor.dims.as_slice()))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                let result = match (op.op_type.as_str(), targets.as_slice()) {
+                    ("Gelu", [out]) if dims.as_slice() == *out => Some(vec![
+                        data.iter()
+                            .map(|&x| {
+                                let x = f64::from(x);
+                                (0.5 * x * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)) as f32
+                            })
+                            .collect(),
+                    ]),
+                    ("Transpose", [out]) => {
+                        layout::transpose(data, dims, &op.index_parameter, out).map(|v| vec![v])
+                    }
+                    ("Split", _) => {
+                        layout::split(data, dims, op.axis as usize, &op.index_parameter, &targets)
+                    }
+                    _ => None,
+                };
+                let Some(parts) = result else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                for ((name, shape), part) in op.output_names.iter().zip(targets).zip(parts) {
+                    values.insert(name.clone(), part);
+                    shapes.insert(name.clone(), shape.to_vec());
+                }
             }
             "Softmax" => {
                 let x = &values[&op.input_names[0]];
@@ -2068,8 +2117,8 @@ fn encode_mock_context(ctx: &MockContext) -> Vec<u8> {
             out.push(u8::from(op.transpose_in1));
             out.extend_from_slice(&op.axis.to_le_bytes());
             out.extend_from_slice(&op.softmax_beta.to_le_bytes());
-            out.extend_from_slice(&(op.reduce_axes.len() as u32).to_le_bytes());
-            for axis in &op.reduce_axes {
+            out.extend_from_slice(&(op.index_parameter.len() as u32).to_le_bytes());
+            for axis in &op.index_parameter {
                 out.extend_from_slice(&axis.to_le_bytes());
             }
             out.extend_from_slice(&(op.tile_multiples.len() as u32).to_le_bytes());
@@ -2248,7 +2297,7 @@ fn decode_mock_binary(bytes: &[u8]) -> Option<DecodedMockBinary> {
             let axis = c.read_u32()?;
             let softmax_beta = c.read_f32()?;
             let num_axes = c.read_u32()?;
-            let reduce_axes = (0..num_axes)
+            let index_parameter = (0..num_axes)
                 .map(|_| c.read_u32())
                 .collect::<Option<Vec<_>>>()?;
             let num_multiples = c.read_u32()?;
@@ -2282,7 +2331,7 @@ fn decode_mock_binary(bytes: &[u8]) -> Option<DecodedMockBinary> {
                 transpose_in1,
                 axis,
                 softmax_beta,
-                reduce_axes,
+                index_parameter,
                 tile_multiples,
                 slice_ranges,
                 pad_amount,
@@ -7572,7 +7621,7 @@ mod tests {
                     args.push(Some(add_f32_initializer(&mut g, "bias", &[2], &[0.5, 1.0])));
                     [2, 2]
                 }
-                "Split" => [1, 2],
+                "Split" => [2, 1],
                 "Concat" => [4, 2],
                 _ => [2, 2],
             };
@@ -7592,6 +7641,9 @@ mod tests {
                     .insert("axis".into(), Attribute::Int(0));
             }
             if op == "Split" {
+                g.node_mut(id)
+                    .attributes_mut()
+                    .insert("axis".into(), Attribute::Int(-1));
                 g.node_mut(id)
                     .attributes_mut()
                     .insert("num_outputs".into(), Attribute::Int(2));
@@ -7688,7 +7740,6 @@ mod tests {
                 compile_partition(&ctx, &replay, None, &parts[0], "reload".into()).unwrap();
             // Compare actual encoded output against hand-computed codes for
             // [[1,-1],[2,0]] and [[2,1],[0,1]], scale 1/4 and zero point 128.
-            // The mock has no numerical implementation for three operations.
             let expected: &[u16] = match op {
                 "Add" => &[140, 128, 136, 132],
                 "Sub" => &[124, 120, 136, 124],
@@ -7700,10 +7751,12 @@ mod tests {
                 "Bias" => &[134, 128, 138, 132],
                 "Concat" => &[132, 124, 136, 128, 136, 132, 128, 132],
                 "Reshape" => &[132, 124, 136, 128],
-                "Transpose" | "Split" | "Gelu" => &[],
+                "Transpose" => &[132, 136, 124, 128],
+                "Split" => &[132, 136, 124, 128],
+                "Gelu" => &[131, 127, 136, 128],
                 _ => unreachable!(),
             };
-            if !expected.is_empty() {
+            let check_codes = |kernel: &QnnCompiledGraphKernel| {
                 let encode = |a: &[u16]| a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
                 let x = encode(&[132, 124, 136, 128]);
                 let b = encode(&[136, 132, 128, 132]);
@@ -7716,10 +7769,28 @@ mod tests {
                         _ => panic!("unexpected runtime input"),
                     })
                     .collect::<Vec<_>>();
-                let mut actual = vec![0xee; expected.len() * 2];
-                kernel.execute_raw(&args, &mut [&mut actual]).unwrap();
-                assert_eq!(actual, encode(expected), "{op}");
-            }
+                let mut actual = kernel
+                    .output_specs()
+                    .iter()
+                    .map(|s| vec![0xee; s.byte_len])
+                    .collect::<Vec<_>>();
+                assert_eq!(actual.len(), if op == "Split" { 2 } else { 1 });
+                let mut slots = actual.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>();
+                kernel.execute_raw(&args, &mut slots).unwrap();
+                assert_eq!(actual.concat(), encode(expected), "{op}");
+            };
+            check_codes(&kernel);
+            let binary = ctx.serialize_binary().unwrap();
+            let restored =
+                QnnSharedContext::from_binary(Arc::clone(ctx.runtime()), &binary).unwrap();
+            let cached = QnnCompiledGraphKernel::new(
+                restored,
+                kernel.graph_name().into(),
+                kernel.input_specs().to_vec(),
+                kernel.output_specs().to_vec(),
+            )
+            .unwrap();
+            check_codes(&cached);
             assert!(
                 report
                     .snapshot()
@@ -7731,6 +7802,9 @@ mod tests {
             let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
             let source = QnnSharedContext::new(rt).unwrap();
             let original = partition_graph(&source, &g, None, false).unwrap();
+            let original_kernel =
+                compile_partition(&source, &g, None, &original[0], "source".into()).unwrap();
+            check_codes(&original_kernel);
             let signature = |unit: &crate::lowering::LoweredUnit| {
                 unit.ops
                     .iter()
