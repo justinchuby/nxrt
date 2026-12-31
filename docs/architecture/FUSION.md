@@ -908,6 +908,71 @@ compares all 27 outputs against independent scalar references. The scan
 uses a singleton axis in this fixture. Longer scans have separate math
 tests. The Drift Metal workflow checks the exact number of replay tests.
 
+### Drift replay with static views
+
+[View validation](../../crates/nxrt-ep-drift/src/drift/graph/views.rs)
+keeps a private graph on the direct path when the surrounding FP32
+transformations are fully determined. WordLayout checks Identity, Flatten,
+Squeeze with explicit or implicit axes, Unsqueeze and Reshape. The
+transpose and concat parsers validate permutation and concatenation
+geometry. Static Gather, GatherND, Slice, Expand, Tile and Pad share
+bounds and shape checks with emission.
+
+The planner checks each parameter slot independently. Integer vector
+parameters can come from immutable initializers or Constant nodes. A
+Constant with an observable result or a runtime reader cannot be erased.
+Scalar Gather needs an immutable initializer for the static route.
+Overridable inputs, unresolved geometry and unsupported storage remain
+on the preparation path. Existing checks for pending source fusions
+still run before direct replay.
+
+The [shared fixture](../../crates/nxrt-ep-drift/src/drift/graph/fixed/view_tests.rs)
+covers 13 operators in 14 configurations. Run the host check with
+`cargo test --locked -p nxrt-ep-drift --lib replay_requires_exact_view_shapes_slots_and_immutable_parameters`.
+It validates initializer and serialized vector Constant inputs, missing
+data, incorrect declared outputs, public literals and overridable
+parameters. The Metal check starts from the standard Snake expression,
+serializes the winning revision, drops the source graph and runs both
+physical alternatives. Both must keep the discovery counter unchanged
+and reproduce all 14 outputs exactly. The workflow includes the test in
+the [exact Metal list](../../.github/workflows/drift-ep.yml).
+
+The batch based on 84b4bbacb passed 324 host tests, the 51-model
+host matrix and 216 selected Metal and fixture tests. For a regression
+check, build the release benchmark and plugin as in the Drift source
+matrix below. Keep both binaries from each build together. Run that
+matrix under tq with five warmups and 51 pairs in base, candidate,
+candidate, base order using the same Metal pipeline cache. All 612
+comparisons passed with matching rule IDs, replay counts and maximum
+absolute errors across builds. For each model divide the mean of its two
+enabled candidate medians by the corresponding baseline mean. The median
+ratios across 51 models were 1.012 for rewrite, 1.009 for compiler and
+1.009 for plugin.
+
+Three rewrite cases exceeded 5% in both pairs. A follow-up grouped the
+two versions of each case together, including the largest mean increase
+on the other two routes. In the matrix script call `check` for each
+model and route with 151 pairs, alternating the benchmark and library
+paths in ABBABAAB order and then BAABABBA (A is the base). The table
+gives the median of eight enabled medians per build, base/candidate in
+microseconds.
+
+| Model | Rewrite | Compiler | Plugin |
+| --- | ---: | ---: | ---: |
+| TensorScatterPair-linear | 314.3/315.6 | 318.2/318.2 | 320.9/320.5 |
+| ProjectedGLU-bf16-GeGLU | 313.7/301.7 | 324.6/323.0 | 305.9/305.2 |
+| GatedRMS-sliced | 273.9/273.9 | 282.6/284.1 | 281.8/285.3 |
+| ResidualAddRMS-dual | 285.5/286.5 | 287.2/285.9 | 299.7/298.7 |
+| SplitGLU-bf16-SwiGLU | 287.6/281.2 | 280.4/280.1 | 284.9/284.2 |
+
+All 240 follow-up comparisons passed. The three rewrite slowdowns did
+not reproduce. The SplitGLU compiler median rose 3.7% in the first order
+and fell 0.6% in the reverse order. Its private call alone has no terminal
+view. The largest combined increase was 1.3% for the GatedRMS plugin.
+These timings do not isolate a cause. This regression sample measures
+existing workloads and excludes the new 14-output correctness fixture.
+It does not establish end-to-end throughput parity.
+
 ### Drift SumSquares replay
 
 The L2 pattern owns only the square and reduction. Its fixed call

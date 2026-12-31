@@ -215,30 +215,18 @@ pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
         let dims = shape(*gate)?;
         return (dims == shape(*up)? && dims == shape(*out)?).then_some(());
     }
-    if (!n.attributes.is_empty()
+    if version < 14 {
+        return None;
+    }
+    if is_static_view(n) || matches!(n.op_type.as_str(), "Concat" | "Transpose") {
+        return replay_view(graph, n, version, *out);
+    }
+    if !n.attributes.is_empty()
         && !(n.op_type == "Cast" && n.attributes.len() == 1 && n.attr("to").is_some())
-        && !(n.op_type == "Reshape"
-            && n.attributes.len() == 1
-            && matches!(n.attr("allowzero")?.as_int()?, 0 | 1)))
-        || version < 14
     {
         return None;
     }
     let expected = match (n.op_type.as_str(), n.inputs()) {
-        ("Reshape", [Some(x), Some(target)]) if graph.is_constant_initializer(*target) => {
-            let dims = constant_i64(graph, n, 1).ok()?;
-            if graph.try_value(*target)?.dtype() != DataType::Int64
-                || logical_shape(graph, *target).ok()? != [dims.len()]
-            {
-                return None;
-            }
-            nxrt_ir::shape_transform::reshape(
-                &shape(*x)?,
-                &dims,
-                n.attr("allowzero").and_then(|a| a.as_int()) == Some(1),
-            )
-            .ok()?
-        }
         ("Greater", [Some(x), Some(y)])
             if graph.value(*x).dtype() == DataType::Int64
                 && graph.value(*y).dtype() == DataType::Int64
@@ -291,13 +279,19 @@ fn fixed_parameter(g: &Graph, n: &Node) -> bool {
     };
     constant_parameter(g, n)
         && !selection::observable(g, *id)
-        && g.consumers(*id)
-            .iter()
-            .all(|&user| match fixed::select(g, g.node(user)) {
+        && g.uses(*id).iter().all(|&(user, slot)| {
+            let reader = g.node(user);
+            // replay_standard validates every view's payload and shape.
+            // Only parameter slots can be omitted from the executable.
+            if slot > 0 && is_static_view(reader) && reader.op_type != "Gather" {
+                return true;
+            }
+            match fixed::select(g, reader) {
                 Some(fixed::Kernel::SumSquares(op)) => op.axes == *id,
                 Some(fixed::Kernel::Permuted(op)) => op.target == *id || op.flat == Some(*id),
                 _ => false,
-            })
+            }
+        })
 }
 
 /// Replay typed calls, simple arithmetic, validated cache reads and state convolution. Other standard
