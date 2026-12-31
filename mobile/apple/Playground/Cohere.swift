@@ -1,31 +1,16 @@
 import PlaygroundKit
 import Foundation
 import NXRT
+import NXRTGenAI
 import NXRTText
 import NXRTHub
 
-// Nano encodes complete utterances. Recompute drafts at widening intervals
-// to bound work, and always start a fresh decoder cache for a new encoding.
-struct CaptionSegment {
-  private var pcm: [Float] = []
-  private var quiet = 0
-
-  mutating func push(_ frame: [Float]) -> (audio: [Float], final: Bool, consumed: Int)? {
-    let silent = frame.reduce(Float.zero) { $0 + $1 * $1 } < Float(frame.count) * 0.00000625
-    if silent && pcm.isEmpty { return nil }
-    pcm += frame
-    quiet = silent ? quiet + frame.count : 0
-    if quiet >= 12800 || pcm.count >= 240000 { return finish() }
-    return [32000, 80000, 160000].contains(pcm.count) && !silent ? (pcm, false, pcm.count) : nil
-  }
-
-  mutating func finish() -> (audio: [Float], final: Bool, consumed: Int)? {
-    defer { pcm = []; quiet = 0 }
-    return pcm.count < 4800 ? nil : (Array(pcm.dropLast(max(0, quiet - 2400))), true, pcm.count)
-  }
-}
-
 struct Cohere {
+  static func segmenter() throws -> Utterances {
+    let policy = try Speech.resource("workflows").appendingPathComponent("nanoFeatures/utterances.json")
+    return try Utterances(policy: Data(contentsOf: policy), sampleRate: 16000, maxSamples: 240000)
+  }
+
   let front, encoder, decoder: Stage
   let tokenizer, alignment: Tokenizer
 
@@ -97,17 +82,15 @@ struct Cohere {
                              alignment: Tokenizer(json: Data(contentsOf: files[5])))
       try await SpeechStream.input(sample ? audio : nil, ready: ready, capacity: sample ? 160 : 192) { blocks, rate in
         let converter = rate == 16000 ? nil : try CaptionResampler(rate: rate)
-        var segment = CaptionSegment()
-        var pending: [Float] = []
+        let segment = try segmenter()
         var committed = ""
         var stamps: [String] = []
         var compute = Duration.zero
-        var samples = 0
-        func emit(_ event: (audio: [Float], final: Bool, consumed: Int)?) async throws {
+        func emit(_ event: Utterances.Event?) async throws {
           guard let event else { return }
           try Task.checkCancellation()
           let start = ContinuousClock.now
-          let (phrase, lines) = try await model.recognize(event.audio, start: event.final ? samples - event.consumed : nil)
+          let (phrase, lines) = try await model.recognize(event.audio, start: event.final ? Int(event.start) : nil)
           if !lines.isEmpty {
             stamps = Array((stamps + lines).suffix(128))
             await timeline(stamps.joined(separator: "\n"))
@@ -115,16 +98,13 @@ struct Cohere {
           compute += start.duration(to: .now)
           let value = String([committed, phrase].filter { !$0.isEmpty }.joined(separator: "\n").suffix(1600))
           if event.final { committed = value }
-          let ratio = String(format: "%.3f", compute / Duration.seconds(Double(samples) / 16000))
+          let ratio = String(format: "%.3f", compute / Duration.seconds(Double(event.endExclusive) / 16000))
           await update(value, (event.final ? "Final" : "Draft") + " · Compute RTF " + ratio)
         }
         func ingest(_ block: [Float]) async throws {
-          pending += block
-          while pending.count >= 1600 {
-            samples += 1600
-            let frame = Array(pending.prefix(1600))
-            pending.removeFirst(1600)
-            try await emit(segment.push(frame))
+          for i in stride(from: 0, to: block.count, by: segment.packetLimit) {
+            let end = min(i + segment.packetLimit, block.count)
+            try await emit(segment.push(Array(block[i..<end])))
           }
         }
         for try await block in blocks {
@@ -132,10 +112,6 @@ struct Cohere {
           try await ingest(converter?.convert(block) ?? block)
         }
         if let converter { try await ingest(converter.convert([])) }
-        if !pending.isEmpty {
-          samples += pending.count
-          try await emit(segment.push(pending))
-        }
         try await emit(segment.finish())
       }
     } catch {

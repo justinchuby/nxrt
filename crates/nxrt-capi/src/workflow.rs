@@ -1,5 +1,6 @@
 //! Optional managed workflow ABI. One worker owns a sequence and its tensors.
 pub mod speech;
+pub mod utterances;
 use super::state::{create, inputs, invalid, text};
 use super::{OrtErrorCode, OrtSessionOptions, OrtStatus, OrtValue, admission, guard};
 use nxrt_engine::application::{InspectedModel, TensorModel};

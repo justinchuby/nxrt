@@ -13,22 +13,25 @@ final class RunMetricsTests: XCTestCase {
     XCTAssertNil(NanoAlignment.refine([0, 3], scores, length: 3))
   }
 
-  func testNanoSegments() {
-    var segment = CaptionSegment()
+  func testNanoSegments() throws {
+    let segment = try Cohere.segmenter()
     let silence = [Float](repeating: 0, count: 1600)
     let speech = [Float](repeating: 0.2, count: 1600)
-    for _ in 0..<25 { XCTAssertNil(segment.push(silence)) }
-    for _ in 0..<19 { XCTAssertNil(segment.push(speech)) }
-    XCTAssertEqual(segment.push(speech)?.final, false)
-    for _ in 0..<7 { XCTAssertNil(segment.push(silence)) }
-    XCTAssertEqual(segment.push(silence)?.final, true)
-    XCTAssertNil(segment.finish())
-    let events = (0..<150).compactMap { _ in segment.push(speech) }
+    for _ in 0..<25 { XCTAssertNil(try segment.push(silence)) }
+    for _ in 0..<19 { XCTAssertNil(try segment.push(speech)) }
+    XCTAssertEqual(try segment.push(speech)?.final, false)
+    for _ in 0..<7 { XCTAssertNil(try segment.push(silence)) }
+    let first = try XCTUnwrap(segment.push(silence))
+    XCTAssertTrue(first.final)
+    XCTAssertEqual(first.start, 40000)
+    XCTAssertEqual(first.endExclusive, 84800)
+    XCTAssertEqual(first.audio.count, 34400)
+    let events = try (0..<150).compactMap { _ in try segment.push(speech) }
     XCTAssertEqual(events.map { $0.audio.count }, [32000, 80000, 160000, 240000])
     XCTAssertEqual(events.map { $0.final }, [false, false, false, true])
-    for _ in 0..<3 { XCTAssertNil(segment.push(speech)) }
-    XCTAssertEqual(segment.finish()?.audio.count, 4800)
-    XCTAssertNil(segment.finish())
+    for _ in 0..<3 { XCTAssertNil(try segment.push(speech)) }
+    XCTAssertEqual(try segment.finish()?.audio.count, 4800)
+    XCTAssertNil(try segment.finish())
   }
 
   func testHostConditionsCoverBothSessions() {

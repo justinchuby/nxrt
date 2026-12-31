@@ -20,24 +20,6 @@ class SpeechStreamTest {
         assertNull(NanoAlignment.refine(listOf(0, 3), FloatArray(40), 3))
     }
 
-    @Test fun nanoSegments() {
-        val segment = CaptionSegment()
-        val silence = FloatArray(1600)
-        val speech = FloatArray(1600) { 0.2f }
-        repeat(25) { assertNull(segment.push(silence)) }
-        repeat(19) { assertNull(segment.push(speech)) }
-        assertFalse(requireNotNull(segment.push(speech)).final)
-        repeat(7) { assertNull(segment.push(silence)) }
-        assertTrue(requireNotNull(segment.push(silence)).final)
-        assertNull(segment.finish())
-        val events = (0 until 150).mapNotNull { segment.push(speech) }
-        assertEquals(listOf(32000, 80000, 160000, 240000), events.map { it.audio.size })
-        assertEquals(listOf(false, false, false, true), events.map { it.final })
-        repeat(3) { assertNull(segment.push(speech)) }
-        assertEquals(4800, segment.finish()?.audio?.size)
-        assertNull(segment.finish())
-    }
-
     @Test fun captionTiming() {
         val timing = CaptionTiming()
         assertNull(timing.factor)
