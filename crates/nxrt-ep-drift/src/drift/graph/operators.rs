@@ -666,44 +666,15 @@ pub(super) fn emit(
         let ([left, right], [Some(a), Some(b)]) = (inputs, node.inputs()) else {
             return Err(unsupported(node, "packed arithmetic requires two inputs"));
         };
-        let geometry =
-            NarrowBinaryGeometry::checked(&logical_shape(graph, *a)?, &logical_shape(graph, *b)?)
-                .map_err(|error| unsupported(node, error))?;
-        let NarrowBinaryGeometry::Dense(geometry) = geometry else {
-            return Err(unsupported(
-                node,
-                "empty packed arithmetic requires per-node dispatch",
-            ));
-        };
-        if geometry.output != logical_shape(graph, output)? {
-            return Err(unsupported(
-                node,
-                "packed arithmetic broadcast result differs from the declared shape",
-            ));
-        }
-        let format = crate::elementwise::narrow_format(dtype)
-            .ok_or_else(|| unsupported(node, "expected FP16 or BF16 arithmetic"))?;
-        let (grid, code) =
-            crate::region::word_cast_shader::packed_binary(&geometry, format, subgroup, code)?;
-        let words = |dims: [i32; 4]| [1, 1, 1, (dims.iter().product::<i32>() + 1) / 2];
-        if left.shape() != words(geometry.left) || right.shape() != words(geometry.right) {
-            return Err(unsupported(
-                node,
-                "expected densely packed arithmetic operands",
-            ));
-        }
-        // SAFETY: The checked broadcast maps every logical output to a valid
-        // element in each flat input. The shader zeroes unused word lanes.
-        let values = unsafe {
-            builder.shader(
-                &code,
-                &[(c"left", left), (c"right", right)],
-                &[(c"output", tensor(graph, output)?)],
-                Some(grid.map(|n| n as u32)),
-                None,
-            )
-        }?;
-        return Ok(values[0].clone());
+        return packed_binary(
+            graph,
+            builder,
+            node,
+            [(*a, left), (*b, right)],
+            output,
+            subgroup,
+            code,
+        );
     }
     if node.op_type == "Transpose"
         && node
@@ -1431,4 +1402,75 @@ MAIN_FUNCTION($0) {{
         }
     };
     value.map_err(|error| unsupported(node, error))
+}
+
+pub(super) fn packed_binary(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    [(a, left), (b, right)]: [(ValueId, &Value); 2],
+    output: ValueId,
+    subgroup: bool,
+    code: u32,
+) -> Result<Value> {
+    packed_binary_dense(
+        builder,
+        node,
+        [
+            (&logical_shape(graph, a)?, left),
+            (&logical_shape(graph, b)?, right),
+        ],
+        (
+            &logical_shape(graph, output)?,
+            tensor(graph, output)?,
+            graph.value(output).dtype(),
+        ),
+        subgroup,
+        code,
+    )
+}
+pub(super) fn packed_binary_dense(
+    builder: &mut Builder,
+    node: &Node,
+    [(a, left), (b, right)]: [(&[usize], &Value); 2],
+    (shape, target, dtype): (&[usize], Tensor, DataType),
+    subgroup: bool,
+    code: u32,
+) -> Result<Value> {
+    let geometry = NarrowBinaryGeometry::checked(a, b).map_err(|error| unsupported(node, error))?;
+    let NarrowBinaryGeometry::Dense(geometry) = geometry else {
+        return Err(unsupported(
+            node,
+            "empty packed arithmetic requires per-node dispatch",
+        ));
+    };
+    if geometry.output != shape {
+        return Err(unsupported(
+            node,
+            "packed arithmetic broadcast result differs from the declared shape",
+        ));
+    }
+    let format = crate::elementwise::narrow_format(dtype)
+        .ok_or_else(|| unsupported(node, "expected FP16 or BF16 arithmetic"))?;
+    let (grid, code) =
+        crate::region::word_cast_shader::packed_binary(&geometry, format, subgroup, code)?;
+    let words = |dims: [i32; 4]| [1, 1, 1, (dims.iter().product::<i32>() + 1) / 2];
+    if left.shape() != words(geometry.left) || right.shape() != words(geometry.right) {
+        return Err(unsupported(
+            node,
+            "expected densely packed arithmetic operands",
+        ));
+    }
+    // SAFETY: The checked broadcast maps every logical output to a valid
+    // element in each flat input. The shader zeroes unused word lanes.
+    let values = unsafe {
+        builder.shader(
+            &code,
+            &[(c"left", left), (c"right", right)],
+            &[(c"output", target)],
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    Ok(values[0].clone())
 }

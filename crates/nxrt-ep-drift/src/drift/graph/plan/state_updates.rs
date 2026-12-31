@@ -24,17 +24,23 @@ impl Discovery<'_> {
             else {
                 continue;
             };
-            if !upgrade!(
-                DriftValidWherePair,
-                api,
-                self.layout.selection,
-                self.layout.skipped_views,
-                node.id(),
-                [pair.decay_where, pair.beta_where]
-            ) {
+            let mut candidate =
+                selection::Candidate::new(node.id(), [pair.decay_where, pair.beta_where]);
+            for reader in [pair.decay_where, pair.beta_where] {
+                candidate = candidate.bypass_producer(reader, pair.mask_nodes[0]);
+            }
+            for edge in pair.mask_nodes.windows(2) {
+                candidate = candidate.bypass_producer(edge[0], edge[1]);
+            }
+            if !self
+                .layout
+                .selection
+                .upgrade(candidate, &mut self.layout.skipped_views, || {
+                    dispatch!(DriftValidWherePair, api)
+                })
+            {
                 continue;
             }
-
             self.sequence
                 .la_valid_tokens
                 .insert(node.id(), (pair.vt_id, pair.decay_inner, pair.beta_inner));

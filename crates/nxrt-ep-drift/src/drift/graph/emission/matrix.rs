@@ -79,24 +79,28 @@ impl Emitter<'_, '_> {
     pub(super) fn packed_rhs(
         &mut self,
         id: NodeId,
-        (pattern, sum, masked): (
-            crate::drift::packed_rhs_matmul::Match,
-            Option<ValueId>,
-            Option<crate::drift::packed_rhs_matmul::MaskedScores>,
-        ),
+        pattern: fixed::banks::Scores,
+        selected: bool,
     ) -> Result<()> {
-        let graph = self.plan.graph;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let graph = self.revision.graph();
         let node = graph.node(id);
-        let output = masked
-            .as_ref()
-            .map(|entry| entry.output)
-            .or(sum)
-            .or(pattern.relu.map(|(_, output)| output))
-            .unwrap_or_else(|| {
-                node.output_values()
-                    .next()
-                    .expect("validated MatMul output")
-            });
+        let output = pattern.output;
+        let threads = if pattern.sum_heads == 1 {
+            tensor(graph, pattern.left)?.shape()[2] as u32 * 32
+        } else {
+            32
+        };
+        if !self.plan.subgroup
+            || !crate::drift::builder::supports_x(self.device_info, threads)
+            || !(selected || enabled!(DriftPackedRhsMatMul, api))
+        {
+            return Err(unsupported(
+                node,
+                "PackedRhsScores requires subgroup dispatch and the packed score kernel. Recompile the standard MatMul graph on this device",
+            ));
+        }
         let left = bind_value(
             graph,
             &mut self.builder,
@@ -109,28 +113,27 @@ impl Emitter<'_, '_> {
             &mut self.inputs.values,
             pattern.right,
         )?;
-        let mask = masked
+        let mask = pattern
+            .mask
             .map(|entry| {
-                bind_value(
-                    graph,
-                    &mut self.builder,
-                    &mut self.inputs.values,
-                    entry.mask,
-                )
-                .map(|mask| (mask, entry.scale))
+                bind_value(graph, &mut self.builder, &mut self.inputs.values, entry)
+                    .map(|mask| (mask, pattern.scale))
             })
             .transpose()?;
         let result = crate::drift::packed_rhs_matmul::emit(
             &mut self.builder,
             &left,
             &right,
-            pattern.right_dtype,
+            graph.value(pattern.right).dtype(),
             tensor(graph, output)?,
-            pattern.relu.is_some(),
-            sum.is_some(),
+            pattern.relu == 1,
+            pattern.sum_heads == 1,
             mask.as_ref().map(|(mask, scale)| (mask, *scale)),
         )
         .map_err(|error| unsupported(node, error))?;
+        if !selected {
+            committed!(DriftPackedRhsMatMul, api);
+        }
         self.inputs.values.insert(output, result);
         Ok(())
     }
@@ -190,17 +193,55 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn biased_projection(&mut self, plan: half_projection::Biased) -> Result<()> {
-        let graph = self.plan.graph;
-        let value = plan.emit(graph, &mut self.builder, &mut self.inputs.values)?;
+    pub(super) fn biased_projection(
+        &mut self,
+        id: NodeId,
+        plan: fixed::Rounded,
+        selected: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let graph = self.revision.graph();
+        let geo=plan.geometry(graph).ok_or_else(||unsupported(graph.node(id),"expected a transposed narrow projection with a channel bias and optional full residual"))?;
+        let kernel = half_projection::RoundedKernel::select(
+            geo,
+            half_projection::projection_scratch(self.device_info),
+            || selected || enabled!(DriftHalfBias, api),
+        );
+        let value = plan.emit(
+            graph,
+            graph.node(id),
+            &mut self.builder,
+            &mut self.inputs.values,
+            self.plan.subgroup,
+            kernel,
+        )?;
+        if kernel == half_projection::RoundedKernel::Tiled {
+            committed!(DriftHalfBias, api);
+        }
         self.inputs.values.insert(plan.output, value);
         Ok(())
     }
 
-    pub(super) fn split_gate(&mut self, gate: math29::split::Gate) -> Result<()> {
-        let graph = self.plan.graph;
-        let value = gate.emit(graph, &mut self.builder, &mut self.inputs.values)?;
-        self.inputs.values.insert(gate.output, value);
+    pub(super) fn split_gate(
+        &mut self,
+        id: NodeId,
+        gate: math29::split::wire::Spec,
+        selected: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let graph = self.revision.graph();
+        if gate.emit(
+            graph,
+            graph.node(id),
+            &mut self.builder,
+            &mut self.inputs.values,
+            half_projection::projection_scratch(self.device_info),
+            || selected || enabled!(DriftSplitGate, api),
+        )? {
+            committed!(DriftSplitGate, api);
+        }
         Ok(())
     }
 

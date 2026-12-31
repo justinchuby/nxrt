@@ -22,7 +22,8 @@ struct Scratch<'g> {
     projection_views: HashMap<ValueId, (Value, [i32; 3])>,
     recurrent_value_views: HashMap<ValueId, ([i32; 3], bool)>,
     shared_mask_bounds: HashMap<ValueId, Value>,
-    conv_prefixes: HashMap<NodeId, Value>,
+    conv_prefixes: HashMap<ValueId, (ValueId, Value)>,
+    normalized: HashMap<ValueId, Value>,
     topk_index_limits: HashMap<ValueId, usize>,
     visibility_bounds: HashMap<ValueId, Value>,
     rotary_views: BTreeSet<ValueId>,
@@ -65,7 +66,7 @@ pub(super) fn lower(
     emitter.finish()
 }
 pub(super) mod private;
-use plan::{Operation, Writeback};
+use plan::Operation;
 impl Emitter<'_, '_> {
     fn emit(&mut self, step: plan::Step) -> Result<()> {
         let id = step.anchor;
@@ -90,6 +91,35 @@ impl Emitter<'_, '_> {
                         let (q, kv) = op.parts();
                         self.kv_pair(kv, Some(q), selected)
                     }
+                    fixed::Kernel::Spatial(op) => self.spatial(*op),
+                    fixed::Kernel::State(op) => self.recurrence(call, Some(*op)),
+                    fixed::Kernel::Conv(op) => self.state_conv(call, *op),
+                    fixed::Kernel::Sparse(op) => {
+                        self.attention(call, op.spec, Some((op.indices, op.width)))
+                    }
+                    fixed::Kernel::Expert(op) => self.routed_expert(*op),
+                    fixed::Kernel::Tail(op) => self.stream_tail(call, op),
+                    fixed::Kernel::Write(op) => self.writeback(op),
+                    fixed::Kernel::Glu(op) => self.split_gate(call, op, selected),
+                    fixed::Kernel::Rotary(op) => self.rotary(
+                        call,
+                        op.layout(g).ok_or_else(|| {
+                            unsupported(node, "invalid split-half rotary dimensions")
+                        })?,
+                        selected,
+                    ),
+                    fixed::Kernel::RotaryPair(op) => self.rotary_rms(
+                        call,
+                        op.layouts(g).ok_or_else(|| {
+                            unsupported(node, "invalid paired RMS rotary dimensions")
+                        })?,
+                        selected,
+                    ),
+                    fixed::Kernel::Embedding(op) => self.embedding(call, op),
+                    fixed::Kernel::Affine(op) => self.affine(call, op),
+                    fixed::Kernel::Router(op) => self.router(call, op, selected),
+                    fixed::Kernel::Scores(op) => self.packed_rhs(call, op, selected),
+                    fixed::Kernel::Rounded(op) => self.biased_projection(call, op, selected),
                     fixed::Kernel::ElementsPair(op) => self.scatter_pair(call, op, selected),
                     fixed::Kernel::TensorPair(op) => self.tensor_scatter_pair(call, op, selected),
                     fixed::Kernel::Dense(op) => self.flat_pair(call, op, selected),
@@ -108,11 +138,11 @@ impl Emitter<'_, '_> {
                 }
             }
             Operation::Reserved => Ok(()),
-            Operation::Private(call) => call.emit(id, self),
+
             Operation::SampleLogits => self.sample_logits(id),
             Operation::ProjectionSlices => self.projection_slices(id),
-            Operation::CausalConv => self.causal_conv(id, None),
-            Operation::Recurrence(payload) => self.recurrence(id, *payload),
+            Operation::CausalConv => self.causal_conv(id),
+            Operation::Recurrence => self.recurrence(id, None),
             Operation::Attention(spec) => self.attention(id, *spec, None),
             Operation::ConvPrefix(prefix) => self.conv_prefix(id, prefix),
             Operation::Visibility => self.visibility(id),

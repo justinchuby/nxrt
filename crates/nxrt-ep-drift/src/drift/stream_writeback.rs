@@ -645,7 +645,6 @@ MAIN_FUNCTION($0) {{
 }
 
 pub(super) struct ProjectionTail {
-    pub skipped: Vec<nxrt_ir::NodeId>,
     pub x: ValueId,
     pub weights: ValueId,
     pub residual: ValueId,
@@ -654,14 +653,14 @@ pub(super) struct ProjectionTail {
     depth: usize,
     streams: usize,
     dtype: DataType,
-    gate_first: bool,
+    pub gate_first: bool,
 }
 
 pub(super) fn projection_tail(
     graph: &Graph,
     session: &MatchSession<'_>,
     node: &Node,
-) -> Option<ProjectionTail> {
+) -> Option<(ProjectionTail, Vec<nxrt_ir::NodeId>)> {
     use nxrt_ir::dequantize_packed::{Format, Metadata};
     use nxrt_ir::packed_matmul::{HALF_OP, half_metadata};
     let mut skipped = Vec::new();
@@ -752,18 +751,20 @@ pub(super) fn projection_tail(
         _ => return None,
     };
     skipped.push(projection.id());
-    Some(ProjectionTail {
+    Some((
+        ProjectionTail {
+            x: *x,
+            weights: *weights,
+            residual: *residual,
+            output: *output,
+            input_epilogue: None,
+            depth,
+            streams: flat / width,
+            dtype,
+            gate_first,
+        },
         skipped,
-        x: *x,
-        weights: *weights,
-        residual: *residual,
-        output: *output,
-        input_epilogue: None,
-        depth,
-        streams: flat / width,
-        dtype,
-        gate_first,
-    })
+    ))
 }
 
 fn projection_partials(dtype: DataType, depth: usize) -> usize {
@@ -784,6 +785,56 @@ fn projection_row_bytes(dtype: DataType, depth: usize) -> Option<usize> {
 }
 
 impl ProjectionTail {
+    pub(super) fn from_ports(
+        g: &Graph,
+        [x, weights, residual, output]: [ValueId; 4],
+        input_epilogue: Option<(u32, bool)>,
+        gate_first: bool,
+    ) -> Option<Self> {
+        let y = shape(g, output)?;
+        let (&width, prefix) = y.split_last()?;
+        if prefix.iter().any(|&i| i != 1) || width == 0 || width % 4 != 0 {
+            return None;
+        }
+        let last = |v| {
+            let s = shape(g, v)?;
+            let (&n, p) = s.split_last()?;
+            (p == prefix).then_some(n)
+        };
+        let depth = last(x)?.checked_sub(if input_epilogue.is_some() { 4 } else { 0 })?;
+        let flat = last(residual)?;
+        let streams = flat / width;
+        let dtype = g.value(weights).dtype();
+        if depth == 0
+            || depth % 4 != 0
+            || flat % width != 0
+            || !(2..=8).contains(&streams)
+            || !matches!(
+                dtype,
+                DataType::Float16 | DataType::BFloat16 | DataType::Uint8
+            )
+            || (dtype == DataType::Uint8 && (depth % 32 != 0 || depth > 256))
+            || projection_partials(dtype, depth) > 128 / (4 * streams)
+        {
+            return None;
+        }
+        let bytes = projection_row_bytes(dtype, depth)?.checked_mul(flat)?;
+        if bytes % 4 != 0 || i32::try_from(bytes / 4).is_err() {
+            return None;
+        }
+        Some(Self {
+            x,
+            weights,
+            residual,
+            output,
+            input_epilogue,
+            depth,
+            streams,
+            dtype,
+            gate_first,
+        })
+    }
+
     fn partials(&self) -> usize {
         projection_partials(self.dtype, self.depth)
     }

@@ -2,16 +2,10 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Candidates {
     pub(super) permuted_gates: HashMap<NodeId, fixed::PermutedGate>,
-    pub(super) rotary_layouts: HashMap<NodeId, crate::drift::rotary_layout::RotaryLayout>,
+    pub(super) rotary_layouts: HashMap<NodeId, fixed::rotary::Rotary>,
     pub(super) gated_norms: HashMap<NodeId, GatedRms>,
     pub(super) packed_swiglu_pairs: HashMap<NodeId, PackedSwiGluPair>,
-    pub(super) rotary_rms_pairs: HashMap<
-        NodeId,
-        (
-            crate::drift::rotary_layout::RotaryLayout,
-            crate::drift::rotary_layout::RotaryLayout,
-        ),
-    >,
+    pub(super) rotary_rms_pairs: HashMap<NodeId, fixed::rotary::Paired>,
 }
 
 impl Discovery<'_> {
@@ -48,14 +42,11 @@ impl Discovery<'_> {
                 .map_err(|error| invalid(format!("matching router projection patterns: {error}")))?
             {
                 if let Some((topk_id, router)) = router_projection(graph, &matched) {
-                    if !admit!(
-                        DriftRouter,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        topk_id,
-                        router.skipped,
-                        [router.weights, router.indices]
+                    if !self.layout.selection.commit(
+                        selection::Candidate::new(topk_id, router.skipped)
+                            .publish([router.weights, router.indices]),
+                        &mut self.layout.skipped_views,
+                        || enabled!(DriftRouter, api),
                     ) {
                         continue;
                     }
@@ -65,7 +56,7 @@ impl Discovery<'_> {
         }
         if subgroup {
             for node in graph.nodes().values() {
-                if let Some(tail) = crate::drift::stream_writeback::projection_tail(
+                if let Some((tail, skipped)) = crate::drift::stream_writeback::projection_tail(
                     graph,
                     &self.layout.matcher,
                     node,
@@ -77,7 +68,7 @@ impl Discovery<'_> {
                         self.layout.selection,
                         self.layout.skipped_views,
                         node.id(),
-                        tail.skipped.iter().copied()
+                        skipped.iter().copied()
                     ) {
                         continue;
                     }
@@ -175,40 +166,23 @@ impl Discovery<'_> {
             }
         }
         let allow_rms_rotary = subgroup && crate::drift::builder::supports_x(device_info, 32);
-        let mut fused_rms_rotary_count = 0usize;
-        for node in graph
-            .nodes()
-            .values()
-            .filter(|node| matches!(node.op_type.as_str(), "Concat" | "Add"))
-        {
-            if let Some(layout) = crate::drift::rotary_layout::recognize(
-                graph,
-                node,
-                &self.layout.matcher,
-                allow_rms_rotary,
-            ) {
-                if !admit!(
-                    DriftRotaryLayout,
-                    api,
-                    self.layout.selection,
-                    self.layout.skipped_views,
-                    node.id(),
-                    layout.removed.iter().copied()
-                ) {
-                    continue;
-                }
-                if layout.rms.is_some() {
-                    fused_rms_rotary_count += 1;
-                }
-
-                self.gate.rotary_layouts.insert(node.id(), layout);
-            }
-        }
+        self.gate.rotary_layouts = fixed::rotary::discover(
+            graph,
+            &self.layout.matcher,
+            allow_rms_rotary,
+            &mut self.layout.selection,
+            &mut self.layout.skipped_views,
+            |_| enabled!(DriftRotaryLayout, api),
+        );
         if graph_timer().is_some() {
             eprintln!(
                 "drift-rotary-layouts total={} fused_rms={}",
                 self.gate.rotary_layouts.len(),
-                fused_rms_rotary_count
+                self.gate
+                    .rotary_layouts
+                    .values()
+                    .filter(|op| op.scale.is_some())
+                    .count()
             );
         }
         self.layout.fused_visibility_bound =

@@ -11,7 +11,7 @@ pub(super) struct Candidates {
     pub(super) sparse_attention_indices: HashMap<NodeId, (ValueId, usize)>,
     pub(super) flat_pairs: HashMap<NodeId, fixed::Dense>,
     pub(super) split_gates: HashMap<NodeId, math29::split::Gate>,
-    pub(super) biased_projections: HashMap<NodeId, half_projection::Biased>,
+    pub(super) biased_projections: HashMap<NodeId, fixed::Rounded>,
 }
 
 impl Discovery<'_> {
@@ -268,21 +268,13 @@ impl Discovery<'_> {
                 eprintln!("drift-flat-swiglu count={}", self.terminal.flat_pairs.len());
             }
         }
-        let projection_scratch =
-            if device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) != 0
-                && device_info.max_threads_per_group >= 128
-                && device_info.max_group_size[0] >= 128
-            {
-                device_info.max_workgroup_bytes as usize
-            } else {
-                0
-            };
+        let projection_scratch = half_projection::projection_scratch(device_info);
         self.terminal.split_gates = math29::split::schedule(
             graph,
             &mut self.layout.skipped_views,
             projection_scratch,
             &mut self.layout.selection,
-            || dispatch!(DriftSplitGate, api),
+            |_| enabled!(DriftSplitGate, api),
         );
         self.projection.affine = affine_projection::Plan::find(graph);
         // Packed word inputs cannot fall back to plain FP32. Validate ownership
@@ -323,7 +315,7 @@ impl Discovery<'_> {
                 &self.projection.affine,
                 projection_scratch,
                 &mut self.layout.selection,
-                || dispatch!(DriftHalfBias, api),
+                |_| enabled!(DriftHalfBias, api),
             )
         } else {
             HashMap::new()

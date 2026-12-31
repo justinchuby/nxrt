@@ -1,6 +1,7 @@
 //! Read complementary last-axis slices directly in a packed GLU.
 //! A private row bias can be consumed here with its original rounding point.
 use super::*;
+pub(in crate::drift::graph) mod wire;
 use std::collections::HashSet;
 
 pub(in super::super) struct Gate {
@@ -30,14 +31,14 @@ pub(in super::super) fn find(
 ) -> HashMap<NodeId, Gate> {
     let order = g.topological_order().unwrap();
     let mut selection = super::super::selection::Selection::new(g, &order);
-    schedule(g, skip, scratch, &mut selection, || true)
+    schedule(g, skip, scratch, &mut selection, |_| true)
 }
 pub(in super::super) fn schedule(
     g: &Graph,
     skip: &mut HashSet<NodeId>,
     scratch: usize,
     selection: &mut super::super::selection::Selection<'_>,
-    admit: impl Fn() -> bool,
+    admit: impl Fn(&Gate) -> bool,
 ) -> HashMap<NodeId, Gate> {
     let mut result = HashMap::new();
     let mut captured = None;
@@ -52,10 +53,11 @@ pub(in super::super) fn schedule(
                 .collect::<HashSet<_>>()
         });
         if let Some((gate, private)) = recognize(g, node, captures, skip, scratch)
+            && gate.spec().decode(g, scratch).is_some()
             && selection.commit(
                 super::super::selection::Candidate::new(node.id(), private),
                 skip,
-                &admit,
+                || admit(&gate),
             )
         {
             result.insert(node.id(), gate);

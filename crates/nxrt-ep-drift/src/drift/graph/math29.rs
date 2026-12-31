@@ -620,6 +620,43 @@ mod tests {
                     stages.push(&b);
                 }
                 let expected = run_typed_metal(&gate, &stages, dt, 0)?;
+                #[cfg(all(target_os = "macos", feature = "fusion-ablation"))]
+                if dims == [128, 128, 64] {
+                    use crate::drift::tests::decoder_block::host_run;
+                    for (source, op, data) in [
+                        (g.clone(), "ProjectedGLU", &args),
+                        (gate.clone(), "SplitGLU", &stages),
+                    ] {
+                        crate::drift::graph::check_replay(
+                            source,
+                            crate::fusion::Rules::DriftSplitGate,
+                            op,
+                            |exe| {
+                                let pack = |v: &[u16]| {
+                                    v.chunks_exact(2)
+                                        .map(|w| {
+                                            f32::from_bits(
+                                                u32::from(w[0]) | (u32::from(w[1]) << 16),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                };
+                                let mut buffers = data.iter().map(|v| pack(v)).collect::<Vec<_>>();
+                                let n = buffers.len();
+                                buffers.push(vec![f32::NAN; expected.len() / 2]);
+                                host_run(exe, &mut buffers, &[0, 1, 2][..n], &[n])?;
+                                assert!(
+                                    buffers[n]
+                                        .iter()
+                                        .zip(pack(&expected))
+                                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                                    "{op} {name} {dt:?}"
+                                );
+                                Ok(())
+                            },
+                        )?;
+                    }
+                }
                 let actual = run_typed_metal(&g, &args, dt, 0)?;
                 assert_eq!(
                     actual.iter().zip(&expected).position(|(a, b)| a != b),
