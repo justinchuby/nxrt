@@ -132,10 +132,12 @@ tokenizer in [completion](native/tests/completion) and the
 as `inference_metadata.yaml` alongside those three assets. The Rust driver
 encodes the prompt and checks its token count. The last selected ID has
 yet to enter the model, so `consumed` excludes it. A stop ID is delivered
-with `stopped` set. Set `renderText: true` in Swift or `renderText = true`
-in Kotlin to receive `event.text` with each ID. Replace the displayed answer
-with that snapshot. It excludes the prompt and stop ID. Decoding the entire
-generated prefix lets tokenizers revise a partial character. For long
+with `stopped` set. Set `rendering: .generated` in Swift or
+`rendering = TokenRendering.GENERATED` in Kotlin to receive the generated
+suffix. Choose `.withPrompt` or `TokenRendering.WITH_PROMPT` to include
+the prompt. Replace the displayed answer with `event.text` on each change.
+Both modes omit the stop ID and let the tokenizer revise partial characters.
+Each event reports program execution time and logical feedback tensor bytes. For long
 answers allow enough output bytes for the event and its full UTF-8 text.
 ID-only requests skip this rendering and leave `event.text` absent.
 

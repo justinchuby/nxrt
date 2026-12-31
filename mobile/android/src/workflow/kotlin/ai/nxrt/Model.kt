@@ -280,17 +280,17 @@ class TensorModel internal constructor(private val live: () -> Long) {
     /** Select a generation view on the prepared logits program. Each collection starts fresh. */
     fun tokens(prompt: String, interfaceName: String, maxPromptTokens: Int, maxNewTokens: Int,
                queueItems: Int = 2, outputBytes: Int = 4096, samplingJson: String? = null,
-               renderText: Boolean = false, onMetrics: ((StreamMetrics) -> Unit)? = null): kotlinx.coroutines.flow.Flow<TokenEvent> =
+               rendering: TokenRendering = TokenRendering.IDS, onMetrics: ((StreamMetrics) -> Unit)? = null): kotlinx.coroutines.flow.Flow<TokenEvent> =
         tokenFlow(live, prompt, interfaceName, maxPromptTokens, maxNewTokens, queueItems, outputBytes,
-            samplingJson, renderText, onMetrics)
+            samplingJson, rendering, onMetrics)
 
     /** Render the supplied history with the package template on the same prepared owner. */
     fun chat(messages: List<ChatMessage>, interfaceName: String, options: ChatOptions,
              maxPromptTokens: Int, maxNewTokens: Int, queueItems: Int = 2, outputBytes: Int = 4096,
-             samplingJson: String? = null, renderText: Boolean = true,
+             samplingJson: String? = null, rendering: TokenRendering = TokenRendering.GENERATED,
              onMetrics: ((StreamMetrics) -> Unit)? = null): kotlinx.coroutines.flow.Flow<TokenEvent> =
         tokenFlow(live, messages.messagesJson(), interfaceName, maxPromptTokens, maxNewTokens,
-            queueItems, outputBytes, samplingJson, renderText, onMetrics, options)
+            queueItems, outputBytes, samplingJson, rendering, onMetrics, options)
 
     /** Select a direct projection of this program for one call, or use its prepared ports. */
     fun run(inputs: Map<String, Tensor>, outputs: List<String>, projection: String? = null): Map<String, Tensor> {

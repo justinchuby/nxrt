@@ -145,6 +145,16 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                 }
                 "mnli.yaml" => assert!(checked.assets().contains_key("pair.json")),
                 "tiny.yaml" => {
+                    let mobile =
+                        std::fs::read_to_string(path.parent().unwrap().join(
+                            "../../../../mobile/catalog/workflows/tiny/inference_metadata.json",
+                        ))
+                        .unwrap();
+                    let staged = parse(&mobile, Limits::default()).unwrap();
+                    assert_eq!(
+                        serde_json::to_value(staged.document()).unwrap(),
+                        serde_json::to_value(checked.document()).unwrap()
+                    );
                     assert_eq!(checked.assets().len(), 1);
                     assert!(checked.assets().contains_key("text.json"));
                     let views = &checked.document().interfaces;

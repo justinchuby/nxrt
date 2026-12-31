@@ -20,6 +20,14 @@ For checked rows, resolution and execution use the matching graph from
 [direct contract tests](../../../crates/nxrt-python/tests/test_program_contracts.py),
 [engine examples](../../../crates/nxrt-engine/src/pipeline/workflow/program/tests.rs)
 or [generation tests](../../../crates/nxrt-engine/src/pipeline/workflow/program/generation_tests.rs).
+The [TinyStories test](../../../crates/nxrt-engine/src/pipeline/workflow/program/tests/generate.rs)
+uses the [pinned mobile assets](../../../mobile/catalog/README.md#story-completion).
+Place the verified graph and tokenizer in one directory as `model.onnx`
+and `text.json`. Run `NXRT_TINY_STORIES=/path/to/assets cargo test -p nxrt-engine --lib tiny_stories_mobile_program -- --ignored`.
+The catalogue test checks that the mobile JSON and YAML declare the same
+program. The story test checks the expected opening and cache growth.
+It does not compare all logits or the categorical trajectory.
+
 Frontend arrays are checked against ONNX ReferenceEvaluator at 1e-4 absolute
 and relative tolerance. These tests use the CPU binding on the host. The CTC case uses a nearest-center graph and an explicit valid prefix per row.
 The tools case uses an identity graph.
@@ -90,7 +98,7 @@ one scalar per position. These results establish tensor behavior only.
 | [starlingEncoder](mobile/starlingEncoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [starlingFeatures](mobile/starlingFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two overlapping windows |
 | [starlingJoiner](mobile/starlingJoiner.yaml) | `main` | Pass | `model.onnx` | — | — | — |
-| [tiny](mobile/tiny.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [tiny](mobile/tiny.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Greedy story prefix and feedback sizes over 32 selections |
 | [u2netp](mobile/u2netp.yaml) | `main` | Pass | `input.onnx.textproto` | — | — | — |
 | [decision](../../../specs/contracts/examples/decision.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Packed head formula |
 | [tools](../../../specs/contracts/examples/tools.yaml) | `generate` | Pass | `generate.onnx` | Pass | Pass | Echo IDs |

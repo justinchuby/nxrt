@@ -656,7 +656,7 @@ func checkGeneration(_ assets: URL) async throws {
   let policy = #"{"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}"#
   let draw = try await tokens(policy)
   let rendered = try await prepared.withTokens("a", interface: key, maxPromptTokens: 1, maxNewTokens: 4,
-                                                samplingJSON: policy, queueItems: 1, renderText: true) { events in
+                                                samplingJSON: policy, queueItems: 1, rendering: .generated) { events in
     var snapshots = [String]()
     for try await event in events {
       precondition(event.token == draw[snapshots.count])
@@ -666,6 +666,17 @@ func checkGeneration(_ assets: URL) async throws {
     return snapshots
   }
   precondition(rendered == ["a", "a k", "a k a", "a k a k"])
+  let story = try await prepared.withTokens("a", interface: key, maxPromptTokens: 1, maxNewTokens: 4,
+                                             samplingJSON: policy, queueItems: 1, rendering: .withPrompt) { events in
+    var snapshots = [String]()
+    for try await event in events {
+      precondition(event.changed && event.feedbackBytes == 0 && event.elapsed >= .zero)
+      guard let text = event.text else { fatalError("Missing story snapshot") }
+      snapshots.append(text)
+    }
+    return snapshots
+  }
+  precondition(story == rendered.map { "a " + $0 })
   let history = [ChatMessage(.user, "a"), .init(.assistant, "k"), .init(.user, "a")]
   func chat(_ options: ChatOptions, ceiling: Int = 5) async throws -> [String] {
     try await prepared.withChat(history, interface: key, options: options, maxPromptTokens: ceiling,
@@ -746,6 +757,26 @@ func checkGeneration(_ assets: URL) async throws {
   print("NXRT v3 resident generation passed", draw)
 }
 try await checkGeneration(file.deletingLastPathComponent().appendingPathComponent("tests"))
+if let path = ProcessInfo.processInfo.environment["NXRT_TINY_STORIES"] {
+  let model = try await Model.inspect(URL(fileURLWithPath: path), maxLoadBytes: 16_000_000)
+  let prepared = try await model.prepareTensors()
+  let story = try await prepared.withTokens("Once upon a time", interface: "generate",
+                                            maxPromptTokens: 64, maxNewTokens: 32, rendering: .withPrompt) { events in
+    var count = 0
+    var text = ""
+    for try await event in events {
+      precondition(event.consumed == 4 + count && event.feedbackBytes == event.consumed * 4096)
+      guard let snapshot = event.text else { fatalError("Missing TinyStories snapshot") }
+      text = snapshot
+      count += 1
+    }
+    precondition(count == 32)
+    return text
+  }
+  await model.close()
+  precondition(story.hasPrefix("Once upon a time, there was a little girl"))
+  print("NXRT TinyStories passed")
+}
 
 func checkSampling(_ root: URL) async throws {
   let model = try await Model.inspect(root)

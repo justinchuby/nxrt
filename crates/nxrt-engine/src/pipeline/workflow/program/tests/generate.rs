@@ -486,7 +486,7 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
     )?;
     std::fs::remove_file(path)?;
     let request = |key: &str| TokenStream {
-        render_text: false,
+        rendering: Default::default(),
         interface: key.to_owned(),
         prompt: crate::application::TokenPrompt::Ids(vec![1, 0]),
         limit: 6,
@@ -513,12 +513,12 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
     too_long.prompt = chat(1);
     assert!(runner.start(too_long).is_err());
     let mut small = request("generate");
-    small.render_text = true;
+    small.rendering = crate::application::TokenRendering::Generated;
     let mut rejected = runner.start(small)?;
     assert!(matches!(next(&mut rejected), Delivery::Terminal(outcome)
         if matches!(&*outcome, StreamOutcome::Failed(e) if e.to_string().contains("token event"))));
     let mut rendered = request("generate");
-    rendered.render_text = true;
+    rendered.rendering = crate::application::TokenRendering::Generated;
     rendered.prompt = chat(2);
     let peak = std::mem::size_of::<TokenEvent>() + 3;
     rendered.output.bytes = peak.try_into()?;
@@ -534,6 +534,21 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
     assert!(matches!(next(&mut run), Delivery::Terminal(outcome)
         if matches!(*outcome, StreamOutcome::Completed)));
     assert_eq!(run.control.metrics().output.peak_bytes, peak);
+    let mut story = request("generate");
+    story.rendering = crate::application::TokenRendering::WithPrompt;
+    story.output.bytes = (std::mem::size_of::<TokenEvent>() + 7).try_into()?;
+    let mut run = runner.start(story)?;
+    for (i, text) in ["b a b", "b a b c", "b a b c"].into_iter().enumerate() {
+        let Delivery::Publication(event) = next(&mut run) else {
+            bail!("missing story event {i}")
+        };
+        assert_eq!(event.text.as_deref(), Some(text));
+        assert_eq!(event.feedback_bytes, (i + 2) * 8);
+        assert_eq!(event.changed, i < 2);
+        assert_eq!(event.stopped, i == 2);
+    }
+    assert!(matches!(next(&mut run), Delivery::Terminal(outcome)
+        if matches!(*outcome, StreamOutcome::Completed)));
     let mut blocked = runner.start(request("generate"))?;
     let Delivery::Publication(held) = next(&mut blocked) else {
         bail!("expected the first token")
@@ -571,6 +586,9 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
                     *event,
                     TokenEvent {
                         text: None,
+                        elapsed: event.elapsed,
+                        feedback_bytes: (i + 2) * 8,
+                        changed: false,
                         token: id,
                         consumed: i + 2,
                         stopped: answer.stopped && i + 1 == answer.selected.len()
@@ -639,7 +657,7 @@ fn inspected_finite_owner_interleaves_views_and_token_streams() -> Result<()> {
     assert_eq!(expected, [0., 2., 1., 0.]);
     for key in ["generate", "sample"] {
         let mut run = worker.start_tokens(TokenStream {
-            render_text: true,
+            rendering: crate::application::TokenRendering::Generated,
             interface: key.into(),
             prompt: crate::application::TokenPrompt::Ids(vec![0]),
             limit: 3,
@@ -669,5 +687,69 @@ fn inspected_finite_owner_interleaves_views_and_token_streams() -> Result<()> {
         assert!(!tokens.is_empty());
         assert_eq!(worker.call(call)?, expected);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "set NXRT_TINY_STORIES to the pinned model.onnx and text.json directory"]
+fn tiny_stories_mobile_program() -> Result<()> {
+    use crate::application::{
+        StreamOutcome, StreamRunner, TokenPrompt, TokenRendering, TokenStream,
+        transport::{Delivery, Limits as QueueLimits},
+    };
+    let assets = std::path::PathBuf::from(std::env::var("NXRT_TINY_STORIES")?);
+    let tmp = tempfile::tempdir()?;
+    for leaf in ["model.onnx", "text.json"] {
+        std::fs::copy(assets.join(leaf), tmp.path().join(leaf))?;
+    }
+    std::fs::copy(
+        "../../mobile/catalog/workflows/tiny/inference_metadata.json",
+        tmp.path().join("inference_metadata.json"),
+    )?;
+    let selected = InspectedModel::inspect(tmp.path(), Default::default())?.resolve(None, None)?;
+    let mut worker = StreamRunner::prepare(move || selected.prepare_finite(), None)?;
+    let mut run = worker.start_tokens(TokenStream {
+        interface: "generate".into(),
+        rendering: TokenRendering::WithPrompt,
+        prompt: TokenPrompt::Text {
+            prompt: "Once upon a time".into(),
+            max_tokens: 64.try_into()?,
+        },
+        limit: 32,
+        selection: Default::default(),
+        step: None,
+        output: QueueLimits {
+            items: std::num::NonZeroUsize::MIN,
+            bytes: 4096.try_into()?,
+        },
+    })?;
+    let mut story = String::new();
+    let mut count = 0;
+    loop {
+        let epoch = run.control.epoch();
+        match run.output.try_next() {
+            Delivery::Pending => run.control.wait(epoch),
+            Delivery::Publication(event) => {
+                assert_eq!(event.consumed, 4 + count);
+                assert_eq!(event.feedback_bytes, event.consumed * 16 * 16 * 4 * 4);
+                story = event
+                    .text
+                    .as_deref()
+                    .context("missing snapshot")?
+                    .to_owned();
+                count += 1;
+            }
+            Delivery::Terminal(outcome) => {
+                ensure!(matches!(*outcome, StreamOutcome::Completed), "{outcome:?}");
+                break;
+            }
+            Delivery::End => bail!("missing outcome"),
+        }
+    }
+    assert!(
+        story.starts_with("Once upon a time, there was a little girl"),
+        "{story}"
+    );
+    assert_eq!(count, 32);
     Ok(())
 }

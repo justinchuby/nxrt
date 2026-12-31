@@ -173,7 +173,7 @@ internal object StreamNative {
     external fun nextTensor(run: Long): Tensor?
     external fun prepareCompletion(model: Long)
     external fun startCompletion(model: Long, key: ByteArray?, prompt: ByteArray, sampling: ByteArray,
-        renderedBytes: Int, operations: Long, tools: ByteArray?, renderText: Boolean, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
+        renderedBytes: Int, operations: Long, tools: ByteArray?, rendering: Int, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
     external fun prepareTransducer(model: Long)
     external fun startTransducer(model: Long, rate: Int, window: Int, gap: Int, items: Int, input: Int, output: Int): Long
     external fun startDecoder(model: Long, prompt: ByteArray, chat: Boolean, limit: Int, items: Int, output: Int): Long
@@ -270,26 +270,29 @@ class CompletionModel internal constructor(private val live: () -> Long) {
 
 private fun startCompletion(live: () -> Long, key: String?, prompt: String, samplingJson: String?,
                             maxPromptTokens: Int, maxNewTokens: Int, queueItems: Int, outputBytes: Int,
-                            renderText: Boolean = false, chat: ChatOptions? = null): Long {
+                            rendering: TokenRendering = TokenRendering.IDS, chat: ChatOptions? = null): Long {
     require(samplingJson == null || samplingJson.isNotEmpty()) { "Supply a sampling JSON object." }
     return StreamNative.startCompletion(live(), key?.utf8("Generation key"), prompt.encodeToByteArray(throwOnInvalidSequence = true),
         samplingJson.orEmpty().encodeToByteArray(throwOnInvalidSequence = true),
         chat?.maxRenderedBytes ?: 0, chat?.maxOperations ?: 0L, chat?.toolsJson?.utf8("Chat tools"),
-        renderText, maxPromptTokens, maxNewTokens, queueItems, outputBytes)
+        rendering.code, maxPromptTokens, maxNewTokens, queueItems, outputBytes)
 }
+
+enum class TokenRendering(internal val code: Int) { IDS(0), GENERATED(1), WITH_PROMPT(2) }
 
 /** Consumed counts rows fed to the program before this selection. */
 data class TokenEvent(val token: Long, val consumed: Long, val stopped: Boolean,
-                      /** Replacement snapshot of generated text, null for ID-only streams. */
-                      val text: String?)
+                      /** Replacement snapshot excluding any stop ID, null for ID-only streams. */
+                      val text: String?, val elapsedNs: Long, val feedbackBytes: Long, val changed: Boolean)
 
 internal fun tokenFlow(live: () -> Long, prompt: String, key: String, maxPromptTokens: Int, maxNewTokens: Int,
                        queueItems: Int, outputBytes: Int, samplingJson: String?,
-                       renderText: Boolean, onMetrics: ((StreamMetrics) -> Unit)?, chat: ChatOptions? = null): Flow<TokenEvent> = flow {
-    val run = startCompletion(live, key, prompt, samplingJson, maxPromptTokens, maxNewTokens, queueItems, outputBytes, renderText, chat)
+                       rendering: TokenRendering, onMetrics: ((StreamMetrics) -> Unit)?, chat: ChatOptions? = null): Flow<TokenEvent> = flow {
+    val run = startCompletion(live, key, prompt, samplingJson, maxPromptTokens, maxNewTokens, queueItems, outputBytes, rendering, chat)
     stream(run, onMetrics, {}) { handle ->
         readStep(handle, 3) { text, info ->
-            TokenEvent(info[4], info[7], info[5] != 0L, if (renderText) text else null)
+            TokenEvent(info[4], info[7], info[5] != 0L, if (rendering == TokenRendering.IDS) null else text,
+                       info[1], info[8], info[6] != 0L)
         }
     }
 }

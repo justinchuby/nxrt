@@ -18,7 +18,8 @@ mod finite;
 pub(crate) mod generation;
 pub use finite::TensorEntry;
 pub use generation::{
-    GeneratedTokens, GenerationView, TextGenerator, TokenEvent, TokenPrompt, TokenStream,
+    GeneratedTokens, GenerationView, TextGenerator, TokenEvent, TokenPrompt, TokenRendering,
+    TokenStream,
 };
 pub use nxrt_model_io::{ChatMessage, TemplateLimits};
 mod forecast;
