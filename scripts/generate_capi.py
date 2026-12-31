@@ -83,12 +83,17 @@ def generate():
     core, hub, text, workflow = [], [], [], []
     groups = {"#if defined(NXRT_WORKFLOW)": workflow, "#if defined(NXRT_HUB)": hub, "#if defined(NXRT_TEXT)": text}
     target = core
+    depth = 0
     for line in raw.splitlines():
-        if line in groups and target is core:
+        # Enum variants can repeat the enclosing feature guard.
+        if line in groups and (target is core or target is groups[line]):
             target = groups[line]
+            depth += 1
         elif line == "#endif" and target is not core:
-            target.append("")
-            target = core
+            depth -= 1
+            if depth == 0:
+                target.append("")
+                target = core
         elif line.startswith("#"):
             sys.exit(f"Unexpected cbindgen directive {line!r}. Map new feature gates explicitly.")
         elif line or (target and target[-1]):

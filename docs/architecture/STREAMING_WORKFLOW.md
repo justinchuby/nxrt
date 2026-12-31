@@ -143,6 +143,21 @@ decoder can commit prefixes before delivery. A managed workflow can commit
 the entire turn before delivering its first token. Stopping a blocked
 reader interrupts delivery and leaves committed work intact.
 
+The [Workflow C ABI](../../crates/nxrt-capi/include/nxrt_workflow.h) uses
+`nxrt_open_decoder` for explicit decoder binding. Call `nxrt_start_decoder`
+and read `nxrt_text_next` with a stream waiter. Operation 4 carries an ID
+and an append fragment. Status 2 reports the finish reason. Release each
+step before waiting for more credit. `nxrt_generate_decoder` collects a
+finite turn on the same model. Its UTF-8 result can outlive the model.
+
+A [foreign sampler](../../crates/nxrt-capi/examples/custom_sampler.c) replaces
+terminal selection on a supported finite turn. It sees processed logits,
+the generated prefix and the zero-based step. The caller owns its context
+until sampler creation succeeds. Generation consumes the sampler even when
+argument validation fails. Release unused samplers explicitly. An invalid
+ID fails generation. External callback effects belong to the caller.
+A graph that already selects tokens cannot accept a second selector.
+
 [V3 token generation](../../crates/nxrt-engine/src/application/generation.rs)
 uses `StreamRunner<ApplicationModel>` for direct calls. Prepare the application
 inside the runner closure. For inspected models, select the owning program,

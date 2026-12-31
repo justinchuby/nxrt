@@ -1,16 +1,16 @@
 [package]
 name = "nxrt-genai-capi"
-description = "C ABI for nxrt: load a model, generate, and plug in a foreign (C) sampler"
+description = "Owner-thread callback binding for NXRT mobile text generation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords = ["onnx", "capi", "ffi", "inference", "sampler"]
+keywords = ["onnx", "capi", "ffi", "inference", "streaming"]
 categories = ["science", "api-bindings"]
 
 [lib]
 # `cdylib`/`staticlib` produce the loadable C library; `lib` lets Rust tests and
-# downstream crates link the same surface (e.g. to exercise `ForeignSampler`).
+# downstream crates link the same callback surface.
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]

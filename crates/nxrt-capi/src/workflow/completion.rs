@@ -1,12 +1,13 @@
 //! Snapshot completion and append-only UTF-8 stream delivery.
 use super::{
     ModelState, NxrtModel, OrtStatus, admission, create, failed, guard, invalid,
-    stream::{NxrtStreamRun, Ports, Stream},
+    stream::{NxrtStreamRun, Ports, Stream, Summary},
 };
 use nxrt_engine::{
     application::{
         StreamOutcome, StreamRequest, StreamRunner, TokenEvent, TokenPrompt, TokenStream,
         completion::{Completion, Snapshot},
+        decoder::{DecoderOutcome, DecoderToken},
         transport::{Delivery, Lease, Limits},
     },
     transcription::transducer::Step,
@@ -186,6 +187,47 @@ enum Text {
     Append(Lease<Step>),
     Replace(Lease<Snapshot>),
     Token(Lease<TokenEvent>),
+    Decoder(Lease<DecoderToken>),
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub enum NxrtFinish {
+    #[default]
+    None = 0,
+    MaxTokens = 1,
+    Eos = 2,
+    StopSequence = 3,
+    Length = 4,
+    IndentationLimit = 5,
+    PredictionTimeLimit = 6,
+    ToolCalls = 7,
+    Other = 8,
+}
+
+trait TextOutcome: Summary {
+    fn finish(&self) -> NxrtFinish {
+        NxrtFinish::None
+    }
+}
+impl TextOutcome for StreamOutcome {}
+impl TextOutcome for DecoderOutcome {
+    fn finish(&self) -> NxrtFinish {
+        use nxrt_engine::FinishReason;
+        let Self::Finished(reason) = self else {
+            return NxrtFinish::None;
+        };
+        match reason {
+            FinishReason::MaxTokens => NxrtFinish::MaxTokens,
+            FinishReason::EosToken => NxrtFinish::Eos,
+            FinishReason::StopSequence { .. } => NxrtFinish::StopSequence,
+            FinishReason::Length => NxrtFinish::Length,
+            FinishReason::IndentationLimit => NxrtFinish::IndentationLimit,
+            FinishReason::PredictionTimeLimit => NxrtFinish::PredictionTimeLimit,
+            FinishReason::ToolCalls => NxrtFinish::ToolCalls,
+            _ => NxrtFinish::Other,
+        }
+    }
 }
 
 #[repr(C)]
@@ -193,7 +235,10 @@ enum Text {
 pub struct NxrtStepInfo {
     /// 1 appends a transducer delta. 2 replaces the complete decoded text.
     /// 3 delivers an ID, consumed rows and optional generated replacement text.
+    /// 4 appends an incremental decoder fragment and delivers its token ID.
     pub operation: i32,
+    /// Decoder terminal reason at status 2.
+    pub finish: NxrtFinish,
     pub text: *const u8,
     pub text_len: usize,
     pub elapsed_ns: u64,
@@ -209,6 +254,15 @@ pub struct NxrtStepInfo {
 impl Text {
     fn info(&self) -> NxrtStepInfo {
         let (s, elapsed, mut info) = match self {
+            Self::Decoder(v) => {
+                return NxrtStepInfo {
+                    operation: 4,
+                    text: v.text.as_ptr(),
+                    text_len: v.text.len(),
+                    token: v.id,
+                    ..Default::default()
+                };
+            }
             Self::Token(v) => {
                 let text = v.text.as_deref().unwrap_or_default();
                 return NxrtStepInfo {
@@ -251,12 +305,15 @@ impl Text {
     }
 }
 
-fn read<R: StreamRequest<Outcome = StreamOutcome>>(
+fn read<R: StreamRequest>(
     r: &Ports<R>,
     wrap: impl FnOnce(Lease<R::Output>) -> Text,
     out: &mut *mut NxrtTextStep,
     info: &mut NxrtStepInfo,
-) -> Result<i32, super::Error> {
+) -> Result<i32, super::Error>
+where
+    R::Outcome: TextOutcome,
+{
     let mut reader = r
         .reader
         .try_lock()
@@ -264,11 +321,13 @@ fn read<R: StreamRequest<Outcome = StreamOutcome>>(
     Ok(match reader.try_next() {
         Delivery::Pending => 0,
         Delivery::End => 4,
-        Delivery::Terminal(s) => match &*s {
-            StreamOutcome::Completed => 2,
-            StreamOutcome::Cancelled => 3,
-            StreamOutcome::Failed(e) => return Err(failed(e)),
-        },
+        Delivery::Terminal(s) => {
+            *info = NxrtStepInfo {
+                finish: s.finish(),
+                ..Default::default()
+            };
+            s.summary()?.0
+        }
         Delivery::Publication(step) => {
             let lease = Box::new(NxrtTextStep(wrap(step)));
             *info = lease.0.info();
@@ -301,11 +360,12 @@ pub unsafe extern "C" fn nxrt_text_next(
         *out = ptr::null_mut();
         *status = match &r.0 {
             Stream::Transducer(p) => read(p, Text::Append, out, info)?,
+            Stream::Decoder(p) => read(p, Text::Decoder, out, info)?,
             Stream::Tokens(p) => read(p, Text::Token, out, info)?,
             Stream::Completion(p) => read(p, Text::Replace, out, info)?,
             _ => {
                 return Err(invalid(
-                    "start a transducer or completion before reading text steps",
+                    "start a decoder, transducer or completion before reading text steps",
                 ));
             }
         };

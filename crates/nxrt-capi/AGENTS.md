@@ -5,6 +5,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Marshal decoder requests and foreign sampler callbacks through Workflow. Transfer each sampler once and delegate token selection and execution to the Rust engine.
 - Optional package support delegates the default graph and its external data to nxrt-loader. Keep workflow policy outside the C ABI.
 - Optional text C ABI marshaling delegates local tokenizer.json loading, encoding and decoding to the workspace tokenizers library.
 - Optional Hub C ABI marshaling delegates artifact selection, validation and installation to nxrt-hub. Keep the default runtime free of Hub dependencies.

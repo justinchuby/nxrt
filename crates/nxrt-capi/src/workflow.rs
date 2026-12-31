@@ -1,5 +1,6 @@
 //! Optional managed workflow ABI. One worker owns a sequence and its tensors.
 pub mod completion;
+pub mod decoder;
 pub mod preview;
 pub mod publications;
 pub mod speech;
@@ -263,6 +264,7 @@ enum ModelState {
     Upload(Box<StreamRunner<TensorModel>>),
     TensorStream(Box<StreamRunner<TensorModel>>),
     Completion(Box<StreamRunner<CompletionModel>>),
+    Decoder(Box<StreamRunner<nxrt_engine::Engine>>),
     Transducer(Box<StreamRunner<Transducer>>),
     Speech(Box<StreamRunner<SpeechModel>>),
     Failed,

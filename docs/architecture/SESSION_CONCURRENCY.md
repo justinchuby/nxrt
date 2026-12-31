@@ -2346,12 +2346,10 @@ rows in flight.
   structurally thread-affine, Python waits with the GIL released, and the
   façade remains single-flight; this server phase makes no Python
   session-concurrency claim.
-- The C ABI exposes no session lifecycle today
-  (its entire exported surface runs from `oge_last_error` to `oge_string_free`,
-  `crates/nxrt-genai-capi/src/lib.rs:79-423`, with no `oge_session_*` entry
-  point), so it gains a thread-safety
-  guarantee and loses nothing. Its thread-local `oge_last_error`
-  (`capi/src/lib.rs:54-68`) is already correct for a multi-threaded caller.
+- The [Workflow decoder ABI](../../crates/nxrt-capi/src/workflow/decoder.rs)
+  serializes independent turns on a model worker. Keep model operations
+  serialized and use the stream waiter for cross-thread cancellation.
+  The mobile callback binding stores its last error on the calling thread.
 - HTTP behaviour changes in exactly one visible way: a 409 with
   `kind == "conflict_error"` becomes reachable for overlapping turns on one
   session (`routes/mod.rs:523-525`). It is already documented, already typed and

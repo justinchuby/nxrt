@@ -8,7 +8,24 @@
 extern "C" {
 #endif
 
+typedef enum NxrtFinish {
+  NXRT_FINISH_NONE = 0,
+  NXRT_FINISH_MAX_TOKENS = 1,
+  NXRT_FINISH_EOS = 2,
+  NXRT_FINISH_STOP_SEQUENCE = 3,
+  NXRT_FINISH_LENGTH = 4,
+  NXRT_FINISH_INDENTATION_LIMIT = 5,
+  NXRT_FINISH_PREDICTION_TIME_LIMIT = 6,
+  NXRT_FINISH_TOOL_CALLS = 7,
+  NXRT_FINISH_OTHER = 8,
+} NxrtFinish;
+
 typedef struct NxrtCaption NxrtCaption;
+
+/*
+ An independent UTF-8 result that can outlive the decoder.
+ */
+typedef struct NxrtGeneratedText NxrtGeneratedText;
 
 typedef struct NxrtJournal NxrtJournal;
 
@@ -18,6 +35,8 @@ typedef struct NxrtJournal NxrtJournal;
 typedef struct NxrtModel NxrtModel;
 
 typedef struct NxrtPreviewLease NxrtPreviewLease;
+
+typedef struct NxrtSampler NxrtSampler;
 
 typedef struct NxrtStreamRun NxrtStreamRun;
 
@@ -54,8 +73,13 @@ typedef struct NxrtStepInfo {
   /*
    1 appends a transducer delta. 2 replaces the complete decoded text.
    3 delivers an ID, consumed rows and optional generated replacement text.
+   4 appends an incremental decoder fragment and delivers its token ID.
    */
   int32_t operation;
+  /*
+   Decoder terminal reason at status 2.
+   */
+  enum NxrtFinish finish;
   const uint8_t *text;
   size_t text_len;
   uint64_t elapsed_ns;
@@ -72,6 +96,26 @@ typedef struct NxrtStepInfo {
   size_t rows;
   size_t feedback_bytes;
 } NxrtStepInfo;
+
+/*
+ Choose one valid vocabulary ID from the processed logits. Borrow both
+ arrays only for this invocation. The generated prefix excludes the prompt.
+ */
+typedef uint32_t (*NxrtSampleFn)(void *user_data,
+                                 const float *logits,
+                                 size_t logits_len,
+                                 const uint32_t *generated,
+                                 size_t generated_len,
+                                 size_t step);
+
+typedef void (*NxrtSamplerFreeFn)(void *user_data);
+
+typedef struct NxrtSamplerVTable {
+  void *user_data;
+  NxrtSampleFn sample;
+  const char *name;
+  NxrtSamplerFreeFn free;
+} NxrtSamplerVTable;
 
 /*
  kind: 0 end, 1 materialized, 2 event, 3 revision v1, 4 commit.
@@ -370,6 +414,76 @@ struct NxrtStatus *nxrt_text_next(const struct NxrtStreamRun *run,
  Pass null or an owned text step exactly once after copying its text.
  */
 void nxrt_release_text_step(struct NxrtTextStep *step);
+
+/*
+ Open an independent decoder directory or managed text package on a worker.
+ Release the model with nxrt_release_workflow_model. This explicit decoder
+ binding has no inspected tensor descriptors.
+ # Safety
+ Borrow a UTF-8 path and writable output slot. Serialize model calls and release.
+ */
+struct NxrtStatus *nxrt_open_decoder(const char *path, struct NxrtModel **out);
+
+/*
+ Start an independent decoder turn. Supply raw UTF-8 (chat = 0) or a
+ complete JSON message array for the package template (chat = 1).
+ Use nxrt_text_next with a stream waiter. Output credit includes held steps.
+ # Safety
+ Borrow an idle decoder exclusively, length readable bytes and a disjoint
+ output slot until return. Release the run with nxrt_release_stream_run.
+ */
+struct NxrtStatus *nxrt_start_decoder(struct NxrtModel *model,
+                                      const uint8_t *prompt,
+                                      size_t length,
+                                      int32_t chat,
+                                      size_t max_new_tokens,
+                                      size_t items,
+                                      size_t bytes,
+                                      struct NxrtStreamRun **out);
+
+/*
+ Transfer user_data on success only. The optional name is copied.
+ # Safety
+ Provide a writable output and a valid sample callback. Callbacks must be
+ safe on the owner or releasing thread, never unwind, retain borrowed arrays
+ or reenter the model. Keep callbacks and data live through destruction.
+ A non-null name must point to a NUL-terminated UTF-8 string.
+ */
+struct NxrtStatus *nxrt_create_sampler(struct NxrtSamplerVTable table, struct NxrtSampler **out);
+
+/*
+ # Safety
+ Release an unused sampler once or pass null. Generation consumes its sampler.
+ */
+void nxrt_release_sampler(struct NxrtSampler *sampler);
+
+/*
+ Collect one turn. A null sampler uses engine selection. A supplied sampler
+ is consumed even on failure, including invalid model, prompt or output.
+ # Safety
+ Exclusively borrow a decoder, a UTF-8 C string and disjoint output slot.
+ Transfer a fresh sampler or null. Release the result with nxrt_release_generated_text.
+ */
+struct NxrtStatus *nxrt_generate_decoder(struct NxrtModel *model,
+                                         const char *prompt,
+                                         size_t max_new_tokens,
+                                         struct NxrtSampler *sampler,
+                                         struct NxrtGeneratedText **out);
+
+/*
+ Borrow UTF-8 bytes, including any embedded NUL, until the result is released.
+ # Safety
+ Provide a live result and writable, disjoint byte pointer and length slots.
+ */
+struct NxrtStatus *nxrt_generated_text_bytes(const struct NxrtGeneratedText *result,
+                                             const uint8_t **bytes,
+                                             size_t *len);
+
+/*
+ # Safety
+ Release an owned result once after reading it or pass null.
+ */
+void nxrt_release_generated_text(struct NxrtGeneratedText *result);
 
 /*
  Prepare an entry that declares provisional revisions.
