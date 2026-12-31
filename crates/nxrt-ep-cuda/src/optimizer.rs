@@ -231,7 +231,7 @@ pub(crate) fn native_pair(n: &Node) -> bool {
 }
 
 fn paired(n: &Node) -> bool {
-    native_pair(n) || n.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_some()
+    ProjectionArithmetic::read(n).pair
 }
 
 pub(crate) fn round_sigmoid(n: &Node) -> bool {
@@ -332,40 +332,7 @@ pub(crate) struct OrtL2 {
     pub epsilon: Option<f32>,
 }
 
-/// Private marker set on a `MatMulNBits` node whose trailing bias input came
-/// from folding a *separate* elementwise `Add(MatMulNBits(x), bias)`.
-///
-/// The distinction matters for fp16 numerics: the two-op path rounds the GEMV
-/// accumulator to fp16 first and then adds the fp16 bias (a second fp16 round),
-/// whereas a *native* MatMulNBits bias is an epilogue add rounded only once. The
-/// CUDA GEMV consumes this marker to reproduce the fp16-after-round form so the
-/// fused decode keeps byte-identical greedy tokens.
-pub(crate) const MATMUL_NBITS_FOLDED_BIAS_ATTR: &str = "_cuda_matmul_nbits_folded_bias";
-
-/// Private marker set on a synthetic `MatMulNBits` node that fuses the paired
-/// gate/up projections *and* the trailing `Silu(gate) * up` (SwiGLU) into a
-/// single kernel. Its five inputs are `[x, W_gate, scales_gate, W_up,
-/// scales_up]` (not the standard `[x, B, scales, zero_points, g_idx]`); the CUDA
-/// factory recognizes the marker and dispatches the paired kernel instead of the
-/// ordinary GEMV. Standard `MatMulNBits` shape inference derives the output from
-/// input 0 and the `N` attribute only, so the extra weight inputs are ignored and
-/// the inferred `[.., N]` shape stays correct. The session restores the pre-pass
-/// graph before any non-CUDA fallback, so no other EP ever sees this node.
-pub(crate) const GATE_UP_SWIGLU_FUSION_ATTR: &str = "_cuda_gate_up_swiglu";
-
-/// Private marker set on a general fp16 `MatMulNBits` GEMV whose input
-/// activation must be RMS-normalized in-kernel before the int4 dot, produced by
-/// [`CudaSkipRmsNormMatMulFusion`]. It folds a `SkipSimplifiedLayerNormalization`
-/// (the 24%-of-decode `skip_rmsnorm` kernel) into its two neighbours: the
-/// preceding GEMV's bias-slot epilogue absorbs the residual add (producing the
-/// byte-identical residual sum), and this following GEMV's prologue absorbs the
-/// normalization. The normalization weight (`gamma`) is bound at input slot 6.
-pub(crate) const MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR: &str = "_cuda_matmul_nbits_rmsnorm_prologue";
-
-/// Companion of [`MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR`]: the `epsilon` copied
-/// from the folded `SkipSimplifiedLayerNormalization` node so the fused prologue
-/// reproduces its `1/sqrt(mean_sq + epsilon)`.
-pub(crate) const MATMUL_NBITS_RMSNORM_EPSILON_ATTR: &str = "_cuda_matmul_nbits_rmsnorm_epsilon";
+use projection::Arithmetic as ProjectionArithmetic;
 
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
 
@@ -433,6 +400,7 @@ pub(crate) struct OrtDecomposedSilu;
 pub(crate) struct OrtDecomposedBiasGelu;
 
 mod private;
+pub(crate) mod projection;
 pub(crate) use private::StandaloneCudaRewrite;
 
 pub(crate) fn cuda_optimization_passes(
@@ -490,13 +458,16 @@ pub(crate) fn cuda_optimization_passes(
         // before the MatMulNBits fusions so it does not race the residual `Add`
         // (which is an activation+activation add, never a bias add).
         Box::new(CudaSkipRmsNormFusion(target)),
-        Box::new(CudaMatMulNBitsBiasFusion),
+        Box::new(CudaMatMulNBitsBiasFusion(target)),
         // Seal the SiLU operand only after producer folds have finished
         // redirecting values such as MatMulNBits' fused bias output.
         Box::new(CudaSiluFusion(target)),
         Box::new(CudaSwiGluFusion(target)),
         Box::new(CudaGateUpSwiGluFusion(target)),
-        Box::new(CudaSkipRmsNormMatMulFusion::for_device(device)),
+        Box::new(CudaSkipRmsNormMatMulFusion {
+            device,
+            native: matches!(target, CudaRewriteTarget::Standalone),
+        }),
         // Lower a capture-unsafe LongRoPE-style `If(Greater, const, const)` cos/sin
         // cache selector into an on-device `Where`, collapsing the per-token host
         // cond readback / graph split so decode captures as a single graph.
@@ -2621,12 +2592,10 @@ impl OptimizationPass for CudaDropIdentityCast {
 /// Match a `MatMulNBits` with optional zero points and no group index or
 /// existing bias. Its sole consumer must be a plain
 /// two-input `Add` against a 1-D initializer bias of shape `[N]` and matching
-/// element type. The fused node keeps its standard `MatMulNBits` op type (so
-/// ordinary shape inference and non-CUDA fallback are unaffected) and gains the
-/// private [`MATMUL_NBITS_FOLDED_BIAS_ATTR`] marker so the CUDA GEMV reproduces
-/// the two-op fp16 rounding exactly.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CudaMatMulNBitsBiasFusion;
+/// element type. The separate Add observes an already rounded projection,
+/// unlike a bias applied to the accumulator before storing the product.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CudaMatMulNBitsBiasFusion(CudaRewriteTarget);
 
 impl OptimizationPass for CudaMatMulNBitsBiasFusion {
     fn name(&self) -> &str {
@@ -2638,26 +2607,57 @@ impl OptimizationPass for CudaMatMulNBitsBiasFusion {
         if ctx.requires_serializable_graph() {
             return Ok(());
         }
+        let native = matches!(self.0, CudaRewriteTarget::Standalone);
         for domain in [MICROSOFT_DOMAIN, nxrt_ir::RUNTIME_DOMAIN] {
             if graph.opset_import(domain).is_none() {
                 continue;
             }
+            // The shared batch accepts wire nodes only. Bind the ORT
+            // checkpoint to committed replacements after conflict resolution.
+            let pending = std::cell::RefCell::new(Vec::new());
             rewrite_matmul_nbits_bias(
                 domain,
-                None,
+                native.then_some(CUDA_DOMAIN),
                 graph,
                 |g, op| {
                     // Group indices have no fused launch. Capture requires a persistent bank.
                     supported_projection_revision(g, op.projection)
+                        // BF16 runs through FP16 staging. A separate Add observes
+                        // the BF16 store that the fused FP16 epilogue cannot replay.
+                        && g.value(op.bias).dtype() != DataType::BFloat16
                         && op.group_index.is_none()
                         && g.is_constant_initializer(op.bias)
                         && !StandaloneCudaRewrite::protects_uses_of(g, op.result)
+                        && (!native || {
+                            let mut call = g.node(op.projection).clone();
+                            call.resize_inputs(6, None);
+                            call.set_input(5, Some(op.bias));
+                            call.set_outputs(vec![Some(op.result)]);
+                            projection::stamp(&mut call, true, None);
+                            StandaloneCudaRewrite::candidate(g, &call).is_some()
+                        })
                 },
                 |n| {
-                    n.attributes
-                        .insert(MATMUL_NBITS_FOLDED_BIAS_ATTR.into(), Attribute::Int(1));
+                    if native {
+                        projection::stamp(n, true, None);
+                        return;
+                    }
+                    pending.borrow_mut().extend(n.output_values());
                 },
             )?;
+            for y in pending.into_inner() {
+                if let Some(id) = graph.try_value(y).and_then(|v| v.producer()) {
+                    let n = graph.node(id);
+                    if n.domain() == domain && n.op_type == "MatMulNBits" {
+                        graph
+                            .node_mut(id)
+                            .set_runtime_artifact(Arc::new(ProjectionArithmetic {
+                                post: true,
+                                ..Default::default()
+                            }));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2854,6 +2854,7 @@ fn fusion_benefit_is_positive(
 /// standalone norm.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CudaSkipRmsNormMatMulFusion {
+    native: bool,
     /// Device capabilities used to derive the batch-agnostic hidden-size floor
     /// (see [`fusion_benefit_is_positive`]). `None` means "device unknown" — the
     /// pass then falls back to the H200-calibrated [`RMSNORM_FUSION_MIN_HIDDEN`],
@@ -2866,8 +2867,12 @@ impl CudaSkipRmsNormMatMulFusion {
     /// Construct the pass for a specific device (or `None` when the device is
     /// unknown). The provider passes `Some(runtime.capabilities())` so the fold
     /// floor is derived from this GPU's SM count rather than a global constant.
-    pub(crate) fn for_device(device: Option<CudaDeviceCapabilities>) -> Self {
-        Self { device }
+    #[cfg(test)]
+    fn for_device(device: Option<CudaDeviceCapabilities>) -> Self {
+        Self {
+            device,
+            native: false,
+        }
     }
 }
 
@@ -2878,8 +2883,6 @@ struct SkipRmsNormPlan {
     /// `com.microsoft::SkipSimplifiedLayerNormalization`.
     add_id: Option<NodeId>,
     preceding_id: NodeId,
-    preceding_inputs: [ValueId; 3],
-    preceding_zero_points: Option<ValueId>,
     preceding_out: ValueId,
     residual: ValueId,
     gamma: ValueId,
@@ -2887,6 +2890,57 @@ struct SkipRmsNormPlan {
     normalized_out: ValueId,
     sum_out: Option<ValueId>,
     following_ids: Vec<NodeId>,
+}
+
+impl SkipRmsNormPlan {
+    fn preceding(&self, g: &Graph, residual: ValueId, native: bool) -> Node {
+        let mut n = g.node(self.preceding_id).clone();
+        n.resize_inputs(6, None);
+        n.set_input(5, Some(residual));
+        if native {
+            projection::stamp(&mut n, true, None)
+        } else {
+            ProjectionArithmetic {
+                post: true,
+                ..Default::default()
+            }
+            .attach(&mut n);
+        }
+        n
+    }
+
+    fn following(&self, g: &Graph, id: NodeId, native: bool) -> Node {
+        let mut n = g.node(id).clone();
+        n.set_input(0, Some(self.preceding_out));
+        // Gate/up reserves slot 5 for gamma, including asymmetric calls
+        // with both zero points after it. A single projection uses slot 6.
+        let slot = if paired(&n) { 5 } else { 6 };
+        while n.inputs().len() <= slot {
+            n.push_input(None)
+        }
+        n.set_input(slot, Some(self.gamma));
+        if native_pair(&n) {
+            n.attributes
+                .insert("epsilon".into(), Attribute::Float(self.epsilon));
+        } else if native {
+            let post = projection::native(&n);
+            projection::stamp(&mut n, post, Some(self.epsilon));
+        } else {
+            ProjectionArithmetic {
+                epsilon: Some(self.epsilon),
+                ..ProjectionArithmetic::read(&n)
+            }
+            .attach(&mut n);
+        }
+        n
+    }
+
+    fn admits_native(&self, g: &Graph) -> bool {
+        StandaloneCudaRewrite::candidate(g, &self.preceding(g, self.residual, true)).is_some()
+            && self.following_ids.iter().all(|&id| {
+                StandaloneCudaRewrite::candidate(g, &self.following(g, id, true)).is_some()
+            })
+    }
 }
 
 impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
@@ -2897,6 +2951,9 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
         // These folds attach CUDA-only rounding or gamma metadata.
         if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
+        if self.native && graph.opset_import(CUDA_DOMAIN).is_some_and(|v| v != 1) {
             return Ok(());
         }
         let projections: std::collections::HashSet<NodeId> = {
@@ -2931,29 +2988,41 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
 
         let captured = collect_captured_values(graph);
         let mut plans: Vec<SkipRmsNormPlan> = Vec::new();
-        let mut used_nodes: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+        if norm_nodes.is_empty() {
+            return Ok(());
+        }
+        use nxrt_optimizer::selection::{Candidate, Selection};
+        let order = graph
+            .topological_order()
+            .map_err(|e| OptimizerError::from(vec![e]))?;
+        let mut selection = Selection::new(graph, &order);
+        let mut skipped = std::collections::HashSet::new();
         for norm_id in norm_nodes {
             if let Some(plan) = self.plan_fusion(graph, norm_id, &projections, &captured) {
-                // Keep plans node-disjoint so overlapping rewrites cannot race.
-                if std::iter::once(plan.preceding_id)
-                    .chain(std::iter::once(plan.skip_id))
-                    .chain(plan.add_id)
-                    .chain(plan.following_ids.iter().copied())
-                    .any(|id| used_nodes.contains(&id))
-                {
+                if self.native && !plan.admits_native(graph) {
                     continue;
                 }
-                used_nodes.insert(plan.preceding_id);
-                used_nodes.insert(plan.skip_id);
-                if let Some(add_id) = plan.add_id {
-                    used_nodes.insert(add_id);
+                // The residual becomes available at the Add (or SkipRMS).
+                // Reserve all following launches atomically, including a
+                // separate normalization when the source used two nodes.
+                let sum = Candidate::new(plan.add_id.unwrap_or(plan.skip_id), [plan.preceding_id]);
+                let launches = plan
+                    .add_id
+                    .map(|_| plan.skip_id)
+                    .into_iter()
+                    .chain(plan.following_ids.iter().copied())
+                    .map(|id| Candidate::new(id, []));
+                if !selection.commit_group(std::iter::once(sum).chain(launches), &mut skipped) {
+                    continue;
                 }
-                used_nodes.extend(plan.following_ids.iter().copied());
                 plans.push(plan);
             }
         }
 
         let changed = !plans.is_empty();
+        if changed && self.native {
+            graph.ensure_opset_import(CUDA_DOMAIN, 1);
+        }
         // Chained decoder blocks share values across plans: one block's norm
         // residual sum (`sum_out`) is the *next* block's norm residual (`skip`)
         // input. Applying a plan rewires and garbage-collects that `sum_out`, so
@@ -2985,51 +3054,13 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
                 value_redirects.insert(sum_out, plan.preceding_out);
             }
 
-            // 2. Rebuild each following GEMV: its activation input is now the
-            //    residual sum; attach gamma and the prologue markers. A paired
-            //    gate/up SwiGLU node has exactly five inputs, so gamma lands at
-            //    slot 5; a plain MatMulNBits reserves slot 5 for an optional
-            //    bias, so its gamma lands at slot 6.
-            for following_id in &plan.following_ids {
-                let mut fused = graph.node(*following_id).clone();
-                let gamma_slot = if paired(&fused) { 5 } else { 6 };
-                while fused.inputs().len() <= gamma_slot {
-                    fused.push_input(None);
-                }
-                fused.set_input(gamma_slot, Some(plan.gamma));
-                if native_pair(&fused) {
-                    fused
-                        .attributes
-                        .insert("epsilon".into(), Attribute::Float(plan.epsilon));
-                } else {
-                    fused
-                        .attributes
-                        .insert(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR.into(), Attribute::Int(1));
-                    fused.attributes.insert(
-                        MATMUL_NBITS_RMSNORM_EPSILON_ATTR.into(),
-                        Attribute::Float(plan.epsilon),
-                    );
-                }
-                graph.replace_node(*following_id, fused);
+            for &id in &plan.following_ids {
+                graph.replace_node(id, plan.following(graph, id, self.native));
             }
-
-            // 3. Rebuild the preceding GEMV with the residual folded into its
-            //    bias slot (post-round semantics), preserving any asymmetric
-            //    zero point at slot 3, then drop the norm node.
-            let mut preceding = graph.node(plan.preceding_id).clone();
-            preceding.set_inputs(vec![
-                Some(plan.preceding_inputs[0]),
-                Some(plan.preceding_inputs[1]),
-                Some(plan.preceding_inputs[2]),
-                plan.preceding_zero_points,
-                None,
-                Some(residual),
-            ]);
-            preceding
-                .attributes
-                .insert(MATMUL_NBITS_FOLDED_BIAS_ATTR.into(), Attribute::Int(1));
-            graph.replace_node(plan.preceding_id, preceding);
-
+            graph.replace_node(
+                plan.preceding_id,
+                plan.preceding(graph, residual, self.native),
+            );
             graph.remove_node(plan.skip_id);
             if let Some(add_id) = plan.add_id {
                 graph.remove_node(add_id);
@@ -3147,7 +3178,9 @@ impl CudaSkipRmsNormMatMulFusion {
             || captured.contains(&normalized_out)
             || graph.consumers(normalized_out).iter().any(|&id| {
                 let node = graph.node(id);
-                StandaloneCudaRewrite::matches(node) && !native_pair(node)
+                StandaloneCudaRewrite::matches(node)
+                    && !native_pair(node)
+                    && !projection::native(node)
             })
         {
             return None;
@@ -3209,17 +3242,6 @@ impl CudaSkipRmsNormMatMulFusion {
             return None;
         }
 
-        let preceding = graph.node(preceding_id);
-        let preceding_inputs = [
-            preceding.inputs()[0]?,
-            preceding.inputs()[1]?,
-            preceding.inputs()[2]?,
-        ];
-        // Preserve an optional asymmetric zero point (slot 3) so the residual
-        // fold below does not silently drop it (Phi-4-mini's o_proj is int4 with
-        // an explicit zero point).
-        let preceding_zero_points = preceding.inputs().get(3).copied().flatten();
-
         // The normalized output must feed at least one, and only, prologue-capable
         // following GEMV(s), strictly and exclusively in activation input slot 0
         // (never as bias or any other slot).
@@ -3274,8 +3296,6 @@ impl CudaSkipRmsNormMatMulFusion {
             skip_id,
             add_id,
             preceding_id,
-            preceding_inputs,
-            preceding_zero_points,
             preceding_out,
             residual,
             gamma,
@@ -3314,16 +3334,16 @@ impl CudaSkipRmsNormMatMulFusion {
         if paired(node) {
             return Err("producer already carries the gate/up SwiGLU fusion");
         }
-        if node.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_some()
-            || (native_pair(node) && node.attr("epsilon").is_some())
-        {
+        if ProjectionArithmetic::read(node).epsilon.is_some() {
             return Err("producer already carries an RMSNorm prologue");
         }
         // A/B/scales with an optional asymmetric zero point (slot 3); no group
         // index (slot 4) or pre-existing bias (slot 5), which the residual fold
         // reuses.
         let value_count = node.input_values().count();
-        if !(value_count == 3 || value_count == 4) {
+        if !matches!(node.inputs(), [Some(_), Some(_), Some(_), ..])
+            || !(value_count == 3 || value_count == 4)
+        {
             return Err("producer is not the A/B/scales(+zero-points) form");
         }
         if node.inputs().iter().skip(4).any(Option::is_some) {
@@ -3364,13 +3384,15 @@ impl CudaSkipRmsNormMatMulFusion {
             return false;
         };
         let typed_pair = native_pair(node) && StandaloneCudaRewrite::selected(graph, node);
-        if !projections.contains(&id) && !typed_pair {
+        let typed_bias = self.native
+            && projection::native(node)
+            && node.inputs().len() == 6
+            && StandaloneCudaRewrite::selected(graph, node);
+        if !projections.contains(&id) && !typed_pair && !typed_bias {
             return false;
         }
         // A node that already carries the RMS prologue cannot take a second one.
-        if node.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_some()
-            || (native_pair(node) && node.attr("epsilon").is_some())
-        {
+        if ProjectionArithmetic::read(node).epsilon.is_some() {
             return false;
         }
         if !self.is_fusable_bits_fp16_matmul(graph, node) {
@@ -3642,14 +3664,12 @@ impl OptimizationPass for CudaGateUpSwiGluFusion {
                     );
                     graph.ensure_opset_import(CUDA_DOMAIN, 1);
                 } else {
-                    fused
-                        .attributes
-                        .insert(GATE_UP_SWIGLU_FUSION_ATTR.into(), Attribute::Int(1));
-                    if plan.decomposed_silu {
-                        fused
-                            .attributes
-                            .insert(DECOMPOSED_SILU_ATTR.into(), Attribute::Int(1));
+                    ProjectionArithmetic {
+                        pair: true,
+                        round_sigmoid: plan.decomposed_silu,
+                        ..Default::default()
                     }
+                    .attach(&mut fused);
                 }
                 graph.replace_node(plan.mul_id, fused);
                 debug_assert_eq!(graph.consumers(plan.gate_out).len(), 0);
@@ -6647,7 +6667,8 @@ mod tests {
         graph.set_opset_import(String::new(), 17);
         graph.set_opset_import(MICROSOFT_DOMAIN, 1);
         let x = value(&mut graph, "x", dtype, k);
-        let packed = vec1d(&mut graph, "packed", DataType::Uint8, n * (k / 32) * 16);
+        let packed =
+            graph.create_named_value("packed", DataType::Uint8, static_shape([n, k / 32, 16]));
         let scales = vec1d(&mut graph, "scales", dtype, n * (k / 32));
         let mm_out = value(&mut graph, "mm_out", dtype, n);
         let bias = vec1d(&mut graph, "bias", dtype, n);
@@ -6658,7 +6679,7 @@ mod tests {
             WeightRef::Inline(
                 TensorData::from_raw(
                     DataType::Uint8,
-                    vec![n * (k / 32) * 16],
+                    vec![n, k / 32, 16],
                     vec![0u8; n * (k / 32) * 16],
                 )
                 .into(),
@@ -6704,7 +6725,8 @@ mod tests {
         graph.set_opset_import(String::new(), 17);
         graph.set_opset_import(MICROSOFT_DOMAIN, 1);
         let x = value(&mut graph, "x", dtype, k);
-        let packed = vec1d(&mut graph, "packed", DataType::Uint8, n * (k / 32) * 16);
+        let packed =
+            graph.create_named_value("packed", DataType::Uint8, static_shape([n, k / 32, 16]));
         let scales = vec1d(&mut graph, "scales", dtype, n * (k / 32));
         let is_group_index = slot == 4;
         let extra_dtype = if is_group_index {
@@ -6791,16 +6813,16 @@ mod tests {
                 nxrt_optimizer::quantized_matmul::ROUND_AFFINE_WEIGHTS.into(),
                 Attribute::Int(1),
             );
-            CudaMatMulNBitsBiasFusion
+            CudaMatMulNBitsBiasFusion(CudaRewriteTarget::OrtPlugin)
                 .run(&mut rounded, &PassContext::new())
                 .unwrap();
             assert_eq!(rounded.num_nodes(), 2);
             let mut portable = bias.clone();
-            CudaMatMulNBitsBiasFusion
+            CudaMatMulNBitsBiasFusion(CudaRewriteTarget::OrtPlugin)
                 .run(&mut portable, &PassContext::new().with_serializable_graph())
                 .unwrap();
             assert_eq!(portable.num_nodes(), 2);
-            CudaMatMulNBitsBiasFusion
+            CudaMatMulNBitsBiasFusion(CudaRewriteTarget::OrtPlugin)
                 .run(&mut bias, &PassContext::new())
                 .unwrap();
             assert_eq!(bias.num_nodes(), if revision == 1 { 1 } else { 2 });
@@ -6836,7 +6858,7 @@ mod tests {
             assert_eq!(
                 rms.nodes()
                     .values()
-                    .any(|n| n.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_some()),
+                    .any(|n| ProjectionArithmetic::read(n).epsilon.is_some()),
                 revision == 1
             );
 
@@ -6862,19 +6884,14 @@ mod tests {
     #[test]
     fn folds_qkv_bias_into_matmul_nbits() {
         let mut graph = qkv_bias_graph(DataType::Float16, 1152, true);
-        CudaMatMulNBitsBiasFusion
+        CudaMatMulNBitsBiasFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
         assert_eq!(graph.num_nodes(), 1, "the Add must be folded away");
         let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "MatMulNBits");
-        assert_eq!(
-            fused
-                .attr(MATMUL_NBITS_FOLDED_BIAS_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
+        assert!(ProjectionArithmetic::read(fused).post);
         assert_eq!(fused.inputs().len(), 6, "bias occupies input slot 5");
         assert!(fused.inputs()[3].is_none() && fused.inputs()[4].is_none());
         assert!(fused.inputs()[5].is_some(), "bias must be wired at index 5");
@@ -6890,6 +6907,13 @@ mod tests {
     #[test]
     fn cuda_post_bias_respects_ablation() {
         use nxrt_optimizer::ablation::Ablation;
+        for target in [CudaRewriteTarget::Standalone, CudaRewriteTarget::OrtPlugin] {
+            let mut g = qkv_bias_graph(DataType::BFloat16, 32, true);
+            CudaMatMulNBitsBiasFusion(target)
+                .run(&mut g, &PassContext::new())
+                .unwrap();
+            assert_eq!(node_producing(&g, g.outputs()[0]).op_type, "Add");
+        }
         let rule = crate::fusion::Rules::CudaMatMulNBitsBiasFusion;
         for enabled in [false, true] {
             let mut graph = qkv_bias_graph(DataType::Float16, 32, true);
@@ -6915,7 +6939,7 @@ mod tests {
             );
             assert_eq!(graph.outputs(), [result]);
             let n = graph.node(graph.value(result).producer().unwrap());
-            assert_eq!(n.attr(MATMUL_NBITS_FOLDED_BIAS_ATTR).is_some(), enabled);
+            assert_eq!(StandaloneCudaRewrite::selected(&graph, n), enabled);
         }
     }
 
@@ -6930,7 +6954,7 @@ mod tests {
             .inputs()[1]
             .unwrap();
         graph.add_input(bias);
-        CudaMatMulNBitsBiasFusion
+        CudaMatMulNBitsBiasFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(graph.nodes().values().any(|n| n.op_type == "Add"));
@@ -6939,7 +6963,7 @@ mod tests {
     #[test]
     fn does_not_fold_non_initializer_bias() {
         let mut graph = qkv_bias_graph(DataType::Float16, 1152, false);
-        CudaMatMulNBitsBiasFusion
+        CudaMatMulNBitsBiasFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(graph.num_nodes(), 2, "a runtime bias must not be folded");
@@ -6947,7 +6971,7 @@ mod tests {
             graph
                 .nodes()
                 .values()
-                .all(|node| node.attr(MATMUL_NBITS_FOLDED_BIAS_ATTR).is_none())
+                .all(|node| !ProjectionArithmetic::read(node).post)
         );
     }
 
@@ -6964,7 +6988,7 @@ mod tests {
         graph
             .value_mut(bias)
             .set_shape(vec![Dim::Static(2), Dim::Static(1152)]);
-        CudaMatMulNBitsBiasFusion
+        CudaMatMulNBitsBiasFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(graph.num_nodes(), 2, "a non-[N] bias must not be folded");
@@ -6983,14 +7007,14 @@ mod tests {
         let sink = value(&mut graph, "sink", DataType::Float16, 1152);
         graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(mm_out)], vec![sink]));
         graph.add_output(sink);
-        CudaMatMulNBitsBiasFusion
+        CudaMatMulNBitsBiasFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(
             graph
                 .nodes()
                 .values()
-                .all(|node| node.attr(MATMUL_NBITS_FOLDED_BIAS_ATTR).is_none()),
+                .all(|node| !ProjectionArithmetic::read(node).post),
             "a shared GEMV output must not be folded"
         );
     }
@@ -7144,12 +7168,9 @@ mod tests {
         );
         let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "MatMulNBits");
-        assert_eq!(
-            fused
-                .attr(GATE_UP_SWIGLU_FUSION_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1),
-            "the BFloat16 pair must carry the paired-kernel marker"
+        assert!(
+            ProjectionArithmetic::read(fused).pair,
+            "the BFloat16 pair must select the paired kernel"
         );
     }
 
@@ -7215,12 +7236,7 @@ mod tests {
         let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "MatMulNBits");
         assert_eq!(fused.domain(), MICROSOFT_DOMAIN);
-        assert_eq!(
-            fused
-                .attr(GATE_UP_SWIGLU_FUSION_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
+        assert!(ProjectionArithmetic::read(fused).pair);
         assert!(
             fused.attr(SILU_MUL_FUSION_ATTR).is_none(),
             "the silu_mul marker must not leak onto the fused MatMulNBits"
@@ -7260,12 +7276,9 @@ mod tests {
                 "gate/up SwiGLU must fuse for non-Qwen shape K={k}, N={n}"
             );
             let fused = graph.nodes().values().next().unwrap();
-            assert_eq!(
-                fused
-                    .attr(GATE_UP_SWIGLU_FUSION_ATTR)
-                    .and_then(Attribute::as_int),
-                Some(1),
-                "fused marker missing for K={k}, N={n}"
+            assert!(
+                ProjectionArithmetic::read(fused).pair,
+                "paired kernel missing for K={k}, N={n}"
             );
             assert_eq!(fused.attr("N").and_then(Attribute::as_int), Some(n as i64));
             assert!(graph.validate().is_ok());
@@ -7287,7 +7300,7 @@ mod tests {
             graph
                 .nodes()
                 .values()
-                .all(|node| node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_none())
+                .all(|node| !ProjectionArithmetic::read(node).pair)
         );
     }
 
@@ -7316,7 +7329,7 @@ mod tests {
             graph
                 .nodes()
                 .values()
-                .all(|node| node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_none())
+                .all(|node| !ProjectionArithmetic::read(node).pair)
         );
     }
 
@@ -7369,7 +7382,7 @@ mod tests {
             graph
                 .nodes()
                 .values()
-                .all(|node| node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_none())
+                .all(|node| !ProjectionArithmetic::read(node).pair)
         );
     }
 
@@ -7627,8 +7640,8 @@ mod tests {
                     .any(|node| { node.op_type == "SkipSimplifiedLayerNormalization" })
             );
             assert!(graph.nodes().values().all(|node| {
-                node.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_none()
-                    && node.attr(MATMUL_NBITS_FOLDED_BIAS_ATTR).is_none()
+                !ProjectionArithmetic::read(node).epsilon.is_some()
+                    && !ProjectionArithmetic::read(node).post
             }));
             graph.validate().unwrap();
         }
@@ -7658,12 +7671,7 @@ mod tests {
         // Preceding GEMV now folds the residual into its bias slot (post-round).
         let preceding = node_producing(&graph, pre_out);
         assert_eq!(preceding.op_type, "MatMulNBits");
-        assert_eq!(
-            preceding
-                .attr(MATMUL_NBITS_FOLDED_BIAS_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
+        assert!(ProjectionArithmetic::read(preceding).post);
         assert_eq!(preceding.inputs().len(), 6);
         assert_eq!(preceding.inputs()[5], Some(residual), "residual at slot 5");
         assert!(preceding.inputs()[3].is_none() && preceding.inputs()[4].is_none());
@@ -7678,16 +7686,9 @@ mod tests {
             "activation is residual sum"
         );
         assert_eq!(following.inputs().get(6).copied().flatten(), Some(gamma));
+        assert!(ProjectionArithmetic::read(following).epsilon.is_some());
         assert_eq!(
-            following
-                .attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
-        assert_eq!(
-            following
-                .attr(MATMUL_NBITS_RMSNORM_EPSILON_ATTR)
-                .and_then(Attribute::as_float),
+            ProjectionArithmetic::read(following).epsilon,
             Some(9.999_999e-7)
         );
 
@@ -7772,21 +7773,11 @@ mod tests {
             "int8 skip-rmsnorm must fuse just like int4"
         );
         let preceding = node_producing(&graph, pre_out);
-        assert_eq!(
-            preceding
-                .attr(MATMUL_NBITS_FOLDED_BIAS_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
+        assert!(ProjectionArithmetic::read(preceding).post);
         let post_out = value_id_by_name(&graph, "post_out");
         let following = node_producing(&graph, post_out);
         assert_eq!(following.inputs().get(6).copied().flatten(), Some(gamma));
-        assert_eq!(
-            following
-                .attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
+        assert!(ProjectionArithmetic::read(following).epsilon.is_some());
         assert!(graph.validate().is_ok());
     }
 
@@ -7936,13 +7927,77 @@ mod tests {
         );
         let post_out = value_id_by_name(&graph, "post_out");
         let following = node_producing(&graph, post_out);
-        assert_eq!(
-            following
-                .attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
+        assert!(ProjectionArithmetic::read(following).epsilon.is_some());
         assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn native_projection_reloads_ordered_stores_and_rechecks_slots() {
+        let k = RMSNORM_FUSION_MIN_HIDDEN;
+        let n = k + 256;
+        let mut g = skip_rms_graph(k, n);
+        let mid = g.remove_output(0);
+        let bias = vec1d(&mut g, "projection_bias", DataType::Float16, n);
+        g.set_initializer(
+            bias,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float16, vec![n], vec![0; n * 2]).into(),
+            ),
+        );
+        let y = value(&mut g, "biased", DataType::Float16, n);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(mid), Some(bias)],
+            vec![y],
+        ));
+        g.add_output(y);
+        for pass in cuda_optimization_passes(None, CudaRewriteTarget::Standalone) {
+            pass.run(&mut g, &PassContext::new()).unwrap();
+        }
+        let g = reload(g);
+        let call = node_producing(&g, g.outputs()[1]);
+        assert!(StandaloneCudaRewrite::selected(&g, call));
+        assert_eq!(
+            ProjectionArithmetic::read(call),
+            ProjectionArithmetic {
+                post: true,
+                epsilon: Some(9.999_999e-7),
+                ..Default::default()
+            }
+        );
+        let pre = node_producing(&g, call.inputs()[0].unwrap());
+        assert!(StandaloneCudaRewrite::selected(&g, pre));
+        assert_eq!(
+            ProjectionArithmetic::read(pre),
+            ProjectionArithmetic {
+                post: true,
+                ..Default::default()
+            }
+        );
+        for slot in [4, 5, 6] {
+            let mut bad = call.clone();
+            bad.set_input(slot, if slot == 4 { call.inputs()[5] } else { None });
+            assert!(StandaloneCudaRewrite::candidate(&g, &bad).is_none());
+        }
+        let mut bad = call.clone();
+        bad.attributes
+            .insert("epsilon".into(), Attribute::Float(f32::NAN));
+        assert!(StandaloneCudaRewrite::candidate(&g, &bad).is_none());
+        let mut ordinary = pre.clone();
+        ordinary.set_domain(MICROSOFT_DOMAIN);
+        ordinary.op_type = "MatMulNBits".into();
+        for key in [
+            "_cuda_matmul_nbits_folded_bias",
+            "_cuda_matmul_nbits_rmsnorm_prologue",
+            "_cuda_gate_up_swiglu",
+        ] {
+            ordinary.attributes.insert(key.into(), Attribute::Int(1));
+        }
+        assert_eq!(
+            ProjectionArithmetic::read(&ordinary),
+            ProjectionArithmetic::default()
+        );
     }
 
     #[test]
@@ -10189,18 +10244,13 @@ mod tests {
         // `Add`s as separate kernels at ~24% of decode time.
         let (mut graph, zp) = qkv_bias_graph_with_extra_input(DataType::Float16, 1152, 3);
 
-        CudaMatMulNBitsBiasFusion
+        CudaMatMulNBitsBiasFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
         assert_eq!(graph.num_nodes(), 1, "the Add must be folded away");
         let fused = graph.nodes().values().next().expect("fused node");
-        assert_eq!(
-            fused
-                .attr(MATMUL_NBITS_FOLDED_BIAS_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
+        assert!(ProjectionArithmetic::read(fused).post);
         assert_eq!(
             fused.inputs()[3],
             Some(zp),
@@ -10217,7 +10267,7 @@ mod tests {
         // goes".
         let (mut graph, _gidx) = qkv_bias_graph_with_extra_input(DataType::Float16, 1152, 4);
 
-        CudaMatMulNBitsBiasFusion
+        CudaMatMulNBitsBiasFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -10411,7 +10461,7 @@ mod tests {
             graph
                 .nodes()
                 .values()
-                .any(|n| n.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_some())
+                .any(|n| ProjectionArithmetic::read(n).epsilon.is_some())
         );
     }
 

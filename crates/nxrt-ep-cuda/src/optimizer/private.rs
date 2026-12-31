@@ -12,6 +12,7 @@ pub(crate) enum StandaloneCudaRewrite {
     NarrowSilu,
     SiluMul,
     GateUpQ4,
+    Projection,
     HalfWeight,
     MatMulBias,
     GemmRelu,
@@ -38,7 +39,7 @@ fn gate_shape(n: &Node) -> Option<(usize, usize)> {
     Some((k, width))
 }
 
-fn scale_shape(s: &[Dim], rows: usize, cols: usize) -> bool {
+pub(super) fn scale_shape(s: &[Dim], rows: usize, cols: usize) -> bool {
     s == [Dim::Static(rows), Dim::Static(cols)]
         || rows
             .checked_mul(cols)
@@ -136,6 +137,7 @@ impl StandaloneCudaRewrite {
             RSQRT_OP => (Self::RoundedRsqrt, 1, 1),
             L2_OP => (Self::RoundedL2, 1, 1),
             SILU_MUL_OP => (Self::SiluMul, 2, 1),
+            projection::OP => (Self::Projection, n.inputs().len(), 1),
             GATE_UP_OP => (Self::GateUpQ4, n.inputs().len(), 1),
             DECOMPOSED_SILU_OP => (Self::NarrowSilu, 1, 1),
             half_weight_matmul::OP => (Self::HalfWeight, 2, 1),
@@ -150,10 +152,11 @@ impl StandaloneCudaRewrite {
         };
         if n.inputs().len() != inputs
             || n.outputs().len() != outputs
-            || n.inputs()
-                .iter()
-                .enumerate()
-                .any(|(i, v)| v.is_none() && !(op == Self::GateUpQ4 && inputs == 8 && i == 5))
+            || n.inputs().iter().enumerate().any(|(i, v)| {
+                v.is_none()
+                    && op != Self::Projection
+                    && !(op == Self::GateUpQ4 && inputs == 8 && i == 5)
+            })
             || n.outputs().contains(&None)
             || n.outputs()
                 .iter()
@@ -161,6 +164,10 @@ impl StandaloneCudaRewrite {
                 .any(|(i, v)| n.inputs().contains(v) || n.outputs()[..i].contains(v))
         {
             return None;
+        }
+        if op == Self::Projection {
+            projection::geometry(n)?;
+            return Some(op);
         }
         if op == Self::RoundedL2 {
             n.attr("axis")?.as_int()?;
@@ -242,7 +249,9 @@ impl StandaloneCudaRewrite {
 
     fn accepts_inputs(self, node: &Node, s: &[Shape], t: &[DataType]) -> bool {
         use DataType::{BFloat16, Float32};
-        if self != Self::GateUpQ4 && (s.len() != node.inputs().len() || t.len() != s.len()) {
+        if !matches!(self, Self::GateUpQ4 | Self::Projection)
+            && (s.len() != node.inputs().len() || t.len() != s.len())
+        {
             return false;
         }
         match self {
@@ -257,6 +266,7 @@ impl StandaloneCudaRewrite {
                             node.attr("round_square").and_then(Attribute::as_int) == Some(1),
                         ))
             }
+            Self::Projection => projection::accepts(node, s, t),
             Self::GateUpQ4 => gate_inputs(node, s, t),
             Self::SiluMul => {
                 s[0] == s[1]
@@ -319,6 +329,12 @@ impl nxrt_ir::operator::Operator<'_> for StandaloneCudaRewrite {
         if g.opset_import(CUDA_DOMAIN) != Some(1) || g.effective_opset(n) != Some(1) {
             return None;
         }
+        Self::candidate(g, n)
+    }
+}
+impl StandaloneCudaRewrite {
+    // The rewrite checks the same ports before committing a new import.
+    pub(super) fn candidate(g: &Graph, n: &Node) -> Option<Self> {
         let op = Self::parse(n)?;
         let mut shapes = Vec::new();
         let mut types = Vec::new();
@@ -332,6 +348,7 @@ impl nxrt_ir::operator::Operator<'_> for StandaloneCudaRewrite {
         }
         let mut result = shapes[0].clone();
         match op {
+            Self::Projection => *result.last_mut()? = Dim::Static(projection::geometry(n)?.1),
             Self::GateUpQ4 => *result.last_mut()? = Dim::Static(gate_shape(n)?.1),
             Self::HalfWeight => *result.last_mut()? = shapes[1][0],
             Self::MatMulBias | Self::GemmRelu => *result.last_mut()? = shapes[1][1],

@@ -50,6 +50,13 @@ Use the shared projection-bias rewrite for imported MatMulNBits. Keep
 capture eligibility, group index support and post-round launch selection
 local. Test overridable initializers separately from persistent banks.
 
+Emit FusedProjectionNBits v1 for Native post-round Add and RMS folds.
+Keep slot 4 absent, bias or residual at 5 and gamma at 6. Reserve the
+residual and all normalized consumers together with Selection. Recheck
+the combined call before mutation and after wire reload. Keep BF16 Add
+separate until the kernel reproduces the intermediate BF16 store.
+Read ORT projection arithmetic only from the transient compile artifact.
+
 Keep native arithmetic in revisioned private ONNX signatures. Check the
 same input contract on registry and graph paths. Revalidate output metadata,
 layout and live bindings during graph selection. Keep ORT plugin checkpoints

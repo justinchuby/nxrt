@@ -248,12 +248,12 @@ fn cuda_graph_passes_respect_policy_and_reload() {
     probe(
         Rules::CudaMatMulNBitsBiasFusion,
         qkv_bias_graph(DataType::Float16, 32, true),
-        0,
+        1,
     );
     probe(
         Rules::CudaSkipRmsNormMatMulFusion,
         skip_rms_graph(RMSNORM_FUSION_MIN_HIDDEN, RMSNORM_FUSION_MIN_HIDDEN + 256),
-        0,
+        2,
     );
     probe(
         Rules::CudaQkvProjectionFusion,
