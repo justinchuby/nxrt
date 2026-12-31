@@ -29,6 +29,8 @@ pub enum Instruction {
         limit: Register,
         condition: Register,
         carry: Vec<CarryEdge>,
+        body_registers: std::ops::Range<usize>,
+        local_symbols: Vec<String>,
         index: Option<Register>,
         body: Block,
     },
@@ -395,7 +397,9 @@ impl Compiler<'_> {
             inner.values.insert(key.clone(), r);
             r
         });
+        let start = self.plan.types.len();
         let body = self.block(&mut inner, &l.body)?;
+        let body_registers = start..self.plan.types.len();
         let mut carry = vec![];
         for (name, c, initial, dest, bound) in pending {
             let t = self.plan.types[dest.0].clone();
@@ -415,6 +419,8 @@ impl Compiler<'_> {
             });
         }
         Ok(Instruction::Loop {
+            body_registers,
+            local_symbols: vec![],
             setup,
             limit,
             condition,
@@ -534,5 +540,54 @@ pub(super) fn compile(
             *d = c.shapes.root(d);
         }
     }
+    // Equality is scoped to a dynamic invocation. Find dimensions introduced
+    // inside each loop body after unification, retaining all caller dimensions.
+    let mut first = Names::new();
+    for (i, t) in c.plan.types.iter().enumerate() {
+        for d in &t.shape {
+            if let Dim::Symbol(key) = d {
+                first.entry(key.clone()).or_insert(i);
+            }
+        }
+    }
+    for (_, t) in &c.plan.outputs {
+        for d in &t.shape {
+            if let Dim::Symbol(key) = d {
+                first.remove(key);
+            }
+        }
+    }
+    let mut introduced = vec![vec![]; c.plan.types.len()];
+    for (key, i) in first {
+        introduced[i].push(key);
+    }
+    bind_symbols(&mut c.plan.body, &introduced);
     Ok(c.plan)
+}
+
+fn bind_symbols(block: &mut Block, introduced: &[Vec<String>]) {
+    for instruction in block {
+        match instruction {
+            Instruction::Loop {
+                body_registers,
+                local_symbols,
+                setup,
+                body,
+                ..
+            } => {
+                *local_symbols = introduced[body_registers.clone()]
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                bind_symbols(setup, introduced);
+                bind_symbols(body, introduced);
+            }
+            Instruction::Branch { yes, no, .. } => {
+                bind_symbols(yes, introduced);
+                bind_symbols(no, introduced);
+            }
+            _ => {}
+        }
+    }
 }

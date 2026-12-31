@@ -64,7 +64,19 @@ def check_program(doc, program, original, components):
                 if src["component"] == "decoder" and "latent" in args["inputs"]:
                     expected["latent"] = "latent"
                 assert expected.items() <= args["inputs"].items()
-                assert args["outputs"] == src["outputs"]
+                expected_outputs = src["outputs"].copy()
+                if "slots" not in c and src.get("state_groups"):
+                    # The tiny fixture keeps one explicit tensor ABI per pass.
+                    prefix = src["state_groups"][0].removesuffix("_kv").removeprefix("recur_")
+                    for name, past, present in (
+                        ("k", "past_key.0", "present_key.0"),
+                        ("v", "past_value.0", "present_value.0"),
+                        ("ssm", "ssm_in.0", "ssm_out.0"),
+                        ("conv", "conv_in.0", "conv_out.0"),
+                    ):
+                        assert args["inputs"][past] == f"{prefix}.{name}"
+                        expected_outputs[present] = f"next.{prefix}.{name}"
+                assert args["outputs"] == expected_outputs
                 for value in args["inputs"].values():
                     read(value)
                 for value in args["outputs"].values():

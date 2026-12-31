@@ -21,25 +21,11 @@ def run_fixture(number, inputs):
     base = (HERE.parents[2] / text.splitlines()[0].removeprefix("# Source: ")).parent
     doc = yaml.safe_load(text)
     program = doc["programs"][doc["default"]]
-    graphs, history, outputs = {}, {}, {}
+    graphs, outputs = {}, {}
     for name, component in doc["components"].items():
         path = base / component["graph"]
-        if "slots" in component:
-            # ACE test double only. Feed the original tensor graph with
-            # independent histories for each bound instance of the same graph.
-            path = base / (path.name + ".textproto")
         graph = text_format.Parse(path.read_text(), onnx.ModelProto())
         graphs[name] = ReferenceEvaluator(graph)
-        history[name] = {}
-        for port in graph.graph.input:
-            if "slots" in component and port.name.endswith(".0"):
-                shape = [
-                    {"batch": 1, "past_seq": 0}[dim.dim_param]
-                    if dim.dim_param
-                    else dim.dim_value
-                    for dim in port.type.tensor_type.shape.dim
-                ]
-                history[name][port.name] = np.zeros(shape, dtype=np.float32)
 
     def execute(body, values):
         for step in body:
@@ -48,16 +34,9 @@ def run_fixture(number, inputs):
                 key = args["component"]
                 graph = graphs[key]
                 feed = {k: values[v] for k, v in args["inputs"].items()}
-                results = graph.run(None, feed | history[key])
+                results = graph.run(None, feed)
                 for port, result in zip(graph.output_names, results, strict=True):
-                    if port in args["outputs"]:
-                        values[args["outputs"][port]] = result
-                    else:
-                        prior = port.replace("present_", "past_").replace(
-                            "_out.", "_in."
-                        )
-                        assert prior in history[key]
-                        history[key][prior] = result
+                    values[args["outputs"][port]] = result
             elif op == "branch":
                 arm = "then" if values[args["when"]].item() else "else"
                 execute(args[arm], values.copy())

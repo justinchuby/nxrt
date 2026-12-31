@@ -14,7 +14,8 @@ The catalogue omits weights and many illustrative graphs. Proposed opaque
 artifacts need a graph proof before use.
 
 For checked rows, resolution and execution use the matching graph from
-[the indexed scatter test](../../../crates/nxrt-python/tests/test_program_catalogue.py),
+[the indexed scatter and guided diffusion tests](../../../crates/nxrt-python/tests/test_program_catalogue.py),
+[the ACE streaming test](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs),
 [direct contract tests](../../../crates/nxrt-python/tests/test_program_contracts.py),
 [engine examples](../../../crates/nxrt-engine/src/pipeline/workflow/program/tests.rs)
 or [generation tests](../../../crates/nxrt-engine/src/pipeline/workflow/program/generation_tests.rs).
@@ -57,13 +58,13 @@ one scalar per position. These results establish tensor behavior only.
 | [26-ace-music-v1-flash](26-ace-music-v1-flash.yaml) | `main` | Pass | `org.example.chunks@1` | — | — | — |
 | [27-ace-music-v1-flash-caption-to-audio](27-ace-music-v1-flash-caption-to-audio.yaml) | `main` | Pass | `condition.onnx` | — | — | — |
 | [27-ace-music-v1-flash-caption-to-audio](27-ace-music-v1-flash-caption-to-audio.yaml) | `render_audio` | Pass | `prompt_encoder.onnx` | — | — | — |
-| [28-sd15-guided](28-sd15-guided.yaml) | `main` | Pass | `policies/diffusion_schedule.onnx.textproto` | — | — | — |
+| [28-sd15-guided](28-sd15-guided.yaml) | `main` | Pass | `policies/diffusion_schedule.onnx.textproto` | Pass | Pass | Guided image and latent |
 | [29-ace-music-package](29-ace-music-package.yaml) | `codes` | Pass | `condition.onnx.textproto` | — | — | — |
 | [29-ace-music-package](29-ace-music-package.yaml) | `main` | Pass | `condition.onnx.textproto` | — | — | — |
 | [29-ace-music-package](29-ace-music-package.yaml) | `render` | Pass | `unpack_codes.onnx.textproto` | — | — | — |
 | [29-ace-music-package](29-ace-music-package.yaml) | `render_audio` | Pass | `prompt_encoder.onnx.textproto` | — | — | — |
 | [29-ace-music-package](29-ace-music-package.yaml) | `stream_audio` | Pass | `org.example.chunks@1` | — | — | — |
-| [30-ace-music-streaming](30-ace-music-streaming.yaml) | `main` | Pass | `org.example.chunks@1` | — | — | — |
+| [30-ace-music-streaming](30-ace-music-streaming.yaml) | `main` | Pass | `org.example.chunks@1` | Pass | Pass | 8 tokens and 48 stereo frames |
 | [kolam](mobile/kolam.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [mms](mobile/mms.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [mnist](mobile/mnist.yaml) | `main` | Pass | `model.onnx` | — | — | — |

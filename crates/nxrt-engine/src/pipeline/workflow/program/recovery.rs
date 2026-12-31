@@ -77,6 +77,13 @@ impl ProgramRuntime {
                 branch.0.slots.get(slot).with_context(||format!("program {key} requires slot {slot} outside this branch, fork the complete authorized group"))?;
             }
         }
-        self.execute(key, None, inputs, budget, cancelled, Some(branch))
+        self.execute(
+            key,
+            None,
+            inputs,
+            budget,
+            cancelled,
+            Some(super::Destination::Branch(branch)),
+        )
     }
 }

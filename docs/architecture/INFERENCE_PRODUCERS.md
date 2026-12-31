@@ -57,7 +57,8 @@ checks an archived projection and optional versus required driver loss.
 
 The [catalogue](../../examples/inference_metadata/v3/README.md) has 51
 documents with 63 programs. Structural checks cover these and the separate
-tools and decision fixtures. Resolution, Native execution and numerical
-parity still need per-entry evidence. SDK coverage above is limited to the
+tools and decision fixtures. See [per-program results](../../examples/inference_metadata/v3/EVIDENCE.md)
+for indexed scatter, guided diffusion, streaming ACE and the contract examples.
+Most entries still need matching model packages and numerical checks. SDK coverage above is limited to the
 specified Rust and Python paths. Server, C, Swift and Kotlin discovery,
 device-resident execution and simulator parity remain open.

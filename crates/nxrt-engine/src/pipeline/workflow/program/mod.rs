@@ -5,6 +5,13 @@ use nxrt_metadata::program::{resolve::*, *};
 use nxrt_session::{HostTensorAllocator, InferenceSession, IoMeta, Tensor};
 use std::sync::Arc;
 mod execute;
+mod revisions;
+pub use revisions::{RevisionId, RevisionSink, Update};
+
+enum Destination<'a> {
+    Branch(&'a mut BranchState),
+    Revision(revisions::Delivery<'a>),
+}
 mod specialize;
 pub use specialize::Strategy;
 mod tensor_feedback;
@@ -37,6 +44,17 @@ struct Graphs<'a>(&'a Names<InferenceSession>, &'a Names<Signature>);
 /// Native application drivers available during assembly and session binding.
 pub struct NativeDrivers;
 impl Environment for NativeDrivers {
+    fn protocol(&self, id: &str, output: &Output) -> Outcome<()> {
+        if id == revisions::CHUNKS {
+            if output.shape.is_empty() {
+                return Err(Issue::Invalid(
+                    "chunks require at least one append axis".into(),
+                ));
+            }
+            return Ok(());
+        }
+        EmptyEnvironment.protocol(id, output)
+    }
     fn driver(&self, contract: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
         if contract == nxrt_metadata::application::REGULAR_GRID {
             return Ok(());
@@ -50,6 +68,9 @@ impl Environment for NativeDrivers {
     }
 }
 impl Environment for Graphs<'_> {
+    fn protocol(&self, id: &str, output: &Output) -> Outcome<()> {
+        NativeDrivers.protocol(id, output)
+    }
     fn driver(&self, contract: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
         NativeDrivers.driver(contract, view, programs)
     }
@@ -309,10 +330,19 @@ impl ProgramRuntime {
         inputs: Names<T>,
         budget: Budget,
         cancelled: &dyn Fn() -> bool,
-        branch: Option<&mut BranchState>,
+        target: Option<Destination<'_>>,
     ) -> Result<Committed> {
         let plan = self.resolved.program(key)?;
         let declaration = &self.resolved.declaration().document().programs[key];
+        let (branch, mut delivery) = match target {
+            None => (None, None),
+            Some(Destination::Branch(branch)) => (Some(branch), None),
+            Some(Destination::Revision(tx)) => (None, Some(tx)),
+        };
+        ensure!(
+            delivery.is_some() || declaration.publication == Publication::CommitOnly,
+            "programs.{key}: provisional revisions require run_revising with a rollback-capable sink"
+        );
         let mut frame = execute::Frame::new(
             plan,
             &self.allocator,
@@ -323,6 +353,9 @@ impl ProgramRuntime {
             cancelled,
         );
         frame.strategy = self.strategy;
+        if let Some(tx) = &mut delivery {
+            frame.sink = Some((tx.id, &mut *tx.sink));
+        }
         if let Some(child) = &branch {
             frame.candidate = Some(child.0.slots.clone());
         }
@@ -335,6 +368,9 @@ impl ProgramRuntime {
                 .context("missing branch state after execution")?;
         } else {
             self.state.slots = frame.candidate;
+        }
+        if let Some(tx) = delivery {
+            tx.commit();
         }
         Ok(committed)
     }

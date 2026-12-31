@@ -659,3 +659,139 @@ fn checkpoint_binds_original_workflow_inputs() -> anyhow::Result<()> {
     assert!(format!("{err:#}").contains("different plan"), "{err:#}");
     Ok(())
 }
+
+#[test]
+fn v3_streaming_parity() -> anyhow::Result<()> {
+    use nxrt_engine::pipeline::program::{
+        Budget, NativeDrivers, ProgramRuntime, RevisionId, RevisionSink, Update,
+    };
+    use nxrt_metadata::program::{Limits, Mode, Names};
+    use nxrt_session::{HostTensorAllocator, Tensor};
+    use std::sync::Arc;
+    #[derive(Default)]
+    struct Windows {
+        pending: Vec<Vec<f32>>,
+        committed: Vec<Vec<f32>>,
+        reject: bool,
+        aborts: usize,
+    }
+    impl RevisionSink for Windows {
+        fn begin(&mut self, _: RevisionId) -> anyhow::Result<()> {
+            assert!(self.pending.is_empty());
+            Ok(())
+        }
+        fn stage(&mut self, u: Update<'_>) -> anyhow::Result<()> {
+            if u.stream == "audio" && u.mode == Mode::Append {
+                anyhow::ensure!(
+                    !(self.reject && self.pending.len() == 2),
+                    "reject last window"
+                );
+                let t = u.value.unwrap();
+                assert_eq!(t.shape, [1, 2, 16]);
+                self.pending.push(t.to_vec_f32());
+            }
+            Ok(())
+        }
+        fn commit(&mut self, _: RevisionId) {
+            self.committed = std::mem::take(&mut self.pending);
+        }
+        fn abort(&mut self, _: RevisionId) {
+            self.pending.clear();
+            self.aborts += 1;
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let source = fixture("ace_music_streaming");
+    let parity: ReferenceParity =
+        serde_json::from_slice(&std::fs::read(source.join("reference_parity.json"))?)?;
+    for f in std::fs::read_dir(&source)? {
+        let f = f?;
+        if f.path().extension().is_some_and(|e| e == "textproto") {
+            std::fs::copy(f.path(), dir.path().join(f.file_name()))?;
+        }
+    }
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/inference_metadata/v3/30-ace-music-streaming.yaml"),
+        dir.path().join("inference_metadata.yaml"),
+    )?;
+    let product = nxrt_model_io::program::Inspection::discover(
+        dir.path(),
+        Limits::default(),
+        &Default::default(),
+    )?
+    .unwrap()
+    .prepare_in(None, &[], 1 << 20, None, &NativeDrivers)?;
+    let resources = nxrt_session::ExecutionProviderOrder::new(Arc::new(
+        nxrt_ep_cpu::CpuExecutionProvider::new()?,
+    ))
+    .into();
+    let mut rt = ProgramRuntime::from_product(
+        &product,
+        &["main"],
+        &resources,
+        &Names::new(),
+        Names::new(),
+        HostTensorAllocator::standalone(),
+    )?;
+    let audio = rt.audio("listen_main")?;
+    let mut windows = Windows::default();
+    let mut run = |transaction, n, sink: &mut Windows| {
+        let args = Names::from([
+            (
+                "request.input_ids".into(),
+                Tensor::from_i64(&[1, 3], &[1, 5, 9])?,
+            ),
+            (
+                "request.text_cond_ids".into(),
+                Tensor::from_i64(&[1, 4], &[2, 4, 6, 8])?,
+            ),
+            (
+                "request.max_iterations".into(),
+                Tensor::from_i64(&[1], &[n])?,
+            ),
+        ]);
+        rt.run_revising(
+            "main",
+            args,
+            Budget {
+                instructions: 1000,
+                bytes: 1 << 22,
+                events: 32,
+            },
+            &|| false,
+            RevisionId {
+                transaction,
+                lineage: 1,
+            },
+            sink,
+        )
+    };
+    let empty = run(1, 0, &mut windows)?;
+    assert_eq!(empty.values["audio"].shape, [1, 2, 0]);
+    windows.reject = true;
+    let Err(e) = run(2, 8, &mut windows) else {
+        panic!("sink rejection must abort")
+    };
+    anyhow::ensure!(format!("{e:#}").contains("reject last window"), "{e:#}");
+    assert_eq!(windows.aborts, 1);
+    assert!(windows.committed.is_empty());
+    windows.reject = false;
+    let out = run(3, 8, &mut windows)?;
+    assert_eq!(out.values["tokens"].to_vec_i64(), parity.tokens);
+    assert_eq!(windows.committed.len(), 3);
+    assert_eq!(out.values["audio"].shape, [1, 2, 48]);
+    let pcm = out.values["audio"].to_vec_f32();
+    assert_eq!(pcm.len(), parity.pcm.len());
+    let bytes = windows
+        .committed
+        .iter()
+        .map(|w| audio.encode(2, w))
+        .collect::<anyhow::Result<Vec<_>>>()?
+        .concat();
+    assert_eq!(bytes, audio.encode(2, &pcm)?);
+    for (x, y) in pcm.iter().zip(parity.pcm) {
+        assert!((x - y).abs() < 1e-4, "{x} vs {y}");
+    }
+    Ok(())
+}
