@@ -1200,7 +1200,7 @@ pub(crate) struct KernelCache {
 /// slot for the single-token decode shape.
 const DEFAULT_VARIANTS_PER_NODE: usize = 4;
 
-fn variants_per_node() -> usize {
+pub(super) fn variants_per_node() -> usize {
     static RESOLVED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *RESOLVED.get_or_init(|| {
         std::env::var("ONNX_RUNTIME_KERNEL_CACHE_VARIANTS_PER_NODE")
@@ -1482,14 +1482,13 @@ impl KernelCache {
         Some(removed)
     }
 
-    /// Drop the least recently used variants of `node` beyond the per-node bound.
+    /// Make room for one fully compiled but still unpublished shape.
     ///
-    /// A kernel's device workspaces are freed by its `Drop`, so the EP's captured
-    /// device graph is reset first: a capture can have baked the pointer of a
-    /// workspace this eviction is about to free, and replaying it afterwards
-    /// would read freed device memory. Resetting is what the device-binding drop
-    /// path already does for the same reason.
-    fn evict_surplus_variants(
+    /// Captures can hold addresses owned by the victim. A failed reset must
+    /// keep all old owners alive and leave the candidate invisible to retries.
+    /// Run this after compilation and admission, before publishing the key,
+    /// its constant state, or the provider readiness epoch.
+    fn make_variant_room(
         &mut self,
         node: u32,
         recording: Option<&DeviceGraphRegistration>,
@@ -1499,30 +1498,21 @@ impl KernelCache {
         let Some(keys) = self.node_keys.get(&node) else {
             return Ok(());
         };
-        if keys.len() <= bound {
+        if keys.len() < bound {
             return Ok(());
         }
-        let mut variants: smallvec::SmallVec<(u64, KernelKey), 8> = keys
-            .iter()
-            .filter_map(|key| {
-                self.entries
-                    .get(key)
-                    .map(|cached| (cached.last_used.get(), key.clone()))
-            })
-            .collect();
-        if variants.len() <= bound {
-            return Ok(());
-        }
-        variants.sort_by_key(|(used, _)| *used);
-        let surplus = variants.len() - bound;
         if let Some(graph) = recording {
             graph.retire()?;
         }
-        for (_, key) in variants.into_iter().take(surplus) {
-            if self.remove_entry(&key).is_some() {
-                self.evictions += 1;
-            }
-        }
+        // A miss adds exactly one variant. Select the oldest existing
+        // entry without sorting or cloning every shape in this node.
+        let victim = keys
+            .iter()
+            .min_by_key(|key| self.entries[*key].last_used.get())
+            .expect("a full node has a positive variant bound")
+            .clone();
+        self.remove_entry(&victim).expect("indexed variant is live");
+        self.evictions += 1;
         Ok(())
     }
 
@@ -1653,7 +1643,6 @@ impl KernelCache {
                 // Dropping subscribers revokes every old workspace collection.
                 // The same kernel and its immutable/state owners remain intact.
                 *cached.workspace.get_mut() = None;
-                self.touch_entry(&cached);
                 self.insert_entry(key.clone(), cached);
                 self.misses = next_misses;
                 provider_artifacts.advance_to(next_readiness);
@@ -1679,8 +1668,8 @@ impl KernelCache {
                 if shared.is_some() && !self.constant_states.contains_key(&node_id) {
                     self.constant_states.try_reserve(1).map_err(|error| EpError::KernelFailed(format!("reserve node-owned immutable preparation before publishing a kernel: {error}; release Host memory and retry")))?;
                 }
+                self.make_variant_room(key.node, recording)?;
                 let cached = CachedKernel::from_compiled(kernel);
-                self.touch_entry(&cached);
                 self.insert_entry(key.clone(), cached);
                 self.misses = next_misses;
                 // Kernel creation is the single publication chokepoint for
@@ -1688,7 +1677,6 @@ impl KernelCache {
                 // not in selected callers, so build preflight, binding preparation,
                 // and runtime dispatch cannot disagree about readiness.
                 provider_artifacts.advance_to(next_readiness);
-                self.evict_surplus_variants(key.node, recording)?;
                 if let Some(shared) = shared {
                     // Publishing this owner never replaces an unrecognized
                     // load-time provider owner. Both die before source buffers.
@@ -1696,6 +1684,7 @@ impl KernelCache {
                 }
             }
         }
+        // Hits, rebinds and new variants acquire recency exactly once.
         let kernel_ref = self.entries.get(&key).expect("just inserted");
         self.touch_entry(kernel_ref);
         Ok((kernel_ref, key))

@@ -2110,6 +2110,84 @@ fn resetting_one_registration_does_not_retire_a_sibling_or_replacement() {
 }
 
 #[test]
+fn failed_variant_retirement_cannot_publish_or_bypass_retry() {
+    let (mut executor, ep, _bindings) = deferred_validation_bound_fixture();
+    let token =
+        nxrt_ep_api::DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Primary, 7);
+    let recording = DeviceGraphRegistration::new(&executor.ep, token);
+    let node = executor.graph.node(NodeId(0));
+    let facts = KernelShapeFacts::default();
+    let mut cache = KernelCache::default();
+    let compile =
+        |cache: &mut KernelCache, artifacts: &mut CompiledProviderArtifacts, width, recording| {
+            cache
+                .get_or_create(
+                    NodeId(0),
+                    node,
+                    &[vec![width]],
+                    &[DataType::Float32],
+                    &[false],
+                    &[None],
+                    17,
+                    facts,
+                    artifacts,
+                    ep.as_ref(),
+                    recording,
+                    None,
+                    None,
+                )
+                .map(|(_, key)| key)
+        };
+    let artifacts = &mut executor.provider_artifacts;
+    let cap = variants_per_node();
+    let variants: Vec<_> = (1..=cap)
+        .map(|width| compile(&mut cache, artifacts, width, None).unwrap())
+        .collect();
+    // Refresh the oldest binding to exercise LRU selection on retry.
+    assert!(
+        cache
+            .get_prebound(&variants[0], &[vec![1]], facts)
+            .is_some()
+    );
+    let before = cache.stats();
+    let next = artifacts.checked_next_epoch().unwrap();
+    let new_key = KernelKey::new(0, vec![vec![cap + 1]], facts);
+    ep.graph_reset_failure.store(true, Ordering::Relaxed);
+    for attempt in 1..=2 {
+        let err = compile(&mut cache, artifacts, cap + 1, Some(&recording)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("forced device graph reset failure"),
+            "{err}"
+        );
+        assert_eq!(ep.graph_reset_calls.load(Ordering::Relaxed), attempt);
+        assert_eq!(cache.stats(), before);
+        assert_eq!(artifacts.checked_next_epoch().unwrap(), next);
+        assert!(!cache.entries.contains_key(&new_key));
+        assert!(variants.iter().all(|key| cache.entries.contains_key(key)));
+    }
+    ep.graph_reset_failure.store(false, Ordering::Relaxed);
+    assert_eq!(
+        compile(&mut cache, artifacts, cap + 1, Some(&recording)).unwrap(),
+        new_key
+    );
+    assert_eq!(ep.graph_reset_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(cache.stats().entries, cap);
+    assert_eq!(cache.stats().misses, before.misses + 1);
+    assert_eq!(cache.stats().evictions, 1);
+    assert_eq!(
+        artifacts.checked_next_epoch().unwrap().get(),
+        next.get() + 1
+    );
+    assert!(!cache.entries.contains_key(&variants[usize::from(cap > 1)]));
+    assert!(
+        cache
+            .get_prebound(&new_key, &[vec![cap + 1]], facts)
+            .is_some()
+    );
+}
+
+#[test]
 fn failed_graph_reset_preserves_the_exact_local_installation_token() {
     let (mut executor, ep, _bindings) = deferred_validation_bound_fixture();
     let token =
