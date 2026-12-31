@@ -1760,8 +1760,40 @@ regional outputs, packed banks and LUT4 decoder pruning.
 `regional_schedule_retains_private_dependencies_inside_nested_bodies`
 checks a private QDQ operand that has no ordinary port in the nested body.
 
-These are selection and pruning checks. They leave independent serialized
-replay, per-kernel dispatch parity and latency measurements open.
+[Dynamic MLX checks](../../scripts/check_mlx_ablation.py) exercise the
+release plugin on Apple Silicon. Build nxrt-bench with dynamic plugin
+support and nxrt-ep-mlx with `fusion-ablation`. With NumPy and ONNX installed,
+run the following command from the checkout.
+
+```sh
+tq run python3 scripts/check_mlx_ablation.py --bench target/release/nxrt-bench \
+  --library "$PWD/target/release/libnxrt_ep_mlx.dylib" --runs 51
+```
+
+The regional case compares capture of DequantizePacked and Gemm against
+eager replay. Weight cases set `ONNXRUNTIME_EP_MLX_NO_COMPILE=1` for both
+arms so opaque capture cannot hide handler evidence. Each comparison
+requires the exact rule to change once, skip once on disable and match
+the output exactly. The dyadic inputs keep accumulation exact.
+
+| Fixture | Enabled µs | Disabled µs |
+| --- | ---: | ---: |
+| Regional capture | 407.46 | 398.21 |
+| Packed Gemm with bias | 407.04 | 413.46 |
+| Packed MatMul | 431.54 | 432.92 |
+| Packed pointwise Conv | 416.88 | 457.42 |
+| Packed Gather | 404.46 | 418.71 |
+| QDQ Gemm | 406.88 | 414.04 |
+| LUT4 MatMul | 366.92 | 805.87 |
+
+These are medians of three local run medians after five warmups.
+All seven comparisons returned zero maximum absolute error. Regional
+capture was slightly slower on this tiny input. These measurements
+include invocation overhead and do not establish model throughput.
+The grouped case requires a tiled dispatch and a declined packed bank
+when disabled. It has no disabled timing or numerical comparison.
+Independent serialized replay and coverage of other kernel variants
+remain open.
 
 ### QNN QDQ region selection and evidence
 

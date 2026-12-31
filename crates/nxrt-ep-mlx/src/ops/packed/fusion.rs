@@ -1242,7 +1242,7 @@ fn gather(
     } else {
         let indices = ctx.contiguous(indices)?;
         let (block, bytes) = pattern.format.geometry();
-        gpu::Kernel {
+        let output = gpu::Kernel {
             name: c"mlx_packed_gather",
             source: include_str!("../../metal/packed/gather.metal"),
             header: &pattern.header(),
@@ -1262,9 +1262,10 @@ fn gather(
             grid: [size, 1, 1],
             group: [size.min(256), 1, 1],
         }
-        .run(ctx, &[("packed", packed), ("indices", indices)])?
+        .run(ctx, &[("packed", packed), ("indices", indices)])?;
+        ctx.mark_fast("mlx_packed_gather");
+        output
     };
-    ctx.mark_fast("mlx_packed_gather");
     ctx.bind(&node.outputs[0], y);
     Ok(true)
 }

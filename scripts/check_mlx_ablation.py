@@ -1,0 +1,167 @@
+"""Exercise MLX weight dispatch through nxrt-bench and a fusion-ablation dylib."""
+import argparse
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import onnx
+from onnx import TensorProto as T, helper as h, numpy_helper
+
+
+def fixture(kind, root):
+    # Dyadic weights and small integral dot products make zero tolerance meaningful.
+    empty = kind.startswith("empty_")
+    kind = kind.removeprefix("empty_")
+    rng = np.random.default_rng(32)
+    nodes, inputs, constants, info = [], [], [], []
+    feeds = []
+
+    def put(name, a, feed=False):
+        if feed:
+            path = root / name
+            a.tofile(path)
+            feeds.extend(["--input", f"{name}={path}"])
+            inputs.append(h.make_tensor_value_info(name, h.np_dtype_to_tensor_dtype(a.dtype), a.shape))
+        else:
+            constants.append(numpy_helper.from_array(a, name))
+        return name
+
+    def ints(*v):
+        return put(f"c{len(constants)}", np.array(v, np.int64))
+
+    def emit(op, args, dims, dtype=T.FLOAT, **attrs):
+        name = f"v{len(nodes)}"
+        nodes.append(h.make_node(op, args, [name], **attrs))
+        info.append(h.make_tensor_value_info(name, dtype, dims))
+        return name
+
+    def values(shape):
+        return rng.integers(-8, 9, shape).astype(np.float32) / 32
+
+    if kind == "lut4":
+        packed = put("packed", rng.integers(256, size=8192, dtype=np.uint8))
+        data = emit("Cast", [packed], [8192], T.INT64, to=T.INT64)
+        halves = []
+        for op in ("Div", "Mod"):
+            codes = emit(op, [data, ints(16)], [8192], T.INT64)
+            halves.append(emit("Unsqueeze", [codes, ints(1)], [8192, 1], T.INT64))
+        both = emit("Concat", halves, [8192, 2], T.INT64, axis=1)
+        idx = emit("Reshape", [both, ints(-1, 64)], [256, 64], T.INT64)
+        book = put("book", np.arange(-8, 8, dtype=np.float32))
+        lookup = emit("Gather", [book, idx], [256, 64])
+        scale = emit("Unsqueeze", [put("scales", values(256)), ints(1)], [256, 1])
+        scaled = emit("Mul", [lookup, scale], [256, 64])
+        flat = emit("Reshape", [scaled, ints(-1)], [16384])
+        sliced = emit("Slice", [flat, ints(0), ints(16384), ints(0)], [16384])
+        w = emit("Reshape", [sliced, ints(128, 128)], [128, 128])
+        emit("MatMul", [put("x", values((1, 128)), True), w], [1, 128])
+    else:
+        shape = [2, 256, 128] if kind == "grouped" else [128, 256]
+        if kind == "qdq":
+            codes = put("codes", rng.integers(-16, 16, shape, np.int8), True)
+            w = emit("DequantizeLinear", [codes, put("scale", np.array(1/32, np.float32))], shape)
+        else:
+            raw = rng.integers(256, size=(int(np.prod(shape)) // 32, 34), dtype=np.uint8)
+            raw[:, :2] = np.frombuffer(np.float16(1/32).tobytes(), np.uint8)
+            w = emit("DequantizePacked", [put("packed", raw.flatten(), True)], shape,
+                     format="gguf:q8_0", shape=shape)
+        if kind == "gather":
+            ids = np.array([] if empty else [-1, 0, 4], np.int64)
+            emit("Gather", [w, put("ids", ids, True)], [len(ids), 256])
+        elif kind == "grouped":
+            x = put("x", values((2, 256)), True)
+            ids = put("ids", np.array([[0, 1], [1, 0]], np.int64), True)
+            emit("GroupedMatMul", [x, w, ids], [2, 2, 128])
+        elif kind == "conv":
+            w = emit("Reshape", [w, ints(128, 256, 1, 1)], [128, 256, 1, 1])
+            batch = 0 if empty else 1
+            x = put("x", values((batch, 256, 1, 4)), True)
+            emit("Conv", [x, w, put("bias", values(128))], [batch, 128, 1, 4])
+        elif kind == "matmul":
+            emit("MatMul", [put("x", values((2, 128)), True), w], [2, 256])
+        else:
+            x = put("x", values((1, 256)), True)
+            emit("Gemm", [x, w, put("bias", values(128))], [1, 128], transB=1)
+    graph = h.make_graph(nodes, kind, inputs, info[-1:], constants, value_info=info[:-1])
+    path = root / f"{kind}.onnx"
+    onnx.save(h.make_model(graph, ir_version=12, opset_imports=[h.make_opsetid("", 29)]), path)
+    return path, feeds
+
+
+CASES = {
+    "regional": ("MlxRegional", "capture/0..2"),
+    "gemm": ("MlxPackedMatMul", "mlx_packed_matvec"),
+    "matmul": ("MlxPackedMatMul", "mlx_packed_tiled_matmul"),
+    "conv": ("MlxPackedConv", "mlx_packed_pointwise_conv"),
+    "grouped": ("MlxPackedGrouped", "mlx_packed_tiled_matmul"),
+    "gather": ("MlxPackedGather", "mlx_packed_gather"),
+    "qdq": ("MlxQdq", "mlx_qdq_matvec"),
+    "lut4": ("MlxLut4", "mlx_lookup4_matmul"),
+}
+
+
+def check(args, root, kind, rule, kernel):
+    path, feeds = fixture(kind, root)
+    key = "mlx/" + rule
+    cmd = [args.bench, "ablate", "--ep", "mlx", "--library", args.library,
+           "--model", path, "--fusion", key, "--exact", "--atol", "0", "--rtol", "0", *feeds]
+    cmd += ["--warmup", "5", "--runs", str(args.runs)] if args.runs else ["--verify-only"]
+    env = os.environ.copy()
+    # Opaque regions prove capture but cannot attest to individual kernel dispatches.
+    env["ONNXRUNTIME_EP_MLX_NO_COMPILE"] = "0" if kind == "regional" else "1"
+    env.pop("ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE", None)
+    run = subprocess.run(cmd, text=True, capture_output=True, env=env)
+    try:
+        active, off = map(json.loads, run.stdout.splitlines())
+    except ValueError as exc:
+        raise RuntimeError(run.stdout + run.stderr) from exc
+    if kind.startswith("empty_"):
+        stat = active["stats"][key]
+        if (run.returncode != 1 or off["status"] != "unverified" or off["rules"] != [key]
+                or stat["proposals"] != 1 or stat["changed"] or rule + "/" in str(active["plan"])):
+            raise RuntimeError(run.stdout + run.stderr)
+        print(json.dumps({"case": kind, "rule": key, "dispatch": False}))
+        return
+    marker = kernel if kind == "regional" else rule + "/" + kernel
+    if marker not in str(active["plan"]) or active["stats"][key]["changed"] != 1:
+        raise RuntimeError(run.stdout + run.stderr)
+    if kind == "grouped":
+        # Never expand the whole expert bank just to manufacture a timing control.
+        if (run.returncode != 1 or off["status"] != "unsupported" or off["rules"] != [key]
+                or "did not claim node #0" not in off["reason"]
+                or "(DequantizePacked)" not in off["reason"]):
+            raise RuntimeError(run.stdout + run.stderr)
+        print(json.dumps({"case": kind, "rule": key, "kernel": kernel, "disabled": "unsupported"}))
+        return
+    if run.returncode:
+        raise RuntimeError(run.stdout + run.stderr)
+    if (off["status"] != ("ok" if args.runs else "verified")
+            or off["rules"] != [key] or off["observed_rules"] != [key]
+            or off["max_abs"] != 0
+            or ("capture/" if kind == "regional" else rule + "/") in str(off["plan"])
+            or [(s["proposals"], s["changed"], s["skipped"])
+                for s in (active["stats"][key], off["stats"][key])] != [(1, 1, 0), (1, 0, 1)]):
+        raise RuntimeError(run.stdout)
+    print(json.dumps({"case": kind, "rule": key, "kernel": kernel,
+                      **{k: off[k] for k in ("max_abs", "default_ms", "disabled_ms") if k in off}}))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bench", required=True)
+    parser.add_argument("--library", required=True)
+    parser.add_argument("--runs", type=int, default=0)
+    args = parser.parse_args()
+    failures = []
+    with tempfile.TemporaryDirectory() as tmp:
+        cases = {**CASES, **{"empty_" + k: CASES[k] for k in ("gather", "conv")}}
+        for kind, (rule, kernel) in cases.items():
+            try:
+                check(args, Path(tmp), kind, rule, kernel)
+            except (RuntimeError, KeyError, ValueError) as exc:
+                failures.append(f"{kind}: {exc}")
+    if failures:
+        raise SystemExit("\n".join(failures))
