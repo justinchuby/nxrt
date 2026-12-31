@@ -156,7 +156,7 @@ graph {
     fs::write(root.join("symbols.json"), r#"{"k":0,"a":26," ":19}"#)?;
     save(root, &doc)
 }
-fn language(root: &Path) -> Result<()> {
+fn language_assets(root: &Path) -> Result<()> {
     fs::write(
         root.join("bank.bin"),
         [0f32, 1., 0.]
@@ -184,6 +184,11 @@ graph {
             "model":{"type":"WordLevel","vocab":{"a":0,"k":1,"?":2},"unk_token":"?"}
         }))?,
     )?;
+    Ok(())
+}
+
+fn language(root: &Path) -> Result<()> {
+    language_assets(root)?;
     save(
         root,
         &json!({"schema_version":"v2","package":{"tokenizer":{"vocab_size":3}},
@@ -421,8 +426,7 @@ pub async fn exercise() -> Result<()> {
         "unexpected fixture transcript {transcript:?}"
     );
     let inspected = inspect(text.path())?;
-    let mut direct =
-        StreamRunner::<Completion>::prepare(move || inspected.prepare_completion(), None)?;
+    let mut direct = StreamRunner::prepare(move || inspected.prepare_completion(), None)?;
     let reference = collect(direct.start(prompt(&transcript))?)?;
     let sample = || {
         let mut call = prompt(&transcript);
@@ -884,4 +888,115 @@ pub async fn exercise() -> Result<()> {
     );
     println!("host after drain={}", ledger.used(Tier::Host));
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn one_resident_serves_logits_and_cancellable_generation() -> Result<()> {
+    use nxrt_engine::{
+        application::TokenStream,
+        pipeline::program::{Budget, SelectionRequest},
+    };
+    let root = tempfile::tempdir()?;
+    language_assets(root.path())?;
+    fs::write(
+        root.path().join("inference_metadata.yaml"),
+        r#"
+schema_version: v3
+default: step
+components:
+  head: {graph: head.onnx.textproto}
+programs:
+  step:
+    inputs:
+      ids: {dtype: int64, shape: [1, seq]}
+    outputs:
+      logits: {dtype: float32, shape: [1, seq, 3]}
+    body:
+      - invoke: {component: head, inputs: {X: ids}, outputs: {Y: scores}}
+      - emit: {value: scores, output: logits}
+interfaces:
+  reply:
+    program: step
+    contract: pkg.nxrt.text.generate@1
+    parameters:
+      tokenizer: text.json
+      add_special: false
+      parse_special: false
+      ids: ids
+      logits: logits
+      feedback: matching_zero
+      vocab_size: 3
+      max_rows: 16
+      stop_ids: []
+      sampling: {select: greedy}
+"#,
+    )?;
+    let host = Runtime::builder().memory_limit(600 << 20).build().await?;
+    let selected = host
+        .inspect_package(root.path(), &TensorRegistry::default())?
+        .resolve(None, ("nxrt.tensor", 1))?;
+    ensure!(
+        selected.descriptor().generation.contains_key("reply"),
+        "missing declared generation view"
+    );
+    let model = selected.finite().await?;
+    let request = |selection| TokenStream {
+        interface: "reply".into(),
+        prompt: vec![0],
+        limit: 4,
+        selection,
+        step: Budget {
+            instructions: 100,
+            events: 0,
+            bytes: 4096,
+        },
+        output: Limits {
+            items: std::num::NonZeroUsize::MIN,
+            bytes: 128.try_into().unwrap(),
+        },
+    };
+    let inputs = || -> Result<_> {
+        Ok(vec![(
+            "ids".to_owned(),
+            TensorPacket::copy(&Tensor::from_i64(&[1, 1], &[0])?)?,
+        )])
+    };
+    let policy = SelectionRequest::from_sampling_json(
+        br#"{"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}"#,
+    )?;
+    for (selection, expected) in [
+        (Default::default(), [1, 1, 1, 1]),
+        (policy.clone(), [0, 1, 0, 1]),
+        (policy, [0, 1, 0, 1]),
+    ] {
+        let mut run = model.start_tokens(request(selection)).await?;
+        for token in expected {
+            let Delivery::Publication(event) = next(&mut run) else {
+                bail!("missing token")
+            };
+            assert_eq!(event.token, token);
+        }
+        assert!(
+            matches!(next(&mut run),Delivery::Terminal(outcome) if matches!(*outcome,StreamOutcome::Completed))
+        );
+        let values = model.run(inputs()?, vec!["logits".into()]).await?;
+        assert_eq!(values[0].tensor().to_vec_f32(), [0., 1., 0.]);
+    }
+    let mut stalled = model.start_tokens(request(Default::default())).await?;
+    let Delivery::Publication(held) = next(&mut stalled) else {
+        bail!("missing first token")
+    };
+    let busy = model
+        .run(inputs()?, vec!["logits".into()])
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("busy worker accepted a call"))?;
+    assert!(busy.to_string().contains("busy"), "{busy:#}");
+    model.unload().await?;
+    assert!(
+        matches!(next(&mut stalled),Delivery::Terminal(outcome) if matches!(*outcome,StreamOutcome::Cancelled))
+    );
+    assert_eq!(held.token, 1);
+    host.shutdown().await
 }

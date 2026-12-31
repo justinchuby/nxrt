@@ -37,6 +37,13 @@ Use measured model workloads to size a deployment.
    A later `model.run(inputs, outputs).await?` still uses the program's
    original ports. Selecting `nxrt.projection` during preparation restricts
    the worker to that projection.
+   For a v3 logits program, inspect `descriptor.generation` by interface
+   key. A `NeedsPreparation` view reports row and vocabulary limits, stop IDs
+   and the default sampling policy. Tokenizer validation and executable graph
+   checks still apply. Call `model.start_tokens(request).await?` with a
+   `TokenStream` for that key. Consume the bounded output and terminal outcome
+   before reusing the same model. A busy call fails immediately, and unloading
+   cancels a stalled stream.
    Use `completion()`, `speech()`, `transducer()`, `tensor_map()`, `upload()`
    or `preview()` for a stream worker. Call `start(request).await?` and
    observe the terminal outcome even after requesting cancellation.

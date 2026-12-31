@@ -25,13 +25,13 @@ worker and releases the model. Closing it again is safe.
 
 [TensorMap](../../crates/nxrt-engine/src/application/tensor_map.rs) maps
 one complete input tensor to one selected output per packet. Prepare with
-`StreamRunner::<TensorMap>::prepare(move || inspected.prepare_tensors(None), None)`.
+`StreamRunner::prepare(move || inspected.prepare_tensors(None), None)`.
 Each call has independent state. Results arrive in order before input EOF.
 A held result keeps its output credit until dropped. The worker may hold
 one additional result while waiting for credit. Use `TensorModel::upload`
 instead when all packets are fragments of one invocation.
 
-For `nxrt.publications` with `preview: true`, prepare a `StreamRunner<Preview>`
+For `nxrt.publications` with `preview: true`, prepare a `StreamRunner<PreviewModel>`
 using `Selection::prepare_preview`. Supply all fixed inputs at start.
 The revision queue and the full journal have independent bounds. Drop each
 lease after reading. A provisional finalize closes a stream but does not
@@ -120,7 +120,7 @@ feedback with matching logical names. The predictor advances once per
 non-skipped frame, including silent control tokens. A new run starts with
 fresh history and all three private execution states.
 
-Send `PcmPacket` values starting at sample zero to `StreamRunner<transducer::Request>`.
+Send `PcmPacket` values starting at sample zero to `StreamRunner<transducer::Transducer>`.
 Each complete window publishes one append-only text delta with compute
 duration and a flush flag. Empty deltas still count as steps. EOF adds only
 the declared silence and drops any remaining incomplete window. Cancellation
@@ -128,8 +128,12 @@ discards private state without flushing. Callers choose a maximum window and
 optional blank gap for line breaks and own any transcript retention.
 
 [V3 token generation](../../crates/nxrt-engine/src/application/generation.rs)
-uses `StreamRunner<TokenStream>` with `ApplicationModel` as its owner. Prepare
-the application inside the runner closure. Each request supplies an interface
+uses `StreamRunner<ApplicationModel>` for direct calls. Prepare the application
+inside the runner closure. For inspected models, select the owning program,
+prepare it with `selection.prepare_finite()` inside the closure and use
+`StreamRunner<FiniteModel>::start_tokens`. A finite `call` can use that same
+model before or after the stream. While a stream is active the runner rejects
+another call immediately. Closing the runner interrupts a blocked publication. Each request supplies an interface
 name, prompt IDs, selection limit, policy overrides, a per-call program budget
 and output limits. The finite and streaming APIs share one selector loop.
 A `TokenEvent` carries the selected ID, the number of input rows consumed
@@ -196,7 +200,7 @@ several delivery shapes only when the underlying driver supports them.
 ### What a runner guarantees
 
 ```text
-StreamRunner<R>  owns R::Model and serializes access
+StreamRunner<M>  owns M and serializes access
      start(request) → StreamRun<R>   input | output | control
                         turn 1  → commit
                         turn 2  → abort

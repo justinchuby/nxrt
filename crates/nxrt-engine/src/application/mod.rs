@@ -16,7 +16,7 @@ pub use discovery::{
 mod finite;
 pub(crate) mod generation;
 pub use finite::TensorEntry;
-pub use generation::{GeneratedTokens, TextGenerator, TokenEvent, TokenStream};
+pub use generation::{GeneratedTokens, GenerationView, TextGenerator, TokenEvent, TokenStream};
 mod forecast;
 mod grid;
 pub use forecast::{ForecastLimits, GridForecast};

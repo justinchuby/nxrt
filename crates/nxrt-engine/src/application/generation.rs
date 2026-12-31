@@ -19,6 +19,62 @@ struct Binding {
     history: Names<History>,
 }
 
+/// Driver preflight for a view of a named tensor program. Binding the graph
+/// and validating the tokenizer still require the selected package assets.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum GenerationView {
+    NeedsPreparation {
+        max_rows: usize,
+        vocab_size: usize,
+        input_rows: usize,
+        stop_ids: Vec<u32>,
+        sampling: serde_json::Value,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+pub(super) fn inspect(
+    doc: &Document,
+    config: &crate::EngineConfig,
+) -> Names<Names<GenerationView>> {
+    let mut programs = Names::<Names<GenerationView>>::new();
+    for (key, view) in &doc.interfaces {
+        if view.contract.as_deref() != Some(CONTRACT) {
+            continue;
+        }
+        let Some(entry) = &view.program else { continue };
+        let status = if config.disabled_workflow_drivers.contains(CONTRACT) {
+            GenerationView::Unavailable {
+                reason: format!("interfaces.{key}: enable {CONTRACT} to generate tokens"),
+            }
+        } else {
+            match Binding::new(view, &doc.programs) {
+                Ok(binding) => {
+                    let p = binding.ports;
+                    GenerationView::NeedsPreparation {
+                        max_rows: p.max_rows,
+                        vocab_size: p.vocab_size,
+                        input_rows: p.input_rows(),
+                        stop_ids: p.stop_ids,
+                        sampling: p.sampling,
+                    }
+                }
+                Err(e) => GenerationView::Unavailable {
+                    reason: format!("interfaces.{key}: {e:#}"),
+                },
+            }
+        };
+        programs
+            .entry(entry.clone())
+            .or_default()
+            .insert(key.clone(), status);
+    }
+    programs
+}
+
 pub(crate) fn support(view: &Interface, programs: &Names<Program>) -> Outcome<()> {
     Binding::new(view, programs)
         .map(|_| ())
@@ -485,5 +541,15 @@ impl StreamRequest for TokenStream {
                 Err(e) => StreamOutcome::Failed(e),
             });
         }))
+    }
+}
+
+impl super::StreamRunner<super::FiniteModel> {
+    /// Borrow the resident tensor program until the stream terminates.
+    pub fn start_tokens(&mut self, request: TokenStream) -> Result<StreamRun<TokenStream>> {
+        self.start_on(request, |model| match model {
+            super::FiniteModel::Tensors(model) => Ok(&mut model.0),
+            _ => bail!("prepare the v3 logits program to start token generation"),
+        })
     }
 }

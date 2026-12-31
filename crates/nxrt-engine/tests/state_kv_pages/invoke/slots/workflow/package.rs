@@ -2233,8 +2233,7 @@ fn sdk_tensor_model_checks_logical_ports_before_independent_calls() -> anyhow::R
         transport::{Delivery, Limits},
     };
     let inspected = InspectedModel::inspect(&root, Default::default())?;
-    let mut runner =
-        StreamRunner::<UploadRequest>::prepare(move || inspected.prepare_tensors(None), None)?;
+    let mut runner = StreamRunner::prepare(move || inspected.prepare_tensors(None), None)?;
     for (offset, budget) in [(2, 16usize), (3, 15), (3, 16)] {
         let mut run = runner.start(UploadRequest {
             fixed: vec![("increment".into(), TensorPacket::copy(&delta)?)],
@@ -2516,7 +2515,7 @@ fn sdk_publishes_ordered_events_and_revisions_after_commit() -> anyhow::Result<(
         }
     }
     let inspected = inspect()?;
-    let mut runner = StreamRunner::<Preview>::prepare(
+    let mut runner = StreamRunner::prepare(
         move || {
             inspected
                 .resolve(None, Some(("nxrt.publications", 1)))?
@@ -2893,8 +2892,7 @@ fn tensor_map_streams_before_eof_and_recovers_after_backpressure() -> anyhow::Re
     let root = tmp.path();
     save(root, &write_activation(root)?)?;
     let inspected = InspectedModel::inspect(root, Default::default())?;
-    let mut runner =
-        StreamRunner::<TensorMap>::prepare(move || inspected.prepare_tensors(None), None)?;
+    let mut runner = StreamRunner::prepare(move || inspected.prepare_tensors(None), None)?;
     let limits = Limits {
         items: 1usize.try_into()?,
         bytes: 16usize.try_into()?,
@@ -3061,7 +3059,7 @@ fn transducer_packet_parity() -> anyhow::Result<()> {
         );
         audio.extend(std::iter::repeat_n(0., 32000));
     }
-    let mut runner = StreamRunner::<Request>::prepare(
+    let mut runner = StreamRunner::prepare(
         move || InspectedModel::inspect(&root, Default::default())?.prepare_transducer(),
         None,
     )?;
@@ -3125,7 +3123,7 @@ fn greedy_text_restarts_after_early_close() -> anyhow::Result<()> {
         transport::{Delivery, Limits},
     };
     let root = std::path::PathBuf::from(std::env::var("NXRT_GREEDY_TEXT")?);
-    let mut runner = StreamRunner::<Completion>::prepare(
+    let mut runner = StreamRunner::prepare(
         move || InspectedModel::inspect(&root, Default::default())?.prepare_completion(),
         None,
     )?;
