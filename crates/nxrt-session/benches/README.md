@@ -255,3 +255,29 @@ batch kernel with identical chunks and preallocated storage. Do not
 subtract the marker from the dot to infer compute time. Workers may
 overlap computation with scheduling. This control excludes Session,
 packing, the bias/Relu epilogue, SPMD and the untransposed fallback.
+
+### CPU classifier application
+
+Use Python 3.11+ with NumPy, ONNX (opset 29) and scikit-learn. Only the
+packaged digits CSV is needed from scikit-learn. Run from the repo root.
+Use a separate process for governed memory so the sampler cannot perturb timing.
+
+```sh
+set -eu
+digits=$(python3 -c 'import sklearn,pathlib; print(pathlib.Path(sklearn.__file__).parent/"datasets/data/digits.csv.gz")')
+cargo build --locked --release -p nxrt-bench --no-default-features --features fusion-ablation --bin nxrt-bench
+loan=$(cargo build --locked -p nxrt-session --bench workspace_loan --features fusion-ablation --message-format=json |
+  python3 -c 'import sys,json; print(next(x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable") and x["target"]["name"]=="workspace_loan"))')
+export VECLIB_MAXIMUM_THREADS=1 RAYON_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+export ORT_DYLIB_PATH=/nonexistent/nxrt-no-ort
+set -- python3 scripts/check_cpu_classifier.py --digits "$digits" --bench "${CARGO_TARGET_DIR:-target}/release/nxrt-bench"
+tq run "$@" --workspace-loan "$loan"
+tq run "$@" --runs 501 --trials 12
+```
+
+Without optional flags this checks only accuracy, exact plan selection,
+independent ONNX parity and reload. Compare model hashes across commands
+on the same machine. Training can vary across BLAS implementations.
+Each JSON line covers a fixed batch. Retain individual trials alongside
+the summary. Startup always builds the default arm first, so the estimated
+break-even count only illustrates sensitivity to that order.

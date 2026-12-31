@@ -861,6 +861,15 @@ fn main() {
         })
         .unwrap_or(1);
     nxrt_ep_cpu::kernels::matmul_nbits::set_decode_thread_budget(Some(workers)).unwrap();
+    if let Some(dir) = std::env::args().find_map(|arg| {
+        arg.strip_prefix("--classifier=")
+            .map(std::path::PathBuf::from)
+    }) {
+        #[cfg(not(feature = "fusion-ablation"))]
+        panic!("--classifier={dir:?} requires --features fusion-ablation");
+        #[cfg(feature = "fusion-ablation")]
+        return projection::classifier(&dir);
+    }
     if projection {
         println!("projection requested_workers={workers}");
         return projection::run(samples, smoke);

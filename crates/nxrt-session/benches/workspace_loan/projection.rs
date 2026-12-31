@@ -134,3 +134,79 @@ pub(super) fn run(samples: usize, smoke: bool) {
         }
     }
 }
+
+/// Separate from the timing process. Measure only the provider's governed
+/// loans, including any idle workspace retained after output retirement.
+#[cfg(feature = "fusion-ablation")]
+pub(super) fn classifier(dir: &std::path::Path) {
+    use nxrt_optimizer::ablation::{Ablation, Fusion};
+
+    let bytes = std::fs::read(dir.join("images")).expect("read classifier images");
+    let pixels = nxrt_ir::read_vec_le::<f32>(&bytes).unwrap();
+    let input = Input::from_f32(&[pixels.len() / 64, 64], &pixels).unwrap();
+    let (graph, weights) =
+        nxrt_loader::load_model_with_weights(dir.join("digits.onnx"), &Default::default())
+            .expect("load classifier");
+    let mut reference = None;
+    for enabled in [true, false] {
+        let (provider, books, pool, _manager) = resources(u64::MAX, 1 << 20);
+        let policy = if enabled {
+            Ablation::default()
+        } else {
+            Ablation::default().without_exact([Fusion::OpMatMulBiasRelu])
+        };
+        let ep = Arc::new(Arc::into_inner(provider).unwrap().with_ablation(policy));
+        let mut session = InferenceSession::from_graph_with_provider(
+            graph.clone(),
+            weights.clone(),
+            dir,
+            ep,
+            None,
+        )
+        .unwrap();
+        let plan = session.graph();
+        let ops = plan
+            .topological_order()
+            .unwrap()
+            .into_iter()
+            .map(|id| plan.node(id).op_type.as_str())
+            .collect::<Vec<_>>();
+        if enabled {
+            assert_eq!(ops, ["FusedGemm", "FusedMatMulBias", "ArgMax"]);
+        } else {
+            assert_eq!(
+                ops,
+                ["FusedMatMulBias", "Relu", "FusedMatMulBias", "ArgMax"]
+            );
+        }
+        let used = || books.used(Tier::Host);
+        let built = used();
+        let mut run = || {
+            let out = session.run(&[("image", &input)]).unwrap();
+            let current = out
+                .iter()
+                .map(|v| v.as_bytes().to_vec())
+                .collect::<Vec<_>>();
+            assert_eq!(reference.get_or_insert_with(|| current.clone()), &current);
+        };
+        run();
+        let first = used();
+        for _ in 0..20 {
+            run();
+        }
+        let warm = used();
+        let idle = pool.trim_idle(u64::MAX).unwrap();
+        let after_trim = used();
+        assert_eq!(warm - after_trim, idle);
+        drop(session);
+        assert_eq!(
+            used(),
+            0,
+            "classifier retained provider grants after teardown"
+        );
+        println!(
+            "classifier enabled={enabled} built={built} first={first} warm={warm} idle_workspace={idle} after_trim={after_trim} grants={:?}",
+            books.counts()
+        );
+    }
+}

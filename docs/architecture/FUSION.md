@@ -4479,3 +4479,46 @@ They do not imply that generation uses the fixed test provider.
 The ANE Host test `failed_fence_refuses_candidate_and_returns_leases`
 also passed. Its injected failure checks lease retirement. Real Neural
 Engine delayed completion remains unverified.
+
+#### CPU classifier application evidence (#6928 P6)
+
+The [reproduction](../../crates/nxrt-session/benches/README.md#cpu-classifier-application)
+uses a trained FP32 64 → 256 → 10 handwritten digit classifier with scores
+and ArgMax. At 344ed293f with this harness on macOS arm64 Apple M5 Ultra,
+Rust 1.100.1, NumPy 2.6.0, ONNX 1.24.0 and scikit-learn 1.10.0, seed 6928
+split 1,477 training and 320 held-out images. The model got 309/320 right.
+Smaller batches use prefixes of the same held-out set. The full batch
+model SHA-256 was `5c5cd9f11d62e78ab93b891d143596faa4ac4b5e6ad8e26dcae01cf06e0619fd`.
+
+Exact ablation replaces FusedGemm with FusedMatMulBias then Relu. Both
+plans retain the second FusedMatMulBias and ArgMax. The active plan
+reloaded, both outputs matched across arms byte for byte and maximum
+absolute error against the ONNX reference was 1.20e-6 or less.
+There were no kernel cache misses, rebinds or evictions during measurement.
+
+Each pair is default / disabled. Two queued release sweeps each used 12
+processes per shape, 20 warmups then 501 alternating-order runs per arm.
+Warm values are medians of process medians for Session run and output drop.
+
+| Images | Warm µs sweep 1 | Warm µs sweep 2 | Startup ms sweep 2 | Planned activation peak bytes |
+|---:|---:|---:|---:|---:|
+| 1 | 4.896 / 5.625 | 4.167 / 4.813 | 5.88 / 2.54 | 1064 / 2048 |
+| 16 | 8.333 / 7.458 | 8.250 / 7.458 | 5.72 / 2.46 | 17024 / 32768 |
+| 320 | 73.417 / 332.146 | 73.188 / 346.333 | 6.95 / 3.47 | 340480 / 655360 |
+
+Startup sums provider creation, session construction and first run,
+excluding parsing and input setup. Default runs first and pays shared
+initialization. Charging the entire observed difference would require
+13–18 additional calls at 320 and about 5,200–5,350 at one image.
+Do not use this order-biased estimate for a short-lived dispatch cutoff.
+Resident 320-image calls favor fusion. At 16 both sweeps favor the split
+plan despite its larger activation peak. Keep this as a regression case
+for shape-dependent selection. No runtime policy changes follow here.
+
+A separate debug ledger run with a 1 MiB derived-weight budget saw zero
+Host grants at construction. Both arms retained 75,776 bytes of derived
+weights at one image after the first call and after 20 more calls, zero
+at 16 and 320. Idle workspace trim reclaimed zero throughout. Every
+session returned the ledger to zero on drop. These are provider grants,
+excluding process RSS, model storage and transient allocations. The
+application uses dense inputs and does not cover aliasing or competing EPs.
