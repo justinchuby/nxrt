@@ -14,21 +14,22 @@ publication and accepted cancellation to owner resolution. Item and byte
 peaks include outstanding leases. Blocked attempts count retries.
 They do not measure capture overruns or total process memory.
 
-[Session](../../crates/nxrt-engine/src/application/session.rs) prepares a
-model once on an owner thread. Each `StreamRequest` validates its options
-on that thread before handing a `Run` to the caller. Use separate tasks for
-`run.input` and `run.output`. A second start requires the previous owner
-outcome. Closing a session requests cancellation and joins the worker.
+[StreamRunner](../../crates/nxrt-engine/src/application/runner.rs) prepares
+one model on a dedicated thread. Each `start` validates a `StreamRequest`
+on that thread before returning a `StreamRun`. Use separate tasks for
+`run.input` and `run.output`. A second start requires a terminal outcome
+for the preceding run. Closing the runner requests cancellation, joins the
+worker and releases the model. Closing it again is safe.
 
 [TensorMap](../../crates/nxrt-engine/src/application/tensor_map.rs) maps
 one complete input tensor to one selected output per packet. Prepare with
-`Session::<TensorMap>::prepare(move || inspected.prepare_tensors(None), None)`.
+`StreamRunner::<TensorMap>::prepare(move || inspected.prepare_tensors(None), None)`.
 Each call has independent state. Results arrive in order before input EOF.
 A held result keeps its output credit until dropped. The worker may hold
 one additional result while waiting for credit. Use `TensorModel::upload`
 instead when all packets are fragments of one invocation.
 
-For `nxrt.publications` with `preview: true`, prepare a `Session<Preview>`
+For `nxrt.publications` with `preview: true`, prepare a `StreamRunner<Preview>`
 using `Selection::prepare_preview`. Supply all fixed inputs at start.
 The revision queue and the full journal have independent bounds. Drop each
 lease after reading. A provisional finalize closes a stream but does not
@@ -117,7 +118,7 @@ feedback with matching logical names. The predictor advances once per
 non-skipped frame, including silent control tokens. A new run starts with
 fresh history and all three private execution states.
 
-Send `PcmPacket` values starting at sample zero to `Session<transducer::Request>`.
+Send `PcmPacket` values starting at sample zero to `StreamRunner<transducer::Request>`.
 Each complete window publishes one append-only text delta with compute
 duration and a flush flag. Empty deltas still count as steps. EOF adds only
 the declared silence and drops any remaining incomplete window. Cancellation
@@ -139,7 +140,7 @@ Run the standalone clients with [check-ios.sh](../../mobile/apple/check-ios.sh)
 and [check-maven.sh](../../mobile/android/check-maven.sh) against staged workflow
 artifacts. The tensor case sends three 16-byte packets with one item of credit
 in each direction. The first reader exits after one result. Its metrics must
-record cancellation. A second run on the same session drains all three results.
+record cancellation. A second run on the same prepared model drains all three results.
 Both runs check first publication and both queue peaks. The upload case rejects
 an overlapping offset and retries with contiguous fragments. The transaction
 case uses the terminal outcome to reconcile a provisional preview.
@@ -171,10 +172,10 @@ Cardinality is per port. A fixed language, a stream of PCM and a final summary c
                             ▼
               Rust driver / input framing
                   │         │       │
-                 turn 1   turn 2   ...    ← one exclusive session writer
+                 turn 1   turn 2   ...    ← one writer per history session
                   └─────────┼───────┘
                             ▼
-             workflow interpreter + state groups
+             engine workflow interpreter + state groups
                             │
                  existing publications
                             ▼

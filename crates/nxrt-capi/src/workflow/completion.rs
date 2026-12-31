@@ -5,7 +5,7 @@ use super::{
 };
 use nxrt_engine::{
     application::{
-        Session, StreamOutcome, StreamRequest,
+        StreamOutcome, StreamRequest, StreamRunner,
         completion::{Completion, Snapshot},
         transport::{Delivery, Lease, Limits},
     },
@@ -32,7 +32,7 @@ pub unsafe extern "C" fn nxrt_prepare_completion(model: *mut NxrtModel) -> *mut 
             std::mem::replace(&mut m.state, ModelState::Failed)
         {
             m.state = ModelState::Completion(Box::new(
-                Session::prepare(move || inspection.prepare_completion(), m.host.clone())
+                StreamRunner::prepare(move || inspection.prepare_completion(), m.host.clone())
                     .map_err(failed)?,
             ));
         }
@@ -60,7 +60,7 @@ pub unsafe extern "C" fn nxrt_start_completion(
             let m = model
                 .as_mut()
                 .ok_or_else(|| invalid("provide a prepared completion model"))?;
-            let ModelState::Completion(owner) = &mut m.state else {
+            let ModelState::Completion(runner) = &mut m.state else {
                 return Err(invalid("call nxrt_prepare_completion before starting"));
             };
             if prompt.is_null() || length == 0 || length > isize::MAX as usize {
@@ -72,7 +72,7 @@ pub unsafe extern "C" fn nxrt_start_completion(
                 NonZeroUsize::new(n)
                     .ok_or_else(|| invalid(format!("completion {field} must be positive")))
             };
-            let run = owner
+            let run = runner
                 .start(Completion {
                     prompt: prompt.to_owned(),
                     max_prompt_tokens: positive(max_prompt, "max_prompt")?,

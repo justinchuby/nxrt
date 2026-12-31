@@ -1,6 +1,6 @@
 //! Streaming input with exactly one end-of-input output bundle.
 use super::{
-    Run, StreamOutcome, StreamRequest, TensorModel, TensorPacket, TensorUpload,
+    StreamOutcome, StreamRequest, StreamRun, TensorModel, TensorPacket, TensorUpload,
     transport::{self, Input, Limits, Payload, Rejected, Worker},
 };
 use anyhow::Result;
@@ -46,7 +46,10 @@ impl StreamRequest for UploadRequest {
     type Outcome = StreamOutcome;
     type Model = TensorModel;
 
-    fn open<'a>(&'a self, model: &'a mut TensorModel) -> Result<(Run<Self>, impl FnOnce() + 'a)> {
+    fn open<'a>(
+        &'a self,
+        model: &'a mut TensorModel,
+    ) -> Result<(StreamRun<Self>, impl FnOnce() + 'a)> {
         let fixed = self
             .fixed
             .iter()
@@ -64,7 +67,7 @@ impl StreamRequest for UploadRequest {
                 "upload worker stopped, reopen the model and resend the full tensor"
             )),
         );
-        Ok(Run::bind(ports, move |mut owner| {
+        Ok(StreamRun::bind(ports, move |mut owner| {
             let outcome = drive(upload, &mut owner).unwrap_or_else(StreamOutcome::Failed);
             owner.complete(outcome);
         }))

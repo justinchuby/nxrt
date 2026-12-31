@@ -1,14 +1,13 @@
-//! Speech-specific setup for the common application session.
+//! Speech-specific setup for the shared stream runner.
 use super::{CaptionWindow, PcmPacket, SpeechModel, SpeechOptions, SpeechOutcome};
 use crate::application::{
-    Run, Session, StreamRequest,
+    StreamRequest, StreamRun,
     transport::{Control, Limits},
 };
 use anyhow::Result;
 use std::num::NonZeroUsize;
 
 pub type SpeechControl = Control<PcmPacket, CaptionWindow, SpeechOutcome>;
-pub type SpeechOwner = Session<SpeechRequest>;
 
 pub struct SpeechRequest {
     pub origin: u64,
@@ -28,7 +27,10 @@ impl StreamRequest for SpeechRequest {
     type Outcome = SpeechOutcome;
     type Model = SpeechModel;
 
-    fn open<'a>(&'a self, model: &'a mut SpeechModel) -> Result<(Run<Self>, impl FnOnce() + 'a)> {
+    fn open<'a>(
+        &'a self,
+        model: &'a mut SpeechModel,
+    ) -> Result<(StreamRun<Self>, impl FnOnce() + 'a)> {
         let options = SpeechOptions {
             language: self.language.as_deref(),
             mode: self.mode.as_deref(),
@@ -38,6 +40,8 @@ impl StreamRequest for SpeechRequest {
         };
         let stream = model.stream(self.origin, self.sample_rate, options)?;
         let endpoints = stream.endpoints(self.input, self.output);
-        Ok(Run::bind(endpoints, move |worker| stream.drive(worker)))
+        Ok(StreamRun::bind(endpoints, move |worker| {
+            stream.drive(worker)
+        }))
     }
 }

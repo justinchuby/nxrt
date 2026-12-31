@@ -5,8 +5,8 @@ use super::{
 };
 use nxrt_engine::{
     application::{
-        Run, Session, StreamOutcome, StreamRequest, TensorChunk, TensorMap, TensorPacket,
-        UploadRequest,
+        StreamOutcome, StreamRequest, StreamRun, StreamRunner, TensorChunk, TensorMap,
+        TensorPacket, UploadRequest,
         transport::{self, Control, Delivery, Epoch, Limits, Rejected, RunMetrics},
     },
     transcription::paired::{SpeechOutcome, SpeechRequest, SpeechStatus},
@@ -27,7 +27,7 @@ impl<R: StreamRequest> Ports<R>
 where
     R::Outcome: Summary,
 {
-    pub(super) fn new(run: Run<R>, input_limit: usize) -> Self {
+    pub(super) fn new(run: StreamRun<R>, input_limit: usize) -> Self {
         Self {
             sender: Mutex::new(run.input),
             reader: Mutex::new(run.output),
@@ -356,11 +356,12 @@ pub unsafe extern "C" fn nxrt_prepare_tensor_stream(
             let prepare = move || inspected.prepare_tensors(entry.as_deref());
             m.state = if mode == 1 {
                 ModelState::TensorStream(Box::new(
-                    Session::<TensorMap>::prepare(prepare, m.host.clone()).map_err(failed)?,
+                    StreamRunner::<TensorMap>::prepare(prepare, m.host.clone()).map_err(failed)?,
                 ))
             } else {
                 ModelState::Upload(Box::new(
-                    Session::<UploadRequest>::prepare(prepare, m.host.clone()).map_err(failed)?,
+                    StreamRunner::<UploadRequest>::prepare(prepare, m.host.clone())
+                        .map_err(failed)?,
                 ))
             };
         }
@@ -394,7 +395,7 @@ pub unsafe extern "C" fn nxrt_start_tensor_stream(
             let m = model
                 .as_mut()
                 .ok_or_else(|| invalid("supply a prepared tensor stream model"))?;
-            let ModelState::TensorStream(owner) = &mut m.state else {
+            let ModelState::TensorStream(runner) = &mut m.state else {
                 return Err(invalid("call nxrt_prepare_tensor_stream before starting"));
             };
             let l = limits
@@ -404,7 +405,7 @@ pub unsafe extern "C" fn nxrt_start_tensor_stream(
                 std::num::NonZeroUsize::new(n)
                     .ok_or_else(|| invalid(format!("stream {field} must be positive")))
             };
-            let run = owner
+            let run = runner
                 .start(TensorMap {
                     input: text(input)?.to_owned(),
                     output: text(output)?.to_owned(),
@@ -536,7 +537,7 @@ pub unsafe extern "C" fn nxrt_start_upload(
     unsafe {
         create(out, || {
             let Some(NxrtModel {
-                state: ModelState::Upload(owner),
+                state: ModelState::Upload(runner),
                 ..
             }) = model.as_mut()
             else {
@@ -577,7 +578,7 @@ pub unsafe extern "C" fn nxrt_start_upload(
                 .iter()
                 .map(|&p| text(p).map(str::to_owned))
                 .collect::<Result<Vec<_>, Error>>()?;
-            let run = owner
+            let run = runner
                 .start(UploadRequest {
                     input: text(input)?.to_owned(),
                     fixed,

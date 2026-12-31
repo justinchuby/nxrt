@@ -1,7 +1,7 @@
 //! Live previews use a separate terminal outcome. The outcome is never queued
 //! behind a held payload and is independent of the cancellation request.
 use super::{
-    PreviewModel, Run, StreamRequest, TensorPacket,
+    PreviewModel, StreamRequest, StreamRun, TensorPacket,
     transport::{self, Limits, Payload, Rejected, Worker},
 };
 use crate::pipeline::{
@@ -52,7 +52,10 @@ impl StreamRequest for Preview {
     type Outcome = PreviewOutcome;
     type Model = PreviewModel;
 
-    fn open<'a>(&'a self, model: &'a mut PreviewModel) -> Result<(Run<Self>, impl FnOnce() + 'a)> {
+    fn open<'a>(
+        &'a self,
+        model: &'a mut PreviewModel,
+    ) -> Result<(StreamRun<Self>, impl FnOnce() + 'a)> {
         let tensors = self
             .inputs
             .iter()
@@ -70,7 +73,7 @@ impl StreamRequest for Preview {
             },
         );
         ports.sender.finish();
-        Ok(Run::bind(ports, move |mut owner| {
+        Ok(StreamRun::bind(ports, move |mut owner| {
             let mut sink = Sink {
                 owner: &mut owner,
                 resolution: None,

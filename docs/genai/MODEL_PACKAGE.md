@@ -353,7 +353,7 @@ then lists `seed` as **optional** because the package supplies its value
 when omitted. Pass a tensor with the declared dtype and shape under the
 workflow input key. See the [Python example](../../crates/nxrt-python/README.md#replace-a-packaged-tensor-for-one-call).
 
-An `ApplicationSession::run` replacement lasts one call. In Rust,
+An `ApplicationModel::run` replacement lasts one call. In Rust,
 `WorkflowExecutionPlan::set_input` replaces the input on that prepared
 plan until the next update or plan drop. A rejected update leaves the
 previous value usable. The [prepared plan test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)

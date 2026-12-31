@@ -21,13 +21,40 @@ Swift / Kotlin   typed conveniences ──────── dynamic inputs and 
                                       │
 C ABI                 descriptors · handles · values · cancellation
                                       │
-Rust            inspect → resolve contract → prepare → run / stream
-                   ↑              ↑                       │
-          validated metadata   installed drivers    existing engine
-          or explicit bindings   + capabilities     workflow / sessions
-                                                          │
-                                               state groups · EPs
+Rust         InspectedModel → Selection → prepared model
+                 ↑               ↑
+          validated metadata   registered drivers and capabilities
+          or explicit bindings
 ```
+
+### Who runs the workflow?
+
+The application path below shows ownership after preparation. A workflow
+describes how components fit together. The engine executes that plan.
+
+```text
+ApplicationModel                       logical inputs and transforms
+└── Engine                             model execution and state
+    └── WorkflowRuntime                component order, loops and publication
+        └── component calls            graph sessions → execution providers
+```
+
+[ApplicationModel](../../crates/nxrt-engine/src/application/mod.rs) binds the
+package interface to an [Engine](../../crates/nxrt-engine/src/engine/model.rs).
+One `run(inputs)` can call several graphs or revisit one graph many times.
+The [managed path](../../crates/nxrt-engine/src/managed/workflow.rs) also uses
+the workflow interpreter directly. `ManagedWorkflow` holds the plan and graph
+sessions, and `ManagedWorkflowState` holds the runtime for one sequence.
+
+Streaming adds a lifetime around a prepared model. For example, a
+`StreamRunner<TensorMap>` keeps one `TensorModel` on its worker thread.
+Each `start(request)` returns a new `StreamRun<TensorMap>` with input,
+output and cancellation handles. Each complete packet triggers a model call.
+The runner can serve another request once the previous outcome is available.
+
+A **graph session** executes a component. A **history session** identifies
+committed state across turns in the engine. A stream can span many turns.
+Reusing a runner alone makes no promise of shared history.
 
 Keep bare graph Session and InvocationSession usable without inference metadata or a GenAI dependency. Keep ModelSource optional. Opening an installed package works offline. A programmatic caller can build the same validated contract from explicit bindings. Both paths enter the same resolver. A package can serve a CLI, a server and a phone without importing any UI assumptions.
 
@@ -112,13 +139,13 @@ See [Streaming workflows](STREAMING_WORKFLOW.md) for the duplex API, framing, de
 Prepared model (shareable immutable assets and plan)
     ├── independent run A → private state
     ├── independent run B → private state
-    └── explicit session → committed state v0
+    └── explicit history session → committed state v0
              turn 1 → previews → commit → v1
              turn 2 → previews → cancel → v1
              turn 3 → commit             → v2
 ```
 
-- A prepared object can share immutable resources. It does not promise parallel execution on a single backend. Serialize mutable access on its owner worker. A second writer on one session gets Busy. Reset requires idle. A run retains everything it uses through completion. Close rejects new work, cancels active work and drains before release. Repeated close is safe.
+- A prepared object can share immutable resources. It does not promise parallel execution on a single backend. Serialize mutable access on its owner worker. A second writer on one history session gets Busy. Reset requires idle. A run retains everything it uses through completion. Close rejects new work, cancels active work and drains before release. Repeated close is safe.
 - The engine owns publication of state groups. Drivers own semantic interpretation. EPs own physical representation. Fork, checkpoint and recovery are optional capabilities of the live state. A cancelled uncommitted turn preserves the last committed state where guaranteed. If exact recovery is unavailable, reject requests requiring it up front or surface a failed session requiring explicit reset. Never silently replay external effects.
 - Preserve existing Materialized, Events and Revisions output families, emit modes and CommitOnly or ProvisionalRevisions rules. A stream transports those semantics. A final-looking preview cannot override a transaction boundary. Commit-only outputs stay invisible before commit. A driver may revise a UI hypothesis computed from separately committed windows, explicitly identifying that distinct scope.
 - Give each run ordered sequence numbers. Identify turn, output and logical item. Revision updates carry a revision ID and target. Reuse existing envelopes. A commit confirms the published cut. Abort invalidates outstanding previews for that turn. Exactly one terminal result follows all deliverable events. Cancellation racing a successful commit reports the committed cut. Never retract earlier committed turns.

@@ -7,8 +7,12 @@ pub mod stream;
 pub mod utterances;
 use super::state::{create, inputs, invalid, text};
 use super::{OrtErrorCode, OrtSessionOptions, OrtStatus, OrtValue, admission, guard};
-use nxrt_engine::application::{FiniteModel, InspectedModel};
+use nxrt_engine::application::{
+    FiniteModel, InspectedModel, Preview, PublicationModel, StreamRunner, TensorMap, UploadRequest,
+    completion::Completion,
+};
 use nxrt_engine::managed::HostWorkflow;
+use nxrt_engine::transcription::{paired::SpeechRequest, transducer::Request as TransducerRequest};
 use std::{ffi::c_char, num::NonZeroUsize, path::Path, ptr};
 
 pub struct NxrtWorkflow {
@@ -230,17 +234,13 @@ pub struct NxrtModel {
 enum ModelState {
     Inspected(Box<InspectedModel>),
     Prepared(Box<FiniteModel>),
-    Publications(Box<nxrt_engine::application::PublicationModel>),
-    Preview(Box<nxrt_engine::application::Session<nxrt_engine::application::Preview>>),
-    Upload(Box<nxrt_engine::application::Session<nxrt_engine::application::UploadRequest>>),
-    TensorStream(Box<nxrt_engine::application::Session<nxrt_engine::application::TensorMap>>),
-    Completion(
-        Box<nxrt_engine::application::Session<nxrt_engine::application::completion::Completion>>,
-    ),
-    Transducer(
-        Box<nxrt_engine::application::Session<nxrt_engine::transcription::transducer::Request>>,
-    ),
-    Speech(Box<nxrt_engine::transcription::paired::SpeechOwner>),
+    Publications(Box<PublicationModel>),
+    Preview(Box<StreamRunner<Preview>>),
+    Upload(Box<StreamRunner<UploadRequest>>),
+    TensorStream(Box<StreamRunner<TensorMap>>),
+    Completion(Box<StreamRunner<Completion>>),
+    Transducer(Box<StreamRunner<TransducerRequest>>),
+    Speech(Box<StreamRunner<SpeechRequest>>),
     Failed,
 }
 impl NamedRun for NxrtModel {
