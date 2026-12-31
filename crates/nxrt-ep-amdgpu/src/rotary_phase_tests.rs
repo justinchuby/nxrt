@@ -1,11 +1,16 @@
+#[cfg(target_os = "linux")]
+use nxrt_ir::compute_contiguous_strides;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
 use nxrt_ep_api::{
     DeviceBuffer, DevicePtr, DevicePtrMut, ExecutionProvider, GraphKernelRequest, GraphKernelScope,
 };
-use nxrt_ir::{NodeId, TensorData, ValueId, WeightRef, compute_contiguous_strides, static_shape};
+use nxrt_ir::{NodeId, TensorData, ValueId, WeightRef, static_shape};
 
 use super::*;
+#[cfg(target_os = "linux")]
 use crate::AmdGpuExecutionProvider;
 
 struct Fixture {
@@ -164,6 +169,7 @@ fn rotary_phase_matches_only_closed_regions_with_bound_final_axis() {
     assert!(Fuse.closed_replacements(&graph).unwrap().is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn retained_phase_requires_owned_frequency_and_ordered_private_consumers() {
     let Fixture {
@@ -256,54 +262,42 @@ fn rotary_phase_rejects_unaddressable_shapes_without_rejecting_empty_sequence() 
 }
 
 #[test]
-fn rotary_phase_requires_graph_owned_proof_for_its_exact_slots() {
+fn rotary_phase_reloads_ordered_outputs_without_the_source_graph() {
     let Fixture { mut graph, .. } = fixture(-1, false);
+    #[cfg(feature = "fusion-ablation")]
+    crate::closed::check_ablation(&graph, crate::fusion::Rules::AmdgpuFuseRotaryPhase, || {
+        Box::new(Fuse)
+    });
     bind_plugin_replacement(&mut graph, &Fuse);
-    let proven = graph.nodes().values().next().unwrap();
-    check_node(&graph, proven, VERSION).unwrap();
-    let no_proof = |graph: &Graph, node: &Node| {
-        assert!(
-            check_node(graph, node, VERSION)
-                .unwrap_err()
-                .to_string()
-                .contains("missing graph-owned proof")
-        );
-    };
-    let mut authored = Node::new(
-        proven.id(),
-        OP,
-        proven.inputs().to_vec(),
-        proven.output_values().collect(),
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+    drop(graph);
+    let mut graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+    let id = graph.value(graph.outputs()[0]).producer().unwrap();
+    let node = graph.node(id);
+    assert!(!node.has_runtime_artifact());
+    assert_eq!(
+        node.outputs(),
+        [Some(graph.outputs()[1]), Some(graph.outputs()[0])]
     );
-    authored.set_domain(DOMAIN);
-    authored.version = Some(VERSION as i64);
-    no_proof(&graph, &authored);
-
-    let Fixture {
-        graph: mut other, ..
-    } = fixture(-1, false);
-    bind_plugin_replacement(&mut other, &Fuse);
-    let other_id = other.nodes().keys().next().unwrap();
-    other.replace_node(other_id, proven.clone());
-    no_proof(&other, other.node(other_id));
-
-    let id = proven.id();
-    let [Some(a), Some(b)] = proven.outputs() else {
-        panic!("rotary phase proof must bind two outputs");
-    };
-    let [a, b] = [*a, *b];
-    graph.set_node_outputs(id, vec![Some(b), Some(a)]);
-    no_proof(&graph, graph.node(id));
+    check_node(&graph, node, VERSION).unwrap();
+    assert!(check_node(&graph, &node.clone(), VERSION).is_err());
+    assert!(check_node(&graph, node, 2).is_err());
+    let position = node.inputs()[0];
+    graph.replace_input(id, 1, position);
+    assert!(check_node(&graph, graph.node(id), VERSION).is_err());
 }
 
+#[cfg(target_os = "linux")]
 struct Buffer<'a>(&'a AmdGpuExecutionProvider, Option<DeviceBuffer>);
 
+#[cfg(target_os = "linux")]
 impl Drop for Buffer<'_> {
     fn drop(&mut self) {
         self.0.deallocate(self.1.take().unwrap()).unwrap();
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a visible Linux ROCm GPU and HIPRTC under /opt/rocm"]
 fn rotary_phase_executes_both_resident_outputs_against_onnx_reference() {

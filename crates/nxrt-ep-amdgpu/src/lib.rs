@@ -77,7 +77,10 @@ mod residual_rms;
 mod rms_norm;
 #[cfg(target_os = "linux")]
 mod rotary_embedding;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod rotary_phase;
 #[cfg(target_os = "linux")]
 mod semantic_state;

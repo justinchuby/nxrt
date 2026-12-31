@@ -231,8 +231,9 @@ impl OptimizationPass for MaskedFuse {
 
     fn closed_replacements(&self, graph: &Graph) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
         let session = MatchSession::new(graph)?;
-        let mut proposals = replacements(graph, &session, Some(MaskBinding::Raw))?;
-        proposals.extend(shared_replacements(graph, &session)?);
+        let mut planner = crate::closed::Planner::new(graph);
+        let mut proposals = select(graph, &session, Some(MaskBinding::Raw), &mut planner)?;
+        proposals.extend(shared_replacements(graph, &session, &mut planner)?);
         Ok(proposals)
     }
 }
@@ -248,8 +249,28 @@ impl OptimizationPass for Fuse {
     }
 
     fn closed_replacements(&self, graph: &Graph) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
-        replacements(graph, &MatchSession::new(graph)?, None)
+        select(
+            graph,
+            &MatchSession::new(graph)?,
+            None,
+            &mut crate::closed::Planner::new(graph),
+        )
     }
+}
+
+fn select(
+    graph: &Graph,
+    session: &MatchSession<'_>,
+    binding: Option<MaskBinding>,
+    planner: &mut crate::closed::Planner<'_>,
+) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
+    let mut selected = Vec::new();
+    for region in replacements(graph, session, binding)? {
+        if planner.reserve([&region])? {
+            selected.push(region);
+        }
+    }
+    Ok(selected)
 }
 
 fn replacements(
@@ -257,7 +278,6 @@ fn replacements(
     session: &MatchSession<'_>,
     binding: Option<MaskBinding>,
 ) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
-    let mut claimed = HashSet::new();
     let mut replacements = Vec::new();
     let options = MatchOptions {
         boundary: BoundaryPolicy::OrtBoundary,
@@ -272,7 +292,7 @@ fn replacements(
     for matched in session.find_matches(pattern, options)? {
         if matched.nodes().iter().any(|id| {
             let node = graph.node(*id);
-            claimed.contains(id) || node.has_runtime_artifact() || !node.overload.is_empty()
+            node.has_runtime_artifact() || !node.overload.is_empty()
         }) {
             continue;
         }
@@ -372,7 +392,6 @@ fn replacements(
             spec,
             binding,
         }));
-        claimed.extend(matched.nodes().iter().copied());
         replacements.push(ClosedReplacement {
             source_nodes: matched.nodes().to_vec(),
             replacement,
@@ -384,6 +403,7 @@ fn replacements(
 fn shared_replacements(
     graph: &Graph,
     session: &MatchSession<'_>,
+    planner: &mut crate::closed::Planner<'_>,
 ) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
     let mut fanouts = BTreeMap::<ValueId, Vec<ClosedReplacement>>::new();
     for proposal in replacements(graph, session, Some(MaskBinding::Converted))? {
@@ -461,11 +481,16 @@ fn shared_replacements(
             mask,
             readers: expected,
         }));
-        result.push(ClosedReplacement {
+        let conversion = ClosedReplacement {
             source_nodes: members.to_vec(),
             replacement: node,
-        });
-        result.extend(consumers);
+        };
+        // The shared conversion changes the mask storage contract for
+        // every reader. Never leave a partially converted fanout.
+        if planner.reserve(std::iter::once(&conversion).chain(&consumers))? {
+            result.push(conversion);
+            result.extend(consumers);
+        }
     }
     Ok(result)
 }
@@ -824,6 +849,12 @@ mod tests {
     #[test]
     fn cache_attention_fold_preserves_existing_output_ids_and_proves_ordered_operands() {
         let (graph, _, _, _) = region();
+        #[cfg(feature = "fusion-ablation")]
+        crate::closed::check_ablation(
+            &graph,
+            crate::fusion::Rules::AmdgpuFuseF16CacheAttention,
+            || Box::new(Fuse),
+        );
         let replacements = Fuse.closed_replacements(&graph).unwrap();
         let [one] = replacements.as_slice() else {
             panic!("expected exactly one cache fold");
@@ -955,6 +986,12 @@ mod tests {
     #[test]
     fn masked_flash_owns_the_closed_mask_program_and_exact_state_ports() {
         let (mut graph, raw, _, _, mask, kh) = masked_region(false);
+        #[cfg(feature = "fusion-ablation")]
+        crate::closed::check_ablation(
+            &graph,
+            crate::fusion::Rules::AmdgpuFuseGraphMaskedF16CacheAttention,
+            || Box::new(MaskedFuse),
+        );
         assert!(Fuse.closed_replacements(&graph).unwrap().is_empty());
         let mut rewrites = MaskedFuse.closed_replacements(&graph).unwrap();
         assert_eq!(rewrites.len(), 1);

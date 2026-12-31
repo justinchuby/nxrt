@@ -119,7 +119,7 @@ impl OptimizationPass for Fuse {
             return Ok(Vec::new());
         }
         let session = MatchSession::new(graph)?;
-        let mut claimed = HashSet::<NodeId>::new();
+        let mut planner = crate::closed::Planner::new(graph);
         let mut replacements = Vec::new();
         for (order, pattern) in CUTS.iter() {
             for matched in session.find_matches(
@@ -130,17 +130,10 @@ impl OptimizationPass for Fuse {
                     ..Default::default()
                 },
             )? {
-                if matched.nodes().iter().any(|id| claimed.contains(id)) {
-                    continue;
-                }
-                if let Some(pair) = prove(graph, &matched, &session, *order) {
-                    let source = pair
-                        .iter()
-                        .flat_map(|replacement| &replacement.source_nodes);
-                    if !source.clone().any(|id| claimed.contains(id)) {
-                        claimed.extend(source.copied());
-                        replacements.extend(pair);
-                    }
+                if let Some(pair) = prove(graph, &matched, &session, *order)
+                    && planner.reserve(&pair)?
+                {
+                    replacements.extend(pair);
                 }
             }
         }
@@ -1145,8 +1138,11 @@ pub(crate) mod paired_q8 {
                     ..Default::default()
                 },
             )?;
+            let mut planner = crate::closed::Planner::new(g);
             for matched in candidates {
-                if let Some(replacement) = nominate(g, &session, &matched, corridor.as_ref()) {
+                if let Some(replacement) = nominate(g, &session, &matched, corridor.as_ref())
+                    && planner.reserve([&replacement.region])?
+                {
                     return Ok(vec![replacement]);
                 }
             }
