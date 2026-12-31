@@ -8,6 +8,22 @@ import NXRTModelSource
 import XCTest
 
 final class DownloadTests: XCTestCase {
+  #if targetEnvironment(simulator)
+  @MainActor
+  func testPackageSpeech() async throws {
+    let path = URL.cachesDirectory.appendingPathComponent("speech.nxrtpackage")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: path.path), "Stage the speech fixture in the simulator app cache.")
+    let limit = 1024 * 1024 * 1024
+    let host = try HostAdmission(limit: 1)
+    let inspected = try await Model.inspect(path, maxLoadBytes: limit, admission: host)
+    let capability = inspected.speech
+    await inspected.close()
+    XCTAssertEqual(capability?.sampleRate, 16000)
+    let text = try await PackageSpeech.transcribe(path, audio: Speech.resource("brother.wav"), admission: host, limit: limit)
+    XCTAssertTrue(text.localizedCaseInsensitiveContains("brother"), text)
+  }
+  #endif
+
   @MainActor
   func testBundledWorkflow() async throws {
     let photo = try await Photo.load(nil)

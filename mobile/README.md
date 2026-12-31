@@ -59,7 +59,7 @@ or after failed preparation. Keep Kotlin calls on the owning worker thread.
 ## Stream paired speech
 
 The GenAI distribution exposes `pkg.nxrt.speech.encoder_decoder` version 1.
-Inspect the speech descriptor for its sample rate, window and overlap sizes,
+Inspect `model.speech` for its sample rate, window and overlap sizes,
 languages and modes. Use a new inspection for a different prepared interface.
 Feed contiguous normalized mono float samples at that rate. Set the window
 limit to at least the advertised window size. Split packets to fit the input
@@ -89,12 +89,23 @@ covers all context, including overlap. Display windows independently.
 Only coverage intervals partition the stream. Timing uses absolute, half-open
 sample ranges starting from the configured origin.
 
+In Playground, install an imported paired speech package under **Models**
+and choose **Inspect model**. **Transcribe bundled WAV** runs the local
+sample. **Choose WAV** accepts mono PCM16 at 16 kHz for 0.1–10 seconds.
+The app caps model context at one minute. Choose an adequate model limit
+before installing. The separate catalog Q4 download still uses individual
+graphs with explicit decoder feedback.
+
 For opt-in simulator tests, stage the paired Nano test package as
 `speech.nxrtpackage` beside `en.pcm`, `zh.pcm` and `ja.pcm` from the importer
 speech run fixtures (16 kHz mono signed 16-bit samples divided by 32768,
 stored as little-endian float32). Set `NXRT_SPEECH_FIXTURES` to this directory
 for Swift's `speechWindows`. For Android use the instrumentation target's
 `cache/speech` directory and pass `-e speech true -e class ai.nxrt.SpeechTest`.
+For the Playground tests, stage the
+package directly in the app cache as `speech.nxrtpackage` and run
+`DownloadTests/testPackageSpeech` or `PlaygroundTest#packageSpeech` with
+`-e speech true` on Android. Both use the bundled WAV.
 The Android test passed with an 8 GiB emulator. The default host admission
 limit on a 3 GiB emulator rejected the encoder activation allocation.
 

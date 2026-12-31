@@ -10,6 +10,26 @@ public final class Model: Sendable {
     public let version: UInt32
     public let availability: Availability
 
+    fileprivate let speech: SpeechCapability?
+
+    private enum Key: String, CodingKey { case entry, contract, version, availability }
+    private enum Field: String, CodingKey { case io }
+
+    public init(from decoder: Decoder) throws {
+      let data = try decoder.container(keyedBy: Key.self)
+      entry = try data.decodeIfPresent(String.self, forKey: .entry)
+      contract = try data.decode(String.self, forKey: .contract)
+      version = try data.decode(UInt32.self, forKey: .version)
+      availability = try data.decode(Availability.self, forKey: .availability)
+      if contract == "pkg.nxrt.speech.encoder_decoder", version == 1,
+         availability.status == "needs_preparation" {
+        speech = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(SpeechCapability.self, forKey: .io)
+      } else {
+        speech = nil
+      }
+    }
+
     public struct Availability: Decodable, Sendable {
       public let status: String
       public let field: String?
@@ -18,6 +38,8 @@ public final class Model: Sendable {
   }
 
   public let descriptors: [Descriptor]
+  /// Declaration only. Successful preparation still depends on weights and memory.
+  public let speech: SpeechCapability?
   /// Complete Rust projection, including logical keys, constraints and defaults.
   public let descriptorData: Data
   let worker: Worker
@@ -26,6 +48,7 @@ public final class Model: Sendable {
     self.worker = worker
     descriptorData = data
     descriptors = try JSONDecoder().decode([Descriptor].self, from: data)
+    speech = descriptors.lazy.compactMap(\.speech).first
   }
 
   public static func inspect(_ root: URL, maxLoadBytes: Int? = nil,
