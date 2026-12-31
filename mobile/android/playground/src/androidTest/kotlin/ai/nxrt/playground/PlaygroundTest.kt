@@ -23,10 +23,20 @@ class PlaygroundTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         ai.nxrt.HostAdmission(1).use { host ->
             context.withNormalizer(host) { model ->
-                val rgb = ai.nxrt.Tensor(2, longArrayOf(1, 224, 224, 3), ByteArray(224 * 224 * 3))
-                val pixels = model.run(mapOf("rgb" to rgb), listOf("input")).getValue("input")
-                check(pixels.shape.contentEquals(longArrayOf(1, 3, 224, 224)))
-                check(pixels.toFloatArray().all { it.isFinite() })
+                val plane = 224 * 224
+                val means = floatArrayOf(0.485f, 0.456f, 0.406f)
+                val scales = floatArrayOf(0.229f, 0.224f, 0.225f)
+                for (level in listOf(0, 255)) {
+                    val rgb = ai.nxrt.Tensor(2, longArrayOf(1, 224, 224, 3), ByteArray(plane * 3) { level.toByte() })
+                    val pixels = model.run(mapOf("rgb" to rgb), listOf("input")).getValue("input")
+                    check(pixels.shape.contentEquals(longArrayOf(1, 3, 224, 224)))
+                    val data = pixels.toFloatArray()
+                    check(data.all { it.isFinite() })
+                    for (channel in means.indices) {
+                        val expected = (level / 255f - means[channel]) / scales[channel]
+                        check(kotlin.math.abs(data[channel * plane] - expected) < 1e-5f)
+                    }
+                }
             }
         }
     }

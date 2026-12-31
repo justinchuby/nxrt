@@ -14,7 +14,7 @@ port name belong in the corresponding Invoke step.
 
 ```text
 verified local ONNX + bundled inference_metadata.json
-    → Workflow (Swift / Kotlin) → nxrt_workflow.h → Rust Engine.run_pipeline
+    → Model.inspect → prepareTensors → nxrt_workflow.h → Rust Engine.run_pipeline
     → named application tensors
 ```
 
@@ -29,8 +29,12 @@ Swift and Kotlin supply logical names and request the outputs they consume.
 They do not parse workflow JSON. Change a graph port in one document and
 rebuild the app to ship the resource.
 
-TinyStories, Starling encoder and Nano decoder explicitly enable tensor
-feedback. A matching application input and logical output identifies a carry.
+Each finite stage inspects and prepares once. Repeated calls reuse the model
+with fresh request state. Both simulator suites check this with black and white
+RGB inputs through the same normalizer and compare channels after transposition.
+
+TinyStories, Starling encoder and Nano decoder use the stateful `Workflow`
+interface with explicit tensor feedback. A matching application input and logical output identifies a carry.
 Fixed dimensions start with zeros, symbolic history starts empty. Only the
 requested results cross the ABI. Reset starts a fresh utterance. Ordinary
 workflows default to no implicit feedback. The apps still own interaction,

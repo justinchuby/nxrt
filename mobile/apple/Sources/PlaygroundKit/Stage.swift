@@ -6,11 +6,24 @@ import NXRTGenAI
 /// Assemble verified local files with the app's bundled workflow document.
 /// Only the Rust runtime interprets the document.
 public final class Stage: Sendable {
-  public let workflow: Workflow
+  private enum Executor: Sendable {
+    case tensors(TensorModel)
+    case feedback(Workflow)
+  }
+
+  private let executor: Executor
+  public var workflow: Workflow {
+    get throws {
+      guard case let .feedback(session) = executor else {
+        throw NXRTError("This stage has no decoder state. Load a feedback workflow to reset or inspect it.")
+      }
+      return session
+    }
+  }
   private let directory: URL
 
-  private init(_ workflow: Workflow, directory: URL) {
-    self.workflow = workflow
+  private init(_ executor: Executor, directory: URL) {
+    self.executor = executor
     self.directory = directory
   }
 
@@ -35,8 +48,18 @@ public final class Stage: Sendable {
                   "inference_metadata.json")
       try install(graph, graph.pathExtension == "textproto" ? "model.onnx.textproto" : "model.onnx")
       if let externalData { try install(externalData.0, externalData.1) }
-      return Stage(try await Workflow.load(directory, feedback: feedback, maxLoadBytes: maxLoadBytes,
-                                           admission: admission), directory: directory)
+      if feedback {
+        let session = try await Workflow.load(directory, feedback: true, maxLoadBytes: maxLoadBytes,
+                                              admission: admission)
+        return Stage(.feedback(session), directory: directory)
+      }
+      let model = try await Model.inspect(directory, maxLoadBytes: maxLoadBytes, admission: admission)
+      do {
+        return Stage(.tensors(try await model.prepareTensors()), directory: directory)
+      } catch {
+        await model.close()
+        throw error
+      }
     } catch {
       try? fm.removeItem(at: directory)
       throw error
@@ -44,11 +67,17 @@ public final class Stage: Sendable {
   }
 
   public func run(_ inputs: [String: Tensor], outputs: [String]) async throws -> [String: Tensor] {
-    try await workflow.run(inputs, outputs: outputs)
+    switch executor {
+    case let .tensors(model): try await model.run(inputs, outputs: outputs)
+    case let .feedback(session): try await session.run(inputs, outputs: outputs)
+    }
   }
 
   public func close() async {
-    await workflow.close()
+    switch executor {
+    case let .tensors(model): await model.close()
+    case let .feedback(session): await session.close()
+    }
     try? FileManager.default.removeItem(at: directory)
   }
 }

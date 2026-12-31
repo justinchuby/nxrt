@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HostAdmission
+import ai.nxrt.Model
 import ai.nxrt.Tensor
 import ai.nxrt.Workflow
 import java.io.Closeable
@@ -9,7 +10,15 @@ import java.io.IOException
 import java.nio.file.Files
 
 /** Assemble verified files. The Rust runtime interprets the bundled document. */
-internal class Stage private constructor(val workflow: Workflow, private val directory: File) : Closeable {
+internal class Stage private constructor(
+    private val owner: Closeable,
+    private val directory: File,
+    private val invoke: (Map<String, Tensor>, List<String>) -> Map<String, Tensor>
+) : Closeable {
+    val workflow: Workflow get() = checkNotNull(owner as? Workflow) {
+        "This stage has no decoder state. Load a feedback workflow to reset or inspect it."
+    }
+
     companion object {
         fun open(name: String, path: String, maxLoadBytes: Long? = null, admission: HostAdmission? = null,
                  feedback: Boolean = false, externalData: Pair<File, String>? = null): Stage {
@@ -31,8 +40,18 @@ internal class Stage private constructor(val workflow: Workflow, private val dir
                 metadata.use { Files.copy(it, folder.resolve("inference_metadata.json").toPath()) }
                 install(graph, if (graph.extension == "textproto") "model.onnx.textproto" else "model.onnx")
                 externalData?.let { install(it.first, it.second) }
-                return Stage(Workflow.open(folder.absolutePath, feedback = feedback, maxLoadBytes = maxLoadBytes,
-                    admission = admission), folder)
+                if (feedback) {
+                    val session = Workflow.open(folder.absolutePath, feedback = true,
+                        maxLoadBytes = maxLoadBytes, admission = admission)
+                    return Stage(session, folder, session::run)
+                }
+                val model = Model.inspect(folder.absolutePath, maxLoadBytes, admission)
+                try {
+                    return Stage(model, folder, model.prepareTensors()::run)
+                } catch (error: Throwable) {
+                    model.close()
+                    throw error
+                }
             } catch (error: Throwable) {
                 folder.deleteRecursively()
                 throw error
@@ -40,10 +59,10 @@ internal class Stage private constructor(val workflow: Workflow, private val dir
         }
     }
 
-    fun run(inputs: Map<String, Tensor>, outputs: List<String>) = workflow.run(inputs, outputs)
+    fun run(inputs: Map<String, Tensor>, outputs: List<String>) = invoke(inputs, outputs)
 
     override fun close() {
-        workflow.close()
+        owner.close()
         directory.deleteRecursively()
     }
 }
