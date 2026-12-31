@@ -17,7 +17,7 @@ let package = Package(
         .product(name: "NXRTText", package: "apple"),
         .product(name: "NXRTModelSource", package: "apple"),
         .product(name: "NXRTHub", package: "apple"),
-      ] + (workflow ? [.product(name: "NXRTWorkflow", package: "apple")] : [])
+      ] + (workflow && !generation ? [.product(name: "NXRTWorkflow", package: "apple")] : [])
         + (generation ? [.product(name: "NXRTGenAI", package: "apple")] : []),
       swiftSettings: [.define("CHECK_HUB"), .define("CHECK_TEXT")]
         + (workflow ? [.define("CHECK_WORKFLOW")] : [])

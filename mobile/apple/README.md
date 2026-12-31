@@ -26,7 +26,8 @@ install and resumes with a reduced space budget. No network is needed.
 The script detaches and removes the image on exit.
 
 Playground uses `NXRTWorkflow` for [named tensor workflows](../README.md#run-a-workflow)
-and `NXRTGenAI` for packaged text generation. Use `./stage-swift.sh --workflow`
+and `NXRTGenAI` for packaged text generation. The GenAI product includes both
+modules so applications using both can link one product. Use `./stage-swift.sh --workflow`
 to distribute inspection, streaming and typed tasks without linking the
 generation C API. The archive in `Artifacts/release-workflow` includes
 the base SDK and exposes `NXRTWorkflow`. Use `--genai` to include both products.
