@@ -2,6 +2,8 @@
 pub mod acoustic;
 pub mod generative;
 pub mod paired;
+mod program;
+pub use program::FrameDecoder;
 pub mod transducer;
 pub mod utterances;
 use crate::{Engine, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest};

@@ -81,6 +81,18 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                         "traversal",
                     );
                 }
+                "05-wav2vec2-ctc.yaml" => {
+                    rejects(
+                        &source.replace("time_axis: 1", "time_axis: 2"),
+                        "distinct time",
+                    );
+                    rejects(&source.replace("blank_id: 0", "blank_id: 4"), "blank_id");
+                    rejects(
+                        &source.replace("lengths: frame_lengths", "lengths: ctc.lengths"),
+                        "required materialized",
+                    );
+                    rejects(&source.replace("frames, vocab", "frames, 5"), "vocabulary");
+                }
                 "29-ace-music-package.yaml" => {
                     use nxrt_metadata::program::audio::Audio;
                     let doc = checked.document();

@@ -185,6 +185,9 @@ impl Document {
     }
 
     fn check_view(&self, view: &Interface) -> ResultOf<()> {
+        if view.contract.as_deref() == Some(ctc::CONTRACT) {
+            ctc::Ctc::bind(view, &self.programs)?;
+        }
         if view.contract.as_deref() == Some(audio::CONTRACT) {
             audio::Audio::from_interface(view, &self.programs)?;
         }
