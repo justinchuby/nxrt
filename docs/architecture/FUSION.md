@@ -2194,10 +2194,37 @@ CUDA factories and sizes dynamic outputs from runtime input metadata.
 `native_swiglu_preserves_asymmetric_ports_and_layout` covers both narrow
 dtypes, symbolic rows and malformed weights. `gate_up_pass_chains_after_swiglu_fusion`
 checks the full native pass list and reload. The RMS tests exercise both
-sides of the existing reduction threshold. Under fusion-ablation,
-`native_swiglu_and_rounding_chains_report_only_committed_rewrites` checks independent
-change and skip counts and reloaded operator selection. These are host
-rewrite observations. GPU dispatch and latency remain unverified.
+sides of the existing reduction threshold.
+
+#### CUDA source controls
+
+Run `cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation`
+on a host without a GPU. The [source matrix](../../crates/nxrt-ep-cuda/src/optimizer/tests/source_ablation.rs)
+compares the registered standalone pass list before and after each exact
+disable request. It runs the selected pass alone on fresh graphs to keep
+other rules from replacing the disabled work. It checks the serialized
+operator inventory and public names, shapes and dtypes after reload.
+
+- All 15 optional local rules must produce a structural change when
+  enabled and exactly one skip when disabled. Ten of these cases also
+  select 12 typed CUDA calls after reload. The other five use shared
+  operators or rewrites of existing calls.
+- Five cleanup passes and the required GGUF arithmetic pass stay active
+  in both arms. For opt-in passes the fixture explicitly enables the
+  relevant policy under the shared environment guard.
+- The required fixed-pair pass proposes closed replacements separately.
+  `recorded_profiles_select_from_wire_and_recheck_ports` checks a single
+  proposal with no dispatch credit under an exact disable request, then
+  reloads each of four graphs and tests all three profiles.
+
+Normalization cast folding must bind each retained narrow result directly
+to the original public or captured value. A captured FP32 result prevents
+the fold. A captured FP32 input keeps its cast producer. Two independently
+exposed narrow casts of one result cannot share a single output name.
+The `normalization_cast_fold_` tests cover these cases and ordinary fanout.
+
+These checks establish host rewrite and admission behavior. They do not
+establish CUDA execution, numerical parity, capture or latency.
 
 On CUDA hardware run `cuda_dynamic_decomposed_silu_executes_and_round_trips_portably`
 in the session executor tests to compare native reload, portable reload
