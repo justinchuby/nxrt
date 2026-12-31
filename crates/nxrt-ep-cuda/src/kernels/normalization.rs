@@ -2040,6 +2040,7 @@ pub struct RmsNormFactory {
 
 impl KernelFactory for RmsNormFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        crate::optimizer::StandaloneCudaRewrite::validate(node)?;
         let stash = RmsNormStash::from_onnx(
             node.attr("stash_type")
                 .and_then(|attribute| attribute.as_int())

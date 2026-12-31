@@ -3210,6 +3210,7 @@ The standalone provider accepts ten revision 1 signatures in
 | HalfWeightMatMul | FP32 input and a stored FP16 or BF16 matrix in output-row order |
 | FusedMatMulBias, FusedGemm | FP32 matrix product and vector bias, with ReLU for FusedGemm |
 | BiasGelu, FastGelu | FP32 final-axis bias with exact or tanh GELU |
+| SimplifiedLayerNormalization | Narrow FP16 or BF16 activation and result, last-axis FP32 reduction, FP32 scale and explicit epsilon |
 | SkipSimplifiedLayerNormalization, ResidualRMSNormalizationF32 | Explicit epsilon and ordered state outputs for the BF16 and FP32 paths |
 
 The private graph describes the operation. At graph admission the typed
@@ -3222,7 +3223,7 @@ export from source still requests the standard graph. Fixed replay retains its o
 Run `cargo test --locked -p nxrt-ep-cuda --lib` with and without
 `--features fusion-ablation`. The test
 `native_signatures_select_after_reload_and_reject_invalid_ports` encodes
-the eight initial signatures, drops the source graph and selects from reloaded metadata.
+the initial signatures and the narrow RMS call, drops the source graph and selects from reloaded metadata.
 It also rejects stale output shapes, wrong revisions, unknown attributes,
 missing operands and wrong output types. The source SiLU test also reloads
 the graph before and after the SwiGLU rewrite.
@@ -3257,6 +3258,11 @@ operator inventory and public names, shapes and dtypes after reload.
 - Five cleanup passes and the required GGUF arithmetic pass stay active
   in both arms. For opt-in passes the fixture explicitly enables the
   relevant policy under the shared environment guard.
+  The normalization cleanup covers both the legacy skip input and
+  cast-wrapped ONNX RMS. Only the latter selects a new private call.
+  `narrow_rms_round_trip_keeps_residual_fusion` checks that reloading
+  the narrow result still allows opt-in residual fusion. These checks
+  cover host selection. Device parity and latency need a CUDA runner.
 - The required fixed-pair pass proposes closed replacements separately.
   `recorded_profiles_select_from_wire_and_recheck_ports` checks a single
   proposal with no dispatch credit under an exact disable request, then

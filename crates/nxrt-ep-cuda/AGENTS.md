@@ -86,3 +86,7 @@ contract from nxrt-ep-ops when adding CUDA-specific device checks.
 
 Check declared FFT layouts with `LayoutConstraint::Contiguous` even for
 symbolic batches. Keep bounded output geometry checks for NMS and Unique.
+
+Preserve the final narrow store when folding FP32 RMS wrappers. Use the
+native CUDA signature for a result that follows the activation dtype.
+Test reloaded residual consumers and keep portable export unchanged.

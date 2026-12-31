@@ -15,6 +15,7 @@ pub(crate) enum StandaloneCudaRewrite {
     HalfWeight,
     MatMulBias,
     GemmRelu,
+    NarrowRms,
     SkipRms,
     ResidualRms,
     BiasGelu,
@@ -140,6 +141,7 @@ impl StandaloneCudaRewrite {
             half_weight_matmul::OP => (Self::HalfWeight, 2, 1),
             "FusedMatMulBias" => (Self::MatMulBias, 3, 1),
             "FusedGemm" => (Self::GemmRelu, 3, 1),
+            "SimplifiedLayerNormalization" => (Self::NarrowRms, 2, 1),
             "SkipSimplifiedLayerNormalization" => (Self::SkipRms, 3, 4),
             FP32_RESIDUAL_RMS_OP => (Self::ResidualRms, 3, 2),
             "BiasGelu" => (Self::BiasGelu, 2, 1),
@@ -192,7 +194,7 @@ impl StandaloneCudaRewrite {
             }
             return (n.attributes.len() == 5 + usize::from(gamma)).then_some(op);
         }
-        if matches!(op, Self::SkipRms | Self::ResidualRms) {
+        if matches!(op, Self::NarrowRms | Self::SkipRms | Self::ResidualRms) {
             Self::epsilon(n)?;
             (n.attributes.len() == 1).then_some(op)
         } else {
@@ -226,6 +228,16 @@ impl StandaloneCudaRewrite {
     // signature here and on the symbolic graph-kernel path.
     pub(crate) fn accepts(node: &Node, shapes: &[Shape], types: &[DataType]) -> bool {
         Self::parse(node).is_some_and(|op| op.accepts_inputs(node, shapes, types))
+    }
+
+    // The narrow store follows X. Gamma is applied in f32 before rounding.
+    pub(super) fn narrow_rms(x: &[Dim], scale: &[Dim], tx: DataType, ts: DataType) -> bool {
+        matches!(tx, DataType::Float16 | DataType::BFloat16)
+            && ts == DataType::Float32
+            && matches!(x.last(), Some(Dim::Static(width)) if *width > 0)
+            && scale.last() == x.last()
+            && scale.len() <= x.len()
+            && scale.iter().rev().skip(1).all(|d| *d == Dim::Static(1))
     }
 
     fn accepts_inputs(self, node: &Node, s: &[Shape], t: &[DataType]) -> bool {
@@ -269,6 +281,7 @@ impl StandaloneCudaRewrite {
                     && crate::kernels::fused_gelu::last_axis_bias_width(&s[0], &s[1])
                         .is_some_and(|d| d != Dim::Static(0))
             }
+            Self::NarrowRms => Self::narrow_rms(&s[0], &s[1], t[0], t[1]),
             Self::ResidualRms | Self::SkipRms => {
                 let types_ok = if self == Self::SkipRms {
                     matches!(t, [BFloat16, BFloat16, BFloat16 | Float32])
@@ -383,6 +396,7 @@ mod tests {
             half_weight_matmul::OP,
             "FusedMatMulBias",
             "FusedGemm",
+            "SimplifiedLayerNormalization",
             "SkipSimplifiedLayerNormalization",
             FP32_RESIDUAL_RMS_OP,
             "BiasGelu",
@@ -400,6 +414,7 @@ mod tests {
                     vec![x, (F, vec![4, 5]), (F, vec![5])],
                     vec![(F, vec![2, 5])],
                 ),
+                "SimplifiedLayerNormalization" => (vec![(H, vec![2, 4]), b], vec![(H, vec![2, 4])]),
                 "SkipSimplifiedLayerNormalization" => (
                     vec![(BF, vec![2, 4]), (BF, vec![2, 4]), b],
                     vec![
@@ -433,7 +448,9 @@ mod tests {
             let mut node = Node::new(NodeId(0), op, ins, outs);
             if matches!(
                 op,
-                "SkipSimplifiedLayerNormalization" | FP32_RESIDUAL_RMS_OP
+                "SimplifiedLayerNormalization"
+                    | "SkipSimplifiedLayerNormalization"
+                    | FP32_RESIDUAL_RMS_OP
             ) {
                 StandaloneCudaRewrite::stamp_with_epsilon(&mut node, op, 1e-5);
             } else {
