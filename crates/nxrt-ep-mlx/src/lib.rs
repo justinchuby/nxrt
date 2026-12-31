@@ -5,6 +5,9 @@
 #[cfg(feature = "fusion-ablation")]
 pub mod fusion;
 
+#[cfg(test)]
+#[path = "../tests/weight_cases/blocks.rs"]
+mod blocks;
 mod capability;
 mod compiled;
 #[cfg(feature = "completion-test-probe")]

@@ -7,8 +7,8 @@ use nxrt_loader::{Model, encode_model, load_model_ir_bytes};
 
 /// Copy only boundary tensors named by the selected call. No producer,
 /// certificate, generated kernel or session artifact crosses this boundary.
-fn selected_model(op: &str) -> anyhow::Result<Vec<u8>> {
-    let source = weight_cases::graph(op, false);
+fn selected_model(op: &str, bank: weight_cases::Bank) -> anyhow::Result<Vec<u8>> {
+    let source = weight_cases::graph(op, false, bank);
     let plan = replay_fixture(&source, "x", "y");
     let call = lower(plan.last().unwrap()).unwrap_or_else(|| panic!("{op} was not selected"));
     assert_eq!(call.op_type, op);
@@ -61,9 +61,10 @@ fn selected_model(op: &str) -> anyhow::Result<Vec<u8>> {
 
 #[test]
 fn all_weight_selections_run_after_source_destruction() -> anyhow::Result<()> {
-    for op in weight_cases::CASES {
+    for (op, bank) in weight_cases::cases() {
+        let side = bank.side();
         let mut call = {
-            let bytes = selected_model(op)?;
+            let bytes = selected_model(op, bank)?;
             let restored = load_model_ir_bytes(&bytes, &Default::default())?;
             assert_eq!(restored.num_nodes(), 1);
             let mut nodes = replay_fixture(&restored, "x", "y");
@@ -85,7 +86,7 @@ fn all_weight_selections_run_after_source_destruction() -> anyhow::Result<()> {
         let input = call.inputs.iter_mut().find(|v| v.name == "x").unwrap();
         input.source = Src::Intermediate;
         call.outputs[0].external = false;
-        let mut data = [0f32; 32];
+        let mut data = vec![0f32; side];
         data[0] = 1.;
         let idx = [-1i64];
         let (x, otype) = if op == "PackedGather" {
@@ -94,10 +95,11 @@ fn all_weight_selections_run_after_source_destruction() -> anyhow::Result<()> {
                 ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
             )
         } else {
+            let side = side as i32;
             let shape: &[i32] = if op == "PackedConv" {
-                &[1, 32, 1, 1]
+                &[1, side, 1, 1]
             } else {
-                &[1, 32]
+                &[1, side]
             };
             (
                 ctx.from_host(
@@ -123,14 +125,14 @@ fn all_weight_selections_run_after_source_destruction() -> anyhow::Result<()> {
         out.name = "y".into();
         let y = ctx.resolve(&out).unwrap();
         let y = ctx.contiguous_eval(y).unwrap();
-        let expected = weight_cases::expected(op);
+        let expected = weight_cases::expected(op, bank)?;
         assert_eq!(ctx.size_of(y), expected.len());
         assert_eq!(ctx.dtype_of(y), crate::sys::mlx::mlx_dtype__MLX_FLOAT32);
         // SAFETY: evaluated contiguous FP32 with the checked extent above.
         let actual = unsafe {
             std::slice::from_raw_parts(crate::sys::mlx::mlx_array_data_float32(y), expected.len())
         };
-        assert_eq!(actual, expected, "{op}");
+        assert_eq!(actual, expected, "{op} {bank:?}");
     }
     Ok(())
 }

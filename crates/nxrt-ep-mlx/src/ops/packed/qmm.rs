@@ -27,7 +27,7 @@ fn finite_parameters(
         format,
         PackedFormat::Q4_1 | PackedFormat::Q5_1 | PackedFormat::Q4K | PackedFormat::Q5K
     );
-    Ok(bytes.chunks_exact(format.geometry().1).all(|block| {
+    Ok(bytes.chunks_exact(format.block().1).all(|block| {
         [0, 2]
             .into_iter()
             .take(if affine { 2 } else { 1 })
@@ -95,9 +95,9 @@ pub(super) fn execute(
             )?;
             return Ok(None);
         }
-        let (block, bytes) = format.geometry();
+        let (block, bytes) = format.block();
         let templates = [
-            ("FORMAT", format.gpu_id().expect("affine GPU format")),
+            ("FORMAT", gpu::id(format)),
             ("BLOCK", block as i32),
             ("BYTES", bytes as i32),
             ("BITS", bits),

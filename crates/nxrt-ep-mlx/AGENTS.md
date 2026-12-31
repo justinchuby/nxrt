@@ -27,6 +27,11 @@ handler dispatches. A packed certificate or a cached closure alone cannot
 establish a kernel hit. Preserve independent region templates and keep
 diagnostic state out of ordinary builds.
 
+Use nxrt_ir::dequantize_packed::Format for bank names and geometry.
+Share the canonical IQ tables across Metal readers. Check activation
+arithmetic and layout before deferring a decoder. Extend both replay and
+source ablation matrices together when adding a format or consumer.
+
 Use optimizer selection proofs for deferred packed edges. Preserve the exact
 input slot, capture and external-output checks and require a common compiled
 span before suppressing any producer.
