@@ -36,10 +36,10 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
       - run: |
@@ -86,7 +86,7 @@ jobs:
           } > mobile/apple/Artifacts/build-info.txt
       - name: Retain checked Apple SDK snapshots
         if: github.event_name == 'workflow_dispatch' && inputs.snapshots
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nxrt-apple-${{ github.sha }}-${{ github.run_attempt }}
           path: |
@@ -102,14 +102,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: "8.11.1"
           cache-disabled: true
@@ -151,7 +151,7 @@ jobs:
           sha256sum -c SHA256SUMS
       - name: Retain checked Android Maven snapshot
         if: github.event_name == 'workflow_dispatch' && inputs.snapshots
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nxrt-maven-${{ github.sha }}-${{ github.run_attempt }}
           path: mobile/android/build/maven/
@@ -160,7 +160,7 @@ jobs:
           if-no-files-found: error
       - name: Retain matching native symbols separately
         if: github.event_name == 'workflow_dispatch' && inputs.snapshots
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nxrt-android-symbols-${{ github.sha }}-${{ github.run_attempt }}
           path: mobile/android/build/symbols/

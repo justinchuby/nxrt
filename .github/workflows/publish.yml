@@ -42,7 +42,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
           persist-credentials: false
@@ -58,7 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: crates
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
           persist-credentials: false
@@ -69,20 +69,16 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: python3 -B scripts/publish_crates.py upload
 
-  publish-pypi-sdist:
-    name: Publish nxrt sdist to PyPI
+  build-nxrt-sdist:
+    name: Build nxrt sdist
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !endsWith(github.ref, '-crates-only')) || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi)
     runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      contents: read
-      id-token: write
-
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.10'
       # Keep release publishing on Rust stable deliberately: this follows Rust's
@@ -93,11 +89,33 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Install maturin
-        run: pip install maturin
+        run: |
+          echo 'maturin==1.14.1 --hash=sha256:dfc54ae32e6fcb18302193ab9a30b0b25eefffba994ae13238974805533ef75e' |
+            python -m pip install --only-binary=:all: --require-hashes -r /dev/stdin
       - name: Build nxrt source distribution
         run: maturin sdist --manifest-path crates/nxrt-python/Cargo.toml --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nxrt-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-pypi-sdist:
+    name: Publish nxrt sdist to PyPI
+    needs: build-nxrt-sdist
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nxrt-sdist
+          path: dist
       - name: Publish nxrt source distribution to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist
           skip-existing: true
@@ -131,10 +149,11 @@ jobs:
         -w {dest_dir} -v {wheel}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install Rust stable toolchain
@@ -154,7 +173,7 @@ jobs:
           done
           exit 1
       - name: Build and smoke-test nxrt CPU wheel
-        uses: pypa/cibuildwheel@v4.3.5
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         with:
           package-dir: crates/nxrt-python
           output-dir: wheelhouse
@@ -170,7 +189,7 @@ jobs:
           python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload nxrt CPU wheel
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nxrt-wheels-${{ matrix.os }}-${{ matrix.archs }}
           path: wheelhouse/*.whl
@@ -188,31 +207,27 @@ jobs:
 
     steps:
       - name: Download nxrt CPU wheels
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: nxrt-wheels-*
           path: wheelhouse
           merge-multiple: true
       - name: Publish nxrt CPU wheels
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: wheelhouse
           skip-existing: true
 
-  publish-genai-server-sdist:
-    name: Publish nxrt-server sdist to PyPI
+  build-nxrt-server-sdist:
+    name: Build nxrt-server sdist
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !endsWith(github.ref, '-crates-only')) || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
     runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      contents: read
-      id-token: write
-
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.11'
       # Keep release publishing on Rust stable deliberately: this follows Rust's
@@ -223,7 +238,9 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Install maturin
-        run: pip install maturin
+        run: |
+          echo 'maturin==1.14.1 --hash=sha256:dfc54ae32e6fcb18302193ab9a30b0b25eefffba994ae13238974805533ef75e' |
+            python -m pip install --only-binary=:all: --require-hashes -r /dev/stdin
       - name: Build nxrt-server source distribution
         run: maturin sdist --manifest-path crates/nxrt-cli/Cargo.toml --out dist
       - name: Check server source distribution notices and corresponding reader source
@@ -236,8 +253,28 @@ jobs:
           python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory dist
           python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory dist
           python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nxrt-server-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-genai-server-sdist:
+    name: Publish nxrt-server sdist to PyPI
+    needs: build-nxrt-server-sdist
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nxrt-server-sdist
+          path: dist
       - name: Publish nxrt-server source distribution to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist
           skip-existing: true
@@ -279,10 +316,11 @@ jobs:
       CIBW_REPAIR_WHEEL_COMMAND_LINUX: "auditwheel repair -w {dest_dir} {wheel}"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       # Keep release publishing on Rust stable deliberately: this follows Rust's
@@ -297,7 +335,7 @@ jobs:
         run: python -m unittest discover -s crates/nxrt-cli/tests -p 'test_python_*.py' -v
 
       - name: Build and smoke-test wheel
-        uses: pypa/cibuildwheel@v4.3.5
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         with:
           package-dir: crates/nxrt-cli
           output-dir: wheelhouse
@@ -314,7 +352,7 @@ jobs:
           python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload wheel
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: onnx-genai-server-wheels-${{ matrix.platform.os }}-${{ matrix.platform.archs }}
           path: wheelhouse/*.whl
@@ -332,14 +370,14 @@ jobs:
 
     steps:
       - name: Download nxrt-server wheels
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: onnx-genai-server-wheels-*
           path: dist
           merge-multiple: true
 
       - name: Publish nxrt-server wheels to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist
           skip-existing: true

@@ -31,7 +31,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Verify TLC and check models with negative controls
         env:
           JAVA_TOOL_OPTIONS: -Xmx2g
@@ -50,7 +52,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       RUST_MIN_STACK: "16777216"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Exercise independent trace checkers and protocol owners
         run: cargo test --locked --lib --tests -p nxrt-comm -p nxrt-memory-governor -p nxrt-protocol-trace
       - name: Check state and publication in the workflow implementation
