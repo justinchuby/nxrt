@@ -177,6 +177,9 @@ impl Document {
     }
 
     fn check_view(&self, view: &Interface) -> ResultOf<()> {
+        if view.contract.as_deref() == Some(feedback::CONTRACT) {
+            feedback::Feedback::decode(view, &self.programs)?;
+        }
         if let Some(id) = &view.contract {
             contract(id)?
         } else if view.parameters.is_some() {
@@ -322,6 +325,24 @@ impl Dtype {
 }
 
 impl CheckedDocument {
+    /// Serialize a loose ONNX declaration for one named graph. Multi-graph
+    /// products must use the complete package writer.
+    pub fn single_graph_json(&self, key: &str, filename: &str) -> ResultOf<String> {
+        let limits = Limits::default();
+        let doc = self.relocated(
+            &Names::from([(key.to_owned(), filename.to_owned())]),
+            limits,
+        )?;
+        let json =
+            serde_json::to_string_pretty(doc.document()).map_err(|e| error(e.to_string()))?;
+        if json.len() > limits.source_bytes {
+            return Err(error(
+                "embedded declaration exceeds the portable limit, reduce the declaration",
+            ));
+        }
+        Ok(json)
+    }
+
     /// Rebind only graph paths, requiring all component identities exactly
     /// once. This invalidates previously resolved evidence by construction.
     pub fn relocated(&self, paths: &Names<String>, limits: Limits) -> ResultOf<Self> {

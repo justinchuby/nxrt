@@ -34,6 +34,41 @@ logical version and row order. A change to either invalidates the pair.
 Reject an unknown packing descriptor. Private provider compression has
 no corresponding wire field.
 
+## Optional direct feedback interface
+
+The application driver `pkg.nxrt.tensor_feedback@1` binds exactly two
+program roles, `initial` and `advance`. Its only parameter is a nonempty
+`bindings` map keyed by advance input. Each binding names one distinct
+materialized output, declares whether the graph supplies the initial
+value and provides explicit hints. For example
+
+```yaml
+interfaces:
+  feedback:
+    contract: pkg.nxrt.tensor_feedback@1
+    requirement: optional
+    programs: {initial: initial, advance: advance}
+    parameters:
+      bindings:
+        prior: {output: next, graph_default: true, hints: {}}
+```
+
+Use a single direct invocation with committed replacement outputs.
+The two programs must agree except for the listed defaulted inputs and
+their feeds. The graph owner must prove each omitted initializer. Without
+defaults the roles may reference the same entry. The caller supplies all
+other inputs on the first call. After a successful commit the caller can
+feed each successor to its paired input. A failed call leaves the previous
+values intact. A missing driver leaves the ordinary programs usable.
+
+The [typed parameters](../../crates/nxrt-metadata/src/program/feedback.rs)
+reject unknown fields. Check dtype, rank, invariant axes and group policy
+before use. Hints can constrain group, kind, aliasing, layout, sequence
+axis, recurrence, update, role, layer and batch layout. Reject an unsupported
+constraint before advertising the driver. This revision requires a legal
+separate-storage path. Hints alone never prove alias safety, graph write
+semantics or a recovery strategy.
+
 ## Lifetime and recovery
 
 An encoder result used once can remain a local value, as in

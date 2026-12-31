@@ -226,8 +226,13 @@ impl ImportArgs {
         };
         let imported = import_pt2(&archive, &opts).map_err(|e| e.to_string())?;
         if let Some(dir) = package_dir {
-            write_model_package(&dir, &imported.to_onnx_model(), WeightExport::External)
-                .map_err(|e| format!("{e:#}"))?;
+            nxrt_model_io::program::write(
+                &imported.into_product().map_err(|e| e.to_string())?,
+                &dir,
+                model_format.unwrap_or(ModelFormat::Binary),
+                WeightExport::External,
+            )
+            .map_err(|e| format!("{e:#}"))?;
             println!("Wrote ONNX package to {}", dir.display());
             return Ok(());
         }

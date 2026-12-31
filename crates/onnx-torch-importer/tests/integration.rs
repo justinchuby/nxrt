@@ -13,8 +13,8 @@ use common::native_cpu_session;
 use nxrt_ir::{Attribute, DataType, Graph, TensorData, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, WeightStore, load_model_ir};
 use nxrt_metadata::{
-    BatchLayout, LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind,
-    StateManagement, StateReleaseBoundary, WorkflowStateScope, parse_metadata,
+    ShapeRecurrence, StateAliasing, StateKind,
+    program::{self, Limits},
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_torch_importer::extensions::TorchLowerings;
@@ -565,20 +565,16 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
         )
         .unwrap();
         let metadata = always.inference_metadata.as_ref().unwrap();
-        let workflow = &metadata.pipeline.as_ref().unwrap().workflow;
-        assert!(workflow.state.is_empty());
+        let doc = metadata.document();
+        assert!(doc.state.is_empty());
         assert_eq!(
-            workflow.components["model"].implementation,
-            nxrt_metadata::ComponentImplementation::Onnx {
-                artifact: "classifier.onnx".into(),
-            },
+            doc.components["model"],
+            program::Component::Graph {
+                graph: "classifier.onnx".into(),
+                slots: Default::default()
+            }
         );
-        assert!(
-            workflow.components["model"]
-                .ports
-                .outputs
-                .contains_key("output_0_out")
-        );
+        assert!(doc.programs["run"].outputs.contains_key("output_0_out"));
         let embedded = always
             .to_onnx_model()
             .metadata
@@ -586,11 +582,8 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
             .into_iter()
             .find_map(|(name, value)| (name == "nxrt.inference_metadata").then_some(value))
             .unwrap();
-        let parsed = parse_metadata(&embedded, Some("json")).unwrap();
-        assert_eq!(
-            serde_json::to_value(parsed).unwrap(),
-            serde_json::to_value(metadata).unwrap()
-        );
+        let parsed = program::parse(&embedded, Limits::default()).unwrap();
+        assert_eq!(parsed.document(), doc);
     }
 }
 
@@ -2554,7 +2547,7 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         .as_ref()
         .expect("metadata_json must be populated");
     let reparsed =
-        parse_metadata(json_str, Some("json")).expect("metadata JSON must re-parse cleanly");
+        program::parse(json_str, Limits::default()).expect("metadata JSON must re-parse cleanly");
     let renamed = std::env::temp_dir().join(format!("renamed-{}.onnx.json", std::process::id()));
     imported.write_onnx(&renamed).unwrap();
     let props = nxrt_loader::read_model_metadata_props(&renamed).unwrap();
@@ -2566,50 +2559,32 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         .1;
     assert!(embedded.contains(renamed.file_name().unwrap().to_str().unwrap()));
     assert!(!json_str.contains(renamed.file_name().unwrap().to_str().unwrap()));
-    let wf = &reparsed.pipeline.as_ref().unwrap().workflow;
-    let cell = wf
-        .state
-        .get("state_acc")
-        .expect("state_acc cell must exist");
-    assert_eq!(cell.scope, WorkflowStateScope::Session);
-    assert_eq!(cell.management, StateManagement::Runtime);
-    assert_eq!(cell.release_boundary, Some(StateReleaseBoundary::Session));
-    assert_eq!(cell.recurrence, ShapeRecurrence::Invariant);
-    let serving = wf.serving.as_ref().expect("serving contract must exist");
-    let group = serving
-        .state_service
-        .groups
-        .get("model_state")
-        .expect("default model_state group must exist");
-    assert_eq!(group.binding.kind, StateKind::Recurrent);
-    assert_eq!(group.binding.aliasing, StateAliasing::Forbidden);
-    let alias = &group.binding.ports["model"]["state_acc"];
-    assert_eq!(alias.input, "state_in_acc");
-    assert_eq!(alias.output.as_deref(), Some("state_out_acc"));
-    // Caller tensors share the serving state's request row axis.
-    for (name, output) in &wf.outputs {
-        assert_eq!(
-            output.contract.batch_layout,
-            BatchLayout::RequestAligned { axis: 0 },
-            "{name}"
-        );
+    let doc = reparsed.document();
+    assert_eq!(doc, meta.document());
+    assert_eq!(doc.default.as_deref(), Some("initial"));
+    assert!(!doc.programs["initial"].inputs.contains_key("state_in_acc"));
+    assert!(doc.programs["advance"].inputs.contains_key("state_in_acc"));
+    for p in doc.programs.values() {
+        assert!(p.inputs.contains_key("x"));
+        assert!(p.outputs.contains_key("state_out_acc"));
     }
-    assert_eq!(
-        wf.inputs["in_x"].contract.batch_layout,
-        BatchLayout::RequestAligned { axis: 0 }
-    );
-    // Nonzero state initializer default must be preserved losslessly (never overwritten with 0.0).
-    let init_wf_input = wf.inputs.get("init_acc").expect("init_acc workflow input");
-    assert_eq!(
-        init_wf_input.default,
-        Some(LiteralValue::Elements(vec![
-            ScalarValue::Float(10.0),
-            ScalarValue::Float(20.0),
-            ScalarValue::Float(30.0),
-        ]))
-    );
-    assert!(meta.pipeline.is_some());
-
+    let view = &doc.interfaces["feedback"];
+    assert_eq!(view.contract.as_deref(), Some("pkg.nxrt.tensor_feedback@1"));
+    let binding = &view.parameters.as_ref().unwrap()["bindings"]["state_in_acc"];
+    assert_eq!(binding["output"], "state_out_acc");
+    assert_eq!(binding["graph_default"], true);
+    for (field, value) in [
+        ("graph_default", json!(false)),
+        ("output", json!("absent")),
+        ("hints", json!({"sequence_axis":2})),
+        ("typo", json!(true)),
+    ] {
+        let mut changed = serde_json::to_value(doc).unwrap();
+        changed["interfaces"]["feedback"]["parameters"]["bindings"]["state_in_acc"][field] = value;
+        let err = program::parse(&changed.to_string(), Limits::default()).unwrap_err();
+        assert!(err.to_string().contains("feedback"), "{err}");
+    }
+    assert_eq!(&init_td.data[..], f32_bytes_le(&[10., 20., 30.]));
     // 3. Verify multi-step execution via InferenceSession:
     //    Step 0 omits `state_in_acc` -> uses ONNX IR >= 4 initializer default [10, 20, 30].
     //    Step 1 overrides `state_in_acc` with step 0's mutated `state_out_acc`.
@@ -2635,7 +2610,7 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         assert_close(&outs2[1].to_vec_f32(), &[10.5, 20.5, 30.5], 1e-4);
     }
 
-    // 4. Verify ImportOptions::state_hints override (Bounded recurrence -> unified schema v1).
+    // 4. Verify ImportOptions::state_hints override.
     let mut hints = BTreeMap::new();
     hints.insert(
         "acc".to_string(),
@@ -2660,20 +2635,21 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
     )
     .unwrap();
     let h_meta = hinted.inference_metadata.unwrap();
+    let params = h_meta.document().interfaces["feedback"]
+        .parameters
+        .as_ref()
+        .unwrap();
+    let hint: StateHint =
+        serde_json::from_value(params["bindings"]["state_in_acc"]["hints"].clone()).unwrap();
+    assert_eq!(hint.group.as_deref(), Some("recurrent_carry"));
+    assert_eq!(hint.aliasing, Some(StateAliasing::Permitted));
     assert_eq!(
-        h_meta.schema_version,
-        nxrt_metadata::schema::MetadataRevision::V2
+        hint.recurrence,
+        Some(ShapeRecurrence::Bounded {
+            axis: 1,
+            max: "max_acc_width".into()
+        })
     );
-    let h_group = &h_meta
-        .pipeline
-        .unwrap()
-        .workflow
-        .serving
-        .unwrap()
-        .state_service
-        .groups["recurrent_carry"];
-    assert_eq!(h_group.binding.aliasing, StateAliasing::Permitted);
-
     let disabled = import_pt2_bytes(
         &bytes,
         &ImportOptions {
@@ -2866,7 +2842,7 @@ fn rejects_non_functionalized_inplace_mutating_ops() {
 }
 
 #[test]
-fn rejects_corrupted_weight_crc32_and_non_finite_metadata_state() {
+fn rejects_corrupted_weight_crc32_and_preserves_graph_owned_state() {
     let ep = wrap_ep(
         json!({
             "inputs": [{"as_tensor": {"name": "b_acc"}}, {"as_tensor": {"name": "x"}}],
@@ -2925,7 +2901,7 @@ fn rejects_corrupted_weight_crc32_and_non_finite_metadata_state() {
     assert!(matches!(err, ImportError::InvalidArchive { .. }));
     assert!(err.to_string().contains("CRC32"), "{err}");
 
-    // 2. Non-finite (NaN) state initializer cannot be losslessly represented in JSON metadata.
+    // 2. A graph-owned NaN keeps its payload outside JSON.
     let mut b2 = Pt2FixtureBuilder::new("package/");
     b2.add_bytes("data/weights/weight_0", f32_bytes_le(&[f32::NAN, 1.0]));
     b2.add_model(
@@ -2934,13 +2910,14 @@ fn rejects_corrupted_weight_crc32_and_non_finite_metadata_state() {
         &json!({"config": {"acc": {"path_name": "weight_0", "is_param": false, "use_pickle": false, "tensor_meta": dense_meta(7, &[1, 2])}}}),
         &json!({"config": {}}),
     );
-    let err = import_pt2_bytes(&b2.build(), &ImportOptions::default())
-        .err()
-        .expect("non-finite state must fail metadata synthesis");
-    assert!(matches!(err, ImportError::MetadataSynthesis(_)));
-    assert!(err.to_string().contains("non-finite"), "{err}");
+    let nan = import_pt2_bytes(&b2.build(), &ImportOptions::default()).unwrap();
+    assert_eq!(
+        &nan.initial_state_tensors()[0].1.unwrap().data[..],
+        f32_bytes_le(&[f32::NAN, 1.0])
+    );
+    program::parse(nan.metadata_json.as_ref().unwrap(), Limits::default()).unwrap();
 
-    // 3. Uniform nonzero state collapses cleanly to LiteralValue::Scalar(5.0).
+    // Uniform nonzero defaults also remain in the actual initializer.
     let mut b3 = Pt2FixtureBuilder::new("package/");
     b3.add_bytes("data/weights/weight_0", f32_bytes_le(&[5.0, 5.0]));
     b3.add_model(
@@ -2950,10 +2927,9 @@ fn rejects_corrupted_weight_crc32_and_non_finite_metadata_state() {
         &json!({"config": {}}),
     );
     let imp3 = import_pt2_bytes(&b3.build(), &ImportOptions::default()).unwrap();
-    let wf3 = &imp3.inference_metadata.unwrap().pipeline.unwrap().workflow;
     assert_eq!(
-        wf3.inputs["init_acc"].default,
-        Some(LiteralValue::Scalar(ScalarValue::Float(5.0)))
+        &imp3.initial_state_tensors()[0].1.unwrap().data[..],
+        f32_bytes_le(&[5.0, 5.0])
     );
 }
 
