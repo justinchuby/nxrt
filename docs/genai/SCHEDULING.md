@@ -1,11 +1,11 @@
 # Adaptive Scheduling & Cost Model Design
 
-> Companion to [ORT2.md](../architecture/ORT2.md). Covers server-level scheduling, session preemption,
-> pluggable cost models, and multi-dimensional resource-aware execution.
-
-**Scope:** Dynamic resource scheduling across sessions. ORT2.md §7 covers *intra-session*
-graph partitioning (static ILP at compile time). This document covers *inter-session*
-scheduling decisions made at runtime by genai-server.
+**Design history and scheduling proposals.** Start with the
+[runtime architecture](../architecture/RUNTIME_ARCHITECTURE.md#three-meanings-of-scheduling)
+for the division between algorithm, workflow and live scheduling. For actual
+region placement and worker limits see [Native placement](../execution/HETEROGENEOUS_PLACEMENT.md)
+and [parallel serving](../PARALLEL_SERVING.md). The cost models and preemption
+schemes below are proposals, not universal backend capabilities.
 
 ---
 

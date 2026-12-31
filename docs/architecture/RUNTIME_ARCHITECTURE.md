@@ -1,0 +1,380 @@
+# How NXRT prepares computation and schedules inference
+
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+
+**Any Model, Anywhere.**
+
+**Keep the core small. Make capabilities composable. Pay only for what you use.**
+
+**Design direction.** This is the architectural guide for deciding where a
+capability belongs. Examples describe choices a capable implementation can
+make. They do not promise that every provider supports migration, replay or
+joint compilation. See [implementation boundaries](#implementation-boundaries)
+for current paths. This document introduces no API, wire fields or mandatory
+compiler dependency.
+
+For concrete examples, read the [design decisions](decisions/README.md).
+They trace a request across import, preparation, state, scheduling and
+placement, including what can go wrong at each boundary.
+
+## Start with two users
+
+One user calls a classifier on a sensor sample. The useful work may be a few
+small CPU kernels. Rebuilding tensor views, looking up implementations and
+calling a scheduler for each node can dominate a tiny workload. Aim
+for the cost of a handwritten sequence of calls into the same kernels.
+
+Another user generates an image while live captions start on the same device.
+The text encoder has finished, the denoiser may run dozens more times and
+the image decoder has yet to run. The application needs a responsive audio
+path. Pinning all three image components and their peak scratch allocations
+for the whole request would throw away an important scheduling opportunity.
+
+Both users benefit from the same rule.
+
+> **Compile stable computation. Prepare reusable execution. Schedule dynamically.**
+
+Resolve a decision as soon as its inputs are known. Keep the result only for
+as long as those assumptions hold. A device can run a highly specialized
+program while the host remains free to decide when to admit the next call.
+
+## The whole system
+
+```text
+                 Application / SDK / CLI / server / OS
+                      |                       |
+           explicit calls              packaged entrypoint
+                      |                       |
+                      |          workflow + bindings + assets
+                      |                       |
+                      |             validate and resolve
+                      |                       |
+                      +---------> ready component calls
+                                          |
+  graph + weights                         v
+        |                        runtime scheduling <---- host policy,
+  prepare eligible plans ------> choose and admit         pressure, load
+        ^                                 |
+        |                          bind invocation
+        |                                 |
+        |                        execute provider regions
+        |                                 |
+        |                       completion and publication
+        |                              /        \
+        |                          next call   caller / stream
+        |
+  resource services also govern admission, execution and retirement
+  (budgets, residency, workspace, state stores and completion fences)
+```
+
+The arrows describe responsibilities. Preparation can be lazy, cached or
+performed ahead of time. A direct session can run one region inline without a
+workflow interpreter, request queue or state store. The same component can
+participate in an offline package with a declared entrypoint and all required
+assets. Importers resolve source formats before either path reaches execution.
+
+| Concept | Question it answers | What survives a call? |
+| --- | --- | --- |
+| Graph | What values and effects does this computation produce? | Portable operations, typed ports and weight references |
+| Component | What independently callable unit does the caller see? | Identity, contract and implementation references |
+| Workflow | Which calls, dependencies, branches and publications are required? | Validated structure and resolved bindings |
+| Executable | How can a target implement this work? | Prepared operations, guards and resource requirements while valid |
+| Invocation | Which inputs, state versions and resources are bound now? | Only explicitly retained outputs, owners and completion obligations |
+| State | What information flows across calls? | Committed logical versions under the caller or managed owner |
+
+These are design concepts. Reuse the existing types that carry them. A
+scheduler and a resource manager provide services across the table. They do
+not need a new object per row, node or model.
+
+## Model boundaries and execution boundaries
+
+A model can contain many components. Default to one symbolic source graph
+per graph-backed logical component. The same component can be called many
+times, with different shapes, state and prepared implementations. Keep a
+genuinely split import when its contracts require it.
+
+```text
+Logical components            One possible implementation
+
+   vision encoder             ┌─────────────────────────┐
+         ↓                    │ encoder + projector     │
+     projector                │ one NPU executable      │
+         ↓                    └───────────┬─────────────┘
+         ↓                                ↓ transfer
+      decoder                        GPU region
+       ↑   │                              ↓
+       └───┘ state feedback          CPU region
+```
+
+A component may span several regions. Conversely, joint compilation across
+components is an optional optimization. Prove equivalence of observable
+ports, numerical behavior, ordering, state transitions and publication.
+Preserve externally visible outputs, cancellation points and required
+scheduling boundaries. Include the cost of longer lifetimes and lost
+scheduling freedom. Keep independent invocation available when that proof
+or benefit is missing.
+
+Prepare alternatives independently and on demand. Ten components with three
+targets each give up to 30 component/target pairs before specialization.
+Enumerating all 59,049 assignments would bake unrelated decisions together.
+The scheduler still checks boundary compatibility and prices the whole path.
+
+| Workload | Stable work | Live decision |
+| --- | --- | --- |
+| Tabular classifier | A single CPU graph and output bindings | Bind this sample and return scores directly |
+| Vision and text | Encoder, projector and decoder | Skip unused modalities when the workflow allows it |
+| Music generation | Conditioning, generator and audio codec | Choose a ready chunk subject to carry state and backpressure |
+| Coding assistant | Decoder and optional draft or retrieval components | Resume after a tool result, verify a segment or serve another request |
+| Speech pipeline | Independent ASR, language and TTS packages | Share a device budget while respecting audio deadlines |
+
+### Sharing a device across packages
+
+```text
+microphone → ASR package → language package → TTS package → speaker
+                 |                |                |
+           ready audio       token steps       audio chunks
+                 +----------------+----------------+
+                                  ↓
+                   shared admission and scheduling
+                       /          |          \
+                     CPU         GPU         NPU
+```
+
+Each package can have its own workflow, version and state. The application
+connects their outputs. Admission sees the combined pressure even if the
+packages were downloaded independently. For example, an audio deadline can
+delay another prompt chunk without exposing either request's history to
+the other. A package update must preserve in-flight owners until completion
+or cancel safely before retiring them.
+
+The application or an extension owns tool calls, context compaction and
+conversation policy. A voice application decides what an interruption means.
+The runtime supplies cancellation, scheduling and safe state boundaries.
+Sharing a device or immutable weights grants no access to another request's
+mutable state.
+
+## Three meanings of scheduling
+
+Consider one diffusion request. The text embedding stays live through the
+loop even if the runtime evicts the encoder's weights after its last use.
+
+```text
+prompt -> text encoder -> conditioning
+                              |
+                              v
+initial latent ----------> denoiser -> solver step -> next latent
+                              ^                          |
+                              +------- more steps -------+
+                                                         | done
+                                                         v
+                                                    VAE decoder -> image
+```
+
+1. **Algorithm.** The solver equations, timestep sequence, conditioning
+   and RNG transitions affect the result. Preserve the declared computation.
+   A faster queue cannot substitute another solver.
+2. **Workflow.** The package or explicit caller supplies bindings, carries,
+   predicates, effect order and observable outputs. Preparation resolves
+   names to ports and slots, checks dependencies and identifies reuse
+   opportunities. The current predicate, active rows and next state remain
+   live. A specialized driver must honor the same contract.
+3. **Runtime.** The host supplies priorities, deadlines, quotas and device
+   restrictions. The runtime chooses among legal placements, schedules
+   ready work and manages residency. EPs own kernel and device scheduling
+   within admitted regions.
+
+Portable metadata records required capabilities and semantic constraints.
+Keep preferences in deployment configuration. A required device restriction
+must be honored or rejected. A preference can yield to a cheaper legal plan.
+A transfer is explicit in the lowered execution plan. Never serialize the
+current machine's transfers, memory budget, page geometry or queue order as
+portable workflow semantics. See [metadata](../genai/MODEL_METADATA.md) and
+[workflow policy components](../WORKFLOW_POLICY_COMPONENTS.md).
+
+## How much compiler does a provider need?
+
+**Compile the orchestration inside a stable region. Reuse the kernels.**
+The outer workflow and resource decisions retain their own lifetimes.
+
+```text
+portable graph -> required ingress and validation -> candidate regions
+                                                          |
+                          +-------------------------------+--------+
+                          v                                        v
+              shared recognition and proofs                provider compiler
+              optional rewrites on private graph           or vendor library
+                          |                                        |
+                          +---------------> checked executable <---+
+```
+
+Keep two representations at this boundary, the graph and the executable.
+Use the existing graph for progressive rewrites. An EP may directly execute
+a standard operation, introduce a private operation, compile a closed region
+or use its own internal IR. It need not implement all four. Ordinary Rust
+functions can express pass order. Add an abstraction only when it removes
+more complexity than it introduces.
+
+- **Recognize before rewriting.** A proof for a projection can describe
+  weight orientation, bias broadcasting, accumulation and observable
+  rounding. CPU packing and GPU library selection can reuse that proof.
+  Check larger patterns before changing the reader counts they rely on.
+- **Keep implementation choices local.** For `MatMul → Add → SiLU`, a
+  provider may bind a GEMM epilogue directly if intermediate reads and
+  rounding allow it. A reusable fused contract may justify a private op.
+  ISA, tile size, packed weights and thread count usually belong in kernel
+  preparation. Avoid multiplying graph operators by those choices.
+- **Separate legality from profitability.** An optional rewrite can decline.
+  Verify the final region, ordered ports, effects, versions, resource needs
+  and guards before committing it. A failed candidate leaves the source
+  intact. Only compare legal candidates. Include conversion, synchronization,
+  memory traffic and compile amortization in the comparison.
+- **Plan storage with the kernel.** Prefer writing directly into the final
+  destination when the kernel authorizes it. Last use alone cannot prove
+  safe overwrite of a borrowed input, shared view or pending asynchronous
+  read. A different kernel may win by avoiding a layout copy or scratch.
+- **Specialize at the smallest useful scope.** If only the row count changes,
+  one prepared projection can choose GEMV or GEMM. Replan a region when its
+  layout or workspace changes materially. Specialize a whole graph only
+  when a wider decision warrants it.
+
+These lessons draw on MLIR's [conversion legality](https://mlir.llvm.org/docs/DialectConversion/),
+[canonicalization](https://mlir.llvm.org/docs/Canonicalization/) and
+[bufferization](https://mlir.llvm.org/docs/Bufferization/). No common JIT,
+dialect stack, schedule language or search engine is required. A provider
+can use code generation when it improves its own implementation.
+
+## Prepared execution without freezing the request
+
+For CPU, the reference point is a handwritten call sequence using the same
+kernels. Start with the executor's existing node plans, prebound kernel
+cache, shape memoization and last-use information. Inspect what remains on
+the hot path before adding machinery.
+
+```text
+prepared region (reuse subject to owner and concurrency guarantees)
+  checks      shape range, strides, numerical mode, resource generations
+  steps       kernel + input/output slots + scratch offsets
+  storage     alignment, aliases, last uses and capacity
+                         |
+             +-----------+-----------+
+             v                       v
+        invocation A            invocation B
+        inputs A, state A       inputs B, state B
+        writable lease A        writable lease B
+```
+
+Conceptually the executor checks the region guards, binds the frame, calls
+the prepared steps and publishes completed results. A synchronous CPU step
+can use slots to rebind addresses each time. Never cache a caller's borrowed
+pointer across runs. CUDA Graph replay may require pinned addresses and
+explicit invalidation. An NPU may accept one opaque compiled program. A
+thread-affine handle stays on its owner. Share immutable preparation only
+where the backend permits it.
+
+Move invariant work out of the per-node loop. Keep a dynamic step at a
+data-dependent shape, branch or routing decision and resume prepared work
+after it. Check the guards before any observable effect. After a partial
+submission, honor the transaction's recovery and retry rules before any
+re-execution. Replaying computation never replays an old state transition.
+
+For CPU, measure dispatch separately from worker coordination. Reusing a
+worker team across a region can save repeated fork/join costs. Remove a
+barrier only if the partition and dependencies prove each worker has all
+its inputs. Bound concurrency and idle spinning under shared budgets.
+Neither a second interpreter nor a mandatory persistent pool follows from
+this design.
+
+### Example: one decoder, several plans
+
+A prompt, a tool result appended to existing state, one sampled token and
+several verification candidates can all use the same symbolic decoder.
+Segment length does not identify the operation. Bind the actual positions,
+valid lengths, state versions and requested logits rows. A last-row
+optimization must preserve every requested verification or scoring row.
+
+A growing logical KV length can be a parameter while physical capacity
+stays fixed. A new page, changed adapter, incompatible layout or retired
+capture may require a fresh binding or another plan. Never use a different
+cache entry per token solely because the logical cursor advanced.
+
+For supported native state, graph ports carry typed opaque values and
+successors. Managed slots relate calls, groups coordinate recovery and a
+transaction publishes the authorized updates together. Check store support
+for the actual cut, including coupled convolution, recurrent and RNG state.
+A shared weight or component identity alone cannot authorize handoff.
+See [state operations](STATE_OPERATORS.md) and [stateful inference](../STATEFUL_INFERENCE.md).
+
+## Dynamic scheduling and resource ownership
+
+Resolve placement at the cheapest safe boundary. Retain a good choice
+while its guards and resource grants hold. Avoid a global search per token.
+A pressure notification, higher priority request, shape change, device
+loss or invalidated artifact can trigger reconsideration.
+
+```text
+ready invocation -> check current plan ---- fits ----> admit and bind
+                            |                               |
+                       reconsider                           v
+                            |                         submit and complete
+                      price legal choices                   |
+                            |                         publish or abort
+                   choose and retry admission,              |
+                   queue or report constraint         retire after last use
+```
+
+For example, when captions start during diffusion, first consider releasing
+idle encoder resources. At the next safe step, compare keeping the current
+plan, using a smaller workspace variant, moving work or waiting. Count
+transfer, repacking, synchronization and lost cache locality. Check
+numerical equivalence, state compatibility, available capacity and the
+deadline. Prefer staying put if switching costs more than it saves.
+If migration is impossible, respect the host's queue or refusal policy.
+Never silently reset the latent, RNG or model history. An indivisible
+device call may finish before another request can run.
+
+| When | Responsibility |
+| --- | --- |
+| Preparation | Report capabilities, costs and resource needs. Account for any retained compiled or packed artifacts. |
+| Admission | Check isolation, current grants and peak live storage including handoff. Reserve required capacity before side effects. |
+| Execution | Lease buffers and queues, track cross-stream completion and isolate concurrent writers. |
+| Retirement | Release pins after completion. Retain compatible idle resources within budget or reclaim under pressure. |
+
+A plan requiring 512 MiB of scratch does not automatically own 512 MiB
+forever. Keep tensor lifetime, workspace loan, mapping and physical backing
+distinct. A mapped idle workspace stays charged. Evict only after outstanding
+uses and captured address dependencies retire. Share compatible immutable
+weights once per backing and account for replicas and derived packs.
+Budget large resources at admission without per-element accounting.
+
+Default to on-demand preparation and bounded reuse. Warmup and optional
+targeted AOT artifacts can move preparation earlier. Validate source and
+constant identity, target, compiler/ABI compatibility, numerical options
+and guards before reuse. Rebuild on a miss where permitted. Explain the
+incompatibility if deployment requires a specific artifact. Never distribute
+live request state, addresses or ownership grants as compiled code.
+
+## Questions for a design review
+
+- Would a direct stateless classifier have to pay for this capability?
+- Which facts are invariant across calls, and what invalidates each one?
+- Can the decision stay inside a kernel, a region or a component?
+- Who owns the live resources, and what proves they can be reused?
+- If the optimized path declines, which legal path remains and what will
+  the caller learn if none does?
+
+## Implementation boundaries
+
+| Starting point in this tree | Direction and evidence required |
+| --- | --- |
+| [Component contracts](../genai/AUTHORING_GUIDE.md), [Native execution](NATIVE_ONLY.md) | Compare a direct call with the same component inside a package. Check bindings, state and outputs at every observable boundary. |
+| [EP preparation](EP_GRAPH_PREPARATION.md), [fusion](FUSION.md), [placement](../execution/HETEROGENEOUS_PLACEMENT.md) | Preserve source ports and compare optional rewrites on/off. Joint component compilation and live placement changes require separate proofs. |
+| [Node plans](../../crates/nxrt-executor/src/selected/mod.rs), [dispatch](../../crates/nxrt-executor/src/selected/dispatch.rs), [CPU workers](../../crates/nxrt-ep-cpu/src/decode_spmd.rs) | Compare current execution, prebound steps, planned scratch and worker reuse separately. Check guard misses, changed addresses, cancellation and concurrent owners. |
+| [Resource limits](RESOURCE_LIMITS.md), [parallel serving](../PARALLEL_SERVING.md), [CUDA capture](../execution/CUDA_GRAPH_CAPTURE.md) | Exercise tight budgets, interleaved models, graph invalidation and safe fallback. Report cold preparation, warm latency, tail latency under contention, throughput and retained bytes. |
+
+Use real workloads alongside small dispatch tests. Compare identical kernels
+and precision to isolate scheduling overhead. Check the next invocation
+after recovery to expose hidden state drift. Require a measurable benefit
+on the target before making a more complex path the default.
+
+See [how much runtime a deployment needs](decisions/future.md) for the
+trade-off between ahead-of-time specialization and live scheduling.

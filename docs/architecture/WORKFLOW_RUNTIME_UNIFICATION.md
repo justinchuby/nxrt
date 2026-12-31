@@ -1,38 +1,14 @@
-# Workflow-runtime unification: making `pipeline.workflow` the sole runtime
+# Workflow interpreter design history
 
-> **Implementation update.** The ORT execution islands, graph capture ID
-> allocator, stable component bindings and per-pass binding IDs described
-> below are historical. Native owns component execution. See the
-> [current execution boundary](NATIVE_ONLY.md#workflow-components).
+**Historical implementation notes.** The interpreter work below established
+one serialized workflow contract. Direct graph calls need no workflow.
+Specialized execution can satisfy the same declared contract without walking
+every node on every call. Native owns component execution. The ORT islands,
+capture IDs and backend selection details below describe earlier designs.
 
-
-Status: **all three loop algorithms are interpreter-driven.**
-
-There is one runtime type, one interpreter and one drive. Every package
-serializes `pipeline.workflow`, and every generated token comes out of
-`pipeline::workflow::run_workflow_node` walking that document: the iteration
-bound, the liveness predicate, the carried state, the emit that publishes the
-token stream and the stop are read from the package, not supplied by a Rust loop
-written beside it. That covers a bare decoder, a composite pipeline whose
-sampler is a graph, the scheduler's per-token drive, a continuous batch, and a
-speculative block.
-
-**What varies between packages is which executor implements a declared node,
-and that is answered by the contract the node names.** A component declaring
-`onnx-genai.autoregressive-decode` is run by the fused decode session — paged
-KV, the device sampling fast paths, the captured CUDA graph — when that
-component is the package's whole graph *and* this runtime holds such a session,
-and invoked from its own ONNX artifact when it is not (see §"Recognition is
-structural, and there is one of it" for the classification that answers the
-first half). A component declaring `onnx-genai.token-policy` is run by the
-single sampling/stopping implementation. A component declaring
-`onnx-genai.continuous-batch` is run by the row-major batch executor; one
-declaring `onnx-genai.speculative-block` by the propose-verify-accept executor.
-A component declaring none is invoked generically. No code asks what *kind* of
-package it holds; `Engine::holds_decode_core()` asks only whether this process
-has the fused session, which is a question about a resource, and
-`classify_workflow` answers the structural half from the workflow's declared
-port roles.
+For current behavior see [workflow execution](../genai/PIPELINE.md) and
+[Native components](NATIVE_ONLY.md#workflow-components). For the design
+direction see [runtime architecture](RUNTIME_ARCHITECTURE.md).
 
 ## The three loop algorithms, and how one is chosen
 

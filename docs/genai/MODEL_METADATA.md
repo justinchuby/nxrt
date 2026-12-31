@@ -1,11 +1,10 @@
 # Inference metadata
 
-Inference metadata is a declarative package IR. Every package — including one that
-ships a single ONNX file — expresses its executable graph ABI in exactly one place:
-`pipeline.workflow`. Component ports and their roles, `invoke` bindings, state cells,
-and `state_service` groups are the sole serialized truth about which port carries
-what. `model:` holds package-wide baked facts (attention geometry, vocabulary and
-length limits, MoE structure, sharding), not port names.
+A bare graph can run directly without inference metadata. For a managed
+package, `pipeline.workflow` is the serialized source of component roles,
+bindings, control flow and state coordination. Graphs define the underlying
+computation. The runtime can prepare several implementations of one component
+and select a legal one at invocation time. See [scheduling responsibilities](../architecture/RUNTIME_ARCHITECTURE.md#three-meanings-of-scheduling).
 
 The flattened decode ABI a single-graph fast path wants is *derived* from that one
 representation by `InferenceMetadata::decoder_io()`, never serialized separately.
@@ -26,7 +25,7 @@ post-adapter.
 
 ## Components and graph
 
-All packages declare `schema_version: v2` in inference metadata. See the
+Inference metadata documents declare `schema_version: v2`. See the
 [v2 rebuild guide](AUTHORING_GUIDE.md#rebuilding-a-v1-document). `graph_weights`
 declares an explicit mapping from package-relative ONNX graph paths to immutable
 GGUF or SafeTensors containers:
@@ -77,7 +76,12 @@ acceptance, and state updates—is supplied as ONNX components.
 
 ## Effects, state, and serving
 
-State cells have typed contracts, invocation/session scope, an initializer ValueRef,
+In v2, native opaque graph state binds through `workflow.slot_groups`.
+Each slot names its type, initializer and per-component bindings. Repeated
+calls may use the same binding. The backing layout stays private to the
+store. See [opaque slots](AUTHORING_GUIDE.md#opaque-slots-shared-by-graph-components).
+
+Tensor state cells have typed contracts, invocation/session scope, an initializer ValueRef,
 and explicit loop recurrence. A cell bound to a runtime state service group declares
 `management: runtime` and a `release_boundary`; ordinary tensors use SSA liveness.
 To eliminate per-layer KV boilerplate, a state group may declare `port_templates`
@@ -89,10 +93,11 @@ Reads, writes, RNG, and emits thread linear effect tokens through declared effec
 domains, each carrying an independent `retry` class and `speculation_safety` bound.
 Session state is lease-protected. Serving contracts declare generic admission,
 compaction, row activity, and accepted length without model-family logic and without
-any serialized row identity — state groups declare semantic kind, geometry, graph ABI
-`aliasing`, reuse, and rollback/snapshot/fork bounds, never a storage mode or
-runtime policy (cache eviction capacities, chunked-prefill schedules, and lease TTLs
-live on the runtime). A compressed group declares `compression.ratio` as a
+any serialized row identity. Groups declare reuse and recovery constraints.
+The runtime checks live store support for a requested cut across all coupled
+groups. Tensor bindings describe observable geometry and aliasing. Storage
+choice, chunk size and lease duration remain runtime decisions.
+A compressed group declares `compression.ratio` as a
 positive integer alongside `compression.record_format` and `compression.indexed`.
 Sliding groups can declare `retention` when the graph guarantees a bounded window.
 Recurrent groups expose their feedback tensors and update discipline. The graph

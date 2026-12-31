@@ -4,12 +4,20 @@ Start here to find a current guide or contract. Follow the [archive](archive/REA
 for superseded proposals, or the [benchmark index](benchmarks/README.md) for
 dated performance evidence.
 
+The white paper, runtime architecture and decision notes show ISO 8601
+timestamps with a UTC offset. Keep the original creation time when editing
+a page. Update its last-modified time when revising the text. Check the
+cited build and measurement date separately when assessing performance.
+
 ## Start here
 
 | If you want | Read |
 |---|---|
+| Why architecture matters for agent-driven development | [White paper · Designing for continuous optimization](whitepaper/README.md) |
+| How NXRT handles concrete design trade-offs and failures | [Runtime design decisions](architecture/decisions/README.md) |
+| How computation, workflows, scheduling and resources fit together | [Runtime architecture and design principles](architecture/RUNTIME_ARCHITECTURE.md) |
 | How providers share fusion rules and expose optional diagnostics | [Fusion target architecture](architecture/FUSION.md) |
-| What the project is and how it is put together | [`architecture/DESIGN.md`](architecture/DESIGN.md) |
+| What Native inference and state management support | [`architecture/DESIGN.md`](architecture/DESIGN.md) |
 | Why crates are separate, and which components are not integrated | [`architecture/CRATE_BOUNDARIES.md`](architecture/CRATE_BOUNDARIES.md) |
 | How SDKs discover and run packaged models | [Universal SDK design](architecture/SDK_DESIGN.md) |
 | How streaming inputs, backpressure and cancellation interact with state | [Streaming workflow design](architecture/STREAMING_WORKFLOW.md) |
