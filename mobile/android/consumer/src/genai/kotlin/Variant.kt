@@ -2,6 +2,7 @@ package ai.nxrt.consumer
 
 import ai.nxrt.ChatMessage
 import ai.nxrt.Model
+import ai.nxrt.PreviewDecision
 import ai.nxrt.Publication.Kind
 import ai.nxrt.Publication.Operation
 import ai.nxrt.ModelStore
@@ -100,6 +101,25 @@ private fun checkInspectedTensors(context: Context) {
         check(trace.map { it.provisional } == listOf(true, true, false))
         check(trace.all { it.transaction == trace[2].transaction })
         check(trace[1].operation == Operation.FINALIZE && trace[2].payload == null)
+        Model.inspect(root.path).use { model ->
+            val live = model.preparePreview()
+            for (proceed in listOf(false, true)) {
+                val seen = mutableListOf<ULong>()
+                val result = live.preview(mapOf("pixels" to pixels), 2, 16, 16) { row ->
+                    check(row.kind == Kind.REVISION && row.provisional && row.output == "draft")
+                    seen.add(row.transaction)
+                    proceed
+                }
+                check(seen.size == (if (proceed) 2 else 1) && seen.all { it == result.transaction })
+                when (val outcome = result.outcome) {
+                    PreviewDecision.Committed -> check(proceed)
+                    is PreviewDecision.Aborted -> {
+                        check(!proceed && outcome.reason == PreviewDecision.Reason.CANCELLATION)
+                        check(outcome.cursors.single().let { it.output == "draft" && it.head == 0uL })
+                    }
+                }
+            }
+        }
     } finally {
         root.deleteRecursively()
     }

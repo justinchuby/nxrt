@@ -19,7 +19,7 @@ use std::{
 pub(super) struct Ports<R: StreamRequest> {
     pub(super) sender: Mutex<transport::Sender<R::Input, R::Output, R::Outcome>>,
     pub(super) reader: Mutex<transport::Reader<R::Input, R::Output, R::Outcome>>,
-    control: Shared,
+    pub(super) control: Arc<Control<R::Input, R::Output, R::Outcome>>,
     pub(super) input_limit: usize,
 }
 impl<R: StreamRequest> Ports<R>
@@ -45,11 +45,13 @@ where
 pub struct NxrtStreamRun(pub(super) Stream);
 pub(super) enum Stream {
     Speech(Ports<SpeechRequest>),
+    Preview(Ports<nxrt_engine::application::Preview>),
     Tensor(Ports<TensorMap>),
 }
 impl NxrtStreamRun {
     fn shared(&self) -> Shared {
         match &self.0 {
+            Stream::Preview(p) => p.control.clone(),
             Stream::Speech(p) => p.control.clone(),
             Stream::Tensor(p) => p.control.clone(),
         }
@@ -124,6 +126,7 @@ pub unsafe extern "C" fn nxrt_stream_finish(run: *const NxrtStreamRun) -> *mut O
         let r = unsafe { run.as_ref() }
             .ok_or_else(|| invalid("start a stream before finishing input"))?;
         match &r.0 {
+            Stream::Preview(ports) => ports.finish(),
             Stream::Speech(ports) => ports.finish(),
             Stream::Tensor(ports) => ports.finish(),
         }

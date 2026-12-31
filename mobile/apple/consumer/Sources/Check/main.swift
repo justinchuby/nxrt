@@ -560,6 +560,20 @@ func checkClassifier(_ native: URL) async throws {
   precondition(trace.map { $0.provisional } == [true, true, false])
   precondition(trace.allSatisfy { $0.transaction == trace[2].transaction })
   precondition(trace[1].operation == .finalize && trace[2].payload == nil)
+  let live = try await Model.inspect(root).preparePreview()
+  for proceed in [false, true] {
+    let result = try await live.preview(["pixels": input], maxItems: 2, maxBytes: 16, queueBytes: 16) { row in
+      precondition(row.kind == .revision && row.provisional && row.output == "draft")
+      return proceed
+    }
+    switch result.outcome {
+    case .committed: precondition(proceed)
+    case .aborted(let reason, let cursors, _):
+      precondition(!proceed && reason == .cancellation)
+      precondition(cursors.first?.output == "draft" && cursors.first?.head == 0)
+    }
+  }
+  await live.close()
   print("NXRT publications passed")
 }
 try await checkClassifier(file.deletingLastPathComponent())

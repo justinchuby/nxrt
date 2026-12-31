@@ -202,7 +202,7 @@ public struct Publication: Sendable {
   public let sequence, revision, lineage, base, transaction, baseline: UInt64
   public let payload: Tensor?
 
-  fileprivate init(_ row: NxrtPublication) throws {
+  init(_ row: NxrtPublication) throws {
     guard let family = Kind(rawValue: row.kind), let op = Operation(rawValue: row.operation) else {
       throw NXRTError("Unrecognized publication. Check the native SDK version.")
     }

@@ -41,6 +41,36 @@ pub struct NxrtPublication {
     pub payload: *mut OrtValue,
 }
 
+fn operation(op: Option<Op>) -> i32 {
+    match op {
+        None => 0,
+        Some(Op::Append) => 1,
+        Some(Op::Replace) => 2,
+        Some(Op::Retract) => 3,
+        Some(Op::Finalize) => 4,
+    }
+}
+
+impl NxrtPublication {
+    pub(super) fn revision<T>(r: &nxrt_engine::pipeline::TypedRevisionEnvelope<T>) -> Self {
+        Self {
+            kind: 3,
+            operation: operation(Some(r.operation)),
+            provisional: i32::from(r.finality == OutputFinality::Provisional),
+            output: r.output.as_ptr(),
+            output_len: r.output.len(),
+            stream: r.stream.0.as_ptr(),
+            stream_len: r.stream.0.len(),
+            sequence: r.sequence.0,
+            revision: r.revision.0,
+            lineage: r.lineage.0,
+            base: r.base.0,
+            transaction: r.transaction.0,
+            ..Self::default()
+        }
+    }
+}
+
 /// Run one independent nxrt.publications call with positive item and logical
 /// tensor byte limits. Success returns the committed journal in emitted order.
 /// # Safety
@@ -112,81 +142,63 @@ pub unsafe extern "C" fn nxrt_next_publication(
         let Some(frame) = journal.outputs.publications().get(journal.index) else {
             return Ok(());
         };
-        let mut record = NxrtPublication::default();
-        let (key, stream, op, finality, payload) = match frame {
+        let (mut record, payload) = match frame {
             Frame::Materialized {
                 output,
-                operation,
+                operation: op,
                 payload,
                 finality,
-            } => {
-                record.kind = 1;
-                (
-                    output.as_str(),
-                    "",
-                    Some(*operation),
-                    *finality,
-                    Some(payload),
-                )
-            }
+            } => (
+                NxrtPublication {
+                    kind: 1,
+                    stream: "".as_ptr(),
+                    operation: operation(Some(*op)),
+                    output: output.as_ptr(),
+                    output_len: output.len(),
+                    provisional: i32::from(*finality == OutputFinality::Provisional),
+                    ..Default::default()
+                },
+                Some(payload),
+            ),
             Frame::Event {
                 output,
                 stream,
                 sequence,
                 payload,
                 finality,
-            } => {
-                record.kind = 2;
-                record.sequence = sequence.0;
-                (
-                    output.as_str(),
-                    stream.0.as_str(),
-                    None,
-                    *finality,
-                    Some(payload),
-                )
-            }
-            Frame::Revision(r) => {
-                record.kind = 3;
-                record.sequence = r.sequence.0;
-                record.revision = r.revision.0;
-                record.lineage = r.lineage.0;
-                record.base = r.base.0;
-                record.transaction = r.transaction.0;
-                (
-                    r.output.as_str(),
-                    r.stream.0.as_str(),
-                    Some(r.operation),
-                    r.finality,
-                    r.payload.as_ref(),
-                )
-            }
+            } => (
+                NxrtPublication {
+                    kind: 2,
+                    sequence: sequence.0,
+                    output: output.as_ptr(),
+                    output_len: output.len(),
+                    stream: stream.0.as_ptr(),
+                    stream_len: stream.0.len(),
+                    provisional: i32::from(*finality == OutputFinality::Provisional),
+                    ..Default::default()
+                },
+                Some(payload),
+            ),
+            Frame::Revision(r) => (NxrtPublication::revision(r), r.payload.as_ref()),
             Frame::TransactionCommitted {
                 transaction,
                 baseline,
-            } => {
-                record.kind = 4;
-                record.transaction = transaction.0;
-                record.baseline = baseline.0;
-                ("", "", None, OutputFinality::Final, None)
-            }
+            } => (
+                NxrtPublication {
+                    kind: 4,
+                    output: "".as_ptr(),
+                    stream: "".as_ptr(),
+                    transaction: transaction.0,
+                    baseline: baseline.0,
+                    ..Default::default()
+                },
+                None,
+            ),
             Frame::AbortToBaseline { .. } => {
                 return Err(failed(
                     "unexpected abort in a committed workflow journal, reopen the model",
                 ));
             }
-        };
-        record.output = key.as_ptr();
-        record.output_len = key.len();
-        record.stream = stream.as_ptr();
-        record.stream_len = stream.len();
-        record.provisional = i32::from(finality == OutputFinality::Provisional);
-        record.operation = match op {
-            None => 0,
-            Some(Op::Append) => 1,
-            Some(Op::Replace) => 2,
-            Some(Op::Retract) => 3,
-            Some(Op::Finalize) => 4,
         };
         if let Some(value) = payload {
             let shape = value
