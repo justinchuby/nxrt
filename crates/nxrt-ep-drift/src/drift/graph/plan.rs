@@ -338,15 +338,7 @@ fn runtime_step(graph: &Graph, node: &Node, subgroup: bool) -> Option<Operation>
 // A packed output head with a terminal Add and/or SampleLogits needs no
 // source discovery. Emit each operation in order, preserving exposed logits.
 // Multiple banks, gates and half projections with bias still need selection.
-fn runtime_tail(graph: &Graph, subgroup: bool) -> Option<(Vec<NodeId>, Vec<Step>)> {
-    if !matches!(graph.num_nodes(), 2 | 3)
-        || !graph.nodes().values().any(|n| {
-            n.domain() == nxrt_ir::RUNTIME_DOMAIN && n.op_type == nxrt_ir::packed_matmul::OP
-        })
-    {
-        return None;
-    }
-    let order = graph.topological_order().ok()?;
+fn runtime_tail(graph: &Graph, subgroup: bool, order: &[NodeId]) -> Option<Vec<Step>> {
     let (&anchor, tail) = order.split_first()?;
     let head = graph.node(anchor);
     if head.op_type != nxrt_ir::packed_matmul::OP {
@@ -379,7 +371,7 @@ fn runtime_tail(graph: &Graph, subgroup: bool) -> Option<(Vec<NodeId>, Vec<Step>
         steps.push(Step { anchor, op });
         value = node.output_values().next()?;
     }
-    Some((order, steps))
+    Some(steps)
 }
 
 /// Replay typed calls, simple arithmetic, validated cache reads and state convolution. Other standard
@@ -398,19 +390,13 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
             program,
         }));
     }
-    if let Some((order, steps)) = runtime_tail(graph, subgroup) {
-        let layout = Layout::new(graph, &order, subgroup)?;
-        let program = super::emission::private::Revision::borrowed(&layout.selection)?;
-        return Ok(Some(LoweringPlan {
-            layout,
-            steps,
-            program,
-        }));
-    }
-    if !graph
+    let private = graph
         .nodes()
         .values()
-        .any(|n| n.domain() == crate::drift::DRIFT_DOMAIN)
+        .any(|n| n.domain() == crate::drift::DRIFT_DOMAIN);
+    let projection =
+        |n: &Node| n.domain() == nxrt_ir::RUNTIME_DOMAIN && n.op_type == nxrt_ir::packed_matmul::OP;
+    if !private && (!matches!(graph.num_nodes(), 2 | 3) || !graph.nodes().values().any(projection))
     {
         return Ok(None);
     }
@@ -440,12 +426,39 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
     {
         return Ok(None);
     }
+    let order = graph
+        .topological_order()
+        .map_err(|e| invalid(format!("Invalid lowered graph order: {e:?}")))?;
+    // A packed head may consume an already lowered region. Require a
+    // direct private producer and validate the entire suffix. A second
+    // projection or a gate must still go through compound selection.
+    let split = order
+        .iter()
+        .position(|&id| projection(graph.node(id)))
+        .unwrap_or(order.len());
+    let (prefix, suffix) = order.split_at(split);
+    let tail = if let Some(&id) = suffix.first() {
+        if !prefix.is_empty() {
+            let activation = graph.node(id).inputs().first().copied().flatten();
+            let producer = activation.and_then(|v| graph.try_value(v)?.producer());
+            if producer.is_none_or(|p| graph.node(p).domain() != crate::drift::DRIFT_DOMAIN) {
+                return Ok(None);
+            }
+        }
+        let Some(steps) = runtime_tail(graph, subgroup, suffix) else {
+            return Ok(None);
+        };
+        steps
+    } else {
+        Vec::new()
+    };
     let packed = packed_attention_casts(graph);
     let mut samplers = HashSet::new();
     let mut convs = HashSet::new();
     let mut pairs = Vec::new();
     let mut parameters = HashSet::new();
-    for n in graph.nodes().values() {
+    for &id in prefix {
+        let n = graph.node(id);
         if fixed_parameter(graph, n) || matches!(n.outputs(), [Some(id)] if packed.contains_key(id))
         {
             parameters.insert(n.id());
@@ -470,16 +483,14 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
             }
         }
     }
-    let order = graph
-        .topological_order()
-        .map_err(|e| invalid(format!("Invalid lowered graph order: {e:?}")))?;
     let mut layout = Layout::new(graph, &order, subgroup)?;
     layout.packed_cache_casts = packed;
     for op in pairs {
         layout.pair_layout(op.ports(graph)?)?;
     }
-    let steps = order
-        .into_iter()
+    let steps = prefix
+        .iter()
+        .copied()
         .filter(|id| !parameters.contains(id))
         .map(|anchor| Step {
             anchor,
@@ -493,6 +504,7 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
                 Operation::Fixed(anchor)
             },
         })
+        .chain(tail)
         .collect();
     let program = super::emission::private::Revision::borrowed(&layout.selection)?;
     Ok(Some(LoweringPlan {

@@ -1150,6 +1150,22 @@ sampling and exported both logits and the greedy result. The ablation build
 asserted no discovery during these compiles. This verifies a graph boundary,
 not full-model token latency.
 
+A packed head can also directly consume an admitted Drift private result.
+Replay checks the prefix with the same typed kernels and validates the
+entire tail in topological order. The whole-partition provider permits
+an Int32 boundary only for a terminal SampleLogits token/status result.
+The registered Metal subgroup and workgroup limits apply even in strict
+mode. Subregion searches without a concrete target cannot claim sampling.
+
+The Metal CI case `metal_private_activation_with_packed_head` contracts a
+real Snake activation, drops the source, reloads the ONNX graph and checks
+both Snake dispatch arms. It also claims the entire graph via the provider
+and runs one kernel twice. Holding the activation and raw scores fixed
+while changing bias moves the greedy token from 1 to 3. Both runs check
+all four outputs, including the status word, with zero discovery entries.
+The host test separately rejects missing target capabilities, Int32 feeds
+and internal token consumers.
+
 ### Drift region controls and standalone dispatch (P2–P5)
 
 The provider registers CastInt64View, CompareSelect and Region formation

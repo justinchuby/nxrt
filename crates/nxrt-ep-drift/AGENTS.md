@@ -107,7 +107,10 @@ this to another kernel. Preserve distinct outputs and state alias guards.
 
 For terminal packed heads, share matrix geometry checks with emission.
 Preserve exposed logits alongside sampled tokens and keep multi-bank,
-gated and half-bias opportunities in compound selection.
+gated and half-bias opportunities in compound selection. Test a reloaded
+private producer through actual partition admission, compilation and reuse.
+Keep terminal Int32 sampler outputs tied to the registered target checks.
+Do not infer sampler capability from whole-graph support alone.
 
 For packed projection compounds, preserve the GGUF format separately from
 activation arithmetic. Check both bank lengths against the logical shape and

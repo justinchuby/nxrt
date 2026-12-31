@@ -862,3 +862,152 @@ fn metal_shared_projection_ports_rebind_by_slot() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_private_activation_with_packed_head() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, RUNTIME_DOMAIN, packed_matmul, sample_logits};
+    let mut g = snake_graph(1);
+    g.set_opset_import(RUNTIME_DOMAIN, 1);
+    for mut v in g.values_mut() {
+        v.set_shape(static_shape([1, 32]));
+    }
+    let activation = g.outputs()[0];
+    let w = g.create_value(DataType::Uint8, static_shape([4 * 34]));
+    let b = g.create_value(DataType::Float32, static_shape([4]));
+    let params = g.create_value(DataType::Float32, static_shape([sample_logits::PARAMS_LEN]));
+    for id in [w, b, params] {
+        g.add_input(id);
+    }
+    let [raw, scores] =
+        std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([1, 4])));
+    let token = g.create_value(DataType::Int32, static_shape([sample_logits::RESULT_LEN]));
+    let mut projection = Node::new(
+        NodeId(0),
+        packed_matmul::OP,
+        vec![Some(activation), Some(w)],
+        vec![raw],
+    )
+    .with_domain(RUNTIME_DOMAIN);
+    projection
+        .attributes
+        .insert("format".into(), Attribute::String("gguf:q8_0".into()));
+    projection
+        .attributes
+        .insert("shape".into(), Attribute::Ints(vec![4, 32]));
+    g.insert_node(projection);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(b), Some(raw)],
+        vec![scores],
+    ));
+    g.insert_node(
+        Node::new(
+            NodeId(0),
+            sample_logits::OP,
+            vec![Some(scores), Some(params)],
+            vec![token],
+        )
+        .with_domain(RUNTIME_DOMAIN),
+    );
+    g.set_outputs(vec![token, scores, raw, activation]);
+    let mut bytes = Vec::new();
+    for q in 1u8..=4 {
+        bytes.extend(half::f16::from_f32(1. / 32.).to_le_bytes());
+        bytes.extend([q; 32]);
+    }
+    let weights: Vec<_> = bytes
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    let restored = check_replay(g, crate::fusion::Rules::DriftSnake, "Snake", |exe| {
+        let mut values = vec![
+            vec![1.; 32],
+            vec![std::f32::consts::FRAC_PI_2; 32],
+            vec![1.; 32],
+            weights.clone(),
+            vec![0., 8., 0., 0.],
+            sample_logits::encode_params(0., 0, 1., 0., true, 0.5, false).to_vec(),
+            vec![f32::NAN; sample_logits::RESULT_LEN],
+            vec![f32::NAN; 4],
+            vec![f32::NAN; 4],
+            vec![f32::NAN; 32],
+        ];
+        host_run(exe, &mut values, &[0, 1, 2, 3, 4, 5], &[6, 7, 8, 9])?;
+        assert_eq!(
+            values[6].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            [1, 0]
+        );
+        assert_eq!(values[7], [2., 12., 6., 8.]);
+        assert_eq!(values[8], [2., 4., 6., 8.]);
+        assert_eq!(values[9], [2.; 32]);
+        Ok(())
+    })?;
+    assert!(plan::lowered(&restored, false)?.is_none());
+    let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+    // SAFETY: reuse the same trusted Metal backend as check_replay.
+    let provider =
+        unsafe { crate::open_provider_with_ablation(&path, "metal", Ablation::default())? };
+    let banks = Default::default();
+    assert!(provider.admits_whole_partition(&restored, &banks));
+    let before = plan::DISCOVERIES.with(|v| v.get());
+    let kernel = provider
+        .compile_claimed_partition(&restored, &banks)?
+        .expect("claimed terminal head");
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::DeviceId;
+    let x = [1f32; 32];
+    let alpha = [std::f32::consts::FRAC_PI_2; 32];
+    let params = sample_logits::DeviceSampleParams::greedy().encode();
+    let view = |ptr, dtype, shape, strides| {
+        TensorView::new(DevicePtr(ptr), dtype, shape, strides, DeviceId::cpu())
+    };
+    for (bias, winner) in [([0f32, 8., 0., 0.], 1), ([0.; 4], 3)] {
+        let inputs = [
+            view(x.as_ptr().cast(), DataType::Float32, &[1, 32], &[32, 1]),
+            view(alpha.as_ptr().cast(), DataType::Float32, &[1, 32], &[32, 1]),
+            view(x.as_ptr().cast(), DataType::Float32, &[1, 32], &[32, 1]),
+            view(bytes.as_ptr().cast(), DataType::Uint8, &[136], &[1]),
+            view(bias.as_ptr().cast(), DataType::Float32, &[4], &[1]),
+            view(
+                params.as_ptr().cast(),
+                DataType::Float32,
+                &[sample_logits::PARAMS_LEN],
+                &[1],
+            ),
+        ];
+        let mut token = [-1i32; 2];
+        let mut scores = [f32::NAN; 4];
+        let mut raw = [f32::NAN; 4];
+        let mut activated = [f32::NAN; 32];
+        let out = |ptr, dtype, shape, strides| {
+            TensorMut::new(DevicePtrMut(ptr), dtype, shape, strides, DeviceId::cpu())
+        };
+        kernel.execute(
+            &inputs,
+            &mut [
+                out(token.as_mut_ptr().cast(), DataType::Int32, &[2], &[1]),
+                out(
+                    scores.as_mut_ptr().cast(),
+                    DataType::Float32,
+                    &[1, 4],
+                    &[4, 1],
+                ),
+                out(raw.as_mut_ptr().cast(), DataType::Float32, &[1, 4], &[4, 1]),
+                out(
+                    activated.as_mut_ptr().cast(),
+                    DataType::Float32,
+                    &[1, 32],
+                    &[32, 1],
+                ),
+            ],
+        )?;
+        assert_eq!(token, [winner, 0]);
+        assert_eq!(activated, [2.; 32]);
+        assert_eq!(raw, [2., 4., 6., 8.]);
+        assert_eq!(scores, std::array::from_fn(|i| raw[i] + bias[i]));
+    }
+    assert_eq!(plan::DISCOVERIES.with(|v| v.get()), before);
+    Ok(())
+}

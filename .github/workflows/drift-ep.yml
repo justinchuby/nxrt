@@ -258,6 +258,7 @@ jobs:
             | tee drift-artifacts/matrix-input-metal.log
           grep -F "test result: ok. ${#metal_tests[@]} passed; 0 failed" drift-artifacts/matrix-input-metal.log
           runtime_tests=(
+            drift::graph::fixed::tests::metal_private_activation_with_packed_head
             drift::graph::fixed::tests::metal_shared_projection_ports_rebind_by_slot
             registry::tests::metal_reloaded_runtime_kernels
             drift::tests::decoder_block::metal_v5_whole_graph_q8_short_and_multirow_projection
