@@ -10,6 +10,22 @@ shows two optional views over one logits program. The current mobile
 completion implementation accepts only explicit greedy selection without
 stages. A reader that discovers an asset has not proved driver support.
 
+## Use a Rust application model
+
+For a v3 package, `ApplicationModel::open` prepares the default program.
+Use `open_tensors` to select another program or a restricted projection.
+The in-memory equivalent is `ApplicationModel::from_product`.
+`model.generator("generate")?` borrows the selected logits program and
+its sessions. End the borrow to call `model.call` with the same program
+or a direct projection. Each generation request starts with fresh history.
+The application parses a tokenizer on first use and validates each policy
+binding against its vocabulary.
+
+Add `pkg.nxrt.text.generate@1` to `EngineConfig::disabled_workflow_drivers`
+to disable that contract at runtime. A required driver fails preparation.
+Optional driver loss preserves direct calls. A projection-only handle
+cannot open a generation driver or call its underlying program directly.
+
 ## Bind one logits program
 
 The driver binds one program. `ids`, `mask` and `positions` identify

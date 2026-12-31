@@ -36,7 +36,7 @@ pub(super) fn check(
     Ok(())
 }
 impl Budget {
-    pub(super) fn charge(&mut self, n: usize) -> Result<()> {
+    pub(crate) fn charge(&mut self, n: usize) -> Result<()> {
         self.bytes = self.bytes.checked_sub(n).with_context(|| {
             format!(
                 "need {n} bytes with {} remaining, increase the program byte budget",

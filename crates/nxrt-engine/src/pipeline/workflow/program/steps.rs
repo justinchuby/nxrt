@@ -96,7 +96,7 @@ impl StepRegistry {
             };
             let live = reg.live.clone();
             let candidate = active(&live, host).and_then(|()| reg.provider.resolve(parameters));
-            bindings.0.insert(
+            bindings.choices.insert(
                 key.clone(),
                 Choice {
                     contract: host.clone(),
@@ -127,16 +127,24 @@ struct Choice {
 
 /// Immutable per-declaration snapshot shared by inspection and preparation.
 #[derive(Default)]
-pub struct StepBindings(Names<Choice>);
+pub struct StepBindings {
+    choices: Names<Choice>,
+    disabled: std::collections::BTreeSet<String>,
+}
 impl Environment for StepBindings {
     fn driver(&self, contract: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
+        if self.disabled.contains(contract) {
+            return Err(Issue::Unavailable(format!(
+                "enable application driver {contract} in EngineConfig"
+            )));
+        }
         NativeDrivers.driver(contract, view, programs)
     }
     fn protocol(&self, id: &str, output: &Output) -> Outcome<()> {
         NativeDrivers.protocol(id, output)
     }
     fn host(&self, key: &str, id: &str, params: &Parameters) -> Outcome<Signature> {
-        let Some(choice) = self.0.get(key) else {
+        let Some(choice) = self.choices.get(key) else {
             return EmptyEnvironment.host(key, id, params);
         };
         if choice.contract != id || &choice.parameters != params {
@@ -155,13 +163,28 @@ impl Environment for StepBindings {
     }
 }
 impl StepBindings {
-    /// An in-memory product can predate registration. Reuse only its proven
-    /// graph facts when the current environment can fill a missing step.
+    pub(crate) fn configure(mut self, disabled: std::collections::BTreeSet<String>) -> Self {
+        self.disabled = disabled;
+        self
+    }
+    pub(crate) fn enabled(&self, contract: &str) -> bool {
+        !self.disabled.contains(contract)
+    }
+    /// Assembly and execution can use different driver and step environments.
+    /// Reuse only graph facts when a registration or driver policy changes.
     pub(crate) fn refresh(&self, old: &ResolvedPackage) -> Outcome<Option<ResolvedPackage>> {
-        if !old
-            .components()
-            .iter()
-            .any(|(key, status)| status.is_err() && self.0.contains_key(key))
+        let doc = old.declaration().document();
+        let changed = old.interfaces().iter().any(|(key, status)| {
+            let view = &doc.interfaces[key];
+            view.contract
+                .as_ref()
+                .is_some_and(|id| self.driver(id, view, &doc.programs).is_ok() != status.is_ok())
+        });
+        if !changed
+            && !old
+                .components()
+                .iter()
+                .any(|(key, status)| status.is_err() && self.choices.contains_key(key))
         {
             return Ok(None);
         }
@@ -182,7 +205,7 @@ impl StepBindings {
             .map(Some)
     }
     pub(super) fn select(&mut self, needed: &std::collections::BTreeSet<&str>) {
-        self.0.retain(|key, _| needed.contains(key.as_str()));
+        self.choices.retain(|key, _| needed.contains(key.as_str()));
     }
     pub(super) fn bind_step(
         &self,
@@ -190,7 +213,7 @@ impl StepBindings {
         allocator: &HostTensorAllocator,
     ) -> Result<BoundStep> {
         let choice = self
-            .0
+            .choices
             .get(key)
             .context("resolve the requested step before binding")?;
         active(&choice.live, &choice.contract)?;

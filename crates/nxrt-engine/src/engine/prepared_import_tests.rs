@@ -697,7 +697,7 @@ fn bare_gguf_raw_scored_vocabulary_runs_same_source_native_decoder_and_token_eve
 
 fn package_token(prepared: &PreparedModel, path: &std::path::Path, prompt: &[u32]) -> u32 {
     use crate::engine::{GgufExport, GgufTarget, import_gguf_decoder};
-    use crate::pipeline::program::{Budget, TextGenerator};
+    use crate::pipeline::program::Budget;
     let GgufExport::Programs(product) = import_gguf_decoder(
         path,
         prepared.import().unwrap().mapping.clone(),
@@ -706,22 +706,14 @@ fn package_token(prepared: &PreparedModel, path: &std::path::Path, prompt: &[u32
     .unwrap() else {
         panic!("expected a program")
     };
-    let mut generator = TextGenerator::from_product(
-        &product,
-        "generate",
-        &nxrt_session::ExecutionProviderOrder::new(Arc::new(
-            nxrt_session::CpuExecutionProvider::new().unwrap(),
-        ))
-        .into(),
-        nxrt_session::HostTensorAllocator::standalone(),
-    )
-    .unwrap();
+    let mut model =
+        crate::application::ApplicationModel::from_product(&product, config(), None).unwrap();
+    let mut generator = model.generator("generate").unwrap();
     let result = generator
         .generate(
             prompt,
             1,
             Default::default(),
-            crate::ProcessorAllocationScope::standalone(1 << 22),
             Budget {
                 bytes: 1 << 22,
                 instructions: 100,

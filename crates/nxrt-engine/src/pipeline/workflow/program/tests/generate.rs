@@ -1,9 +1,9 @@
 use super::*;
-use nxrt_ep_cpu::CpuExecutionProvider;
+use crate::application::{ApplicationModel, GeneratedTokens};
 use nxrt_ir::Dim::{Static, Symbolic};
 use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
 use nxrt_model_io::{ModelFormat, WeightExport, program};
-use nxrt_session::ExecutionProviderOrder;
+
 use serde_json::json;
 
 const DECL: &str = r#"
@@ -29,6 +29,10 @@ programs:
       - emit: {output: logits, value: row}
       - emit: {output: cache, value: history}
 interfaces:
+  projected:
+    program: step
+    inputs: {prompt: ids, offset: pos, visible: mask, prior: cache}
+    outputs: {scores: logits, next: cache}
   generate:
     program: step
     contract: pkg.nxrt.text.generate@1
@@ -47,7 +51,7 @@ interfaces:
       sampling: {select: greedy}
 "#;
 
-fn product() -> Result<program::Product> {
+fn product(requirement: Requirement) -> Result<program::Product> {
     let mut g = Graph::new();
     g.set_opset_import(String::new(), 17);
     let n = Symbolic(g.intern_symbol("n"));
@@ -97,6 +101,7 @@ fn product() -> Result<program::Product> {
     }
     let tokenizer = json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2,"end":3},"unk_token":"a"}});
     let mut doc = parse(DECL, Limits::default())?.document().clone();
+    doc.interfaces.get_mut("generate").unwrap().requirement = requirement;
     let mut sample = doc.interfaces["generate"].clone();
     sample.parameters.as_mut().unwrap().insert(
         "sampling".into(),
@@ -113,26 +118,14 @@ fn product() -> Result<program::Product> {
     .map_err(Into::into)
 }
 
-fn exercise(product: &program::Product) -> Result<Vec<GeneratedTokens>> {
-    let resources = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new()?)).into();
+fn exercise(mut model: ApplicationModel) -> Result<Vec<GeneratedTokens>> {
     let mut answers = vec![];
+    assert!(model.generator("unknown").is_err());
     for key in ["generate", "sample"] {
-        let mut generator = TextGenerator::from_product(
-            product,
-            key,
-            &resources,
-            HostTensorAllocator::standalone(),
-        )?;
+        let mut generator = model.generator(key)?;
         assert_eq!(generator.encode("a")?, [0]);
         let mut run = |ids: &[u32], limit, request, cancel: &dyn Fn() -> bool| {
-            generator.generate(
-                ids,
-                limit,
-                request,
-                crate::ProcessorAllocationScope::standalone(1 << 22),
-                BUDGET,
-                cancel,
-            )
+            generator.generate(ids, limit, request, BUDGET, cancel)
         };
         assert!(run(&[0], 9, Default::default(), &|| false).is_err());
         assert!(run(&[4], 1, Default::default(), &|| false).is_err());
@@ -177,18 +170,16 @@ fn exercise(product: &program::Product) -> Result<Vec<GeneratedTokens>> {
 fn generation_reopens_moved_archive_with_both_selection_policies() -> Result<()> {
     const REOPEN: &str = "NXRT_TEST_GENERATION_REOPEN";
     if let Some(path) = std::env::var_os(REOPEN) {
-        let reopened = program::Inspection::discover(
-            std::path::Path::new(&path),
-            Limits::default(),
-            &Default::default(),
-        )?
-        .context("missing moved declaration")?
-        .prepare_in(None, &[], 4096, None, &NativeDrivers)?;
-        println!("generated={:?}", exercise(&reopened)?);
+        let reopened = ApplicationModel::open(std::path::Path::new(&path), Default::default())?;
+        println!("generated={:?}", exercise(reopened)?);
         return Ok(());
     }
-    let product = product()?;
-    let expected = exercise(&product)?;
+    let product = product(Requirement::Optional)?;
+    let expected = exercise(ApplicationModel::from_product(
+        &product,
+        Default::default(),
+        None,
+    )?)?;
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("original.nxrtpackage");
     program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
@@ -234,12 +225,94 @@ fn reject_invalid_generation_bindings_before_execution() -> Result<()> {
         let doc = doc.document();
         let error = NativeDrivers
             .driver(
-                super::super::generate::CONTRACT,
+                generation::CONTRACT,
                 &doc.interfaces["generate"],
                 &doc.programs,
             )
             .unwrap_err();
         assert!(error.to_string().contains(why), "{error}");
     }
+    Ok(())
+}
+
+#[test]
+fn disabled_generation_keeps_direct_and_projected_calls_on_one_model() -> Result<()> {
+    use crate::application::TensorEntry;
+    let disabled = || crate::EngineConfig {
+        disabled_workflow_drivers: [generation::CONTRACT.to_owned()].into(),
+        ..Default::default()
+    };
+    let optional = product(Requirement::Optional)?;
+    let mut model = ApplicationModel::from_product(&optional, disabled(), None)?;
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("disabled.nxrtpackage");
+    program::write(
+        &optional,
+        &archive,
+        ModelFormat::Binary,
+        WeightExport::External,
+    )?;
+    let mut opened = ApplicationModel::open(&archive, disabled())?;
+    let entry = TensorEntry::Program("step".into());
+    let projection = TensorEntry::Projection("projected".into());
+    let feeds = |keys: [&str; 4]| -> Result<Names<Tensor>> {
+        Ok([
+            (keys[0].into(), Tensor::from_i64(&[1, 1], &[0])?),
+            (keys[1].into(), Tensor::from_i64(&[1, 1], &[0])?),
+            (keys[2].into(), Tensor::from_i64(&[1, 1], &[1])?),
+            (keys[3].into(), Tensor::from_i64(&[1, 0], &[])?),
+        ]
+        .into())
+    };
+    let mut restricted = ApplicationModel::from_product(
+        &optional,
+        Default::default(),
+        Some(TensorEntry::Projection("projected".into())),
+    )?;
+    drop(optional);
+    std::fs::remove_file(archive)?;
+    for app in [&mut model, &mut opened] {
+        let error = app.generator("generate").err().unwrap();
+        assert!(
+            format!("{error:#}").contains(generation::CONTRACT),
+            "{error:#}"
+        );
+        let raw = app.call(
+            &entry,
+            feeds(["ids", "pos", "mask", "cache"])?,
+            BUDGET,
+            &|| false,
+        )?;
+        let projected = app.call(
+            &projection,
+            feeds(["prompt", "offset", "visible", "prior"])?,
+            BUDGET,
+            &|| false,
+        )?;
+        assert_eq!(raw.values["logits"].to_vec_f32(), [0., 2., 1., 0.]);
+        assert_eq!(
+            projected.values["scores"].to_vec_f32(),
+            raw.values["logits"].to_vec_f32()
+        );
+    }
+    assert!(restricted.generator("generate").is_err());
+    assert!(
+        restricted
+            .call(
+                &entry,
+                feeds(["ids", "pos", "mask", "cache"])?,
+                BUDGET,
+                &|| false
+            )
+            .is_err()
+    );
+    let required = product(Requirement::Required)?;
+    let error = ApplicationModel::from_product(&required, disabled(), None)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains(generation::CONTRACT),
+        "{error:#}"
+    );
     Ok(())
 }

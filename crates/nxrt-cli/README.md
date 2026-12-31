@@ -36,8 +36,9 @@ sampling. The importer handles greedy selection, repetition penalty,
 temperature, top-k and top-p. Beam search needs a separate driver.
 For GGUF, pass one file or any member of a complete numbered split set.
 The package includes its embedded tokenizer and stop IDs and declares
-greedy selection. The Rust `TextGenerator` accepts a request policy
-and seed. A loose decoder with `--metadata-out` exposes only the tensor
+greedy selection. In Rust, open the package with `ApplicationModel::open`
+and borrow `model.generator("generate")?` to apply a request policy
+and seed. Use `model.call` on the same handle for raw decoder outputs. A loose decoder with `--metadata-out` exposes only the tensor
 program. A bare graph needs no tokenizer.
 
 A Diffusers directory with `model_index.json` exports multiple graphs and

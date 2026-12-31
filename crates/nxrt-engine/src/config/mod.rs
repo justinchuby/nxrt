@@ -790,6 +790,9 @@ pub struct EngineTestHooks {
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    /// V3 application driver contracts to omit during discovery and preparation.
+    /// Direct programs and projections remain independent of these drivers.
+    pub disabled_workflow_drivers: std::collections::BTreeSet<String>,
     /// Explicitly trusted tensor workflow providers.
     pub workflow_steps: crate::pipeline::program::StepRegistry,
     /// Effective context ceiling. GGUF tasks construct their state bounds at
@@ -1084,6 +1087,7 @@ impl EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            disabled_workflow_drivers: Default::default(),
             workflow_steps: Default::default(),
             context_limit: None,
             onnx_load_limits: nxrt_loader::OnnxLoadLimits::default(),

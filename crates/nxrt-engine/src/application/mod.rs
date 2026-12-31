@@ -14,7 +14,9 @@ pub use discovery::{
     PublicationModel, Selection, SpeechInterface, TensorModel,
 };
 mod finite;
+pub(crate) mod generation;
 pub use finite::TensorEntry;
+pub use generation::{GeneratedTokens, TextGenerator};
 mod forecast;
 mod grid;
 pub use forecast::{ForecastLimits, GridForecast};
@@ -80,6 +82,8 @@ enum PublicPlan {
 struct ProgramOwner {
     runtime: crate::pipeline::program::ProgramRuntime,
     plan: PublicPlan,
+    generation: generation::GenerationAssets,
+    scope: crate::ProcessorAllocationScope,
     resources: crate::EngineResources,
 }
 
@@ -136,7 +140,10 @@ impl ApplicationModel {
     ) -> Result<Self> {
         let (options, resources) =
             crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
-        let steps = config.workflow_steps.resolve(inspection.declaration());
+        let steps = config
+            .workflow_steps
+            .resolve(inspection.declaration())
+            .configure(config.disabled_workflow_drivers);
         let product = inspection.prepare_in(
             None,
             &[],
@@ -157,12 +164,15 @@ impl ApplicationModel {
     ) -> Result<Self> {
         let (options, resources) =
             crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
-        let steps = config.workflow_steps.resolve(
-            product
-                .metadata()
-                .context("package needs a checked declaration")?
-                .declaration(),
-        );
+        let steps = config
+            .workflow_steps
+            .resolve(
+                product
+                    .metadata()
+                    .context("package needs a checked declaration")?
+                    .declaration(),
+            )
+            .configure(config.disabled_workflow_drivers);
         Self::bind_product(product, options, resources, selected, steps)
     }
 
@@ -185,7 +195,8 @@ impl ApplicationModel {
                 .clone()
                 .context("select a named entry with open_tensors or declare a default program")?;
             let mut grids = doc.interfaces.iter().filter(|(_, v)| {
-                v.contract.as_deref() == Some(nxrt_metadata::application::REGULAR_GRID)
+                steps.enabled(nxrt_metadata::application::REGULAR_GRID)
+                    && v.contract.as_deref() == Some(nxrt_metadata::application::REGULAR_GRID)
                     && v.program == doc.default
             });
             let grid = grids.next().map(|(key, _)| key.clone());
@@ -210,6 +221,7 @@ impl ApplicationModel {
                     .context("select a direct projection of one program")?
             }
         };
+        let with_generation = steps.enabled(nxrt_metadata::program::generation::CONTRACT);
         let runtime = steps.prepare(
             product,
             &[selected],
@@ -219,6 +231,12 @@ impl ApplicationModel {
             options.allocator,
         )?;
 
+        let generation =
+            if with_generation && grid.is_none() && matches!(entry, TensorEntry::Program(_)) {
+                generation::GenerationAssets::for_program(product, doc, selected)
+            } else {
+                Default::default()
+            };
         let plan = if let Some(name) = grid {
             PublicPlan::Grid(Box::new(forecast::ForecastPlan::bind(&runtime, &name)?))
         } else {
@@ -229,6 +247,8 @@ impl ApplicationModel {
             backend: Backend::Program(Box::new(ProgramOwner {
                 runtime,
                 plan,
+                generation,
+                scope: options.scope,
                 resources,
             })),
         })
@@ -274,6 +294,39 @@ impl ApplicationModel {
                 },
             },
         })?)
+    }
+    /// Call the selected tensor entry or one of its direct projections.
+    /// A model prepared for a projection stays restricted to that projection.
+    pub fn call(
+        &mut self,
+        target: &TensorEntry,
+        inputs: BTreeMap<String, Tensor>,
+        budget: crate::pipeline::program::Budget,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::pipeline::program::Committed> {
+        let Backend::Program(owner) = &mut self.backend else {
+            bail!("select a v3 tensor program")
+        };
+        let PublicPlan::Tensor { entry, .. } = &owner.plan else {
+            bail!("use open_tensors to call a grid program directly")
+        };
+        let runtime = &mut owner.runtime;
+        match (entry, target) {
+            (TensorEntry::Program(selected), TensorEntry::Program(name)) if selected == name => {
+                runtime.run(name, inputs, budget, cancelled)
+            }
+            (TensorEntry::Program(selected), TensorEntry::Projection(key))
+                if runtime.package().projection(key)?.0.program.as_ref() == Some(selected) =>
+            {
+                runtime.project(key, inputs, budget, cancelled)
+            }
+            (TensorEntry::Projection(selected), TensorEntry::Projection(key))
+                if selected == key =>
+            {
+                runtime.project(key, inputs, budget, cancelled)
+            }
+            _ => bail!("call the selected program or an authorized projection of it"),
+        }
     }
     pub fn run(&mut self, args: Inputs) -> Result<Fields> {
         let (engine, io, program) = match &mut self.backend {
