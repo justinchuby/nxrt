@@ -4,6 +4,9 @@
 //! adapters receive the resulting ordered publications; they never create,
 //! reorder, or roll back semantic output state.
 
+mod receiver;
+pub use receiver::{PublicationReceiver, PublicationView, Resolution};
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -369,6 +372,7 @@ struct RevisionStreamState {
 
 /// Validates and advances typed revision envelopes atomically per logical
 /// stream. Failed validation leaves every stream cursor unchanged.
+#[derive(Clone)]
 pub struct RevisionEnvelopeValidator {
     outputs: BTreeMap<String, WorkflowOutputFamily>,
     streams: BTreeMap<(String, OutputStreamId), RevisionStreamState>,
@@ -385,6 +389,14 @@ impl RevisionEnvelopeValidator {
     pub fn validate_and_apply(
         &mut self,
         envelope: &TypedRevisionEnvelope,
+    ) -> std::result::Result<(), RevisionEnvelopeValidationError> {
+        self.apply_with_finality(envelope, OutputFinality::Provisional)
+    }
+
+    fn apply_with_finality(
+        &mut self,
+        envelope: &TypedRevisionEnvelope,
+        finality: OutputFinality,
     ) -> std::result::Result<(), RevisionEnvelopeValidationError> {
         let output = envelope.output.clone();
         let stream = envelope.stream.0.clone();
@@ -418,7 +430,7 @@ impl RevisionEnvelopeValidator {
                 output: envelope.output.clone(),
             });
         }
-        if envelope.finality != OutputFinality::Provisional {
+        if envelope.finality != finality {
             return Err(RevisionEnvelopeValidationError::Finality {
                 output,
                 stream,
@@ -1526,6 +1538,166 @@ mod tests {
             serving: None,
             steps: Default::default(),
         }
+    }
+
+    fn receiver(workflow: &WorkflowSpec) -> PublicationReceiver {
+        PublicationReceiver::new(
+            workflow,
+            crate::application::transport::Limits {
+                items: 8.try_into().unwrap(),
+                bytes: 32.try_into().unwrap(),
+            },
+        )
+    }
+
+    #[test]
+    fn receiver_reduces_real_journals_in_both_modes() -> Result<()> {
+        use nxrt_metadata::WorkflowPublicationMode::*;
+        for mode in [CommitOnly, ProvisionalRevisions] {
+            let workflow = revision_workflow(mode);
+            let mut receiver = receiver(&workflow);
+            let mut turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(10));
+            let mut journal = OutputPublicationJournal::new(
+                turn.id(),
+                &workflow,
+                BTreeMap::new(),
+                &fixture_scope(),
+            )?;
+            for (name, op, n) in [
+                ("answer", WorkflowEmitMode::Append, Some(1)),
+                ("answer", WorkflowEmitMode::Replace, Some(2)),
+                ("tool", WorkflowEmitMode::Append, Some(9)),
+                ("answer", WorkflowEmitMode::Retract, None),
+                ("answer", WorkflowEmitMode::Append, Some(3)),
+                ("answer", WorkflowEmitMode::Append, Some(4)),
+                ("answer", WorkflowEmitMode::Finalize, None),
+            ] {
+                journal.publish(name, None, &op, n.map(value))?;
+            }
+            journal.finalize_on_commit()?;
+            let mut pending = journal.take_pending_provisionals()?;
+            if mode == ProvisionalRevisions {
+                receiver.begin(turn.id(), turn.baseline_id())?;
+                receiver.receive(&pending[0])?;
+                assert!(receiver.receive(&pending[3]).is_err());
+                let WorkflowOutputPublication::Revision(ref mut r) = pending[1] else {
+                    unreachable!()
+                };
+                r.base = OutputLineage(42);
+                assert!(receiver.receive(&pending[1]).is_err());
+                assert_eq!(
+                    receiver
+                        .preview()
+                        .unwrap()
+                        .chunks("answer", "answer")
+                        .next()
+                        .unwrap()
+                        .to_vec_i64()?,
+                    [1]
+                );
+                let WorkflowOutputPublication::Revision(ref mut r) = pending[1] else {
+                    unreachable!()
+                };
+                r.base = OutputLineage(1);
+                for frame in &pending[1..] {
+                    assert_eq!(receiver.receive(frame)?, Resolution::Pending);
+                }
+            } else {
+                assert!(pending.is_empty());
+            }
+            assert_eq!(receiver.committed().chunks("answer", "answer").count(), 0);
+            journal.record_commit(&turn.commit_runtime_participant()?)?;
+            let frames = journal.take();
+            if mode == ProvisionalRevisions {
+                assert_eq!(
+                    receiver.receive(frames.last().unwrap())?,
+                    Resolution::Committed
+                );
+                assert!(receiver.receive(frames.last().unwrap()).is_err());
+            } else {
+                assert!(receiver.deliver_committed(&frames[..6]).is_err());
+                assert_eq!(receiver.committed().chunks("answer", "answer").count(), 0);
+                receiver.deliver_committed(&frames)?;
+            }
+            assert_eq!(
+                receiver
+                    .committed()
+                    .chunks("answer", "answer")
+                    .map(|v| v.to_vec_i64().unwrap()[0])
+                    .collect::<Vec<_>>(),
+                [3, 4]
+            );
+            assert_eq!(
+                receiver
+                    .committed()
+                    .chunks("tool", "tool")
+                    .next()
+                    .unwrap()
+                    .to_vec_i64()?,
+                [9]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn receiver_preserves_committed_audio_on_abort_and_failed_delivery() -> Result<()> {
+        let mut workflow =
+            revision_workflow(nxrt_metadata::WorkflowPublicationMode::ProvisionalRevisions);
+        workflow.outputs.get_mut("answer").unwrap().family = WorkflowOutputFamily::Events;
+        let mut receiver = receiver(&workflow);
+        let pcm = |i, n| WorkflowOutputPublication::Event {
+            output: "answer".into(),
+            stream: OutputStreamId("pcm".into()),
+            sequence: OutputSequence(i),
+            payload: Value::from_slice_f32(&vec![0.25; n], &[n as i64]).unwrap(),
+            finality: OutputFinality::Provisional,
+        };
+        receiver.begin(TurnTransactionId(1), TurnBaselineId(6))?;
+        receiver.receive(&pcm(1, 4))?;
+        receiver.receive(&WorkflowOutputPublication::TransactionCommitted {
+            transaction: TurnTransactionId(1),
+            baseline: TurnBaselineId(6),
+        })?;
+        let play = |r: &PublicationReceiver| {
+            r.committed()
+                .chunks("answer", "pcm")
+                .next()
+                .unwrap()
+                .to_vec_f32()
+                .unwrap()
+        };
+        receiver.begin(TurnTransactionId(2), TurnBaselineId(7))?;
+        receiver.receive(&pcm(2, 6))?;
+        assert_eq!(play(&receiver), [0.25; 4]);
+        let abort = |sequence| WorkflowOutputPublication::AbortToBaseline {
+            transaction: TurnTransactionId(2),
+            baseline: TurnBaselineId(7),
+            reason: TurnAbortReason::ExecutionFailure,
+            streams: vec![OutputStreamBaseline {
+                output: "answer".into(),
+                stream: OutputStreamId("pcm".into()),
+                sequence,
+                head: 1,
+                lineage: 1,
+                closed: false,
+            }],
+        };
+        assert!(receiver.receive(&abort(0)).is_err());
+        assert!(receiver.preview().is_some());
+        receiver.receive(&abort(1))?;
+        assert!(receiver.preview().is_none());
+        let commit = WorkflowOutputPublication::TransactionCommitted {
+            transaction: TurnTransactionId(3),
+            baseline: TurnBaselineId(8),
+        };
+        assert!(
+            receiver
+                .deliver_committed(&[pcm(2, 5), pcm(3, 5), commit])
+                .is_err()
+        );
+        assert_eq!(play(&receiver), [0.25; 4]);
+        Ok(())
     }
 
     fn revisions() -> RevisionEnvelopeValidator {

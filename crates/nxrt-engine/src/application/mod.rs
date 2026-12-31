@@ -79,7 +79,7 @@ impl ApplicationSession {
             transform: self.program.as_ref().map(|p| &p.transform),
         })?)
     }
-    pub fn run(&mut self, args: Inputs) -> Result<Fields> {
+    fn validate_args(&self, args: &Inputs) -> Result<()> {
         for name in args.keys() {
             ensure!(
                 self.io.inputs.contains_key(name),
@@ -98,6 +98,11 @@ impl ApplicationSession {
                 "supply at most one input from {group:?}"
             );
         }
+        Ok(())
+    }
+
+    pub fn run(&mut self, args: Inputs) -> Result<Fields> {
+        self.validate_args(&args)?;
         match &self.program {
             None => run_tensors(&mut self.engine, &self.io, args),
             Some(program) => {
@@ -132,7 +137,7 @@ fn request() -> PipelineGenerateRequest {
     PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(Vec::new())))
 }
 
-fn run_tensors(engine: &mut Engine, io: &ApplicationIo, mut args: Inputs) -> Result<Fields> {
+fn tensor_request(io: &ApplicationIo, mut args: Inputs) -> Result<PipelineGenerateRequest> {
     let mut q = request();
     for (name, input) in &io.inputs {
         let Input::Tensor {
@@ -161,8 +166,12 @@ fn run_tensors(engine: &mut Engine, io: &ApplicationIo, mut args: Inputs) -> Res
             crate::pipeline::native_tensor_to_value("application", name, t)?,
         );
     }
+    Ok(q)
+}
+
+fn run_tensors(engine: &mut Engine, io: &ApplicationIo, args: Inputs) -> Result<Fields> {
     engine
-        .run_pipeline(q)?
+        .run_pipeline(tensor_request(io, args)?)?
         .into_iter()
         .map(|(name, value)| {
             let shape = value

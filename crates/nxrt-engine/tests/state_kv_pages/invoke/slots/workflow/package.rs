@@ -2192,5 +2192,18 @@ fn sdk_tensor_model_checks_logical_ports_before_independent_calls() -> anyhow::R
             [5.75, 8., 5.75, 8.]
         );
     }
+    let limits = nxrt_engine::application::transport::Limits {
+        items: 32.try_into()?,
+        bytes: 4096.try_into()?,
+    };
+    let (outputs, receiver) = prepared.run_published(&feeds, limits)?;
+    let reduced = receiver
+        .committed()
+        .chunks("average", "average")
+        .map(|chunk| chunk.to_vec_f32())
+        .collect::<Result<Vec<_>, _>>()?
+        .concat();
+    assert_eq!(reduced, outputs.aggregate("average").unwrap().to_vec_f32()?);
+    assert_eq!(reduced, [5.75, 8., 5.75, 8.]);
     Ok(())
 }
