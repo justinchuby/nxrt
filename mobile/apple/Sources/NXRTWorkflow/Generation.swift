@@ -1,7 +1,6 @@
 import CNXRT
 import Foundation
 import NXRT
-import NXRTWorkflow
 
 fileprivate enum Prompt: Sendable {
   case raw(String)
@@ -17,57 +16,46 @@ public enum GenerationEvent: Sendable, Equatable {
   public enum FinishReason: Sendable {
     case maxTokens, eos, stopSequence, length, indentationLimit, predictionTimeLimit, toolCalls, other
 
-    fileprivate init(_ reason: OgeFinish) {
+    fileprivate init(_ reason: NxrtFinish) {
       switch reason {
-      case OGE_FINISH_MAX_TOKENS: self = .maxTokens
-      case OGE_FINISH_EOS: self = .eos
-      case OGE_FINISH_STOP_SEQUENCE: self = .stopSequence
-      case OGE_FINISH_LENGTH: self = .length
-      case OGE_FINISH_INDENTATION_LIMIT: self = .indentationLimit
-      case OGE_FINISH_PREDICTION_TIME_LIMIT: self = .predictionTimeLimit
-      case OGE_FINISH_TOOL_CALLS: self = .toolCalls
+      case NXRT_FINISH_MAX_TOKENS: self = .maxTokens
+      case NXRT_FINISH_EOS: self = .eos
+      case NXRT_FINISH_STOP_SEQUENCE: self = .stopSequence
+      case NXRT_FINISH_LENGTH: self = .length
+      case NXRT_FINISH_INDENTATION_LIMIT: self = .indentationLimit
+      case NXRT_FINISH_PREDICTION_TIME_LIMIT: self = .predictionTimeLimit
+      case NXRT_FINISH_TOOL_CALLS: self = .toolCalls
       default: self = .other
       }
     }
   }
 }
 
-private func failure(_ operation: String) -> NXRTError {
-  NXRTError(operation + " failed: " + (oge_last_error().map { String(cString: $0) } ?? "unknown engine error"))
-}
-
-/// A text decoder or a managed .nxrtpackage with a default text generation workflow.
-public final class GenerationModel: Sendable {
-  private let worker = Worker()
-  private let gate = Gate()
-  private init() {}
-
-  private static func localPath(_ url: URL) throws -> String {
+extension Model {
+  /// Bind a decoder directory or a managed package with a default text workflow.
+  public static func openDecoder(_ url: URL) async throws -> Model {
     try Task.checkCancellation()
     let path = url.path(percentEncoded: false)
     guard url.isFileURL, !path.isEmpty, !path.utf8.contains(0) else {
-      throw NXRTError("Download the decoder or package first and pass a local URL without NUL bytes.")
+      throw NXRTError("Provide a local decoder URL without NUL bytes.")
     }
-    return path
-  }
-
-  public static func load(_ url: URL) async throws -> GenerationModel {
-    let path = try localPath(url)
-    let model = GenerationModel()
-    try await model.worker.start(release: { oge_engine_free($0) }) {
-      guard let engine = oge_engine_load(path) else { throw failure("Loading " + path) }
-      return engine
+    let worker = Worker()
+    try await worker.start(release: { nxrt_release_workflow_model($0) }) {
+      var handle: OpaquePointer?
+      try check(nxrt_open_decoder(path, &handle), "Opening decoder")
+      guard let handle else { throw NXRTError("Missing decoder handle.") }
+      return handle
     }
-    return model
+    return try await describe(worker, decoder: true)
   }
 
   /// Scope one or more turns to a local model. Always await native teardown
   /// before returning the result or propagating an error, including cancellation.
-  public static func withModel<Value: Sendable>(
+  public static func withDecoder<Value: Sendable>(
     _ url: URL, isolation: isolated (any Actor)? = #isolation,
-    _ body: (GenerationModel) async throws -> Value
+    _ body: (Model) async throws -> Value
   ) async throws -> Value {
-    let model = try await load(url)
+    let model = try await openDecoder(url)
     do {
       let value = try await body(model)
       await model.close()
@@ -90,19 +78,9 @@ public final class GenerationModel: Sendable {
     Generation(model: self, prompt: .chat(messages), limit: maxNewTokens)
   }
 
-  /// Cancel outstanding demand and wait asynchronously for owner-thread teardown.
-  public func close() async {
-    gate.close()
-    await withCheckedContinuation { worker.stop($0) }
-  }
-
-  deinit {
-    gate.close()
-    worker.stop(nil)
-  }
-
   fileprivate func start(_ turn: Turn, prompt: Prompt, limit: Int) throws {
     guard limit > 0 else { throw NXRTError("Use a positive maxNewTokens for text generation.") }
+    guard let gate = decoderGate else { throw NXRTError("Open a decoder before generating text.") }
     try gate.admit(turn)
     do {
       try worker.submit { [gate] handle in
@@ -118,12 +96,12 @@ public final class GenerationModel: Sendable {
 }
 
 // Serialize admission against close. Never hold this lock across native work.
-private final class Gate: @unchecked Sendable {
+final class DecoderGate: @unchecked Sendable {
   private let lock = NSLock()
   private var current: Turn?
   private var closed = false
 
-  func admit(_ turn: Turn) throws {
+  fileprivate func admit(_ turn: Turn) throws {
     try lock.withLock {
       guard !closed else { throw NXRTError("Generation model closed. Load a new model.") }
       if let current, !current.cancelled {
@@ -133,7 +111,7 @@ private final class Gate: @unchecked Sendable {
     }
   }
 
-  func release(_ turn: Turn) {
+  fileprivate func release(_ turn: Turn) {
     lock.withLock { if current === turn { current = nil } }
   }
 
@@ -148,7 +126,7 @@ private final class Gate: @unchecked Sendable {
 
 public struct Generation: AsyncSequence, Sendable {
   public typealias Element = GenerationEvent
-  fileprivate let model: GenerationModel
+  fileprivate let model: Model
   fileprivate let prompt: Prompt
   fileprivate let limit: Int
 
@@ -196,14 +174,14 @@ public struct Generation: AsyncSequence, Sendable {
   }
 }
 
-// One waiter, no event queue. Only the native owner thread waits on this
-// condition. It cannot leave the callback until another next() or cancellation.
+// The worker reads one native event per demand. Rust owns queue credit and
+// cancellation. Never hold the condition across a blocking stream read.
 private final class Turn: @unchecked Sendable {
   private typealias Waiter = CheckedContinuation<GenerationEvent, any Error>
   private let condition = NSCondition()
   private var demand: Waiter?
   private var terminal: Result<GenerationEvent, any Error>?
-  private var request: OpaquePointer?
+  private var request: StreamRun?
   private var stopped = false
   private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -212,7 +190,7 @@ private final class Turn: @unchecked Sendable {
   func cancel() {
     condition.withLock {
       stopped = true
-      if let request { oge_generation_cancel(request) }
+      request?.cancel()
       condition.signal()
     }
   }
@@ -261,51 +239,40 @@ private final class Turn: @unchecked Sendable {
     }
   }
 
-  private func deliver(_ event: GenerationEvent) -> UInt8 {
-    condition.lock()
-    defer { condition.unlock() }
-    while demand == nil && !stopped { condition.wait() }
-    guard !stopped, let waiter = demand else { return 0 }
-    demand = nil
-    waiter.resume(returning: event)
-    while demand == nil && !stopped { condition.wait() }
-    return stopped ? 0 : 1
-  }
-
   func run(_ handle: OpaquePointer, prompt: Prompt, limit: Int) throws -> GenerationEvent {
-    guard let control = oge_generation_new(handle) else { throw failure("Creating request") }
+    let input: Data
+    let chat: Int32
+    switch prompt {
+    case .raw(let text): input = Data(text.utf8); chat = 0
+    case .chat(let messages): input = try JSONEncoder().encode(messages); chat = 1
+    }
+    var stream: OpaquePointer?
+    try input.withUnsafeBytes { bytes in
+      try check(nxrt_start_decoder(handle, bytes.bindMemory(to: UInt8.self).baseAddress,
+                                   bytes.count, chat, limit, 1, 1 << 20, &stream), "Starting decoder")
+    }
+    let reader = try StreamRun(handle: stream)
     defer {
       condition.withLock { request = nil }
-      oge_generation_free(control)
+      reader.close()
     }
-    try condition.withLock {
-      if stopped { throw CancellationError() }
-      request = control
-    }
-    let context = Unmanaged.passUnretained(self).toOpaque()
-    let receive: OgeTokenFn = { context, id, data, count in
-      guard let context else { return 0 }
-      let turn = Unmanaged<Turn>.fromOpaque(context).takeUnretainedValue()
-      let text = String(decoding: UnsafeBufferPointer(start: data, count: count), as: UTF8.self)
-      return turn.deliver(.token(id: id, text: text))
-    }
-    let result: OgeFinish
-    switch prompt {
-    case .raw(let text):
-      result = text.utf8CString.withUnsafeBytes { bytes in
-        oge_engine_stream(handle, control, bytes.bindMemory(to: UInt8.self).baseAddress,
-                          bytes.count - 1, limit, receive, context)
+    condition.withLock { request = reader }
+    while true {
+      try condition.withLock {
+        while demand == nil && !stopped { condition.wait() }
+        if stopped { throw CancellationError() }
       }
-    case .chat(let messages):
-      result = try JSONEncoder().encode(messages).withUnsafeBytes { bytes in
-        oge_engine_stream_chat(handle, control, bytes.bindMemory(to: UInt8.self).baseAddress,
-                               bytes.count, limit, receive, context)
+      guard let event = try reader.nextStep(operation: 4, terminal: {
+        GenerationEvent.finished(.init($0))
+      }, project: { .token(id: $1.token, text: $0) }) else {
+        throw NXRTError("Decoder ended without a finish reason.")
       }
-    }
-    switch result {
-    case OGE_FINISH_ERROR: throw failure("Generating text")
-    case OGE_FINISH_CANCELLED: throw CancellationError()
-    default: return .finished(.init(result))
+      if case .finished = event { return event }
+      try condition.withLock {
+        guard !stopped else { throw CancellationError() }
+        demand?.resume(returning: event)
+        demand = nil
+      }
     }
   }
 }

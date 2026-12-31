@@ -46,11 +46,11 @@ class AppleProviderBoundary(unittest.TestCase):
         base = "nxrt-mobile-capi v1\nnxrt-ep-cpu v1\nnxrt-ep-drift v1\n"
         with patch("verify_apple_mobile.subprocess.check_output") as tree:
             tree.return_value = base
-            check_dependencies("aarch64-apple-ios", "genai")
+            check_dependencies("aarch64-apple-ios", "workflow")
             for package in ("nxrt-ane-bindings", "nxrt-ep-ane"):
                 tree.return_value = base + f"{package} v1 (/path with spaces) (*)\n"
                 with self.assertRaisesRegex(SystemExit, package):
-                    check_dependencies("aarch64-apple-ios", "genai")
+                    check_dependencies("aarch64-apple-ios", "workflow")
             tree.return_value = ""
             with self.assertRaisesRegex(SystemExit, "missing mobile CPU"):
                 check_dependencies("aarch64-apple-ios", "sdk")

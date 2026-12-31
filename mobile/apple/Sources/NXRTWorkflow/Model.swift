@@ -138,8 +138,10 @@ public final class Model: Sendable {
   /// Complete Rust projection, including logical keys, constraints and defaults.
   public let descriptorData: Data
   let worker: Worker
+  let decoderGate: DecoderGate?
 
-  private init(worker: Worker, data: Data) throws {
+  private init(worker: Worker, data: Data, decoder: Bool) throws {
+    decoderGate = decoder ? DecoderGate() : nil
     self.worker = worker
     descriptorData = data
     descriptors = try JSONDecoder().decode([Descriptor].self, from: data)
@@ -194,6 +196,10 @@ public final class Model: Sendable {
       guard let handle else { throw NXRTError("Missing inspected model handle.") }
       return handle
     }
+    return try await describe(worker)
+  }
+
+  static func describe(_ worker: Worker, decoder: Bool = false) async throws -> Model {
     do {
       let data = try await worker.perform { handle in
         var bytes: UnsafePointer<UInt8>?
@@ -202,7 +208,7 @@ public final class Model: Sendable {
         guard let bytes, size > 0 else { throw NXRTError("Missing model descriptors.") }
         return Data(bytes: bytes, count: size)
       }
-      return try Model(worker: worker, data: data)
+      return try Model(worker: worker, data: data, decoder: decoder)
     } catch {
       await withCheckedContinuation { worker.stop($0) }
       throw error
@@ -247,8 +253,11 @@ public final class Model: Sendable {
     return TensorModel(model: self)
   }
 
-  public func close() async { await withCheckedContinuation { worker.stop($0) } }
-  deinit { worker.stop(nil) }
+  public func close() async {
+    decoderGate?.close()
+    await withCheckedContinuation { worker.stop($0) }
+  }
+  deinit { decoderGate?.close(); worker.stop(nil) }
 }
 
 /// Retains its originating model. Closing either handle ends the shared scope.

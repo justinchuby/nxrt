@@ -50,14 +50,10 @@ jobs:
           rustc -Vv
           xcodebuild -version
           python3 -m unittest discover -s scripts -p test_verify_mobile_archive.py
-          IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo check --locked -p nxrt-genai-capi \
-            --target aarch64-apple-ios --target aarch64-apple-ios-sim
           mobile/apple/stage-swift.sh
           mobile/apple/check-swift.sh
           mobile/apple/stage-swift.sh --workflow
           mobile/apple/check-swift.sh --workflow
-          mobile/apple/stage-swift.sh --genai
-          mobile/apple/check-swift.sh --genai
           python3 - <<'PYTHON'
           import json
           from pathlib import Path
@@ -69,7 +65,7 @@ jobs:
               raise SystemExit("Resolve Playground and NXRTHuggingFace with the same SwiftPM pins")
           PYTHON
           swift test --package-path mobile/apple/HuggingFace --force-resolved-versions
-          NXRT_SWIFT_DISTRIBUTION="$PWD/mobile/apple/Artifacts/release-genai" \
+          NXRT_SWIFT_DISTRIBUTION="$PWD/mobile/apple/Artifacts/release-workflow" \
             mobile/apple/check-ios.sh --simulator --playground
           cd mobile/apple
           xcodebuild -project Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
@@ -96,7 +92,6 @@ jobs:
             mobile/apple/Artifacts/build-info.txt
             mobile/apple/Artifacts/release/
             mobile/apple/Artifacts/release-workflow/
-            mobile/apple/Artifacts/release-genai/
           compression-level: 0
           retention-days: 7
           if-no-files-found: error

@@ -6,9 +6,8 @@ version=$(python3 -c 'import tomllib; print(tomllib.load(open("../../Cargo.toml"
 suffix=""
 case "${1:-}" in
     --workflow) suffix=-workflow ;;
-    --genai) suffix=-genai ;;
     "") ;;
-    *) echo "Usage: $0 [--workflow|--genai]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--workflow]" >&2; exit 2 ;;
 esac
 dir="${NXRT_SWIFT_DISTRIBUTION:-$PWD/Artifacts/release$suffix}"
 ( cd "$dir" && shasum -a 256 -c SHA256SUMS ) || {
@@ -24,5 +23,4 @@ mkdir "$work/client"
 cp -R consumer/Package.swift consumer/Sources "$work/client/"
 cd "$work/client"
 if [[ -n $suffix ]]; then export NXRT_CHECK_WORKFLOW=1; else export NXRT_CHECK_WORKFLOW=0; fi
-if [[ $suffix == -genai ]]; then export NXRT_CHECK_GENAI=1; else export NXRT_CHECK_GENAI=0; fi
 swift run -c release Check "$version" ../sdk/native/relu.onnx.textproto ../sdk/catalog/mnist.json

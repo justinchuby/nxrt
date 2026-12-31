@@ -1,6 +1,5 @@
 import CryptoKit
 import NXRTWorkflow
-import NXRTGenAI
 import Foundation
 import NXRT
 import NXRTHub
@@ -1499,7 +1498,7 @@ private struct PackageGeneration: View {
     do {
       let url = try await entry.open()
       try checkAdmission()
-      try await GenerationModel.withModel(url) { model in
+      try await Model.withDecoder(url) { model in
         try checkAdmission()
         status = "Generating…"
         let stream = chat ? model.chat(history + [.init(.user, prompt)], maxNewTokens: 128)

@@ -411,12 +411,8 @@ for (source, destination) in [(direct, packaged), (packaged, direct), (packaged,
 }
 print("NXRT state handoff passed")
 
-#if CHECK_GENAI || CHECK_WORKFLOW
+#if CHECK_WORKFLOW
 import NXRTWorkflow
-#endif
-
-#if CHECK_GENAI
-import NXRTGenAI
 
 // Run the same graph through the public metadata contract of the packaged SDK.
 do {
@@ -452,7 +448,7 @@ do {
 }
 
 let package = file.deletingLastPathComponent().appendingPathComponent("generation.nxrtpackage")
-let events = try await GenerationModel.withModel(package) { decoder in
+let events = try await Model.withDecoder(package) { decoder in
   var result: [GenerationEvent] = []
   for try await event in decoder.generate("user hello assistant", maxNewTokens: 3) {
     result.append(event)
@@ -478,7 +474,7 @@ let events = try await GenerationModel.withModel(package) { decoder in
 }
 precondition(events == [.token(id: 4, text: "reply"), .token(id: 5, text: ""), .finished(.eos)])
 let conversation = file.deletingLastPathComponent().appendingPathComponent("chat.nxrtpackage")
-try await GenerationModel.withModel(conversation) { decoder in
+try await Model.withDecoder(conversation) { decoder in
   let first = ChatMessage(.user, "hello")
   let next = ChatMessage(.user, "hello hello")
   for (history, expected) in [([first], "reply"),
@@ -492,6 +488,33 @@ try await GenerationModel.withModel(conversation) { decoder in
     }
     precondition(result == expected && terminal == .finished(.eos))
   }
+}
+let stagedDecoder = native.appendingPathComponent("tiny-llm")
+let localDecoder = native.appendingPathComponent("../../tests/fixtures/tiny-llm").standardizedFileURL
+let decoderRoot = FileManager.default.fileExists(atPath: stagedDecoder.path) ? stagedDecoder : localDecoder
+try await Model.withDecoder(decoderRoot) { decoder in
+  let sequence = decoder.generate("a", maxNewTokens: 3)
+  let paused = sequence.makeAsyncIterator()
+  let first = try await paused.next()
+  do {
+    _ = try await sequence.makeAsyncIterator().next()
+    preconditionFailure("Concurrent decoder turn accepted")
+  } catch is NXRTError {}
+  await paused.cancelAndWait()
+  var retry: [GenerationEvent] = []
+  for try await event in sequence { retry.append(event) }
+  precondition(retry.count == 4 && retry.first == first && retry.last == .finished(.maxTokens))
+  for try await _ in sequence { break }
+  let active = sequence.makeAsyncIterator()
+  let token = try await active.next()
+  precondition(token == first)
+  async let one: Void = decoder.close()
+  async let two: Void = decoder.close()
+  _ = await (one, two)
+  do {
+    _ = try await active.next()
+    preconditionFailure("Closed decoder returned another event")
+  } catch is CancellationError {}
 }
 print("NXRT packaged generation passed")
 #endif

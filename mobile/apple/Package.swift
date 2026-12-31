@@ -41,10 +41,3 @@ if FileManager.default.fileExists(
   package.targets.append(.target(name: "NXRTWorkflow", dependencies: ["NXRT", "CNXRT"]))
   package.targets.append(.testTarget(name: "NXRTWorkflowTests", dependencies: ["NXRTWorkflow", "NXRT"]))
 }
-if FileManager.default.fileExists(
-  atPath: Context.packageDirectory + "/Artifacts/CNXRT.xcframework/macos-arm64/Headers/onnx_genai.h"
-) {
-  package.products.append(.library(name: "NXRTGenAI", targets: ["NXRTGenAI", "NXRTWorkflow"]))
-  package.targets.append(.target(name: "NXRTGenAI", dependencies: ["NXRT", "CNXRT", "NXRTWorkflow"]))
-  package.targets.append(.testTarget(name: "NXRTGenAITests", dependencies: ["NXRTGenAI", "NXRT", "NXRTWorkflow"]))
-}

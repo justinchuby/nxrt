@@ -26,7 +26,7 @@ See the [universal SDK design](../docs/architecture/SDK_DESIGN.md) and [streamin
 
 ## Inspect a local model and run independent calls
 
-In the workflow or GenAI distribution, inspect the package before loading its graphs.
+In the Workflow distribution, inspect the package before loading its graphs.
 A descriptor with status `needs_preparation` still needs graph, placement
 and memory checks. Inspect the full UTF-8 descriptor document through Swift
 `descriptorData` or Kotlin `descriptorJson` for input and output contracts.
@@ -417,7 +417,7 @@ the caller at dequeue. Account separately for results retained by the app.
 
 ## Stream paired speech
 
-The workflow and GenAI distributions expose `pkg.nxrt.speech.encoder_decoder` version 1.
+The Workflow distributions expose `pkg.nxrt.speech.encoder_decoder` version 1.
 Inspect `model.speech` for its sample rate, window and overlap sizes,
 languages and modes. Use a new inspection for a different prepared interface.
 Feed contiguous normalized mono float samples at that rate. Set the window
@@ -580,7 +580,7 @@ Simulator timings and resident memory do not establish device performance.
 
 ## Run a workflow
 
-The optional workflow and GenAI distributions expose `Workflow` in Swift and Kotlin.
+The optional Workflow distributions expose `Workflow` in Swift and Kotlin.
 The Rust engine loads a directory containing inference metadata and local
 artifacts, or a managed `.nxrtpackage`. Application code uses logical input
 and output names. The same API works after graph ports are renamed in metadata.
@@ -1201,7 +1201,7 @@ commit and run attempt when matching the Android binaries and symbols.
 
 | Artifact prefix | Contents |
 | --- | --- |
-| `nxrt-apple-` | `release/`, `release-workflow/` and `release-genai/` with SwiftPM and XCFramework ZIPs, inventories, SHA-256 sums and a GenAI Playground project |
+| `nxrt-apple-` | `release/` and `release-workflow/` with SwiftPM and XCFramework ZIPs, inventories, SHA-256 sums and a Workflow Playground project |
 | `nxrt-maven-` | Local repository with all six Android coordinates, sources, Playground ZIP, inventory and symbol index |
 | `nxrt-android-symbols-` | Matching unstripped JNI libraries by variant and ABI, with SHA-256 sums |
 
@@ -1226,7 +1226,7 @@ app-side native compilation is required. Xcode and Gradle need their normal
 third-party dependencies available for the first build. Model weights are
 downloaded separately when requested.
 
-**iOS** — Extract `release-genai/nxrt-swift-genai-<version>.zip` with
+**iOS** — Extract `release-workflow/nxrt-swift-workflow-<version>.zip` with
 Archive Utility or `ditto -x -k`. Preserve the executable bit on
 `sdk/apple/embed-metal.sh`. Open `sdk/apple/Playground/Playground.xcodeproj`
 in Xcode on an Apple Silicon Mac, select the `PlaygroundDeviceTests` scheme and
@@ -1263,7 +1263,7 @@ Python 3.11+ and the [standalone checker](sdk_inventory.py).
 ```sh
 version=0.1.0-dev.9
 python3 mobile/sdk_inventory.py apple mobile/apple/Artifacts/release "$version"
-python3 mobile/sdk_inventory.py apple-genai mobile/apple/Artifacts/release-genai "$version"
+python3 mobile/sdk_inventory.py apple-workflow mobile/apple/Artifacts/release-workflow "$version"
 python3 mobile/sdk_inventory.py android mobile/android/build/maven "$version"
 ```
 

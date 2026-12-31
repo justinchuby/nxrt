@@ -1,14 +1,13 @@
 import Foundation
 import NXRT
-import NXRTGenAI
 import NXRTWorkflow
 import Testing
 
-private func loadDecoder() async throws -> GenerationModel {
+private func loadDecoder() async throws -> Model {
   let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
   let local = file.appendingPathComponent("../../../../tests/fixtures/tiny-llm")
   let staged = file.appendingPathComponent("../../../native/tiny-llm")
-  return try await GenerationModel.load(FileManager.default.fileExists(atPath: staged.path) ? staged : local)
+  return try await Model.openDecoder(FileManager.default.fileExists(atPath: staged.path) ? staged : local)
 }
 
 private func collect(_ sequence: Generation) async throws -> [GenerationEvent] {
@@ -82,7 +81,7 @@ func managedArchiveCancellationAndEOS() async throws {
   await #expect(throws: NXRTError.self) {
     try await Model.checkTextGeneration(package.deletingLastPathComponent().appendingPathComponent("external.nxrtpackage"))
   }
-  let model = try await GenerationModel.load(package)
+  let model = try await Model.openDecoder(package)
   await #expect(throws: NXRTError.self) { try await collect(model.chat([])) }
   let sequence = model.chat([.init(.user, "hello")], maxNewTokens: 3)
   let turn = sequence.makeAsyncIterator()
@@ -109,10 +108,10 @@ func scopedCancellationAndFailure() async throws {
   let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .appendingPathComponent("../../../native/generation.nxrtpackage")
   let prompt = "user hello assistant"
-  var held: GenerationModel?
+  var held: Model?
   enum ConsumerFailure: Error { case stop }
   do {
-    try await GenerationModel.withModel(package) { model in
+    try await Model.withDecoder(package) { model in
       held = model
       let sequence = model.generate(prompt)
       let first = sequence.makeAsyncIterator()
@@ -131,7 +130,7 @@ func scopedCancellationAndFailure() async throws {
   } catch ConsumerFailure.stop {}
   let closed = try #require(held)
   await #expect(throws: NXRTError.self) { try await collect(closed.generate(prompt)) }
-  let events = try await GenerationModel.withModel(package) { model in
+  let events = try await Model.withDecoder(package) { model in
     try await collect(model.generate(prompt))
   }
   #expect(events.last == .finished(.eos))
@@ -141,7 +140,7 @@ func scopedCancellationAndFailure() async throws {
 func fullHistoryChangesTheNextReply() async throws {
   let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .appendingPathComponent("../../../native/chat.nxrtpackage")
-  try await GenerationModel.withModel(package) { model in
+  try await Model.withDecoder(package) { model in
     let first = ChatMessage(.user, "hello")
     let next = ChatMessage(.user, "hello hello")
     let reply = GenerationEvent.token(id: 4, text: "reply")
