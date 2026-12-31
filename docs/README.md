@@ -13,6 +13,7 @@ cited build and measurement date separately when assessing performance.
 
 - **Run or serve a model** · [CLI](../crates/nxrt-cli/README.md) · [Server and APIs](server/README.md) · [Rust serving](server/RUST_SERVING.md)
 - **Build a model** · [Import, adapters and workflows](genai/README.md) · [State and checkpoints](state/README.md)
+- **Implement the contract** · [Inference metadata specification](../specs/INFERENCE_METADATA.md) · [JSON Schema](../schema/README.md) · [Specifications](../specs/README.md)
 - **Understand the design** · [White paper](whitepaper/README.md) · [Diagrams by scenario](architecture/decisions/README.md#find-a-diagram-by-scenario)
 - **Check a claim** · [Workflow performance](testing/WORKFLOW_PERFORMANCE_CONFORMANCE.md) · [Validation receipts](validation/) · [Historical designs](archive/README.md)
 
@@ -106,7 +107,7 @@ Read the [plugin ABI](architecture/EP_PLUGIN_ABI.md),
 The [model guide](genai/README.md) connects importers, package formats,
 audio processing, LoRA, token policy and workflows. Start with
 [authoring](genai/AUTHORING_GUIDE.md) or go straight to the
-[metadata contract](genai/INFERENCE_METADATA_DECISIONS.md). See
+[metadata contract](../specs/INFERENCE_METADATA.md). See
 [chained speculation](genai/CHAINED_SPECULATIVE_EVIDENCE.md) for the
 required package evidence.
 

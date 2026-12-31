@@ -1,6 +1,6 @@
 # Inference metadata specification
 
-Status: **Normative for v2** · [Architecture and rationale](../architecture/INFERENCE_METADATA.md) · [Wire schema](../../schema/inference_metadata.schema.json)
+**Normative for v2** · [Architecture and rationale](../docs/architecture/INFERENCE_METADATA.md) · [Wire schema](../schema/inference_metadata.schema.json)
 
 This is the normative specification of the portable inference-metadata contract.
 It defines the target contract independently of any current parser, runtime,
@@ -218,7 +218,7 @@ that reads one. A single decoder declares its graph ABI exactly where every
 other package does: `pipeline.workflow.components.<c>.ports` with `ports.roles`,
 and the `state_service` group that owns its cache. A document still carrying the
 retired block is refused at load with an error naming the offline conversion, so
-the failure is actionable rather than a puzzled "declares no workflow". §18.1
+the failure is actionable rather than a puzzled "declares no workflow". [Section 18](#18-migration)
 records the completed removal.
 
 ### 4.2 Strictness
@@ -259,7 +259,7 @@ comment never creates an extension point or changes the canonical YAML object.
 
 The required core wire spelling is `schema_version: v2`. This revision splits
 group management from typed bindings and introduces native opaque state slots.
-The [rebuild guide](AUTHORING_GUIDE.md#rebuilding-a-v1-document) lists the
+The [rebuild guide](../docs/genai/AUTHORING_GUIDE.md#rebuilding-a-v1-document) lists the
 changes. Writers emit the revision even if no optional section is present.
 Readers check it before interpreting fields. Missing, null and noncanonical
 revisions fail closed. A well-formed older or newer revision raises
@@ -339,7 +339,7 @@ typed identity/version surface (for example `package.tool_protocol`, a component
 contract or adapter ABI, a checkpoint adapter, or `speculative`). The reader
 **MUST** select that exact pair or fail before execution; names, model families,
 backends, and fallback guesses never select one. The generated
-[`METADATA_EXTENSION_REGISTRY.md`](METADATA_EXTENSION_REGISTRY.md) lists every
+[`METADATA_EXTENSION_REGISTRY.md`](../docs/genai/METADATA_EXTENSION_REGISTRY.md) lists every
 built-in extension, schema floor, declaration surface, admission consumer, and
 support status.
 
@@ -833,7 +833,7 @@ a native contract violation requires state reset. It declares a default mode and
 model-authored conditioning template with explicit voice/language policies.
 Its outputs are final PCM/token vectors, response completion and input-readiness
 bools, and actual per-quantum token counts. The exact operation and tensor contracts are
-specified in [Realtime audio](../server/REALTIME.md). The task ABI version is independent
+specified in [Realtime audio](../docs/server/REALTIME.md). The task ABI version is independent
 of the core document revision.
 
 The workflow owns all codec/conversation state and numerical computation.
@@ -895,7 +895,7 @@ set.
 A group declares what the state means. Management rules such as branch access
 and coordinated recovery apply independently of its binding. For native
 opaque ports, use `workflow.slot_groups` with qualified types, initializers
-and explicit [component bindings](AUTHORING_GUIDE.md#opaque-slots-shared-by-graph-components).
+and explicit [component bindings](../docs/genai/AUTHORING_GUIDE.md#opaque-slots-shared-by-graph-components).
 Do not supply a tensor axis or physical KV layout for an opaque slot.
 A direct graph caller can pass state values without a workflow document.
 
@@ -1365,7 +1365,7 @@ boundaries. Geometry and table contents are package facts; placement, sharding,
 offload, prefetch, and memory budgets are runtime policy.
 
 The checked-in Qwen4-Exp equation/vector provenance is documented in
-[`QWEN4_EXP_PLE_REFERENCE.md`](QWEN4_EXP_PLE_REFERENCE.md). It is deterministic
+[`QWEN4_EXP_PLE_REFERENCE.md`](../docs/genai/QWEN4_EXP_PLE_REFERENCE.md). It is deterministic
 synthetic-weight conformance evidence, not an official-checkpoint parity claim.
 
 ---
@@ -1499,7 +1499,7 @@ pre-proposal snapshot and replay the accepted prefix. Use
 On failure, keep the previously committed versions.
 
 The complete config is
-[`20-qwen3_5-hybrid-speculative-decoding.yaml`](../../examples/inference_metadata/catalogue/20-qwen3_5-hybrid-speculative-decoding.yaml).
+[`20-qwen3_5-hybrid-speculative-decoding.yaml`](../examples/inference_metadata/catalogue/20-qwen3_5-hybrid-speculative-decoding.yaml).
 Its proposer is independent and recomputed from committed tokens. A persistent
 draft model needs its own state groups in `rollback_state`; mutable target state
 is not `shared_state` unless both graph ABIs truly share that exact state.
@@ -2020,11 +2020,11 @@ specification.
 
 ### A.1 Request-aligned decoder
 
-Follow the [complete decoder declaration](../../examples/inference_metadata/catalogue/01-gemma4-text-decoder.yaml).
+Follow the [complete decoder declaration](../examples/inference_metadata/catalogue/01-gemma4-text-decoder.yaml).
 One invocation binds the current token IDs and two kinds of attention
 history. It publishes logits. The serving bindings associate key and value
 ports with the correct layer and update rule. The caller supplies the next
-invocation. For a package-owned loop, compare the [weather rollout](../../examples/inference_metadata/catalogue/14-weathernext-rollout.yaml)
+invocation. For a package-owned loop, compare the [weather rollout](../examples/inference_metadata/catalogue/14-weathernext-rollout.yaml)
 and follow its carried forecast to the final emit.
 
 ### A.2 Native grammar component
@@ -2405,7 +2405,7 @@ are opaque application uint8 vectors; workflow steps own vision preprocessing.
 The core document declares v2. The shared encoded-image
 endpoint resolver also serves reranking, with no model-name inference or
 backward aliases. Task-owned media does not become an ordinary chat Media role.
-See [SystemOne](../server/SYSTEMONE.md) for preparation, request order, limits and usage.
+See [SystemOne](../docs/server/SYSTEMONE.md) for preparation, request order, limits and usage.
 
 ### 10.8 Reusable audio preprocessing
 
@@ -2468,7 +2468,7 @@ when reading waveform instead of borrowing an unrelated branch's analysis rate.
 Unsupported operations fail during compilation instead of silently doing nothing.
 These existing fields need no schema bump; pre-release metadata callers must
 author the transforms they need. Both admitted audio adapter ABIs execute these
-semantics. See [executable audio preprocessing](AUDIO_PREPROCESSING.md).
+semantics. See [executable audio preprocessing](../docs/genai/AUDIO_PREPROCESSING.md).
 
 ## Executable frame transcription profiles
 
@@ -2482,7 +2482,7 @@ input authority. The executing package resolves tokenizer class names itself.
 CTC repeat/blank order, ignored classes, delimiter rendering and per-request
 output budgets execute independently of any autoregressive generation path.
 The existing serialized fields require no schema or adapter ABI bump. See
-[file transcription](../server/TRANSCRIPTION.md) for the wire protocol, usage units,
+[file transcription](../docs/server/TRANSCRIPTION.md) for the wire protocol, usage units,
 resource bounds and remaining generative-audio work.
 
 
@@ -2537,7 +2537,7 @@ call. Tools are returned to the external harness for execution.
 OpenAI chat, Responses and Messages share the prepared channel projection and
 consume typed Engine observations. Realtime additionally requires explicit `realtime.text_framing`: either a complete
 emitted document or the actual rendered response-start prefill. See
-[Realtime framing](CHANNEL_XML_REALTIME.md); absent or incompatible framing fails
+[Realtime framing](../docs/genai/CHANNEL_XML_REALTIME.md); absent or incompatible framing fails
 before a response is admitted. Embedded frontend,
 release artifacts and the broader device/model acceptance matrix remain separate
 from this protocol declaration.

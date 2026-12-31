@@ -125,7 +125,7 @@ ignorable extensions follow the extension admission rules.
 
 Policy artifact port contracts and minimal workflows are specified in
 [WORKFLOW_POLICY_COMPONENTS.md](WORKFLOW_POLICY_COMPONENTS.md). The normative contract
-is [INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md), and the
+is the [inference metadata specification](../../specs/INFERENCE_METADATA.md), and the
 practical model-author & builder guide is [AUTHORING_GUIDE.md](AUTHORING_GUIDE.md).
 
 ## Non-generative decision profiles
