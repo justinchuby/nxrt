@@ -790,6 +790,8 @@ pub struct EngineTestHooks {
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    /// Explicitly trusted tensor workflow providers.
+    pub workflow_steps: crate::pipeline::program::StepRegistry,
     /// Effective context ceiling. GGUF tasks construct their state bounds at
     /// min(source context, ceiling); authored ONNX keeps its physical storage
     /// unchanged and applies this ceiling only to logical requests.
@@ -1082,6 +1084,7 @@ impl EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            workflow_steps: Default::default(),
             context_limit: None,
             onnx_load_limits: nxrt_loader::OnnxLoadLimits::default(),
             gguf_import: crate::GgufImportPolicy::default(),

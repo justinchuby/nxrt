@@ -5,6 +5,8 @@ use nxrt_metadata::program::{resolve::*, *};
 use nxrt_session::{HostTensorAllocator, InferenceSession, IoMeta, Tensor};
 use std::sync::Arc;
 mod execute;
+mod steps;
+pub use steps::{PreparedStep, StepBindings, StepCandidate, StepProvider, StepRegistry};
 mod revisions;
 pub use revisions::{RevisionId, RevisionSink, Update};
 
@@ -40,7 +42,11 @@ mod state;
 use nxrt_mobius::assembly::program::tensor_type;
 use nxrt_session::state::{InvocationSession, StateSlots, StateValue};
 pub use recovery::{BranchState, Checkpoint};
-struct Graphs<'a>(&'a Names<InferenceSession>, &'a Names<Signature>);
+struct Graphs<'a>(
+    &'a Names<InferenceSession>,
+    &'a Names<Signature>,
+    &'a StepBindings,
+);
 /// Native application drivers available during assembly and session binding.
 pub struct NativeDrivers;
 impl Environment for NativeDrivers {
@@ -73,6 +79,9 @@ impl Environment for NativeDrivers {
     }
 }
 impl Environment for Graphs<'_> {
+    fn host(&self, key: &str, id: &str, params: &Parameters) -> Outcome<Signature> {
+        self.2.host(key, id, params)
+    }
     fn protocol(&self, id: &str, output: &Output) -> Outcome<()> {
         NativeDrivers.protocol(id, output)
     }
@@ -110,6 +119,7 @@ impl Environment for Graphs<'_> {
     }
 }
 enum Target {
+    Host(steps::BoundStep),
     Tensor(usize),
     State(Vec<String>),
 }
@@ -142,9 +152,48 @@ impl ProgramRuntime {
         initial: Names<StateValue>,
         allocator: HostTensorAllocator,
     ) -> Result<Self> {
+        StepBindings::default().prepare(product, entries, resources, owners, initial, allocator)
+    }
+    /// Session keys are package-relative graph paths. Repeated references share a session.
+    pub fn bind(
+        document: CheckedDocument,
+        sessions: Names<InferenceSession>,
+        allocator: HostTensorAllocator,
+    ) -> Result<Self> {
+        Self::bind_with_state(document, sessions, Names::new(), Names::new(), allocator)
+    }
+    /// Supply stateful sessions by component key. Each session proves the declared
+    /// slot lineage before any program can run. Tensor-only sessions use paths.
+    pub fn bind_with_state(
+        document: CheckedDocument,
+        sessions: Names<InferenceSession>,
+        stateful: Names<InvocationSession>,
+        initial: Names<StateValue>,
+        allocator: HostTensorAllocator,
+    ) -> Result<Self> {
+        StepBindings::default().bind(document, sessions, stateful, initial, allocator)
+    }
+}
+impl StepBindings {
+    /// Prepare an in-memory assembly or a reopened selection. Each session
+    /// keeps its own graph and retains the original immutable weight owner.
+    /// Prepare the union of selected programs and required interface roles.
+    /// Each reachable component is prepared once. Independent siblings have
+    /// already been checked by assembly and need no device session or owner.
+    pub fn prepare(
+        mut self,
+        product: &nxrt_model_io::program::Product,
+        entries: &[&str],
+        resources: &nxrt_session::SessionResources,
+        owners: &Names<nxrt_session::state::StateOwner>,
+        initial: Names<StateValue>,
+        allocator: HostTensorAllocator,
+    ) -> Result<ProgramRuntime> {
         let resolved = product
             .metadata()
             .context("program preparation requires a checked declaration")?;
+        let refreshed = self.refresh(resolved)?;
+        let resolved = refreshed.as_ref().unwrap_or(resolved);
         let checked = resolved.declaration();
         ensure!(
             !entries.is_empty(),
@@ -168,6 +217,22 @@ impl ProgramRuntime {
             }
         }
         let doc = checked.document();
+        self.select(&needed);
+        for (key, status) in resolved.components() {
+            if needed.contains(key.as_str())
+                && let Component::Host {
+                    host, parameters, ..
+                } = &doc.components[key]
+            {
+                let signature = self
+                    .host(key, host, parameters)
+                    .with_context(|| format!("components.{key}"))?;
+                ensure!(
+                    status.as_ref().ok() == Some(&signature),
+                    "components.{key}: provider signature changed, reassemble the product"
+                );
+            }
+        }
         let mut sessions = Names::new();
         let mut stateful = Names::new();
         ensure!(
@@ -205,33 +270,25 @@ impl ProgramRuntime {
                 stateful.insert(key.to_owned(), session);
             }
         }
-        let runtime =
-            Self::bind_with_state(checked.clone(), sessions, stateful, initial, allocator)?;
+        let runtime = self.bind(checked.clone(), sessions, stateful, initial, allocator)?;
         for entry in entries {
             runtime.package().program(entry)?;
         }
         Ok(runtime)
     }
 
-    /// Session keys are package-relative graph paths. Repeated references share a session.
-    pub fn bind(
-        document: CheckedDocument,
-        sessions: Names<InferenceSession>,
-        allocator: HostTensorAllocator,
-    ) -> Result<Self> {
-        Self::bind_with_state(document, sessions, Names::new(), Names::new(), allocator)
-    }
     /// Supply stateful sessions by component key. Each session proves the declared
     /// slot lineage before any program can run. Tensor-only sessions use paths.
-    pub fn bind_with_state(
+    pub fn bind(
+        &self,
         document: CheckedDocument,
         sessions: Names<InferenceSession>,
         stateful: Names<InvocationSession>,
         initial: Names<StateValue>,
         allocator: HostTensorAllocator,
-    ) -> Result<Self> {
+    ) -> Result<ProgramRuntime> {
         let state = state::Stateful::bind(document.document(), stateful, initial, &allocator)?;
-        let resolved = document.resolve(&Graphs(&sessions, &state.signatures))?;
+        let resolved = document.resolve(&Graphs(&sessions, &state.signatures, self))?;
         let paths: Names<_> = sessions
             .keys()
             .enumerate()
@@ -239,10 +296,17 @@ impl ProgramRuntime {
             .collect();
         let mut bindings = vec![];
         for (key, status) in resolved.components() {
-            let (Component::Graph { graph, .. }, Ok(sig)) =
-                (&resolved.declaration().document().components[key], status)
-            else {
+            let Ok(sig) = status else {
                 bindings.push(None);
+                continue;
+            };
+            let Component::Graph { graph, .. } = &resolved.declaration().document().components[key]
+            else {
+                bindings.push(Some(Bound {
+                    target: Target::Host(self.bind_step(key, &allocator)?),
+                    inputs: sig.inputs.keys().cloned().collect(),
+                    outputs: (0..sig.outputs.len()).collect(),
+                }));
                 continue;
             };
             if state.signatures.contains_key(key) {
@@ -269,7 +333,7 @@ impl ProgramRuntime {
                 outputs,
             }));
         }
-        Ok(Self {
+        Ok(ProgramRuntime {
             owner: Arc::new(()),
             strategy: Strategy::default(),
             state,
@@ -279,6 +343,8 @@ impl ProgramRuntime {
             allocator,
         })
     }
+}
+impl ProgramRuntime {
     pub fn state(&self, slot: &str) -> Result<&StateValue> {
         Ok(self
             .state

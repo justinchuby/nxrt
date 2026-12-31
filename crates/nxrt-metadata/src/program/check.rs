@@ -83,7 +83,7 @@ fn qualified(name: &str) -> bool {
         .is_some_and(|(ns, id)| !ns.is_empty() && !id.is_empty())
         && !name.chars().any(char::is_whitespace)
 }
-pub(super) fn contract(id: &str) -> ResultOf<()> {
+pub fn contract(id: &str) -> ResultOf<()> {
     if !id.split_once('@').is_some_and(|(n, v)| {
         qualified(n) && !v.is_empty() && !v.contains('@') && !v.chars().any(char::is_whitespace)
     }) {

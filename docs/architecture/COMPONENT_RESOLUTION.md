@@ -1,6 +1,6 @@
 # From a declared capability to a bound call
 
-Created `2026-12-31T09:12:28-08:00` · Last updated `2026-12-31T09:12:28-08:00`
+Created `2026-12-31T09:12:28-08:00` · Last updated `2026-12-31T12:28:25-08:00`
 
 **Target architecture · v3** · [Workflow design](INFERENCE_METADATA.md) · [Component rules](../../specs/inference/COMPONENTS.md) · [SDK](SDK_DESIGN.md)
 
@@ -63,6 +63,28 @@ A working graph-only classifier in the same package remains usable unless
 a package-wide requirement failed. Installing a step provider changes
 the environment and allows re-resolution. Revoking permission invalidates
 the old binding even if a compiled graph remains cached.
+
+## Running pure tensor steps in Rust
+
+Register an exact contract on `EngineConfig::workflow_steps` before
+`ApplicationModel::open_tensors` or `ApplicationModel::from_product`.
+The registry starts empty. A `StepProvider` checks the component parameters
+and returns a `StepCandidate` with its signature and preparation function.
+For a required step, pass `registry.resolve(&checked)` as the environment
+to `ModelAssembly::finish_program_in`. The same snapshot can prepare the
+result with `StepBindings::prepare`.
+
+Preparation supplies a host allocator. Each `PreparedStep` receives named
+tensor views and a cancellation callback. Return completed host tensors in
+lexical output order. The interpreter validates each result against the
+resolved type and charges its bytes. Cloned registries share revocation
+guards. Registering a replacement leaves old calls invalid. The
+[mixed graph and step test](../../crates/nxrt-engine/src/pipeline/workflow/program/tests/host.rs)
+covers in-memory use, reopening and revocation.
+
+This implementation supports synchronous pure tensor steps. State ports,
+effects and graph initializer defaults are unavailable on this boundary.
+Device completion and leasing below describe the intended extension.
 
 ## Provider API sketch
 
