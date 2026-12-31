@@ -411,7 +411,7 @@ or `.bin` for the external weight files). The tests open and verify local
 files before starting. They run the same samples and caption pipeline
 as **Stream three languages** without opening a microphone.
 
-Both tests reload the model and replay the recordings twice in one process,
+The tests reload and replay in one process (three times on iOS, twice on Android),
 checking the full transcript and timeline digests on each pass. They report
 `readyToDraftMs` and `readyToFinalMs` from source readiness to the first
 nonempty draft and finalized caption at the UI callback. These durations
@@ -421,6 +421,12 @@ boundary, distinct from each underlying inference commit. Compare the three
 `finalRSSBytes` checkpoints with `beforeLoadRSSBytes` and
 `afterCloseRSSBytes`. They cover the entire process. An unavailable reading
 is reported as `unknown`. Use these samples to spot growth during a run.
+The iOS test also records the Mach physical footprint and allocator live
+and reserved bytes after each close. RSS can include clean mappings and
+reusable pages. Compare the footprint with the pre-load value to check for
+retained storage across closes. The simulator test allows 128 MiB of process
+growth, below a full Q4 model and above observed startup costs. This is a
+regression check for the fixture, not a limit imposed on SDK users.
 Simulator timings and resident memory do not establish device performance.
 
 ## Run a workflow
@@ -1550,7 +1556,8 @@ The report's `memory` object samples app process RSS at `beforeLoad`,
 `afterLoad` and `afterRuns` (one entry per run with outputs still live). Each
 checkpoint omits unavailable counters. `residentBytes` measures current RSS
 and `lifetimePeakResidentBytes` includes earlier work in this process. iOS
-reads Mach task info and Android reads VmRSS and VmHWM from /proc/self/status.
+reads Mach task info, including the separate `physicalFootprintBytes` charge,
+and Android reads VmRSS and VmHWM from /proc/self/status.
 The largest post-run sample can miss temporary allocations. These values
 cannot isolate model memory or determine GPU use. Sampling happens outside
 native timings and may affect subsequent runs. Normal runs skip sampling.

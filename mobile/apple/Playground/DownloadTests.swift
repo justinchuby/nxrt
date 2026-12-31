@@ -12,7 +12,19 @@ final class DownloadTests: XCTestCase {
   #if targetEnvironment(simulator)
   @MainActor
   func testCatalogCaptions() async throws {
-    for _ in 0..<2 { try await checkCatalogCaptions() }
+    func snapshot(_ event: String) -> UInt64? {
+      var heap = malloc_statistics_t()
+      malloc_zone_statistics(nil, &heap)
+      let memory = ProcessMemory.read()
+      print("NXRT memory \(event) rss=\(memory.residentBytes ?? 0) footprint=\(memory.physicalFootprintBytes ?? 0) heapLive=\(heap.size_in_use) heapReserved=\(heap.size_allocated)")
+      return memory.physicalFootprintBytes
+    }
+    let before = try XCTUnwrap(snapshot("start"))
+    for cycle in 1...3 {
+      try await checkCatalogCaptions()
+      let after = try XCTUnwrap(snapshot("closed-\(cycle)"))
+      XCTAssertLessThan(after, before + 128 * 1024 * 1024, "Check retained Q4 model storage after closing the worker")
+    }
   }
 
   @MainActor
