@@ -197,7 +197,7 @@ operators! {
     FlatPair(flat_swiglu::Pair) => |ep, id, value| ep.flat_pair(id, value);
 
 
-    NgramHash(crate::drift::prologue_fusion::FusedNgramHash) => |ep, _id, value| ep.ngram_hash(value);
+
 
 
     ScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.scatter_pair(value);

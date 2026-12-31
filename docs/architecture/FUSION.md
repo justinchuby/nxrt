@@ -1237,3 +1237,35 @@ four processes with 15 warmups and 151 runs. Graph-off splits the
 operations across runtime nodes. Kernel-off retains a single compiled
 call. The graph comparison includes scheduling overhead. Neither
 comparison measures full-model throughput.
+
+### Drift token history and n-gram indices
+
+`DriftNgramIndexFusion` specializes a single decode step into
+`pkg.nxrt._private.drift::NgramIndex` v1. Inputs are INT64 history
+[1, C] and current token [1, 1]. Outputs are indices [1, 1, H] and
+optional shifted history [1, C]. The call stores eos_token and three
+ordered INT64 lists. Multipliers include the current token followed by
+C previous tokens, newest first. A previous EOS masks all older tokens.
+Each order XORs the next wrapping product into the running value.
+Each head then takes floor modulus by its positive head_vocab_sizes
+entry and adds its head_offsets entry with wrapping arithmetic.
+
+The IR owns list encoding. Drift checks C in 1–8, even H in 2–64,
+equal head counts per order, table lengths and contiguous layouts.
+Compact row lookup and Metal read the same schema. The indices-only
+case emits no history dispatch and records no combined kernel hit.
+
+Run `ngram_hash_fuses_history_and_indices` for source rejection and
+compact lookup. With fusion-ablation and the Metal backend, run the
+ignored `metal_v5_whole_graph_prologue_fusions` for serialized replay
+without source discovery, both kernel policies and exact integer results.
+
+For the two-output fixture above with history [7, 151645] and token
+-5, run release `nxrt-bench ablate --ep drift --exact` separately for
+`drift/DriftNgramIndexFusion` and `drift/DriftNgramHash`. Each control
+changed the plan with one default hit, one disabled skip and zero
+output error. Four processes per control with 15 warmups and 151 runs
+gave median default / disabled times of 269.94 / 1067.29 µs for graph
+specialization and 272.38 / 274.96 µs for combining dispatches.
+Graph-off includes runtime scheduling. The small kernel difference
+does not establish a model-level speedup.

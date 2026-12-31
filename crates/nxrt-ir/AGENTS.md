@@ -32,3 +32,7 @@ mutation here. Put reusable ONNX fusion patterns and their rewrite decisions in
 Keep typed views in `operator` independent of the provider catalog. Define
 concrete schemas in the owning crate. Body ports are positional and body IDs
 are local. Keep layout facts portable and check block size arithmetic.
+
+Use the owned form of `define_operator!` for ordered ONNX list attributes.
+Keep table lengths, value ranges and device constraints in the owning
+schema or kernel. Preserve Copy for existing fixed scalar descriptors.

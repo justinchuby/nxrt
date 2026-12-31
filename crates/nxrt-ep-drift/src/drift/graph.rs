@@ -44,7 +44,7 @@ pub(crate) use half_attention::dense_float_source;
 use nxrt_optimizer::selection;
 mod admission;
 mod fixed;
-pub(super) use fixed::Ngram;
+pub(crate) use fixed::FuseIndex;
 use fixed::Q8KvPair;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 pub(in crate::drift) use fixed::check_replay;
@@ -53,6 +53,7 @@ pub(crate) use fixed::{
     FuseSplit,
 };
 pub(crate) use fixed::{FuseNgram, FuseStreamRms};
+pub(super) use fixed::{Ngram, NgramIndex, index_parameter};
 pub(crate) use plan::FuseGatedRms;
 mod half_causal;
 mod half_layer;
@@ -516,7 +517,8 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 /// Require a complete, non-aliased boundary so the plugin input order is exact.
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
-        "ConditionedNgramGate"
+        "NgramIndex"
+        | "ConditionedNgramGate"
         | "FlatStreamRMS"
         | "ResidualAddRMS"
         | "Q8HalfPair"

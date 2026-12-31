@@ -10100,16 +10100,83 @@ fn check_ngram_hash(device: Option<&Device>) -> anyhow::Result<()> {
     g_ng.add_output(pres_out);
     g_ng.add_output(idx_out);
 
+    let cases = [
+        ([100_i64, 200], 300_i64),
+        ([eos, 42], 999),
+        ([7, eos], -5),
+        ([i64::MAX, i64::MIN + 7], i64::MAX - 5),
+    ];
+    let expected = |past_vals: [i64; 2], tok_val: i64| {
+        let s1_ok = past_vals[1] != eos;
+        let s2_ok = s1_ok && past_vals[0] != eos;
+        let sh = [
+            tok_val,
+            if s1_ok { past_vals[1] } else { eos },
+            if s2_ok { past_vals[0] } else { eos },
+        ];
+        let m1 = sh[0].wrapping_mul(mults[0]) ^ sh[1].wrapping_mul(mults[1]);
+        let m2 = m1 ^ sh[2].wrapping_mul(mults[2]);
+        (0..8)
+            .map(|i| (if i < 4 { m1 } else { m2 }).rem_euclid(vocab[i]) + offsets[i])
+            .collect::<Vec<_>>()
+    };
+    let check_compact = |graph: &nxrt_ir::Graph| -> anyhow::Result<()> {
+        for (past, tok) in cases {
+            assert_eq!(
+                crate::drift::row_binding::compact_indices(
+                    graph,
+                    *graph.outputs().last().unwrap(),
+                    past,
+                    tok
+                )?,
+                expected(past, tok)
+            );
+        }
+        Ok(())
+    };
     let Some(device) = device else {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
         assert_eq!(prologue_ports(&g_ng)?, [(2, 2)]);
+        check_compact(&g_ng)?;
+        let pass = crate::drift::graph::FuseIndex;
+        for id in [c_eos, cm0, c_ax_neg1, c_neg2] {
+            let mut bad = g_ng.clone();
+            bad.add_input(id);
+            pass.run(&mut bad, &PassContext::new())?;
+            assert_eq!(bad.nodes().len(), g_ng.nodes().len());
+        }
+        let mut bad = g_ng.clone();
+        bad.replace_input(NodeId(4), 1, Some(q_sh));
+        pass.run(&mut bad, &PassContext::new())?;
+        assert_eq!(bad.nodes().len(), g_ng.nodes().len());
+        for visible in [true, false] {
+            let mut graph = g_ng.clone();
+            if !visible {
+                graph.set_outputs(vec![idx_out]);
+            }
+            pass.run(&mut graph, &PassContext::new())?;
+            assert_eq!(graph.nodes().len(), 1);
+            let root = graph.nodes().keys().next().unwrap();
+            let node = graph.node(root);
+            assert!(crate::drift::graph::standalone_graph_op(&graph, node));
+            assert_eq!(node.outputs().len(), 1 + usize::from(visible));
+            check_compact(&graph)?;
+            for (name, table) in [
+                ("head_vocab_sizes", vec![0; 8]),
+                ("head_offsets", vec![1; 7]),
+                ("multipliers", vec![]),
+            ] {
+                let mut bad = graph.clone();
+                bad.node_mut(root)
+                    .attributes_mut()
+                    .insert(name.into(), Attribute::Ints(table));
+                assert!(!crate::drift::graph::admits_source(&bad));
+            }
+        }
         return Ok(());
     };
     let exec_ng = crate::drift::graph::compile(device, &g_ng)?;
-    for (past_vals, tok_val) in [
-        ([100_i64, 200], 300_i64),
-        ([eos, 42], 999_i64),
-        ([7, eos], -5_i64),
-    ] {
+    for (past_vals, tok_val) in cases {
         let mut bp = device.allocate(16, true)?;
         let mut bt = device.allocate(8, true)?;
         let mut op = device.allocate(16, true)?;
@@ -10137,24 +10204,63 @@ fn check_ngram_hash(device: Option<&Device>) -> anyhow::Result<()> {
             .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
             .collect();
         assert_eq!(got_pres, vec![past_vals[1], tok_val]);
-        let s1_ok = past_vals[1] != eos;
-        let s2_ok = s1_ok && past_vals[0] != eos;
-        let sh = [
-            tok_val,
-            if s1_ok { past_vals[1] } else { eos },
-            if s2_ok { past_vals[0] } else { eos },
-        ];
-        let m1 = sh[0].wrapping_mul(mults[0]) ^ sh[1].wrapping_mul(mults[1]);
-        let m2 = m1 ^ sh[2].wrapping_mul(mults[2]);
-        let exp_idx: Vec<i64> = (0..8)
-            .map(|i| (if i < 4 { m1 } else { m2 }).rem_euclid(vocab[i]) + offsets[i])
-            .collect();
+        let exp_idx = expected(past_vals, tok_val);
         assert_eq!(
             got_idx, exp_idx,
             "FusedNgramHash mismatch for past={past_vals:?} tok={tok_val}"
         );
     }
 
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        let mut hidden = g_ng.clone();
+        hidden.set_outputs(vec![idx_out]);
+        nxrt_ir::graph_rewrite::OptimizationPass::run(
+            &crate::drift::graph::FuseIndex,
+            &mut hidden,
+            &nxrt_ir::graph_rewrite::PassContext::new(),
+        )?;
+        let lookup = crate::drift::graph::compile(device, &hidden)?;
+        let wire = crate::drift::graph::check_replay(
+            g_ng,
+            crate::fusion::Rules::DriftNgramHash,
+            "NgramIndex",
+            |exe| {
+                let words = |vals: &[i64]| {
+                    bank_words(
+                        &vals
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                for (past, tok) in cases {
+                    let mut values = [words(&past), words(&[tok]), vec![0.; 4], vec![0.; 16]];
+                    host_run(exe, &mut values, &[0, 1], &[2, 3])?;
+                    let mut alone = [words(&past), words(&[tok]), vec![0.; 16]];
+                    host_run(&lookup, &mut alone, &[0, 1], &[2])?;
+                    assert!(
+                        alone[2]
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .eq(values[3].iter().map(|x| x.to_bits()))
+                    );
+                    for (got, want) in values[2..]
+                        .iter()
+                        .zip([words(&[past[1], tok]), words(&expected(past, tok))])
+                    {
+                        assert!(
+                            got.iter()
+                                .map(|x| x.to_bits())
+                                .eq(want.iter().map(|x| x.to_bits()))
+                        );
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        check_compact(&wire)?;
+    }
     Ok(())
 }
 

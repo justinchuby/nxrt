@@ -67,13 +67,46 @@ impl FastNgramEval {
             mixed ^= shifts[ord].wrapping_mul(self.multipliers[ord]);
             let base = (ord - 1) * self.heads_per_order;
             for h in 0..self.heads_per_order {
-                let idx =
-                    mixed.rem_euclid(self.head_vocab_sizes[base + h]) + self.head_offsets[base + h];
+                let idx = mixed
+                    .rem_euclid(self.head_vocab_sizes[base + h])
+                    .wrapping_add(self.head_offsets[base + h]);
                 out.push(idx);
             }
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) fn compact_indices(
+    graph: &Graph,
+    indices: ValueId,
+    history: [i64; 2],
+    token: i64,
+) -> Result<Vec<i64>> {
+    use nxrt_ep_api::DevicePtr;
+    let Some(IndexEvaluator::FastNgram(fast)) = IndexEvaluator::plan(graph, indices, 8, None)?
+    else {
+        panic!("expected compact index plan")
+    };
+    let cpu = nxrt_ir::DeviceId::cpu();
+    let past = TensorView::new(
+        DevicePtr(history.as_ptr().cast()),
+        DataType::Int64,
+        &[1, 2],
+        &[2, 1],
+        cpu,
+    );
+    let tok = TensorView::new(
+        DevicePtr((&token as *const i64).cast()),
+        DataType::Int64,
+        &[1, 1],
+        &[1, 1],
+        cpu,
+    );
+    let mut out = Vec::new();
+    fast.eval(&[past, tok], &mut out)?;
+    Ok(out)
 }
 
 enum IndexEvaluator {
@@ -113,8 +146,8 @@ impl IndexEvaluator {
         }
         // Evaluate a matched single-token n-gram without invoking the host body.
         if let Some(spec) = super::prologue_fusion::match_ngram_hash_for_indices(graph, indices)
-            && spec.context <= 8
-            && spec.context * spec.heads_per_order == count
+            && let Some((context, heads_per_order)) = spec.geometry(graph)
+            && context * heads_per_order == count
             && let (Some(past_slot), Some(tok_slot)) = (
                 graph.inputs().iter().position(|&v| v == spec.past_tokens),
                 graph.inputs().iter().position(|&v| v == spec.token_ids),
@@ -123,8 +156,8 @@ impl IndexEvaluator {
             return Ok(Some(Self::FastNgram(FastNgramEval {
                 past_slot,
                 tok_slot,
-                context: spec.context,
-                heads_per_order: spec.heads_per_order,
+                context,
+                heads_per_order,
                 eos_token: spec.eos_token,
                 multipliers: spec.multipliers,
                 head_vocab_sizes: spec.head_vocab_sizes,

@@ -102,13 +102,15 @@ pub fn body_node<K: BodyKind>(
 /// Fixed signatures use typed fields for required and trailing optional ports.
 /// An absent trailing slot and a missing tail decode identically. Reject
 /// ambiguous extra operands and unknown attributes before dispatch.
+/// Prefix a declaration with `owned` for list attributes. Such operators
+/// are Clone only. The default form retains Copy for small descriptors.
 #[macro_export]
 macro_rules! define_operator {
-    ($vis:vis $name:ident, $domain:expr, $op:expr, $version:literal,
+    (@schema [$($copy:ident)?] $vis:vis $name:ident, $domain:expr, $op:expr, $version:literal,
      inputs [$($i:ident),*], optional [$($opt:ident),*],
      outputs [$($o:ident),+], optional [$($out:ident),*],
      attributes [$($field:ident : $ty:ty = $key:literal => $default:expr),* $(,)?] $(,)?) => {
-        #[derive(Clone,Copy,Debug,PartialEq)]
+        #[derive(Clone,$($copy,)? Debug,PartialEq)]
         $vis struct $name {
             $(pub $i:$crate::ValueId,)* $(pub $opt:Option<$crate::ValueId>,)*
             $(pub $o:$crate::ValueId,)+ $(pub $out:Option<$crate::ValueId>,)*
@@ -121,7 +123,7 @@ macro_rules! define_operator {
                     vec![$(Some(self.$o),)+ $(self.$out,)*]);
                 n.set_domain($domain);
                 n.version=Some($version);
-                $(n.attributes.insert($key.into(),<$ty as $crate::operator::Scalar>::encode(self.$field));)*
+                $(n.attributes.insert($key.into(),<$ty as $crate::operator::AttributeValue>::encode(self.$field));)*
                 n
             }
             $vis fn parse(n:&$crate::Node,revision:u64)->Option<Self>{
@@ -134,7 +136,7 @@ macro_rules! define_operator {
                 let result=Self{
                     $($i:inputs.next()??,)* $($opt:inputs.next().flatten(),)*
                     $($o:outputs.next()??,)+ $($out:outputs.next().flatten(),)*
-                    $($field: match n.attr($key) {Some(value)=><$ty as $crate::operator::Scalar>::decode(value)?, None=>$default},)*
+                    $($field: match n.attr($key) {Some(value)=><$ty as $crate::operator::AttributeValue>::decode(value)?, None=>$default},)*
                 };
                 (inputs.next().is_none() && outputs.next().is_none()).then_some(result)
             }
@@ -145,13 +147,41 @@ macro_rules! define_operator {
             }
         }
     };
+    (owned $($decl:tt)*) => { $crate::define_operator!(@schema [] $($decl)*); };
+    ($vis:vis $name:ident, $($decl:tt)*) => { $crate::define_operator!(@schema [Copy] $vis $name, $($decl)*); };
 }
 
-pub trait Scalar: Sized {
+/// Convert a typed field to one ONNX attribute without numeric coercions.
+pub trait AttributeValue: Sized {
     fn decode(value: &Attribute) -> Option<Self>;
     fn encode(self) -> Attribute;
 }
-impl Scalar for i64 {
+// Preserve the original public spelling for existing scalar schemas.
+pub use AttributeValue as Scalar;
+
+impl AttributeValue for Vec<i64> {
+    fn decode(value: &Attribute) -> Option<Self> {
+        value.as_ints().map(<[i64]>::to_vec)
+    }
+    fn encode(self) -> Attribute {
+        Attribute::Ints(self)
+    }
+}
+
+impl AttributeValue for Vec<f32> {
+    fn decode(value: &Attribute) -> Option<Self> {
+        if let Attribute::Floats(v) = value {
+            Some(v.clone())
+        } else {
+            None
+        }
+    }
+    fn encode(self) -> Attribute {
+        Attribute::Floats(self)
+    }
+}
+
+impl AttributeValue for i64 {
     fn decode(value: &Attribute) -> Option<Self> {
         value.as_int()
     }
@@ -159,7 +189,7 @@ impl Scalar for i64 {
         Attribute::Int(self)
     }
 }
-impl Scalar for f32 {
+impl AttributeValue for f32 {
     fn decode(value: &Attribute) -> Option<Self> {
         if let Attribute::Float(v) = value {
             Some(*v)
@@ -175,6 +205,29 @@ impl Scalar for f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    crate::define_operator!(owned Lists,"test.private","Lists",1,
+        inputs [x],optional [],outputs [y],optional [],
+        attributes [axes:Vec<i64>="axes"=>return None,scales:Vec<f32>="scales"=>vec![]]);
+    #[test]
+    fn list_attributes_keep_type_order_and_ownership() {
+        let op = Lists {
+            x: ValueId(1),
+            y: ValueId(2),
+            axes: vec![-1, i64::MAX, 0],
+            scales: vec![0.5, 2.],
+        };
+        let mut node = op.clone().into_node();
+        let decoded = Lists::parse(&node, 1).unwrap();
+        node.attributes.remove("scales");
+        assert!(Lists::parse(&node, 1).unwrap().scales.is_empty());
+        node.attributes
+            .insert("axes".into(), Attribute::Floats(vec![1.]));
+        assert!(Lists::parse(&node, 1).is_none());
+        node.attributes.remove("axes");
+        assert!(Lists::parse(&node, 1).is_none());
+        drop(node);
+        assert_eq!(decoded, op);
+    }
     crate::define_operator!(Projection,"test.private","Projection",1,
         inputs [x,w], optional [bias,residual], outputs [y], optional [sum],
         attributes [alpha:f32="alpha"=>1.0]);
