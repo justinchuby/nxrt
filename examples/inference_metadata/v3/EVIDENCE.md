@@ -14,12 +14,13 @@ The catalogue omits weights and many illustrative graphs. Proposed opaque
 artifacts need a graph proof before use.
 
 For checked rows, resolution and execution use the matching graph from
-[the indexed scatter and guided diffusion tests](../../../crates/nxrt-python/tests/test_program_catalogue.py),
+[the Python catalogue tests](../../../crates/nxrt-python/tests/test_program_catalogue.py),
 [the ACE streaming test](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs),
 [direct contract tests](../../../crates/nxrt-python/tests/test_program_contracts.py),
 [engine examples](../../../crates/nxrt-engine/src/pipeline/workflow/program/tests.rs)
 or [generation tests](../../../crates/nxrt-engine/src/pipeline/workflow/program/generation_tests.rs).
-Parity names the specific oracle. The tools case uses an identity graph.
+Frontend arrays are checked against ONNX ReferenceEvaluator at 1e-4 absolute
+and relative tolerance. These tests use the CPU binding on the host. The tools case uses an identity graph.
 The decision case uses the repository's packed head. Neither executes an
 application driver. The two-write scatter fixture uses a single head with
 one scalar per position. These results establish tensor behavior only.
@@ -75,17 +76,17 @@ one scalar per position. These results establish tensor behavior only.
 | [nanoEncoder](mobile/nanoEncoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `decode` | Pass | `decoder_model_merged_q4.onnx` | — | — | — |
 | [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `encode` | Pass | `encoder_model_q4.onnx` | — | — | — |
-| [nanoFeatures](mobile/nanoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | — | — | — |
+| [nanoFeatures](mobile/nanoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two PCM lengths |
 | [nemo-ctc](mobile/nemo-ctc.yaml) | `recognize` | Pass | `features.onnx.textproto` | — | — | — |
 | [nemo](mobile/nemo.yaml) | `main` | Pass | `model.onnx` | — | — | — |
-| [nemoFeatures](mobile/nemoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | — | — | — |
-| [normalize](mobile/normalize.yaml) | `main` | Pass | `model.onnx.textproto` | — | — | — |
+| [nemoFeatures](mobile/nemoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two feature and length pairs |
+| [normalize](mobile/normalize.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | RGB tensor |
 | [starlingDecoder](mobile/starlingDecoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `encode` | Pass | `features.onnx.textproto` | — | — | — |
 | [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `join` | Pass | `joiner.onnx` | — | — | — |
 | [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `predict` | Pass | `decoder.onnx` | — | — | — |
 | [starlingEncoder](mobile/starlingEncoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
-| [starlingFeatures](mobile/starlingFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | — | — | — |
+| [starlingFeatures](mobile/starlingFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two overlapping windows |
 | [starlingJoiner](mobile/starlingJoiner.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [tiny](mobile/tiny.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [u2netp](mobile/u2netp.yaml) | `main` | Pass | `input.onnx.textproto` | — | — | — |

@@ -119,6 +119,18 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                 "26-ace-music-v1-flash.yaml" => {
                     assert!(checked.assets().contains_key("lm/tokenizer.json"))
                 }
+                "nemo-ctc.yaml"
+                | "starlingEncoder-transducer.yaml"
+                | "mms.yaml"
+                | "mobilenet-rgb.yaml" => {
+                    let path = match path.file_name().unwrap().to_str().unwrap() {
+                        "mms.yaml" => "vocab.json",
+                        "mobilenet-rgb.yaml" => "synset.txt",
+                        _ => "tokens.txt",
+                    };
+                    assert!(checked.assets().contains_key(path));
+                    rejects(&source.replace(path, "../escaped"), "traversal");
+                }
                 "mnli.yaml" => assert!(checked.assets().contains_key("pair.json")),
                 "tiny.yaml" => {
                     assert_eq!(checked.assets().len(), 1);
