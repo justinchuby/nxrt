@@ -904,53 +904,49 @@ fn register_native_projection(reg: &mut OpRegistry, factory: Box<dyn nxrt_ep_api
     );
 }
 
-fn register_fused_projection(
-    reg: &mut OpRegistry,
-    op: &'static str,
-    factory: Box<dyn nxrt_ep_api::KernelFactory>,
-) {
-    reg.register_exact(
-        OpKey::new(op, crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::registry::CallSignature::new(3..=8, 1..=1)
-            .min_input_slots(5)
-            .checked(crate::optimizer::StandaloneCudaRewrite::matches),
-        nxrt_ep_api::registry::Exposure::Native,
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        factory,
-    );
-}
-
-// Internal standalone rewrite targets must not enter the ORT registry descriptor projection.
+// Native arithmetic has one exact registration per decoded wire call.
+// Keep these factories out of the public ORT registry.
 pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<CudaRuntime>) {
-    reg.register_exact(
-        OpKey::new(linear_attention::gates::OP, crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::registry::CallSignature::new(3..=8, 2..=2)
-            .min_input_slots(6)
-            .checked(crate::optimizer::StandaloneCudaRewrite::matches),
-        nxrt_ep_api::registry::Exposure::Native,
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(linear_attention::LinearAttentionFactory {
-            runtime: runtime.clone(),
-        }),
-    );
+    use crate::optimizer::StandaloneCudaRewrite as Call;
+    Call::register(reg, |op| {
+        let runtime = runtime.clone();
+        match op {
+            Call::RoundedRsqrt => Box::new(UnaryMathFactory {
+                op: UnaryMathOp::Rsqrt,
+                runtime,
+            }),
+            Call::RoundedL2 => Box::new(global_reduction::LpNormalizationFactory { runtime }),
+            Call::NarrowSilu => Box::new(elementwise::UnaryFactory {
+                op: elementwise::UnaryOp::DecomposedSilu,
+                runtime,
+            }),
+            Call::SiluMul => Box::new(BinaryFactory {
+                op: BinaryOp::Mul,
+                runtime,
+            }),
+            Call::GateUpQ4 | Call::Projection => {
+                Box::new(matmul_nbits::MatMulNBitsFactory { runtime })
+            }
+            Call::GatedLinear => Box::new(linear_attention::LinearAttentionFactory { runtime }),
+            Call::HalfWeight => Box::new(half_weight_matmul::HalfWeightMatMulFactory { runtime }),
+            Call::MatMulBias => Box::new(fused_gemm::FusedMatMulBiasFactory { runtime }),
+            Call::GemmRelu => Box::new(fused_gemm::FusedGemmFactory { runtime }),
+            Call::NarrowRms => Box::new(normalization::RmsNormFactory { runtime }),
+            Call::SkipRms => Box::new(normalization::SkipSimplifiedLayerNormFactory { runtime }),
+            Call::ResidualRms => Box::new(normalization::Fp32ResidualRmsFactory(runtime)),
+            Call::BiasGelu => Box::new(fused_gelu::FusedGeluFactory {
+                op: fused_gelu::FusedGeluOp::Bias,
+                runtime,
+            }),
+            Call::FastGelu => Box::new(fused_gelu::FusedGeluFactory {
+                op: fused_gelu::FusedGeluOp::Fast,
+                runtime,
+            }),
+        }
+    });
     register_native_projection(
         reg,
         Box::new(matmul_nbits::MatMulNBitsFactory {
-            runtime: runtime.clone(),
-        }),
-    );
-    reg.register_native_only(
-        OpKey::new(crate::optimizer::RSQRT_OP, crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(UnaryMathFactory {
-            op: UnaryMathOp::Rsqrt,
-            runtime: runtime.clone(),
-        }),
-    );
-    reg.register_native_only(
-        OpKey::new(crate::optimizer::L2_OP, crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(global_reduction::LpNormalizationFactory {
             runtime: runtime.clone(),
         }),
     );
@@ -961,82 +957,6 @@ pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<Cud
             runtime: runtime.clone(),
         }),
     );
-    reg.register_native_only(
-        OpKey::new(crate::optimizer::SILU_MUL_OP, crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(BinaryFactory {
-            op: BinaryOp::Mul,
-            runtime: runtime.clone(),
-        }),
-    );
-    register_fused_projection(
-        reg,
-        crate::optimizer::projection::OP,
-        Box::new(matmul_nbits::MatMulNBitsFactory {
-            runtime: runtime.clone(),
-        }),
-    );
-    register_fused_projection(
-        reg,
-        crate::optimizer::GATE_UP_OP,
-        Box::new(matmul_nbits::MatMulNBitsFactory {
-            runtime: runtime.clone(),
-        }),
-    );
-    reg.register_native_only(
-        OpKey::new(elementwise::DECOMPOSED_SILU_OP, crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(elementwise::UnaryFactory {
-            op: elementwise::UnaryOp::DecomposedSilu,
-            runtime: runtime.clone(),
-        }),
-    );
-    reg.register_native_only(
-        OpKey::new(half_weight_matmul::OP, crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(half_weight_matmul::HalfWeightMatMulFactory {
-            runtime: runtime.clone(),
-        }),
-    );
-    reg.register_native_only(
-        OpKey::new("FusedMatMulBias", crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(fused_gemm::FusedMatMulBiasFactory {
-            runtime: runtime.clone(),
-        }),
-    );
-    reg.register_native_only(
-        OpKey::new("FusedGemm", crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(fused_gemm::FusedGemmFactory {
-            runtime: runtime.clone(),
-        }),
-    );
-    reg.register_native_only(
-        OpKey::new("SkipSimplifiedLayerNormalization", crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(normalization::SkipSimplifiedLayerNormFactory {
-            runtime: runtime.clone(),
-        }),
-    );
-    reg.register_native_only(
-        OpKey::new(normalization::FP32_RESIDUAL_RMS_OP, crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(normalization::Fp32ResidualRmsFactory(runtime.clone())),
-    );
-    for (name, op) in [
-        ("BiasGelu", fused_gelu::FusedGeluOp::Bias),
-        ("FastGelu", fused_gelu::FusedGeluOp::Fast),
-    ] {
-        reg.register_native_only(
-            OpKey::new(name, crate::CUDA_DOMAIN, 1),
-            nxrt_ep_api::WorkspacePlanning::None,
-            Box::new(fused_gelu::FusedGeluFactory {
-                op,
-                runtime: runtime.clone(),
-            }),
-        );
-    }
     reg.register(
         OpKey::new(
             nxrt_ir::routed_moe::softmax_first::OP,
@@ -2237,14 +2157,6 @@ pub(crate) fn build_cuda_registry_for_contract(
         );
     }
 
-    // RMSNormalization (fused NVRTC, no mean subtraction): both CPU-registered
-    reg.register_native_only(
-        OpKey::new("SimplifiedLayerNormalization", crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(normalization::RmsNormFactory {
-            runtime: runtime.clone(),
-        }),
-    );
     // SimplifiedLayerNormalization domains and ai.onnx RMSNormalization share
     // the same computation.
     for domain in ["", "com.microsoft"] {
@@ -2985,11 +2897,11 @@ mod tests {
         }
         let mut registry = nxrt_ep_api::OpRegistry::new();
         super::register_native_projection(&mut registry, Box::new(Unreachable));
-        super::register_fused_projection(
-            &mut registry,
-            crate::optimizer::projection::OP,
-            Box::new(Unreachable),
-        );
+        crate::optimizer::StandaloneCudaRewrite::register(&mut registry, |_| Box::new(Unreachable));
+        for key in registry.keys() {
+            assert_eq!(registry.explicit_end_version(key), 1);
+            assert!(!registry.supports(&key.op_type, &key.domain, 2));
+        }
         assert!(build_cuda_registry_descriptors(&registry).is_empty());
         let mut n = Node::new(
             NodeId(0),

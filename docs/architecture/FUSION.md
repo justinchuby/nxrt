@@ -3339,8 +3339,11 @@ and throughput still require a device run.
 
 ### CUDA native arithmetic calls
 
-The standalone provider accepts 15 revision 1 signatures in
-`pkg.nxrt._private.cuda` through `optimizer/private.rs`.
+The standalone provider accepts 15 revision 1 arithmetic calls in
+`pkg.nxrt._private.cuda`. A [single declaration](../../crates/nxrt-ep-cuda/src/optimizer/private.rs)
+supplies the name, required prefix, slot range, output count and workspace
+policy to the decoder and exact Native registry. The [factory match](../../crates/nxrt-ep-cuda/src/kernels/mod.rs)
+is exhaustive over those variants. ORT construction skips the entire group.
 
 | Calls | Wire semantics |
 | --- | --- |
@@ -3373,7 +3376,9 @@ the graph before and after the SwiGLU rewrite.
 
 Native SiluMul and GateUpQ4 use an explicit integer `round_sigmoid`
 to distinguish direct SiLU from the intermediate narrow Sigmoid store.
-The ORT checkpoint keeps its advertised operators and internal markers.
+ORT checkpoints keep their advertised operators and use transient
+artifacts for decomposed SiLU, SwiGLU and paired projections. A public
+Mul with similarly named attributes still performs multiplication.
 GateUpQ4 validates both ordered weight and scale pairs. Optional RMS
 gamma occupies slot 5 with an explicit epsilon. Two asymmetric zero
 points occupy slots 6 and 7 even when gamma is absent. Reject mutable
@@ -3393,6 +3398,17 @@ compares the registered standalone pass list before and after each exact
 disable request. It runs the selected pass alone on fresh graphs to keep
 other rules from replacing the disabled work. It checks the serialized
 operator inventory and public names, shapes and dtypes after reload.
+Every registered CUDA arithmetic name must occur in the reloaded matrix.
+Each call must pass typed selection and exact v1 lookup, then fail lookup
+at revision 2 and with its required first operand missing. A host probe
+substitutes for the factory to avoid allocating a CUDA runtime.
+
+The full activation pipeline also runs with SiLU, SwiGLU or the paired
+projection rule disabled one at a time. Each case keeps both projections.
+Disabling the first stage preserves Sigmoid. Disabling the middle stage
+preserves DecomposedSilu. Disabling the final stage preserves SiluMul.
+The Native and ORT pipelines each prepare one matching session per stage,
+select disjoint groups at the final producer and commit them together.
 
 - All 15 optional local rules must produce a structural change when
   enabled and exactly one skip when disabled. The primary fixtures for
@@ -3411,6 +3427,28 @@ operator inventory and public names, shapes and dtypes after reload.
   `recorded_profiles_select_from_wire_and_recheck_ports` checks a single
   proposal with no dispatch credit under an exact disable request, then
   reloads each of four graphs and tests all three profiles.
+
+#### CUDA activation preparation timing
+
+Run `tq run cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation bench_cuda_activation_stages -- --ignored --nocapture --test-threads=1`.
+For comparison, copy just this ignored fixture to `a2365caea`. The fixture
+runs the same three Native passes over independent FP16 chains with
+block-32 int4 projections, K=96 and N=16. It checks public output IDs,
+the paired call count, explicit narrow rounding and graph validity outside
+the timer. One warmup precedes five samples per size and process.
+
+Local Apple Silicon debug build, one queue reservation, ABBA order.
+Each cell is a process median in milliseconds.
+
+| Chains | Original | Batched | Batched | Original |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 0.190 | 0.163 | 0.159 | 0.176 |
+| 32 | 62.147 | 4.316 | 4.237 | 64.356 |
+| 128 | 993.070 | 17.249 | 19.229 | 949.456 |
+
+The 128-chain batched samples ranged from 16.417 to 49.773 ms. The timer
+excludes source construction, serialization and GPU work. These data
+measure host preparation only. Release and inference timing remain open.
 
 Normalization cast folding must bind each retained narrow result directly
 to the original public or captured value. A captured FP32 result prevents
