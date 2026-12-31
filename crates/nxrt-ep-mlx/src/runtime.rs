@@ -721,13 +721,10 @@ unsafe fn compute_body(
                 Err(error) => return ep_fail_status(api, error),
             }
         }
-        let generation_key =
-            crate::compiled::detect_attention_generation_key(info.ort_api, kctx, &plan);
-        let new_generation =
-            crate::compiled::detect_attention_self_past_len(info.ort_api, kctx, &plan) == Some(0)
-                || generation_key != plan.compiled.stable_generation_key;
-        if new_generation {
-            reset_stable_cross_caches(&mut plan, generation_key);
+        if !plan.stable_cross_ctx_indices.is_empty()
+            && crate::compiled::detect_attention_self_past_len(info.ort_api, kctx, &plan) == Some(0)
+        {
+            reset_stable_cross_caches(&mut plan);
         }
         let stream = execution.1;
         let native_batch_supported = !plan.native_attention_decode
@@ -858,11 +855,10 @@ fn use_dedicated_decode_stream(enabled: bool, seq_len: Option<i32>) -> bool {
     enabled && seq_len == Some(1)
 }
 
-fn reset_stable_cross_caches(plan: &mut Plan, generation_key: Option<usize>) {
-    for slot in [Slot::Decode, Slot::Prefill] {
+fn reset_stable_cross_caches(plan: &mut Plan) {
+    for slot in [Slot::Decode, Slot::Prefill, Slot::General] {
         let compiled = slot.get_mut(plan);
         compiled.stable_cross_inputs.clear();
-        compiled.stable_generation_key = generation_key;
     }
 }
 
@@ -1176,11 +1172,80 @@ mod tests {
     }
 
     #[test]
-    fn generation_reset_covers_decode_and_prefill() {
+    fn cross_inputs_require_live_bytes_and_reset_all_slots() {
+        use crate::engine::Slot;
         let mut plan = Plan::new(Vec::new());
-        reset_stable_cross_caches(&mut plan, Some(42));
-        assert_eq!(plan.compiled.stable_generation_key, Some(42));
-        assert_eq!(plan.prefill.stable_generation_key, Some(42));
+        let host = crate::resources::HostApis::unscoped_for_test();
+        // SAFETY: the unscoped test host has no context callbacks.
+        let resources = unsafe {
+            crate::resources::OperationResources::from_context(&host, std::ptr::null_mut())
+        }
+        .unwrap();
+        let dtype = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        for slot in [Slot::Decode, Slot::Prefill, Slot::General] {
+            let inputs = &mut slot.get_mut(&mut plan).stable_cross_inputs;
+            let mut v = [1.0f32, 2.0].map(f32::to_ne_bytes).concat();
+            let shape = &[1, 2, 1];
+            let k = inputs
+                .entry(0)
+                .or_default()
+                .bind(&resources, shape, dtype, &v)
+                .unwrap()
+                .data_bytes();
+            let value = inputs.entry(1).or_default();
+            let first = value
+                .bind(&resources, shape, dtype, &v)
+                .unwrap()
+                .data_bytes();
+            assert_eq!(
+                value
+                    .bind(&resources, shape, dtype, &v.clone())
+                    .unwrap()
+                    .data_bytes(),
+                first
+            );
+            v[4..].copy_from_slice(&(-2.0f32).to_ne_bytes());
+            let updated = value.bind(&resources, shape, dtype, &v).unwrap();
+            assert_eq!(
+                unsafe { *nxrt_mlx_sys::mlx_array_data_float32(updated.as_raw()).add(1) },
+                -2.0
+            );
+            assert_eq!(
+                value
+                    .bind(&resources, &[2, 1, 1], dtype, &v)
+                    .unwrap()
+                    .shape(),
+                [2, 1, 1]
+            );
+            assert!(value.bind(&resources, shape, dtype, &v[..4]).is_err());
+            for ty in [
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+            ] {
+                assert_eq!(
+                    value.bind(&resources, shape, ty, &v[..4]).unwrap().dtype(),
+                    crate::engine::mlx_dtype_from_onnx(ty)
+                );
+            }
+            assert_eq!(
+                inputs
+                    .entry(0)
+                    .or_default()
+                    .bind(
+                        &resources,
+                        shape,
+                        dtype,
+                        &[1.0f32, 2.0].map(f32::to_ne_bytes).concat()
+                    )
+                    .unwrap()
+                    .data_bytes(),
+                k
+            );
+        }
+        reset_stable_cross_caches(&mut plan);
+        for slot in [Slot::Decode, Slot::Prefill, Slot::General] {
+            assert!(slot.get(&plan).stable_cross_inputs.is_empty());
+        }
     }
 
     #[test]

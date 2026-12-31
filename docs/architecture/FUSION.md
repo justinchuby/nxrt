@@ -3059,6 +3059,31 @@ existing cache. With an isolated directory or disk caching disabled, all
 out of timing results. No cache was deleted and this migration does not
 change the native archive implementation.
 
+### MLX cross-attention input reuse (P7)
+
+The compiled function and its input values have independent lifetimes.
+For every eligible host port, materialize any shadow and record the live
+input range before comparing dtype, shape and all bytes with the evaluated
+MLX copy. Release a stale copy before allocating the replacement. Keep one
+snapshot per port per compiled slot. Device tensors use their current MLX
+array directly. Starting with empty self past clears all three slots.
+
+Run `bash crates/nxrt-ep-mlx/scripts/check_metal.sh` with the scoped SDK.
+The [strict fixture](../../crates/nxrt-ep-mlx/tests/strict_session.rs)
+uses EPContext preparation to preserve opset 18 and exercise the existing
+compiled decoder ingress. Normal ingestion lowers this example to eager
+standard Attention. The Metal check requires a decode miss and three hits
+so the eager path cannot hide a regression.
+
+On Apple Silicon, with the same test binary, the plugin from `68f404df3`
+returned 1 instead of −2 on the first hit when only V changed. The fixed
+plugin returned 1, −2, −2 and 3 across all 32 channels. The unit test
+`cross_inputs_require_live_bytes_and_reset_all_slots` also changes V in
+place, rebinds identical content, changes geometry and switches between
+FP16 and BF16. Exact comparison reads the cached and live bytes on hits.
+This is a correctness guard with linear read cost. No latency or device
+residency improvement is claimed.
+
 ### MLX weight selection and producer lifetime
 
 MLX counts a proposal at a proven consumer. A bank shared by two eligible

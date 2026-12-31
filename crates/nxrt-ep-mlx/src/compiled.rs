@@ -33,10 +33,9 @@ use std::panic::AssertUnwindSafe;
 
 use crate::engine::{
     DeltaWrite, DirectGdnOutput, DynInput, MlxError, NodeDesc, OutRef, PendingCopyBatch, Plan,
-    ShapeMode, Slot, Src, SynthRope, TracePayload, TranslationContext, attention_cross_kv,
-    attention_past_key, dim_i32, is_separate_qkv_attention, mlx_dtype_from_onnx,
-    publish_device_output, read_ctx_input_metadata, read_ctx_input_raw, read_ctx_input_value,
-    rope_row_key,
+    ShapeMode, Slot, Src, SynthRope, TracePayload, TranslationContext, attention_past_key, dim_i32,
+    is_separate_qkv_attention, mlx_dtype_from_onnx, publish_device_output, read_ctx_input_metadata,
+    read_ctx_input_raw, read_ctx_input_value, rope_row_key,
 };
 use crate::mlx::{self, Array, Closure, VectorArray};
 use crate::registry::CompileShapeSafety;
@@ -1054,24 +1053,59 @@ pub fn detect_attention_self_past_len(
     None
 }
 
-/// Stable identity for the active attention generation: the first long cross-attention K boundary
-/// buffer. Interleaved generators have different buffers, so a key change invalidates private MLX
-/// input reuse instead of accidentally sharing one generator's cache with another.
-pub fn detect_attention_generation_key(
-    api: *const ort::OrtApi,
-    kctx: *mut ort::OrtKernelContext,
-    plan: &Plan,
-) -> Option<usize> {
-    for node in &plan.nodes {
-        let Some((key, _value)) = attention_cross_kv(node) else {
-            continue;
-        };
-        let (data, shape, _dtype) = read_ctx_input_raw(api, kctx, key.ctx_index).ok()?;
-        if kv_sequence_length(&shape).is_some_and(|length| length > 1) {
-            return Some(data as usize);
+/// Only evaluated, dense Array::from_data copies enter the cross-input cache.
+/// A generation can rebind V alone or overwrite K at the same address. Check
+/// each port against its own immutable snapshot after shadow materialization.
+#[derive(Default)]
+pub(crate) struct CrossInput(Option<Array>);
+
+impl CrossInput {
+    pub(crate) fn bind(
+        &mut self,
+        resources: &crate::resources::OperationResources,
+        shape: &[i32],
+        dtype: u32,
+        bytes: &[u8],
+    ) -> Result<&Array, String> {
+        if bytes.is_empty()
+            || !matches!(
+                dtype,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                    | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                    | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+                    | ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE
+            )
+            || crate::engine::checked_i32_tensor_storage_bytes(shape, dtype) != Some(bytes.len())
+        {
+            return Err("MLX: invalid cross-attention boundary span or type".into());
         }
+        let dtype = mlx_dtype_from_onnx(dtype);
+        let hit = self.0.as_ref().is_some_and(|array| {
+            if array.dtype() != dtype || !array.has_shape(shape) {
+                return false;
+            }
+            let data = array.data_bytes();
+            // SAFETY: only evaluated dense copies with the checked geometry enter this slot.
+            !data.is_null() && unsafe { std::slice::from_raw_parts(data, bytes.len()) == bytes }
+        });
+        if !hit {
+            // Drop the stale copy before charging the replacement to the KV arena.
+            self.0 = None;
+            self.0 = Some(resources.with_scope(crate::resources::Class::Kv, || {
+                let array = Array::from_data(bytes.as_ptr().cast(), shape, dtype);
+                if unsafe { mlxsys::mlx_array_eval(array.as_raw()) } != 0 {
+                    return Err(
+                        "MLX: cross-attention snapshot failed; check KvCache arena capacity".into(),
+                    );
+                }
+                Ok(array)
+            })?);
+        }
+        Ok(self
+            .0
+            .as_ref()
+            .expect("validated or freshly copied cross input"))
     }
-    None
 }
 
 /// Detect whether this session drives a fixed-capacity SHARED KV buffer (present aliased onto past at
@@ -1567,9 +1601,8 @@ pub fn try_compiled(
         }
     }
 
-    // Gather the dynamic ctx inputs in closure order. Cross-attention K/V are immutable for one
-    // generation and very large, so separate-QKV attention decoders copy them into MLX once and
-    // reuse them for both contrib MHA and native ONNX Attention.
+    // Gather current bindings in closure order. Reusing a compiled function
+    // does not establish that its cross-attention inputs are unchanged.
     let mut arena: Vec<Array> = Vec::new();
     // Unowned `Array::from_data_managed` / `unmanaged_kv` / `unmanaged_slots` / `kv_prefix_input`
     // wrappers: kept alive across synchronous `eval` + `synchronize` and NEVER passed into
@@ -1640,15 +1673,6 @@ pub fn try_compiled(
                 arena.push(array);
                 continue;
             }
-            if stable_cross_indices.contains(&di.ctx_index)
-                && let Some(arr) = slot
-                    .get(unsafe { &*plan_ptr })
-                    .stable_cross_inputs
-                    .get(&di.ctx_index)
-            {
-                input.append(arr.as_raw());
-                continue;
-            }
             let (data, shape, dtype) = read_ctx_input_raw(api, kctx, di.ctx_index)?;
             if crate::engine::packed4_signed(dtype).is_some() {
                 return Ok(false);
@@ -1674,18 +1698,25 @@ pub fn try_compiled(
             if stable_cross_indices.contains(&di.ctx_index)
                 && kv_sequence_length(&shape).is_some_and(|length| length > 1)
             {
-                if let Some(shadow) = shadow {
-                    shadow.materialize_if_present(data as usize, byte_len)?;
+                let Some(len) = checked_byte_len.filter(|&n| n > 0 && n <= isize::MAX as usize)
+                else {
+                    return Ok(false);
+                };
+                if data.is_null() {
+                    return Ok(false);
                 }
-                let arr = resources.with_scope(crate::resources::Class::Kv, || {
-                    let array = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
-                    if unsafe { mlxsys::mlx_array_eval(array.as_raw()) } != 0 { return Err("MLX: generation-bound KV cache copy failed; check KvCache arena capacity".into()); }
-                    Ok(array)
-                })?;
-                input.append(arr.as_raw());
-                slot.get_mut(unsafe { &mut *plan_ptr })
+                if let Some(shadow) = shadow {
+                    shadow.materialize_if_present(data as usize, len)?;
+                }
+                // SAFETY: the live host tensor supplies this checked dense span until Compute returns.
+                let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
+                let arr = slot
+                    .get_mut(unsafe { &mut *plan_ptr })
                     .stable_cross_inputs
-                    .insert(di.ctx_index, arr);
+                    .entry(di.ctx_index)
+                    .or_default()
+                    .bind(resources, &ishape, dtype, bytes)?;
+                input.append(arr.as_raw());
                 continue;
             }
             let narrow_input = unsafe { &*plan_ptr }.narrow_kv_past(di.ctx_index);

@@ -11,6 +11,10 @@ use nxrt_session::{
 use std::sync::Arc;
 
 fn session(graph: Graph) -> anyhow::Result<InferenceSession> {
+    strict_session(graph, false)
+}
+
+fn strict_session(graph: Graph, preserve_opset: bool) -> anyhow::Result<InferenceSession> {
     let library = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
         .context("set NXRT_MLX_PLUGIN_PATH to the built libnxrt_ep_mlx.dylib")?;
     let spec = NativePluginSpec::host(
@@ -23,6 +27,7 @@ fn session(graph: Graph) -> anyhow::Result<InferenceSession> {
     )?;
     let provider = PluginExecutionProvider::new(spec, Arc::new(CpuExecutionProvider::new()?))?;
     let session = InferenceSession::builder()
+        .option("ep.context_enable", if preserve_opset { "1" } else { "0" })
         .model_graph(graph, Arc::new(Default::default()))
         .execution_provider(Arc::new(provider))
         .build()?;
@@ -396,5 +401,71 @@ fn private_projection_does_not_drop_extra_rounding() -> anyhow::Result<()> {
             Some(nxrt_session::SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {provider, ..})) if provider == "mlx"),
         "unexpected rejection: {error:#}"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built MLX dylib and Metal GPU"]
+fn cross_attention_refreshes_v_with_fixed_k() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    // Existing decoder ingress. Standard Attention currently executes eagerly on MLX.
+    graph.set_opset_import("com.microsoft", 1);
+    let mut input = |name: &str, shape| {
+        let id = graph.create_named_value(name, DataType::Float32, shape);
+        graph.add_input(id);
+        id
+    };
+    let q = input("q", static_shape([1, 1, 32]));
+    let pk = input("past_key", static_shape([1, 1, 1, 32]));
+    let pv = input("past_value", static_shape([1, 1, 1, 32]));
+    let k = input("encoder_key", static_shape([1, 2, 32]));
+    let v = input("encoder_value", static_shape([1, 2, 32]));
+    let h = graph.create_named_value("h", DataType::Float32, static_shape([1, 1, 32]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 32]));
+    for (id, inputs, output) in [
+        (
+            0,
+            vec![
+                Some(q),
+                Some(q),
+                Some(q),
+                None,
+                None,
+                None,
+                Some(pk),
+                Some(pv),
+            ],
+            h,
+        ),
+        (1, vec![Some(h), Some(k), Some(v)], y),
+    ] {
+        let mut node = Node::new(NodeId(id), "MultiHeadAttention", inputs, vec![output])
+            .with_domain("com.microsoft");
+        node.attributes
+            .insert("num_heads".into(), nxrt_ir::Attribute::Int(1));
+        graph.insert_node(node);
+    }
+    graph.add_output(y);
+    // Export preparation preserves the original opset. Ordinary ingestion
+    // lowers this graph to eager standard Attention before plugin handoff.
+    let mut session = strict_session(graph, true)?;
+    let query = Tensor::from_f32(&[1, 1, 32], &[0.; 32])?;
+    let past = Tensor::from_f32(&[1, 1, 1, 32], &[0.; 32])?;
+    let keys = Tensor::from_f32(&[1, 2, 32], &[0.; 64])?;
+    // Uniform scores make the result the mean of the two live V rows.
+    for value in [2., -4., -4., 6.] {
+        let mut data = [0.; 64];
+        data[32..].fill(value);
+        let values = Tensor::from_f32(&[1, 2, 32], &data)?;
+        let out = session.run(&[
+            ("q", &query),
+            ("past_key", &past),
+            ("past_value", &past),
+            ("encoder_key", &keys),
+            ("encoder_value", &values),
+        ])?;
+        assert_eq!(out[0].to_vec_f32(), vec![value * 0.5; 32]);
+    }
     Ok(())
 }
