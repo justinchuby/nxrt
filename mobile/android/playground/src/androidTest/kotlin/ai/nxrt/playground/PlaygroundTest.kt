@@ -104,6 +104,21 @@ class PlaygroundTest {
         check("00:" in lines && "lamps" in lines) { lines }
     }
 
+    @Test fun storyCompletion() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "story")
+        val stories = Stories(context)
+        ai.nxrt.HostAdmission(1).use { host ->
+            var story = ""
+            val timing = runBlocking { stories.generate(root, host, "Once upon a time") { story = it } }
+            assertTrue(story, story.startsWith("Once upon a time, there was a little girl"))
+            assertTrue(timing.summary().contains("32 token events"))
+            assertTrue((timing.prefillRate ?: 0.0) > 0.0)
+            assertEquals("Retained KV · 35 rows · 143360 B", timing.cacheSummary)
+        }
+    }
+
     @Test fun entailment() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext

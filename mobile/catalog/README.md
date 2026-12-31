@@ -36,12 +36,11 @@ Each finite stage inspects and prepares once. Repeated calls reuse the model
 with fresh request state. Both simulator suites check this with black and white
 RGB inputs through the same normalizer and compare channels after transposition.
 
-TinyStories uses the stateful `Workflow`
-interface with explicit tensor feedback. A matching application input and logical output identifies a carry.
+The greedy completion driver uses explicit tensor feedback. A matching application input and logical output identifies a carry.
 Fixed dimensions start with zeros, symbolic history starts empty. Only the
 requested results cross the ABI. Reset starts a fresh utterance. Ordinary
 workflows default to no implicit feedback. The apps still own interaction,
-media capture, story token selection, prompt construction and rendering.
+media capture, prompt construction and rendering.
 The generic Lab intentionally offers direct ONNX tensor inspection.
 
 | Demo | Declared stages |
@@ -242,12 +241,15 @@ The apps bundle two download descriptors and a workflow document. An explicit do
 quantized ONNX graph and tokenizer together. Both files must pass size and
 SHA-256 checks before publication and are rechecked before each generation.
 
-Rust initializes empty past/present tensor feedback. The app sends the full
-prompt once and then only the newest token with its mask and position. Greedy decoding stops at EOS (50256) or
+The [completion contract](workflows/tiny/inference_metadata.json) binds
+the tokenizer, mask, positions, logits and row limit. Swift consumes
+`withSnapshots` and Kotlin collects `snapshots` after `prepareCompletion()`.
+Rust initializes empty tensor feedback, runs the full prompt once and
+then passes only the newest token with its mask and position. Greedy decoding stops at EOS (50256) or
 32 new tokens. Prompts are limited to 1024 UTF-8 bytes and 64 tokens.
 The session and cache live for one request. The UI tests expect “Once upon a
 time” to continue with “, there was a little girl”. Rust keeps the feedback tensors between calls.
-Only logits and small scalar diagnostics return to the app. Internal copies
+Only decoded text snapshots and scalar diagnostics return to the app. Internal copies
 still depend on the execution provider.
 
 ## Foreground segmentation

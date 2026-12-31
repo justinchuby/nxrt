@@ -911,23 +911,47 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startTransducer(
     });
 }
 
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepareCompletion(JNIEnv *env, jobject, jlong model) {
+    guarded<int>(env, [&] {
+        check(env, nxrt_prepare_completion(reinterpret_cast<NxrtModel *>(model)));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startCompletion(
+    JNIEnv *env, jobject, jlong model, jbyteArray prompt, jint maxPrompt, jint maxNew, jint items, jint output) {
+    return guarded<jlong>(env, [&] {
+        if (maxPrompt <= 0 || maxNew <= 0 || items <= 0 || output <= 0)
+            throw std::invalid_argument("Use positive completion token and queue limits");
+        const auto text = utf8(env, prompt);
+        auto holder = std::make_unique<StreamRun>();
+        check(env, nxrt_start_completion(reinterpret_cast<NxrtModel *>(model),
+            reinterpret_cast<const uint8_t *>(text.data()), text.size(), maxPrompt, maxNew, items, output, &holder->run));
+        check(env, nxrt_stream_waiter(holder->run, &holder->input));
+        check(env, nxrt_stream_waiter(holder->run, &holder->output));
+        return reinterpret_cast<jlong>(holder.release());
+    });
+}
+
 extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_StreamNative_nextStep(
     JNIEnv *env, jobject, jlong ptr, jlongArray header) {
     return guarded<jbyteArray>(env, [&]() -> jbyteArray {
         auto &r = *reinterpret_cast<StreamRun *>(ptr);
         for (;;) {
-            NxrtTransducerStep *step = nullptr;
+            NxrtTextStep *step = nullptr;
             NxrtStepInfo info{};
             int32_t status = 0;
-            check(env, nxrt_transducer_next(r.run, &step, &info, &status));
+            check(env, nxrt_text_next(r.run, &step, &info, &status));
             if (!status) {
                 check(env, nxrt_stream_wait(r.output));
                 continue;
             }
-            std::unique_ptr<NxrtTransducerStep, decltype(&nxrt_release_transducer_step)>
-                release(step, nxrt_release_transducer_step);
-            const jlong fields[] = {status, static_cast<jlong>(info.elapsed_ns), info.flushing};
-            env->SetLongArrayRegion(required(header), 0, 3, fields);
+            std::unique_ptr<NxrtTextStep, decltype(&nxrt_release_text_step)>
+                release(step, nxrt_release_text_step);
+            const jlong fields[] = {status, static_cast<jlong>(info.elapsed_ns), info.flushing,
+                info.operation, info.token, info.stopped, info.changed, static_cast<jlong>(info.rows),
+                static_cast<jlong>(info.feedback_bytes)};
+            env->SetLongArrayRegion(required(header), 0, sizeof(fields) / sizeof(jlong), fields);
             checked(env);
             return step ? bytes(env, info.text, info.text_len) : nullptr;
         }

@@ -3087,3 +3087,74 @@ fn transducer_packet_parity() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires NXRT_GREEDY_TEXT with a staged catalog decoder and tokenizer"]
+fn greedy_text_restarts_after_early_close() -> anyhow::Result<()> {
+    use nxrt_engine::application::{
+        InspectedModel, Session, StreamOutcome,
+        completion::Completion,
+        transport::{Delivery, Limits},
+    };
+    let root = std::path::PathBuf::from(std::env::var("NXRT_GREEDY_TEXT")?);
+    let mut model = Session::<Completion>::prepare(
+        move || InspectedModel::inspect(&root, Default::default())?.prepare_completion(),
+        None,
+    )?;
+    let request = |limit| Completion {
+        prompt: "Once upon a time".into(),
+        max_prompt_tokens: 64.try_into().unwrap(),
+        max_new_tokens: std::num::NonZeroUsize::new(limit).unwrap(),
+        output: Limits {
+            items: 1.try_into().unwrap(),
+            bytes: 4096.try_into().unwrap(),
+        },
+    };
+    assert!(model.start(request(94)).is_err());
+    let mut first = None;
+    for cancel in [true, false] {
+        let mut run = model.start(request(6))?;
+        let mut count = 0;
+        let mut text = String::new();
+        loop {
+            let epoch = run.control.epoch();
+            match run.output.try_next() {
+                Delivery::Pending => run.control.wait(epoch),
+                Delivery::Publication(step) => {
+                    assert_eq!(step.rows, 4 + count);
+                    assert_eq!(step.feedback_bytes, step.rows * 4096);
+                    text.clone_from(&step.text);
+                    if count == 0 {
+                        if let Some(token) = first {
+                            assert_eq!(step.token, token);
+                        }
+                        first = Some(step.token);
+                    }
+                    count += 1;
+                    if cancel {
+                        run.control.cancel();
+                    }
+                }
+                Delivery::Terminal(outcome) => {
+                    assert!(
+                        matches!(
+                            (&*outcome, cancel),
+                            (StreamOutcome::Cancelled, true) | (StreamOutcome::Completed, false)
+                        ),
+                        "{outcome:?}"
+                    );
+                    break;
+                }
+                Delivery::End => panic!("missing text outcome"),
+            }
+        }
+        if !cancel {
+            assert_eq!(count, 6);
+            assert!(
+                text.starts_with("Once upon a time, there was a little girl"),
+                "{text}"
+            );
+        }
+    }
+    Ok(())
+}

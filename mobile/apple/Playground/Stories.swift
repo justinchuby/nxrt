@@ -2,7 +2,7 @@ import PlaygroundKit
 import Foundation
 import NXRT
 import NXRTHub
-import NXRTText
+import NXRTGenAI
 import SwiftUI
 
 struct Stories: Sendable {
@@ -22,73 +22,29 @@ struct Stories: Sendable {
     return try? Stories(model: pin("tiny"), tokenizer: pin("tiny_tokenizer"))
   }()
 
-  private func ids(_ values: [Int64]) throws -> Tensor {
-    try Tensor(int64: values, shape: [1, Int64(values.count)])
-  }
-
-  func generate(root: URL, admission: HostAdmission, prompt: String, update: @MainActor @Sendable (String) -> Void) async throws -> StreamTiming {
+  func generate(root: URL, admission: HostAdmission, prompt: String,
+                update: @MainActor @Sendable @escaping (String) -> Void) async throws -> StreamTiming {
     let start = ContinuousClock.now
-    var timing = StreamTiming()
     guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, prompt.utf8.count <= 1024 else {
       throw LabError("Enter 1–1024 bytes of text.")
     }
-    let path = try model.open(in: root)
-    let codec = try Tokenizer(json: Data(contentsOf: tokenizer.open(in: root)))
-    var next = try codec.encode(prompt)
-    guard (1...Self.promptLimit).contains(next.count) else { throw LabError("Enter 1–64 prompt tokens.") }
-    var sequence = next
-    try Task.checkCancellation()
-    let session = try await Stage.load("tiny", path, maxLoadBytes: 16_000_000, admission: admission, execution: .feedback)
-    do {
-      let vocab = try await session.workflow.info().vocabulary
-      guard vocab > 0 else { throw LabError("Missing decoder vocabulary.") }
-      var offset = 0
-      var previous = try codec.decode(sequence, skipSpecialTokens: true)
-      for step in 0..<Self.generationLimit {
-        try Task.checkCancellation()
-        let inputs: [String: Tensor] = try [
-          "input_ids": ids(next),
-          "attention_mask": ids(Array(repeating: 1, count: offset + next.count)),
-          "position_ids": ids(next.indices.map { Int64(offset + $0) }),
-        ]
-        let runStart = ContinuousClock.now
-        let result = try await session.run(inputs, outputs: ["logits"])
-        if step == 0 {
-          let seconds = (ContinuousClock.now - runStart) / .seconds(1)
-          if seconds > 0 { timing.prefillRate = Double(next.count) / seconds }
+    return try await Stage.withModel("tiny", model.open(in: root), maxLoadBytes: 16_000_000,
+                                     admission: admission, sidecar: (tokenizer.open(in: root), "text.json")) { package in
+      let decoder = try await package.prepareCompletion()
+      return try await decoder.withSnapshots(prompt, maxPromptTokens: Self.promptLimit,
+                                              maxNewTokens: Self.generationLimit) { snapshots in
+        var timing = StreamTiming()
+        for try await step in snapshots {
+          try Task.checkCancellation()
+          if timing.arrivals.isEmpty, step.elapsed > .zero {
+            timing.prefillRate = Double(step.rows) / (step.elapsed / .seconds(1))
+          }
+          timing.cacheSummary = "Retained KV · \(step.rows) rows · \(step.feedbackBytes) B"
+          timing.record(at: (ContinuousClock.now - start) / .seconds(1), hasText: step.changed)
+          if !step.stopped { await update(step.text) }
         }
-        try Task.checkCancellation()
-        let rows = offset + next.count
-        guard let logits = try result["logits"]?.floats(), logits.count == next.count * vocab else {
-          throw LabError("Unexpected TinyStories output.")
-        }
-        let last = logits.suffix(vocab)
-        guard last.allSatisfy(\.isFinite), let best = last.indices.max(by: { last[$0] < last[$1] }) else {
-          throw LabError("Invalid TinyStories prediction.")
-        }
-        let id = Int64(best - last.startIndex)
-        let info = try await session.workflow.info(token: id)
-        if info.stop || step == Self.generationLimit - 1 {
-          timing.cacheSummary = "Retained KV · \(rows) rows · \(info.feedbackBytes) B"
-        }
-        if info.stop {
-          timing.record(at: (ContinuousClock.now - start) / .seconds(1), hasText: false)
-          break
-        }
-        offset += next.count
-        next = [id]
-        sequence.append(id)
-        let text = try codec.decode(sequence, skipSpecialTokens: true)
-        timing.record(at: (ContinuousClock.now - start) / .seconds(1), hasText: text != previous)
-        previous = text
-        await update(text)
+        return timing
       }
-      try Task.checkCancellation()
-      await session.close()
-      return timing
-    } catch {
-      await session.close()
-      throw error
     }
   }
 }

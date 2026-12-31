@@ -171,6 +171,8 @@ internal object StreamNative {
     external fun startMap(model: Long, input: ByteArray, output: ByteArray, items: Int, inputBytes: Int, outputBytes: Int): Long
     external fun sendTensor(run: Long, values: Array<Tensor>): Boolean
     external fun nextTensor(run: Long): Tensor?
+    external fun prepareCompletion(model: Long)
+    external fun startCompletion(model: Long, prompt: ByteArray, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
     external fun prepareTransducer(model: Long)
     external fun startTransducer(model: Long, rate: Int, window: Int, gap: Int, items: Int, input: Int, output: Int): Long
     external fun nextStep(run: Long, header: LongArray): ByteArray?
@@ -230,10 +232,33 @@ class TransducerModel internal constructor(private val live: () -> Long) {
         val run = StreamNative.startTransducer(live(), sampleRate, maxWindowSamples, lineBreakAfter,
             queueItems, inputBytes, outputBytes)
         stream(run, onMetrics, { source.sendPCM(it, 0) }) { handle ->
-            val header = LongArray(3)
-            val bytes = StreamNative.nextStep(handle, header)
-            if (header[0] == 3L) throw CancellationException("Transducer cancelled")
-            bytes?.let { TranscriptStep(it.decodeToString(throwOnInvalidSequence = true), header[1], header[2] != 0L) }
+            readStep(handle, 1) { text, info -> TranscriptStep(text, info[1], info[2] != 0L) }
+        }
+    }
+}
+
+private inline fun <T> readStep(handle: Long, operation: Long, read: (String, LongArray) -> T): T? {
+    val info = LongArray(9)
+    val bytes = StreamNative.nextStep(handle, info)
+    if (info[0] == 3L) throw CancellationException("Text stream cancelled")
+    if (bytes == null) return null
+    check(info[3] == operation) { "Unexpected text operation. Check the native SDK version." }
+    return read(bytes.decodeToString(throwOnInvalidSequence = true), info)
+}
+
+data class TextSnapshot(val text: String, val elapsedNs: Long, val token: Long, val stopped: Boolean,
+                        val changed: Boolean, val rows: Long, val feedbackBytes: Long)
+
+class CompletionModel internal constructor(private val live: () -> Long) {
+    /** Each snapshot replaces all prior text, including the prompt. */
+    fun snapshots(prompt: String, maxPromptTokens: Int, maxNewTokens: Int, queueItems: Int = 2,
+                  outputBytes: Int = 1024 * 1024, onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<TextSnapshot> = flow {
+        val run = StreamNative.startCompletion(live(), prompt.encodeToByteArray(throwOnInvalidSequence = true),
+            maxPromptTokens, maxNewTokens, queueItems, outputBytes)
+        stream(run, onMetrics, {}) { handle ->
+            readStep(handle, 2) { text, info ->
+                TextSnapshot(text, info[1], info[4], info[5] != 0L, info[6] != 0L, info[7], info[8])
+            }
         }
     }
 }

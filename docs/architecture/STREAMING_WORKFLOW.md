@@ -124,6 +124,15 @@ the declared silence and drops any remaining incomplete window. Cancellation
 discards private state without flushing. Callers choose a maximum window and
 optional blank gap for line breaks and own any transcript retention.
 
+[Greedy completion](../../crates/nxrt-engine/src/application/completion.rs)
+accepts one fixed prompt and two token ceilings. The owner tokenizes, checks
+the decoder row budget and opens a fresh cursor per run. A continuing tensor
+decoder consumes only new input IDs. A decoder without matching feedback
+recomputes the prefix. Each snapshot replaces the full decoded text because
+decoding can revise a trailing partial character. Stop tokens preserve text.
+`nxrt_text_next` identifies append versus replace and lends UTF-8 until
+`nxrt_release_text_step`. Readers release each step before waiting for more.
+
 ## Start with a microphone
 
 A recorder sends 20 ms buffers. A recognizer needs context spanning many buffers. It may revise a phrase several times before assigning word times. A slow view updates twice per second. A user stops speaking, then closes the screen. Which data must survive?

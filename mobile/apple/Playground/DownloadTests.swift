@@ -67,6 +67,21 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testStoryCompletion() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("story")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned story model and tokenizer in the simulator cache.")
+    let stories = try XCTUnwrap(Stories.pins)
+    var story = ""
+    let timing = try await stories.generate(root: root, admission: HostAdmission(limit: 1), prompt: "Once upon a time") {
+      story = $0
+    }
+    XCTAssertTrue(story.hasPrefix("Once upon a time, there was a little girl"), story)
+    XCTAssertEqual(timing.arrivals.count, 32)
+    XCTAssertGreaterThan(timing.prefillRate ?? 0, 0)
+    XCTAssertEqual(timing.cacheSummary, "Retained KV · 35 rows · 143360 B")
+  }
+
+  @MainActor
   func testEntailment() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("decision")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned text pair model and tokenizer in the simulator cache.")

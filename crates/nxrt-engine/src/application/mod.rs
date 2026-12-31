@@ -2,6 +2,7 @@
 //! Package-owned transforms can reuse their request-local staging buffers
 //! between invocations. The workflow retains its own Loop and Carry semantics.
 pub mod classification;
+pub mod completion;
 mod discovery;
 pub mod entailment;
 pub mod foreground;
