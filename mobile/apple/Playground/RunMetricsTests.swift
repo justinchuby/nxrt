@@ -142,6 +142,20 @@ final class RunMetricsTests: XCTestCase {
     }
   }
 
+  func testPacedFileWaitsForReader() async throws {
+    let pcm = (0..<4803).map { Float($0) / 4803 }
+    try await SpeechStream.input(pcm, ready: { _ in }, capacity: 1) { blocks, rate in
+      XCTAssertEqual(rate, 16000)
+      try await Task.sleep(for: .milliseconds(450))
+      var received: [Float] = []
+      for try await block in blocks { received += block }
+      XCTAssertEqual(received, pcm)
+    }
+    try await SpeechStream.input(pcm, ready: { finish in finish() }) { blocks, _ in
+      for try await _ in blocks { XCTFail("Audio delivered after finish") }
+    }
+  }
+
   func testSpeechWindows() async throws {
     let (blocks, source) = SpeechStream.Blocks.makeStream()
     let (windows, output) = SpeechStream.Windows.makeStream()

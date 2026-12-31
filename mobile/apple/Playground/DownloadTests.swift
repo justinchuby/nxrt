@@ -11,6 +11,39 @@ import XCTest
 final class DownloadTests: XCTestCase {
   #if targetEnvironment(simulator)
   @MainActor
+  func testCatalogCaptions() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("q4")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the six verified caption assets.")
+    func pins(_ name: String) throws -> HubSelection {
+      try HubSelection(descriptor: Data(contentsOf: Speech.resource(name)), maxBytes: Downloads.ceiling)
+    }
+    let samples = URL.cachesDirectory.appendingPathComponent("nxrt-caption-samples")
+    for pin in try pins("starling.json").files.dropFirst(4) { _ = try pin.open(in: samples) }
+    var lines = ""
+    var text = ""
+    var drafts = 0
+    var finals = 0
+    try await Cohere.run(pins("cohere.json"), root: root, admission: HostAdmission(limit: 1),
+                         sample: true, timeline: { lines = $0 }, ready: { _ in }) { value, metric in
+      if metric.hasPrefix("Draft") { drafts += 1 }
+      if metric.hasPrefix("Final") {
+        finals += 1
+        text = value
+      }
+    }
+    func digest(_ value: String) -> String {
+      SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    XCTAssertEqual(drafts, 7)
+    XCTAssertEqual(finals, 3)
+    // Full UTF-8 transcript and timeline from the pinned three-language run.
+    XCTAssertEqual(digest(text), "36bd8ff29312b18c68b6f1502d5b65be8f2ab4fad0032b8b05eb59927341465b")
+    XCTAssertEqual(digest(lines), "bb8efd3a4750c8c289acf9139747693537b3b472c2bd1b2fe6cf72f54444b0f0")
+    for word in ["研究", "lamps", "看板"] { XCTAssertTrue(text.contains(word), text) }
+    XCTAssertTrue(lines.contains("00:") && lines.contains("lamps"), lines)
+  }
+
+  @MainActor
   func testCatalogTensors() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("catalog")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage verified catalog graphs in the simulator cache.")

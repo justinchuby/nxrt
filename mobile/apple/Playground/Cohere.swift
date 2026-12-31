@@ -80,7 +80,7 @@ struct Cohere {
       let model = try Cohere(front: sessions[0], encoder: sessions[1], decoder: sessions[2],
                              tokenizer: Tokenizer(json: Data(contentsOf: files[4])),
                              alignment: Tokenizer(json: Data(contentsOf: files[5])))
-      try await SpeechStream.input(sample ? audio : nil, ready: ready, capacity: sample ? 160 : 192) { blocks, rate in
+      try await SpeechStream.input(sample ? audio : nil, ready: ready, capacity: 192) { blocks, rate in
         let converter = rate == 16000 ? nil : try CaptionResampler(rate: rate)
         let segment = try segmenter()
         var committed = ""
