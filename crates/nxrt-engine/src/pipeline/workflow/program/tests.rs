@@ -287,6 +287,18 @@ fn graph_owned_default_survives_overrides_and_reload() -> Result<()> {
     let mut doc = direct_program("next", "core", "model.onnx", &g)?;
     assert!(initializer_entry(&mut doc, &g, "next", "init", &["x".to_owned()].into()).is_err());
     initializer_entry(&mut doc, &g, "next", "init", &["prior".to_owned()].into())?;
+    let feedback = feedback::Feedback {
+        bindings: Names::from([(
+            "prior".into(),
+            feedback::Binding {
+                output: "y".into(),
+                graph_default: true,
+                hints: Default::default(),
+            },
+        )]),
+    };
+    doc.interfaces
+        .insert("carry".into(), feedback.interface("init", "next")?);
     let product = ModelAssembly::new(
         "core",
         ComponentArtifact::from_graph(g),
@@ -314,6 +326,45 @@ fn graph_owned_default_survives_overrides_and_reload() -> Result<()> {
             Names::new(),
             HostTensorAllocator::standalone(),
         )?;
+        let inputs = || -> Result<_> {
+            Ok(Names::from([(
+                "x".into(),
+                Tensor::from_f32(&[2], &[1., 2.])?,
+            )]))
+        };
+        {
+            let mut sequence = rt.tensor_feedback("carry")?;
+            let first = sequence.run(inputs()?, BUDGET, &|| false)?;
+            assert_eq!(first.values["y"].to_vec_f32(), [11., 22.]);
+            let polls = std::cell::Cell::new(0);
+            assert!(
+                sequence
+                    .run(inputs()?, BUDGET, &|| {
+                        polls.set(polls.get() + 1);
+                        polls.get() == 4
+                    })
+                    .is_err()
+            );
+            assert_eq!(polls.get(), 4);
+            assert!(
+                sequence
+                    .run(inputs()?, Budget { bytes: 1, ..BUDGET }, &|| false)
+                    .is_err()
+            );
+            let mut collision = inputs()?;
+            collision.insert("prior".into(), Tensor::from_f32(&[2], &[0., 0.])?);
+            assert!(sequence.run(collision, BUDGET, &|| false).is_err());
+            let next = sequence.run(inputs()?, BUDGET, &|| false)?;
+            assert_eq!(next.values["y"].to_vec_f32(), [12., 24.]);
+            assert_eq!(first.values["y"].to_vec_f32(), [11., 22.]);
+        }
+        assert_eq!(
+            rt.tensor_feedback("carry")?
+                .run(inputs()?, BUDGET, &|| false)?
+                .values["y"]
+                .to_vec_f32(),
+            [11., 22.]
+        );
         for (key, expected) in [
             ("init", [11., 22.]),
             ("next", [4., 6.]),

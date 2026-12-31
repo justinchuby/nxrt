@@ -226,7 +226,23 @@ fn unified_import_writes_readable_files_and_packages() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        for source in [&package, &root.join(&archive), &root.join(&file)] {
+        let packed = format!("packed-{suffix}.nxrtpackage");
+        let output = Command::new(std::path::absolute(env!("CARGO_BIN_EXE_nxrt")).unwrap())
+            .current_dir(root)
+            .args(["pack", format, "--output", &packed])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for source in [
+            &package,
+            &root.join(&archive),
+            &root.join(&file),
+            &root.join(&packed),
+        ] {
             let product = nxrt_model_io::program::open(
                 source,
                 "accumulator",
@@ -237,6 +253,37 @@ fn unified_import_writes_readable_files_and_packages() {
             let doc = product.metadata().unwrap().declaration().document();
             assert_eq!(doc.default.as_deref(), Some("initial"));
             assert!(doc.programs["advance"].inputs.contains_key("state_in_acc"));
+            use nxrt_engine::pipeline::program::{Budget, ProgramRuntime};
+            let graph = product.single().unwrap();
+            let session = nxrt_session::InferenceSession::builder()
+                .model_graph(graph.component().graph().clone(), graph.weights().clone())
+                .build()
+                .unwrap();
+            let nxrt_metadata::program::Component::Graph { graph, .. } =
+                &doc.components["accumulator"]
+            else {
+                panic!("missing accumulator")
+            };
+            let mut runtime = ProgramRuntime::bind(
+                product.metadata().unwrap().declaration().clone(),
+                [(graph.clone(), session)].into(),
+                nxrt_session::HostTensorAllocator::standalone(),
+            )
+            .unwrap();
+            let mut sequence = runtime.tensor_feedback("feedback").unwrap();
+            let budget = Budget {
+                instructions: 8,
+                events: 0,
+                bytes: 128,
+            };
+            for (y, history) in [(14., 7.), (18., 9.)] {
+                let x = nxrt_session::Tensor::from_f32(&[1], &[2.]).unwrap();
+                let result = sequence
+                    .run([("x".into(), x)].into(), budget, &|| false)
+                    .unwrap();
+                assert_eq!(result.values["output_1_y"].to_vec_f32(), [y]);
+                assert_eq!(result.values["state_out_acc"].to_vec_f32(), [history]);
+            }
         }
         let variant = package.join("portable");
         for (graph, sidecar) in [
