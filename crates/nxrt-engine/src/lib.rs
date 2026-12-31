@@ -77,7 +77,7 @@ pub use processor_workspace::ProcessorWorkspace;
 pub mod managed;
 mod memory_authority;
 mod resources;
-pub use resources::ResourceManager;
+pub use resources::{ResourceBinding, ResourceManager};
 mod model_f32_weights;
 pub mod native_decode;
 pub mod native_decode_device;

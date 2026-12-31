@@ -11,7 +11,7 @@ use nxrt_engine::{
     transcription::acoustic,
 };
 use nxrt_memory_api::{MemoryRole, Tier};
-use nxrt_memory_governor::{HolderId, MemoryAuthority};
+use nxrt_memory_governor::HolderId;
 use nxrt_serving::{ResourceManager, Runtime};
 use nxrt_session::Tensor;
 use serde_json::json;
@@ -564,8 +564,8 @@ pub async fn exercise() -> Result<()> {
     );
     println!(
         "host peak={}, returned={}",
-        ledger.ledger().peak(Tier::Host),
-        ledger.ledger().returned(Tier::Host)
+        ledger.peak(Tier::Host),
+        ledger.returned(Tier::Host)
     );
     let idle = choose(speech.path(), "nxrt.tensor")?.tensor_map().await?;
     let limits = Limits {

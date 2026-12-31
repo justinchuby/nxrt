@@ -914,7 +914,7 @@ pub struct EngineConfig {
     /// Vendor-neutral hot, warm, and cold resource ceilings.
     pub limits: ResourceLimits,
     /// Shared scope inherited by package and direct model loads.
-    pub resources: Option<std::sync::Arc<crate::ResourceManager>>,
+    pub resources: Option<crate::ResourceBinding>,
     /// Finite raw/resident PCM policy, intersected with live host headroom before audio decoding.
     pub audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits,
     /// Directory containing `ffmpeg` and `ffprobe` for encoded video input.

@@ -1208,11 +1208,16 @@ impl ModelRegistry {
             in_flight_load_bytes: HashMap::new(),
             retired_bytes: Vec::new(),
         };
-        let authority_provider = config.engine_config.resources.clone().unwrap_or_else(|| {
-            Arc::new(nxrt_engine::ResourceManager::new(
-                config.engine_config.limits.vram_limit,
-            ))
-        });
+        let authority_provider = config
+            .engine_config
+            .resources
+            .as_ref()
+            .map(|r| r.manager())
+            .unwrap_or_else(|| {
+                Arc::new(nxrt_engine::ResourceManager::new(
+                    config.engine_config.limits.vram_limit,
+                ))
+            });
         let registry = Self {
             load_operations: Arc::new(std::sync::Mutex::new(Vec::new())),
             residents: Default::default(),

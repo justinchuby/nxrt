@@ -386,6 +386,7 @@ fn disk_spill_measurement_path() -> std::path::PathBuf {
 
 /// Engine-owned Resource Governor handle.
 pub struct EngineResources {
+    manager: Option<SharedDomains>,
     sizing: std::sync::Mutex<ResourcePlan>,
     allow_runtime_override: bool,
     /// Binds the actual authorities for this plan.
@@ -970,6 +971,7 @@ impl EngineResources {
                 )
             })?;
         Ok(Self {
+            manager: provider.cloned(),
             sizing: std::sync::Mutex::new(inner),
             allow_runtime_override,
             memory,
@@ -1089,7 +1091,11 @@ impl EngineResources {
                 .used_bytes()
                 .saturating_sub(current.snapshot().derived_budget.reserved_bytes),
         );
-        if let Some(new_vram) = outcome.new_limits.vram_bytes
+        if let Some(manager) = &self.manager {
+            // A shared worker refreshes its estimate only after the owner
+            // has committed the policy across every domain.
+            manager.validate_limit(authority.domain(),limit).map_err(|e| ResourceError::initialization("refreshing the shared resource plan after ResourceManager::reconfigure_limit",e.reallocate_into_boxed_dyn_error_without_backtrace()))?;
+        } else if let Some(new_vram) = outcome.new_limits.vram_bytes
             && let Err(error) = authority.try_set_limit_bytes(new_vram)
         {
             return Err(EngineResourceError::Resource(

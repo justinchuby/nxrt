@@ -61,9 +61,13 @@ impl RuntimeBuilder {
         );
         let resources = match self.memory_limit {
             Some(bytes) => Some(nxrt_engine::ResourceManager::host_memory(bytes)?),
-            None => self
-                .resources
-                .or_else(|| self.config.engine_config.resources.clone()),
+            None => self.resources.or_else(|| {
+                self.config
+                    .engine_config
+                    .resources
+                    .as_ref()
+                    .map(|r| r.manager())
+            }),
         };
         if let Some(resources) = resources {
             resources.bind(&mut self.config.engine_config)?;
