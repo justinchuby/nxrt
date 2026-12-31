@@ -893,6 +893,21 @@ pub fn build_cuda_registry(runtime: Arc<CudaRuntime>) -> OpRegistry {
 // Internal standalone rewrite targets must not enter the ORT registry descriptor projection.
 pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<CudaRuntime>) {
     reg.register_native_only(
+        OpKey::new(crate::optimizer::RSQRT_OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(UnaryMathFactory {
+            op: UnaryMathOp::Rsqrt,
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
+        OpKey::new(crate::optimizer::L2_OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(global_reduction::LpNormalizationFactory {
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
         OpKey::new(nxrt_ir::storage_attention::OP, nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(standard_attention::StorageAttentionFactory {
@@ -977,6 +992,17 @@ pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<Cud
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(affine_moe::Factory(runtime)),
     );
+}
+
+fn unary_output_shape(
+    inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+) -> nxrt_ep_api::Result<Option<Vec<Vec<usize>>>> {
+    match inputs {
+        [input] if input.present => Ok(Some(vec![input.shape.to_vec()])),
+        _ => Err(nxrt_ep_api::EpError::KernelFailed(
+            "cuda_ep: expected one activation to size the unary output".into(),
+        )),
+    }
 }
 
 /// Like [`build_cuda_registry`] but threads a shared [`CsaMetrics`] telemetry

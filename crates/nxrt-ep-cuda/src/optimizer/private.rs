@@ -7,6 +7,8 @@ use nxrt_ir::Shape;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StandaloneCudaRewrite {
+    RoundedRsqrt,
+    RoundedL2,
     NarrowSilu,
     SiluMul,
     GateUpQ4,
@@ -91,6 +93,17 @@ fn gate_inputs(node: &Node, s: &[Shape], t: &[DataType]) -> bool {
     true
 }
 
+/// The standalone Mul → ReduceSum path switches away from the same
+/// 256-lane reduction tree on longer axes. Never specialize unknown lengths.
+pub(super) fn valid_l2_axis(shape: &[Dim], axis: i64, round_square: bool) -> bool {
+    let rank = shape.len() as i64;
+    (-rank..rank).contains(&axis)
+        && (!round_square
+            || shape[axis.rem_euclid(rank) as usize]
+                .as_static()
+                .is_some_and(|n| (1..=256).contains(&n)))
+}
+
 impl StandaloneCudaRewrite {
     pub(super) fn stamp(node: &mut Node, op: &'static str) {
         node.op_type = op.into();
@@ -119,6 +132,8 @@ impl StandaloneCudaRewrite {
             return None;
         }
         let (op, inputs, outputs) = match n.op_type.as_str() {
+            RSQRT_OP => (Self::RoundedRsqrt, 1, 1),
+            L2_OP => (Self::RoundedL2, 1, 1),
             SILU_MUL_OP => (Self::SiluMul, 2, 1),
             GATE_UP_OP => (Self::GateUpQ4, n.inputs().len(), 1),
             DECOMPOSED_SILU_OP => (Self::NarrowSilu, 1, 1),
@@ -144,6 +159,21 @@ impl StandaloneCudaRewrite {
                 .any(|(i, v)| n.inputs().contains(v) || n.outputs()[..i].contains(v))
         {
             return None;
+        }
+        if op == Self::RoundedL2 {
+            n.attr("axis")?.as_int()?;
+            let square = n.attr("round_square")?.as_int()?;
+            if !matches!(square, 0 | 1) {
+                return None;
+            }
+            if let Some(eps) = n.attr("epsilon") {
+                // Even a zero-valued Add is an explicit rounding point.
+                if square != 1 || !eps.as_float()?.is_finite() {
+                    return None;
+                }
+            }
+            return (n.attributes.len() == 2 + usize::from(n.attr("epsilon").is_some()))
+                .then_some(op);
         }
         if matches!(op, Self::SiluMul | Self::GateUpQ4) {
             if !matches!(n.attr(ROUND_SIGMOID)?.as_int()?, 0 | 1) {
@@ -204,6 +234,17 @@ impl StandaloneCudaRewrite {
             return false;
         }
         match self {
+            Self::RoundedRsqrt | Self::RoundedL2 => {
+                matches!(t[0], Float32 | DataType::Float16 | BFloat16)
+                    && (self == Self::RoundedRsqrt
+                        || valid_l2_axis(
+                            &s[0],
+                            node.attr("axis")
+                                .and_then(Attribute::as_int)
+                                .unwrap_or(i64::MAX),
+                            node.attr("round_square").and_then(Attribute::as_int) == Some(1),
+                        ))
+            }
             Self::GateUpQ4 => gate_inputs(node, s, t),
             Self::SiluMul => {
                 s[0] == s[1]

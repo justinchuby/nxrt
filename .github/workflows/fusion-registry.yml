@@ -44,7 +44,7 @@ jobs:
           cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation
           cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation silu
           cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation -- local_swish packed_fp32_fusion:: optimizer::normalizer::
-          cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu optimizer::private::
+          cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu optimizer::private:: rounding_chains l2_normalize reciprocal_of_sqrt
           cargo test --locked -p nxrt-ep-plugin --lib -- verified_packed_members_require_exact_declarations_and_final_routes
           cargo test --locked -p nxrt-ep-amdgpu --lib --features fusion-ablation -- cache_attention:: rotary_phase:: residual_rms:: swiglu:: recurrent_region::
           cargo test --locked -p nxrt-ep-qnn --features fusion-ablation --lib
