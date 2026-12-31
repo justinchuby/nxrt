@@ -65,7 +65,7 @@ pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
         let p = view.parameters.as_ref().unwrap_or(&empty);
         let field = format!("interfaces.{key}.parameters");
         match view.contract.as_deref() {
-            Some("pkg.nxrt.text.greedy@1" | "pkg.nxrt.text.entailment@1") => {
+            Some("pkg.nxrt.text.generate@1" | "pkg.nxrt.text.entailment@1") => {
                 add(
                     decode::<Tokenizer>(p, &field)?.tokenizer,
                     format!("{field}.tokenizer"),

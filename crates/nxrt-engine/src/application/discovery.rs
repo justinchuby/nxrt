@@ -429,7 +429,7 @@ impl Selection {
             io: Interface::Completion(io),
         } = self.model.descriptors.remove(self.index).availability
         else {
-            bail!("select a greedy completion interface before preparing the decoder")
+            bail!("select a text generation interface before preparing the decoder")
         };
         let (options, _governor) = crate::managed::ManagedLoadOptions::for_host(
             &self.model.config,

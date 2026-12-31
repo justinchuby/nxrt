@@ -75,7 +75,30 @@ Restore or replay all participants to their actual consumed prefix before
 publishing. If any required cut fails, discard candidates and preserve
 the baseline. No stochastic acceptance rule follows from a Boolean flag.
 
-**Golden case.** Saved target choice 8, draft [8, 4, 5] and verifier
+### Stochastic acceleration
+
+The greedy wire contract above cannot authorize stochastic verification.
+A stochastic implementation needs an explicit versioned agreement on the
+proposal distribution, target policy and random streams. Otherwise decline
+the acceleration and use ordinary sampling if available. Never change the
+requested policy to obtain a fast path.
+
+For rejection sampling, let q and p be the normalized draft and target
+distributions at the same accepted prefix after constraints, history and
+vocabulary mapping. Accept a proposal x with q(x) > 0 with probability
+min(1, p(x)/q(x)). On rejection draw from normalized max(p − q, 0) and
+stop verifying the suffix. A zero residual has no rejection path. When
+all proposals pass, an extra target draw requires remaining budget and
+a nonterminal prefix. A selected correction is still unconsumed.
+
+Record proposal, acceptance and correction draws separately. Preserve
+only accepted history and declared random effects. Discard rejected
+grammar and adaptive updates. Distributional equivalence does not promise
+identical tokens at a fixed seed. For q = [0.75, 0.25] and p = [0.25, 0.75],
+accept the first ID one third of the time it is proposed, always accept
+the second and correct every rejection to the second. The final law is p.
+
+**Greedy golden case.** Saved target choice 8, draft [8, 4, 5] and verifier
 choices [9, 3, 7] yield one accepted token and correction 9. Before feeding
 9 back, history advanced by 8 alone. Compare zero, partial and full
 acceptance and subsequent logits to ordinary decode using only program

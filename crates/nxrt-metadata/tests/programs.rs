@@ -38,7 +38,24 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     assert!(checked.assets().contains_key("lm/tokenizer.json"))
                 }
                 "mnli.yaml" => assert!(checked.assets().contains_key("pair.json")),
-                "tiny.yaml" => assert!(checked.assets().contains_key("text.json")),
+                "tiny.yaml" => {
+                    assert_eq!(checked.assets().len(), 1);
+                    assert!(checked.assets().contains_key("text.json"));
+                    let views = &checked.document().interfaces;
+                    for (key, policy) in [("generate", "greedy"), ("sample", "categorical")] {
+                        let view = &views[key];
+                        assert_eq!(view.contract.as_deref(), Some("pkg.nxrt.text.generate@1"));
+                        assert_eq!(
+                            view.parameters.as_ref().unwrap()["sampling"]["select"],
+                            policy
+                        );
+                        assert_eq!(view.program, views["generate"].program);
+                    }
+                    assert_eq!(
+                        views["sample"].parameters.as_ref().unwrap()["sampling"]["stages"],
+                        serde_json::json!([{"top_k":40}, {"top_p":0.95}, {"temperature":0.8}])
+                    );
+                }
                 "nanoFeatures-paired.yaml" => {
                     assert!(checked.assets().contains_key("alignment_tokenizer.json"))
                 }
@@ -86,7 +103,7 @@ fn only_known_contracts_can_request_assets() {
             .assets()
             .is_empty()
     );
-    let known = source.replace("org.example.completion@1", "pkg.nxrt.text.greedy@1");
+    let known = source.replace("org.example.completion@1", "pkg.nxrt.text.generate@1");
     rejects(&known, "interfaces.complete.parameters.tokenizer");
     rejects(
         &known.replace("tokenizer: ../outside.json", "another: unknown"),

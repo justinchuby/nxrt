@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const ID: &str = "pkg.nxrt.text.greedy";
+pub const ID: &str = "pkg.nxrt.text.generate";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +27,7 @@ pub struct CompletionInterface {
     positions: Option<String>,
     logits: String,
     feedback: Feedback,
+    sampling: Sampling,
     pub max_rows: usize,
     #[serde(skip_deserializing)]
     pub vocabulary: usize,
@@ -39,19 +40,32 @@ enum Feedback {
     MatchingZero,
 }
 
+// This mobile driver supports only an explicit greedy selection with no stages.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sampling {
+    select: Selection,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Selection {
+    Greedy,
+}
+
 impl CompletionInterface {
     pub(super) fn read(m: &nxrt_metadata::InferenceMetadata, io: &ApplicationIo) -> Result<Self> {
         let ext = m
             .extensions
             .get(ID)
-            .context("supply a greedy text extension")?;
+            .context("supply a text generation extension")?;
         ensure!(
             ext.version == "1",
-            "unsupported greedy text version {:?}, use version 1",
+            "unsupported text generation version {:?}, use version 1",
             ext.version
         );
         let mut b: Self = serde_json::from_value(serde_json::to_value(&ext.config)?)
-            .context("bind tokenizer options, sequence ports and row limit")?;
+            .context("bind tokenizer options, sequence ports, row limit and sampling.select (this driver supports only greedy without stages)")?;
         let facts = m
             .package
             .as_ref()
@@ -340,5 +354,26 @@ impl Completion {
             }
         }
         Ok(StreamOutcome::Completed)
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn mobile_generation_rejects_unsupported_selection_before_execution() {
+        assert_eq!(ID, "pkg.nxrt.text.generate");
+        assert!(serde_json::from_str::<Sampling>(r#"{"select":"greedy"}"#).is_ok());
+        for invalid in [
+            r#"{"select":"categorical"}"#,
+            r#"{"select":"greedy","stages":[{"top_k":3}]}"#,
+            r#"{}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Sampling>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
     }
 }
