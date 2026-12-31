@@ -233,11 +233,23 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn l2_norm(&mut self, id: NodeId, x: ValueId) -> Result<()> {
-        let graph = self.plan.graph;
-        let node = graph.node(id);
-        let x = bind_value(graph, &mut self.builder, &mut self.inputs.values, x)?;
-        let output = node.output_values().next().expect("normalized output");
+    pub(super) fn sum_squares(&mut self, op: fixed::SumSquares, selected: bool) -> Result<()> {
+        let graph = self.revision.graph();
+        let x = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.x)?;
+        let output = op.sum;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        if !self.plan.subgroup
+            || !crate::drift::builder::supports_x(self.device_info, 32)
+            || !(selected || dispatch!(DriftL2Square, api))
+        {
+            let square = self.builder.binary(Binary::Mul, &x, &x)?;
+            let result =
+                self.builder
+                    .reduce(crate::drift::builder::Reduction::Sum, &square, 1 << 3)?;
+            self.inputs.values.insert(output, result);
+            return Ok(());
+        }
         let target = tensor(graph, output)?;
         let heads = target.shape()[2] as u32;
         // SAFETY: one group computes a complete head of 32 aligned vectors.

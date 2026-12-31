@@ -208,7 +208,6 @@ operators! {
     GatedProjection(Q8ScalarGate) => |ep, _id, value| ep.gated_projection(value);
     InputGate(Q8VectorInputGate) => |ep, id, value| ep.input_gate(id, value);
     GatedNorm(GatedRms) => |ep, id, value| ep.gated_norm(id, value);
-    L2Norm(ValueId) => |ep, id, value| ep.l2_norm(id, value);
     TokenMajorConv(plan::TokenMajorConv) => |ep, id, token| ep.causal_conv(id, Some(token));
     LinearAttention(plan::Recurrence) => |ep, id, payload| ep.recurrence(id, payload);
     SparseAttention((crate::attention::AttentionSpec,(ValueId,usize))) => |ep, id, (spec, sparse)| ep.attention(id, spec, Some(sparse));
@@ -250,17 +249,17 @@ mod tests {
             ));
             let mut steps = [plan::Step {
                 anchor: sum,
-                op: Operation::Private(Proof::L2Norm(x).lower(sum)),
+                op: Operation::Private(Proof::Filter(x).lower(sum)),
             }];
             assert!(
                 selection
-                    .rewrite_calls([(sum, Kind::L2Norm), (sum, Kind::L2Norm)])
+                    .rewrite_calls([(sum, Kind::Filter), (sum, Kind::Filter)])
                     .is_err()
             );
-            assert!(selection.rewrite_calls([(mul, Kind::L2Norm)]).is_err());
+            assert!(selection.rewrite_calls([(mul, Kind::Filter)]).is_err());
             assert!(
                 selection
-                    .rewrite_calls([(NodeId(u32::MAX), Kind::L2Norm)])
+                    .rewrite_calls([(NodeId(u32::MAX), Kind::Filter)])
                     .is_err()
             );
             let fixed = |input| {
@@ -281,7 +280,7 @@ mod tests {
             // Body and fixed rewrites share one ownership check.
             assert!(
                 selection
-                    .rewrite_mixed([(sum, Kind::L2Norm)], |_| [(sum, fixed(x))])
+                    .rewrite_mixed([(sum, Kind::Filter)], |_| [(sum, fixed(x))])
                     .is_err()
             );
             g.validate().unwrap();
@@ -293,7 +292,7 @@ mod tests {
                 &mut Default::default(),
                 || true
             ));
-            assert!(revision.upgrade(&unrelated, sum, Kind::L2Norm).is_err());
+            assert!(revision.upgrade(&unrelated, sum, Kind::Filter).is_err());
             let lowered = revision.0.finish()?;
             assert_eq!(lowered.nodes().len(), 1);
             assert_eq!(g.nodes().len(), 2);
@@ -303,16 +302,16 @@ mod tests {
         let mut g = load_model_ir_bytes(&bytes, &Default::default())?;
         let id = g.nodes().keys().next().unwrap();
         let call = BodyCall::<Kind>::decode(&g, g.node(id)).expect("decode private body");
-        assert_eq!(call.kind, Kind::L2Norm);
+        assert_eq!(call.kind, Kind::Filter);
         assert_eq!(call.body.inputs().len(), 1);
         assert_eq!(call.body.nodes().len(), 2);
         let mut fresh = nxrt_ep_api::registry::KernelTable::default();
         fresh.register(Kind::FlatNorm);
         assert!(fresh.resolve(&g, id, &()).is_none());
-        fresh.register(Kind::L2Norm);
+        fresh.register(Kind::Filter);
         assert_eq!(
             *fresh.resolve(&g, id, &()).unwrap().implementation,
-            Kind::L2Norm
+            Kind::Filter
         );
         let other = g.create_named_value("other", DataType::Float32, static_shape([2]));
         g.add_input(other);

@@ -133,16 +133,52 @@ impl<'g> Layout<'g> {
     }
 }
 
-/// Compile an already lowered program directly from typed calls. A mixed
-/// source program still needs discovery for its remaining ordinary nodes.
+// A decoded graph can contain malformed standard nodes even if every
+// private call is valid. Verify the remaining arithmetic before planning.
+fn replay_arithmetic(graph: &Graph, n: &Node) -> Option<()> {
+    if !n.attributes.is_empty()
+        || !n.overload.is_empty()
+        || n.has_runtime_artifact()
+        || graph.effective_opset(n)? < 14
+    {
+        return None;
+    }
+    let shape = |id| {
+        (graph.try_value(id)?.dtype() == DataType::Float32)
+            .then(|| logical_shape(graph, id).ok())?
+    };
+    let [Some(out)] = n.outputs() else {
+        return None;
+    };
+    let expected = match (n.op_type.as_str(), n.inputs()) {
+        ("Sqrt", [Some(x)]) => shape(*x)?,
+        ("Add" | "Div", [Some(x), Some(y)]) => {
+            nxrt_ir::broadcast_shapes(&shape(*x)?, &shape(*y)?).ok()?
+        }
+        _ => return None,
+    };
+    (expected == shape(*out)?).then_some(())
+}
+
+/// Replay typed calls and simple uncontracted arithmetic. Other standard
+/// nodes still need layout planning and source discovery. Never bypass
+/// discovery for a plain standard graph.
 pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPlan<'_>>> {
-    if graph.num_nodes() == 0
-        || !graph
-            .nodes()
-            .values()
-            .all(|n| fixed::select(graph, n).is_some())
+    if !graph
+        .nodes()
+        .values()
+        .any(|n| n.domain() == crate::drift::DRIFT_DOMAIN)
     {
         return Ok(None);
+    }
+    for n in graph.nodes().values() {
+        if n.is_default_domain() {
+            if replay_arithmetic(graph, n).is_none() {
+                return Ok(None);
+            }
+        } else if fixed::select(graph, n).is_none() {
+            return Ok(None);
+        }
     }
     let order = graph
         .topological_order()
@@ -152,7 +188,11 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         .into_iter()
         .map(|anchor| Step {
             anchor,
-            op: Operation::Fixed(anchor),
+            op: if graph.node(anchor).is_default_domain() {
+                Operation::Standard
+            } else {
+                Operation::Fixed(anchor)
+            },
         })
         .collect();
     let program = super::emission::private::Revision::borrowed(&layout.selection)?;
@@ -396,7 +436,7 @@ impl<'g> Discovery<'g> {
             .projection
             .l2_normalizations
             .values()
-            .copied()
+            .map(|op| op.x)
             .collect();
         let positions = self.layout.selection.schedule();
         let order = std::mem::take(&mut self.order);
@@ -492,7 +532,9 @@ impl<'g> Discovery<'g> {
         for (id, op) in self.projection.snakes.drain() {
             schedule.fixed(&mut signatures, id, op.into_node());
         }
-        schedule.place(&mut self.projection.l2_normalizations, Proof::L2Norm);
+        for (id, op) in self.projection.l2_normalizations.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
 
         let mut steps: Vec<_> = order
             .into_iter()
@@ -634,7 +676,7 @@ mod tests {
             positions: &positions,
             proposals: &mut proposals,
         };
-        schedule.install(ids[2], Proof::L2Norm(ValueId(5)));
+        schedule.install(ids[2], Proof::Filter(ValueId(5)));
         let mut candidates = HashMap::from([(ids[0], ValueId(9)), (ids[2], ValueId(7))]);
         schedule.place(&mut candidates, Proof::Filter);
         assert!(candidates.is_empty());
@@ -643,7 +685,7 @@ mod tests {
         );
         assert!(proposals[1].is_none());
         assert!(
-            matches!(&proposals[2],Some(Operation::Private(c)) if matches!(c.decision(),(id,Proof::L2Norm(ValueId(5))) if id==ids[2]))
+            matches!(&proposals[2],Some(Operation::Private(c)) if matches!(c.decision(),(id,Proof::Filter(ValueId(5))) if id==ids[2]))
         );
     }
 }

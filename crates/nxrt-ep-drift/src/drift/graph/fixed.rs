@@ -7,6 +7,7 @@ use nxrt_ep_api::registry::select_typed_node;
 pub(super) enum Kernel {
     Product(TransposedProduct),
     Snake(snake::Snake),
+    SumSquares(SumSquares),
 }
 pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
     if n.domain() != crate::drift::DRIFT_DOMAIN {
@@ -19,6 +20,94 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         "Snake" => {
             select_typed_node(&[snake::Broadcast], graph, n, graph).map(|k| Kernel::Snake(k.op))
         }
+        "SumSquares" => {
+            select_typed_node(&[HeadReduction], graph, n, graph).map(|k| Kernel::SumSquares(k.op))
+        }
         _ => None,
     }
+}
+
+// The region owns only Mul and ReduceSum. Its consumer still owns epsilon,
+// square root and division. Retain axes as an ordinary immutable input.
+nxrt_ir::define_operator!(pub(super) SumSquares,crate::drift::DRIFT_DOMAIN,"SumSquares",1,
+    inputs [x,axes], optional [], outputs [sum], optional [], attributes []);
+
+impl SumSquares {
+    pub(super) fn admitted(&self, g: &Graph) -> bool {
+        nxrt_ep_api::registry::KernelSpec::admits(&HeadReduction, self, g)
+    }
+}
+struct HeadReduction;
+impl nxrt_ep_api::registry::KernelSpec for HeadReduction {
+    type Op<'g> = SumSquares;
+    type Context = Graph;
+    fn admits(&self, op: &SumSquares, g: &Graph) -> bool {
+        let layout = nxrt_optimizer::layout::LayoutAnalysis::new(g);
+        if [op.x, op.sum].into_iter().any(|v| {
+            g.try_value(v)
+                .is_none_or(|x| x.dtype() != DataType::Float32)
+                || layout
+                    .select(v, &[nxrt_ir::LayoutConstraint::Contiguous])
+                    .is_none()
+        }) || g
+            .try_value(op.axes)
+            .is_none_or(|x| x.dtype() != DataType::Int64 || x.shape() != [nxrt_ir::Dim::Static(1)])
+            || !constant_i64(g, &op.into_node(), 1)
+                .is_ok_and(|axes| matches!(axes.as_slice(), [-1] | [3]))
+        {
+            return false;
+        }
+        let Ok(shape) = logical_shape(g, op.x) else {
+            return false;
+        };
+        let [1, 1, heads, 128] = *shape.as_slice() else {
+            return false;
+        };
+        heads > 0
+            && heads <= u32::MAX as usize / 32
+            && logical_shape(g, op.sum).is_ok_and(|s| s == [1, 1, heads, 1])
+    }
+}
+
+#[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+mod tests;
+
+#[test]
+fn replay_checks_reduction_axis_and_arithmetic_ports() -> anyhow::Result<()> {
+    use nxrt_ir::{TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    g.set_opset_import(crate::drift::DRIFT_DOMAIN, 1);
+    let x = g.create_value(DataType::Float32, static_shape([1, 1, 3, 128]));
+    let sum = g.create_value(DataType::Float32, static_shape([1, 1, 3, 1]));
+    let y = g.create_value(DataType::Float32, static_shape([1, 1, 3, 128]));
+    let axes = g.create_value(DataType::Int64, static_shape([1]));
+    let axis = |a: i64| {
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], a.to_le_bytes().to_vec()).into(),
+        )
+    };
+    g.set_initializer(axes, axis(3));
+    g.add_input(x);
+    g.add_output(y);
+    g.insert_node(SumSquares { x, axes, sum }.into_node());
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Div",
+        vec![Some(x), Some(sum)],
+        vec![y],
+    ));
+    assert!(plan::lowered(&g, true)?.is_some());
+    g.set_initializer(axes, axis(2));
+    assert!(plan::lowered(&g, true)?.is_none());
+    g.set_initializer(axes, axis(-1));
+    assert!(plan::lowered(&g, true)?.is_some());
+    let bad = g
+        .nodes()
+        .keys()
+        .find(|&id| g.node(id).op_type == "Div")
+        .unwrap();
+    g.node_mut(bad).set_op_type("Sqrt");
+    assert!(plan::lowered(&g, true)?.is_none());
+    Ok(())
 }

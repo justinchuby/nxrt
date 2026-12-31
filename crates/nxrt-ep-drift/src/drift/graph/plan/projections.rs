@@ -4,7 +4,7 @@ pub(super) struct Candidates {
     pub(super) direct_filters: HashMap<NodeId, ValueId>,
 
     pub(super) snakes: HashMap<NodeId, snake::Snake>,
-    pub(super) l2_normalizations: HashMap<NodeId, ValueId>,
+    pub(super) l2_normalizations: HashMap<NodeId, fixed::SumSquares>,
     pub(super) direct_matmuls: HashMap<NodeId, ValueId>,
     pub(super) packed_rhs_matmuls: HashMap<
         NodeId,
@@ -163,6 +163,15 @@ impl Discovery<'_> {
                 .map_err(|error| invalid(format!("matching L2 normalization patterns: {error}")))?
             {
                 if let Some(norm) = l2_square_reduction(graph, &matched) {
+                    let n = graph.node(norm.reduce);
+                    let op = fixed::SumSquares {
+                        x: norm.input,
+                        axes: n.inputs()[1].expect("admitted reduction axis"),
+                        sum: n.outputs()[0].expect("admitted reduction result"),
+                    };
+                    if !op.admitted(graph) {
+                        continue;
+                    }
                     if !admit!(
                         DriftL2Square,
                         api,
@@ -173,9 +182,7 @@ impl Discovery<'_> {
                     ) {
                         continue;
                     }
-                    self.projection
-                        .l2_normalizations
-                        .insert(norm.reduce, norm.input);
+                    self.projection.l2_normalizations.insert(norm.reduce, op);
                     l2_divides.insert(norm.divide, norm);
                 }
             }

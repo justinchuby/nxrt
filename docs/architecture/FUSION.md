@@ -649,3 +649,20 @@ and compares both executions against a scalar oracle on two batches with
 five-channel tails. An extra attribute rejects the call. The source test also
 publishes the intermediate sine. This establishes replay and dispatch, with
 no latency claim.
+
+### Drift SumSquares replay
+
+The L2 pattern owns only the square and reduction. Its fixed call
+`pkg.nxrt._private.drift::SumSquares(x, axes) -> sum` accepts contiguous
+FP32 [1, 1, H, 128] input and [1, 1, H, 1] output with an immutable INT64
+axis of 3 or -1. Epsilon addition, square root and division remain visible
+standard nodes. Replay checks their ports, dtypes and broadcast shapes.
+Disabling DriftL2Square selects multiply and reduction primitives.
+
+Run the host test `replay_checks_reduction_axis_and_arithmetic_ports` and
+the ignored Metal test `metal_reloaded_sum_squares_preserves_normalization`
+with the same feature and backend as above. Both passed locally. The
+Metal test reloads the selected program, checks enabled and disabled plans
+without discovery and compares three heads (including an all-zero head)
+to an FP32 reference within 1e-6. These checks cover this specific
+geometry and do not measure latency.

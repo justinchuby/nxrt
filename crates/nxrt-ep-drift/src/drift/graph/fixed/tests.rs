@@ -1,0 +1,163 @@
+//! Round trip the actual winning schedule, not a hand-written private node.
+use super::*;
+use crate::drift::tests::decoder_block::{host_run, snake_graph};
+use nxrt_ir::{TensorData, static_shape};
+use nxrt_optimizer::ablation::{Ablation, Fusion};
+fn check_replay(
+    source: Graph,
+    rule: Fusion,
+    name: &str,
+    execute: impl Fn(&Executable) -> anyhow::Result<()>,
+) -> anyhow::Result<Graph> {
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the built Metal backend"))?;
+    // SAFETY: the backend is supplied by the operator for this hardware test.
+    let base = unsafe { Device::open(std::path::Path::new(&path), 0)? };
+
+    let bytes = {
+        let selected = plan::discover(&source, &base.info()?, true, &[], base.api())?;
+        let lowered = selected.program.graph();
+        let mut calls = lowered
+            .nodes()
+            .values()
+            .filter(|n| n.domain() == crate::drift::DRIFT_DOMAIN);
+        let op = calls.next().expect("missing private winner");
+        assert_eq!(op.op_type, name);
+        assert!(op.attr("body").is_none() && lowered.subgraphs().is_empty());
+        assert!(calls.next().is_none());
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(lowered))?
+    };
+    drop(source);
+    let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    assert!(admits_source(&graph));
+    let run = |policy: Ablation, enabled: bool| -> anyhow::Result<_> {
+        let mut api = base.api().clone();
+        api.ablation = policy.observed();
+        let device = Device::open_device(api, 0)?;
+        let before = plan::DISCOVERIES.with(|v| v.get());
+        let exe = compile(&device, &graph)?;
+        assert_eq!(plan::DISCOVERIES.with(|v| v.get()), before);
+        execute(&exe)?;
+        let report = &device.api().ablation;
+        let counts = report.snapshot().remove(&rule).unwrap_or_default();
+        assert_eq!(
+            (counts.changed, counts.skipped),
+            (usize::from(enabled), usize::from(!enabled))
+        );
+        Ok(report.partitions())
+    };
+    let on = run(Ablation::default(), true)?;
+    let off = run(Ablation::default().without_exact([rule.clone()]), false)?;
+    assert_eq!((on.len(), off.len()), (1, 1));
+    assert_ne!(on, off);
+
+    Ok(graph)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_snake_runs_both_kernels_without_discovery() -> anyhow::Result<()> {
+    let mut graph = check_replay(
+        snake_graph(2),
+        crate::fusion::Rules::DriftSnake,
+        "Snake",
+        |exe| {
+            let mut values = vec![
+                (0..60).map(|i| (i as f32 - 15.) * 0.25).collect(),
+                vec![1., 2., 3., 4., 5.],
+                vec![0.1, 0.2, 0.3, 0.4, 0.5],
+                vec![f32::NAN; 60],
+            ];
+            host_run(exe, &mut values, &[0, 1, 2], &[3])?;
+            for i in 0..60 {
+                let x = values[0][i];
+                let sine = (x * values[1][i % 5]).sin();
+                let want = x + sine * sine * values[2][i % 5];
+                assert!((values[3][i] - want).abs() < 2e-6);
+            }
+
+            Ok(())
+        },
+    )?;
+    let id = graph.nodes().keys().next().unwrap();
+    graph
+        .node_mut(id)
+        .attributes_mut()
+        .insert("gain".into(), nxrt_ir::Attribute::Int(1));
+    assert!(!admits_source(&graph));
+    assert!(plan::lowered(&graph, true)?.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_sum_squares_preserves_normalization() -> anyhow::Result<()> {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let mut value = |width| g.create_value(DataType::Float32, static_shape([1, 1, 3, width]));
+    let [x, square, sum, shifted, norm, y] = [128, 128, 1, 1, 1, 128].map(&mut value);
+    let axes = g.create_value(DataType::Int64, static_shape([1]));
+    let epsilon = g.create_value(DataType::Float32, static_shape([]));
+    g.set_initializer(
+        axes,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], (-1i64).to_le_bytes().to_vec()).into(),
+        ),
+    );
+    g.set_initializer(
+        epsilon,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], 0.25f32.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    g.add_input(x);
+    g.add_output(y);
+    for (op, inputs, out) in [
+        ("Mul", vec![x, x], square),
+        ("ReduceSum", vec![square, axes], sum),
+        ("Add", vec![sum, epsilon], shifted),
+        ("Sqrt", vec![shifted], norm),
+        ("Div", vec![x, norm], y),
+    ] {
+        g.insert_node(Node::new(
+            NodeId(0),
+            op,
+            inputs.into_iter().map(Some).collect(),
+            vec![out],
+        ));
+    }
+    let mut g = check_replay(
+        g,
+        crate::fusion::Rules::DriftL2Square,
+        "SumSquares",
+        |exe| {
+            let mut v = vec![
+                (0..384)
+                    .map(|i| if i < 128 { 0. } else { (i % 17) as f32 - 6. })
+                    .collect(),
+                vec![f32::NAN; 384],
+            ];
+            host_run(exe, &mut v, &[0], &[1])?;
+            for (x, y) in v[0].chunks_exact(128).zip(v[1].chunks_exact(128)) {
+                let norm = (x.iter().map(|v| v * v).sum::<f32>() + 0.25).sqrt();
+                assert!(x.iter().zip(y).all(|(&x, &y)| (x / norm - y).abs() < 1e-6));
+            }
+            Ok(())
+        },
+    )?;
+    let axes = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "SumSquares")
+        .unwrap()
+        .inputs()[1]
+        .unwrap();
+    g.set_initializer(
+        axes,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], 2i64.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    assert!(plan::lowered(&g, true)?.is_none());
+    Ok(())
+}
