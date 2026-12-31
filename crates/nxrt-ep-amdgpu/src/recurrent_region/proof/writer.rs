@@ -290,12 +290,14 @@ pub(super) fn decode_roles(
     }
     // Require canonical first-use order and full coverage. Repeated
     // roles may share a slot only if their required values agree.
+    let mut ports = nxrt_ir::operator::Ports::new(n.inputs());
+    ports.slots(base)?;
     let mut shape_operands = Vec::<OwnedI64Shape>::new();
     for (&slot, literal) in slots.iter().zip(expected) {
         let input = usize::try_from(slot).ok()?;
         let index = input.checked_sub(base)?;
-        let value = n.inputs().get(input).copied().flatten()?;
         if index == shape_operands.len() {
+            let [value] = ports.required()?;
             if shape_operands.iter().any(|item| item.value == value) {
                 return None;
             }
@@ -308,9 +310,7 @@ pub(super) fn decode_roles(
             return None;
         }
     }
-    if base + shape_operands.len() != n.inputs().len() {
-        return None;
-    }
+    ports.finish()?;
     Some(shape_operands)
 }
 

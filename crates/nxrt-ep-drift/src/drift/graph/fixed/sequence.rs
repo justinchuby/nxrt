@@ -123,6 +123,12 @@ impl Conv {
 }
 impl Operator<'_> for Conv {
     fn decode(g: &Graph, n: &Node) -> Option<Self> {
+        if !matches!(
+            n.op_type.as_str(),
+            "ConvChannelParts" | "ConvInputPrefix" | "TokenMajorConv"
+        ) {
+            return None;
+        }
         let (mut p, version) = parent(g, n, "CausalConvWithState")?;
         let token = n.op_type == "TokenMajorConv";
         let prefix = !token
@@ -389,10 +395,11 @@ impl Operator<'_> for State {
         }
         let (mut p, version) = parent(g, n, "LinearAttention")?;
         let slots = usize::try_from(take(&mut p, "operand_count")?).ok()?;
-        if slots < 3 || slots > n.inputs().len() || n.outputs().is_empty() {
+        if slots < 3 || n.outputs().is_empty() {
             return None;
         }
-        let mut rest = n.inputs()[slots..].iter().copied();
+        let mut rest = nxrt_ir::operator::Ports::new(n.inputs());
+        rest.slots(slots)?;
         p.resize_inputs(slots, None);
         let mut shapes = p
             .inputs()
@@ -491,7 +498,7 @@ impl Operator<'_> for State {
             None
         };
         let valid = if flag(&mut p, "valid_tokens")? {
-            let v = rest.next()??;
+            let [v] = rest.required()?;
             if g.value(v).dtype() != DataType::Int64 || num(v)? != 1 {
                 return None;
             }
@@ -529,7 +536,8 @@ impl Operator<'_> for State {
                 }
             }
             let decay_params = if flag(&mut p, "decay_softplus")? {
-                Some((rest.next()??, rest.next()??))
+                let [scale, bias] = rest.required()?;
+                Some((scale, bias))
             } else {
                 None
             };
@@ -545,8 +553,7 @@ impl Operator<'_> for State {
         let y = p.outputs().first().copied().flatten()?;
         let mut output = logical_shape(g, y).ok()?;
         let rms = if p.attr("rms_epsilon_bits").is_some() {
-            let scale = rest.next()??;
-            let gate = rest.next()??;
+            let [scale, gate] = rest.required()?;
             let epsilon = f32::from_bits(epsilon(take(&mut p, "rms_epsilon_bits")?)?);
             let offset = usize::try_from(take(&mut p, "rms_offset")?).ok()?;
             output = shape(&mut p, "logical_output")?;
@@ -585,10 +592,10 @@ impl Operator<'_> for State {
         } else {
             None
         };
-        if rest.next().is_some()
-            || n.input_values()
-                .chain(n.output_values())
-                .any(|v| Some(v) != valid && g.value(v).dtype() != DataType::Float32)
+        rest.finish()?;
+        if n.input_values()
+            .chain(n.output_values())
+            .any(|v| Some(v) != valid && g.value(v).dtype() != DataType::Float32)
         {
             return None;
         }

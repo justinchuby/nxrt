@@ -126,7 +126,7 @@ impl Expert {
 }
 impl Operator<'_> for Expert {
     fn decode(g: &Graph, n: &Node) -> Option<Self> {
-        if !header(g, n) || n.inputs().iter().any(Option::is_none) {
+        if !header(g, n) {
             return None;
         }
         let [Some(out)] = n.outputs() else {
@@ -140,41 +140,44 @@ impl Operator<'_> for Expert {
         // Local version hints do not survive an ONNX round trip.
         bank.version = Some(1);
         bank.op_type = nxrt_ir::quantized_grouped::PACKED_EXPERT_MLP_OP.into();
-        let mut ids = n.input_values().collect::<Vec<_>>();
+        let mut inputs = nxrt_ir::operator::Ports::new(n.inputs());
         let routed = match n.op_type.as_str() {
             "RoutedExpert" => true,
             "SharedDown" => false,
             _ => return None,
         };
-        let base = if routed { 5 } else { 6 };
-        let shared = match ids.get(base..)? {
-            [] if routed => None,
-            &[activation, weights, gate_scalar] => {
-                let x = logical_shape(g, activation).ok()?;
-                let (&k, p) = x.split_last()?;
-                let width = *logical_shape(g, *out).ok()?.last()?;
-                if k == 0
-                    || k % 32 != 0
-                    || nxrt_ir::checked_numel(p) != Some(1)
-                    || g.value(activation).dtype() != DataType::Float32
-                    || g.value(weights).dtype() != DataType::Uint8
-                    || g.value(gate_scalar).dtype() != DataType::Float32
-                    || nxrt_ir::checked_numel(&logical_shape(g, gate_scalar).ok()?) != Some(1)
-                    || nxrt_ir::checked_numel(&logical_shape(g, weights).ok()?)
-                        != Some(width.checked_mul(k / 32)?.checked_mul(34)?)
-                {
-                    return None;
-                }
-                Some(Shared {
-                    activation,
-                    weights,
-                    gate_scalar,
-                    k,
-                })
-            }
-            _ => return None,
+        let mut ids = if routed {
+            inputs.required::<5>()?.to_vec()
+        } else {
+            inputs.required::<6>()?.to_vec()
         };
-        ids.truncate(base);
+        let shared = if routed && n.inputs().len() == ids.len() {
+            None
+        } else {
+            let [activation, weights, gate_scalar] = inputs.required()?;
+            let x = logical_shape(g, activation).ok()?;
+            let (&k, p) = x.split_last()?;
+            let width = *logical_shape(g, *out).ok()?.last()?;
+            if k == 0
+                || k % 32 != 0
+                || nxrt_ir::checked_numel(p) != Some(1)
+                || g.value(activation).dtype() != DataType::Float32
+                || g.value(weights).dtype() != DataType::Uint8
+                || g.value(gate_scalar).dtype() != DataType::Float32
+                || nxrt_ir::checked_numel(&logical_shape(g, gate_scalar).ok()?) != Some(1)
+                || nxrt_ir::checked_numel(&logical_shape(g, weights).ok()?)
+                    != Some(width.checked_mul(k / 32)?.checked_mul(34)?)
+            {
+                return None;
+            }
+            Some(Shared {
+                activation,
+                weights,
+                gate_scalar,
+                k,
+            })
+        };
+        inputs.finish()?;
         let route = if routed {
             let scores = ids[2];
             let [1, channels] = *logical_shape(g, scores).ok()?.as_slice() else {

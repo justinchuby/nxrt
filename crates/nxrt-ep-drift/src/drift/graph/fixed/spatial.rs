@@ -80,7 +80,11 @@ impl Operator<'_> for Spatial {
                 epsilon,
             });
         }
-        let doubled = n.op_type == "ResizeConv";
+        let doubled = match n.op_type.as_str() {
+            "ResizeConv" => true,
+            "Filter" => false,
+            _ => return None,
+        };
         let transposed = match n.attr("transposed")?.as_int()? {
             0 => false,
             1 => true,
