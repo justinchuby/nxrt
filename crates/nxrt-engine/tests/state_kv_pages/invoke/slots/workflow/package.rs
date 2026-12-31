@@ -2196,6 +2196,17 @@ fn sdk_tensor_model_checks_logical_ports_before_independent_calls() -> anyhow::R
         items: 32.try_into()?,
         bytes: 4096.try_into()?,
     };
+    let error = prepared
+        .run_published(
+            &feeds,
+            nxrt_engine::application::transport::Limits {
+                bytes: 1.try_into()?,
+                ..limits
+            },
+        )
+        .err()
+        .expect("oversized journal must abort");
+    assert!(format!("{error:#}").contains("before commit"), "{error:#}");
     let (outputs, receiver) = prepared.run_published(&feeds, limits)?;
     let reduced = receiver
         .committed()

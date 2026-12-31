@@ -313,7 +313,9 @@ impl TensorModel {
     }
 
     /// Execute once and deliver the ordered journal with the finite results.
-    /// A projection error happens after commit. Do not retry the invocation.
+    /// Limits cover all emitted records (including automatic finalization)
+    /// and their cumulative logical host tensor bytes, separately from the
+    /// reduced view. Exceeding either bound aborts before transaction commit.
     pub fn run_published(
         &mut self,
         inputs: &[(&str, &nxrt_session::Tensor)],
@@ -325,18 +327,9 @@ impl TensorModel {
         let args = self.arguments(inputs)?;
         self.0.validate_args(&args)?;
         let request = super::tensor_request(&self.0.io, args)?;
-        let mut receiver = crate::pipeline::PublicationReceiver::new(
-            self.0
-                .engine
-                .package_workflow()
-                .context("missing tensor workflow, reinspect the package")?,
-            limits,
-        );
-        let outputs = self.0.engine.run_pipeline_outputs(request)?;
-        receiver
-            .deliver_committed(outputs.publications())
-            .context("tensor turn committed but delivery failed, do not retry the turn")?;
-        Ok((outputs, receiver))
+        let plan = self.0.engine.prepare_pipeline(request)?;
+        crate::execution_metrics::uncovered_operation();
+        plan.execute_published(limits)
     }
 
     pub fn run(
