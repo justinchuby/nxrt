@@ -297,8 +297,7 @@ fn mask_source(
 }
 
 fn dense(shape: &[nxrt_ir::Dim], layout: &TensorLayout) -> bool {
-    layout.strides.is_none()
-        || nxrt_ir::as_static_shape(shape).is_some_and(|shape| layout.is_contiguous(&shape))
+    nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape)
 }
 
 fn plain_cast(graph: &Graph, from: ValueId, to: ValueId, src: DataType, dst: DataType) -> bool {

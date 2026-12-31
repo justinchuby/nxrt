@@ -26,8 +26,8 @@ pub(in crate::drift) fn bound(source: Graph, expected: &str) -> anyhow::Result<G
         nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?
     };
     drop(source);
-    let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
-    let ops: Vec<_> = graph.nodes().values().map(|n| n.op_type.as_str()).collect();
+    let mut graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    let ops: Vec<_> = graph.nodes().values().map(|n| n.op_type.clone()).collect();
     anyhow::ensure!(
         graph
             .nodes()
@@ -38,6 +38,34 @@ pub(in crate::drift) fn bound(source: Graph, expected: &str) -> anyhow::Result<G
         "expected {expected} after binding, got {ops:?}"
     );
     anyhow::ensure!(admits_source(&graph), "rejected {expected}: {ops:?}");
+    // Port layouts are binding facts. Recheck every position on the
+    // reloaded call even though ONNX itself does not preserve strides.
+    let calls: Vec<_> = graph
+        .nodes()
+        .values()
+        .filter(|n| n.domain() == crate::drift::DRIFT_DOMAIN && n.op_type == expected)
+        .map(|n| n.id())
+        .collect();
+    for id in calls {
+        let node = graph.node(id);
+        anyhow::ensure!(
+            fixed::select(&graph, node).is_some(),
+            "missing {expected} kernel"
+        );
+        let ports: Vec<_> = node.input_values().chain(node.output_values()).collect();
+        for value in ports {
+            let rank = graph.value(value).shape().len();
+            let original = graph.value(value).layout.clone();
+            graph
+                .value_mut(value)
+                .set_layout(nxrt_ir::TensorLayout::strided(vec![0; rank.max(1)]));
+            anyhow::ensure!(
+                fixed::select(&graph, graph.node(id)).is_none(),
+                "{expected} accepted invalid strides on {value:?}"
+            );
+            graph.value_mut(value).set_layout(original);
+        }
+    }
     // Exercise the actual compiler entry. Fixture execution below uses a
     // different device and can also exercise lazy binding or row validation.
     let before = plan::DISCOVERIES.with(|n| n.get());

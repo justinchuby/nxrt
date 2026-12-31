@@ -534,6 +534,36 @@ a rejection test. Family entries need coverage of their members.
 Keep evidence with the owning provider. Shared infrastructure must have no
 private name inventory. Hardware unavailable on the test host remains unverified.
 
+### Declared layouts at selection (P0–P4)
+
+[LayoutConstraint](../../crates/nxrt-ir/src/layout.rs) checks a single
+tensor or all present ports of a proposed node. The graph supplies live
+value metadata. Use the supplied node even when its provisional ID still
+identifies a source operator. Row-major accepts implicit strides and
+explicit contiguous static strides. A symbolic extent with explicit
+strides needs a separate proof. A layout predicate grants no authority
+to write an alias or dereference a device pointer.
+
+[LayoutAnalysis](../../crates/nxrt-optimizer/src/layout.rs) filters malformed
+stride ranks even with an empty constraint list. A compatible alternative
+can still be selected. Offering a layout cannot change a declared binding.
+`alternatives_expire_before_mutation` exercises both cases and invalidation.
+
+| Provider | Admission | Regression |
+| --- | --- | --- |
+| Drift | [Single dense kernel](../../crates/nxrt-ep-api/src/registry.rs) after typed Sparse, Expert, Conv, State and Spatial decoding. Stream operations check the same port constraint before their geometry checks | [Post-binding replay](../../crates/nxrt-ep-drift/src/drift/graph/replay.rs) corrupts each port in turn, requires rejection and restores the layout before compilation. `replay_checks_the_wire_contract` covers the four stream and visibility signatures on the host |
+| CUDA | [Recorded profiles](../../crates/nxrt-ep-cuda/src/fixed_pair_replay.rs) check live candidate ports, including the scalar initializer, independently of source intermediates. Native arithmetic calls use the same constraint | `recorded_profiles_select_from_wire_and_recheck_ports` changes every port's dtype and strides separately |
+| AMDGPU | Cache attention, rotary phases and recurrent writer roles share the contiguous predicate. Immutable literal ownership and packed formats retain their own checks | Host recurrent reload, cache attention and rotary tests in nxrt-ep-amdgpu |
+
+The batch based on 80f182526 used `cargo test --locked --lib` with
+`--features fusion-ablation` and `-p` for nxrt-ir, nxrt-optimizer,
+nxrt-ep-api, nxrt-ep-drift, nxrt-ep-cuda and nxrt-ep-amdgpu. It passed
+2,152 host tests with 290 ignored. The fixed operator Metal command
+below passed 213 of those ignored tests. The debug Drift ablation
+matrix passed 63 comparisons including 21 independent session reloads.
+This qualifies correctness and layout rejection. CUDA and HIP device
+execution and throughput remain unverified in this batch.
+
 ### Session replay evidence (P3–P5)
 
 [Reload verification](../../crates/nxrt-bench/src/bin/ablate/reload.rs)

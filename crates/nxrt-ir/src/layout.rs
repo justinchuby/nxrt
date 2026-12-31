@@ -296,6 +296,24 @@ pub enum LayoutConstraint {
 }
 
 impl LayoutConstraint {
+    /// Test the declared layout. A missing tensor shape cannot prove a constraint.
+    pub fn accepts_value(self, value: &crate::Value) -> bool {
+        value
+            .tensor_shape()
+            .is_some_and(|shape| self.accepts(&value.layout, shape))
+    }
+
+    /// Check every present input and output of the candidate itself. A
+    /// provisional ID may still refer to the original node in the graph.
+    /// This checks declared facts only, without authorizing layout conversion.
+    pub fn accepts_ports(self, graph: &crate::Graph, node: &crate::Node) -> bool {
+        node.input_values().chain(node.output_values()).all(|id| {
+            graph
+                .try_value(id)
+                .is_some_and(|value| self.accepts_value(value))
+        })
+    }
+
     pub fn accepts(self, layout: &TensorLayout, shape: &[crate::Dim]) -> bool {
         if layout
             .strides

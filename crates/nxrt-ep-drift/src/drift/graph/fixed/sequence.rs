@@ -2,7 +2,7 @@
 //! ports. Optional inputs keep their ONNX slot number, even across a gap.
 use super::compound::{header, private};
 use super::*;
-use nxrt_ep_api::registry::KernelSpec;
+use nxrt_ep_api::registry::select_contiguous_node;
 use nxrt_ir::{Attribute, operator::Operator};
 fn int(n: &mut Node, key: &str, value: i64) {
     n.attributes.insert(key.into(), Attribute::Int(value));
@@ -243,14 +243,6 @@ impl Operator<'_> for Conv {
             prefix,
             parts,
         })
-    }
-}
-struct Depthwise;
-impl KernelSpec for Depthwise {
-    type Op<'g> = Conv;
-    type Context = ();
-    fn admits(&self, _: &Conv, _: &()) -> bool {
-        true
     }
 }
 
@@ -612,21 +604,15 @@ impl Operator<'_> for State {
         })
     }
 }
-struct Recurrent;
-impl KernelSpec for Recurrent {
-    type Op<'g> = State;
-    type Context = ();
-    fn admits(&self, _: &State, _: &()) -> bool {
-        true
-    }
-}
 pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
     match n.op_type.as_str() {
-        "LinearAttention" => {
-            select_typed_node(&[Recurrent], g, n, &()).map(|k| Kernel::State(Box::new(k.op)))
-        }
+        "LinearAttention" => select_contiguous_node::<State>(g, n)
+            .map(Box::new)
+            .map(Kernel::State),
         "ConvChannelParts" | "ConvInputPrefix" | "TokenMajorConv" => {
-            select_typed_node(&[Depthwise], g, n, &()).map(|k| Kernel::Conv(Box::new(k.op)))
+            select_contiguous_node::<Conv>(g, n)
+                .map(Box::new)
+                .map(Kernel::Conv)
         }
         _ => None,
     }

@@ -171,9 +171,7 @@ fn prove(graph: &Graph, matched: &Match<'_>) -> graph_rewrite::Result<Option<Nod
 }
 
 fn dense(value: &Value) -> bool {
-    value.layout.strides.is_none()
-        || nxrt_ir::as_static_shape(value.shape())
-            .is_some_and(|shape| value.layout.is_contiguous(&shape))
+    nxrt_ir::LayoutConstraint::Contiguous.accepts_value(value)
 }
 
 fn phase_shape(positions: &Value, frequency: &Value) -> Option<[Dim; 3]> {

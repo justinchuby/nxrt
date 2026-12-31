@@ -160,3 +160,7 @@ enabled group in schema order and reject leftover ports before dispatch.
 Use `--verify-reload` on the in-process rewrite arm to qualify the
 private graph and its compiled partition together. Keep source-only
 plugin checks separate. They cannot attest to a private graph export.
+
+Qualify each present port of a reloaded dense call. Perturb one layout
+at a time, require rejection, restore the original layout and execute
+the restored graph. Keep physical filter packing in the binding stage.

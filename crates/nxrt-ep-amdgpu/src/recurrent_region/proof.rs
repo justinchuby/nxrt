@@ -145,8 +145,7 @@ fn dense(graph: &Graph, id: ValueId, dtype: DataType, shape: &[Dim]) -> bool {
     let value = graph.value(id);
     value.tensor_dtype() == Some(dtype)
         && value.tensor_shape().map(Vec::as_slice) == Some(shape)
-        && (value.layout.strides.is_none()
-            || nxrt_ir::as_static_shape(shape).is_some_and(|s| value.layout.is_contiguous(&s)))
+        && nxrt_ir::LayoutConstraint::Contiguous.accepts_value(value)
 }
 
 fn owns(graph: &Graph, value: ValueId) -> bool {
@@ -591,8 +590,7 @@ mod paired_prologue {
     impl<'a> Walk<'a> {
         fn dense(&self, v: ValueId, dt: DataType, dims: &[Dim]) -> Result<()> {
             let value = self.graph.value(v);
-            let dense = value.layout.strides.is_none()
-                || nxrt_ir::as_static_shape(dims).is_some_and(|s| value.layout.is_contiguous(&s));
+            let dense = nxrt_ir::LayoutConstraint::Contiguous.accepts_value(value);
             if value.dtype() != dt || value.shape() != dims || !dense {
                 return Err("wrong ordered role dtype, shape or stride");
             }

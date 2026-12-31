@@ -323,6 +323,9 @@ impl nxrt_ep_api::registry::KernelSpec for VisibilityKernel {
 }
 
 pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
+    if !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, n) {
+        return None;
+    }
     match n.op_type.as_str() {
         "StreamProjectionSlices" => {
             select_typed_node(&[SliceKernel], g, n, g).map(|k| Kernel::Slices(k.op))
