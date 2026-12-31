@@ -10,6 +10,24 @@ use std::collections::HashSet;
 
 pub(crate) const DOMAIN: &str = "pkg.nxrt._private.amdgpu";
 
+/// The pointwise implementation and cache elimination must accept the
+/// same Cast schema, including the absence of rounding options.
+pub(crate) fn cast_target(node: &Node, opset: u64) -> Option<nxrt_ir::DataType> {
+    use nxrt_ir::DataType;
+    if !node.is_default_domain()
+        || node.op_type != "Cast"
+        || opset != crate::ONNX_OPSET
+        || !node.overload.is_empty()
+        || node.attributes.len() != 1
+        || !matches!(node.inputs(), [Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
+    {
+        return None;
+    }
+    DataType::from_onnx(i32::try_from(node.attr("to")?.as_int()?).ok()?)
+        .filter(|ty| matches!(ty, DataType::Float16 | DataType::Float32))
+}
+
 /// Each pass owns one schedule for its immutable input. Build it only
 /// when a matcher actually proposes a replacement.
 pub(crate) struct Planner<'g> {
@@ -100,6 +118,8 @@ pub(crate) fn check_ablation(
     make: impl Fn() -> Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>,
 ) {
     use nxrt_optimizer::ablation::Ablation;
+    let expected = make().closed_device_replacements(graph).unwrap().len();
+    assert!(expected > 0);
     for enabled in [true, false] {
         let mut policy = Ablation::default()
             .observed()
@@ -110,12 +130,15 @@ pub(crate) fn check_ablation(
         let mut passes = vec![make()];
         policy.register(&mut passes);
         for pass in passes {
-            pass.closed_device_replacements(graph).unwrap();
+            assert_eq!(
+                pass.closed_device_replacements(graph).unwrap().len(),
+                expected
+            );
         }
         let counts = &policy.snapshot()[&rule];
         assert_eq!(
             (counts.proposals, counts.changed, counts.skipped),
-            (usize::from(enabled), 0, usize::from(!enabled))
+            (expected * usize::from(enabled), 0, usize::from(!enabled))
         );
     }
 }

@@ -1,26 +1,31 @@
+#[cfg(target_os = "linux")]
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
+use crate::rms_norm;
+#[cfg(target_os = "linux")]
+use nxrt_ep_api::{
+    Kernel, TensorMut, TensorView,
+    device_recording::{DeviceRecording, DeviceRecordingKernel, OwnedI64Shape},
+};
+use nxrt_ep_api::{Result, TensorMetadata};
+use nxrt_ir::DataType;
+#[cfg(target_os = "linux")]
+use nxrt_ir::DeviceId;
+#[cfg(target_os = "linux")]
 use std::{
     ffi::{CStr, c_void},
     num::NonZeroUsize,
     sync::Arc,
 };
-
-use nxrt_ep_api::{
-    Kernel, Result, TensorMetadata, TensorMut, TensorView,
-    device_recording::{DeviceRecording, DeviceRecordingKernel, OwnedI64Shape},
-};
-use nxrt_ir::{DataType, DeviceId};
-
-use crate::{
-    hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg},
-    rms_norm,
-};
-
+#[cfg(target_os = "linux")]
 pub(crate) mod corridor;
+#[cfg(target_os = "linux")]
 pub(crate) mod paired_recording;
 mod proof;
+#[cfg(target_os = "linux")]
 pub(crate) use proof::{Fuse, matches, paired_q8, spec};
-
+#[cfg(target_os = "linux")]
 pub(crate) const SOURCE: &str = concat!(include_str!("recurrent_region.hip"), "\0");
+#[cfg(target_os = "linux")]
 const THREADS: u32 = 128;
 const F32: DataType = DataType::Float32;
 const RMS_SCALE_INPUT: usize = 6;
@@ -47,6 +52,7 @@ fn refuse(detail: impl std::fmt::Display) -> nxrt_ep_api::EpError {
 }
 
 impl Spec {
+    #[cfg(target_os = "linux")]
     pub(crate) fn entry(self) -> &'static CStr {
         match self {
             Self::Conv { .. } => c"recurrent_conv",
@@ -54,6 +60,7 @@ impl Spec {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn rms(self) -> Option<rms_norm::Spec> {
         match self {
             Self::Conv { .. } => None,
@@ -150,12 +157,14 @@ impl Spec {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Addresses {
     operands: [*const c_void; 7],
     primary: *mut c_void,
     successor: *mut c_void,
 }
 
+#[cfg(target_os = "linux")]
 fn bind_addresses(
     device: DeviceId,
     inputs: &[TensorView<'_>],
@@ -216,6 +225,7 @@ fn bind_addresses(
     })
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct Writer {
     pub(crate) spec: Spec,
     pub(crate) kernel: Arc<HipKernel>,
@@ -226,6 +236,7 @@ pub(crate) struct Writer {
     pub(crate) shape_operands: Vec<OwnedI64Shape>,
 }
 
+#[cfg(target_os = "linux")]
 impl Kernel for Writer {
     fn supports_metadata_output_shapes(&self) -> bool {
         true
@@ -264,6 +275,7 @@ impl Kernel for Writer {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DeviceRecordingKernel for Writer {
     fn owned_i64_shape_inputs(&self) -> &[OwnedI64Shape] {
         &self.shape_operands
@@ -406,8 +418,10 @@ impl DeviceRecordingKernel for Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn recurrent_binding_preserves_empty_history_and_rejects_aliases() {
         let device = DeviceId::cpu();

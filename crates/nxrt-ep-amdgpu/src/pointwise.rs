@@ -8,7 +8,9 @@ use nxrt_ep_api::{
     device_recording::{DeviceRecording, DeviceRecordingKernel},
 };
 use nxrt_ep_ops::arithmetic::broadcast_effective_strides;
-use nxrt_ir::{Attribute, DataType, DeviceId, Graph, Node, Shape, TensorLayout, broadcast_shapes};
+#[cfg(test)]
+use nxrt_ir::Attribute;
+use nxrt_ir::{DataType, DeviceId, Graph, Node, Shape, TensorLayout, broadcast_shapes};
 
 use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
 
@@ -342,24 +344,13 @@ impl Op {
 
     pub(crate) fn parse(node: &Node, opset: u64) -> Result<Self> {
         let op = if node.is_default_domain() && node.op_type == "Cast" {
-            let target = node
-                .attr("to")
-                .and_then(Attribute::as_int)
-                .and_then(|value| i32::try_from(value).ok())
-                .and_then(DataType::from_onnx);
-            match target {
-                Some(target @ (DataType::Float16 | DataType::Float32))
-                    if node.attributes.len() == 1 =>
-                {
-                    Self::Cast(target)
-                }
-                _ => {
-                    return Err(invalid(format_args!(
-                        "Cast requires to=Float16 or to=Float32 with no other attributes, got {:?}; use another provider for other Cast targets or options",
-                        node.attributes
-                    )));
-                }
-            }
+            let target = crate::closed::cast_target(node, opset).ok_or_else(|| {
+                invalid(format_args!(
+                    "Cast requires opset 29, one input and output, and only to=Float16 or to=Float32, got {:?}",
+                    node.attributes
+                ))
+            })?;
+            Self::Cast(target)
         } else if let Some(op) = named_op(node) {
             op
         } else {

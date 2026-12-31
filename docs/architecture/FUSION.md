@@ -1660,7 +1660,40 @@ covers overlap with a previous anchor, an earlier member and a skipped node.
 The Apple Silicon host subset exercises ResidualRms, SwishMul and RotaryPhase.
 The rotary wire test drops the source graph, loads ONNX, validates the
 reversed public order and rejects detached, wrong-version and malformed calls.
-Linux CI also selects cache attention and recurrent host tests. The cache and
-recurrent calls still require provider artifacts. Linux type checks alone do
+Linux CI also selects cache attention and recurrent host tests. Linux type checks alone do
 not establish successful compilation of a real region, GPU parity, ablation
 hits or throughput on ROCm.
+
+### AMDGPU cache and recurrent wire contracts
+
+These revision 1 calls in `pkg.nxrt._private.amdgpu` decode through the EP
+kernel registry. The private graph can be loaded without the source graph
+or a Rust proof. HIP graph recording and device allocation remain local.
+
+| Operator | Contract checked on reload |
+| --- | --- |
+| AttentionF16Cache | Causal, no window. Rank-3 FP32 Q/K/V, absent slot 3, FP16 past and present states. Positive `q_num_heads` and `kv_num_heads` with integral grouping. Omitted `scale` retains the runtime head-width default |
+| MaskedFlashF16Cache | Same attention attributes with dense raw INT64 [B,T] mask in slot 3 and 64-wide K/V heads |
+| FlashMaskConversion | Produce private BOOL [B,1,1,T] from INT64 [B,T]. At least two valid readers must consume it at slot 3. Public and captured masks are rejected |
+| SharedMaskFlashF16Cache | Require the live conversion and validate all reader ports, shapes and attributes |
+| RecurrentDepthwiseConv | SiLU, dilation one, immutable filter and exact reshape operand. History goes from input 3 to output 1. Only the readout can use the filtered scratch |
+| RecurrentGatedDeltaReadout | Matrix state uses the same state port positions. Positive `key_heads` and `scale`, optional final-axis `rms_epsilon`. Derive value grouping and widths from the matrix shape. Check both writers together |
+
+[Writer roles](../../crates/nxrt-ep-amdgpu/src/recurrent_region/proof/writer.rs)
+derive slice, reduction and reshape literals from dimensions with checked
+arithmetic. The `shape_inputs` list maps those roles to input slots in
+first-use order. Multiple roles can reuse one slot when their values agree.
+An unresolved literal still requires byte verification by the Device adapter.
+The separate composed Q8 route still uses a graph-owned plan for packed
+projections and the retained recording boundary.
+
+Run `cargo test --locked -p nxrt-ep-amdgpu --lib` with and without
+`--features fusion-ablation`. On Apple Silicon both variants passed 26 tests.
+`cache_calls_reload_without_proof_and_validate_the_live_mask_fanout` covers
+all three attention variants and the converter, including an exposed mask
+and malformed attributes. `recurrent_writers_reconstruct_state_and_shared_literals_after_reload`
+starts from standard ONNX for both value orders with and without terminal
+RMS. It checks the restored specifications and rejects altered constants,
+role indices, head counts and escaping scratch. Diagnostics check two writer
+proposals and three shared mask proposals against exact disable. Applied
+Device changes, ROCm numerical comparison and throughput remain unverified.
