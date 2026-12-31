@@ -2997,14 +2997,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nxrt-genai-capi"
-version = "0.1.0-dev.9"
-dependencies = [
- "anyhow",
- "nxrt-engine",
-]
-
-[[package]]
 name = "nxrt-hostmon"
 version = "0.1.0-dev.9"
 dependencies = [
@@ -3203,7 +3195,6 @@ name = "nxrt-mobile-capi"
 version = "0.1.0-dev.9"
 dependencies = [
  "nxrt-capi",
- "nxrt-genai-capi",
 ]
 
 [[package]]

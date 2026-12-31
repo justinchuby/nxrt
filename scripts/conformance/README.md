@@ -14,9 +14,9 @@ bash scripts/conformance/run.sh ep
 ```
 
 The lifecycle suite loads Workflow from C, C++ and Python and compares its
-collected text with the mobile callback binding. It checks queue cancellation,
+collected text with the token stream. It checks cross-thread cancellation while holding a step,
 retry, sampler transfer, release on another thread, explicit close, garbage
-collection and results outliving the decoder. Rust tests inject an invalid
+collection and results outliving the decoder. Engine tests cancel at prefill and decode boundaries. Sampler tests inject an invalid
 token on the second step, check destruction and retry on the same owner.
 Public Rust serving tests cover dropped streams, cancellation,
 worker initialization and shutdown. The memory tests exercise concurrent

@@ -58,12 +58,28 @@ The [Python package test](../../crates/nxrt-python/tests/test_package.py)
 authors a two-call function after importing the compiled extension, then
 checks an archived projection and optional versus required driver loss.
 
+## Workflow SDK cutover
+
+| Previous surface | Current entry and evidence |
+| --- | --- |
+| Swift `NXRTGenAI` and `GenerationModel` | Removed. The [Swift consumer](../../mobile/apple/consumer/Sources/Check/main.swift) uses `NXRTWorkflow.Model.withDecoder` for local directories and managed archives. It checks EOS, history, cancellation, retry and concurrent close. |
+| Android `nxrt-genai` and `GenerationNative` | Removed. The [Kotlin consumer](../../mobile/android/consumer/src/workflowChecks/kotlin/Decoders.kt) runs through `Model.withDecoder` in both `nxrt-workflow` and the Hub + Text + Workflow bundle. It checks bounded credit, rejection, cancellation and reuse. |
+| Generation callback library and header | Removed. [C and C++](../../scripts/conformance/lifecycle.c) compare streamed and collected text, test cross-thread cancellation and transfer a sampler exactly once. [Python ctypes](../../scripts/conformance/lifecycle.py) checks the same ABI's result lifetime. |
+| Workflow completion on a logits entry | [Swift](../../mobile/apple/consumer/Sources/Check/main.swift) and [Kotlin](../../mobile/android/consumer/src/workflowChecks/kotlin/WorkflowCheck.kt) reuse a prepared v3 tensor program for direct scores and token events. Both check seed 42 against `[0, 1, 0, 1]`, compare chat snapshots and exercise driver loss. The older completion binding remains for packages that still declare it. |
+
+The mobile results use CPU execution on simulators. The explicit decoder
+binding shares the Workflow model and stream ABI. Its descriptor list is
+empty. It does not establish v3 discovery or projection support for a raw
+decoder directory. The v3 fixture uses a separate inspected program.
+The ctypes result covers C ownership only. Python application parity needs
+independent tests.
+
 ## Coverage limits
 
 The [catalogue](../../examples/inference_metadata/v3/README.md) has 51
 documents with 63 programs. Structural checks cover these and the separate
 tools and decision fixtures. See [per-program results](../../examples/inference_metadata/v3/EVIDENCE.md)
 for indexed scatter, guided diffusion, streaming ACE and the contract examples.
-Most entries still need matching model packages and numerical checks. SDK coverage above is limited to the
-specified Rust and Python paths. Server, C, Swift and Kotlin discovery,
-device-resident execution and simulator parity remain open.
+Most entries still need matching model packages and numerical checks.
+Discovery and cross-language parity remain unverified outside the fixtures
+above. Device-resident execution requires separate evidence.

@@ -96,9 +96,9 @@ runtime availability and actual execution.
 ## Regenerate and verify the C ABI
 
 The Rust exports, `repr(C)` types and their safety documentation in
-`crates/nxrt-capi/src` define the standalone C API. The optional generation
-library has its own exports in `crates/nxrt-genai-capi/src`. Edit the Rust
-source in the corresponding crate.
+`crates/nxrt-capi/src` define the standalone C API. The Workflow module
+includes decoder streams and foreign sampler ownership. Edit its Rust sources
+before regenerating the headers.
 The generator uses the cbindgen version in Cargo.lock and the public names in
 [the binding configuration](../../crates/nxrt-capi/cbindgen.toml). All four
 headers stay in Git so app builds need no generator.
@@ -115,8 +115,8 @@ Commit all headers with any ABI changes. `--check` compares bytes without
 writing. `--verify-exports` additionally builds host shared libraries on
 Linux or macOS and uses `nm` to compare the exported `nxrt_*` names to the
 Core, Hub, Text and combined declarations with and without archive support.
-It independently checks the GenAI library's `oge_*` exports against
-[onnx_genai.h](../../crates/nxrt-genai-capi/include/onnx_genai.h).
+The Workflow variant includes [decoder operations](../../crates/nxrt-capi/include/nxrt_workflow.h).
+The export check rejects stale generation symbols in every variant.
 CI also compiles the headers as C11 and C++17.
 These checks enforce agreement at one revision. Review compatibility with
 older client binaries separately.
@@ -187,9 +187,9 @@ last API call using that handle. Releasing a reference leaves the limit intact.
 
 ## Mobile link configurations
 
-`nxrt-mobile-capi` links the selected ABI owners into one static library.
-The `sdk` feature selects package reading, Hub and Text. The `genai` feature
-adds the engine, `onnx_genai.h` and the [named tensor workflow ABI](../../crates/nxrt-capi/include/nxrt_workflow.h). Build systems check
+`nxrt-mobile-capi` links the selected nxrt-capi features into one static library.
+The `sdk` feature selects package reading, Hub and Text. The `workflow` feature
+adds the engine and the [Workflow ABI](../../crates/nxrt-capi/include/nxrt_workflow.h). Build systems check
 the selected headers against the per-architecture archive before packaging.
 Archive byte counts include unused object code. Measure installed app size
 after linking and dead stripping.

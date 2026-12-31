@@ -1,5 +1,4 @@
 /* Build as both ISO C and C++ against the installed-style public header. */
-#include "onnx_genai.h"
 #include "nxrt_workflow.h"
 #include <assert.h>
 #ifdef _WIN32
@@ -70,84 +69,54 @@ static void drop_on_thread(NxrtSampler *sampler) {
 }
 #endif
 
-typedef enum { BEFORE, DECLINE, CROSS_THREAD, COMPLETE } Mode;
-
-typedef struct {
-    OgeGeneration *request;
-    Mode mode;
-    size_t count;
-    size_t size;
-    char output[128];
-} Stream;
-
 #ifdef _WIN32
 static unsigned __stdcall cancel_request(void *request) {
-    oge_generation_cancel((OgeGeneration *)request);
+    assert(!nxrt_stream_cancel((NxrtStreamWait *)request));
     return 0;
 }
 #else
 static void *cancel_request(void *request) {
-    oge_generation_cancel((OgeGeneration *)request);
+    assert(!nxrt_stream_cancel((NxrtStreamWait *)request));
     return NULL;
 }
 #endif
 
-static uint8_t receive(void *data, uint32_t token, const uint8_t *bytes, size_t len) {
-    Stream *stream = (Stream *)data;
-    assert(token < 32 && bytes && len < sizeof(stream->output) - stream->size);
-    memcpy(stream->output + stream->size, bytes, len);
-    stream->size += len;
-    stream->count++;
-    if (stream->mode == CROSS_THREAD) {
-        /* A blocked consumer must not hold the producer cancellation lock. */
+static void cancel_on_thread(NxrtStreamWait *waiter) {
 #ifdef _WIN32
-        HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, cancel_request, stream->request, 0, NULL);
-        assert(thread && WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
-        assert(CloseHandle(thread));
+    HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, cancel_request, waiter, 0, NULL);
+    assert(thread && WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+    assert(CloseHandle(thread));
 #else
-        pthread_t thread;
-        assert(!pthread_create(&thread, NULL, cancel_request, stream->request));
-        assert(!pthread_join(thread, NULL));
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, cancel_request, waiter));
+    assert(!pthread_join(thread, NULL));
 #endif
-    }
-    return stream->mode != DECLINE;
 }
 
-static void check_stream(OgeEngine *engine, Mode mode, NxrtGeneratedText *reference) {
-    Stream stream = {oge_generation_new(engine), mode, 0, 0, {0}};
-    assert(stream.request);
-    const uint8_t prompt[] = {'a'};
+static void check_invalid_decoder(NxrtModel *model) {
     const uint8_t invalid[] = {0xff};
-    assert(oge_engine_stream(engine, stream.request, invalid, 1, 3, receive, &stream) == OGE_FINISH_ERROR);
-    assert(oge_last_error() && strstr(oge_last_error(), "UTF-8"));
-    assert(oge_engine_stream(engine, stream.request, prompt, 1, 3, NULL, &stream) == OGE_FINISH_ERROR);
-    assert(oge_last_error() && stream.count == 0);
-    if (mode == BEFORE) oge_generation_cancel(stream.request);
-    OgeFinish result = oge_engine_stream(engine, stream.request, prompt, 1, 3, receive, &stream);
-    if (result == OGE_FINISH_ERROR) fprintf(stderr, "stream failed: %s\n", oge_last_error());
-    assert(!oge_last_error());
-    if (mode == COMPLETE) {
-        assert(result == OGE_FINISH_MAX_TOKENS && stream.count == 3);
-        const uint8_t *bytes = NULL;
-        size_t len = 0;
-        assert(!nxrt_generated_text_bytes(reference, &bytes, &len));
-        assert(len == stream.size && !memcmp(bytes, stream.output, len));
-    } else {
-        assert(result == OGE_FINISH_CANCELLED);
-        assert(stream.count == (mode == BEFORE ? 0u : 1u));
-    }
-    assert(oge_engine_stream(engine, stream.request, prompt, 1, 3, receive, &stream) == OGE_FINISH_ERROR);
-    assert(oge_last_error() && strstr(oge_last_error(), "fresh"));
-    oge_generation_cancel(stream.request);
-    oge_generation_free(stream.request);
+    const uint8_t messages[] = "[{\"role\":\"user\",\"content\":\"hello\"}]";
+    NxrtStreamRun *run = NULL;
+    NxrtStatus *error = nxrt_start_decoder(model, invalid, 1, 0, 3, 1, 256, &run);
+    assert(error && !run && strstr(nxrt_get_error_message(error), "UTF-8"));
+    nxrt_release_status(error);
+    error = nxrt_start_decoder(model, messages, sizeof(messages) - 1, 1, 3, 1, 256, &run);
+    assert(error && !run && strstr(nxrt_get_error_message(error), "package.prompt_template"));
+    nxrt_release_status(error);
+    error = nxrt_start_decoder(model, messages, sizeof(messages) - 1, 0, 3, 1, 256, NULL);
+    assert(error);
+    nxrt_release_status(error);
 }
 
-static void check_decoder(NxrtModel *model, NxrtGeneratedText *reference, int cancel) {
+typedef enum { COMPLETE, CANCEL_HELD, CANCEL_BEFORE_READ } Mode;
+
+static void check_decoder(NxrtModel *model, NxrtGeneratedText *reference, Mode mode) {
     const uint8_t prompt[] = {'a'};
     NxrtStreamRun *run = NULL;
     NxrtStreamWait *waiter = NULL;
     assert(!nxrt_start_decoder(model, prompt, 1, 0, 3, 1, 256, &run));
     assert(!nxrt_stream_waiter(run, &waiter));
+    if (mode == CANCEL_BEFORE_READ) assert(!nxrt_stream_cancel(waiter));
     const uint8_t *expected = NULL;
     size_t len = 0, offset = 0, count = 0;
     assert(!nxrt_generated_text_bytes(reference, &expected, &len));
@@ -163,7 +132,10 @@ static void check_decoder(NxrtModel *model, NxrtGeneratedText *reference, int ca
         }
         if (status != 1) {
             assert(!step);
-            if (cancel) {
+            if (mode == CANCEL_BEFORE_READ) {
+                /* A publication may have won the race before cancellation. */
+                assert(status == 3 && count <= 1);
+            } else if (mode == CANCEL_HELD) {
                 assert(status == 3 && count == 1);
             } else {
                 assert(status == 2 && info.finish == NXRT_FINISH_MAX_TOKENS);
@@ -176,14 +148,20 @@ static void check_decoder(NxrtModel *model, NxrtGeneratedText *reference, int ca
         assert(!memcmp(info.text, expected + offset, info.text_len));
         offset += info.text_len;
         count++;
-        if (cancel) {
+        if (mode == CANCEL_HELD) {
             assert(!held);
             held = step;
-            assert(!nxrt_stream_cancel(waiter));
+            cancel_on_thread(waiter);
         } else {
             nxrt_release_text_step(step);
         }
     }
+    assert(!nxrt_stream_cancel(waiter));
+    NxrtTextStep *end = NULL;
+    NxrtStepInfo last;
+    int32_t status = -1;
+    assert(!nxrt_text_next(run, &end, &last, &status));
+    assert(!end && status == 4);
     nxrt_release_stream_run(run);
     nxrt_release_stream_waiter(waiter);
     nxrt_release_text_step(held);
@@ -235,7 +213,8 @@ int main(int argc, char **argv) {
         NxrtModel *model = NULL;
         NxrtGeneratedText *reference = NULL;
         NxrtStatus *error = nxrt_open_decoder(NULL, &model);
-        assert(error && !model);
+        assert(error && !model && nxrt_get_error_message(error));
+        nxrt_release_workflow_model(NULL);
         nxrt_release_status(error);
         error = nxrt_open_decoder(argv[1], &model);
         if (error) {
@@ -254,18 +233,15 @@ int main(int argc, char **argv) {
         assert(accepted.calls == 2 && accepted.drops == 1);
         nxrt_release_generated_text(reference);
         assert(!nxrt_generate_decoder(model, "a", 3, NULL, &reference));
-        check_decoder(model, reference, 1);
-        check_decoder(model, reference, 0);
+        check_invalid_decoder(model);
+        check_decoder(model, reference, CANCEL_BEFORE_READ);
+        check_decoder(model, reference, CANCEL_HELD);
+        check_decoder(model, reference, COMPLETE);
         nxrt_release_workflow_model(model);
-        /* Compare the mobile callback binding with the independent collected result. */
-        assert(!oge_engine_load(NULL) && oge_last_error());
-        OgeEngine *engine = oge_engine_load(argv[1]);
-        assert(engine);
-        check_stream(engine, BEFORE, reference);
-        check_stream(engine, DECLINE, reference);
-        check_stream(engine, CROSS_THREAD, reference);
-        check_stream(engine, COMPLETE, reference);
-        oge_engine_free(engine);
+        const uint8_t *retained = NULL;
+        size_t size = 0;
+        assert(!nxrt_generated_text_bytes(reference, &retained, &size));
+        assert(retained && size);
         nxrt_release_generated_text(reference);
     }
     return EXIT_SUCCESS;

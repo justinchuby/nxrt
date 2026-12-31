@@ -10,11 +10,9 @@ publish = false
 [features]
 sdk = ["nxrt-capi/package", "nxrt-capi/text", "nxrt-capi/hub"]
 workflow = ["sdk", "nxrt-capi/workflow"]
-genai = ["workflow", "dep:nxrt-genai-capi"]
 
 [dependencies]
 nxrt-capi = { workspace = true }
-nxrt-genai-capi = { workspace = true, optional = true }
 
 [lints]
 workspace = true

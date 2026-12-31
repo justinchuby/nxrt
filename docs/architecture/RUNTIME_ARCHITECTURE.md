@@ -252,12 +252,11 @@ Internal Rust boundaries can stay ordinary Rust APIs.
 | --- | --- | --- |
 | Load a graph and run tensors | [nxrt.h](../../crates/nxrt-capi/include/nxrt.h) | Graph planning, kernel selection and execution |
 | Discover packaged entries and exchange workflow values or events | [nxrt_workflow.h](../../crates/nxrt-capi/include/nxrt_workflow.h) | Rust resolution, drivers, transport and transaction interpretation |
-| Use generation-specific controls | [onnx_genai.h](../../crates/nxrt-genai-capi/include/onnx_genai.h), `oge_*` | Generation policy and algorithms |
+| Use generation-specific controls | [Workflow decoder operations](STREAMING_WORKFLOW.md) and [sampler example](../../crates/nxrt-capi/examples/custom_sampler.c) | Generation policy and algorithms |
 | Bring a separately compiled execution provider | [Plugin ABI](EP_PLUGIN_ABI.md) | Provider-private lowering, layouts and kernels |
 
-The table inventories current boundaries. The [one SDK design](SDK_DESIGN.md#one-application-sdk)
-moves generation controls into the workflow application boundary and retires
-the parallel first-party generation loader. Graph sessions and provider
+The [Workflow SDK](SDK_DESIGN.md#one-application-sdk) owns generation controls
+and uses the same model and stream handles for explicit decoder bindings. Graph sessions and provider
 plugins retain their independent roles.
 
 The first three surfaces let callers enter NXRT. The plugin interface lets

@@ -29,14 +29,15 @@ class MobileArchive(unittest.TestCase):
                 nm.return_value += "_oge_run\n"
                 with self.assertRaisesRegex(SystemExit, "unexpected .*oge_run"):
                     check(archive, headers, "workflow", "nm")
-                (headers / "onnx_genai.h").write_text("void oge_run(void);")
-                check(archive, headers, "genai", "nm")
-                nm.return_value += "_oge_run\n"
-                with self.assertRaisesRegex(SystemExit, "duplicates .*oge_run"):
-                    check(archive, headers, "genai", "nm")
+                nm.return_value = symbols + "_nxrt_workflow_run\n" * 2
+                with self.assertRaisesRegex(SystemExit, "duplicates .*nxrt_workflow_run"):
+                    check(archive, headers, "workflow", "nm")
                 nm.return_value = symbols
-                with self.assertRaisesRegex(SystemExit, "missing .*oge_run"):
-                    check(archive, headers, "genai", "nm")
+                with self.assertRaisesRegex(SystemExit, "missing .*nxrt_workflow_run"):
+                    check(archive, headers, "workflow", "nm")
+                (headers / "onnx_genai.h").touch()
+                with self.assertRaisesRegex(SystemExit, "retired generation header"):
+                    check(archive, headers, "workflow", "nm")
 
 
 class AppleProviderBoundary(unittest.TestCase):

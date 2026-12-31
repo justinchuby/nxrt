@@ -340,7 +340,7 @@ jobs:
           python3 scripts/generate_capi.py --check
           python3 -m unittest discover -s scripts -p test_generate_capi.py
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Icrates/nxrt-capi/include mobile/native/smoke.c mobile/native/history.c
-          for header in crates/nxrt-capi/include/{nxrt,nxrt_hub,nxrt_text,nxrt_workflow}.h crates/nxrt-genai-capi/include/onnx_genai.h; do
+          for header in crates/nxrt-capi/include/{nxrt,nxrt_hub,nxrt_text,nxrt_workflow}.h; do
             cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c "$header"
             c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ "$header"
           done
@@ -414,7 +414,7 @@ jobs:
           -p nxrt-dlpack
           -p nxrt-comm
           -p onnx-std-python
-      - name: Match Native and GenAI shared library exports to the generated headers
+      - name: Match NXRT shared library exports to the generated headers
         run: python3 scripts/generate_capi.py --check --verify-exports
       - name: Validate mobile workflow documents
         shell: bash
