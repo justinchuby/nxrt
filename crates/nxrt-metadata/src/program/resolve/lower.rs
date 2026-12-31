@@ -62,6 +62,8 @@ struct Compiler<'a> {
     components: &'a [(String, Outcome<Signature>)],
     plan: TypedPlan,
     shapes: Shapes,
+    replacements: Vec<(usize, Register)>,
+    append_axes: BTreeSet<(usize, usize)>,
 }
 fn invalid(message: impl Into<String>) -> Issue {
     Issue::Invalid(message.into())
@@ -427,8 +429,13 @@ impl Compiler<'_> {
                             .as_ref()
                             .map(|o| {
                                 if let Some(axis) = e.axis {
+                                    self.append_axes.insert((output, axis));
                                     let r = self.value(s, o, None)?;
                                     self.shapes.unify(&t, &self.plan.types[r.0], Some(axis))?;
+                                    Ok(r)
+                                } else if e.mode == Mode::Replace && matches!(o, Operand::Name(_)) {
+                                    let r = self.value(s, o, None)?;
+                                    self.replacements.push((output, r));
                                     Ok(r)
                                 } else {
                                     self.value(s, o, Some(&t))
@@ -462,6 +469,8 @@ pub(super) fn compile(
         components,
         plan: TypedPlan::default(),
         shapes: Shapes::default(),
+        replacements: vec![],
+        append_axes: BTreeSet::new(),
     };
     let mut s = Scope {
         components: indices.clone(),
@@ -489,6 +498,20 @@ pub(super) fn compile(
             .push((k.clone(), fresh(&ty(t.dtype, &t.shape), 0)));
     }
     c.plan.body = c.block(&mut s, &p.body)?;
+    // A replacement can seed an append with an empty value. Only the final
+    // accumulated extent must match the materialized result on growth axes.
+    for (index, r) in c.replacements {
+        let (key, t) = &c.plan.outputs[index];
+        let mut actual = c.plan.types[r.0].clone();
+        for (axis, (d, declared)) in actual.shape.iter_mut().zip(&t.shape).enumerate() {
+            if c.append_axes.contains(&(index, axis)) {
+                *d = declared.clone();
+            }
+        }
+        c.shapes
+            .unify(t, &actual, None)
+            .map_err(|e| e.at(&format!("outputs.{key}")))?;
+    }
     for t in c
         .plan
         .types

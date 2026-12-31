@@ -72,6 +72,7 @@ pub(crate) mod token_policy;
 mod tool_protocol;
 mod turn_transaction;
 mod workflow;
+pub use workflow::program;
 
 #[cfg(test)]
 std::thread_local! {

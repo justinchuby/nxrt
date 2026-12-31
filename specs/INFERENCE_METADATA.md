@@ -10,7 +10,11 @@ Then call `CheckedDocument::resolve` with an immutable
 graph signatures, host steps, protocols and application drivers. Inspect
 `ResolvedPackage::programs` and `interfaces` for individual availability.
 The resulting typed plans contain expanded control flow and register
-indices. Admission and execution still require runtime resources.
+indices. The [engine program runtime](../crates/nxrt-engine/src/pipeline/workflow/program/mod.rs)
+accepts prepared tensor sessions keyed by graph path and a host allocator.
+Use `ProgramRuntime::run` with a program name or `project` with a direct
+interface. Supply a per-turn budget and cancellation probe. Host tensor
+results and ordered events become visible together on successful return.
 The package entry points, [published schema](../schema/README.md) and
 importers still target [v2](INFERENCE_METADATA_V2.md) during cutover.
 The YAML examples supply metadata only. Supply matching graphs for execution.
