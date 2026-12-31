@@ -28,20 +28,9 @@ pub struct Committed {
 }
 mod recovery;
 mod state;
+use nxrt_mobius::assembly::program::tensor_type;
 use nxrt_session::state::{InvocationSession, StateSlots, StateValue};
 pub use recovery::{BranchState, Checkpoint};
-fn tensor_type(dtype: DataType, shape: &[nxrt_ir::Dim]) -> Result<TensorType> {
-    let dtype = values::dtype(dtype)
-        .with_context(|| format!("unsupported type {dtype:?}, supply a supported tensor type"))?;
-    let shape = shape
-        .iter()
-        .map(|d| match d {
-            nxrt_ir::Dim::Static(n) => Dim::Fixed(*n as u64),
-            nxrt_ir::Dim::Symbolic(id) => Dim::Symbol(id.0.to_string()),
-        })
-        .collect();
-    Ok(TensorType { dtype, shape })
-}
 struct Graphs<'a>(&'a Names<InferenceSession>, &'a Names<Signature>);
 impl Environment for Graphs<'_> {
     fn graph(&self, key: &str, path: &str) -> Outcome<Signature> {
