@@ -90,6 +90,7 @@ pub unsafe extern "C" fn nxrt_run_workflow(
     unsafe {
         run_named(
             workflow,
+            ptr::null(),
             input_names,
             input_values,
             n_inputs,
@@ -106,14 +107,27 @@ type Tensor = nxrt_session::Tensor;
 
 trait NamedRun {
     fn admission(&self) -> Option<&Grant>;
-    fn invoke(&mut self, feeds: &[(&str, &Tensor)], names: &[&str]) -> Result<Vec<Tensor>, Error>;
+    fn invoke(
+        &mut self,
+        projection: Option<&str>,
+        feeds: &[(&str, &Tensor)],
+        names: &[&str],
+    ) -> Result<Vec<Tensor>, Error>;
 }
 
 impl NamedRun for NxrtWorkflow {
     fn admission(&self) -> Option<&Grant> {
         self.host.as_ref()
     }
-    fn invoke(&mut self, feeds: &[(&str, &Tensor)], names: &[&str]) -> Result<Vec<Tensor>, Error> {
+    fn invoke(
+        &mut self,
+        projection: Option<&str>,
+        feeds: &[(&str, &Tensor)],
+        names: &[&str],
+    ) -> Result<Vec<Tensor>, Error> {
+        if projection.is_some() {
+            return Err(invalid("select projections on a prepared tensor model"));
+        }
         self.inner.run(feeds, names).map_err(failed)
     }
 }
@@ -121,6 +135,7 @@ impl NamedRun for NxrtWorkflow {
 #[allow(clippy::too_many_arguments)]
 unsafe fn run_named<T: NamedRun>(
     workflow: *mut T,
+    projection: *const c_char,
     input_names: *const *const c_char,
     input_values: *const *const OrtValue,
     n_inputs: usize,
@@ -161,7 +176,12 @@ unsafe fn run_named<T: NamedRun>(
                 .iter()
                 .map(|&s| text(s))
                 .collect::<Result<Vec<_>, _>>()?;
-            let results = w.invoke(&feeds, &names)?;
+            let key = if projection.is_null() {
+                None
+            } else {
+                Some(text(projection)?)
+            };
+            let results = w.invoke(key, &feeds, &names)?;
             for (slot, inner) in out.iter_mut().zip(results) {
                 *slot = Box::into_raw(Box::new(OrtValue { inner }));
             }
@@ -247,9 +267,18 @@ impl NamedRun for NxrtModel {
     fn admission(&self) -> Option<&Grant> {
         self.host.as_ref()
     }
-    fn invoke(&mut self, feeds: &[(&str, &Tensor)], names: &[&str]) -> Result<Vec<Tensor>, Error> {
+    fn invoke(
+        &mut self,
+        projection: Option<&str>,
+        feeds: &[(&str, &Tensor)],
+        names: &[&str],
+    ) -> Result<Vec<Tensor>, Error> {
         match &mut self.state {
-            ModelState::Prepared(model) => model.run(feeds, names).map_err(failed),
+            ModelState::Prepared(model) => match projection {
+                Some(key) => model.run_projection(key, feeds, names),
+                None => model.run(feeds, names),
+            }
+            .map_err(failed),
             _ => Err(invalid(
                 "prepare a finite tensor contract before running, inspect again after failed preparation",
             )),
@@ -378,12 +407,15 @@ pub unsafe extern "C" fn nxrt_prepare_tensor_model(
 }
 
 /// Execute an independent finite tensor call. Release each result with nxrt_release_value.
+/// Null projection uses the prepared entry. A name selects a direct v3 projection
+/// of that entry for this call, without reopening the package.
 /// # Safety
-/// Borrow an exclusive prepared model, counted arrays of UTF-8 names and
+/// Borrow an exclusive prepared model, an optional UTF-8 projection key, counted arrays of UTF-8 names and
 /// live tensor handles, and n_outputs disjoint writable slots through return.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_run_tensor_model(
     workflow: *mut NxrtModel,
+    projection: *const c_char,
     input_names: *const *const c_char,
     input_values: *const *const OrtValue,
     n_inputs: usize,
@@ -395,6 +427,7 @@ pub unsafe extern "C" fn nxrt_run_tensor_model(
     unsafe {
         run_named(
             workflow,
+            projection,
             input_names,
             input_values,
             n_inputs,

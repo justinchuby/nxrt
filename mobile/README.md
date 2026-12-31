@@ -71,6 +71,25 @@ mandatory value from an optional override. Other contracts have no tensor
 projection in this field. The full JSON descriptor retains defaults and
 constraints.
 
+After preparing the owning program, pass a projection key to a single call.
+For example, the classification example accepts the following calls on the
+same prepared tensor model.
+
+```swift
+let raw = try await prepared.run(["features": features], outputs: ["scores"])
+let view = try await prepared.run(["sample": features], outputs: ["confidence"], projection: "classify")
+```
+
+```kotlin
+val raw = prepared.run(mapOf("features" to features), listOf("scores"))
+val view = prepared.run(mapOf("sample" to features), listOf("confidence"), projection = "classify")
+```
+
+Omit the projection to use the original ports again. Preparing a projection
+directly restricts the model to that view. The C function `nxrt_run_tensor_model`
+takes the optional projection key immediately after the model handle. Pass
+`NULL` for the prepared ports.
+
 Preparation checks the required components and host steps. A driver contract
 cannot be selected as a direct projection.
 

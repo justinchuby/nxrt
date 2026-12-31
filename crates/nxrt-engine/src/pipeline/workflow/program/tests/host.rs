@@ -259,3 +259,71 @@ fn inspect_declared_ports_before_binding_the_selected_projection() -> Result<()>
     assert_eq!(provider.prepared.load(SeqCst), 1);
     Ok(())
 }
+
+#[test]
+fn finite_projections_share_one_preparation_and_preserve_the_selected_scope() -> Result<()> {
+    use crate::application::InspectedModel;
+    let provider = Arc::new(Offset::default());
+    let mut config = crate::EngineConfig::default();
+    config.workflow_steps.register(ID, provider.clone())?;
+    let mut doc = declaration()?.document().clone();
+    doc.interfaces
+        .insert("peer".into(), doc.interfaces["classify"].clone());
+    let doc = doc.check(Limits::default())?;
+    let steps = config.workflow_steps.resolve(&doc);
+    let product = ModelAssembly::new(
+        "score",
+        ComponentArtifact::from_graph(model_graph("MatMul")?),
+        Arc::new(nxrt_loader::WeightStore::new()),
+    )
+    .finish_program_in(doc, &steps)?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("views.nxrtpackage");
+    program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+    let prepare = |entry, contract| {
+        InspectedModel::inspect(&path, config.clone())?
+            .resolve(Some(entry), Some((contract, 1)))?
+            .prepare_finite()
+    };
+    let mut model = prepare("predict", "nxrt.tensor")?;
+    let input = Tensor::from_f32(&[1, 16], &[2.; 16])?;
+    let args = [("sample", &input)];
+    let outputs = ["confidence"];
+    assert!(model.run_projection("missing", &args, &outputs).is_err());
+    assert!(
+        model
+            .run_projection("classify", &args, &["scores"])
+            .is_err()
+    );
+    assert!(
+        model
+            .run_projection("classify", &[("features", &input)], &outputs)
+            .is_err()
+    );
+    assert_eq!(provider.calls.load(SeqCst), 0);
+    for key in ["classify", "peer"] {
+        assert_eq!(
+            model.run_projection(key, &args, &outputs)?[0].to_vec_f32(),
+            [35.; 4]
+        );
+        assert_eq!(
+            model.run(&[("features", &input)], &["scores"])?[0].to_vec_f32(),
+            [35.; 4]
+        );
+    }
+    assert_eq!(provider.prepared.load(SeqCst), 1);
+    assert_eq!(provider.calls.load(SeqCst), 4);
+    let mut restricted = prepare("classify", "nxrt.projection")?;
+    assert!(restricted.run_projection("peer", &args, &outputs).is_err());
+    assert!(
+        restricted
+            .run(&[("features", &input)], &["scores"])
+            .is_err()
+    );
+    assert_eq!(provider.calls.load(SeqCst), 4);
+    assert_eq!(
+        restricted.run_projection("classify", &args, &outputs)?[0].to_vec_f32(),
+        [35.; 4]
+    );
+    Ok(())
+}

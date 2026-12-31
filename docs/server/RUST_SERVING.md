@@ -31,6 +31,12 @@ Use measured model workloads to size a deployment.
    The registry contains trusted application extensions. Preparation can
    still fail on changed assets, placement or budget.
 3. Use `finite().await?` for named tensors, transcription or synthesis.
+   For a prepared v3 `nxrt.tensor` program, call
+   `model.run_projection(key, inputs, outputs).await?` with a direct
+   projection's public port names. This uses the same worker and lease.
+   A later `model.run(inputs, outputs).await?` still uses the program's
+   original ports. Selecting `nxrt.projection` during preparation restricts
+   the worker to that projection.
    Use `completion()`, `speech()`, `transducer()`, `tensor_map()`, `upload()`
    or `preview()` for a stream worker. Call `start(request).await?` and
    observe the terminal outcome even after requesting cancellation.

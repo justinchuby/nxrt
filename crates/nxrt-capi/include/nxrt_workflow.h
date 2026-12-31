@@ -253,11 +253,14 @@ struct NxrtStatus *nxrt_prepare_tensor_model(struct NxrtModel *model,
 
 /*
  Execute an independent finite tensor call. Release each result with nxrt_release_value.
+ Null projection uses the prepared entry. A name selects a direct v3 projection
+ of that entry for this call, without reopening the package.
  # Safety
- Borrow an exclusive prepared model, counted arrays of UTF-8 names and
+ Borrow an exclusive prepared model, an optional UTF-8 projection key, counted arrays of UTF-8 names and
  live tensor handles, and n_outputs disjoint writable slots through return.
  */
 struct NxrtStatus *nxrt_run_tensor_model(struct NxrtModel *workflow,
+                                         const char *projection,
                                          const char *const *input_names,
                                          const struct NxrtValue *const *input_values,
                                          size_t n_inputs,

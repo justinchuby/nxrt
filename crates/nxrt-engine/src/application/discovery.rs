@@ -474,6 +474,19 @@ pub enum FiniteModel {
     Synthesis(Synthesizer),
 }
 impl FiniteModel {
+    /// Select a direct projection of the prepared program for this call only.
+    pub fn run_projection(
+        &mut self,
+        key: &str,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<nxrt_session::Tensor>> {
+        let Self::Tensors(model) = self else {
+            bail!("prepare the owning v3 tensor program before selecting a projection")
+        };
+        model.run_projection(key, inputs, outputs)
+    }
+
     pub fn run(
         &mut self,
         inputs: &[(&str, &nxrt_session::Tensor)],
@@ -819,13 +832,16 @@ impl InspectedModel {
 /// Proven finite tensor interface. Independent calls have fresh private state.
 pub struct TensorModel(pub(super) ApplicationModel);
 impl TensorModel {
-    fn arguments(&self, inputs: &[(&str, &nxrt_session::Tensor)]) -> Result<super::Inputs> {
+    fn arguments(
+        io: &ApplicationIo,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+    ) -> Result<super::Inputs> {
         let mut args = super::Inputs::new();
         for &(key, tensor) in inputs {
             ensure!(
-                self.0.io().inputs.contains_key(key) && !args.contains_key(key),
+                io.inputs.contains_key(key) && !args.contains_key(key),
                 "unknown or duplicate input {key:?}, supply distinct names from {:?}",
-                self.0.io().inputs.keys()
+                io.inputs.keys()
             );
             args.insert(key.to_owned(), super::Argument::Tensor(tensor.try_clone()?));
         }
@@ -851,7 +867,7 @@ impl TensorModel {
         &mut self,
         inputs: &[(&str, &nxrt_session::Tensor)],
     ) -> Result<crate::pipeline::WorkflowExecutionPlan<'_>> {
-        let args = self.arguments(inputs)?;
+        let args = Self::arguments(self.0.io(), inputs)?;
         let super::Backend::Workflow { engine, io, .. } = &mut self.0.backend else {
             bail!("forecast results are finite, use ApplicationModel::run");
         };
@@ -863,15 +879,19 @@ impl TensorModel {
     }
 
     pub(super) fn validate_outputs(&self, outputs: &[&str]) -> Result<()> {
+        Self::check_outputs(self.0.io(), outputs)
+    }
+
+    fn check_outputs(io: &ApplicationIo, outputs: &[&str]) -> Result<()> {
         ensure!(
             !outputs.is_empty(),
             "select at least one declared tensor output"
         );
         for (i, name) in outputs.iter().enumerate() {
             ensure!(
-                self.0.io().outputs.contains_key(*name) && !outputs[..i].contains(name),
+                io.outputs.contains_key(*name) && !outputs[..i].contains(name),
                 "unknown or duplicate output {name:?}, select distinct names from {:?}",
-                self.0.io().outputs.keys()
+                io.outputs.keys()
             );
         }
         Ok(())
@@ -883,8 +903,31 @@ impl TensorModel {
         outputs: &[&str],
     ) -> Result<Vec<nxrt_session::Tensor>> {
         self.validate_outputs(outputs)?;
-        let args = self.arguments(inputs)?;
-        let mut results = self.0.run(args)?;
+        let args = Self::arguments(self.0.io(), inputs)?;
+        Self::collect(self.0.run(args)?, outputs)
+    }
+
+    /// Reuse the owning program's sessions with the projected public names.
+    pub fn run_projection(
+        &mut self,
+        key: &str,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<nxrt_session::Tensor>> {
+        let super::Backend::Program(owner) = &mut self.0.backend else {
+            bail!("select a v3 tensor program before calling a direct projection")
+        };
+        let target = super::TensorEntry::Projection(key.into());
+        owner.authorize(&target)?;
+        let io = super::finite::describe(&target, &owner.runtime)?;
+        Self::check_outputs(&io, outputs)?;
+        let args = Self::arguments(&io, inputs)?;
+        let budget = owner.finite_budget();
+        let results = super::finite::run(&mut owner.runtime, &target, &io, args, budget)?;
+        Self::collect(results, outputs)
+    }
+
+    fn collect(mut results: super::Fields, outputs: &[&str]) -> Result<Vec<nxrt_session::Tensor>> {
         outputs
             .iter()
             .map(|&key| {

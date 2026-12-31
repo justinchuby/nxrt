@@ -554,6 +554,20 @@ func checkProjection(_ native: URL) async throws {
       _ = try await prepared.run(["X": input], outputs: [output])
       preconditionFailure("Private graph input accepted")
     } catch is NXRTError {}
+    if contract == "nxrt.tensor" {
+      let direct = try await prepared.run([key: input], outputs: [output])[output]?.floats()
+      guard let view = model.descriptors.first(where: { $0.contract == "nxrt.projection" }),
+            let projection = view.entry, let alias = view.tensors?.inputs.keys.first,
+            let requested = view.tensors?.outputs.keys.first else { fatalError("Missing projection") }
+      do {
+        _ = try await prepared.run([key: input], outputs: [requested], projection: projection)
+        preconditionFailure("Projection accepted the original port")
+      } catch is NXRTError {}
+      let projected = try await prepared.run([alias: input], outputs: [requested], projection: projection)
+      let mapped = try projected[requested]?.floats()
+      precondition(mapped == direct && mapped == [0, 2, 0, 3])
+      print("NXRT reused prepared program for projection")
+    }
     let values = try await prepared.run([key: input], outputs: [output])[output]?.floats()
     precondition(values == [0, 2, 0, 3])
     await model.close()

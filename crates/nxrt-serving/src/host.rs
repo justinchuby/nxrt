@@ -375,6 +375,25 @@ impl PreparedModel {
         inputs: Vec<(String, TensorPacket)>,
         outputs: Vec<String>,
     ) -> Result<Vec<TensorPacket>> {
+        self.run_entry(None, inputs, outputs).await
+    }
+
+    /// Call a public projection on the same resident program and worker.
+    pub async fn run_projection(
+        &self,
+        key: String,
+        inputs: Vec<(String, TensorPacket)>,
+        outputs: Vec<String>,
+    ) -> Result<Vec<TensorPacket>> {
+        self.run_entry(Some(key), inputs, outputs).await
+    }
+
+    async fn run_entry(
+        &self,
+        projection: Option<String>,
+        inputs: Vec<(String, TensorPacket)>,
+        outputs: Vec<String>,
+    ) -> Result<Vec<TensorPacket>> {
         self.0
             .with(move |worker| {
                 worker.call(move |model| {
@@ -383,11 +402,13 @@ impl PreparedModel {
                         .map(|(name, packet)| (name.as_str(), packet.tensor()))
                         .collect::<Vec<_>>();
                     let outputs = outputs.iter().map(String::as_str).collect::<Vec<_>>();
-                    model
-                        .run(&inputs, &outputs)?
-                        .iter()
-                        .map(TensorPacket::copy)
-                        .collect()
+                    match projection {
+                        Some(key) => model.run_projection(&key, &inputs, &outputs),
+                        None => model.run(&inputs, &outputs),
+                    }?
+                    .iter()
+                    .map(TensorPacket::copy)
+                    .collect()
                 })
             })
             .await

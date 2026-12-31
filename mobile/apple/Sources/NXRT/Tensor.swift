@@ -90,7 +90,7 @@ public struct Tensor: Sendable {
   }
 }
 
-package typealias TensorRun = @convention(c) (
+package typealias TensorRun = (
   OpaquePointer?, UnsafePointer<UnsafePointer<CChar>?>?, UnsafePointer<OpaquePointer?>?, Int,
   UnsafePointer<UnsafePointer<CChar>?>?, Int, UnsafeMutablePointer<OpaquePointer?>?
 ) -> OpaquePointer?

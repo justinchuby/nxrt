@@ -169,10 +169,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
 /** Valid for the lifetime of the inspected Model. */
 class TensorModel internal constructor(private val live: () -> Long) {
-    fun run(inputs: Map<String, Tensor>, outputs: List<String>): Map<String, Tensor> {
+    /** Select a direct projection of this program for one call, or use its prepared ports. */
+    fun run(inputs: Map<String, Tensor>, outputs: List<String>, projection: String? = null): Map<String, Tensor> {
         val pairs = inputs.toList()
         val names = outputs.toList()
-        val results = ModelNative.run(live(), Array(pairs.size) { pairs[it].first.utf8("Input name") },
+        val results = ModelNative.run(live(), projection?.utf8("Projection key"), Array(pairs.size) { pairs[it].first.utf8("Input name") },
             Array(pairs.size) { pairs[it].second }, Array(names.size) { names[it].utf8("Output name") })
         return names.zip(results).toMap()
     }
@@ -182,7 +183,7 @@ private object ModelNative {
     external fun inspect(path: ByteArray, limit: Long, host: Long, device: ByteArray?, fallback: Boolean): Long
     external fun descriptors(handle: Long): ByteArray
     external fun prepare(handle: Long, entry: ByteArray?, contract: ByteArray, version: Int)
-    external fun run(handle: Long, names: Array<ByteArray>, values: Array<Tensor>, outputs: Array<ByteArray>): Array<Tensor>
+    external fun run(handle: Long, projection: ByteArray?, names: Array<ByteArray>, values: Array<Tensor>, outputs: Array<ByteArray>): Array<Tensor>
     external fun publish(handle: Long, names: Array<ByteArray>, values: Array<Tensor>, items: Int, bytes: Int): Long
     external fun next(journal: Long, header: LongArray): Array<Any?>?
     external fun releaseJournal(journal: Long)
