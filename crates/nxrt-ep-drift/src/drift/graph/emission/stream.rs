@@ -66,69 +66,82 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn ngram_gate(
-        &mut self,
-        spec: crate::drift::prologue_fusion::FusedConditionedNgramGate,
-    ) -> Result<()> {
-        let graph = self.plan.graph;
-        let keys_raw = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            spec.keys_raw,
-        )?;
-        let scale_k = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            spec.scale_k,
-        )?;
-        let query_src = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            spec.query_src,
-        )?;
-        let scale_q = match spec.query_norm {
-            Some((sq, _)) => Some(bind_value(
-                graph,
+    pub(super) fn ngram_gate(&mut self, op: fixed::Ngram, selected: bool) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let g = self.revision.graph();
+        let width = op
+            .width(g)
+            .ok_or_else(|| invalid("invalid conditioned n-gram gate"))?;
+        let mut bind = |v| bind_value(g, &mut self.builder, &mut self.inputs.values, v);
+        let k = bind(op.keys_raw)?;
+        let query = bind(op.query_src)?;
+        let values = bind(op.values)?;
+        let sk = bind(op.scale_k)?;
+        let sq = op.scale_q.map(&mut bind).transpose()?;
+        let sc = bind(op.scale_c)?;
+        let (raw, y) = if self.plan.subgroup
+            && crate::drift::builder::supports_x(self.device_info, 128)
+            && (selected || enabled!(DriftConditionedNgramGate, api))
+        {
+            let t = tensor(g, op.norm_out)?;
+            let pair = crate::drift::prologue_fusion::emit_conditioned_ngram_gate(
                 &mut self.builder,
-                &mut self.inputs.values,
-                sq,
-            )?),
-            None => None,
+                &op,
+                width,
+                &k,
+                &sk,
+                &query,
+                sq.as_ref(),
+                &values,
+                &sc,
+                t,
+                t,
+            )?;
+            committed!(DriftConditionedNgramGate, api);
+            pair
+        } else {
+            let geo = |epsilon| -> Result<_> {
+                Ok(fixed::StreamGeometry {
+                    tokens: 1,
+                    streams: 4,
+                    width,
+                    norm: crate::layer_normalization::Spec::last_axis_fp32_rms(4, epsilon)
+                        .ok_or_else(|| invalid("invalid gate epsilon"))?,
+                })
+            };
+            let keys = self.stream_norm(&geo(op.eps_k)?, &k, &sk, false)?;
+            let q = if let Some(s) = sq {
+                self.stream_norm(&geo(op.eps_q)?, &query, &s, false)?
+            } else {
+                query
+            };
+            let builder = &mut self.builder;
+            let product = builder.binary(Binary::Mul, &keys, &q)?;
+            let grouped = builder.reshape(&product, [1, 1, 4, width])?;
+            let dot = builder.reduce(crate::drift::builder::Reduction::Sum, &grouped, 8)?;
+            let scalar = Tensor::new([1; 4], Scalar::F32)?;
+            let div = builder.constant(scalar, &op.divisor.to_le_bytes())?;
+            let eps = builder.constant(scalar, &op.floor_eps.to_le_bytes())?;
+            let scaled = builder.binary(Binary::Div, &dot, &div)?;
+            let sign = builder.unary(Unary::Sign, &scaled)?;
+            let mag = builder.unary(Unary::Abs, &scaled)?;
+            let floor = builder.binary(Binary::Max, &mag, &eps)?;
+            let root = builder.unary(Unary::Sqrt, &floor)?;
+            let signed = builder.binary(Binary::Mul, &root, &sign)?;
+            let gate = builder.unary(Unary::Sigmoid, &signed)?;
+            let gate = expand_wire(builder, &gate, [1, 1, 4, width])?;
+            let raw = builder.binary(Binary::Mul, &gate, &values)?;
+            let raw = builder.reshape(&raw, [1, 1, 1, 4 * width])?;
+            let y = self.stream_norm(&geo(op.eps_c)?, &raw, &sc, false)?;
+            (raw, y)
         };
-        let values_in = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            spec.values,
-        )?;
-        let scale_c = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            spec.scale_c,
-        )?;
-        let raw_t = tensor(graph, spec.raw_out)?;
-        let norm_t = tensor(graph, spec.norm_out)?;
-        let (raw_v, norm_v) = crate::drift::prologue_fusion::emit_conditioned_ngram_gate(
-            &mut self.builder,
-            &spec,
-            &keys_raw,
-            &scale_k,
-            &query_src,
-            scale_q.as_ref(),
-            &values_in,
-            &scale_c,
-            raw_t,
-            norm_t,
-        )?;
-        self.inputs.values.insert(spec.raw_out, raw_v);
-        self.inputs.values.insert(spec.norm_out, norm_v);
+        if let Some(v) = op.raw_out {
+            self.inputs.values.insert(v, raw);
+        }
+        self.inputs.values.insert(op.norm_out, y);
         Ok(())
     }
-
     pub(super) fn residual_rms(&mut self, op: fixed::Residual, selected: bool) -> Result<()> {
         #[cfg(feature = "fusion-ablation")]
         let api = self.api;

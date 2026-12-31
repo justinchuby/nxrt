@@ -195,7 +195,7 @@ operators! {
     BiasedProjection(half_projection::Biased) => |ep, _id, value| ep.biased_projection(value);
     SplitGate(math29::split::Gate) => |ep, _id, value| ep.split_gate(value);
     FlatPair(flat_swiglu::Pair) => |ep, id, value| ep.flat_pair(id, value);
-    NgramGate(crate::drift::prologue_fusion::FusedConditionedNgramGate) => |ep, _id, value| ep.ngram_gate(value);
+
 
     NgramHash(crate::drift::prologue_fusion::FusedNgramHash) => |ep, _id, value| ep.ngram_hash(value);
 

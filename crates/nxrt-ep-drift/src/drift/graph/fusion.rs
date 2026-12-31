@@ -5,7 +5,7 @@ pub(in crate::drift) struct FlatStreamRms {
     pub(in crate::drift) scale: ValueId,
     pub(in crate::drift) output: ValueId,
     pub(in crate::drift) norm: NodeId,
-    pub(super) epsilon: f32,
+    pub(in crate::drift) epsilon: f32,
     pub(in crate::drift) private_input_view: Option<NodeId>,
     pub(in crate::drift) tokens: i32,
     pub(in crate::drift) streams: i32,

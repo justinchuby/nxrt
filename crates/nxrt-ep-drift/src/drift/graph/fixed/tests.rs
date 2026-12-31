@@ -58,6 +58,11 @@ pub(in crate::drift) fn check_replay(
 ) -> anyhow::Result<Graph> {
     use crate::fusion::Rules;
     match name {
+        "ConditionedNgramGate" => {
+            check_provider(&source, Rules::DriftNgramGateFusion, name, |ops| {
+                assert!(!ops.contains(&name))
+            })?
+        }
         "FlatStreamRMS" | "ResidualAddRMS" => {
             check_provider(&source, Rules::DriftStreamRmsFusion, name, |ops| {
                 assert!(!ops.contains(&name))
@@ -120,6 +125,23 @@ pub(in crate::drift) fn check_replay(
         assert_eq!(plan::DISCOVERIES.with(|v| v.get()), before);
         execute(&exe)?;
         let report = &device.api().ablation;
+        if name == "ConditionedNgramGate" {
+            let child = report
+                .snapshot()
+                .remove(&Rules::DriftFlatStreamRms)
+                .unwrap_or_default();
+            let local = graph.inputs().len() == 6;
+            assert_eq!(
+                child.changed,
+                if enabled {
+                    0
+                } else if local {
+                    3
+                } else {
+                    2
+                }
+            );
+        }
         let counts = report.snapshot().remove(&rule).unwrap_or_default();
         assert_eq!(
             (counts.changed, counts.skipped),
