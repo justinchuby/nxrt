@@ -2589,3 +2589,96 @@ graph {
     assert_eq!(values[1].as_bytes(), wave.samples.as_bytes());
     Ok(())
 }
+
+#[test]
+fn host_tensor_adapters_are_local_versioned_and_bound_once() -> anyhow::Result<()> {
+    use nxrt_engine::application::{
+        ApplicationIo, InspectedModel, TensorContract, TensorExecutor, TensorModel, TensorRegistry,
+    };
+    use nxrt_session::Tensor;
+    #[derive(serde::Serialize)]
+    struct Output {
+        source: String,
+    }
+    struct Reader(TensorModel, Output);
+    impl TensorContract for Output {
+        const ID: &'static str = "org.example.readout";
+        const VERSION: u32 = 3;
+        fn inspect(
+            ext: &nxrt_metadata::MetadataExtension,
+            io: &ApplicationIo,
+        ) -> anyhow::Result<Self> {
+            let source: String =
+                serde_json::from_value(ext.config.get("output").cloned().unwrap_or_default())?;
+            anyhow::ensure!(
+                io.outputs.contains_key(&source),
+                "bind output {source} to a declared port"
+            );
+            Ok(Self { source })
+        }
+        fn prepare(self, model: TensorModel) -> anyhow::Result<Box<dyn TensorExecutor>> {
+            Ok(Box::new(Reader(model, self)))
+        }
+    }
+    impl TensorExecutor for Reader {
+        fn run(
+            &mut self,
+            inputs: &[(&str, &Tensor)],
+            outputs: &[&str],
+        ) -> anyhow::Result<Vec<Tensor>> {
+            anyhow::ensure!(outputs == ["readout"], "select readout");
+            self.0.run(inputs, &[&self.1.source])
+        }
+    }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut doc = write_activation(root)?;
+    let mut registry = TensorRegistry::default();
+    registry.register::<Output>()?;
+    assert!(
+        registry
+            .register::<Output>()
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate")
+    );
+    let inspect = || InspectedModel::inspect_with(root, Default::default(), &registry);
+    let contract = Some((Output::ID, Output::VERSION));
+    for (version, key, error) in [
+        ("03", "scores", "declared version"),
+        ("3", "missing", "bind output"),
+        ("3", "scores", ""),
+    ] {
+        doc["extensions"][Output::ID] =
+            json!({"version":version,"requirement":"ignorable","config":{"output":key}});
+        save(root, &doc)?;
+        assert!(
+            InspectedModel::inspect(root, Default::default())?
+                .resolve(None, contract)
+                .is_err()
+        );
+        if !error.is_empty() {
+            assert!(
+                inspect()?
+                    .resolve(None, contract)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(error)
+            );
+            inspect()?.prepare_tensors(None)?;
+        }
+    }
+    let inspected = inspect()?;
+    assert!(inspected.describe_json()?.contains(r#""source":"scores""#));
+    let selection = inspected.resolve(None, contract)?;
+    drop(registry);
+    let mut model = selection.prepare_finite()?;
+    let input = Tensor::from_f32(&[1, 4], &[-1., 2., 0., 3.])?;
+    assert!(model.run(&[("pixels", &input)], &["scores"]).is_err());
+    assert_eq!(
+        model.run(&[("pixels", &input)], &["readout"])?[0].to_vec_f32(),
+        [0., 2., 0., 3.]
+    );
+    Ok(())
+}
