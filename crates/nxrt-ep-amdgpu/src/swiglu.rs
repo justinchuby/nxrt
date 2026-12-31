@@ -320,9 +320,7 @@ mod tests {
         for (reverse, alpha) in [(false, None), (true, Some(1.0))] {
             let graph = fixture(reverse, alpha, false, false);
             #[cfg(feature = "fusion-ablation")]
-            crate::closed::check_ablation(&graph, crate::fusion::Rules::AmdgpuFuseSwishMul, || {
-                Box::new(Fuse)
-            });
+            crate::closed::check_ablation(&graph, crate::fusion::Rules::AmdgpuFuseSwishMul, 1);
             let [proposal] = Fuse
                 .closed_replacements(&graph)
                 .unwrap()

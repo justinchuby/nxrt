@@ -194,7 +194,7 @@ fn recurrent_writers_reconstruct_state_and_shared_literals_after_reload() {
             crate::closed::check_ablation(
                 &graph,
                 crate::fusion::Rules::AmdgpuFuseRecurrentRegion,
-                || Box::new(Fuse),
+                2,
             );
             let pair = Fuse.closed_replacements(&graph).unwrap();
             assert_eq!(pair.len(), 2, "tiled={tiled} rms={rms}");

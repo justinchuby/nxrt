@@ -1013,11 +1013,7 @@ mod tests {
     fn cache_attention_fold_preserves_existing_output_ids_and_proves_ordered_operands() {
         let (graph, _, _, _) = region();
         #[cfg(feature = "fusion-ablation")]
-        crate::closed::check_ablation(
-            &graph,
-            crate::fusion::Rules::AmdgpuFuseF16CacheAttention,
-            || Box::new(Fuse),
-        );
+        crate::closed::check_ablation(&graph, crate::fusion::Rules::AmdgpuFuseF16CacheAttention, 1);
         let replacements = Fuse.closed_replacements(&graph).unwrap();
         let [one] = replacements.as_slice() else {
             panic!("expected exactly one cache fold");
@@ -1153,7 +1149,7 @@ mod tests {
         crate::closed::check_ablation(
             &graph,
             crate::fusion::Rules::AmdgpuFuseGraphMaskedF16CacheAttention,
-            || Box::new(MaskedFuse),
+            1,
         );
         assert!(Fuse.closed_replacements(&graph).unwrap().is_empty());
         let mut rewrites = MaskedFuse.closed_replacements(&graph).unwrap();
@@ -1188,7 +1184,7 @@ mod tests {
         crate::closed::check_ablation(
             &graph,
             crate::fusion::Rules::AmdgpuFuseGraphMaskedF16CacheAttention,
-            || Box::new(MaskedFuse),
+            3,
         );
         let inputs = graph.inputs().to_vec();
         let outputs = graph.outputs().to_vec();

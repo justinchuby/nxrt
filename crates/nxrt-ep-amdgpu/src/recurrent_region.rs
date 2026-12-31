@@ -20,7 +20,7 @@ pub(crate) mod corridor;
 #[cfg(target_os = "linux")]
 pub(crate) mod paired_recording;
 mod proof;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, feature = "fusion-ablation")))]
 pub(crate) use proof::{Fuse, matches, paired_q8, spec};
 #[cfg(target_os = "linux")]
 pub(crate) const SOURCE: &str = concat!(include_str!("recurrent_region.hip"), "\0");

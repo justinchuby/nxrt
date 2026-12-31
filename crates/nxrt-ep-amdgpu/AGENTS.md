@@ -60,3 +60,8 @@ literal. Reject extra ports even if they contain no value.
 
 Use the shared Contiguous layout constraint for row-major tensor checks.
 Keep stricter packed storage and immutable ownership requirements local.
+
+Keep all Device rewrite modes and pass order in `closed::Profile`.
+Exercise each private rule through the production list with exact
+disablement and ONNX reload of cooperating calls. Count capability
+proposals separately from successful Device compilation and execution.

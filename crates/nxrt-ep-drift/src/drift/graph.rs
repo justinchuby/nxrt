@@ -727,7 +727,7 @@ use spatial::*;
 
 mod execution;
 pub(crate) use execution::SymbolicGraph;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(super) use execution::import_input;
 use execution::*;
 #[cfg(test)]
