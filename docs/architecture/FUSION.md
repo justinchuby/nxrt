@@ -843,6 +843,28 @@ five-channel tails. An extra attribute rejects the call. The source test also
 publishes the intermediate sine. This establishes replay and dispatch, with
 no latency claim.
 
+### Drift replay with standard consumers
+
+A private call may feed standard ONNX operators. The terminal primitive
+decoder in `graph/operators.rs` supplies the same unary, shader or binary
+choice for replay and normal emission. Replay checks declared results,
+including broadcast geometry. Standard GLU, activation and scan calls
+reuse the math and activation validators. The direct path requires at
+least one Drift call. A remaining sigmoid product or squared sine can
+still participate in Swish or Snake fusion, so these graphs continue
+through preparation. Other layout-dependent operators may also require
+discovery.
+
+`replay_checks_pointwise_ports_and_keeps_source_candidates` checks all
+27 standard consumers, missing operands, output dtype and extent mismatches,
+overloads and source candidates. The Metal test
+`metal_reloaded_snake_with_standard_pointwise_consumers` serializes the
+winner and drops its source. It runs with the Snake kernel enabled and
+disabled, requires different emitted plans and zero new discoveries, and
+compares all 27 outputs against independent scalar references. The scan
+uses a singleton axis in this fixture. Longer scans have separate math
+tests. The Drift Metal workflow checks the exact number of replay tests.
+
 ### Drift SumSquares replay
 
 The L2 pattern owns only the square and reduction. Its fixed call

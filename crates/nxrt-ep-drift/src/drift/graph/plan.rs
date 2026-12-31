@@ -155,24 +155,75 @@ impl<'g> Layout<'g> {
 // A decoded graph can contain malformed standard nodes even if every
 // private call is valid. Verify the remaining views and arithmetic before planning.
 pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
+    if !n.is_default_domain()
+        || !n.overload.is_empty()
+        || n.has_runtime_artifact()
+        || n.input_values()
+            .chain(n.output_values())
+            .any(|id| graph.try_value(id).is_none())
+    {
+        return None;
+    }
+    let version = graph.effective_opset(n)?;
+    let [Some(out)] = n.outputs() else {
+        return None;
+    };
+    let shape = |id| {
+        (graph.try_value(id)?.dtype() == DataType::Float32)
+            .then(|| logical_shape(graph, id).ok())?
+    };
+    if (math29::parse(graph, n, version).is_some() || packed_swish(graph, n, version).is_some())
+        && n.input_values()
+            .chain(n.output_values())
+            .all(|id| logical_shape(graph, id).is_ok())
+    {
+        return Some(());
+    }
+    if let Some(primitive) = pointwise(n, version) {
+        let expected = match (primitive, n.inputs()) {
+            (Pointwise::Unary(_) | Pointwise::Shader(_), [Some(x)]) => shape(*x)?,
+            (Pointwise::Binary(_), [Some(x), Some(y)]) => {
+                let (lhs, rhs) = (shape(*x)?, shape(*y)?);
+                let dims = nxrt_ir::broadcast_shapes(&lhs, &rhs).ok()?;
+                if dims.len() > 4 {
+                    crate::folded_broadcast(&[&lhs, &rhs])?;
+                }
+                dims
+            }
+            _ => return None,
+        };
+        return (expected == shape(*out)?).then_some(());
+    }
+    if let [Some(x)] = n.inputs() {
+        let supported = match n.op_type.as_str() {
+            "Swish" => crate::elementwise::swish_alpha(n, version).is_some(),
+            "Gelu" if version >= 20 => {
+                n.attributes.is_empty()
+                    || (n.attributes.len() == 1
+                        && matches!(n.attr("approximate")?.as_str()?, "none" | "tanh"))
+            }
+            _ => false,
+        };
+        if supported {
+            return (shape(*x)? == shape(*out)?).then_some(());
+        }
+    }
+    if let [Some(gate), Some(up)] = n.inputs()
+        && nxrt_ir::standard_math::gated(n, version).is_some()
+        && math29::standalone(graph, n)
+    {
+        let dims = shape(*gate)?;
+        return (dims == shape(*up)? && dims == shape(*out)?).then_some(());
+    }
     if (!n.attributes.is_empty()
         && !(n.op_type == "Cast" && n.attributes.len() == 1 && n.attr("to").is_some())
         && !(n.op_type == "Reshape"
             && n.attributes.len() == 1
             && matches!(n.attr("allowzero")?.as_int()?, 0 | 1)))
-        || !n.overload.is_empty()
-        || n.has_runtime_artifact()
-        || graph.effective_opset(n)? < 14
+        || version < 14
     {
         return None;
     }
-    let shape = |id| {
-        (graph.try_value(id)?.dtype() == DataType::Float32)
-            .then(|| logical_shape(graph, id).ok())?
-    };
-    let [Some(out)] = n.outputs() else {
-        return None;
-    };
     let expected = match (n.op_type.as_str(), n.inputs()) {
         ("Reshape", [Some(x), Some(target)]) if graph.is_constant_initializer(*target) => {
             let dims = constant_i64(graph, n, 1).ok()?;
@@ -206,10 +257,6 @@ pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
                     == Some(DataType::Float32) =>
         {
             logical_shape(graph, *x).ok()?
-        }
-        ("Sqrt", [Some(x)]) => shape(*x)?,
-        ("Add" | "Div", [Some(x), Some(y)]) => {
-            nxrt_ir::broadcast_shapes(&shape(*x)?, &shape(*y)?).ok()?
         }
         _ => return None,
     };
@@ -268,6 +315,25 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         .outputs()
         .iter()
         .any(|&id| graph.value(id).dtype() == DataType::Bool)
+    {
+        return Ok(None);
+    }
+    // A single private call does not prove that neighbouring source
+    // expressions have been prepared. Preserve Swish and Snake opportunities
+    // without running the pattern matcher on terminal arithmetic.
+    if nxrt_optimizer::standard_fusion::LocalSwish::applicable(graph)
+        || graph.nodes().values().any(|n| {
+            n.is_default_domain()
+                && n.op_type == "Sin"
+                && n.output_values().any(|wave| {
+                    graph.consumers(wave).iter().any(|&id| {
+                        let square = graph.node(id);
+                        square.is_default_domain()
+                            && square.op_type == "Mul"
+                            && square.inputs() == [Some(wave), Some(wave)]
+                    })
+                })
+        })
     {
         return Ok(None);
     }
