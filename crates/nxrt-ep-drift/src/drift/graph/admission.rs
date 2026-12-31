@@ -324,8 +324,11 @@ pub(super) fn graph_channel_norm(graph: &Graph, node: &Node, version: u64) -> Op
     let spec = crate::layer_normalization::Spec::channel(node, graph, version)?;
     let x = graph.value(node.inputs()[0]?);
     let shape = x.tensor_shape()?;
-    if x.dtype() != DataType::Float32 || !(3..=4).contains(&shape.len()) {
+    if x.dtype() != DataType::Float32 || !(3..=5).contains(&shape.len()) {
         return None;
+    }
+    if shape.len() == 5 {
+        group::spatial_shape(&logical_shape(graph, node.inputs()[0]?).ok()?)?;
     }
     Some(spec.epsilon_value())
 }
@@ -521,6 +524,52 @@ pub(super) fn private_matrix_rhs(graph: &Graph, id: ValueId) -> bool {
         && graph.value(id).tensor_shape().is_some_and(|s| s.len() == 2)
         && !graph.outputs().contains(&id)
         && graph_float_matmul_fits_primitive(graph, node)
+}
+
+pub(super) fn matrix_swap(node: &Node) -> bool {
+    node.is_default_domain()
+        && node.op_type == "Transpose"
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && (node.attributes.is_empty()
+            || (node.attributes.len() == 1
+                && node.attr("perm").and_then(|a| a.as_ints()) == Some(&[1, 0])))
+}
+
+// Gemm transB may have been normalized to Transpose -> MatMul. Fused
+// projections that skip this view have their own physical weight layouts.
+pub(super) fn transposed_weight_port(
+    graph: &Graph,
+    id: ValueId,
+    skipped: &std::collections::HashSet<NodeId>,
+) -> Option<Tensor> {
+    let [(consumer, slot)] = graph.uses(id)[..] else {
+        return None;
+    };
+    if graph.value(id).dtype() != DataType::Float32
+        || skipped.contains(&consumer)
+        || graph.outputs().contains(&id)
+    {
+        return None;
+    }
+    let node = graph.node(consumer);
+    let direct = slot == 1 && nxrt_ir::gemm::linear_trans_b(graph, node) == Some(true);
+    let normalized = slot == 0
+        && matrix_swap(node)
+        && matches!(node.outputs(), [Some(view)] if private_matrix_rhs(graph, *view));
+    if !direct && !normalized {
+        return None;
+    }
+    let [n, k] = logical_shape(graph, id).ok()?[..] else {
+        return None;
+    };
+    if n == 0 || !n.is_multiple_of(4) || k < 4 {
+        return None;
+    }
+    // Original safetensors offsets can be word aligned without being
+    // float4 aligned. Read scalar words as part of the existing transpose.
+    let words = i32::try_from(n.checked_mul(k)?).ok()?;
+    Tensor::new([1, 1, 1, words], Scalar::I32).ok()
 }
 
 // A Gemm-29 projection stored as [K,N] already has the primitive's RHS layout.
@@ -751,7 +800,7 @@ pub(super) fn admits_source_node<'g>(
     if effective.op_type == "Pad" {
         return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version) || indexed_pad_plan(graph,effective,*output,version).is_some());
     }
-    if half_layout::indexed_rotary(graph, effective) {
+    if half_layout::packed_rotary(graph, effective) {
         return true;
     }
     if half_causal::matches(graph, effective) {
@@ -1158,7 +1207,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || crate::linear_attention::matches(effective, version)
             || math29::parse(graph, effective, version).is_some()
             || nxrt_ir::standard_math::gated(effective, version).is_some()
-            || half_layout::indexed_rotary(graph, effective)
+            || half_layout::packed_rotary(graph, effective)
             || half_projection::Projection::parse(graph, effective).is_some()
             || (effective.op_type == "Gemm" && admits_float_operator(graph, effective, version))
             || is_graph_conv_or_transpose(graph, effective)

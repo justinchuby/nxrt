@@ -43,6 +43,24 @@ pub(crate) enum FlatCache {
 }
 
 impl AttentionSpec {
+    // When the entire bank is valid for every row, the first causal query
+    // starts K-Q positions into the bank. Encode that offset as lookahead.
+    pub(crate) fn fold_full_lengths(&mut self, shapes: &[Vec<usize>], length: i64) -> bool {
+        if !self.external_cache || self.window > 0 || self.right != Some(0) {
+            return false;
+        }
+        let Some(plan) = self.geometry(shapes) else {
+            return false;
+        };
+        let [_, _, _, queries, keys, ..] = plan.geometry;
+        if queries > keys || length != i64::from(keys) {
+            return false;
+        }
+        self.external_cache = false;
+        self.right = Some(i64::from(keys - queries));
+        true
+    }
+
     pub(super) fn parse(node: &Node, opset: u64) -> Option<Self> {
         if node.op_type != "Attention"
             || !node.is_default_domain()
@@ -344,11 +362,37 @@ MAIN_FUNCTION($0) {
             && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
             && builder.supports_x_workgroup(workspace)?;
         let total_keys = keys + past;
+        // bind folds batches into both head counts, preserving the GQA ratio.
+        // Only use this layout for independent dense rows. Keep the existing
+        // paired-row kernel for narrow batched values.
+        let shared_tiles = metal_subgroup
+            && window <= 0
+            && batch > 1
+            && mask.is_none()
+            && right.is_none()
+            && past == 0
+            && !self.present
+            && flat_key.is_none()
+            && flat_value.is_none()
+            && depth == vd
+            && ((65..=128).contains(&depth) || (depth == 64 && keys < 256))
+            && builder.supports_tensor_ops()?
+            && crate::drift::graph::dense_float_tiles(
+                [batch * qh, batch * kh, queries, keys, depth],
+                builder.max_workgroup_bytes()?,
+            );
         let flash_prefill = lengths.is_none()
             && metal_subgroup
-            && batch == 1
+            && (batch == 1 || shared_tiles)
             && queries >= 4
-            && window <= 0
+            && supports_prefill_window(
+                window,
+                queries,
+                keys,
+                past,
+                mask.is_some(),
+                flat_key.is_some() || flat_value.is_some(),
+            )
             && f32::from_bits(softcap as u32) == 0.0
             && scalar == 0
             && depth % 4 == 0
@@ -430,9 +474,7 @@ MAIN_FUNCTION($0) {
             && f32::from_bits(softcap as u32) == 0.
             && scalar == 0
             && queries >= 1024
-            && queries % 2 == 0
             && (1024..=4096).contains(&keys)
-            && keys % 4 == 0
             && depth % 4 == 0
             && depth <= 128
             && vd % 4 == 0
@@ -462,6 +504,7 @@ MAIN_FUNCTION($0) {
                 mask_info,
                 right.is_some(),
                 past + lookahead,
+                window,
                 f32::from_bits(scale as u32),
                 key_layout,
                 value_layout,
@@ -863,6 +906,33 @@ MAIN_FUNCTION($0) {
         })
     }
 }
+// The local shader uses the query row as its absolute position. A cache
+// or separate mask needs the general path to align the two frontiers.
+fn supports_prefill_window(
+    window: i32,
+    queries: i32,
+    keys: i32,
+    past: i32,
+    masked: bool,
+    flat: bool,
+) -> bool {
+    window <= 0 || (!masked && past == 0 && queries == keys && !flat)
+}
+
+#[test]
+fn local_prefill_requires_an_aligned_unmasked_bank() {
+    assert!(supports_prefill_window(1, 39, 39, 0, false, false));
+    for (keys, past, masked, flat) in [
+        (38, 0, false, false),
+        (39, 1, false, false),
+        (39, 0, true, false),
+        (39, 0, false, true),
+    ] {
+        assert!(!supports_prefill_window(17, 39, keys, past, masked, flat));
+        assert!(supports_prefill_window(-1, 39, keys, past, masked, flat));
+    }
+}
+
 impl Attention<'_> {
     fn compile(self, backend: Arc<Backend>) -> Result<AttentionKernel> {
         let handle = lowering::compile(&backend.builder_api, self.geometry, self.mask)?;
@@ -1170,6 +1240,45 @@ MAIN_FUNCTION($0) {
         )
     }?;
     Ok(values.remove(0))
+}
+
+#[test]
+fn full_prefix_lengths_shift_only_the_causal_diagonal() {
+    use nxrt_ir::{Attribute, NodeId, ValueId};
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![
+            Some(ValueId(0)),
+            Some(ValueId(1)),
+            Some(ValueId(2)),
+            None,
+            None,
+            None,
+            Some(ValueId(3)),
+        ],
+        vec![ValueId(4)],
+    );
+    node.attributes
+        .insert("is_causal".into(), Attribute::Int(1));
+    let mut spec = AttentionSpec::parse(&node, 29).unwrap();
+    let mut shapes = vec![
+        vec![2, 2, 4, 8],
+        vec![2, 2, 7, 8],
+        vec![2, 2, 7, 8],
+        vec![],
+        vec![],
+        vec![],
+        vec![2],
+    ];
+    assert!(!spec.fold_full_lengths(&shapes, 6));
+    shapes[6] = vec![1];
+    assert!(!spec.fold_full_lengths(&shapes, 7));
+    shapes[6] = vec![2];
+    assert!(spec.fold_full_lengths(&shapes, 7));
+    let plan = spec.geometry(&shapes).unwrap();
+    assert!(!plan.external_cache);
+    assert_eq!(plan.geometry[14], 3);
 }
 
 #[test]

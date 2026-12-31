@@ -152,7 +152,7 @@ pub(in crate::drift) fn tensor(graph: &Graph, id: ValueId) -> Result<Tensor> {
             Tensor::new(shape, Scalar::F32)
         }
         DataType::Bool => {
-            let shape = crate::bhwc(&shape)
+            let shape = wire_shape(&shape)
                 .ok_or_else(|| invalid(format!("BOOL value {id:?} exceeds BHWC limits")))?;
             Tensor::new(shape, Scalar::I32)
         }
@@ -659,6 +659,29 @@ pub(super) fn graph_reduction(graph: &Graph, node: &Node) -> Option<crate::reduc
                 .next()
                 .is_some_and(|id| graph.value(id).dtype() == DataType::Float32)))
     .then_some(spec)
+}
+
+// Only fold immutable, batch-uniform lengths. A scalar Expand is the
+// usual spelling when a sliced query attends a complete prefix.
+pub(super) fn uniform_attention_length(graph: &Graph, node: &Node) -> Option<i64> {
+    let id = node.inputs().get(6).copied().flatten()?;
+    if graph.value(id).dtype() != DataType::Int64 {
+        return None;
+    }
+    if let Ok(lengths) = constant_i64(graph, node, 6) {
+        let first = *lengths.first()?;
+        return (logical_shape(graph, id).ok()? == [lengths.len()]
+            && lengths.iter().all(|&n| n == first))
+        .then_some(first);
+    }
+    let expand = graph.node(graph.value(id).producer()?);
+    if !expand.is_default_domain() || expand.op_type != "Expand" {
+        return None;
+    }
+    let [length] = *constant_i64_tensor(graph, expand, 0, 0).ok()?.as_slice() else {
+        return None;
+    };
+    Some(length)
 }
 
 pub(in crate::drift) fn constant_i64(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<i64>> {
@@ -1643,13 +1666,14 @@ pub(super) fn emit_selection(
         ));
     }
     let tensor = tensor(graph, output)?;
-    let wire_shapes = shapes
-        .iter()
-        .map(|s| {
-            crate::bhwc(s).ok_or_else(|| unsupported(node, "selection operand exceeds BHWC limits"))
-        })
-        .collect::<Result<Vec<_>>>()?;
     let (source, operands) = if integer {
+        let wire_shapes = shapes
+            .iter()
+            .map(|s| {
+                crate::bhwc(s)
+                    .ok_or_else(|| unsupported(node, "selection operand exceeds BHWC limits"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         (
             crate::select_shader::int64_predicate_source(op, &wire_shapes)?,
             inputs.to_vec(),
@@ -1657,7 +1681,13 @@ pub(super) fn emit_selection(
     } else {
         let operands = inputs
             .iter()
-            .map(|input| expand_wire(builder, input, tensor.shape()))
+            .zip(&shapes)
+            .map(|(input, logical)| {
+                let aligned = aligned_wire(logical, &shape)
+                    .ok_or_else(|| unsupported(node, "selection exceeds four broadcast axes"))?;
+                let input = builder.reshape(input, aligned)?;
+                expand_wire(builder, &input, tensor.shape())
+            })
             .collect::<Result<Vec<_>>>()?;
         let source = if word_predicate {
             crate::select_shader::word_predicate_source(op, inputs.len())?

@@ -471,7 +471,7 @@ const FIRST_END: &str = r#"
     if (args.function == 0) {
       gate = max(0.0f, gate);
     } else if (args.function == 1) {
-      gate = 0.5f * gate * (1.0f + tanh(0.7978845608f * (gate + 0.044715f * gate * gate * gate)));
+      gate = 0.5f * gate * (1.0f + tanh(clamp(0.7978845608f * (gate + 0.044715f * gate * gate * gate), -10.0f, 10.0f)));
     } else if (args.function == 2) {
       gate = gate / (1.0f + exp(-gate));
     } else if (args.function == 3) {
