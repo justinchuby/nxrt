@@ -2,7 +2,7 @@
 use super::*;
 use crate::decision::set_layout::OutputLabelAuthority;
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::MemoryGovernor;
+use nxrt_memory_governor::MemoryAuthority;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn fixture(mode: &str, attention: &str, multi_label: bool) -> tempfile::TempDir {

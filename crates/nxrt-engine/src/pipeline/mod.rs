@@ -2,12 +2,12 @@
 
 use crate::decode::clone_value;
 use crate::engine::{
-    EngineConfig, EngineResourceGovernor, MemoryStrategyPlanInput, WorkflowPackageConfig,
+    EngineConfig, EngineResources, MemoryStrategyPlanInput, WorkflowPackageConfig,
     admit_keyed_weight_backend, build_memory_strategy_plan, combine_graph_memory,
     component_governor, log_memory_strategy_plan, resolve_memory_strategy_hot_tier_bytes,
     resolve_vram_limit_bytes,
 };
-use crate::memory_authority::{MemoryAuthorityProvider, SharedMemoryAuthorityProvider};
+use crate::memory_authority::SharedDomains;
 use crate::{EngineDecodeBackend, GeneratePrompt, GenerateRequest, MemoryStrategyPlan, TokenId};
 use anyhow::Context;
 use nxrt_metadata::decoder_workflow::IterationPolicy;
@@ -1149,7 +1149,7 @@ impl HostedWorkflowSource<'_> {
 fn file_mapping_admission(
     device: &crate::NativeDecodeDevice,
     placement: Option<native_component::HostBinding<'_>>,
-    governor: &EngineResourceGovernor,
+    governor: &EngineResources,
 ) -> Option<Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>> {
     match device {
         crate::NativeDecodeDevice::Cpu if placement.is_some() => Some(governor.mapping_admission()),
@@ -1394,7 +1394,7 @@ impl WorkflowRuntime {
         prepared: HostedWorkflowSource<'_>,
         device: crate::NativeDecodeDevice,
         memory_plan: &MemoryStrategyPlan,
-        governor: &EngineResourceGovernor,
+        governor: &EngineResources,
         config: &EngineConfig,
     ) -> anyhow::Result<Self> {
         let decoder = prepared.hosted_decoder()?;
@@ -1415,9 +1415,9 @@ impl WorkflowRuntime {
         product: &PreparedWorkflow,
         config: &EngineConfig,
         device: crate::NativeDecodeDevice,
-        provider: Option<&SharedMemoryAuthorityProvider>,
+        provider: Option<&SharedDomains>,
         host_planning: crate::engine::HostPlanningDomain,
-    ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+    ) -> anyhow::Result<(Self, EngineResources)> {
         anyhow::ensure!(
             matches!(
                 device,
@@ -1504,7 +1504,7 @@ impl WorkflowRuntime {
         hosted_decoder: Option<&str>,
         device: crate::NativeDecodeDevice,
         memory_plan: &MemoryStrategyPlan,
-        governor: &EngineResourceGovernor,
+        governor: &EngineResources,
         config: &EngineConfig,
     ) -> anyhow::Result<Self> {
         let directory = prepared.directory();
@@ -1628,17 +1628,17 @@ impl WorkflowRuntime {
         pipeline_dir: &Path,
         config: EngineConfig,
         session_options: LoadOptions,
-    ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+    ) -> anyhow::Result<(Self, EngineResources)> {
         let config = WorkflowPackageConfig::admit(pipeline_dir, config)?;
         Self::build(pipeline_dir, config, session_options, None)
     }
 
-    pub(crate) fn from_dir_with_session_options_and_memory_authority_provider(
+    pub(crate) fn from_dir_with_session_options_and_resources(
         pipeline_dir: &Path,
         config: EngineConfig,
         session_options: LoadOptions,
-        provider: Arc<dyn MemoryAuthorityProvider>,
-    ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+        provider: Arc<crate::ResourceManager>,
+    ) -> anyhow::Result<(Self, EngineResources)> {
         let config = WorkflowPackageConfig::admit(pipeline_dir, config)?;
         Self::build(pipeline_dir, config, session_options, Some(provider))
     }
@@ -1725,8 +1725,8 @@ impl WorkflowRuntime {
         pipeline_dir: &Path,
         config: WorkflowPackageConfig,
         mut session_options: LoadOptions,
-        authority_provider: Option<SharedMemoryAuthorityProvider>,
-    ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+        authority_provider: Option<SharedDomains>,
+    ) -> anyhow::Result<(Self, EngineResources)> {
         let config = config.into_inner();
         anyhow::ensure!(
             config.host_placement.is_none()
@@ -2118,7 +2118,7 @@ impl WorkflowRuntime {
     pub(crate) fn processor_host_tensor_allocator(
         &self,
         authority: nxrt_memory_governor::MemoryAuthorityId,
-        manager: &nxrt_memory_governor::ProcessMemoryManager,
+        manager: &nxrt_memory_governor::AllocationRegistry,
     ) -> anyhow::Result<Option<nxrt_session::HostTensorAllocator>> {
         if let Some(backend) = &self.backend.managed {
             return Ok(Some(
@@ -3055,43 +3055,9 @@ mod tests {
 #[cfg(test)]
 mod speculative_admission_tests {
     use super::*;
-    use crate::{
-        DeviceCompatibilityDomain, DeviceMemoryAuthority, ProcessMemoryManager, ResourceLimit,
-    };
+    use crate::ResourceLimit;
     use std::fs;
     use std::path::{Path, PathBuf};
-
-    struct NeverCalledAuthorityProvider;
-
-    impl MemoryAuthorityProvider for NeverCalledAuthorityProvider {
-        fn host_authority(
-            &self,
-            _host_bytes: u64,
-            _disk_bytes: u64,
-        ) -> anyhow::Result<crate::HostMemoryAuthority> {
-            panic!("candidate-tree admission must precede Host memory-authority construction")
-        }
-
-        fn process_memory_manager(&self) -> ProcessMemoryManager {
-            panic!("candidate-tree admission must precede memory-authority construction")
-        }
-
-        fn validate_limit(
-            &self,
-            _domain: &DeviceCompatibilityDomain,
-            _requested: ResourceLimit,
-        ) -> anyhow::Result<()> {
-            panic!("candidate-tree admission must precede memory-authority validation")
-        }
-
-        fn authority(
-            &self,
-            _domain: &DeviceCompatibilityDomain,
-            _resolved_limit_bytes: u64,
-        ) -> anyhow::Result<DeviceMemoryAuthority> {
-            panic!("candidate-tree admission must precede memory-authority construction")
-        }
-    }
 
     fn fixture() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unsupported-candidate-tree")
@@ -3149,13 +3115,13 @@ mod speculative_admission_tests {
     fn workflow_runtime_memory_authority_constructor_fails_before_mutation() {
         let fixture = staged_missing_component_fixture();
         assert_candidate_tree_refusal(
-            WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider(
+            WorkflowRuntime::from_dir_with_session_options_and_resources(
                 fixture.path(),
                 crate::fixture_engine_config(),
                 LoadOptions::default(),
-                Arc::new(NeverCalledAuthorityProvider),
+                Arc::new(crate::ResourceManager::new(ResourceLimit::Auto)),
             ),
-            "WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider",
+            "WorkflowRuntime::from_dir_with_session_options_and_resources",
         );
     }
 

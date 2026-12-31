@@ -2,11 +2,11 @@ use std::{fmt, sync::Arc};
 
 use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, LeaseLedger, LedgerGovernor, MappedAllowance, MappedGrowthGrant, MappedGrowthMetrics,
-    MappedHolderRegistration, MemoryAuthorityId, MemoryGovernor, MemoryLease, ProcessMemoryManager,
+    BackingPool, HolderId, LeaseLedger, MappedAllowance, MappedGrowthGrant, MappedGrowthMetrics,
+    MappedHolderRegistration, MemoryAuthority, MemoryAuthorityId, MemoryLease, MemoryLedger,
     ReclaimableMappedHolder,
 };
-use nxrt_scheduler::{GovernorSnapshot, ResourceLimit, TierSnapshot};
+use nxrt_scheduler::{ResourceLimit, ResourceSnapshot, TierSnapshot};
 
 /// Physical-device compatibility domain for a shared device memory authority.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -40,16 +40,20 @@ impl fmt::Display for DeviceCompatibilityDomain {
 /// explicitly retain separate authorities. Cloning never creates a budget.
 #[derive(Debug, Clone)]
 pub struct HostMemoryAuthority {
-    local: LedgerGovernor,
+    local: MemoryLedger,
 }
 impl HostMemoryAuthority {
     pub fn new(host_bytes: u64, disk_bytes: u64) -> Self {
+        Self::with_pool(host_bytes, disk_bytes, None)
+    }
+    pub(crate) fn with_pool(host_bytes: u64, disk_bytes: u64, pool: Option<BackingPool>) -> Self {
         Self {
-            local: LedgerGovernor::new(LeaseLedger::new_for_device(
+            local: MemoryLedger::new(LeaseLedger::with_backing(
                 DeviceKey::HOST,
                 0,
                 host_bytes,
                 disk_bytes,
+                pool.map(|p| (Tier::Host, p)),
             )),
         }
     }
@@ -65,7 +69,7 @@ impl HostMemoryAuthority {
     pub fn disk_authority_id(&self) -> MemoryAuthorityId {
         self.local.authority_id(Tier::Disk)
     }
-    pub(crate) fn governor(&self) -> LedgerGovernor {
+    pub(crate) fn governor(&self) -> MemoryLedger {
         self.local.clone()
     }
 }
@@ -74,15 +78,28 @@ impl HostMemoryAuthority {
 #[derive(Debug, Clone)]
 pub struct DeviceMemoryAuthority {
     domain: DeviceCompatibilityDomain,
-    governor: LedgerGovernor,
+    governor: MemoryLedger,
 }
 
 impl DeviceMemoryAuthority {
     pub fn new(domain: DeviceCompatibilityDomain, limit_bytes: u64) -> Self {
-        let ledger = LeaseLedger::new_for_device(domain.device_key(), limit_bytes, 0, 0);
+        Self::with_pool(domain, limit_bytes, None)
+    }
+    pub(crate) fn with_pool(
+        domain: DeviceCompatibilityDomain,
+        limit_bytes: u64,
+        pool: Option<BackingPool>,
+    ) -> Self {
+        let ledger = LeaseLedger::with_backing(
+            domain.device_key(),
+            limit_bytes,
+            0,
+            0,
+            pool.map(|p| (Tier::Device, p)),
+        );
         Self {
             domain,
-            governor: LedgerGovernor::new(ledger),
+            governor: MemoryLedger::new(ledger),
         }
     }
 
@@ -284,7 +301,7 @@ impl DeviceMemoryAuthority {
     }
 }
 
-impl MemoryGovernor for DeviceMemoryAuthority {
+impl MemoryAuthority for DeviceMemoryAuthority {
     fn pressure_registry(&self, tier: Tier) -> Option<nxrt_memory_governor::PressureRegistry> {
         self.governor.pressure_registry(tier)
     }
@@ -367,52 +384,20 @@ impl MemoryGovernor for DeviceMemoryAuthority {
     }
 }
 
-/// Server-owned factory for device authorities.
-///
-/// Standalone callers omit this provider and retain the historical behavior:
-/// every engine constructs a unique device ledger.
-pub trait MemoryAuthorityProvider: Send + Sync {
-    /// One process manager shared by every authority/context this provider
-    /// creates. The manager coordinates identity and transactions; authorities
-    /// remain the budget-policy owners.
-    fn process_memory_manager(&self) -> ProcessMemoryManager;
-
-    /// Resolve the actual Host/Disk budget owner before planning/loading any
-    /// payload. Shared serving policies must retain this authority, not merely
-    /// return the same process-manager identity with fresh per-worker budgets.
-    fn host_authority(
-        &self,
-        host_bytes: u64,
-        disk_bytes: u64,
-    ) -> anyhow::Result<HostMemoryAuthority>;
-
-    fn validate_limit(
-        &self,
-        domain: &DeviceCompatibilityDomain,
-        requested: ResourceLimit,
-    ) -> anyhow::Result<()>;
-
-    fn authority(
-        &self,
-        domain: &DeviceCompatibilityDomain,
-        resolved_limit_bytes: u64,
-    ) -> anyhow::Result<DeviceMemoryAuthority>;
-}
-
-pub(crate) type SharedMemoryAuthorityProvider = Arc<dyn MemoryAuthorityProvider>;
+pub(crate) type SharedDomains = Arc<crate::ResourceManager>;
 
 /// Engine view of the device and Host/Disk authorities selected by its provider.
 #[derive(Debug, Clone)]
-pub(crate) struct EngineMemoryGovernor {
+pub(crate) struct DomainBindings {
     device: DeviceMemoryAuthority,
-    local: LedgerGovernor,
+    local: MemoryLedger,
 }
 
-impl EngineMemoryGovernor {
+impl DomainBindings {
     pub(crate) fn new(device: DeviceMemoryAuthority, host_bytes: u64, disk_bytes: u64) -> Self {
         Self::with_local(
             device,
-            LedgerGovernor::new(LeaseLedger::new_for_device(
+            MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 host_bytes,
@@ -422,7 +407,7 @@ impl EngineMemoryGovernor {
     }
 
     /// Assemble the device view without replacing pre-admitted Host/Disk books.
-    pub(crate) fn with_local(device: DeviceMemoryAuthority, local: LedgerGovernor) -> Self {
+    pub(crate) fn with_local(device: DeviceMemoryAuthority, local: MemoryLedger) -> Self {
         Self { device, local }
     }
 
@@ -430,7 +415,7 @@ impl EngineMemoryGovernor {
         self.device.clone()
     }
 
-    fn governor(&self, tier: Tier) -> &LedgerGovernor {
+    fn governor(&self, tier: Tier) -> &MemoryLedger {
         match tier {
             Tier::Device => &self.device.governor,
             Tier::Host | Tier::Disk => &self.local,
@@ -452,18 +437,18 @@ impl EngineMemoryGovernor {
 /// allocation and release without asking any particular worker to execute.
 #[derive(Debug, Clone)]
 pub struct EngineMemoryAccounting {
-    memory: EngineMemoryGovernor,
+    memory: DomainBindings,
 }
 
 impl EngineMemoryAccounting {
-    pub(crate) fn new(memory: EngineMemoryGovernor) -> Self {
+    pub(crate) fn new(memory: DomainBindings) -> Self {
         Self { memory }
     }
 
     /// Replace the tier usage in a governor snapshot with current shared-ledger
     /// values. Configuration and derived-policy fields remain the worker-0
     /// baseline because they are identical across the supported worker pool.
-    pub fn refresh_snapshot(&self, snapshot: &mut GovernorSnapshot) {
+    pub fn refresh_snapshot(&self, snapshot: &mut ResourceSnapshot) {
         snapshot.vram = self.tier_snapshot(Tier::Device);
         snapshot.host_ram = self.tier_snapshot(Tier::Host);
         if let Some(disk) = snapshot.disk_spill.as_mut() {
@@ -508,7 +493,7 @@ impl EngineMemoryAccounting {
     }
 }
 
-impl MemoryGovernor for EngineMemoryGovernor {
+impl MemoryAuthority for DomainBindings {
     fn pressure_registry(&self, tier: Tier) -> Option<nxrt_memory_governor::PressureRegistry> {
         self.governor(tier).pressure_registry(tier)
     }
@@ -689,8 +674,8 @@ mod tests {
             }
         }
         let device = DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Host, 100);
-        let first = EngineMemoryGovernor::new(device.clone(), 16, 8);
-        let second = EngineMemoryGovernor::new(device, 16, 8);
+        let first = DomainBindings::new(device.clone(), 16, 8);
+        let second = DomainBindings::new(device, 16, 8);
         let idle = Arc::new(Idle {
             payload: Mutex::new(Some((
                 vec![1; 16],
@@ -736,7 +721,7 @@ mod tests {
 
     #[test]
     fn per_tier_governor_identity_matches_the_lease_accounting_books() {
-        let first = EngineMemoryGovernor::new(
+        let first = DomainBindings::new(
             DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Host, 100),
             100,
             80,
@@ -766,8 +751,8 @@ mod tests {
     #[test]
     fn shared_device_keeps_cpu_host_grants_on_separate_books() {
         let device = DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Host, 100);
-        let first = EngineMemoryGovernor::new(device.clone(), 100, 80);
-        let second = EngineMemoryGovernor::new(device, 100, 80);
+        let first = DomainBindings::new(device.clone(), 100, 80);
+        let second = DomainBindings::new(device, 100, 80);
         let holder = HolderId::new(13);
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(&first, holder).unwrap(),
@@ -823,7 +808,7 @@ mod tests {
 
     #[test]
     fn cloned_engine_governors_share_host_and_disk_ceiling() {
-        let first = EngineMemoryGovernor::new(
+        let first = DomainBindings::new(
             DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Host, 100),
             100,
             80,
@@ -884,8 +869,8 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_governor::{CapacityRange, HostWorkspacePool, ProcessMemoryLimits};
         let device = DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Cuda(0), 128);
-        let memory = EngineMemoryGovernor::new(device.clone(), 48, 0);
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let memory = DomainBindings::new(device.clone(), 48, 0);
+        let manager = nxrt_memory_governor::AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 96,
             ..ProcessMemoryLimits::UNLIMITED
         })

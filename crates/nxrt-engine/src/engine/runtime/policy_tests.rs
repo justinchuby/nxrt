@@ -361,7 +361,7 @@ mod native_owner_pressure_tests {
     #[test]
     fn ordinary_native_load_does_not_silently_select_replay_payload_policy() -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let engine = engine("tiny-native-engine")?;
         let target = engine
             .native_session
@@ -395,7 +395,7 @@ mod native_owner_pressure_tests {
     fn native_abort_restore_panic_attempts_proposer_undo_and_poisons_named_none()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         for (poison_head, recovery_fault) in [
             (false, None),
             (true, None),
@@ -605,7 +605,7 @@ mod native_owner_pressure_tests {
     -> anyhow::Result<()> {
         use crate::pipeline::StreamingGenerationControl;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let original = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-native-random-state");
         let directory = tempfile::tempdir()?;

@@ -539,15 +539,15 @@ fn public_scoped_host_input_output_fallback_owns_its_output_after_the_source_dro
 #[test]
 fn managed_dynamic_input_replacement_records_original_arena_owner_transition() {
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger, MemoryAuthority, AllocationRegistry};
     for scoped in [false, true] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024 * 1024,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let domain = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::default()
             .with_buffer_memory(domain.clone())
@@ -635,15 +635,15 @@ fn managed_dynamic_input_replacement_records_original_arena_owner_transition() {
 #[test]
 fn temporary_host_arena_restores_original_managed_slots_after_second_run_error_and_unwind() {
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger, MemoryAuthority, AllocationRegistry};
     for failure in [0, 1, 2] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024 * 1024,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let domain = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::default()
             .with_buffer_memory(domain.clone())
@@ -723,8 +723,8 @@ struct ManagedArenaFixture {
     input: ValueId,
     ep: Arc<ProbeEp>,
     memory: nxrt_ep_cpu::CpuBufferMemory,
-    books: Arc<nxrt_memory_governor::LedgerGovernor>,
-    manager: nxrt_memory_governor::ProcessMemoryManager,
+    books: Arc<nxrt_memory_governor::MemoryLedger>,
+    manager: nxrt_memory_governor::AllocationRegistry,
     funding: nxrt_ep_api::resources::ResourceFunding,
 }
 impl ManagedArenaFixture {
@@ -742,14 +742,14 @@ impl ManagedArenaFixture {
     }
     fn build_protocol(owned_intermediate: bool, warm: bool) -> Self {
         use nxrt_memory_api::DeviceKey;
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        use nxrt_memory_governor::{LeaseLedger, MemoryLedger, AllocationRegistry};
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024 * 1024,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let memory = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::default()
             .with_buffer_memory(memory.clone())
@@ -819,7 +819,7 @@ impl ManagedArenaFixture {
     }
 }
 fn arena_owner_ids(
-    manager: &nxrt_memory_governor::ProcessMemoryManager,
+    manager: &nxrt_memory_governor::AllocationRegistry,
 ) -> std::collections::HashSet<nxrt_memory_api::AllocationIdentity> {
     manager
         .snapshot()
@@ -867,7 +867,7 @@ fn run_small_private(session: &mut Executor, ticket: &crate::HostArenaTicket) {
 #[test]
 fn temporary_host_arena_credit_outlives_actual_state_box_and_success_restores_exact_owners() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let ManagedArenaFixture {
         mut session,
         input,
@@ -931,7 +931,7 @@ fn temporary_host_arena_credit_outlives_actual_state_box_and_success_restores_ex
 #[test]
 fn temporary_host_arena_foreign_funding_and_consumed_ticket_preserve_both_real_frames() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let mut a = ManagedArenaFixture::new();
     let mut b = ManagedArenaFixture::new();
     let before = (a.books.used(Tier::Host), b.books.used(Tier::Host));
@@ -1039,7 +1039,7 @@ fn region_arena_unwind_closes_the_whole_permit_and_retires_past_a_failed_provide
 #[test]
 fn temporary_host_arena_dropped_ticket_keeps_actual_frame_until_session_drop() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let ManagedArenaFixture {
         mut session,
         ep,
@@ -1077,7 +1077,7 @@ fn temporary_host_arena_dropped_ticket_keeps_actual_frame_until_session_drop() {
 }
 fn private_arena_cleanup_failure(mode: usize, expected: &str) {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{MemoryGovernor, manager::ManagedAllocationState};
+    use nxrt_memory_governor::{MemoryAuthority, manager::ManagedAllocationState};
     let ManagedArenaFixture {
         mut session,
         input,
@@ -1216,7 +1216,7 @@ fn temporary_host_arena_readiness_is_allocation_free_under_real_quota_and_refuse
 {
     use nxrt_ep_api::resources::ResourceClass;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let ManagedArenaFixture {
         mut session,
         input,
@@ -1303,7 +1303,7 @@ fn temporary_host_arena_wait_panic_retains_credit_and_permanently_blocks_generat
 #[test]
 fn temporary_host_arena_readiness_rejects_actual_overridable_initializer_before_reservation() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let fixture = ManagedArenaFixture::new();
     let mut graph = fixture.session.graph.clone();
     graph.set_initializer(
@@ -1364,7 +1364,7 @@ fn temporary_host_arena_readiness_rejects_actual_overridable_initializer_before_
 #[test]
 fn temporary_host_arena_rejects_runtime_string_owners_without_changing_ordinary_string_execution() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let fixture = ManagedArenaFixture::new();
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 29);
@@ -1432,14 +1432,14 @@ fn temporary_host_arena_rejects_runtime_string_owners_without_changing_ordinary_
 #[test]
 fn temporary_host_arena_cold_scan_readiness_and_begin_reject_without_new_records() {
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger, MemoryAuthority, AllocationRegistry};
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1024 * 1024,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let memory = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::default()
         .with_buffer_memory(memory.clone())
@@ -1525,7 +1525,7 @@ fn temporary_host_arena_cold_scan_readiness_and_begin_reject_without_new_records
     );
     let before = (books.used(Tier::Host), manager.process_used(Tier::Host));
     let ids = arena_owner_ids(&manager);
-    let external = |m: &ProcessMemoryManager| {
+    let external = |m: &AllocationRegistry| {
         m.snapshot()
             .unwrap()
             .external_capacities
@@ -1612,7 +1612,7 @@ fn provider_cleanup_preserves_owned_borrowed_and_nonstring_panic_causes() {
 #[test]
 fn temporary_host_arena_accounts_reissued_idle_without_retiring_live_original_owners() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{AllocationSettlementStatus, MemoryGovernor};
+    use nxrt_memory_governor::{AllocationSettlementStatus, MemoryAuthority};
     for kernel_error in [false, true] {
         let ManagedArenaFixture {
             mut session,
@@ -1801,7 +1801,7 @@ impl Drop for ArenaSourceFiles {
     }
 }
 fn arena_external_receipts(
-    manager: &nxrt_memory_governor::ProcessMemoryManager,
+    manager: &nxrt_memory_governor::AllocationRegistry,
 ) -> std::collections::BTreeMap<u64, u64> {
     manager
         .snapshot()
@@ -1813,7 +1813,7 @@ fn arena_external_receipts(
 }
 fn new_arena_source_receipt(
     before: &std::collections::BTreeMap<u64, u64>,
-    manager: &nxrt_memory_governor::ProcessMemoryManager,
+    manager: &nxrt_memory_governor::AllocationRegistry,
 ) -> u64 {
     let added = arena_external_receipts(manager)
         .into_keys()
@@ -1832,16 +1832,16 @@ fn temporary_host_arena_reads_original_inline_and_mapped_initializers_and_retain
  {
     use nxrt_ep_api::resources::ResourceClass;
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger, MemoryAuthority, AllocationRegistry};
     for external in [false, true] {
         for sync_failure in [false, true] {
-            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 1024 * 1024,
                 0,
             )));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let memory = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
             let cpu = CpuExecutionProvider::initialized_with_resources(
                 nxrt_ep_cpu::CpuMemoryResources::default()
@@ -2052,7 +2052,7 @@ fn temporary_host_arena_reads_original_inline_and_mapped_initializers_and_retain
 #[test]
 fn temporary_host_arena_returned_tensor_keeps_original_provider_and_payload_credit_after_finish() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let ManagedArenaFixture {
         mut session,
         input,
@@ -2132,7 +2132,7 @@ fn temporary_host_arena_returned_tensor_keeps_original_provider_and_payload_cred
 #[test]
 fn temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_restores_owners() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let ManagedArenaFixture {
         mut session,
         ep,

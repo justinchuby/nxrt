@@ -1,7 +1,7 @@
 use super::*;
 use nxrt_memory_api::DeviceKey;
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, AllocationRegistry,
 };
 
 fn mixed_report_fixture() -> (
@@ -9,14 +9,14 @@ fn mixed_report_fixture() -> (
     Arc<OutputWorkspaceProbeEp>,
     Arc<WorkspaceCountingAuthority>,
     HostWorkspacePool,
-    ProcessMemoryManager,
+    AllocationRegistry,
 ) {
     let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 256, 0)),
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 256, 0)),
         claims: AtomicUsize::new(0),
         returns: AtomicUsize::new(0),
     })));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
         nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
@@ -245,13 +245,13 @@ fn nested_unknown_rank_defers_instead_of_becoming_a_scalar_specialization() {
 // publication capacity now requires live alias/stride facts.
 #[test]
 fn complete_metadata_memo_reacquires_storage_and_failed_growth_preserves_signature() {
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         24,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
         nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(32))
@@ -527,11 +527,11 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
 #[test]
 fn failed_reservation_keeps_previous_partial_collection_and_retry_still_admits_backing() {
     let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 256, 0)),
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 256, 0)),
         claims: AtomicUsize::new(0),
         returns: AtomicUsize::new(0),
     })));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
         nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))

@@ -8,7 +8,7 @@ use std::{
 use anyhow::Context;
 use nxrt_engine::{
     ContinuousBatchAdmission, ContinuousBatchEvent, ContinuousBatchHandle, ContinuousBatchManager,
-    FimConfig, GenerationControl, GovernorSnapshot, PipelineGenerateRequest,
+    FimConfig, GenerationControl, PipelineGenerateRequest, ResourceSnapshot,
 };
 use nxrt_engine::{Engine, GenerateOptions, GenerateRequest, GenerateToken};
 use tokio::sync::{mpsc, oneshot};
@@ -93,7 +93,7 @@ pub(super) fn run_fallback_engine_driver(
     engine: &mut Engine,
     mut rx: mpsc::Receiver<DriverCommand>,
     stopping: &Arc<std::sync::atomic::AtomicBool>,
-    resource_snapshot: &Mutex<Option<GovernorSnapshot>>,
+    resource_snapshot: &Mutex<Option<ResourceSnapshot>>,
     slot: Option<&Arc<crate::slots::NativeSlot>>,
 ) {
     let mut pins = LocalPins::default();
@@ -122,7 +122,7 @@ pub(super) fn run_static_engine_driver(
     mut rx: mpsc::Receiver<DriverCommand>,
     max_batch: usize,
     batch_admission: MicrobatchAdmission<'_>,
-    resource_snapshot: &Mutex<Option<GovernorSnapshot>>,
+    resource_snapshot: &Mutex<Option<ResourceSnapshot>>,
 ) {
     let stopping = batch_admission.stopping;
     let mut pins = LocalPins::default();
@@ -191,7 +191,7 @@ pub(super) fn run_static_engine_driver(
 }
 
 pub(super) fn refresh_resource_snapshot(
-    resource_snapshot: &Mutex<Option<GovernorSnapshot>>,
+    resource_snapshot: &Mutex<Option<ResourceSnapshot>>,
     engine: &Engine,
 ) {
     *resource_snapshot
@@ -205,7 +205,7 @@ pub(super) fn run_static_batch_until_idle(
     deferred: &mut VecDeque<DriverCommand>,
     max_batch: usize,
     admission: MicrobatchAdmission<'_>,
-    resource_snapshot: &Mutex<Option<GovernorSnapshot>>,
+    resource_snapshot: &Mutex<Option<ResourceSnapshot>>,
     first: PendingGeneration,
 ) {
     let stopping = admission.stopping;
@@ -556,7 +556,7 @@ pub(super) fn deferred_permit_holder_count(deferred: &VecDeque<DriverCommand>) -
 /// Commands that *reconfigure* engine state are deferred until the batch drains by design.
 /// Only read-only observability is answered immediately here.
 pub fn handle_or_defer_during_batch(
-    _resource_snapshot: &Mutex<Option<GovernorSnapshot>>,
+    _resource_snapshot: &Mutex<Option<ResourceSnapshot>>,
     command: DriverCommand,
 ) -> Option<DriverCommand> {
     match command {

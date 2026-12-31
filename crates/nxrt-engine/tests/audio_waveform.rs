@@ -453,60 +453,20 @@ mod mp4_support;
 #[test]
 fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_head() {
     use nxrt_engine::{
-        DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineDecodeBackend, GenerationBoundary,
-        GenerationCancelled, GenerationControl, HostMemoryAuthority, MemoryAuthorityProvider,
-        NativeDecodeDevice, ResourceLimit,
+        EngineDecodeBackend, GenerationBoundary, GenerationCancelled, GenerationControl,
+        NativeDecodeDevice,
     };
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::ProcessMemoryManager;
     use std::sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     };
-    struct AudioHostPolicy {
-        manager: ProcessMemoryManager,
-        host: Mutex<Option<HostMemoryAuthority>>,
-    }
-    impl MemoryAuthorityProvider for AudioHostPolicy {
-        fn process_memory_manager(&self) -> ProcessMemoryManager {
-            self.manager.clone()
-        }
-        fn host_authority(
-            &self,
-            host_bytes: u64,
-            disk_bytes: u64,
-        ) -> anyhow::Result<HostMemoryAuthority> {
-            let mut owner = self.host.lock().unwrap();
-            let host =
-                owner.get_or_insert_with(|| HostMemoryAuthority::new(host_bytes, disk_bytes));
-            anyhow::ensure!(
-                host.host_limit() == host_bytes && host.disk_limit() == disk_bytes,
-                "audio test requires one canonical Host/Disk authority; preserve the caller's configured limits"
-            );
-            Ok(host.clone())
-        }
-        fn validate_limit(
-            &self,
-            _: &DeviceCompatibilityDomain,
-            _: ResourceLimit,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
-        fn authority(
-            &self,
-            domain: &DeviceCompatibilityDomain,
-            bytes: u64,
-        ) -> anyhow::Result<DeviceMemoryAuthority> {
-            Ok(DeviceMemoryAuthority::new(domain.clone(), bytes))
-        }
-    }
-    let policy = Arc::new(AudioHostPolicy {
-        manager: ProcessMemoryManager::new().unwrap(),
-        host: Mutex::new(None),
-    });
+    let policy = Arc::new(nxrt_engine::ResourceManager::new(
+        nxrt_engine::ResourceLimits::default().vram_limit,
+    ));
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let package = opus_waveform_package(&root);
-    let mut engine = Engine::from_dir_with_memory_authority_provider(
+    let mut engine = Engine::from_dir_with_resources(
         package.path(),
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
@@ -520,7 +480,7 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
         engine
             .governor()
             .process_memory_manager()
-            .is_same_instance(&policy.manager)
+            .is_same_instance(&policy.process_memory_manager())
     );
     let source = std::fs::read(root.join("audio/opus/celt-2.mp4")).unwrap();
     let reference = std::fs::read(root.join("audio/opus/celt-2.reference.f32"))
@@ -616,7 +576,7 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
     // This malformed point occurs only on a later fractional repeat cycle,
     // after private PCM exists. It must not publish or retain partial owners.
     engine.take_committed_workflow_publications();
-    let before_bad_repeat = policy.manager.process_used(Tier::Host);
+    let before_bad_repeat = policy.process_memory_manager().process_used(Tier::Host);
     let short = mp4_support::first_packet_media(&source, 2);
     let bad_repeat = mp4_support::affine_edits(&short, &[(1, 7, -65536)], 240000, 35);
     let bad_repeat = mp4_support::rewrite(&bad_repeat, b"elst", |p| p[3] = 1);
@@ -625,9 +585,12 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
         .err()
         .expect("later repeated-phase source underflow must fail atomically");
     assert!(format!("{failed_repeat:#}").contains("actual global-grid sample"));
-    assert_eq!(policy.manager.process_used(Tier::Host), before_bad_repeat);
+    assert_eq!(
+        policy.process_memory_manager().process_used(Tier::Host),
+        before_bad_repeat
+    );
     assert!(engine.take_committed_workflow_publications().is_empty());
-    let before_bad_composition = policy.manager.process_used(Tier::Host);
+    let before_bad_composition = policy.process_memory_manager().process_used(Tier::Host);
     let overlap = mp4_support::composition(
         &mp4_support::edit(&source, 0, 11640),
         1,
@@ -639,7 +602,7 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
         .expect("ambiguous composition must fail before workflow semantic publication");
     assert!(format!("{failed_composition:#}").contains("overlap"));
     assert_eq!(
-        policy.manager.process_used(Tier::Host),
+        policy.process_memory_manager().process_used(Tier::Host),
         before_bad_composition
     );
     assert!(engine.take_committed_workflow_publications().is_empty());
@@ -657,7 +620,7 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
         .unwrap();
     assert_eq!(warm.aggregate("audio.raw").unwrap().shape(), [1, 960]);
     drop(warm);
-    let manager = policy.manager.clone();
+    let manager = policy.process_memory_manager().clone();
     let before = manager.process_used(Tier::Host);
     // Use the actual retained-owner baseline: a stateless head can release
     // all buffers, while a configured pool may retain already-funded capacity.

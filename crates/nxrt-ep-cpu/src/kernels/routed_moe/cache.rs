@@ -474,10 +474,10 @@ mod tests {
         use nxrt_loader::WeightStore;
         use nxrt_memory_api::{DeviceKey, Tier};
         use nxrt_memory_governor::{
-            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger,
         };
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024,

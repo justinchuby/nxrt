@@ -10,13 +10,13 @@ use nxrt_ep_cpu::{
 use nxrt_ir::{Attribute, DataType, DeviceId, Node, NodeId};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 
 #[test]
 fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_untouched() {
-    let governor = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 452, 0));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let governor = MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 452, 0));
+    let manager = AllocationRegistry::new().unwrap();
     let pool =
         HostWorkspacePool::governed(&manager, std::sync::Arc::new(governor.clone())).unwrap();
     let resources = CpuMemoryResources::new(

@@ -44,7 +44,7 @@ use nxrt_ep_cuda::weight_paging::{
 };
 use nxrt_ir::DataType;
 use nxrt_memory_api::{DeviceAllocator, DeviceKey, MemoryError, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
 fn require_cuda() -> CudaExecutionProvider {
     match std::panic::catch_unwind(CudaExecutionProvider::new_default) {
@@ -1257,7 +1257,7 @@ fn native_prefill_provider(
         0,
         nxrt_ep_cuda::CudaProviderConfig {
             memory: Some(allocator.clone()),
-            governor: Some(Arc::new(LedgerGovernor::new(LeaseLedger::new(
+            governor: Some(Arc::new(MemoryLedger::new(LeaseLedger::new(
                 16 * 1024 * 1024,
                 0,
                 0,

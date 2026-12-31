@@ -41,16 +41,14 @@ app / broker    policy, limits and grants
                  component / EP → completion → release or retain
 ```
 
-**Existing building blocks.** The [engine loader](../../../crates/nxrt-engine/src/engine/load.rs)
-accepts a [MemoryAuthorityProvider](../../../crates/nxrt-engine/src/memory_authority.rs).
-[Serving](../../../crates/nxrt-serving/src/state.rs) implements this interface.
-A common process manager coordinates identities. Share the actual host,
-disk and compatible device authorities as well. Per-model copies of the
-same numeric limit would multiply the budget. The [scheduler](../../../crates/nxrt-scheduler/src/lib.rs)
-provides policy mechanisms. The [SDK call gate](../SDK_DESIGN.md#several-models-in-one-application)
-alone does not connect these facilities into one multi-model scheduler.
+The [engine loader](../../../crates/nxrt-engine/src/engine/load.rs)
+accepts a [ResourceManager](../../../crates/nxrt-engine/src/resources.rs).
+[Serving](../../../crates/nxrt-serving/src/state.rs) can create or borrow one.
+Cloning its handle shares the allocation registry, host and disk ledgers
+and compatible device authorities. The [scheduler](../../../crates/nxrt-scheduler/src/lib.rs)
+orders work. The [SDK call gate](../SDK_DESIGN.md#several-models-in-one-application)
+only limits concurrent calls.
 
-**Integration target.** Consolidate authority resolution in the Resource Manager.
 Separate three lifetimes.
 
 | Lifetime | Charge | Release |

@@ -3,7 +3,7 @@
 use crate::resources::{ResourceClass, ResourceDomain, ResourceGrant};
 use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, LeaseAccounting, MemoryAuthorityId, MemoryGovernor, MemoryLease,
+    HolderId, LeaseAccounting, MemoryAuthority, MemoryAuthorityId, MemoryLease,
 };
 use std::{
     ffi::c_void,
@@ -17,7 +17,7 @@ pub struct GovernedDeviceMemory(Arc<DeviceMemory>);
 
 struct DeviceMemory {
     ordinal: u32,
-    governor: Arc<dyn MemoryGovernor + Send + Sync>,
+    governor: Arc<dyn MemoryAuthority + Send + Sync>,
     // One pre-admitted physical reservation for this binding pool. Every
     // factory clone and outstanding foreign lease retains this same owner.
     workspace: Option<ResourceGrant>,
@@ -42,7 +42,7 @@ impl GovernedDeviceMemory {
     /// Bind an authority for the selected physical device before loading a plugin.
     pub fn new(
         ordinal: u32,
-        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn MemoryAuthority + Send + Sync>,
     ) -> Result<Self, MemoryError> {
         if governor.authority_id(Tier::Device).device() != DeviceKey::device(ordinal) {
             return Err(invalid(
@@ -84,7 +84,7 @@ impl GovernedDeviceMemory {
         );
         Ok(Self(Arc::new(DeviceMemory {
             ordinal,
-            governor: Arc::new(nxrt_memory_governor::LedgerGovernor::new(ledger)),
+            governor: Arc::new(nxrt_memory_governor::MemoryLedger::new(ledger)),
             workspace: Some(workspace),
         })))
     }
@@ -360,7 +360,7 @@ impl ForeignDeviceGovernor {
     }
 }
 
-impl MemoryGovernor for ForeignDeviceGovernor {
+impl MemoryAuthority for ForeignDeviceGovernor {
     fn authority_id(&self, _: Tier) -> MemoryAuthorityId {
         self.0.authority
     }
@@ -468,13 +468,13 @@ fn denied(bytes: u64) -> MemoryError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
     #[test]
     fn fixed_bindings_share_capacity_with_resizable_grants_and_retain_the_authority() {
         let ledger = LeaseLedger::new(12, 0, 0);
         let host =
-            GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone()))).unwrap();
+            GovernedDeviceMemory::new(0, Arc::new(MemoryLedger::new(ledger.clone()))).unwrap();
         // SAFETY: the local host owns the table until retain returns.
         let foreign = unsafe { ForeignDeviceGovernor::retain(&host.abi()) }.unwrap();
         let binding = foreign.reserve_binding(8).unwrap();
@@ -495,7 +495,7 @@ mod tests {
     #[test]
     fn producer_lease_retains_context_and_returns_split_claims() {
         let ledger = LeaseLedger::new(12, 0, 0);
-        let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
+        let governor = Arc::new(MemoryLedger::new(ledger.clone()));
         let weak = Arc::downgrade(&governor);
         let host = GovernedDeviceMemory::new(0, governor).unwrap();
         let foreign = unsafe { ForeignDeviceGovernor::retain(&host.abi()) }.unwrap();

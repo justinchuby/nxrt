@@ -1,70 +1,32 @@
-//! Adapting [`HostGovernor`] to the tiered lease contract.
-//!
-//! [`HostGovernor`] is the authoritative accounting for machine-wide host
-//! memory: a ledger refined against `specs/tla/PressureProtocol.tla`, with
-//! priority arbitration and a reclaim protocol. The lease contract in
-//! `nxrt-memory-governor` is what components hold their memory
-//! through. Until now they were unconnected, so lease holders charged a
-//! *separate* private ledger and the two disagreed about what the machine was
-//! using.
-//!
-//! # Why `reserve` never blocks
-//!
-//! [`HostGovernor::request_host_pages`] returns a ticket that may need to wait
-//! while other holders reclaim. [`MemoryGovernor::reserve`] must not wait: it is
-//! called from an ONNX Runtime allocator callback (`GovernedAllocator`), and
-//! ONNX Runtime may hold locks across `Alloc` that the reclaim path needs to
-//! make progress. Waiting there is a deadlock, not a slow path.
-//!
-//! So this adapter polls the ticket once and treats `Pending` as refusal. That
-//! is a deliberate narrowing, not an oversight: a caller who *can* afford to
-//! wait should use [`HostGovernor::request_host_pages`] directly and get the
-//! full protocol, including arbitration.
-//!
-//! # Why released bytes come back in whole allocations
-//!
-//! The lease contract releases *byte counts* — a lease can [`grow`] into a
-//! second charge and [`shrink`] by part of one. [`HostGovernor`] charges and
-//! releases *whole allocations*. The adapter bridges that with a credit: bytes
-//! released accumulate, and whole allocations are handed back as the credit
-//! covers them.
-//!
-//! The consequence worth stating: a partial `shrink` does not immediately
-//! return anything to the host governor, because there is no allocation small
-//! enough to give back yet. It is returned as soon as one is covered. The
-//! adapter can never release more than it was given, which is the property that
-//! matters.
-//!
-//! [`grow`]: nxrt_memory_governor::MemoryLease::grow
-//! [`shrink`]: nxrt_memory_governor::MemoryLease::shrink
-
+//! A per-owner account on the host pressure ledger. Whole allocations
+//! stay charged until logical returns cover their full size.
 use std::sync::{Arc, Mutex};
 
+use crate::{HolderId, LeaseAccounting, MemoryAuthority, MemoryLease};
 use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
-use nxrt_memory_governor::{HolderId, LeaseAccounting, MemoryGovernor, MemoryLease};
 use nxrt_protocol_trace::LocalDeviceId;
 
-use crate::pressure::{HostAllocation, HostGovernor, HostPageRequest, HostPriority, TicketPoll};
+use crate::pressure::{HostAllocation, HostLedger, HostPageRequest, HostPriority, TicketPoll};
 
-/// Charges the lease contract's reservations against a [`HostGovernor`].
+/// Charges the lease contract's reservations against a [`HostLedger`].
 ///
 /// Only [`Tier::Host`] is grantable: this governs host RAM and nothing else.
 /// Device and disk are refused rather than silently granted, because a caller
 /// who asked for device memory and got host memory would be told their device
 /// budget was charged when it was not.
-pub struct HostGovernorAccounting {
-    governor: Arc<HostGovernor>,
+pub struct HostAccount {
+    governor: Arc<HostLedger>,
     owner: LocalDeviceId,
     priority: HostPriority,
     outstanding: Mutex<Outstanding>,
 }
 
-// `LeaseAccounting` requires `Debug` so a lease can be inspected; `HostGovernor`
+// `LeaseAccounting` requires `Debug` so a lease can be inspected; `HostLedger`
 // does not implement it, and its interior state is behind a mutex that must not
-// be taken to format a struct. Report what this adapter itself knows.
-impl std::fmt::Debug for HostGovernorAccounting {
+// be taken to format a struct. Report what this account itself knows.
+impl std::fmt::Debug for HostAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HostGovernorAccounting")
+        f.debug_struct("HostAccount")
             .field("owner", &self.owner)
             .field("priority", &self.priority)
             .field("charged_bytes", &self.charged_bytes())
@@ -75,25 +37,29 @@ impl std::fmt::Debug for HostGovernorAccounting {
 
 #[derive(Debug, Default)]
 struct Outstanding {
-    /// Allocations charged to the host governor and not yet given back.
+    /// Allocations charged to the host ledger and not yet given back.
     allocations: Vec<HostAllocation>,
     /// Bytes released by lease holders that no outstanding allocation is small
     /// enough to cover yet.
     credit: u64,
 }
 
-impl HostGovernorAccounting {
+impl HostAccount {
     /// Charge `governor` on behalf of `owner` at `priority`.
-    pub fn new(governor: Arc<HostGovernor>, owner: LocalDeviceId, priority: HostPriority) -> Self {
-        Self {
+    pub fn new(
+        governor: Arc<HostLedger>,
+        owner: LocalDeviceId,
+        priority: HostPriority,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             governor,
             owner,
             priority,
             outstanding: Mutex::new(Outstanding::default()),
-        }
+        })
     }
 
-    /// Bytes currently charged to the host governor through this adapter.
+    /// Bytes currently charged to the host ledger through this account.
     pub fn charged_bytes(&self) -> u64 {
         let outstanding = self.lock();
         outstanding.allocations.iter().map(|a| a.bytes).sum()
@@ -127,7 +93,7 @@ impl HostGovernorAccounting {
     }
 }
 
-impl LeaseAccounting for HostGovernorAccounting {
+impl LeaseAccounting for HostAccount {
     fn try_claim(&self, tier: Tier, bytes: u64, role: MemoryRole) -> Result<(), MemoryError> {
         if tier != Tier::Host {
             return Err(Self::refuse(tier, bytes, 0, role));
@@ -137,7 +103,7 @@ impl LeaseAccounting for HostGovernorAccounting {
         }
 
         // Spend credit before asking for more: bytes a holder already gave back
-        // are ours to re-lend, and asking the host governor for them again
+        // are ours to re-lend, and asking the host ledger for them again
         // would double-charge the machine.
         {
             let mut outstanding = self.lock();
@@ -192,43 +158,16 @@ impl LeaseAccounting for HostGovernorAccounting {
         };
         for allocation in returnable {
             // Nothing to report to: this is a `Drop` path. Failing to give
-            // memory back is a leak inside the host governor's own books, which
+            // memory back is a leak inside the host ledger's own books, which
             // its snapshot will show.
             let _ = self.governor.release_host_pages(allocation);
         }
     }
 }
 
-/// A [`MemoryGovernor`] backed by the machine-wide [`HostGovernor`].
-///
-/// This is what replaces a private per-engine ledger: leases granted here are
-/// charged to the same books the pressure protocol arbitrates over, so the
-/// engine and the machine agree about host memory.
-#[derive(Debug)]
-pub struct HostLeaseGovernor {
-    accounting: Arc<HostGovernorAccounting>,
-    authority_id: nxrt_memory_governor::MemoryAuthorityId,
-}
-
-impl HostLeaseGovernor {
-    /// Grant leases against `governor` on behalf of `owner`.
-    pub fn new(governor: Arc<HostGovernor>, owner: LocalDeviceId, priority: HostPriority) -> Self {
-        let authority_id = governor.memory_authority_id();
-        Self {
-            accounting: Arc::new(HostGovernorAccounting::new(governor, owner, priority)),
-            authority_id,
-        }
-    }
-
-    /// The adapter's own view of what it has charged.
-    pub fn accounting(&self) -> &Arc<HostGovernorAccounting> {
-        &self.accounting
-    }
-}
-
-impl MemoryGovernor for HostLeaseGovernor {
-    fn authority_id(&self, _tier: Tier) -> nxrt_memory_governor::MemoryAuthorityId {
-        self.authority_id
+impl MemoryAuthority for Arc<HostAccount> {
+    fn authority_id(&self, _tier: Tier) -> crate::MemoryAuthorityId {
+        self.governor.memory_authority_id()
     }
 
     fn reserve(
@@ -238,25 +177,18 @@ impl MemoryGovernor for HostLeaseGovernor {
         role: MemoryRole,
         holder: HolderId,
     ) -> Result<MemoryLease, MemoryError> {
-        self.accounting.try_claim(tier, bytes, role)?;
-        Ok(MemoryLease::new(
-            tier,
-            bytes,
-            role,
-            holder,
-            Arc::clone(&self.accounting) as Arc<dyn LeaseAccounting>,
-        ))
+        self.try_claim(tier, bytes, role)?;
+        Ok(MemoryLease::new(tier, bytes, role, holder, self.clone()))
     }
 
     fn used(&self, tier: Tier) -> u64 {
         if tier != Tier::Host {
             return 0;
         }
-        // What the host governor has actually granted. Unlike the ledger's
+        // What the host ledger has actually granted. Unlike the ledger's
         // count this is a claim on a machine-wide resource, so it is read from
         // the governor rather than accumulated here.
-        self.accounting
-            .governor
+        self.governor
             .snapshot()
             .map(|snapshot| snapshot.claimed_bytes)
             .unwrap_or(0)
@@ -266,9 +198,8 @@ impl MemoryGovernor for HostLeaseGovernor {
         if tier != Tier::Host {
             return 0;
         }
-        let credit = self.accounting.pending_credit();
+        let credit = self.pending_credit();
         let machine = self
-            .accounting
             .governor
             .snapshot()
             .map(|snapshot| snapshot.free_bytes)
@@ -280,22 +211,21 @@ impl MemoryGovernor for HostLeaseGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pressure::HostGovernorConfig;
+    use crate::pressure::HostLedgerConfig;
 
     const HOLDER: HolderId = HolderId::new(7);
     const DEVICE: LocalDeviceId = LocalDeviceId::new(0);
 
-    fn governor(capacity: u64) -> HostLeaseGovernor {
-        let host =
-            Arc::new(HostGovernor::new(HostGovernorConfig::new(capacity)).expect("governor"));
-        HostLeaseGovernor::new(host, DEVICE, 1)
+    fn governor(capacity: u64) -> Arc<HostAccount> {
+        let host = Arc::new(HostLedger::new(HostLedgerConfig::new(capacity)).expect("governor"));
+        HostAccount::new(host, DEVICE, 1)
     }
 
     #[test]
-    fn adapters_over_one_host_governor_share_its_authority_identity() {
-        let host = Arc::new(HostGovernor::new(HostGovernorConfig::new(1000)).expect("governor"));
-        let first = HostLeaseGovernor::new(Arc::clone(&host), DEVICE, 1);
-        let second = HostLeaseGovernor::new(host, LocalDeviceId::new(1), 2);
+    fn accounts_over_one_host_governor_share_its_authority_identity() {
+        let host = Arc::new(HostLedger::new(HostLedgerConfig::new(1000)).expect("governor"));
+        let first = HostAccount::new(Arc::clone(&host), DEVICE, 1);
+        let second = HostAccount::new(host, LocalDeviceId::new(1), 2);
 
         assert_eq!(
             first.authority_id(Tier::Host),
@@ -303,16 +233,16 @@ mod tests {
         );
     }
 
-    /// The point of the adapter: a lease is charged to the *machine's* ledger,
+    /// The point of the account: a lease is charged to the *machine's* ledger,
     /// not to a private one alongside it.
     ///
-    /// Asserting through `HostGovernor::snapshot` rather than through the
-    /// adapter's own counters is what makes this meaningful -- the adapter
+    /// Asserting through `HostLedger::snapshot` rather than through the
+    /// account's own counters is what makes this meaningful -- the account
     /// agreeing with itself would prove nothing.
     #[test]
     fn a_lease_is_charged_to_the_host_governors_own_ledger() {
         let leases = governor(1000);
-        let host = Arc::clone(&leases.accounting().governor);
+        let host = Arc::clone(&leases.governor);
         let before = host.snapshot().expect("snapshot").claimed_bytes;
 
         let lease = leases
@@ -337,7 +267,7 @@ mod tests {
     #[test]
     fn an_oversized_request_is_refused_without_charging_anything() {
         let leases = governor(100);
-        let host = Arc::clone(&leases.accounting().governor);
+        let host = Arc::clone(&leases.governor);
 
         let refused = leases.reserve(Tier::Host, 4096, MemoryRole::Weights, HOLDER);
         assert!(refused.is_err(), "4096 bytes cannot fit in 100");
@@ -372,14 +302,14 @@ mod tests {
     #[test]
     fn a_grown_lease_returns_every_allocation_it_accumulated() {
         let leases = governor(1000);
-        let host = Arc::clone(&leases.accounting().governor);
+        let host = Arc::clone(&leases.governor);
 
         let mut lease = leases
             .reserve(Tier::Host, 100, MemoryRole::Activation, HOLDER)
             .expect("granted");
         lease.grow(300).expect("room to grow");
         assert_eq!(host.snapshot().expect("snapshot").claimed_bytes, 400);
-        assert_eq!(leases.accounting().charged_bytes(), 400);
+        assert_eq!(leases.charged_bytes(), 400);
 
         drop(lease);
         assert_eq!(
@@ -387,23 +317,19 @@ mod tests {
             0,
             "both charges must come back, not just the first"
         );
-        assert_eq!(
-            leases.accounting().pending_credit(),
-            0,
-            "no credit stranded"
-        );
+        assert_eq!(leases.pending_credit(), 0, "no credit stranded");
     }
 
     /// A partial shrink cannot return anything yet, and says so rather than
     /// over-releasing.
     ///
-    /// The host governor charges whole allocations, so there is nothing small
+    /// The host ledger charges whole allocations, so there is nothing small
     /// enough to give back. Releasing the whole allocation would hand the
     /// machine memory the holder is still using.
     #[test]
     fn a_partial_shrink_holds_credit_instead_of_over_releasing() {
         let leases = governor(1000);
-        let host = Arc::clone(&leases.accounting().governor);
+        let host = Arc::clone(&leases.governor);
 
         let mut lease = leases
             .reserve(Tier::Host, 100, MemoryRole::Activation, HOLDER)
@@ -415,7 +341,7 @@ mod tests {
             100,
             "the holder still occupies the allocation, so the machine keeps the charge"
         );
-        assert_eq!(leases.accounting().pending_credit(), 40);
+        assert_eq!(leases.pending_credit(), 40);
 
         drop(lease);
         assert_eq!(
@@ -423,7 +349,7 @@ mod tests {
             0,
             "the whole allocation comes back once the rest is released"
         );
-        assert_eq!(leases.accounting().pending_credit(), 0);
+        assert_eq!(leases.pending_credit(), 0);
     }
 
     /// Credit is re-lent before asking the machine again, or the same bytes
@@ -431,13 +357,13 @@ mod tests {
     #[test]
     fn credit_is_spent_before_charging_the_machine_again() {
         let leases = governor(100);
-        let host = Arc::clone(&leases.accounting().governor);
+        let host = Arc::clone(&leases.governor);
 
         let mut lease = leases
             .reserve(Tier::Host, 100, MemoryRole::Activation, HOLDER)
             .expect("granted");
         lease.shrink(60);
-        assert_eq!(leases.accounting().pending_credit(), 60);
+        assert_eq!(leases.pending_credit(), 60);
 
         // The machine is fully charged, so this can only succeed out of credit.
         lease.grow(60).expect("credit must be re-lent");
@@ -446,6 +372,6 @@ mod tests {
             100,
             "re-lending credit must not charge the machine a second time"
         );
-        assert_eq!(leases.accounting().pending_credit(), 0);
+        assert_eq!(leases.pending_credit(), 0);
     }
 }

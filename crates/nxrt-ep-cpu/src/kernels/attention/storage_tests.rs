@@ -493,7 +493,7 @@ fn storage_attention_governed_high_water_refreshes_and_preserves_distinct_live_l
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::{CapacityRange, DevicePtrMut, ExecutionProvider};
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     use std::sync::Arc;
 
     let case = |past: usize, shift: f32| {
@@ -542,7 +542,7 @@ fn storage_attention_governed_high_water_refreshes_and_preserves_distinct_live_l
     let bytes = high.capacity.minimum();
     assert!(bytes > 0);
     let books = Arc::new(RecordingGovernor::new_host(bytes * 2));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources =
         crate::CpuMemoryResources::new(books.weight_memory(HolderId::new(41)), Default::default())

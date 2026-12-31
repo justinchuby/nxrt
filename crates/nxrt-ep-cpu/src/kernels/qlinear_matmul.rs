@@ -2125,11 +2125,11 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::Tier;
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority,
         };
         use std::sync::Arc;
         let books = Arc::new(RecordingGovernor::new_host(1 << 20));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(
             books.weight_memory(HolderId::new(13)),
@@ -2250,14 +2250,14 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::Tier;
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority,
         };
         use std::sync::{
             Arc, Barrier,
             atomic::{AtomicUsize, Ordering},
         };
         let books = Arc::new(RecordingGovernor::new_host(3 * basic_workspace_bytes()));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(
             books.weight_memory(HolderId::new(13)),

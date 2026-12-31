@@ -1879,7 +1879,7 @@ impl PluginExecutionProvider {
     ) -> nxrt_ep_api::Result<Option<(Self, usize)>> {
         use nxrt_ep_api::abi::{GovernedDeviceMemory, StrictDevicePluginSpec};
         use nxrt_memory_api::DeviceKey;
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
         let library = self.library()?;
         let info = library.probe_device_memory(ordinal)?.ok_or_else(|| {
@@ -1892,7 +1892,7 @@ impl PluginExecutionProvider {
             return Ok(None);
         }
         let ledger = LeaseLedger::new_for_device(DeviceKey::device(ordinal), info.free_bytes, 0, 0);
-        let memory = GovernedDeviceMemory::new(ordinal, Arc::new(LedgerGovernor::new(ledger)))?;
+        let memory = GovernedDeviceMemory::new(ordinal, Arc::new(MemoryLedger::new(ledger)))?;
         let spec = self.spec();
         let registration = spec.registration().map(|name| name.to_str().map(str::to_owned))
             .transpose()
@@ -3952,7 +3952,7 @@ pub(crate) mod domain_tests {
         );
         let memory = nxrt_ep_api::abi::GovernedDeviceMemory::new(
             0,
-            Arc::new(nxrt_memory_governor::LedgerGovernor::new(ledger)),
+            Arc::new(nxrt_memory_governor::MemoryLedger::new(ledger)),
         )
         .unwrap();
         // SAFETY: this fixture is a trusted image. Checking admission does

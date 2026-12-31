@@ -4,7 +4,7 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DeviceId, static_shape};
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 use std::{
     ptr::NonNull,
     sync::{
@@ -220,8 +220,8 @@ fn fixture() -> Graph {
 #[test]
 fn prepared_envelope_reaches_control_flow_shape_cache_native_graph_and_verify_sibling() {
     for native_graph in [false, true] {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024 * 1024,
@@ -350,8 +350,8 @@ fn prepared_envelope_reaches_control_flow_shape_cache_native_graph_and_verify_si
 
 #[test]
 fn session_rejects_another_model_domain_even_when_the_physical_books_match() {
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1024 * 1024,
@@ -403,8 +403,8 @@ fn funded_mlx_compiled_quantized_projection_uses_current_runtime_weights() {
     let trace_path = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").expect("set ONNXRUNTIME_EP_MLX_TRACE to a fresh trace file to prove compiled execution and cache hits");
     use nxrt_ep_api::abi::native_arena::NativeArenaFactory;
     for bits in [4usize, 8] {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64 << 20,
@@ -614,8 +614,8 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
     };
     let trace_path = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE")
         .expect("supply a fresh trace file to prove compiled HIT and RETRACE");
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 << 20,
@@ -821,8 +821,8 @@ fn check_mlx_immutable_source_import(compiled: bool) {
     };
     let trace_path = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE")
         .expect("supply a fresh trace file to prove compiled HIT and RETRACE");
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 << 20,
@@ -1076,8 +1076,8 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
     };
     let trace_path = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE")
         .expect("supply a fresh trace file to prove compiled HIT and RETRACE");
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 << 20,
@@ -1257,9 +1257,9 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
         GraphKernelScope, TensorBodyOutputStorage, TensorBodyRequest,
         abi::native_arena::NativeArenaFactory,
     };
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let provider = || {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64 << 20,
@@ -1520,8 +1520,8 @@ fn mlx_fixed_mapped_initializer_import_retains_original_owner_across_retraces() 
         .expect("supply a fresh MLX trace file for fixed initializer import evidence");
     let path =
         std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("supply a resource-enabled MLX plugin");
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 << 20,

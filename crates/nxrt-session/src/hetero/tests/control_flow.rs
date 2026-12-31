@@ -1794,11 +1794,11 @@ fn linked_cpu_host_body_uses_the_callers_governed_resource_envelope() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        AllocationRegistry, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
     };
 
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,

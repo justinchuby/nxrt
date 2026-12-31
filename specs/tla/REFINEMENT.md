@@ -56,7 +56,7 @@ specified point changes the observed protocol and is non-conformant.
 
 | TLA+ action | Concrete linearization point |
 |---|---|
-| `PressureProtocol!Submit` | Request is inserted under the HostGovernor ledger lock with its unique request ID, generation, owner, and checked byte extent. |
+| `PressureProtocol!Submit` | Request is inserted under the HostLedger ledger lock with its unique request ID, generation, owner, and checked byte extent. |
 | `PressureProtocol!Grant` | The exact allocation charge and `Pending -> Granted` transition commit atomically, before wakeup. |
 | `PressureProtocol!Claim` | Poll atomically takes the granted allocation and disarms cancellation before returning it. |
 | `PressureProtocol!CancelPending` | Ledger removes or terminally marks the pending request. |

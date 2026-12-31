@@ -2,7 +2,7 @@
 use super::*;
 use nxrt_ep_cpu::{CpuBufferMemory, CpuCacheRetention, CpuExecutionProvider};
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::MemoryGovernor;
+use nxrt_memory_governor::MemoryAuthority;
 use nxrt_session::{HostTensorAllocator, InferenceSession, OwnedHostArray};
 use std::sync::{
     Mutex,
@@ -19,7 +19,7 @@ fn managed_engine_with_memory() -> anyhow::Result<(Engine, HostTensorAllocator, 
         host_ram_limit: ResourceLimit::Bytes(1024 * 1024),
         ..ResourceLimits::default()
     };
-    let governor = Arc::new(EngineResourceGovernor::new(
+    let governor = Arc::new(EngineResources::new(
         limits,
         false,
         ModelKvConfig::known(1, 1),
@@ -275,14 +275,13 @@ fn native_token_history_matching_managed_domain_funds_exactly_one_owner_and_alia
         .host_payload_funding()
         .expect("real managed fixture must report its allocation domain");
     assert!(funding.matches(memory.authority_id(Tier::Host), &manager));
-    let unrelated = nxrt_memory_governor::LedgerGovernor::new(
-        nxrt_memory_governor::LeaseLedger::new_for_device(
+    let unrelated =
+        nxrt_memory_governor::MemoryLedger::new(nxrt_memory_governor::LeaseLedger::new_for_device(
             nxrt_memory_api::DeviceKey::HOST,
             0,
             1024 * 1024,
             0,
-        ),
-    );
+        ));
     assert!(
         !funding.matches(unrelated.authority_id(Tier::Host), &manager),
         "matching manager alone must not establish this Engine's funding authority"
@@ -314,7 +313,7 @@ fn native_token_history_foreign_allocator_uses_own_shared_process_capacity() -> 
     let (mut engine, _context) = managed_engine()?;
     let memory = engine.governor.memory().clone();
     let manager = engine.governor.process_memory_manager();
-    let foreign = nxrt_memory_governor::ProcessMemoryManager::new()?;
+    let foreign = nxrt_memory_governor::AllocationRegistry::new()?;
     assert!(!manager.is_same_instance(&foreign));
     let resources = nxrt_ep_cpu::CpuMemoryResources::default().with_buffer_memory(
         CpuBufferMemory::governed(&foreign, Arc::new(memory.clone()))?,

@@ -2,7 +2,7 @@
 //! shorter logical views retain the whole backing until the final owner drops.
 use super::*;
 #[cfg(test)]
-use nxrt_memory_governor::MemoryGovernor;
+use nxrt_memory_governor::MemoryAuthority;
 
 impl Engine {
     pub(super) fn admit_native_token_history(

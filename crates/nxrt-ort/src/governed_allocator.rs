@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nxrt_memory_api::{AllocationReleaseOutcome, DeviceAllocator, HostAllocator, MemoryRole, Tier};
-use nxrt_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{HolderId, MemoryAuthority, MemoryLease};
 
 use crate::allocator::MemoryInfo;
 
@@ -130,7 +130,7 @@ impl Default for AllocationRoles {
 }
 
 struct GovernedAllocatorState {
-    governor: Arc<dyn MemoryGovernor + Send + Sync>,
+    governor: Arc<dyn MemoryAuthority + Send + Sync>,
     /// Where the bytes come from.
     ///
     /// Swappable, so the same governance works over the system allocator, a
@@ -272,7 +272,7 @@ impl GovernedAllocator {
     pub fn on_device(
         memory_info: MemoryInfo,
         memory: Arc<dyn DeviceAllocator>,
-        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn MemoryAuthority + Send + Sync>,
         roles: AllocationRoles,
         holder: HolderId,
     ) -> crate::error::Result<Box<Self>> {
@@ -321,7 +321,7 @@ impl GovernedAllocator {
 
     pub fn new(
         memory_info: MemoryInfo,
-        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn MemoryAuthority + Send + Sync>,
         tier: Tier,
         roles: AllocationRoles,
         holder: HolderId,
@@ -923,7 +923,7 @@ pub fn register_governed_allocator(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use std::sync::Mutex;
 
     /// A device allocator must not be described to ONNX Runtime as host memory,
@@ -977,8 +977,8 @@ mod tests {
             }
         }
 
-        let governor: Arc<dyn MemoryGovernor + Send + Sync> =
-            Arc::new(LedgerGovernor::new(LeaseLedger::new(1 << 20, 1 << 20, 0)));
+        let governor: Arc<dyn MemoryAuthority + Send + Sync> =
+            Arc::new(MemoryLedger::new(LeaseLedger::new(1 << 20, 1 << 20, 0)));
 
         // Device memory described as Cpu: refused.
         let Ok(cpu_info) = MemoryInfo::cpu_device() else {
@@ -1037,7 +1037,7 @@ mod tests {
         );
     }
 
-    fn allocator(budget: u64) -> (Box<GovernedAllocator>, LedgerGovernor) {
+    fn allocator(budget: u64) -> (Box<GovernedAllocator>, MemoryLedger) {
         allocator_with(
             budget,
             MemoryInfo::cpu_device().expect("cpu device memory info"),
@@ -1047,8 +1047,8 @@ mod tests {
     fn allocator_with(
         budget: u64,
         memory_info: MemoryInfo,
-    ) -> (Box<GovernedAllocator>, LedgerGovernor) {
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, budget, 0));
+    ) -> (Box<GovernedAllocator>, MemoryLedger) {
+        let governor = MemoryLedger::new(LeaseLedger::new(0, budget, 0));
         let allocator = GovernedAllocator::new(
             memory_info,
             Arc::new(governor.clone()),
@@ -1284,7 +1284,7 @@ mod tests {
     fn a_device_tier_is_refused_because_this_allocator_only_has_host_memory() {
         let result = GovernedAllocator::new(
             MemoryInfo::cpu_device().expect("cpu device memory info"),
-            Arc::new(LedgerGovernor::new(LeaseLedger::new(0, 4096, 0))),
+            Arc::new(MemoryLedger::new(LeaseLedger::new(0, 4096, 0))),
             Tier::Device,
             AllocationRoles::split(),
             HolderId::new(9),
@@ -1458,11 +1458,11 @@ mod tests {
     /// A governor that records which role each reservation was charged to.
     #[derive(Debug)]
     struct RecordingGovernor {
-        inner: LedgerGovernor,
+        inner: MemoryLedger,
         seen: Arc<Mutex<Vec<MemoryRole>>>,
     }
 
-    impl nxrt_memory_governor::MemoryGovernor for RecordingGovernor {
+    impl nxrt_memory_governor::MemoryAuthority for RecordingGovernor {
         fn authority_id(
             &self,
             tier: nxrt_memory_api::Tier,

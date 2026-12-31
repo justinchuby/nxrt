@@ -327,13 +327,13 @@ fn governed_publication_stage_reuses_one_owner_and_refunds_exact_bytes() {
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     use std::sync::Arc;
 
     let required = unsigned_direct_bytes() + 8;
     for budget in [required - 8, required] {
         let books = Arc::new(RecordingGovernor::new_host(budget));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(
             books.weight_memory(HolderId::new(13)),

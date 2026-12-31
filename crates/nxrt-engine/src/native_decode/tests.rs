@@ -1808,15 +1808,15 @@ fn native_decoder_auto_derives_hybrid_state_io() {
 pub(super) fn fixed_test_pair(
     capacity: usize,
 ) -> anyhow::Result<(NativeDecodeSession, NativeDecodeSession)> {
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
     let scope = crate::ProcessorAllocationScope::external_host(
-        Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             nxrt_memory_api::DeviceKey::HOST,
             0,
             1 << 20,
             0,
         ))),
-        &ProcessMemoryManager::new()?,
+        &AllocationRegistry::new()?,
     )?;
     let open = || -> anyhow::Result<_> {
         let mut decoder = fixed_test_decoder_with_scope(capacity, Some(scope.clone()))?;
@@ -6228,7 +6228,7 @@ fn tiered_cpu_prefix_reuses_capacity_and_writes_only_unpublished_rows() -> anyho
 fn tiered_cpu_prefix_keeps_a_shorter_cut_available_under_host_pressure() -> anyhow::Result<()> {
     use crate::engine::Holder;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let mut engine = cpu_prefix_engine()?;
     let memory = engine.governor().memory().clone();
     let native = engine.native_decode_session_mut().unwrap();
@@ -6919,8 +6919,8 @@ fn cpu_hybrid_exact_checkpoint_restores_conditioning_outputs_with_identity() -> 
 
 #[test]
 fn scoped_conditioned_prefix_validates_live_inputs_before_install() -> anyhow::Result<()> {
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
-    let memory = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
+    let memory = MemoryLedger::new(LeaseLedger::new(0, 1 << 20, 0));
     let domain = Some(crate::PrefixCacheScope::new([1; 32]));
     let other = Some(crate::PrefixCacheScope::new([2; 32]));
     let mut source = request_static_decoder();
@@ -7100,11 +7100,11 @@ fn request_static_binding_admits_before_copy_and_releases_real_host_owner_on_ref
     use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
     use nxrt_memory_governor::{
-        HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        AllocationRegistry, HolderId, LeaseLedger, MemoryAuthority, MemoryLedger,
     };
     let ledger = LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024 * 1024, 0);
-    let governor = Arc::new(LedgerGovernor::new(ledger));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let governor = Arc::new(MemoryLedger::new(ledger));
+    let manager = AllocationRegistry::new().unwrap();
     let memory = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
     let resources = CpuMemoryResources::default()
         .with_buffer_memory(memory.clone())
@@ -7740,16 +7740,16 @@ fn automatic_parameter_factor_backing_is_admitted_and_refunded_before_retry() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
     use nxrt_memory_governor::{
-        HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        AllocationRegistry, HolderId, LeaseLedger, MemoryAuthority, MemoryLedger,
     };
     use nxrt_metadata::AdapterSourceParameterStorage;
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1024 * 1024,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let memory = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
     let resources = CpuMemoryResources::default()
         .with_buffer_memory(memory.clone())
@@ -7912,7 +7912,7 @@ fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_chan
     use crate::pipeline::{
         AdapterActivation, AdapterSelection, NativeAdapterPlan, NativeAdapterRuntime,
     };
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryAuthority, MemoryLedger};
     use serde_json::json;
     let root = tempfile::tempdir()?;
     let header = serde_json::to_vec(&json!({
@@ -7940,7 +7940,7 @@ fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_chan
         "selection":{"kind":"request","max_adapters":2},"application_capability":"onnx-genai.adapters@1",
         "artifacts":{"saved":{"index":0,"identity":"saved","version":"1","rank":1,"alpha":1.0,"dtype":"float32","weights":[{"location":"adapter.safetensors","config_location":"adapter_config.json","loader_capability":"onnx-genai.adapters.hf-peft@1","scale_encoding":"alpha_over_rank","format":"hf_peft"}]}}
     }))?);
-    let authority = std::rc::Rc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let authority = std::rc::Rc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         nxrt_memory_api::DeviceKey::HOST,
         0,
         1024 * 1024,
@@ -8305,7 +8305,7 @@ fn automatic_two_parameter_decoder(
 fn automatic_parameter_index_resolves_two_real_sources_and_executes_both_deltas() {
     use nxrt_ir::parameter_overlay::ParameterSource;
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use nxrt_metadata::{AdapterSourceParameterIdentity, AdapterSourceParameterStorage};
     let mut native = automatic_two_parameter_decoder(
         "second.source.weight",
@@ -8314,7 +8314,7 @@ fn automatic_parameter_index_resolves_two_real_sources_and_executes_both_deltas(
         [2., 7., 13., 17.],
         None,
     );
-    let authority = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024, 0));
+    let authority = MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024, 0));
     let policy = AdapterSourceParameterIdentity::OriginalParameterNames {
         metadata_property: "export.original.parameter".into(),
     };
@@ -8414,7 +8414,7 @@ fn automatic_parameter_index_resolves_two_real_sources_and_executes_both_deltas(
 #[test]
 fn automatic_parameter_index_admits_exact_descriptors_refuses_before_allocation_and_retries() {
     use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
     use nxrt_metadata::AdapterSourceParameterIdentity;
     let native = automatic_two_parameter_decoder(
         "second.source.weight",
@@ -8423,7 +8423,7 @@ fn automatic_parameter_index_admits_exact_descriptors_refuses_before_allocation_
         [2., 7., 13., 17.],
         None,
     );
-    let authority = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024, 0));
+    let authority = MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024, 0));
     let policy = AdapterSourceParameterIdentity::ExactInitializerNames;
     let pressure = authority
         .reserve(Tier::Host, 1024, MemoryRole::Activation, HolderId::new(989))
@@ -8454,7 +8454,7 @@ fn automatic_parameter_index_admits_exact_descriptors_refuses_before_allocation_
 fn automatic_parameter_index_refuses_queried_ambiguous_provenance() {
     use nxrt_ir::parameter_overlay::ParameterSource;
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use nxrt_metadata::{AdapterSourceParameterIdentity, AdapterSourceParameterStorage};
     let native = automatic_two_parameter_decoder(
         "模块.投影.weight",
@@ -8463,7 +8463,7 @@ fn automatic_parameter_index_refuses_queried_ambiguous_provenance() {
         [2., 7., 13., 17.],
         None,
     );
-    let authority = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024, 0));
+    let authority = MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024, 0));
     let policy = AdapterSourceParameterIdentity::OriginalParameterNames {
         metadata_property: "export.original.parameter".into(),
     };
@@ -8487,7 +8487,7 @@ fn automatic_sparse_adapter_references_use_actual_factor_count_and_retry_exact_h
         AdapterActivation, AdapterSelection, NativeAdapterPlan, NativeAdapterRuntime,
     };
     use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
     use serde_json::json;
     let root = tempfile::tempdir()?;
     for (alias, module, a, b) in [
@@ -8510,7 +8510,7 @@ fn automatic_sparse_adapter_references_use_actual_factor_count_and_retry_exact_h
         "selection":{"kind":"request","max_adapters":2},"application_capability":"onnx-genai.adapters@1",
         "artifacts":artifacts
     }))?);
-    let authority = std::rc::Rc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let authority = std::rc::Rc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1024 * 1024,
@@ -8775,7 +8775,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
     std::fs::write(root.path().join("decoder.weights.bin"), bytes)?;
     let path = root.path().join("decoder.onnx");
     std::fs::write(&path, model.encode_to_vec())?;
-    let governor = crate::engine::EngineResourceGovernor::new(
+    let governor = crate::engine::EngineResources::new(
         crate::ResourceLimits {
             host_ram_limit: crate::ResourceLimit::Bytes(8 << 20),
             vram_limit: crate::ResourceLimit::Bytes(1024),

@@ -2,7 +2,7 @@
 //! cache hits transfer the same Box without a grant, release, or wrapper allocation.
 use crate::host_idle::{HostIdleOwners, IdlePressure, release_host_owner};
 use crate::{
-    HostPoolError, ManagedAllocation, MemoryAuthorityId, MemoryContextScope, ProcessMemoryManager,
+    AllocationRegistry, HostPoolError, ManagedAllocation, MemoryAuthorityId, MemoryContextScope,
     RegisteredMemoryAuthority, RegisteredMemoryHolder, ScopedMemoryBinding,
 };
 use nxrt_memory_api::{BindingIdentity, MemoryRole, Tier};
@@ -131,7 +131,7 @@ impl HostIdleOwners for PayloadIdle {
     }
 }
 struct PayloadCacheInner {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     binding: BindingIdentity,
     scope: MemoryContextScope,
     holder: RegisteredMemoryHolder,
@@ -159,7 +159,7 @@ impl HostPayloadCache {
     /// released backing into a lower, uncharged cache. Use uncached Host
     /// backing so this collection retains the sole funded idle owner.
     pub fn new(
-        manager: &ProcessMemoryManager,
+        manager: &AllocationRegistry,
         authority: &RegisteredMemoryAuthority,
         binding: &ScopedMemoryBinding,
         policy: HostPayloadCachePolicy,

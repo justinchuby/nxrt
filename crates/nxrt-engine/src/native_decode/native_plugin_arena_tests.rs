@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Engine, EngineConfig, EngineDecodeBackend, NativePluginHostArenaCapacities};
-use nxrt_memory_governor::ProcessMemoryManager;
+use nxrt_memory_governor::AllocationRegistry;
 use std::collections::BTreeSet;
 
 fn capacities(bytes: u64) -> NativePluginHostArenaCapacities {
@@ -128,7 +128,7 @@ fn package_with_external_layout(
 }
 
 // These are retained native arena grants, not a count of all transient loans or RSS.
-fn arena_grants(manager: &ProcessMemoryManager, minimum: u64) -> BTreeSet<u64> {
+fn arena_grants(manager: &AllocationRegistry, minimum: u64) -> BTreeSet<u64> {
     manager
         .snapshot()
         .unwrap()
@@ -139,8 +139,8 @@ fn arena_grants(manager: &ProcessMemoryManager, minimum: u64) -> BTreeSet<u64> {
         .collect()
 }
 
-fn governor(host_bytes: u64) -> anyhow::Result<crate::EngineResourceGovernor> {
-    crate::EngineResourceGovernor::new(
+fn governor(host_bytes: u64) -> anyhow::Result<crate::EngineResources> {
+    crate::EngineResources::new(
         crate::ResourceLimits {
             host_ram_limit: crate::ResourceLimit::Bytes(host_bytes),
             vram_limit: crate::ResourceLimit::Bytes(1 << 20),
@@ -155,7 +155,7 @@ fn governor(host_bytes: u64) -> anyhow::Result<crate::EngineResourceGovernor> {
 
 fn decoder(
     path: &Path,
-    governor: &crate::EngineResourceGovernor,
+    governor: &crate::EngineResources,
     host_arenas: NativePluginHostArenaCapacities,
 ) -> anyhow::Result<NativeDecodeSession> {
     decoder_on(path, governor, plugin(Some(host_arenas)))
@@ -163,7 +163,7 @@ fn decoder(
 
 fn decoder_on(
     path: &Path,
-    governor: &crate::EngineResourceGovernor,
+    governor: &crate::EngineResources,
     device: NativeDecodeDevice,
 ) -> anyhow::Result<NativeDecodeSession> {
     let io = tiny_decoder_io();

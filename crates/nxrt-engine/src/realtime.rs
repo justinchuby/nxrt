@@ -889,7 +889,7 @@ mod tests {
     fn native_realtime_unlimited_contextual_empty_tokens_use_funded_history_and_resource_retry()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         use std::num::NonZeroUsize;
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
@@ -1078,7 +1078,7 @@ mod tests {
     fn native_realtime_text_resources_refuse_frontier_without_replacing_old_grammar_and_larger_session_retries()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         use std::num::NonZeroUsize;
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
@@ -1282,7 +1282,7 @@ mod tests {
     fn native_duplex_unlimited_constraint_history_grows_past_default_and_pre_quantum_denial_retries()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
         let package = tempfile::tempdir()?;
@@ -1537,7 +1537,7 @@ mod tests {
     fn native_realtime_completion_consumes_prepared_owners_under_exhausted_host_quota()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
         let package = tempfile::tempdir()?;

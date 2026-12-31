@@ -61,7 +61,7 @@ pub struct Engine {
     /// Exactly one exists per runtime — a second would double-count every
     /// reservation — which is why the workflow interpreter beside it holds
     /// none and this is not an `Option`.
-    pub(crate) governor: Arc<EngineResourceGovernor>,
+    pub(crate) governor: Arc<EngineResources>,
     /// Conversations continued through the interpreter's session-scoped state.
     ///
     /// A package whose components the interpreter invokes has no decode core to
@@ -151,7 +151,7 @@ impl Engine {
     /// from the workflow so a caller sees one authoritative answer.
     pub(crate) fn from_workflow(
         workflow: crate::pipeline::WorkflowRuntime,
-        governor: impl Into<Arc<EngineResourceGovernor>>,
+        governor: impl Into<Arc<EngineResources>>,
         context_limit: Option<std::num::NonZeroUsize>,
     ) -> anyhow::Result<Box<Self>> {
         let decode_backend = workflow.decode_backend();

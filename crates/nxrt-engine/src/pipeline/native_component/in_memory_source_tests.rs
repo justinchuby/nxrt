@@ -229,7 +229,7 @@ fn host_placement_is_per_graph_and_reused_only_by_its_sibling() -> anyhow::Resul
             )
         })
         .collect();
-    let governor = crate::engine::EngineResourceGovernor::new(
+    let governor = crate::engine::EngineResources::new(
         crate::ResourceLimits {
             host_ram_limit: crate::ResourceLimit::Bytes(16 << 20),
             vram_limit: crate::ResourceLimit::Bytes(1024),

@@ -42,7 +42,7 @@ fn named_host_plugin_preserves_compiled_identity_across_siblings() -> anyhow::Re
         components: BTreeMap::from([("selected".into(), plugin.clone())]),
     };
     assert!(policy.validate_components(&["other"]).is_err());
-    let governor = crate::engine::EngineResourceGovernor::new(
+    let governor = crate::engine::EngineResources::new(
         crate::ResourceLimits {
             host_ram_limit: crate::ResourceLimit::Bytes(16 << 20),
             vram_limit: crate::ResourceLimit::Bytes(1024),
@@ -353,7 +353,7 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
         }
     "#,
     )?;
-    let governor = crate::EngineResourceGovernor::new(
+    let governor = crate::EngineResources::new(
         crate::ResourceLimits {
             host_ram_limit: crate::ResourceLimit::Bytes(64 << 20),
             vram_limit: crate::ResourceLimit::Bytes(1 << 20),

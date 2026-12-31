@@ -2,7 +2,7 @@
 use super::*;
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 
 #[test]
@@ -312,13 +312,13 @@ fn serial_region_workspace_uses_one_pressure_reclaimable_peak_per_provider() {
     // same CPU can fit exactly one peak. Separate provider instances on the
     // same logical device must still fund two independent lanes.
     for (independent, budget) in [(false, 95), (false, 96), (true, 192)] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             budget,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let provider = |index| {
             let resources = nxrt_ep_cpu::CpuMemoryResources::new(
@@ -486,13 +486,13 @@ fn region_arena_isolates_serial_scratch_storage_and_bound_outputs() {
     use crate::HostTensorRef;
     use nxrt_ep_api::resources::ResourceClass;
     const BUDGET: u64 = 1 << 22;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         BUDGET,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let memory = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(

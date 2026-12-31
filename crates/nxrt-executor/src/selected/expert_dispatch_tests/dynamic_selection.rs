@@ -44,7 +44,7 @@ fn check_dynamic_selection(use_mlx: bool, choice: Choice, direct: bool) {
     let _test_context = (!use_mlx).then(isolated_test_body_context);
     use nxrt_ep_api::resources::{ExecutionResources, ResourceClass};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
     use nxrt_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
 
     let fixture = fixture_banks(3, 48, 48, [None, None]);
@@ -65,8 +65,8 @@ fn check_dynamic_selection(use_mlx: bool, choice: Choice, direct: bool) {
         .find(|n| n.op_type == nxrt_ir::routed_moe::OP)
         .unwrap();
     let node_id = node.id();
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         256 << 20,

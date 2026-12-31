@@ -3,6 +3,7 @@
 Follow the repository [rules](../../RULES.md), especially the layer boundaries in rule 7.
 
 ## Owns
+- Host offline SDK selections on resident workers. Coordinate per-generation admission, cancellation and drain independently from HTTP and shared resource identity.
 - Bind serving cache and download limits to the shared nxrt-hub repository admission rules.
 
 - Admit self-contained managed workflows through the ordinary model registry and driver. Bind serving prompts, tool protocols and sampling contracts to the same selected assets that reach the owner.

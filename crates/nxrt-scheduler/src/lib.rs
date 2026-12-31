@@ -10,11 +10,9 @@ pub mod batch_admission;
 pub mod byte_budget;
 pub mod fleet;
 pub mod governor;
-pub mod host_lease;
 pub mod locality;
 pub mod policy;
 pub mod prefill;
-pub mod pressure;
 pub mod residency;
 
 pub use batch_admission::{
@@ -27,19 +25,13 @@ pub use byte_budget::{
 };
 pub use governor::{
     CapacityProvider, CapacityProviders, DerivedBudget, EvictionTier, FixedCapacity,
-    GovernorReconfigureOutcome, GovernorSnapshot, HostEnvironment, ModelKvConfig, ResolvedLimits,
-    ResourceError, ResourceGovernor, ResourceLimit, ResourceLimits, TierSnapshot, UnknownCapacity,
-    VramBreakdown, adaptive_host_ram_budget, adaptive_os_memory_reserve, derive_kv_budget,
+    HostEnvironment, ModelKvConfig, ResolvedLimits, ResourceChange, ResourceError, ResourceLimit,
+    ResourceLimits, ResourcePlan, ResourceSnapshot, TierSnapshot, UnknownCapacity, VramBreakdown,
+    adaptive_host_ram_budget, adaptive_os_memory_reserve, derive_kv_budget,
     resolve_host_ram_budget, resolve_host_ram_limit, resolve_limit,
 };
-pub use policy::FairSharePolicy;
-pub use pressure::{
-    HostAllocation, HostGovernor, HostGovernorConfig, HostLedgerSnapshot, HostPageRequest,
-    HostPriority, NullPressureTraceSink, PressureState, PressureTicket, PressureTraceSink,
-    TicketPoll, TimeoutOutcome,
-};
-
 use nxrt_kv::SequenceId;
+pub use policy::FairSharePolicy;
 
 /// Request priority level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

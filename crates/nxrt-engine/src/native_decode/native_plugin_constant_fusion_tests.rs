@@ -74,9 +74,7 @@ fn op(
     graph.insert_node(node);
     output
 }
-fn native_session(
-    graph: Graph,
-) -> anyhow::Result<(InferenceSession, crate::EngineResourceGovernor)> {
+fn native_session(graph: Graph) -> anyhow::Result<(InferenceSession, crate::EngineResources)> {
     let library = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
         .map(PathBuf::from)
         .context("set NXRT_MLX_PLUGIN_PATH to the production resource-enabled MLX image")?;
@@ -85,7 +83,7 @@ fn native_session(
         "native MLX image '{}' is missing",
         library.display()
     );
-    let governor = crate::EngineResourceGovernor::new(
+    let governor = crate::EngineResources::new(
         crate::ResourceLimits {
             host_ram_limit: crate::ResourceLimit::Bytes(96 << 20),
             vram_limit: crate::ResourceLimit::Bytes(1 << 20),

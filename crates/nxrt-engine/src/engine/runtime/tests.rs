@@ -2401,7 +2401,7 @@ fn native_cancelled_prompt_replacement_restores_exact_kv_contents() -> anyhow::R
         .context("warm KV")?;
     assert_eq!(baseline.0, [0.0]);
     let memory = engine.governor.memory().clone();
-    let used = || nxrt_memory_governor::MemoryGovernor::used(&memory, nxrt_memory_api::Tier::Host);
+    let used = || nxrt_memory_governor::MemoryAuthority::used(&memory, nxrt_memory_api::Tier::Host);
     let before = used();
     let mut append = engine.native_sessions[&session].tokens.to_vec();
     append.push(0);
@@ -4100,8 +4100,8 @@ fn prompt_only_prefill_resident_hit_requires_no_snapshot_budget() -> anyhow::Res
     engine.prefill(prefill_request(&prompt))?;
     let memory = engine.governor.memory();
     let available =
-        nxrt_memory_governor::MemoryGovernor::available(memory, nxrt_memory_api::Tier::Host);
-    let _pressure = nxrt_memory_governor::MemoryGovernor::reserve(
+        nxrt_memory_governor::MemoryAuthority::available(memory, nxrt_memory_api::Tier::Host);
+    let _pressure = nxrt_memory_governor::MemoryAuthority::reserve(
         memory,
         nxrt_memory_api::Tier::Host,
         available,
@@ -4514,7 +4514,7 @@ fn interpreted_engine_inner(
         bytes_per_token: Some(10),
         ..nxrt_scheduler::SchedulerConfig::default()
     };
-    let governor = EngineResourceGovernor::new(
+    let governor = EngineResources::new(
         ResourceLimits::default(),
         false,
         ModelKvConfig::known(10, 1),
@@ -5127,7 +5127,7 @@ fn native_backend_batching_capability_reports_single_sequence() -> anyhow::Resul
         .canonicalize()?;
     let tokenizer = Tokenizer::from_file(&tokenizer_path)
         .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?;
-    let governor = EngineResourceGovernor::new(
+    let governor = EngineResources::new(
         ResourceLimits::default(),
         false,
         ModelKvConfig::known(10, 1),

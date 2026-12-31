@@ -43,7 +43,7 @@ fn observed(
 fn packed_saved_factors_admit_host_backing_before_forward_and_retry_same_engine()
 -> anyhow::Result<()> {
     use nxrt_memory_api::{MemoryRole, Tier};
-    use nxrt_memory_governor::{HolderId, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, MemoryAuthority};
     for bits in [2, 4, 8] {
         let root = tempfile::tempdir()?;
         let tokens = fixture::build(root.path(), &source(), bits)?;
@@ -51,17 +51,12 @@ fn packed_saved_factors_admit_host_backing_before_forward_and_retry_same_engine(
             tokens.positive, tokens.negative,
             "saved adapters have independent distinct token oracles"
         );
-        let policy = std::sync::Arc::new(SharedHostPolicy {
-            host: crate::HostMemoryAuthority::new(64 * 1024 * 1024, 0),
-            manager: nxrt_memory_governor::ProcessMemoryManager::new()?,
-        });
+        let policy = crate::ResourceManager::host_memory(64 * 1024 * 1024)?;
+        let host = policy.host_authority(64 * 1024 * 1024, 0)?;
         let mut configuration = config();
         configuration.limits.host_ram_limit = crate::ResourceLimit::Bytes(64 * 1024 * 1024);
-        let mut engine = Engine::from_dir_with_memory_authority_provider(
-            root.path(),
-            configuration,
-            policy.clone(),
-        )?;
+        let mut engine =
+            Engine::from_dir_with_resources(root.path(), configuration, policy.clone())?;
         let metrics = std::sync::Arc::new(crate::execution_metrics::ExecutionMetrics::default());
         observed(&mut engine, &metrics, request(None))?;
         let authority = engine
@@ -75,7 +70,7 @@ fn packed_saved_factors_admit_host_backing_before_forward_and_retry_same_engine(
             .clone();
         assert_eq!(
             authority.authority_id(Tier::Host),
-            policy.host.host_authority_id(),
+            host.host_authority_id(),
             "factor authority must be the exact shared book being pressured"
         );
         assert_eq!(
@@ -88,7 +83,7 @@ fn packed_saved_factors_admit_host_backing_before_forward_and_retry_same_engine(
         let before_reclaim = authority.used(Tier::Host);
         match authority.reserve(
             Tier::Host,
-            policy.host.host_limit(),
+            host.host_limit(),
             MemoryRole::Activation,
             HolderId::new(990),
         ) {
@@ -146,31 +141,4 @@ fn packed_saved_factors_admit_host_backing_before_forward_and_retry_same_engine(
         );
     }
     Ok(())
-}
-
-struct SharedHostPolicy {
-    host: crate::HostMemoryAuthority,
-    manager: nxrt_memory_governor::ProcessMemoryManager,
-}
-impl crate::MemoryAuthorityProvider for SharedHostPolicy {
-    fn host_authority(&self, _: u64, _: u64) -> anyhow::Result<crate::HostMemoryAuthority> {
-        Ok(self.host.clone())
-    }
-    fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
-        self.manager.clone()
-    }
-    fn validate_limit(
-        &self,
-        _: &crate::DeviceCompatibilityDomain,
-        _: crate::ResourceLimit,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    fn authority(
-        &self,
-        domain: &crate::DeviceCompatibilityDomain,
-        bytes: u64,
-    ) -> anyhow::Result<crate::DeviceMemoryAuthority> {
-        Ok(crate::DeviceMemoryAuthority::new(domain.clone(), bytes))
-    }
 }

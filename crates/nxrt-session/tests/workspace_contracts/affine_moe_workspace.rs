@@ -1,7 +1,7 @@
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, RUNTIME_DOMAIN, static_shape};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 use nxrt_session::{InferenceSession, Tensor};
 use std::sync::Arc;
@@ -67,13 +67,13 @@ fn governed_moe_uses_one_exact_execution_lane_and_reuses_dynamic_peak() {
     let peak = ((20 * size_of::<f32>()).next_multiple_of(align_of::<usize>())
         + 3 * size_of::<usize>()) as u64;
     for budget in [peak - 1, peak] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             budget,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),

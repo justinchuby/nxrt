@@ -863,7 +863,7 @@ impl ResidentCandidate {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn fixture_decoder(
-    governor: &crate::EngineResourceGovernor,
+    governor: &crate::EngineResources,
     growing: bool,
 ) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
     fixture_decoder_with_registration(
@@ -879,7 +879,7 @@ pub(crate) fn fixture_decoder(
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn retained_close_fixture_decoder(
-    governor: &crate::EngineResourceGovernor,
+    governor: &crate::EngineResources,
 ) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
     let (directory, mut decoder) =
         fixture_decoder_with_registration(governor, true, "decoder-retained-close")?;
@@ -909,7 +909,7 @@ pub(crate) fn retained_close_fixture_decoder(
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn fixture_decoder_with_registration(
-    governor: &crate::EngineResourceGovernor,
+    governor: &crate::EngineResources,
     growing: bool,
     registration: &str,
 ) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
@@ -941,7 +941,7 @@ pub(crate) fn fixture_decoder_with_registration(
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn load_resident_fixture(
-    governor: &crate::EngineResourceGovernor,
+    governor: &crate::EngineResources,
     directory: &std::path::Path,
     growing: bool,
     trusted: crate::StrictDevicePluginSpec,
@@ -1250,7 +1250,7 @@ mod tests {
                 PluginDeviceGeometry::Symbolic,
             )?
         };
-        let governor = crate::EngineResourceGovernor::new(
+        let governor = crate::EngineResources::new(
             Default::default(),
             false,
             nxrt_scheduler::ModelKvConfig::known(1, 1),

@@ -741,7 +741,7 @@ fn funded_handoff_engine(
     storage: nxrt_engine::managed::ManagedKvStorage,
     rows: usize,
     owner: Option<KvOwner>,
-    authority: Option<Arc<dyn nxrt_engine::MemoryAuthorityProvider>>,
+    authority: Option<Arc<nxrt_engine::ResourceManager>>,
 ) -> anyhow::Result<Engine> {
     use nxrt_engine::{NativeStateFilePolicy, managed::PreparedWorkflowPackage};
     let config = EngineConfig {
@@ -2657,7 +2657,7 @@ fn generation_pool_pressure_reclaims_private_pages_and_retries_the_same_turn() -
     let package =
         PreparedWorkflowPackage::discover(root.path(), None, &EngineConfig::default())?.unwrap();
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
     // Isolate the KV grant from ordinary Host allocations. No spill or
     // growth beyond seven pages is possible with this external authority.
     let ledger = LeaseLedger::new(0, 7 * 2 * 4 * 4, 0);
@@ -2666,7 +2666,7 @@ fn generation_pool_pressure_reclaims_private_pages_and_retries_the_same_turn() -
         nxrt_kv::KvQuantConfig::homogeneous(nxrt_kv::KvDType::F32, 1),
         vec![nxrt_kv::LayerTensorConfig::new(1, 2)],
         7,
-        &LedgerGovernor::new(ledger.clone()),
+        &MemoryLedger::new(ledger.clone()),
         Tier::Host,
         HolderId::new(1),
     )?)?;

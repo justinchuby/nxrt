@@ -529,7 +529,7 @@ impl Engine {
         reserve_output: bool,
         callbacks: crate::ServingCallbacks<'_>,
     ) -> anyhow::Result<GenerateResult> {
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
 
         self.workflow.require_execution_admitted()?;
         let prepared = self
@@ -2343,12 +2343,12 @@ impl Engine {
     }
 
     /// Access the engine-owned Resource Governor handle.
-    pub fn governor(&self) -> &EngineResourceGovernor {
+    pub fn governor(&self) -> &EngineResources {
         &self.governor
     }
 
     /// Convenience snapshot of configured and live resource state.
-    pub fn resource_snapshot(&self) -> GovernorSnapshot {
+    pub fn resource_snapshot(&self) -> ResourceSnapshot {
         self.governor().snapshot()
     }
 
@@ -2370,7 +2370,7 @@ impl Engine {
     pub fn set_vram_limit(
         &self,
         limit: ResourceLimit,
-    ) -> Result<GovernorReconfigureOutcome, EngineGovernorError> {
+    ) -> Result<ResourceChange, EngineResourceError> {
         self.governor().set_vram_limit(limit)
     }
 

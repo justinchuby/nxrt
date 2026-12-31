@@ -2525,16 +2525,16 @@ mod tests {
     fn execution_workspace_keeps_one_managed_peak_and_yields_idle_backing_to_kv() {
         use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-            ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority,
+            MemoryLedger,
         };
-        let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -2583,16 +2583,16 @@ mod tests {
     fn optional_host_workspace_upgrade_preserves_mandatory_owner_and_weights() {
         use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-            ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority,
+            MemoryLedger,
         };
-        let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             80,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -2694,16 +2694,16 @@ mod tests {
     fn cold_host_workspace_replacement_retires_active_peak_before_exact_admission() {
         use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-            ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority,
+            MemoryLedger,
         };
-        let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -2818,9 +2818,9 @@ mod tests {
     fn governed_workspace_requires_the_same_host_authority_as_weights() {
         use nxrt_memory_api::DeviceKey;
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger,
         };
-        let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
@@ -2842,14 +2842,13 @@ mod tests {
             .to_string()
             .contains("no Host workspace resource domain")
         );
-        let other = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let other = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
             0,
         )));
-        let pool =
-            HostWorkspacePool::governed(&ProcessMemoryManager::new().unwrap(), other).unwrap();
+        let pool = HostWorkspacePool::governed(&AllocationRegistry::new().unwrap(), other).unwrap();
         assert!(
             resources
                 .with_workspace_pool(pool)

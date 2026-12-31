@@ -3555,7 +3555,7 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         static_shape,
     };
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
@@ -3705,8 +3705,8 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         .clone()
         .with_inputs(vec![Some(bank), Some(computed)]);
     derived.replace_node(gather, changed);
-    let manager = ProcessMemoryManager::new()?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new()?;
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,
@@ -15698,7 +15698,7 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
     use crate::drift::row_host::test_storage::GovernedHost;
     use nxrt_ep_api::{DeviceBuffer, ExecutionProvider};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     use std::sync::Arc;
 
     let path = std::env::var_os(crate::BACKEND_PATH)
@@ -15718,8 +15718,8 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
     leaf.deallocate(raw)?;
     assert_eq!(readback, [1; 7]);
 
-    let manager = ProcessMemoryManager::new()?;
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new()?;
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1024,

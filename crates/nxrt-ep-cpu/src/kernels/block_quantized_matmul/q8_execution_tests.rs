@@ -178,7 +178,7 @@ fn q8_rejects_missing_short_or_misaligned_workspace_before_payload_and_can_retry
 fn q8_k_constant_q4_k_uses_persistent_rows8_repack_with_identical_results() {
     use nxrt_ir::dequantize_packed::Format;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
     let (k, n, rows) = (300usize, 13usize, 3usize);
     let format = BlockFormat::Onnx(Format::Q4K);
     let mut w = packed_for_format(format, 1, n, k);
@@ -265,13 +265,13 @@ fn q8_k_constant_q4_k_uses_persistent_rows8_repack_with_identical_results() {
 
     // A governed budget one byte short declines the repack before building
     // it; execution falls back to original-layout dots with identical bits.
-    let short = LedgerGovernor::new(LeaseLedger::new(0, rows8_bytes as u64 - 1, 0));
+    let short = MemoryLedger::new(LeaseLedger::new(0, rows8_bytes as u64 - 1, 0));
     let memory = crate::DerivedWeightMemory::governed(&short, HolderId::new(13)).unwrap();
     assert_eq!(run(true, memory, false), streamed);
     assert_eq!(short.used(Tier::Host), 0);
 
     // An exact budget grants it; the lease is returned when the node drops.
-    let exact = LedgerGovernor::new(LeaseLedger::new(0, rows8_bytes as u64, 0));
+    let exact = MemoryLedger::new(LeaseLedger::new(0, rows8_bytes as u64, 0));
     let memory = crate::DerivedWeightMemory::governed(&exact, HolderId::new(13)).unwrap();
     assert_eq!(run(true, memory, true), streamed);
     assert_eq!(exact.used(Tier::Host), 0);

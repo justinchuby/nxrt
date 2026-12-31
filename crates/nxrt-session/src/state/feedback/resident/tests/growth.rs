@@ -1,7 +1,7 @@
 use super::*;
 use crate::state::PrefixResize;
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::MemoryGovernor;
+use nxrt_memory_governor::MemoryAuthority;
 
 mod feeds;
 mod moves;

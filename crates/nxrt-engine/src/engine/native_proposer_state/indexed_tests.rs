@@ -325,7 +325,7 @@ fn native_mtp_indexed_invalid_capacity_and_missing_cursor_refuse_cold_then_same_
 // serialized participant/RNG state instead of calling that legacy test probe.
 fn indexed_import_failures(root: &Path) -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     fn model(engine: &Engine) -> anyhow::Result<&MtpModel> {
         engine
             .native_proposer

@@ -377,7 +377,7 @@ fn fallback_graph_claim_preserves_original_boundary_and_executor_scope() {
         }
     }
     let resolver = Resolver;
-    let manager = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
+    let manager = nxrt_memory_governor::AllocationRegistry::new().unwrap();
     let resources = Arc::new(
         nxrt_ep_api::resources::ExecutionResources::new(
             nxrt_ep_api::resources::ResourceDomain::new(&manager),

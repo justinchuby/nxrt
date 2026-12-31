@@ -9,7 +9,7 @@ use nxrt_ep_api::{
 use nxrt_ir::{
     DataType, DeviceType, Dim, Node, Shape, TensorData, TensorLayout, WeightRef, static_shape,
 };
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
 #[test]
 fn cover_cost_comparison_keeps_priority_for_ties_and_lower_bounds() {
@@ -831,7 +831,7 @@ fn budget_constrained_spilling_emits_explicit_fallback_rationale() {
     // Two FP16 [512, 512] weights = 512 KiB each + 256 KiB peak activation at M=128:
     // 1 MatMul requires 768 KiB (fits in 900 KiB); 2 MatMuls require 1280 KiB -> 1 spills!
     let (g, n1, n2) = make_two_matmul_graph(128, 512, 512);
-    let gov = LedgerGovernor::new(LeaseLedger::new(900 * 1024, 16 * 1024 * 1024, 0));
+    let gov = MemoryLedger::new(LeaseLedger::new(900 * 1024, 16 * 1024 * 1024, 0));
 
     let plan = PlacementPlanner::new(candidates)
         .with_cost_model(model)

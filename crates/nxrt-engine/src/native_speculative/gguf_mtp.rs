@@ -22,7 +22,7 @@ use nxrt_session::Tensor;
 use onnx_gguf_importer as gguf;
 
 use crate::TokenId;
-use crate::engine::{EngineResourceGovernor, GgufImportPolicy};
+use crate::engine::{EngineResources, GgufImportPolicy};
 use crate::native_decode::{NativeDecodeLoadOptions, NativeDecodeSession, RecurrentStateSnapshot};
 use crate::native_model_source::NativeModelSource;
 
@@ -52,7 +52,7 @@ impl GgufMtpRunner {
         context_limit: Option<NonZeroUsize>,
         policy: &GgufImportPolicy,
         onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
-        governor: &Arc<EngineResourceGovernor>,
+        governor: &Arc<EngineResources>,
     ) -> anyhow::Result<Self> {
         let selection =
             nxrt_model_io::gguf_source::GgufSourceSelection::Discover(path.to_path_buf());

@@ -1,7 +1,7 @@
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 use nxrt_session::{InferenceSession, Tensor};
 use std::sync::Arc;
@@ -58,13 +58,13 @@ fn reference(values: &[f32], shape: [usize; 3], legacy: bool, axis: usize) -> Ve
 fn both_opsets_share_one_peak_refuse_unfunded_staging_and_readmit_after_trim() {
     for opset in [11, 13] {
         for budget in [95u64, 96] {
-            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 budget,
                 0,
             )));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
             let resources = nxrt_ep_cpu::CpuMemoryResources::new(
                 nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))

@@ -4,7 +4,7 @@ use nxrt_ep_api::resources::{ExecutionResources, KernelExecutionContext, Resourc
 use nxrt_ep_api::{DevicePtr, ExternalMmapRegion, TensorBacking};
 use nxrt_ir::DeviceId;
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 
 use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 
@@ -150,8 +150,8 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
     // Both files are complete before admission and remain immutable thereafter.
     std::fs::write(&source_path, file_for(0)).unwrap();
     std::fs::write(&other_path, file_for(2)).unwrap();
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         256 << 20,

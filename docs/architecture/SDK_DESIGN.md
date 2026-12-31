@@ -175,7 +175,7 @@ inspected package (identity + descriptors)
 
 ## Several models in one application
 
-**Target.** A simple application uses direct execution or sets a host
+**Rust.** A simple application uses direct execution or sets a host
 memory limit. Advanced callers can bind the same `ResourceManager` to
 multiple hosts and direct loads before preparation. Cloning the handle
 shares capacity accounting. Payload access and state sharing require
@@ -218,21 +218,18 @@ client releases its interest. Unloading an entry drains its runs. Closing
 a host leaves an externally owned budget available to other users.
 Both paths inspect the same local package and expose the same supported
 tasks, stream events and commit semantics. Downloading from Hugging Face
-is optional. The managed API below is a proposal for bindings.
+is optional. See the [Rust guide](../RUST_SERVING.md#host-local-packages)
+for the runnable assistant. The managed host currently lives in Rust.
+Mobile callers can share the concurrency limiter.
 
-**Target API sketch.** Let the host inject the same manager before
-preparation charges any weights. Carry the binding through preparation,
-driver creation and internal component calls. Keep task methods simple.
-
-```text
-resources = ResourceManager.builder().hostMemory(ram).build()
-host  = Runtime.builder().resources(resources).build()
-asr   = host.load(speechPackage)
-lm    = host.load(languagePackage)
-tts   = host.load(voicePackage)
-text  = asr.transcribe(clip)
-reply = lm.generate(text)
-audio = tts.synthesize(reply)
+```rust
+let resources = ResourceManager::host_memory(ram)?;
+let host = Runtime::builder().resources(resources.clone()).build().await?;
+let asr = host.inspect_package(speech_path, &registry)?
+    .resolve(None, (acoustic::ID, 1))?.finite().await?;
+let text = asr.transcribe(clip, 8000).await?;
+asr.unload().await?;
+host.shutdown().await?;
 ```
 
 Independent packages retain separate workflows and histories. The caller

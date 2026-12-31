@@ -10,17 +10,17 @@ use nxrt_memory_api::{
     MemoryError, MemoryRole, QuarantineReason, ReleaseAccounting, ResidualOwnership, Tier,
 };
 use nxrt_memory_governor::{
-    AllocationChargeMode, AllocationPublication, AllocationRequest, AllocationStepError,
-    AllocationTransactionError, CapacityRange, HolderId, LeaseLedger, LedgerGovernor,
-    MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager, RegisteredMemoryAuthority,
+    AllocationChargeMode, AllocationPublication, AllocationRegistry, AllocationRequest,
+    AllocationStepError, AllocationTransactionError, CapacityRange, HolderId, LeaseLedger,
+    MemoryAuthority, MemoryLedger, ProcessMemoryLimits, RegisteredMemoryAuthority,
     RegisteredMemoryContext, RegisteredMemoryHolder, RegisteredMemoryMechanism,
 };
 
 #[test]
 fn exact_manager_identity_distinguishes_independent_instances() {
-    let first = ProcessMemoryManager::new().expect("first manager");
+    let first = AllocationRegistry::new().expect("first manager");
     let clone = first.clone();
-    let second = ProcessMemoryManager::new().expect("second manager");
+    let second = AllocationRegistry::new().expect("second manager");
 
     assert!(first.is_same_instance(&clone));
     assert!(!first.is_same_instance(&second));
@@ -180,22 +180,22 @@ impl DeviceAllocator for TestAllocator {
 }
 
 struct Fixture {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     context: RegisteredMemoryContext,
     authority: RegisteredMemoryAuthority,
     mechanism: RegisteredMemoryMechanism,
     holder: RegisteredMemoryHolder,
-    governor: Arc<LedgerGovernor>,
+    governor: Arc<MemoryLedger>,
     allocator: Arc<TestAllocator>,
 }
 
 impl Fixture {
     fn new(device: DeviceKey, authority_limit: u64, process_limits: ProcessMemoryLimits) -> Self {
-        let manager = ProcessMemoryManager::with_limits(process_limits).expect("manager");
+        let manager = AllocationRegistry::with_limits(process_limits).expect("manager");
         let context = manager
             .register_provider_context(device, "test context", Arc::new(Pin))
             .expect("context");
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             device,
             authority_limit,
             authority_limit,
@@ -206,7 +206,7 @@ impl Fixture {
                 device,
                 "test authority",
                 Arc::new(Pin),
-                Arc::clone(&governor) as Arc<dyn MemoryGovernor + Send + Sync>,
+                Arc::clone(&governor) as Arc<dyn MemoryAuthority + Send + Sync>,
             )
             .expect("authority");
         let allocator = TestAllocator::new(device);
@@ -267,7 +267,7 @@ fn multiple_sessions_share_a_canonical_authority_without_sharing_bindings() {
             DeviceKey::HOST,
             "same books",
             Arc::new(Pin),
-            Arc::clone(&fixture.governor) as Arc<dyn MemoryGovernor + Send + Sync>,
+            Arc::clone(&fixture.governor) as Arc<dyn MemoryAuthority + Send + Sync>,
         )
         .expect("canonical authority");
     assert_eq!(duplicate.identity(), fixture.authority.identity());
@@ -326,14 +326,14 @@ fn multiple_sessions_share_a_canonical_authority_without_sharing_bindings() {
 
 #[test]
 fn different_devices_and_authorities_are_not_conflated() {
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let mut fixtures = Vec::new();
     for index in 0..2 {
         let device = DeviceKey::device(index);
         let context = manager
             .register_provider_context(device, format!("cuda:{index}"), Arc::new(Pin))
             .unwrap();
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             device, 1024, 0, 0,
         )));
         let authority = manager
@@ -341,7 +341,7 @@ fn different_devices_and_authorities_are_not_conflated() {
                 device,
                 format!("authority:{index}"),
                 Arc::new(Pin),
-                Arc::clone(&governor) as Arc<dyn MemoryGovernor + Send + Sync>,
+                Arc::clone(&governor) as Arc<dyn MemoryAuthority + Send + Sync>,
             )
             .unwrap();
         let allocator = TestAllocator::new(device);
@@ -388,8 +388,8 @@ fn different_devices_and_authorities_are_not_conflated() {
 
 #[test]
 fn uma_device_views_reuse_one_canonical_authority_and_physical_identity() {
-    let manager = ProcessMemoryManager::new().unwrap();
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         1024,
         1024,
@@ -400,7 +400,7 @@ fn uma_device_views_reuse_one_canonical_authority_and_physical_identity() {
             DeviceKey::HOST,
             "uma physical books",
             Arc::new(Pin),
-            governor.clone() as Arc<dyn MemoryGovernor + Send + Sync>,
+            governor.clone() as Arc<dyn MemoryAuthority + Send + Sync>,
         )
         .unwrap();
     let device_authority = manager
@@ -488,8 +488,8 @@ fn uma_device_views_reuse_one_canonical_authority_and_physical_identity() {
 
 #[test]
 fn canonical_authority_view_is_recreated_while_an_alias_remains() {
-    let manager = ProcessMemoryManager::new().unwrap();
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         1024,
         1024,
@@ -500,7 +500,7 @@ fn canonical_authority_view_is_recreated_while_an_alias_remains() {
             DeviceKey::HOST,
             "canonical",
             Arc::new(Pin),
-            governor.clone() as Arc<dyn MemoryGovernor + Send + Sync>,
+            governor.clone() as Arc<dyn MemoryAuthority + Send + Sync>,
         )
         .unwrap();
     let alias = manager
@@ -513,7 +513,7 @@ fn canonical_authority_view_is_recreated_while_an_alias_remains() {
             DeviceKey::HOST,
             "canonical recreated",
             Arc::new(Pin),
-            governor as Arc<dyn MemoryGovernor + Send + Sync>,
+            governor as Arc<dyn MemoryAuthority + Send + Sync>,
         )
         .unwrap();
     assert_eq!(recreated.identity(), alias.identity());
@@ -1104,7 +1104,7 @@ fn shared_aliases_do_not_double_count_physical_or_charged_bytes() {
 
 #[test]
 fn compatibility_bytes_are_labeled_unattributed() {
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let context = manager
         .register_provider_context(DeviceKey::HOST, "compat context", Arc::new(Pin))
         .unwrap();
@@ -1204,7 +1204,7 @@ fn concurrent_process_grants_never_oversubscribe() {
 
 #[test]
 fn process_quota_checked_arithmetic_refuses_wraparound() {
-    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+    let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
         host_bytes: u64::MAX,
         ..unlimited()
     })
@@ -1270,7 +1270,7 @@ fn process_quota_checked_arithmetic_refuses_wraparound() {
 
 #[test]
 fn authority_delegations_cannot_double_grant_process_capacity() {
-    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+    let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
         device_bytes: 1024,
         ..unlimited()
     })
@@ -1281,7 +1281,7 @@ fn authority_delegations_cannot_double_grant_process_capacity() {
         let context = manager
             .register_provider_context(device, format!("context:{index}"), Arc::new(Pin))
             .unwrap();
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             device, 600, 0, 0,
         )));
         let authority = manager
@@ -1289,7 +1289,7 @@ fn authority_delegations_cannot_double_grant_process_capacity() {
                 device,
                 format!("authority:{index}"),
                 Arc::new(Pin),
-                governor as Arc<dyn MemoryGovernor + Send + Sync>,
+                governor as Arc<dyn MemoryAuthority + Send + Sync>,
             )
             .unwrap();
         let allocator = TestAllocator::new(device);
@@ -1599,7 +1599,7 @@ fn finite_limit_racing_unlimited_publication_cannot_miss_the_live_charge() {
 
 #[derive(Debug)]
 struct ReentrantReclaimer {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     allocation: Mutex<Option<nxrt_memory_governor::ManagedAllocation>>,
     calls: AtomicUsize,
     want: AtomicU64,
@@ -1607,7 +1607,7 @@ struct ReentrantReclaimer {
 
 #[derive(Debug)]
 struct LossListener {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     calls: AtomicUsize,
 }
 
@@ -1623,7 +1623,7 @@ impl nxrt_memory_governor::DeviceLossListener for LossListener {
 
 #[test]
 fn device_loss_broadcasts_to_all_sibling_contexts_without_manager_locks() {
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let first = Arc::new(LossListener {
         manager: manager.clone(),
         calls: AtomicUsize::new(0),
@@ -2211,11 +2211,11 @@ fn deterministic_switch_and_teardown_stress() {
 
 #[test]
 fn erased_third_party_allocator_adapter_remains_supported() {
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let context = manager
         .register_provider_context(DeviceKey::HOST, "third-party context", Arc::new(Pin))
         .unwrap();
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1024,
@@ -2226,7 +2226,7 @@ fn erased_third_party_allocator_adapter_remains_supported() {
             DeviceKey::HOST,
             "third-party authority",
             Arc::new(Pin),
-            governor as Arc<dyn MemoryGovernor + Send + Sync>,
+            governor as Arc<dyn MemoryAuthority + Send + Sync>,
         )
         .unwrap();
     let holder = manager
@@ -2253,11 +2253,11 @@ fn erased_third_party_allocator_adapter_remains_supported() {
 #[test]
 fn holder_identity_cannot_cross_authority_boundaries() {
     let first = Fixture::new(DeviceKey::HOST, 1024, unlimited());
-    let second_manager = ProcessMemoryManager::new().unwrap();
+    let second_manager = AllocationRegistry::new().unwrap();
     let second_context = second_manager
         .register_provider_context(DeviceKey::HOST, "second", Arc::new(Pin))
         .unwrap();
-    let second_governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let second_governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1024,
@@ -2268,7 +2268,7 @@ fn holder_identity_cannot_cross_authority_boundaries() {
             DeviceKey::HOST,
             "second",
             Arc::new(Pin),
-            second_governor as Arc<dyn MemoryGovernor + Send + Sync>,
+            second_governor as Arc<dyn MemoryAuthority + Send + Sync>,
         )
         .unwrap();
     let second_allocator = TestAllocator::new(DeviceKey::HOST);
@@ -2542,7 +2542,7 @@ fn external_capacity_authority_denial_refunds_process_and_rejects_foreign_handle
     );
     assert_eq!(fixture.governor.used(Tier::Host), 0);
     assert_eq!(fixture.manager.process_used(Tier::Host), 0);
-    let foreign = ProcessMemoryManager::new().unwrap();
+    let foreign = AllocationRegistry::new().unwrap();
     assert!(
         foreign
             .reserve_external_capacity(
@@ -2628,7 +2628,7 @@ fn external_capacity_honors_delegation_and_checks_arithmetic_before_grant() {
 
 #[derive(Debug)]
 struct ExternalAdmissionPause {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     authority: RegisteredMemoryAuthority,
     entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     resume: Arc<Barrier>,
@@ -2664,12 +2664,12 @@ impl nxrt_memory_governor::PressureResponder for ExternalAdmissionPause {
 #[test]
 fn external_capacity_close_wins_during_reentrant_pressure_and_refunds_before_retry() {
     for registration in ["holder", "authority"] {
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 64,
             ..ProcessMemoryLimits::UNLIMITED
         })
         .unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             8,
@@ -2783,8 +2783,8 @@ fn external_capacity_close_wins_during_reentrant_pressure_and_refunds_before_ret
 
 #[test]
 fn external_capacity_publication_wins_and_blocks_registration_close_until_owner_drop() {
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         8,
@@ -2938,11 +2938,11 @@ fn failed_workspace_range_release_keeps_actual_capacity_charged() {
 
 #[derive(Debug)]
 struct MinimumOnlyGovernor {
-    inner: LedgerGovernor,
-    manager: ProcessMemoryManager,
+    inner: MemoryLedger,
+    manager: AllocationRegistry,
     calls: AtomicUsize,
 }
-impl MemoryGovernor for MinimumOnlyGovernor {
+impl MemoryAuthority for MinimumOnlyGovernor {
     fn authority_id(&self, tier: Tier) -> nxrt_memory_governor::MemoryAuthorityId {
         self.inner.authority_id(tier)
     }
@@ -2974,13 +2974,13 @@ impl MemoryGovernor for MinimumOnlyGovernor {
 
 #[test]
 fn unsupported_range_releases_parent_surplus_before_minimum_admission() {
-    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+    let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
         host_bytes: 96,
         ..ProcessMemoryLimits::UNLIMITED
     })
     .unwrap();
     let governor = Arc::new(MinimumOnlyGovernor {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 96, 0)),
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 96, 0)),
         manager: manager.clone(),
         calls: AtomicUsize::new(0),
     });
@@ -3046,7 +3046,7 @@ fn authority_range_surplus_is_immediately_available_to_another_process_claimant(
         .unwrap();
     let manager = fixture.manager.clone();
     thread::spawn(move || {
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             48,
@@ -3067,7 +3067,7 @@ fn authority_range_surplus_is_immediately_available_to_another_process_claimant(
 
 #[derive(Debug)]
 struct ReleaseForMinimum {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     reservation: Mutex<Option<nxrt_memory_governor::MemoryLease>>,
     calls: AtomicUsize,
 }

@@ -14,7 +14,7 @@ impl Engine {
             format!("encoded media '{endpoint}' exceeds tensor dimensions; reduce the media size")
         })?;
         let holder = crate::engine::memory_plan::Holder::Activations;
-        let lease = nxrt_memory_governor::MemoryGovernor::reserve(
+        let lease = nxrt_memory_governor::MemoryAuthority::reserve(
             self.governor.memory(), nxrt_memory_api::Tier::Host,
             u64::try_from(bytes.len())?, holder.role(), holder.id(),
         ).with_context(|| format!("reserve encoded media '{endpoint}' input staging; reduce media bytes or increase the host memory budget"))?;

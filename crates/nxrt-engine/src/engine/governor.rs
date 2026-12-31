@@ -3,8 +3,8 @@
 use super::*;
 use crate::engine::memory_plan::{Holder, ModelMemoryPlan};
 use crate::memory_authority::{
-    DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineMemoryAccounting, EngineMemoryGovernor,
-    SharedMemoryAuthorityProvider,
+    DeviceCompatibilityDomain, DeviceMemoryAuthority, DomainBindings, EngineMemoryAccounting,
+    SharedDomains,
 };
 
 pub(super) fn explicit_cuda_selection(
@@ -385,16 +385,16 @@ fn disk_spill_measurement_path() -> std::path::PathBuf {
 }
 
 /// Engine-owned Resource Governor handle.
-pub struct EngineResourceGovernor {
-    inner: ResourceGovernor,
+pub struct EngineResources {
+    sizing: std::sync::Mutex<ResourcePlan>,
     allow_runtime_override: bool,
     /// Grants the tier budgets that `inner` merely reports.
     ///
     /// Shared, so every lease this engine hands out is counted against the same
     /// ledger; a per-caller governor would let each holder believe it had the
     /// whole tier to itself.
-    memory: EngineMemoryGovernor,
-    process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
+    memory: DomainBindings,
+    process_memory_manager: nxrt_memory_governor::AllocationRegistry,
     /// The fixed device reservation -- weights and runtime overhead -- held as a
     /// lease rather than subtracted before the ledger sees it.
     ///
@@ -413,15 +413,15 @@ pub struct EngineResourceGovernor {
 pub(crate) struct HostPlanningDomain {
     capacities: CapacityProviders,
     resolved: nxrt_scheduler::ResolvedLimits,
-    local: nxrt_memory_governor::LedgerGovernor,
-    manager: nxrt_memory_governor::ProcessMemoryManager,
+    local: nxrt_memory_governor::MemoryLedger,
+    manager: nxrt_memory_governor::AllocationRegistry,
     host_sources: super::fixed_weights::NativeHostSources,
 }
 impl HostPlanningDomain {
     pub(super) fn resolve(
         limits: &ResourceLimits,
         cuda_device_index: Option<u32>,
-        provider: Option<&SharedMemoryAuthorityProvider>,
+        provider: Option<&SharedDomains>,
     ) -> anyhow::Result<Self> {
         Self::resolve_with_capacities(
             limits,
@@ -432,7 +432,7 @@ impl HostPlanningDomain {
     fn resolve_with_capacities(
         limits: &ResourceLimits,
         capacities: CapacityProviders,
-        provider: Option<&SharedMemoryAuthorityProvider>,
+        provider: Option<&SharedDomains>,
     ) -> anyhow::Result<Self> {
         let limits = limits_with_env_os_reserve(limits)?;
         let resolved = limits.resolve(&capacities)?;
@@ -451,7 +451,7 @@ impl HostPlanningDomain {
         };
         let manager = match provider {
             Some(provider) => provider.process_memory_manager(),
-            None => nxrt_memory_governor::ProcessMemoryManager::new()?,
+            None => nxrt_memory_governor::AllocationRegistry::new()?,
         };
         let host_sources =
             super::fixed_weights::NativeHostSources::new(&manager, Arc::new(local.clone()))?;
@@ -476,7 +476,7 @@ impl HostPlanningDomain {
         crate::ProcessorAllocationScope,
     )> {
         use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources, DerivedWeightMemory};
-        let memory: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync> =
+        let memory: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync> =
             Arc::new(self.local.clone());
         let resources = CpuMemoryResources::new(
             DerivedWeightMemory::governed(&self.local, Holder::CpuDerivedWeights.id())?,
@@ -494,12 +494,12 @@ impl HostPlanningDomain {
 }
 
 struct GovernorMemorySource<'a> {
-    provider: Option<&'a SharedMemoryAuthorityProvider>,
+    provider: Option<&'a SharedDomains>,
     domain: Option<&'a DeviceCompatibilityDomain>,
     host_planning: Option<HostPlanningDomain>,
 }
 
-impl EngineResourceGovernor {
+impl EngineResources {
     #[cfg(test)]
     pub(crate) fn new(
         limits: ResourceLimits,
@@ -546,7 +546,7 @@ impl EngineResourceGovernor {
         kv_config: ModelKvConfig,
         model_weights_bytes: u64,
         cuda_device_index: Option<u32>,
-        provider: Option<&SharedMemoryAuthorityProvider>,
+        provider: Option<&SharedDomains>,
         domain: Option<&DeviceCompatibilityDomain>,
     ) -> Result<Self, ResourceError> {
         let capacities = capacity_providers_for_device(&limits, cuda_device_index);
@@ -575,7 +575,7 @@ impl EngineResourceGovernor {
         model_weights_bytes: u64,
         reservation_bytes: u64,
         cuda_device_index: Option<u32>,
-        provider: Option<&SharedMemoryAuthorityProvider>,
+        provider: Option<&SharedDomains>,
         domain: Option<&DeviceCompatibilityDomain>,
         host_planning: Option<HostPlanningDomain>,
         shared_cpu_derived_weights: Option<&nxrt_ep_cpu::CpuMemoryResources>,
@@ -607,7 +607,7 @@ impl EngineResourceGovernor {
         model_weights_bytes: u64,
         reservation_bytes: u64,
         cuda_device_index: Option<u32>,
-        provider: Option<&SharedMemoryAuthorityProvider>,
+        provider: Option<&SharedDomains>,
         domain: Option<&DeviceCompatibilityDomain>,
         host_planning: Option<HostPlanningDomain>,
     ) -> Result<Self, ResourceError> {
@@ -659,7 +659,7 @@ impl EngineResourceGovernor {
         shared_cpu_derived_weights: Option<&nxrt_ep_cpu::CpuMemoryResources>,
     ) -> Result<Self, ResourceError> {
         let (model_weights_bytes, reservation_bytes) = model_weight_bytes;
-        // Captured before `capacities` is consumed by `ResourceGovernor::new`
+        // Captured before `capacities` is consumed by `ResourcePlan::new`
         // below: the *measured free* VRAM the combined mapped-physical cap
         // (#1295) is sourced from. `None` on a device whose capacity could not
         // be measured — a fraction of an unknown is unknown, not a number (#947),
@@ -676,10 +676,10 @@ impl EngineResourceGovernor {
         let limits = limits_with_env_os_reserve(&limits).map_err(|err| {
             ResourceError::initialization(
                 "parsing NXRT_OS_MEMORY_RESERVE",
-                err.into_boxed_dyn_error(),
+                err.reallocate_into_boxed_dyn_error_without_backtrace(),
             )
         })?;
-        let inner = ResourceGovernor::new(
+        let inner = ResourcePlan::new(
             limits,
             capacities,
             VramBreakdown {
@@ -778,7 +778,7 @@ impl EngineResourceGovernor {
                     .map_err(|error| {
                         ResourceError::initialization(
                             "acquiring the shared device memory authority",
-                            error.into_boxed_dyn_error(),
+                            error.reallocate_into_boxed_dyn_error_without_backtrace(),
                         )
                     })?,
                 (None, Some(domain)) => {
@@ -805,7 +805,7 @@ impl EngineResourceGovernor {
                     });
                 }
                 (
-                    EngineMemoryGovernor::with_local(device, planning.local),
+                    DomainBindings::with_local(device, planning.local),
                     planning.manager,
                 )
             } else {
@@ -819,12 +819,12 @@ impl EngineResourceGovernor {
                             .map_err(|error| {
                                 ResourceError::initialization(
                                     "acquiring canonical Host/Disk authority",
-                                    error.into_boxed_dyn_error(),
+                                    error.reallocate_into_boxed_dyn_error_without_backtrace(),
                                 )
                             })?;
-                        EngineMemoryGovernor::with_local(device, host.governor())
+                        DomainBindings::with_local(device, host.governor())
                     }
-                    None => EngineMemoryGovernor::new(
+                    None => DomainBindings::new(
                         device,
                         snapshot.resolved_limits.host_ram_bytes,
                         snapshot.disk_spill.as_ref().map_or(0, |tier| tier.limit),
@@ -832,7 +832,7 @@ impl EngineResourceGovernor {
                 };
                 let process_memory_manager = match provider {
                     Some(provider) => provider.process_memory_manager(),
-                    None => nxrt_memory_governor::ProcessMemoryManager::new().map_err(|error| {
+                    None => nxrt_memory_governor::AllocationRegistry::new().map_err(|error| {
                         ResourceError::initialization(
                             "constructing the local process memory manager",
                             Box::new(error),
@@ -904,13 +904,13 @@ impl EngineResourceGovernor {
             .map_err(|error| {
                 ResourceError::initialization(
                     "prepare original Host mapping domain",
-                    error.into_boxed_dyn_error(),
+                    error.reallocate_into_boxed_dyn_error_without_backtrace(),
                 )
             })?,
         };
         let base_cpu_resources = match shared_cpu_derived_weights.filter(|shared| {
             shared.host_authority_id()
-                == Some(nxrt_memory_governor::MemoryGovernor::authority_id(
+                == Some(nxrt_memory_governor::MemoryAuthority::authority_id(
                     &memory,
                     nxrt_memory_api::Tier::Host,
                 ))
@@ -970,7 +970,7 @@ impl EngineResourceGovernor {
                 )
             })?;
         Ok(Self {
-            inner,
+            sizing: std::sync::Mutex::new(inner),
             allow_runtime_override,
             memory,
             process_memory_manager,
@@ -992,7 +992,7 @@ impl EngineResourceGovernor {
     }
 
     /// What this model actually holds, per holder, as leases rather than as the
-    /// estimate `GovernorSnapshot::breakdown` reports.
+    /// estimate `ResourceSnapshot::breakdown` reports.
     ///
     /// The two answer different questions and it is worth being able to compare
     /// them: `breakdown` is what the ceiling was divided up *expecting*, this is
@@ -1022,12 +1022,12 @@ impl EngineResourceGovernor {
     /// `PagedKvCache` and the weight-residency pool's inside the execution
     /// provider, because each is held by the thing that must outlive it.
     pub fn leased_bytes_on(&self, tier: nxrt_memory_api::Tier) -> u64 {
-        nxrt_memory_governor::MemoryGovernor::used(&self.memory, tier)
+        nxrt_memory_governor::MemoryAuthority::used(&self.memory, tier)
     }
 
     /// Bytes by which the device ledger exceeds its live ceiling.
     pub fn device_oversubscribed_bytes(&self) -> u64 {
-        nxrt_memory_governor::MemoryGovernor::oversubscribed_bytes(
+        nxrt_memory_governor::MemoryAuthority::oversubscribed_bytes(
             &self.memory,
             nxrt_memory_api::Tier::Device,
         )
@@ -1044,7 +1044,7 @@ impl EngineResourceGovernor {
         )
     }
 
-    pub(crate) fn memory(&self) -> &EngineMemoryGovernor {
+    pub(crate) fn memory(&self) -> &DomainBindings {
         &self.memory
     }
 
@@ -1057,15 +1057,19 @@ impl EngineResourceGovernor {
         EngineMemoryAccounting::new(self.memory.clone())
     }
 
-    pub fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
+    pub fn process_memory_manager(&self) -> nxrt_memory_governor::AllocationRegistry {
         self.process_memory_manager.clone()
     }
 
     /// Point-in-time configured, resolved, derived, and live per-tier state.
-    pub fn snapshot(&self) -> GovernorSnapshot {
+    pub fn snapshot(&self) -> ResourceSnapshot {
         use nxrt_memory_api::Tier;
 
-        let mut snapshot = self.inner.snapshot();
+        let mut snapshot = self
+            .sizing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
         snapshot.vram = Self::tier_snapshot_from_ledger(
             &self.memory,
             Tier::Device,
@@ -1083,24 +1087,23 @@ impl EngineResourceGovernor {
     pub fn set_vram_limit(
         &self,
         limit: ResourceLimit,
-    ) -> Result<GovernorReconfigureOutcome, EngineGovernorError> {
+    ) -> Result<ResourceChange, EngineResourceError> {
         if !self.allow_runtime_override {
-            return Err(EngineGovernorError::RuntimeOverrideDisabled);
+            return Err(EngineResourceError::RuntimeOverrideDisabled);
         }
-        // TODO: execute the returned priority/offload/eviction order
-        // across live engine sessions when the outcome reports an overage.
-        let outcome = self.inner.set_vram_limit(limit)?;
+        let mut current = self.sizing.lock().unwrap_or_else(|e| e.into_inner());
+        let next = current.with_vram_limit(limit)?;
         let authority = self.memory.device_authority();
-        // When the device capacity is unknown the resolved ceiling is `None` and
-        // the authority is inert — there is no number to push, so leave it
-        // untouched rather than fabricating one.
+        let outcome = next.change_from(
+            &current,
+            authority
+                .used_bytes()
+                .saturating_sub(current.snapshot().derived_budget.reserved_bytes),
+        );
         if let Some(new_vram) = outcome.new_limits.vram_bytes
             && let Err(error) = authority.try_set_limit_bytes(new_vram)
         {
-            if let Some(old_vram) = outcome.old_limits.vram_bytes {
-                let _ = self.inner.set_vram_limit(ResourceLimit::Bytes(old_vram));
-            }
-            return Err(EngineGovernorError::Resource(
+            return Err(EngineResourceError::Resource(
                 ResourceError::CannotSatisfyLoweredLimit {
                     requested_bytes: new_vram,
                     minimum_bytes: authority.used_bytes(),
@@ -1108,6 +1111,7 @@ impl EngineResourceGovernor {
                 },
             ));
         }
+        *current = next;
         Ok(outcome)
     }
 
@@ -1116,11 +1120,11 @@ impl EngineResourceGovernor {
     /// the budget here made a loaded model look like 0 bytes until a scheduled
     /// request happened to be active, so admission saw an empty card (#706).
     fn tier_snapshot_from_ledger(
-        memory: &EngineMemoryGovernor,
+        memory: &DomainBindings,
         tier: nxrt_memory_api::Tier,
         limit: u64,
     ) -> nxrt_scheduler::TierSnapshot {
-        let used = nxrt_memory_governor::MemoryGovernor::used(memory, tier);
+        let used = nxrt_memory_governor::MemoryAuthority::used(memory, tier);
         nxrt_scheduler::TierSnapshot {
             used,
             limit,
@@ -1129,7 +1133,7 @@ impl EngineResourceGovernor {
     }
 
     pub(crate) fn byte_budget_after_native_load(&self) -> nxrt_scheduler::ByteBudget {
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
 
         let kv_pool_bytes = self.plan().kv_pool_bytes_handle();
         let limit = self
@@ -1216,13 +1220,13 @@ impl EngineResourceGovernor {
 /// and `a_device_tier_pool_is_added_back` in `memory_plan` pin both halves.
 #[derive(Debug)]
 struct LedgerAdmissionCeiling {
-    memory: EngineMemoryGovernor,
+    memory: DomainBindings,
     kv_pool_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl nxrt_scheduler::AdmissionCeiling for LedgerAdmissionCeiling {
     fn ceiling_bytes(&self) -> u64 {
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         self.memory
             .available(nxrt_memory_api::Tier::Device)
             .saturating_add(
@@ -1234,7 +1238,7 @@ impl nxrt_scheduler::AdmissionCeiling for LedgerAdmissionCeiling {
 
 /// Failure from an engine-level live governor operation.
 #[derive(Debug, thiserror::Error)]
-pub enum EngineGovernorError {
+pub enum EngineResourceError {
     #[error(
         "runtime resource-limit override is disabled; set \
          serving.memory.limits.allow_runtime_override: true or construct EngineConfig with \
@@ -1580,15 +1584,15 @@ pub(crate) fn component_governor(
     model_weights_bytes: u64,
     reservation_bytes: u64,
     cuda_device_index: Option<u32>,
-    provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
+    provider: Option<&crate::memory_authority::SharedDomains>,
     domain: &crate::memory_authority::DeviceCompatibilityDomain,
     host_planning: Option<HostPlanningDomain>,
-) -> anyhow::Result<EngineResourceGovernor> {
+) -> anyhow::Result<EngineResources> {
     let kv_config = match kv_model {
         Some(kv_model) => governor_kv_config(Some(kv_model), config)?,
         None => governor_no_paged_kv_config(config)?,
     };
-    EngineResourceGovernor::new_with_authority_and_reservation(
+    EngineResources::new_with_authority_and_reservation(
         config.limits.clone(),
         config.allow_runtime_override,
         kv_config,
@@ -1661,46 +1665,15 @@ mod tests {
 
     #[test]
     fn host_authority_initialization_errors_preserve_type_and_source() {
-        #[derive(Debug, thiserror::Error)]
-        #[error("{0}")]
-        struct HostPolicyFailure(&'static str);
-        struct RefusingHost {
-            reason: &'static str,
-            manager: nxrt_memory_governor::ProcessMemoryManager,
-        }
-        impl crate::MemoryAuthorityProvider for RefusingHost {
-            fn validate_limit(
-                &self,
-                _: &DeviceCompatibilityDomain,
-                _: ResourceLimit,
-            ) -> anyhow::Result<()> {
-                Ok(())
+        use crate::resources::HostBindingError;
+        for poison in [true, false] {
+            let provider = Arc::new(crate::ResourceManager::new(ResourceLimit::Bytes(1024)));
+            if poison {
+                provider.poison_host_for_test()
+            } else {
+                provider.host_authority(64, 0).unwrap();
             }
-
-            fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
-                self.manager.clone()
-            }
-            fn host_authority(&self, _: u64, _: u64) -> anyhow::Result<crate::HostMemoryAuthority> {
-                Err(anyhow::Error::new(HostPolicyFailure(self.reason))
-                    .context("initialize operator Host/Disk books"))
-            }
-            fn authority(
-                &self,
-                domain: &DeviceCompatibilityDomain,
-                bytes: u64,
-            ) -> anyhow::Result<DeviceMemoryAuthority> {
-                Ok(DeviceMemoryAuthority::new(domain.clone(), bytes))
-            }
-        }
-        for reason in [
-            "Host/Disk limit policy conflicts with the existing authority",
-            "Host authority publication lock is poisoned",
-        ] {
-            let provider: SharedMemoryAuthorityProvider = Arc::new(RefusingHost {
-                reason,
-                manager: nxrt_memory_governor::ProcessMemoryManager::new().unwrap(),
-            });
-            let error = match EngineResourceGovernor::new_with_authority(
+            let error = match EngineResources::new_with_authority(
                 ResourceLimits {
                     vram_limit: ResourceLimit::Bytes(1024),
                     host_ram_limit: ResourceLimit::Bytes(128),
@@ -1729,13 +1702,17 @@ mod tests {
             while let Some(source) = cause.source() {
                 cause = source;
             }
-            assert_eq!(cause.downcast_ref::<HostPolicyFailure>().unwrap().0, reason);
+            assert!(matches!(
+                (poison, cause.downcast_ref::<HostBindingError>()),
+                (true, Some(HostBindingError::Poisoned))
+                    | (false, Some(HostBindingError::Conflict { .. }))
+            ));
         }
     }
 
     #[test]
     fn preplanned_host_limit_changes_are_configuration_conflicts() {
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
 
         let mut limits = ResourceLimits {
             vram_limit: ResourceLimit::Bytes(1024),
@@ -1747,7 +1724,7 @@ mod tests {
         let books = planning.local.clone();
         let manager = planning.manager.clone();
         limits.host_ram_limit = ResourceLimit::Bytes(64);
-        let error = match EngineResourceGovernor::new_with_authority_and_reservation(
+        let error = match EngineResources::new_with_authority_and_reservation(
             limits,
             false,
             governor_no_paged_kv_config(&EngineConfig::default()).unwrap(),
@@ -1778,7 +1755,7 @@ mod tests {
     fn preplanning_mapping_and_final_governor_use_identical_host_books_and_manager()
     -> anyhow::Result<()> {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let limits = ResourceLimits {
             host_ram_limit: ResourceLimit::Bytes(32),
             vram_limit: ResourceLimit::Bytes(1024),
@@ -1795,7 +1772,7 @@ mod tests {
         store.map_external(&path)?;
         assert_eq!(books.used(Tier::Host), 16);
         assert_eq!(manager.process_used(Tier::Host), 16);
-        let governor = EngineResourceGovernor::new_with_authority_and_reservation(
+        let governor = EngineResources::new_with_authority_and_reservation(
             limits,
             false,
             ModelKvConfig::known(1, 1),
@@ -1837,8 +1814,8 @@ mod tests {
     #[test]
     fn auxiliary_cpu_resources_reuse_actual_domain_and_outlive_governor() -> anyhow::Result<()> {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::MemoryGovernor;
-        let root = EngineResourceGovernor::new(
+        use nxrt_memory_governor::MemoryAuthority;
+        let root = EngineResources::new(
             ResourceLimits {
                 vram_limit: ResourceLimit::Bytes(1024),
                 host_ram_limit: ResourceLimit::Bytes(128),
@@ -1915,7 +1892,7 @@ mod tests {
     fn worker_cpu_resources_use_the_final_shared_host_books() {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let limits = ResourceLimits {
             vram_limit: ResourceLimit::Bytes(1024),
             host_ram_limit: ResourceLimit::Bytes(128),
@@ -1925,7 +1902,7 @@ mod tests {
         // Both owners consume the same admitted Host planning domain, as in Native loading.
         let planning = HostPlanningDomain::resolve(&limits, None, None).unwrap();
         let build = || {
-            EngineResourceGovernor::new_with_authority_and_reservation(
+            EngineResources::new_with_authority_and_reservation(
                 limits.clone(),
                 false,
                 governor_no_paged_kv_config(&EngineConfig::default()).unwrap(),
@@ -2136,7 +2113,7 @@ mod tests {
         // must be refused (G3) — the admission refusal that converts the #1295
         // oversubscription cliff into a plateau.
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         const MIB: u64 = 1 << 20;
         let total = 8188 * MIB;
         let free = 7959 * MIB;
@@ -2154,7 +2131,7 @@ mod tests {
         };
         let kv_config = governor_no_paged_kv_config(&EngineConfig::default()).unwrap();
         let domain = DeviceCompatibilityDomain::Cuda(0);
-        let governor = EngineResourceGovernor::new_with_capacities_and_authority(
+        let governor = EngineResources::new_with_capacities_and_authority(
             limits,
             false,
             capacities,

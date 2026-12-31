@@ -44,7 +44,7 @@ use nxrt_ep_ops::planar_block_quant::{
     FP4_MICROSCALE_BLOCK, FP4_PACK_FACTOR, PlanarBlockFormat, PlanarLayout, planar_block_matmul,
 };
 use nxrt_memory_api::{DeviceKey, MemoryRole};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -722,7 +722,7 @@ fn sealed_admission_rejects_externally_controlled_allocator() {
     let provider = CudaExecutionProvider::new(selected_cuda_ordinal()).unwrap();
     let runtime = Arc::clone(provider.runtime());
     let device = DeviceKey::device(runtime.ordinal());
-    let governor = LedgerGovernor::new(LeaseLedger::new(u64::MAX, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(u64::MAX, 0, 0));
     let external = Arc::new(
         CudaVmmAllocator::new(
             runtime.cuda_context(),

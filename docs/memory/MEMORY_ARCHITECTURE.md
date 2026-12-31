@@ -70,8 +70,8 @@ establish that those configurations remain available today.
 |---|---|---|
 | `DeviceAllocator`, `VirtualBacking`, `SharedMapping`, binding and release contracts | `nxrt-memory-api` | Selected allocation mechanism and its independently discovered capabilities |
 | `ReservationBacking` | `nxrt-virtual-memory` | Reservation-level reserve/commit/decommit operations with an associated reservation type |
-| `MemoryGovernor`, leases, mapped allowances and growth grants | `nxrt-memory-governor` | Capacity policy and physical/mapped accounting |
-| `ProcessMemoryManager` | `nxrt-memory-governor` | Registration, allocation transactions and process quotas |
+| `MemoryAuthority`, leases, mapped allowances and growth grants | `nxrt-memory-governor` | Capacity policy and physical/mapped accounting |
+| `AllocationRegistry` | `nxrt-memory-governor` | Registration, allocation transactions and process quotas |
 | `CudaVirtualBacking`, `CudaVmmAllocator`, physical-handle pool | `nxrt-cuda-memory` | CUDA reservations, mappings, suballocation and retained physical ownership |
 | Weight residency and deferred-release queue | `nxrt-ep-cuda` | Cache policy and stream-ordered retirement |
 
@@ -1783,12 +1783,12 @@ when in fact it is 1955 lines.
 |---|---|---|---|
 | L1 EP memory | §2 | **implemented** | `ExecutionProvider::{allocate, deallocate, copy}` in `nxrt-ep-api` |
 | L2 Weight residency | §3 | **design only** | no `WeightResidencyManager` type exists |
-| L3a DeviceGovernor | §4 | **implemented under its old name** | `ResourceGovernor`, `crates/nxrt-scheduler/src/governor.rs` |
-| L3b HostGovernor | §5 | **implemented; adapter in `HostLeaseGovernor`** | `crates/nxrt-scheduler/src/pressure.rs`, 1955 lines, modelled in `specs/tla/PressureProtocol.tla` |
+| L3a DeviceGovernor | §4 | **implemented under its old name** | `ResourcePlan`, `crates/nxrt-scheduler/src/governor.rs` |
+| L3b HostLedger | §5 | **implemented; adapter in `HostAccount`** | `crates/nxrt-memory-governor/src/pressure.rs`, 1955 lines, modelled in `specs/tla/PressureProtocol.tla` |
 | L4 ClusterCoordinator | §6 | **design only** | no type exists |
 | Lease contract | §1.1 | **implemented** | `crates/nxrt-memory-governor` |
 | Memory mechanism contracts | #1186 Phases 1-2 | **implemented** | low-dependency `crates/nxrt-memory-api`; existing governor paths re-export the moved types and traits |
-| Process memory manager | #1186 Phase 5 | **implemented for registration plus session workspace transactions** | `ProcessMemoryManager` in `nxrt-memory-governor`; native CUDA and `nxrt-session` workspace preparation use manager-issued scoped bindings, while remaining generic allocation adapters are reported as compatibility/unattributed |
+| Process memory manager | #1186 Phase 5 | **implemented for registration plus session workspace transactions** | `AllocationRegistry` in `nxrt-memory-governor`; native CUDA and `nxrt-session` workspace preparation use manager-issued scoped bindings, while remaining generic allocation adapters are reported as compatibility/unattributed |
 | Allocator capabilities | §1.2, §1.3, §1.5 | **implemented on all three backends** | minimal `DeviceAllocator` plus optional `VirtualBacking` and independent `SharedMapping`; CPU/eager implements only the minimum, while CUDA VMM discovers capabilities from its selected allocator |
 | Virtual contiguity | §1.6 | **implemented; managed no-spill VMM is the default for native CUDA (#755)** | `crates/nxrt-virtual-memory`; `CudaVmmAllocator` in `nxrt-cuda-memory` reserves one range and maps 2 MiB granules on demand, leasing each before it maps it. On native CUDA the authority-governed VMM/pool path is now selected **by default, without a flag** (#755): memory-strategy inference runs unconditionally (#752) and drives policy, so a plain `serve` gets managed **no-spill** mode and does not rely on WDDM shared-memory fallback. An explicit `serve --vram-limit <bytes>` now **overrides the inferred device budget** rather than being the trigger. When the resolved budget cannot hold the package weights the runtime **automatically enables weight streaming/offload** instead of failing, so being larger than the budget is a supported configuration; a model that fits stays `FullResident` and does **not** page. **Exception (#864): on Windows/WDDM the OS shared-memory fallback pages over-budget weights from host RAM over PCIe ~30× faster than managed streaming for the single-touch decode access pattern, so managed weight streaming is *not* auto-enabled there — the effective strategy becomes `Compatibility` (`weight_offload_enabled=false`, `managed_no_spill=false`).** This affects only the *inferred* default: an explicit `NXRT_WEIGHT_OFFLOAD=1`, `--vram-limit`, or device-budget override still selects managed streaming, and `NXRT_MANAGED_WEIGHT_STREAMING=1` forces it. On Linux there is no shared-memory fallback, so the managed path is unchanged (#783). Failure to construct the VMM arena/pool is fatal at provider construction and names the device, the driver error, the support boundary and any requested limit; it never silently falls back to ungoverned `cuMemAlloc`. **Since #1186 Phase 7 there is no built-in eager allocator to fall back to at all** — `NXRT_DYNAMIC_KV_WEIGHT_LENDING=0` selects the non-lending configuration, not a different allocator. The former allocator opt-out has been removed. A caller who needs eager `cuMemAlloc` implements `DeviceAllocator` and injects it through `CudaProviderConfig::memory`, which is authoritative. The resolved budget, chosen strategy and offload state are printed at startup and exposed in `/v1/resources` (`memory_strategy`). |
 | Composability of the memory paths | — | **authority-governed native path implemented** | The historical independent VMM and weight-offload toggles did not compose (#704). On native CUDA — by default under #755, or under an explicit byte limit — native CUDA constructs one authority before the allocator, charges the physical-handle pool once, registers reloadable weight residency explicitly, and admits KV/workspace growth transactionally. The legacy-allocator opt-out changes lending policy while retaining the built-in VMM mechanism; a different allocator must be explicitly injected. Performance parity with WDDM remains separate work. |
@@ -4299,7 +4299,7 @@ maps through it yet.
 Two things follow that are worth stating plainly, because both are the kind of
 gap that reads as "already handled" from the prose:
 
-- **`HostGovernor`'s first caller is `HostLeaseGovernor`** (#598), which adapts
+- **`HostLedger`'s first caller is `HostAccount`** (#598), which adapts
   it to the lease contract in §1.1. Before that it had no callers at all outside
   trace-event definitions: the ticketed protocol, its TLA+ model, and its
   priority/aging arbitration were all real and all unreached. The engine still
@@ -4335,7 +4335,7 @@ Related: #596 (decisions taken while implementing the first slice of L3), #598,
 2. [Layer 1: EP Memory (Device-Local)](#2-layer-1-ep-memory-device-local)
 3. [Layer 2: Weight Residency (Per-Session)](#3-layer-2-weight-residency-per-session)
 4. [Layer 3a: DeviceGovernor (Per Compute Unit — Exclusive Memory)](#4-layer-3a-devicegovernor-per-compute-unit--exclusive-memory)
-5. [Layer 3b: HostGovernor (Per Machine — Shared Memory)](#5-layer-3b-hostgovernor-per-machine--shared-memory)
+5. [Layer 3b: HostLedger (Per Machine — Shared Memory)](#5-layer-3b-hostgovernor-per-machine--shared-memory)
 6. [Layer 4: ClusterCoordinator (Cross-Node, genai-server)](#6-layer-4-clustercoordinator-cross-node-genai-server)
 7. [Communication Layer](#7-communication-layer)
 8. [Heterogeneous Device Support](#8-heterogeneous-device-support)
@@ -4412,7 +4412,7 @@ has a distinct scope, a distinct owner, and a distinct reason to exist:
 ┌──────────────────────────────────────────────────────────────────────────┐
 │  Layer 4: ClusterCoordinator  (cross-node, genai-server)                │
 │  ┌────────────────────────────────────────────────────────────────────┐  │
-│  │  Layer 3b: HostGovernor  (per MACHINE — shared host RAM + disk)    │  │
+│  │  Layer 3b: HostLedger  (per MACHINE — shared host RAM + disk)    │  │
 │  │  ┌──────────────────────────────────────────────────────────────┐  │  │
 │  │  │  Layer 3a: DeviceGovernor  (per DEVICE — exclusive VRAM)     │  │  │
 │  │  │  ┌────────────────────────────────────────────────────────┐  │  │  │
@@ -4433,22 +4433,22 @@ has a distinct scope, a distinct owner, and a distinct reason to exist:
 | 1. EP Memory | One device, one allocation | "Where do these bytes live on this device?" |
 | 2. Weight Residency | One session, one model | "Which weight regions are cold/warm/hot?" |
 | 3a. DeviceGovernor | One device, all sessions | "How much VRAM/device memory can each session use?" |
-| 3b. HostGovernor | One machine, all devices | "How much host RAM and disk can all devices share?" |
+| 3b. HostLedger | One machine, all devices | "How much host RAM and disk can all devices share?" |
 | 4. ClusterCoordinator | All machines, all nodes | "How should memory be coordinated across machines?" |
 
 **Why the governor split?** A device's VRAM is exclusive — only that GPU uses it. But
 host RAM and disk are shared across ALL devices on the same machine. With 8 GPUs, 8
 independent per-device governors each managing `host_ram_limit` would fight over the
-same physical RAM. The `HostGovernor` provides a single machine-wide authority for
+same physical RAM. The `HostLedger` provides a single machine-wide authority for
 shared resources, while each `DeviceGovernor` manages only its exclusive device memory.
 
 Layers compose bottom-up: the cluster coordinator calls into host governors, host
 governors coordinate device governors, device governors constrain residency managers,
 and residency managers allocate through EPs. No layer bypasses the one below it.
 
-> **Mapping to DESIGN.md §26.11:** The `ResourceGovernor` described in §26.11 maps to
+> **Mapping to DESIGN.md §26.11:** The `ResourcePlan` described in §26.11 maps to
 > what is now called `DeviceGovernor` (per-device exclusive memory). The `host_ram_limit`
-> and `disk_spill_limit` fields of `ResourceLimits` are delegated to the `HostGovernor`
+> and `disk_spill_limit` fields of `ResourceLimits` are delegated to the `HostLedger`
 > (per-machine shared memory). The §26.11 interfaces and semantics remain canonical;
 > this document refines the ownership boundaries.
 
@@ -4457,7 +4457,7 @@ The layers above describe *authorities*. This section describes the one
 mechanism they all share, because a design where every layer invents its own
 accounting is a design where two authorities disagree about the same bytes.
 
-A component does not "allocate". It **leases**: it asks a `MemoryGovernor` for
+A component does not "allocate". It **leases**: it asks a `MemoryAuthority` for
 bytes on a tier for a stated role, and holds a `MemoryLease` for as long as it
 occupies them. Dropping the lease returns them.
 
@@ -4481,7 +4481,7 @@ allocator governed; that trait is about how you obtain device memory, not about
 who is charged for it.
 
 ```rust
-trait MemoryGovernor {
+trait MemoryAuthority {
     fn reserve(&self, tier: Tier, bytes: u64, role: MemoryRole, holder: HolderId)
         -> Result<MemoryLease, MemoryError>;
     fn available(&self, tier: Tier) -> u64;
@@ -4506,7 +4506,7 @@ ledger, and `MemoryLease::new` is public: an implementor charges their own books
 and wraps the result, so G2 holds for their leases too.
 
 This was not true when the contract was first written. `MemoryLease` held the
-built-in ledger and had no public constructor, so `MemoryGovernor` was a trait
+built-in ledger and had no public constructor, so `MemoryAuthority` was a trait
 nobody outside the crate could implement — the accounting *had* to be ours. Every
 test passed, because every test lived inside the crate where private fields are
 reachable. The proof now lives in `tests/`, where it sees exactly what a third
@@ -4545,7 +4545,7 @@ never appear free to admission control.
 
 #### Phase 3 binding identity, lifetime, and teardown
 
-`BindingRegistry` is deliberately smaller than `ProcessMemoryManager`. It owns
+`BindingRegistry` is deliberately smaller than `AllocationRegistry`. It owns
 no budget, lease, holder, transaction, eviction, or victim policy. The process
 manager embeds it as the only mechanism registry; it does not copy the
 registration or selection ledger.
@@ -4749,13 +4749,13 @@ calls, release execution, or waits. CUDA driver operations do not run under a
 physical-pool state lock. Any bounded admission/reclaim wait occurs outside
 registry and governance locks.
 
-At the Phase-4 boundary there is not yet a `ProcessMemoryManager`, plugin ABI,
+At the Phase-4 boundary there is not yet a `AllocationRegistry`, plugin ABI,
 adapter removal, eager-CUDA removal, or allocator-selection default change.
 Phase 5 adds the manager described below; the other items remain later phases.
 
 #### Phase 5 process manager and scoped allocation transactions
 
-`ProcessMemoryManager` centralizes process-local registration, current mechanism
+`AllocationRegistry` centralizes process-local registration, current mechanism
 selection, binding issuance, authority/holder identity, parent-quota
 delegation, and allocation transaction coordination. It does **not** become a
 second state owner:
@@ -4763,10 +4763,10 @@ second state owner:
 | concern | source of truth |
 |---|---|
 | context/authority/mechanism registration, selection, lifecycle, allocation generation | embedded `BindingRegistry` |
-| local capacity, policy, leases, mapped-growth grants | `MemoryGovernor` / physical authority |
+| local capacity, policy, leases, mapped-growth grants | `MemoryAuthority` / physical authority |
 | what may be reclaimed and how | registered holder / `PressureResponder` |
 | stream, copy, commit/decommit, fence, deferred-release ordering | execution provider context |
-| process parent quota and transaction settlement | `ProcessMemoryManager` |
+| process parent quota and transaction settlement | `AllocationRegistry` |
 
 A `ScopedMemoryBinding` pins one device, mechanism, provider context, and
 canonical authority. It exposes transaction-only allocation and
@@ -5690,7 +5690,7 @@ It is shared across all sessions on that device.
 /// Process-level singleton that owns all governors.
 /// Constructed once at process startup, lives for the process lifetime.
 pub struct MachineRuntime {
-    host: Arc<dyn HostGovernor>,
+    host: Arc<dyn HostLedger>,
     devices: Vec<Arc<dyn DeviceGovernor>>,
     topology: MemoryTopology,
 }
@@ -5733,24 +5733,24 @@ pub struct SessionBudgetLease {
 **Ownership rules:**
 
 - `MachineRuntime` is a process-level singleton (one per server process). It owns
-  all `DeviceGovernor` and `HostGovernor` instances directly.
+  all `DeviceGovernor` and `HostLedger` instances directly.
 - Sessions request a `SessionBudgetLease` from the governor, not direct access to
   the governor's allocation primitives. The lease represents a reserved portion of
   the device's budget.
 - **Single-process deployment:** `MachineRuntime` owns everything directly. The
-  existing `EngineResourceGovernor` becomes a facade that delegates to the
+  existing `EngineResources` becomes a facade that delegates to the
   `MachineRuntime`'s `DeviceGovernor` for the relevant device.
 - **Multi-process (future):** Would require shared-memory coordination or a
   dedicated governor process — deferred to Phase 4.
 - The governor enforces limits; sessions cannot exceed their lease. Every allocation
   is charged to both the physical pool (governor-level) and the session lease.
 
-> **Mapping to DESIGN.md §26.11:** The `ResourceGovernor` described in §26.11
+> **Mapping to DESIGN.md §26.11:** The `ResourcePlan` described in §26.11
 > corresponds to what is now called `DeviceGovernor`. The §26.11 interfaces,
 > reconfigurability semantics, and error contracts remain canonical; this section
 > refines scope to **device-exclusive memory only**. The `host_ram_limit` and
 > `disk_spill_limit` fields of `ResourceLimits` are delegated to the
-> `HostGovernor` (§5).
+> `HostLedger` (§5).
 
 ### 4.1 DeviceGovernor Scope
 
@@ -5759,8 +5759,8 @@ The DeviceGovernor owns **only** resources exclusive to one compute unit:
 | Resource | Example | Owned by |
 |---|---|---|
 | Accelerator VRAM | GPU HBM, NPU SRAM | DeviceGovernor |
-| Host RAM (shared) | DDR for offload, staging | HostGovernor (§5) |
-| Disk spill (shared) | SSD cold tier | HostGovernor (§5) |
+| Host RAM (shared) | DDR for offload, staging | HostLedger (§5) |
+| Disk spill (shared) | SSD cold tier | HostLedger (§5) |
 
 ### 4.2 User-Facing Limit Model
 
@@ -5784,7 +5784,7 @@ serving:
       # DeviceGovernor (per device — exclusive memory)
       vram_limit: "8GiB"          # or fraction or auto
 
-      # HostGovernor (per machine — shared across all devices)
+      # HostLedger (per machine — shared across all devices)
       host_ram_limit: "16GiB"
       disk_spill_limit: null
 ```
@@ -5821,14 +5821,14 @@ existing eviction tiers in order:
 
 1. Drop **background** sessions' KV (cheap to re-prefill).
 2. Offload **paused standard** sessions' KV to the warm tier — **requesting host
-   RAM quota from HostGovernor** (§5) before copying.
+   RAM quota from HostLedger** (§5) before copying.
 3. Preempt **running standard** sessions (recompute from last checkpoint on resume).
 4. **Interactive** sessions and `interactive_reserve` are touched last.
 
 The eviction sequence follows a two-phase protocol:
 
 **Phase 1 (reversible):** Mark candidate pages/experts for eviction, reduce soft
-ceiling. Reserve destination-tier capacity (host RAM or disk) via HostGovernor. If
+ceiling. Reserve destination-tier capacity (host RAM or disk) via HostLedger. If
 any reservation fails, unmark all candidates and restore the soft ceiling. No data
 has moved yet.
 
@@ -5849,7 +5849,7 @@ overall success or failure.
 If the target cannot be met after exhausting all tiers, the governor returns
 `ResourceError::CannotSatisfyLoweredLimit` with the list of actions already taken.
 
-**Offload flow (DeviceGovernor → HostGovernor interaction):**
+**Offload flow (DeviceGovernor → HostLedger interaction):**
 
 ```text
 GPU 0 VRAM full → DeviceGovernor: "need to evict to host"
@@ -5965,11 +5965,11 @@ pub enum ResourceError {
 
 ---
 
-## 5. Layer 3b: HostGovernor (Per Machine — Shared Memory)
+## 5. Layer 3b: HostLedger (Per Machine — Shared Memory)
 
-The HostGovernor is the machine-level authority for **shared** memory resources
+The HostLedger is the machine-level authority for **shared** memory resources
 that all devices on a single physical host contend for. There is exactly **one
-HostGovernor per machine**, regardless of how many devices it has.
+HostLedger per machine**, regardless of how many devices it has.
 
 ### 5.1 Why a Separate Governor?
 
@@ -5982,17 +5982,17 @@ Host RAM and disk are **shared across all devices** on the same machine:
 - Pinned memory pools, DMA staging buffers, and disk spill paths are
   machine-global OS resources.
 
-The HostGovernor provides a **single source of truth** for shared memory.
+The HostLedger provides a **single source of truth** for shared memory.
 
-### 5.2 HostGovernor Interface
+### 5.2 HostLedger Interface
 
 ```rust
-trait HostGovernor: Send + Sync {
+trait HostLedger: Send + Sync {
     /// Request host RAM pages for offload (VRAM → host).
-    /// `device` is a local ordinal — HostGovernor is per-machine, so local
+    /// `device` is a local ordinal — HostLedger is per-machine, so local
     /// identification suffices. In distributed contexts, ClusterCoordinator
     /// maps `GlobalDeviceId` → `(ClusterNodeId, LocalDeviceId)` before dispatching
-    /// to the appropriate node's HostGovernor.
+    /// to the appropriate node's HostLedger.
     ///
     /// This call briefly locks the ledger and returns immediately. The Future
     /// resolves either to an allocation already charged to the ledger or to an
@@ -6026,7 +6026,7 @@ trait HostGovernor: Send + Sync {
 pub struct PressureTicket {
     request_id: PressureRequestId,
     generation: PressureGeneration,
-    governor: Weak<HostGovernorInner>,
+    governor: Weak<HostLedgerInner>,
     /// Cleared when Future output is claimed or cancellation is linearized.
     armed: bool,
 }
@@ -6043,7 +6043,7 @@ pub struct HostPageRequest {
 }
 
 /// Canonical identity types are defined in DISTRIBUTED_RUNTIME.md §7.1.
-/// HostGovernor consumes only `LocalDeviceId` because its scope is one node.
+/// HostLedger consumes only `LocalDeviceId` because its scope is one node.
 
 /// Snapshot of machine-wide shared memory usage.
 pub struct HostSnapshot {
@@ -6065,9 +6065,9 @@ When a DeviceGovernor needs to offload data from device memory to host RAM:
 1. **Request:** DeviceGovernor calls
    `host_governor.request_host_pages(HostPageRequest { ... })` and receives a
    `PressureTicket`.
-2. **Arbitrate:** HostGovernor checks total host RAM usage across all devices.
+2. **Arbitrate:** HostLedger checks total host RAM usage across all devices.
    If the request fits, it charges an allocation and returns a ready ticket.
-3. **Pressure:** If over budget, HostGovernor can:
+3. **Pressure:** If over budget, HostLedger can:
    - Ask other DeviceGovernors to release their host pages (cross-device pressure).
    - Cascade to disk spill (if enabled): move cold host pages to SSD.
    - Deny the request with `HostQuotaDenied` error.
@@ -6080,7 +6080,7 @@ When a DeviceGovernor needs to offload data from device memory to host RAM:
 **INVARIANT: No thread ever WAITS while holding a governor lock.**
 
 The earlier "lock ordering" approach (Host → Device[0] → Device[1]) is
-insufficient because: a HostGovernor lock serializing requests means a waiting
+insufficient because: a HostLedger lock serializing requests means a waiting
 request holds the lock, but a reclaiming device needs that same lock to release
 pages — deadlock.
 
@@ -6101,12 +6101,12 @@ enum PressureState {
 **Linearization and ownership rules:**
 
 1. `request_host_pages()` rejects zero/oversized or impossible pinned-pool
-   requests, then briefly acquires the HostGovernor ledger lock. If
+   requests, then briefly acquires the HostLedger ledger lock. If
    capacity is available, it creates and charges `HostAllocation` immediately
    and returns an already-ready ticket. Otherwise it inserts one `Pending`
    request with a unique `PressureRequestId`, releases the lock, and enqueues
    non-blocking reclaim notices.
-2. Reclaim workers never run under the HostGovernor lock. They evict at their
+2. Reclaim workers never run under the HostLedger lock. They evict at their
    own pace and call `release_host_pages()`, which briefly updates the ledger.
 3. After every release, the governor applies deterministic priority/FIFO
    arbitration. For each satisfiable request it first reserves bytes and stores
@@ -6125,7 +6125,7 @@ enum PressureState {
    Cancel, timeout, grant, and reconfigure are serialized under the ledger lock:
    if grant wins, cancellation releases that exact allocation; if cancellation
    wins, a later grant is forbidden.
-6. `PressureGeneration` identifies the HostGovernor configuration generation,
+6. `PressureGeneration` identifies the HostLedger configuration generation,
    not an individual request. Reconfigure increments it and explicitly
    revalidates or fails pending requests from the prior generation.
 
@@ -6198,12 +6198,12 @@ decision trace.
 serving:
   memory:
     limits:
-      # HostGovernor (per machine — shared across all devices)
+      # HostLedger (per machine — shared across all devices)
       host_ram_limit: "auto"        # default: detected RAM minus os_memory_reserve (or explicit bytes / fraction)
       os_memory_reserve: "8GiB"     # optional explicit OS safety reserve (default: adaptive per-OS headroom, capped at 16GiB on macOS / 4GiB on headless Linux)
       disk_spill_limit: null         # null = disabled (default)
       allow_runtime_override: true
-    offload_to_cpu: true             # enables warm tier offload via HostGovernor
+    offload_to_cpu: true             # enables warm tier offload via HostLedger
 ```
 
 **Rust:**
@@ -6225,13 +6225,13 @@ snap = engine.host_snapshot()  # dict: used / limit / per_device_usage
 
 ### 5.5 Cross-Device Arbitration
 
-With multiple devices, the HostGovernor must decide **which device gets host RAM**
+With multiple devices, the HostLedger must decide **which device gets host RAM**
 when the pool is contested:
 
 - **Priority-based:** Interactive sessions' offload requests outrank background.
 - **Proportional:** Each device gets a fair share by default, but can borrow
   from idle devices.
-- **Pressure cascade:** When host RAM is full, the HostGovernor can trigger
+- **Pressure cascade:** When host RAM is full, the HostLedger can trigger
   disk spill for the coldest host-resident data across any device.
 
 ```text
@@ -6243,7 +6243,7 @@ when the pool is contested:
   Total: 180GB / 200GB → 20GB headroom
 
   GPU 3 requests 30GB offload → only 20GB available
-  → HostGovernor: pressure GPU 0 to spill 10GB coldest pages to disk
+  → HostLedger: pressure GPU 0 to spill 10GB coldest pages to disk
   → or: deny with HostQuotaDenied + suggestion to raise host_ram_limit
 ```
 
@@ -6253,16 +6253,16 @@ when the pool is contested:
 
 ### 6.1 When Is This Needed?
 
-- **Single-machine, single-session:** Not needed. DeviceGovernor + HostGovernor (Layers 3a/3b) are sufficient.
-- **Single-machine, multi-session:** DeviceGovernor enforces per-device budgets; HostGovernor
+- **Single-machine, single-session:** Not needed. DeviceGovernor + HostLedger (Layers 3a/3b) are sufficient.
+- **Single-machine, multi-session:** DeviceGovernor enforces per-device budgets; HostLedger
   arbitrates shared host RAM. No additional coordination layer is required for correctness.
 - **Single-machine, cross-session optimizations:** The ClusterCoordinator (running locally)
   provides shared weight dedup, KV prefix sharing, and expert migration.
 - **Multi-node distributed deployment:** The ClusterCoordinator coordinates across
-  HostGovernors on different machines.
+  HostLedgers on different machines.
 
 **Key clarification:** For single-machine deployments, the DeviceGovernor (§4) handles
-per-device budgeting and the HostGovernor (§5) handles shared memory arbitration. The
+per-device budgeting and the HostLedger (§5) handles shared memory arbitration. The
 ClusterCoordinator adds value only for cross-session *optimizations* or multi-node coordination.
 
 ### 6.2 Architecture
@@ -6297,7 +6297,7 @@ ClusterCoordinator adds value only for cross-session *optimizations* or multi-no
 /// Global memory coordinator across sessions (single-machine optimizations
 /// or multi-node coordination).
 ///
-/// Sits above DeviceGovernors and HostGovernors, adjusting their budgets
+/// Sits above DeviceGovernors and HostLedgers, adjusting their budgets
 /// and providing cross-session optimizations.
 trait ClusterCoordinator: Send + Sync {
     // ── Shared Weight Deduplication ──
@@ -6580,7 +6580,7 @@ struct MemoryTopology {
     devices: Vec<Arc<dyn DeviceGovernor>>,
 
     /// Per-machine shared memory. Always present.
-    host: Arc<dyn HostGovernor>,
+    host: Arc<dyn HostLedger>,
 
     /// Informational only — for logging, metrics, config validation.
     /// Never use for control flow.
@@ -6607,28 +6607,28 @@ enum TopologyKind {
 - **`TopologyKind` is for logging/metrics/config validation only.** Adding a new
   variant is not a breaking change thanks to `#[non_exhaustive]`.
 - **Unified memory:** `UnifiedGovernor` implements *both* `DeviceGovernor` and
-  `HostGovernor` traits. The same `Arc` is placed in both `devices` and `host`:
+  `HostLedger` traits. The same `Arc` is placed in both `devices` and `host`:
 
 ```rust
 // Apple Silicon / DGX Spark construction
 let unified = Arc::new(UnifiedGovernor::new(total_mem, recommended_working_set));
 MemoryTopology {
     devices: vec![unified.clone()],  // it IS a DeviceGovernor
-    host: unified.clone(),           // it IS also a HostGovernor
+    host: unified.clone(),           // it IS also a HostLedger
     kind: TopologyKind::UnifiedMemory,
 }
 
 // 8×H200 construction
 MemoryTopology {
     devices: gpu_governors,  // 8 independent DeviceGovernors
-    host: host_governor,     // 1 shared HostGovernor
+    host: host_governor,     // 1 shared HostLedger
     kind: TopologyKind::MultiGpuDiscrete,
 }
 
 // CPU-only construction
 MemoryTopology {
     devices: vec![],         // no accelerator
-    host: host_governor,     // HostGovernor manages everything
+    host: host_governor,     // HostLedger manages everything
     kind: TopologyKind::CpuOnly,
 }
 ```
@@ -6638,13 +6638,13 @@ MemoryTopology {
 **Example:** Inference on a server with no GPU.
 
 - No `DeviceGovernor` — there is no exclusive device memory to manage.
-- `HostGovernor` manages **all** memory (host RAM for weights, activations, KV cache).
+- `HostLedger` manages **all** memory (host RAM for weights, activations, KV cache).
 - The warm and hot tiers collapse: everything lives in host RAM.
 - Disk spill provides the cold tier.
 
 ```text
 MemoryTopology::CpuOnly
-└── HostGovernor (manages host RAM as both "device" and "host" memory)
+└── HostLedger (manages host RAM as both "device" and "host" memory)
     ├── host_ram_limit: "32GiB"
     └── disk_spill_limit: "100GiB"
 ```
@@ -6654,12 +6654,12 @@ MemoryTopology::CpuOnly
 **Example:** Desktop with one discrete GPU.
 
 - 1 `DeviceGovernor` for the GPU's VRAM.
-- 1 `HostGovernor` for host RAM offload and disk spill.
+- 1 `HostLedger` for host RAM offload and disk spill.
 - The simplest discrete topology. No cross-device arbitration needed.
 
 ```text
 MemoryTopology::Discrete
-├── HostGovernor (host RAM + disk)
+├── HostLedger (host RAM + disk)
 └── DeviceGovernor[GPU 0] (VRAM)
 ```
 
@@ -6668,14 +6668,14 @@ MemoryTopology::Discrete
 **Example:** 8×H200 server.
 
 - N `DeviceGovernor`s, one per GPU, each managing exclusive VRAM.
-- 1 `HostGovernor` arbitrating shared host RAM across all N devices.
-- HostGovernor prevents 8 GPUs from collectively over-committing host RAM.
+- 1 `HostLedger` arbitrating shared host RAM across all N devices.
+- HostLedger prevents 8 GPUs from collectively over-committing host RAM.
 - `ClusterCoordinator` optional for cross-session optimizations (weight dedup,
   expert migration).
 
 ```text
 MemoryTopology::Discrete
-├── HostGovernor (256GB DDR shared across all GPUs)
+├── HostLedger (256GB DDR shared across all GPUs)
 ├── DeviceGovernor[GPU 0] (141GB HBM)
 ├── DeviceGovernor[GPU 1] (141GB HBM)
 │   ...
@@ -6689,14 +6689,14 @@ MemoryTopology::Discrete
 - Each accelerator gets its own `DeviceGovernor`.
 - NPU device memory is typically tiny (a few MB of on-chip SRAM); it relies heavily
   on host DMA for weight streaming.
-- The NPU requests `HostMemoryClass::PinnedDma` through HostGovernor. These
+- The NPU requests `HostMemoryClass::PinnedDma` through HostLedger. These
   leased pages **must not be evicted** by GPU offload pressure.
-- HostGovernor tracks pinned and pageable pools separately; a pinned request
+- HostLedger tracks pinned and pageable pools separately; a pinned request
   never silently degrades to pageable memory.
 
 ```text
 MemoryTopology::Discrete
-├── HostGovernor (host RAM, with pinned vs pageable tracking)
+├── HostLedger (host RAM, with pinned vs pageable tracking)
 ├── DeviceGovernor[GPU] (VRAM: 8GB)
 └── DeviceGovernor[NPU] (on-chip SRAM: 4MB, relies on host DMA)
 ```
@@ -6707,9 +6707,9 @@ MemoryTopology::Discrete
 
 On unified memory architectures, "device memory" and "host memory" are the **same
 physical DRAM**. The GPU/NPU and CPU share a single memory pool with hardware
-coherence. Separate DeviceGovernor and HostGovernor would create a false dichotomy.
+coherence. Separate DeviceGovernor and HostLedger would create a false dichotomy.
 
-- `UnifiedGovernor` replaces both DeviceGovernor and HostGovernor.
+- `UnifiedGovernor` replaces both DeviceGovernor and HostLedger.
 - Manages **logical partitions** within unified memory:
   - Device working set (what the GPU/NPU is actively using)
   - Host working set (what the CPU is actively using)
@@ -6806,7 +6806,7 @@ impl UnifiedGovernor {
 - Release names the physical ID and owner. The entry is removed only after all
   owners and access leases are gone.
 
-Upper layers do not call `HostGovernor::request_host_pages()` to offload an
+Upper layers do not call `HostLedger::request_host_pages()` to offload an
 existing allocation. They call one topology operation carrying the source
 handle:
 
@@ -6844,13 +6844,13 @@ MemoryTopology::Unified
 **Example:** 4× Mac Studio cluster via Thunderbolt 5, or multi-node DGX.
 
 - Each node runs its own governor topology (any of variants 1–5).
-- `ClusterCoordinator` sits above per-node `HostGovernor`s.
+- `ClusterCoordinator` sits above per-node `HostLedger`s.
 - Cross-node expert migration and prefix sharing via `Communicator` (§7).
 
 ```text
 ┌─ Node 0 ───────────────────┐    ┌─ Node 1 ───────────────────┐
 │ UnifiedGovernor (M4 Ultra)    │    │ Discrete (8×H200)           │
-│ └── 192GB unified             │    │ ├── HostGovernor (256GB DDR) │
+│ └── 192GB unified             │    │ ├── HostLedger (256GB DDR) │
 │                               │    │ └── 8× DeviceGovernor       │
 └───────────────┬───────────────┘    └───────────────┬───────────────┘
                 │                                │
@@ -6913,7 +6913,7 @@ fn topology_snapshot(topo: &MemoryTopology) -> TopologySnapshot {
 This means `WeightResidencyManager`, session scheduling, and `ParallelStrategy`
 never branch on hardware type — they call the same trait methods regardless of
 whether the system is CPU-only, discrete multi-GPU, unified, or a heterogeneous
-mix. On unified memory, the `DeviceGovernor` and `HostGovernor` trait calls both
+mix. On unified memory, the `DeviceGovernor` and `HostLedger` trait calls both
 route to the same `UnifiedGovernor` instance, which internally manages logical
 partitions within the single memory pool.
 
@@ -6923,15 +6923,15 @@ partitions within the single memory pool.
 
 Key architectural decisions and their rationale:
 
-### D1: Governor splits into DeviceGovernor (per device) and HostGovernor (per machine)
+### D1: Governor splits into DeviceGovernor (per device) and HostLedger (per machine)
 
 **Decision:** One `DeviceGovernor` per physical device manages exclusive device memory
-(VRAM). One `HostGovernor` per machine manages shared host RAM and disk spill.
+(VRAM). One `HostLedger` per machine manages shared host RAM and disk spill.
 
 **Rationale:** A per-session governor cannot enforce `sum(session.usage) ≤ device_capacity`.
 The DeviceGovernor is the single source of truth for device byte budgets. Host RAM and
 disk are shared across all devices on a machine; per-device governors managing these
-resources independently would contend over the same physical memory. The HostGovernor
+resources independently would contend over the same physical memory. The HostLedger
 provides a single machine-wide authority for shared resources.
 
 ### D2: Communication outside EP, not inside
@@ -6962,10 +6962,10 @@ the general `Communicator` trait.
 parallelism and pipeline parallelism need the same primitives. One trait covers
 all distributed patterns with sub-groups for hybrid strategies.
 
-### D5: Single-machine uses DeviceGovernor + HostGovernor; ClusterCoordinator only for multi-node
+### D5: Single-machine uses DeviceGovernor + HostLedger; ClusterCoordinator only for multi-node
 
 **Decision:** For single-machine deployments, the per-device `DeviceGovernor` manages
-device memory and the `HostGovernor` arbitrates shared host resources. The
+device memory and the `HostLedger` arbitrates shared host resources. The
 `ClusterCoordinator` adds value only for cross-session optimizations (shared weight
 dedup, KV prefix sharing) or multi-node coordination.
 
@@ -7057,24 +7057,24 @@ until real models with sharding annotations exist.
 
 ### D7: Host RAM and disk are per-machine shared resources, not per-device
 
-**Decision:** `host_ram_limit` and `disk_spill_limit` are owned by the HostGovernor
+**Decision:** `host_ram_limit` and `disk_spill_limit` are owned by the HostLedger
 (one per machine), not by individual DeviceGovernors.
 
 **Rationale:** Host RAM and disk are physically shared across all devices on a machine.
 If each of N devices independently manages a `host_ram_limit`, they collectively risk
-claiming N× the available memory. A single HostGovernor with a global view prevents
+claiming N× the available memory. A single HostLedger with a global view prevents
 this contention and provides fair cross-device arbitration.
 
 ### D8: MemoryTopology is trait-based, not a closed enum
 
 **Decision:** `MemoryTopology` is a struct with trait-object fields
-(`Vec<Arc<dyn DeviceGovernor>>` + `Arc<dyn HostGovernor>`) plus a `#[non_exhaustive]`
+(`Vec<Arc<dyn DeviceGovernor>>` + `Arc<dyn HostLedger>`) plus a `#[non_exhaustive]`
 `TopologyKind` for logging/metrics. Upper layers never match on topology kind for
 control flow — they use trait methods exclusively.
 
 **Rationale:** A closed enum forces all match sites to update when a new hardware
 topology appears. Trait objects let new topologies (e.g., `UnifiedGovernor`
-implementing both `DeviceGovernor` and `HostGovernor`) slot in without changing
+implementing both `DeviceGovernor` and `HostLedger`) slot in without changing
 upper layers. The enum approach would break on every new device class (CXL memory,
 new NPU architectures, disaggregated memory pools).
 
@@ -7208,9 +7208,9 @@ Unified across all design documents:
 - Heat-based LRU admission for experts.
 - Lease/pin lifecycle with completion fences.
 - DeviceGovernor sub-budgets (KV vs expert) with hysteresis.
-- DeviceGovernor is the first priority (already partially wired as `ResourceGovernor`).
+- DeviceGovernor is the first priority (already partially wired as `ResourcePlan`).
 
-### Phase 2: Governor Wiring + HostGovernor
+### Phase 2: Governor Wiring + HostLedger
 
 *Maps to DESIGN.md §26.11.*
 
@@ -7220,9 +7220,9 @@ Unified across all design documents:
 - Coordinated KV + expert sub-budget rebalancing.
 - Lowering-triggered live eviction (tiered: background → paused → running → interactive).
 - Auto mode with real capacity detection from EP device queries.
-- **HostGovernor wiring:** host RAM quota management, per-device usage tracking,
+- **HostLedger wiring:** host RAM quota management, per-device usage tracking,
   cross-device arbitration for offload pages.
-- DeviceGovernor → HostGovernor integration for VRAM eviction → host RAM offload flow.
+- DeviceGovernor → HostLedger integration for VRAM eviction → host RAM offload flow.
 - Exhaustively check `PressureProtocol.cfg`, then run deterministic
   grant/cancel/timeout/reconfigure/reclaim schedules through the independent
   refinement checker. Every successful ticket owns its exact charged bytes,
@@ -7242,13 +7242,13 @@ Unified across all design documents:
 - `ClusterCoordinator` Strategy 2 (shared weights + shared KV pool).
 - Expert migration between GPUs based on heat.
 - InProcess `Communicator` for testing.
-- `MemoryTopology::Discrete` with multi-device HostGovernor arbitration.
+- `MemoryTopology::Discrete` with multi-device HostLedger arbitration.
 
 ### Phase 4: Cross-Node
 
 - Thunderbolt 5 `Communicator` for Mac Studio cluster.
 - RDMA `Communicator` for data center.
-- `ClusterCoordinator` above per-node `HostGovernor`s (global cross-node role).
+- `ClusterCoordinator` above per-node `HostLedger`s (global cross-node role).
 - Cross-node expert migration via Communicator.
 - Cross-node prefix cache lookup.
 
@@ -7338,9 +7338,9 @@ All questions consolidated from source documents, with decisions.
 
 ### From governor split / topology (§4, §5, §9)
 
-13. **HostGovernor pinned vs pageable allocation.** Should HostGovernor allocate pinned
+13. **HostLedger pinned vs pageable allocation.** Should HostLedger allocate pinned
     vs pageable host memory separately?
-    **Decision:** Bounded pinned pool + pageable overflow. HostGovernor maintains
+    **Decision:** Bounded pinned pool + pageable overflow. HostLedger maintains
     a configurable pinned pool (default: 10% of host RAM).
     `HostMemoryClass::PinnedDma` is strict and fails rather than silently
     returning pageable memory; ordinary offload requests use `Pageable`.
@@ -7376,13 +7376,13 @@ All questions consolidated from source documents, with decisions.
 - [DISTRIBUTED_RUNTIME.md](../distributed/DISTRIBUTED_RUNTIME.md) — Communicator abstraction & multi-device inference
 - [SCHEDULING.md](../archive/genai/SCHEDULING.md) — Adaptive scheduling, EP negotiation protocol
 - `crates/nxrt-ep-api/src/provider.rs` — ExecutionProvider trait
-- `crates/nxrt-scheduler/src/governor.rs` — DeviceGovernor implementation (originally ResourceGovernor)
+- `crates/nxrt-scheduler/src/governor.rs` — DeviceGovernor implementation (originally ResourcePlan)
 
 ### Ordinary-lease pressure capability
 
-`MemoryGovernor::pressure_registry(tier)` optionally exposes one
+`MemoryAuthority::pressure_registry(tier)` optionally exposes one
 `PressureRegistry` for the physical authority/tier books used by that governor
-and its leases. Built-in `LedgerGovernor` admission releases its claim gate before
+and its leases. Built-in `MemoryLedger` admission releases its claim gate before
 asking registered idle holders, and retries actual accounting for reserve,
 lease growth and sibling replacement. Registrations are weak, cancellable owned
 tokens. Callback reports are advisory; they cannot create a grant. Recursive

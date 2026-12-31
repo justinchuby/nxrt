@@ -1415,7 +1415,7 @@ fn native_component_close_allocation_failure_keeps_the_session_handle_and_contin
     let package = native_random_component_package()?;
     let expected = native_component_stream_reference(package.path())?;
     let policy = host_authority::shared_host_policy()?;
-    let mut engine = Engine::from_dir_with_memory_authority_provider(
+    let mut engine = Engine::from_dir_with_resources(
         package.path(),
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,

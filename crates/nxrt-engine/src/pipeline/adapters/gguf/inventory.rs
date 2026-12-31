@@ -1,6 +1,6 @@
 //! Fund ordinary saved source descriptors without authorizing a model target.
 use super::super::source_inventory::{SourceFactor, SourceFactors};
-use super::{Holder, MemoryGovernor, inspect_header};
+use super::{Holder, MemoryAuthority, inspect_header};
 use anyhow::{Context, ensure};
 use nxrt_metadata::{
     AdapterArtifact, AdapterScaleEncoding, AdapterWeightArtifact, AdapterWeightFormat,
@@ -16,7 +16,7 @@ fn discover(
     header: &Header<'_>,
     artifact: &AdapterArtifact,
     weight: &AdapterWeightArtifact,
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
 ) -> anyhow::Result<SourceFactors> {
     let alpha = header.alpha(&weight.scale_encoding)?;
     if let Some(alpha) = alpha
@@ -58,7 +58,7 @@ pub(crate) fn inspect_source(
     root: &Path,
     weight: &AdapterWeightArtifact,
     artifact: &AdapterArtifact,
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
 ) -> anyhow::Result<GgufSourceInventory> {
     ensure!(
         weight.format == AdapterWeightFormat::Gguf,
@@ -99,7 +99,7 @@ pub(crate) fn inspect_source(
 mod tests {
     use super::*;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use nxrt_metadata::AdapterFactorStorage;
     use nxrt_model_io::{ScalarFactorStorage, gguf_lora::Source};
     fn string(bytes: &mut Vec<u8>, value: &str) {
@@ -180,7 +180,7 @@ mod tests {
         for packed in [false, true] {
             let (bytes, header_len) = fixture(packed, false);
             std::fs::write(root.path().join("adapter.gguf"), &bytes).unwrap();
-            let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, 1 << 20, 0));
             let found =
                 inspect_source(root.path(), &artifact.weights[0], &artifact, &books).unwrap();
             let materialized = Source::from_bytes(
@@ -233,16 +233,16 @@ mod tests {
             .unwrap()
             .set_len(1 << 27)
             .unwrap();
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 64 << 10, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 64 << 10, 0));
         let found = inspect_source(root.path(), &artifact.weights[0], &artifact, &books).unwrap();
         assert_eq!(found.factors.entries.len(), 1);
         drop(found);
         assert_eq!(books.used(Tier::Host), 0);
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 32, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 32, 0));
         assert!(inspect_source(root.path(), &artifact.weights[0], &artifact, &books).is_err());
         assert_eq!(books.used(Tier::Host), 0);
         std::fs::write(&path, fixture(false, true).0).unwrap();
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 64 << 10, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 64 << 10, 0));
         let error = match inspect_source(root.path(), &artifact.weights[0], &artifact, &books) {
             Err(e) => format!("{e:#}"),
             Ok(_) => panic!("unknown GGUF semantics accepted"),

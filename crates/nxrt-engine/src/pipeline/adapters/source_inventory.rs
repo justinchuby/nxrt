@@ -41,7 +41,7 @@ impl SourceInventory {
         root: &std::path::Path,
         weight: &nxrt_metadata::AdapterWeightArtifact,
         artifact: &nxrt_metadata::AdapterArtifact,
-        authority: &dyn super::MemoryGovernor,
+        authority: &dyn super::MemoryAuthority,
     ) -> anyhow::Result<Self> {
         use nxrt_metadata::AdapterWeightFormat;
         let (factors, snapshot) = match weight.format {

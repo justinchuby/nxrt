@@ -2,7 +2,7 @@
 use super::native_proposer_state::{NativeProposerPortableLayout, NativeProposerState};
 use super::*;
 use crate::native_decode::{NativePastPortableLayout, NativePastSnapshot, NativeStateFileLimits};
-use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryAuthority, MemoryLease};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -33,7 +33,7 @@ fn add(a: u64, b: u64) -> anyhow::Result<u64> {
         "complete Native state size overflows; reduce the retained target and proposer state",
     )
 }
-fn reserve(memory: &dyn MemoryGovernor, bytes: u64) -> anyhow::Result<MemoryLease> {
+fn reserve(memory: &dyn MemoryAuthority, bytes: u64) -> anyhow::Result<MemoryLease> {
     super::native_session_snapshot::reserve(memory, bytes).context("admit complete Native state metadata before allocating; release Host/process headroom or reduce explicit file limits")
 }
 // Reuse the existing fixed allowance, rather than charging a second grant for

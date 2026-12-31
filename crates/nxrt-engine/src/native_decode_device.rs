@@ -408,10 +408,10 @@ mod tests {
     #[test]
     fn governed_plugin_reports_missing_native_factory_at_cold_preparation() {
         use nxrt_memory_api::DeviceKey;
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
         use std::sync::Arc;
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024,

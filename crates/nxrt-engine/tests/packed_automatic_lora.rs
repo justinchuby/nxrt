@@ -89,59 +89,24 @@ fn observed(
     request.options.execution_ticket = Some(owner.ticket());
     engine.generate(request)
 }
-struct ProcessPolicy {
-    manager: nxrt_memory_governor::ProcessMemoryManager,
-}
-impl nxrt_engine::MemoryAuthorityProvider for ProcessPolicy {
-    fn host_authority(
-        &self,
-        host: u64,
-        disk: u64,
-    ) -> anyhow::Result<nxrt_engine::HostMemoryAuthority> {
-        Ok(nxrt_engine::HostMemoryAuthority::new(host, disk))
-    }
-    fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
-        self.manager.clone()
-    }
-    fn validate_limit(
-        &self,
-        _: &nxrt_engine::DeviceCompatibilityDomain,
-        _: nxrt_engine::ResourceLimit,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    fn authority(
-        &self,
-        domain: &nxrt_engine::DeviceCompatibilityDomain,
-        bytes: u64,
-    ) -> anyhow::Result<nxrt_engine::DeviceMemoryAuthority> {
-        Ok(nxrt_engine::DeviceMemoryAuthority::new(
-            domain.clone(),
-            bytes,
-        ))
-    }
-}
 
 #[test]
 fn square_packed_axes_refuse_in_out_and_valid_reload_reuses_process_authority() -> anyhow::Result<()>
 {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, ProcessMemoryLimits};
     let root = tempfile::tempdir()?;
     fixture::build(root.path(), &source(), 4)?;
     fixture::square(root.path(), "in_out")?;
-    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+    let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
         host_bytes: 64 * 1024 * 1024,
         ..ProcessMemoryLimits::UNLIMITED
     })?;
-    let policy = std::sync::Arc::new(ProcessPolicy {
-        manager: manager.clone(),
-    });
-    let error = match Engine::from_dir_with_memory_authority_provider(
-        root.path(),
-        config(),
-        policy.clone(),
-    ) {
+    let policy = std::sync::Arc::new(nxrt_engine::ResourceManager::with_registry(
+        nxrt_engine::ResourceLimits::default().vram_limit,
+        manager.clone(),
+    ));
+    let error = match Engine::from_dir_with_resources(root.path(), config(), policy.clone()) {
         Ok(_) => anyhow::bail!("square packed coefficients must still require explicit OutIn axes"),
         Err(error) => error,
     };
@@ -153,8 +118,7 @@ fn square_packed_axes_refuse_in_out_and_valid_reload_reuses_process_authority() 
         "failed factory releases source/session allocations"
     );
     fixture::square(root.path(), "out_in")?;
-    let mut engine =
-        Engine::from_dir_with_memory_authority_provider(root.path(), config(), policy)?;
+    let mut engine = Engine::from_dir_with_resources(root.path(), config(), policy)?;
     let metrics = std::sync::Arc::new(nxrt_engine::execution_metrics::ExecutionMetrics::default());
     observed(&mut engine, &metrics, request(None))?;
     assert!(metrics.snapshot().ordinary_forwards > 0);

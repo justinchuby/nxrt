@@ -2626,7 +2626,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
 struct SlotPrefixes<'a> {
     store: Option<std::sync::Arc<nxrt_kv::TieredPrefixStore>>,
     identity: crate::native_decode::TieredPrefixIdentity,
-    memory: crate::memory_authority::EngineMemoryGovernor,
+    memory: crate::memory_authority::DomainBindings,
     recurrent: bool,
     radix: &'a mut RecurrentPrefixes,
     stats: &'a mut crate::config::RecurrentPrefixCacheStats,

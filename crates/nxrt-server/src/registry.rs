@@ -70,7 +70,7 @@ mod tests {
             if !disconnect {
                 assert!(load.take().unwrap().await.unwrap().is_err());
             }
-            let manager = nxrt_engine::MemoryAuthorityProvider::process_memory_manager(
+            let manager = nxrt_engine::ResourceManager::process_memory_manager(
                 registry.authorities_for_test(),
             );
             tokio::time::timeout(Duration::from_secs(30), async {

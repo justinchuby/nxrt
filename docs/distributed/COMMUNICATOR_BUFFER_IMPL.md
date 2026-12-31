@@ -238,8 +238,8 @@ role to the slice-1a pressure conformance.
 
 ## 7. Slice-1a `pressure.rs` follow-ups folded in
 
-Two non-blocking review follow-ups on the slice-1a `HostGovernor` pressure
-protocol (`crates/nxrt-scheduler/src/pressure.rs`), file-disjoint from the
+Two non-blocking review follow-ups on the slice-1a `HostLedger` pressure
+protocol (`crates/nxrt-memory-governor/src/pressure.rs`), file-disjoint from the
 1b work:
 
 1. **Reap terminal ledger entries on cancel-drop.** `apply_cancel_locked` now

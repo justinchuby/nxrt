@@ -51,7 +51,7 @@ impl Drop for RoutedResidencyGuard {
 
 pub(super) struct PhysicalAdmission {
     pub(super) allocator: Arc<crate::vmm_allocator::CudaVmmAllocator>,
-    pub(super) governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+    pub(super) governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
 }
 
 pub(super) struct RouteWeightReservation {

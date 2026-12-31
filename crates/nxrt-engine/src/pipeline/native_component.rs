@@ -567,7 +567,7 @@ impl NativeComponentSet {
     pub(crate) fn host_tensor_allocator(
         &self,
         authority: nxrt_memory_governor::MemoryAuthorityId,
-        manager: &nxrt_memory_governor::ProcessMemoryManager,
+        manager: &nxrt_memory_governor::AllocationRegistry,
     ) -> anyhow::Result<Option<nxrt_session::HostTensorAllocator>> {
         let mut foreign = None;
         for component in self.components.values() {
@@ -2553,7 +2553,7 @@ impl NativeProposerGraph {
     #[cfg(test)]
     pub(crate) fn assert_semantic_host_authority(
         &self,
-        memory: &dyn nxrt_memory_governor::MemoryGovernor,
+        memory: &dyn nxrt_memory_governor::MemoryAuthority,
     ) -> anyhow::Result<()> {
         let components = self.locked_components()?;
         let actual = components
@@ -2955,7 +2955,7 @@ mod mtp_execution_tests {
     fn native_managed_private_graph_uses_actual_host_funding_without_snapshot_service()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let root = tempfile::tempdir()?;
         let path = root.path().join("managed.onnx.textproto");
         std::fs::write(
@@ -2971,7 +2971,7 @@ mod mtp_execution_tests {
             }
         "#,
         )?;
-        let governor = crate::engine::EngineResourceGovernor::new(
+        let governor = crate::engine::EngineResources::new(
             crate::ResourceLimits {
                 host_ram_limit: crate::ResourceLimit::Bytes(16 * 1024 * 1024),
                 vram_limit: crate::ResourceLimit::Bytes(1024),
@@ -3072,7 +3072,7 @@ mod mtp_execution_tests {
     -> anyhow::Result<()> {
         use nxrt_loader::proto::onnx;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         use prost::Message;
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-qwen35-mtp/model.onnx.textproto");
@@ -3110,7 +3110,7 @@ mod mtp_execution_tests {
         let path = root.path().join("head.onnx");
         std::fs::write(root.path().join("head.weights.bin"), payload)?;
         std::fs::write(&path, model.encode_to_vec())?;
-        let governor = crate::engine::EngineResourceGovernor::new(
+        let governor = crate::engine::EngineResources::new(
             crate::ResourceLimits {
                 host_ram_limit: crate::ResourceLimit::Bytes(16 * 1024 * 1024),
                 vram_limit: crate::ResourceLimit::Bytes(1024),

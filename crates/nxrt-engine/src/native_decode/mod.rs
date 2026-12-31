@@ -3382,7 +3382,7 @@ impl NativeDecodeSession {
     /// pool, which is the common case and not a failure.
     pub fn adopt_memory_governor(
         &self,
-        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        governor: &dyn nxrt_memory_governor::MemoryAuthority,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> anyhow::Result<u64> {

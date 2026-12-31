@@ -5182,7 +5182,7 @@ mod tests {
     fn streamed_workspace_is_required_and_warm_loans_make_no_issuer_calls() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_ep_api::{DevicePtrMut, ExecutionProvider};
-        use nxrt_memory_governor::{HolderId, HostWorkspacePool, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool};
         for (arithmetic, format, budget) in [
             (ActivationArithmetic::Float32, BlockFormat::Mxfp4, 0),
             (ActivationArithmetic::Float32, BlockFormat::Q8_0, 1 << 20),
@@ -5203,7 +5203,7 @@ mod tests {
             let mut y = Owned::zeros_f32(&[m, n]);
             let books = RecordingGovernor::new_host(1 << 20);
             let memory = books.weight_memory(HolderId::new(13));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
             let resources = crate::CpuMemoryResources::new(memory.clone(), Default::default())
                 .unwrap()
@@ -5406,7 +5406,7 @@ mod tests {
     #[test]
     fn governed_projection_refusal_matches_streaming_for_all_formats_storage_and_layouts() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         for name in [
             "mxfp4", "iq4_nl", "iq4_xs", "iq3_s", "iq3_xxs", "iq2_s", "iq2_xs", "iq2_xxs", "iq1_s",
             "iq1_m", "q2_k", "q3_k", "q5_k", "q6_k", "q8_0",
@@ -5433,8 +5433,7 @@ mod tests {
                 for constant in [false, true] {
                     for strided in [false, true] {
                         for budget in [0, bytes - 1] {
-                            let governor =
-                                LedgerGovernor::new(LeaseLedger::new(0, budget as u64, 0));
+                            let governor = MemoryLedger::new(LeaseLedger::new(0, budget as u64, 0));
                             let memory =
                                 crate::DerivedWeightMemory::governed(&governor, HolderId::new(13))
                                     .unwrap();
@@ -5517,10 +5516,10 @@ mod tests {
     #[test]
     fn provider_factories_share_derived_grants_with_host_kv_and_recover_after_release() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let (k, n) = (32, 2);
         let bytes = (k * n * 4) as u64;
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes + 16, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, bytes + 16, 0));
         let kv = governor
             .reserve(Tier::Host, 16, MemoryRole::KvCache, HolderId::new(1))
             .unwrap();
@@ -6309,10 +6308,10 @@ mod tests {
     #[test]
     fn derived_block_weight_state_shares_funding_without_a_semantic_codec() {
         use nxrt_memory_api::{DeviceKey, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let (k, n) = (32, 2);
         let bytes = (k * n * 4) as u64;
-        let books = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, bytes, 0));
+        let books = MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, bytes, 0));
         let resources = crate::CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(41)).unwrap(),
             crate::CpuWeightCacheLimits {

@@ -586,15 +586,15 @@ impl nxrt_ir::TensorByteStorage for ProjectionScaleBytes {
 // admissions. It never changes production allocation policy.
 #[cfg(test)]
 thread_local! {
-    static SCALE_CONVERSION_PRESSURE: std::cell::RefCell<Option<(nxrt_memory_governor::ProcessMemoryManager, u64)>> = const { std::cell::RefCell::new(None) };
+    static SCALE_CONVERSION_PRESSURE: std::cell::RefCell<Option<(nxrt_memory_governor::AllocationRegistry, u64)>> = const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
 fn with_scale_conversion_pressure_for_test<T>(
-    manager: &nxrt_memory_governor::ProcessMemoryManager,
+    manager: &nxrt_memory_governor::AllocationRegistry,
     expected_bytes: u64,
     run: impl FnOnce() -> T,
 ) -> T {
-    struct Guard(Option<(nxrt_memory_governor::ProcessMemoryManager, u64)>);
+    struct Guard(Option<(nxrt_memory_governor::AllocationRegistry, u64)>);
     impl Drop for Guard {
         fn drop(&mut self) {
             SCALE_CONVERSION_PRESSURE.with(|slot| *slot.borrow_mut() = self.0.take());
@@ -1602,42 +1602,13 @@ mod tests {
     #[test]
     fn native_engine_auxiliary_half_scales_refuse_retry_and_outlive_engine() -> anyhow::Result<()> {
         use crate::{
-            DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineConfig, EngineDecodeBackend,
-            GeneratePrompt, GenerateRequest, MemoryAuthorityProvider, NativeDecodeDevice,
+            EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
             ResourceLimit, ResourceLimits,
         };
         use nxrt_loader::proto::onnx;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, ProcessMemoryLimits};
         use prost::Message;
-        struct Policy(ProcessMemoryManager);
-        impl MemoryAuthorityProvider for Policy {
-            fn host_authority(
-                &self,
-                host_bytes: u64,
-                disk_bytes: u64,
-            ) -> anyhow::Result<crate::HostMemoryAuthority> {
-                Ok(crate::HostMemoryAuthority::new(host_bytes, disk_bytes))
-            }
-
-            fn process_memory_manager(&self) -> ProcessMemoryManager {
-                self.0.clone()
-            }
-            fn validate_limit(
-                &self,
-                _: &DeviceCompatibilityDomain,
-                _: ResourceLimit,
-            ) -> anyhow::Result<()> {
-                Ok(())
-            }
-            fn authority(
-                &self,
-                domain: &DeviceCompatibilityDomain,
-                bytes: u64,
-            ) -> anyhow::Result<DeviceMemoryAuthority> {
-                Ok(DeviceMemoryAuthority::new(domain.clone(), bytes))
-            }
-        }
         fn copy_fixture(source: &Path, target: &Path) -> std::io::Result<()> {
             std::fs::create_dir_all(target)?;
             for entry in std::fs::read_dir(source)? {
@@ -1737,15 +1708,18 @@ mod tests {
         assert_eq!(expected.len(), 2);
         drop(plain);
         let converted_bytes = u64::try_from(n * 4)?;
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: converted_bytes - 1,
             ..ProcessMemoryLimits::UNLIMITED
         })?;
-        let policy = Arc::new(Policy(manager.clone()));
+        let policy = Arc::new(crate::ResourceManager::with_registry(
+            ResourceLimits::default().vram_limit,
+            manager.clone(),
+        ));
         // Keep the old total-limit case as an independent early-load refusal.
         // It cannot promise a projection-stage error: genuine head preparation
         // may consume the finite capacity first.
-        let early = Engine::from_dir_with_memory_authority_provider(
+        let early = Engine::from_dir_with_resources(
             directory.path(),
             config(SpeculativeMode::Mtp(resolved.public_config.clone())),
             policy.clone(),
@@ -1771,7 +1745,7 @@ mod tests {
         drop(early);
         manager.set_process_limit(Tier::Host, 8 * 1024 * 1024)?;
         let error = with_scale_conversion_pressure_for_test(&manager, converted_bytes, || {
-            Engine::from_dir_with_memory_authority_provider(
+            Engine::from_dir_with_resources(
                 directory.path(),
                 config(SpeculativeMode::Mtp(resolved.public_config.clone())),
                 policy.clone(),
@@ -1787,7 +1761,7 @@ mod tests {
         assert_eq!(manager.process_used(Tier::Host), 0);
         assert!(manager.snapshot()?.allocations.is_empty());
         manager.set_process_limit(Tier::Host, 8 * 1024 * 1024)?;
-        let mut engine = Engine::from_dir_with_memory_authority_provider(
+        let mut engine = Engine::from_dir_with_resources(
             directory.path(),
             config(SpeculativeMode::Mtp(resolved.public_config)),
             policy,
@@ -1837,12 +1811,12 @@ mod tests {
         limit: u64,
     ) -> (
         nxrt_ep_cpu::CpuMemoryResources,
-        nxrt_memory_governor::ProcessMemoryManager,
-        Arc<nxrt_memory_governor::LedgerGovernor>,
+        nxrt_memory_governor::AllocationRegistry,
+        Arc<nxrt_memory_governor::MemoryLedger>,
     ) {
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-        let manager = ProcessMemoryManager::new().unwrap();
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
+        let manager = AllocationRegistry::new().unwrap();
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             nxrt_memory_api::DeviceKey::HOST,
             0,
             limit,
@@ -1862,7 +1836,7 @@ mod tests {
     fn half_projection_scales_admit_before_conversion_and_retain_final_physical_owner()
     -> anyhow::Result<()> {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         for (dtype, raw) in [
             (IrDataType::Float16, vec![0x00, 0x3c, 0x00, 0xc0]),
             (IrDataType::BFloat16, vec![0x80, 0x3f, 0x00, 0xc0]),
@@ -1924,7 +1898,7 @@ mod tests {
     fn half_projection_scale_validation_and_nonfinite_bits_preserve_source_semantics()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let (resources, manager, governor) = projection_scale_resources(16);
         for (dtype, raw) in [
             (
@@ -1998,7 +1972,7 @@ mod tests {
     fn native_half_scale_projection_uses_actual_host_domain_after_source_drop() -> anyhow::Result<()>
     {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         for (dtype, raw) in [
             (IrDataType::Float16, vec![0x00, 0x3c, 0x00, 0xc0]),
             (IrDataType::BFloat16, vec![0x80, 0x3f, 0x00, 0xc0]),
@@ -2695,7 +2669,7 @@ mod tests {
         use nxrt_ir::{DataType, TensorByteStorage, TensorBytes, TensorData, ValueId, WeightRef};
         use nxrt_memory_api::{DeviceKey, Tier};
         use nxrt_memory_governor::{
-            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger,
         };
         #[derive(Debug)]
         struct SharedBytes(Arc<ProcessorArray<u8>>);
@@ -2726,13 +2700,13 @@ mod tests {
             ))
         }
         for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
-            let memory = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let memory = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 64,
                 0,
             )));
-            let manager = ProcessMemoryManager::new()?;
+            let manager = AllocationRegistry::new()?;
             let scope = ProcessorAllocationScope::external_host(memory.clone(), &manager)?;
             let bytes: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
                 .into_iter()

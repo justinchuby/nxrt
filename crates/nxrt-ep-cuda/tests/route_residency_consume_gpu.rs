@@ -74,7 +74,7 @@ use nxrt_ir::weight_layout::{
     ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout, WeightRegionCatalog,
 };
 use nxrt_memory_api::{DeviceAllocator, DeviceKey, MemoryRole};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
 // ---------------------------------------------------------------------------
 // Fault-injection seam (mirrors coarse_residency_plan_gpu.rs). The consumer's
@@ -161,9 +161,9 @@ fn provider_or_skip(label: &str) -> Option<CudaExecutionProvider> {
     }
 }
 
-fn make_governor(device_bytes: u64, host_bytes: u64) -> &'static LedgerGovernor {
+fn make_governor(device_bytes: u64, host_bytes: u64) -> &'static MemoryLedger {
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), device_bytes, host_bytes, 0);
-    Box::leak(Box::new(LedgerGovernor::new(ledger)))
+    Box::leak(Box::new(MemoryLedger::new(ledger)))
 }
 
 struct TestPools {
@@ -174,7 +174,7 @@ struct TestPools {
 fn make_pools(
     provider: &CudaExecutionProvider,
     pool_bytes: usize,
-    governor: &'static LedgerGovernor,
+    governor: &'static MemoryLedger,
 ) -> Option<TestPools> {
     let device_ordinal = 0_i32;
     let context = provider.runtime().cuda_context();
@@ -222,7 +222,7 @@ fn build_precommitted_allocator(
     n_experts: usize,
     gran: usize,
     pool_bytes: usize,
-    governor: &'static LedgerGovernor,
+    governor: &'static MemoryLedger,
     holder: HolderId,
 ) -> (Arc<CudaVmmAllocator>, u64) {
     let context = provider.runtime().cuda_context();

@@ -4,7 +4,7 @@ use super::*;
 use nxrt_ep_api::resources::{ExecutionResources, ResourceClass};
 use nxrt_ep_api::sources::ResourceMappingAdmission;
 use nxrt_memory_api::DeviceKey;
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 use prost::Message;
 
 struct ModelFiles(std::path::PathBuf);
@@ -282,8 +282,8 @@ fn check_loaded_sources(q4: bool) {
     std::fs::write(files.0.join("banks.bin"), bank_file).unwrap();
     let model_path = files.0.join("model.onnx");
     std::fs::write(&model_path, model.encode_to_vec()).unwrap();
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         256 << 20,

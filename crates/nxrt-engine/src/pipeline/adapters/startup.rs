@@ -71,7 +71,7 @@ pub(crate) fn declaration(
 pub(crate) fn register(
     service: AdapterServiceContract,
     adapters: &[crate::StartupLoraAdapter],
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
     without_apply: bool,
     cache_max_entries: usize,
 ) -> anyhow::Result<StartupSources> {
@@ -173,7 +173,7 @@ pub(crate) fn register(
 mod tests {
     use super::*;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     mod wire {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -197,7 +197,7 @@ mod tests {
     fn startup_count_refusal_precedes_catalogue_allocation_and_file_admission() {
         let declaration = service();
         let ledger = LeaseLedger::new(0, 0, 0);
-        let books = LedgerGovernor::new(ledger.clone());
+        let books = MemoryLedger::new(ledger.clone());
         let adapters = [crate::StartupLoraAdapter {
             path: std::path::PathBuf::from("missing-oversized-startup.gguf"),
             scale: 1.,
@@ -254,7 +254,7 @@ mod tests {
         fs::write(&path, container(Some((6, (-2f32).to_le_bytes())))).unwrap();
         let adapters = [crate::StartupLoraAdapter { path, scale: -0.5 }];
         let ledger = LeaseLedger::new(0, 1024, 0);
-        let books = LedgerGovernor::new(ledger.clone());
+        let books = MemoryLedger::new(ledger.clone());
         let error = register(service(), &adapters, &books, false, 2)
             .err()
             .expect("real GGUF header/index admission must exceed the limited backing budget");
@@ -300,7 +300,7 @@ mod tests {
             path: path.clone(),
             scale: 0.5,
         }];
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 1 << 20, 0));
         for alpha in [None, Some((6, (-0.0f32).to_le_bytes()))] {
             fs::write(&path, container(alpha)).unwrap();
             let sources = register(service(), &adapters, &books, false, 2).unwrap();

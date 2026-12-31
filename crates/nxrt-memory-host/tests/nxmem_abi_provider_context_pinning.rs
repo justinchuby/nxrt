@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use nxrt_memory_abi::{NXMEM_CAP_ALLOCATOR, NXMEM_CAP_DEFERRED_RELEASE};
 use nxrt_memory_api::{DeviceAllocator, DeviceKey};
-use nxrt_memory_governor::{ProcessMemoryManager, RegisteredMemoryContext};
+use nxrt_memory_governor::{AllocationRegistry, RegisteredMemoryContext};
 use nxrt_memory_host::{MemoryPlugin, PluginAllocator};
 
 #[path = "support/testplugin.rs"]
@@ -33,7 +33,7 @@ fn load() -> MemoryPlugin {
     MemoryPlugin::load(testplugin::testplugin_path()).expect("the test plugin loads")
 }
 
-fn context(manager: &ProcessMemoryManager) -> RegisteredMemoryContext {
+fn context(manager: &AllocationRegistry) -> RegisteredMemoryContext {
     manager
         .register_provider_context(DeviceKey::HOST, "plugin context", Arc::new(ContextResource))
         .expect("the context registers")
@@ -63,7 +63,7 @@ fn open_bound(
 /// eventually returns passes for no pin at all.
 #[test]
 fn a_queued_release_blocks_provider_context_teardown_until_it_retires() {
-    let manager = Arc::new(ProcessMemoryManager::new().expect("manager"));
+    let manager = Arc::new(AllocationRegistry::new().expect("manager"));
     let registered = context(&manager);
     let plugin = load();
     let allocator = open_bound(&plugin, "lazy", &registered);
@@ -114,7 +114,7 @@ fn a_queued_release_blocks_provider_context_teardown_until_it_retires() {
 /// if teardown is otherwise prompt on an identical allocator.
 #[test]
 fn provider_context_teardown_is_not_blocked_without_a_queued_release() {
-    let manager = ProcessMemoryManager::new().expect("manager");
+    let manager = AllocationRegistry::new().expect("manager");
     let registered = context(&manager);
     let plugin = load();
     let allocator = open_bound(&plugin, "lazy", &registered);
@@ -136,7 +136,7 @@ fn provider_context_teardown_is_not_blocked_without_a_queued_release() {
 /// which is the only remaining correct move.
 #[test]
 fn a_retiring_provider_context_refuses_further_deferred_releases() {
-    let manager = ProcessMemoryManager::new().expect("manager");
+    let manager = AllocationRegistry::new().expect("manager");
     let registered = context(&manager);
     let plugin = load();
     let allocator = open_bound(&plugin, "lazy", &registered);
