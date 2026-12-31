@@ -186,7 +186,7 @@ fn a_cuda_session_can_route_internal_and_external_allocations_through_the_manage
 }
 
 #[test]
-fn registration_requires_the_exact_process_memory_manager() {
+fn registration_requires_the_exact_allocation_registry() {
     let _guard = ort_test_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

@@ -1103,7 +1103,7 @@ impl ModelRegistry {
         };
         let memory = self
             .authority_provider
-            .process_memory_manager()
+            .allocation_registry()
             .release_health()
             .map_err(|_| RegistryError)?;
         let mut report = crate::RuntimeHealthSnapshot {
@@ -2947,7 +2947,7 @@ mod tests {
             .authority_provider
             .host_authority(32 * 1024 * 1024, 1024 * 1024)
             .unwrap();
-        let manager = registry.authority_provider.process_memory_manager();
+        let manager = registry.authority_provider.allocation_registry();
         let alpha = registry.load("alpha").await.unwrap();
         let a = alpha.engine.memory_accounting.as_ref().unwrap().clone();
         assert_eq!(alpha.engine.native_slots.len(), 2);

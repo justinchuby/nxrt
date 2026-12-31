@@ -157,7 +157,7 @@ impl ResourceManager {
         Ok(resolved)
     }
 
-    pub fn process_memory_manager(&self) -> AllocationRegistry {
+    pub fn allocation_registry(&self) -> AllocationRegistry {
         self.process_memory_manager.clone()
     }
 
@@ -259,7 +259,7 @@ impl ResourceManager {
                 anyhow::anyhow!("Host resource lock poisoned, rebuild the resource scope")
             })?
             .as_ref()
-            .map(|h| h.governor())
+            .map(|h| h.ledger())
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "Host capacity is unknown, configure host_memory before requesting a lease"
@@ -277,7 +277,8 @@ impl ResourceManager {
             "engine already belongs to another resource scope, supply a fresh configuration"
         );
         let device = self.configured_limit()?;
-        if config.limits.vram_limit != ResourceLimit::Auto
+        if config.resources.is_none()
+            && config.limits.vram_limit != ResourceLimit::Auto
             && config.limits.vram_limit != crate::ResourceLimits::default().vram_limit
         {
             self.validate_limit(&DeviceCompatibilityDomain::Host, config.limits.vram_limit)?;
@@ -290,7 +291,7 @@ impl ResourceManager {
                 anyhow::anyhow!("Host resource lock poisoned, rebuild the resource scope")
             })?
             .as_ref()
-            && config.limits.host_ram_limit == ResourceLimit::Auto
+            && (config.resources.is_some() || config.limits.host_ram_limit == ResourceLimit::Auto)
         {
             config.limits.host_ram_limit = ResourceLimit::Bytes(host.host_limit());
         }
@@ -355,6 +356,15 @@ fn common_pool_enforces_both_limits_without_aliasing_devices() -> anyhow::Result
         [gpu.clone()],
     )?;
     let host = manager.host_ledger()?;
+    let mut bound = crate::EngineConfig::default();
+    manager.bind(&mut bound)?;
+    assert_eq!(bound.limits.host_ram_limit, ResourceLimit::Bytes(500 * M));
+    let separate = ResourceManager::host_memory(500 * M)?;
+    assert!(separate.bind(&mut bound).is_err());
+    assert!(resolve(&bound, Some(separate)).is_err());
+    host.ledger().set_limit(Tier::Host, 480 * M);
+    manager.bind(&mut bound)?;
+    assert_eq!(bound.limits.host_ram_limit, ResourceLimit::Bytes(480 * M));
     let device = manager.authority(&gpu, 450 * M)?;
     let other = manager.authority(&DeviceCompatibilityDomain::Cuda(1), 450 * M)?;
     let holder = HolderId::new(42);
@@ -364,9 +374,16 @@ fn common_pool_enforces_both_limits_without_aliasing_devices() -> anyhow::Result
     let child = weight.split_off(200 * M)?;
     assert_eq!(pool.used(), 400 * M);
     assert_eq!(host.available(Tier::Host), 200 * M);
+    let reporting = crate::memory_authority::EngineMemoryAccounting::new(
+        crate::memory_authority::DomainBindings::with_local(device.clone(), host.clone()),
+    );
+    assert_eq!(reporting.host_snapshot().headroom, 200 * M);
+    assert_eq!(reporting.device_snapshot().headroom, 50 * M);
     assert_eq!(device.available(Tier::Device), 50 * M);
     assert!(host.try_acquire(Tier::Host, 400 * M, role, holder).is_err());
     pool.set_limit(100 * M);
+    assert_eq!(reporting.host_snapshot().headroom, 0);
+    assert_eq!(reporting.device_snapshot().headroom, 0);
     drop(weight);
     assert_eq!(pool.used(), 200 * M);
     assert!(host.try_acquire(Tier::Host, 1, role, holder).is_err());

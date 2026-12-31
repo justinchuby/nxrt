@@ -2798,7 +2798,7 @@ mod admission_tests {
         };
         config.limits.host_ram_limit = ResourceLimit::Bytes(32 * 1024 * 1024);
         let provider = Arc::new(nxrt_engine::ResourceManager::new(config.limits.vram_limit));
-        let manager = provider.process_memory_manager();
+        let manager = provider.allocation_registry();
         let additions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = additions.clone();
         let error = match EngineDriver::start_inner(
@@ -2870,7 +2870,7 @@ mod admission_tests {
         let path = package.path().to_path_buf();
         let config = crate::tests::explicit_native_mtp_worker_config(&path);
         let provider = Arc::new(nxrt_engine::ResourceManager::new(config.limits.vram_limit));
-        let manager = provider.process_memory_manager();
+        let manager = provider.allocation_registry();
         let observed = manager.clone();
         let caller = thread::current().id();
         let (dropped_tx, dropped_rx) = std::sync::mpsc::sync_channel(1);
@@ -4441,7 +4441,7 @@ mod native_batch_queue_tests {
             ["tok22", "tok23", "tok24", "tok25"],
         )?;
         let mut engine = actual_ngram_engine(root.path())?;
-        let accounting = engine.governor().memory_accounting();
+        let accounting = engine.resources().memory_accounting();
         let control = nxrt_engine::pipeline::StreamingGenerationControl::new();
         let batches = Arc::new(Mutex::new(Vec::with_capacity(1)));
         let mut sink = CaptureSink {
@@ -4579,7 +4579,7 @@ mod native_batch_queue_tests {
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
         )?;
         let mut engine = actual_ngram_engine(root.path())?;
-        let accounting = engine.governor().memory_accounting();
+        let accounting = engine.resources().memory_accounting();
         let (events, mut receiver) = driver_event_channel(1);
         let mut sink = native_sink(events.clone());
         let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));

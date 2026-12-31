@@ -276,7 +276,7 @@ fn managed_workers_share_admitted_sources_and_isolate_equal_session_names() -> a
         // Even the first worker must use the admitted sources.
         fs::rename(path, path.with_extension("moved"))?;
         let mut first = factory.build_worker()?;
-        let accounting = first.governor().memory_accounting();
+        let accounting = first.resources().memory_accounting();
         let first_reply = first.generate_with_pipeline_request(input("same"))?;
         assert_eq!(first_reply.token_ids.as_slice(), tokens);
         {
@@ -295,7 +295,7 @@ fn managed_workers_share_admitted_sources_and_isolate_equal_session_names() -> a
                 .spawn(|| -> anyhow::Result<()> {
                     let mut second = factory.build_worker()?;
                     assert_eq!(
-                        second.governor().memory_accounting().host_authority_id(),
+                        second.resources().memory_accounting().host_authority_id(),
                         accounting.host_authority_id()
                     );
                     let mut biased = input("same");
@@ -2408,7 +2408,7 @@ fn generation_storage_policy_follows_live_branches() -> anyhow::Result<()> {
         };
         let mut engine =
             Engine::from_workflow_package(&archive, None, &config, 32.try_into()?, None)?;
-        let accounting = engine.governor().memory_accounting();
+        let accounting = engine.resources().memory_accounting();
         let parent = engine.create_session()?;
         let reply = engine.generate_in_session(parent, input("unused").request)?;
         assert_eq!(reply.token_ids.as_slice(), tokens);
@@ -2588,7 +2588,7 @@ fn generation_binds_governed_kv_and_prepared_components() -> anyhow::Result<()> 
         };
         assert_eq!(installed.load(Ordering::Relaxed), 1);
         assert!(group.active_session_count() >= 3);
-        let accounting = engine.governor().memory_accounting();
+        let accounting = engine.resources().memory_accounting();
         let parent = engine.create_session()?;
         let result = engine.generate_in_session(parent, input("unused").request)?;
         assert_eq!(result.token_ids.as_slice(), tokens);

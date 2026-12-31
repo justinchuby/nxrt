@@ -3488,7 +3488,7 @@ async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load
     let authorities = Arc::new(nxrt_engine::ResourceManager::new(
         config.engine_config.limits.vram_limit,
     ));
-    let manager = authorities.process_memory_manager();
+    let manager = authorities.allocation_registry();
     let measured = crate::state::build_handle_with_authorities(
         &spec("measure", true),
         &config.runtime_config(),
@@ -3542,7 +3542,7 @@ async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load
     let automatic_authorities = Arc::new(nxrt_engine::ResourceManager::new(
         automatic.engine_config.limits.vram_limit,
     ));
-    let automatic_manager = automatic_authorities.process_memory_manager();
+    let automatic_manager = automatic_authorities.allocation_registry();
     let rejected = crate::state::build_handle_with_authorities(
         &spec("automatic", true),
         &automatic.runtime_config(),

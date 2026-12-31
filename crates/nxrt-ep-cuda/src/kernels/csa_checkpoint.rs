@@ -624,7 +624,7 @@ mod tests {
         use nxrt_memory_governor::AllocationSettlementStatus;
         use std::time::Duration;
         let ep = CudaExecutionProvider::new_default().expect("CUDA device required with gpu-tests");
-        let manager = ep.process_memory_manager();
+        let manager = ep.allocation_registry();
         let fingerprint = || {
             manager
                 .snapshot()

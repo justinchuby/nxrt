@@ -439,7 +439,7 @@ impl ProcessorExternalAdmission {
     pub fn is_funded_by(&self, engine: &crate::Engine) -> bool {
         self.matches_domain(
             engine.governor.memory(),
-            &engine.governor.process_memory_manager(),
+            &engine.governor.allocation_registry(),
         )
     }
 
@@ -631,7 +631,7 @@ impl crate::Engine {
     pub fn external_host_allocation_scope(&self) -> anyhow::Result<ProcessorAllocationScope> {
         ProcessorAllocationScope::external_host(
             Arc::new(self.governor.memory().clone()),
-            &self.governor.process_memory_manager(),
+            &self.governor.allocation_registry(),
         )
     }
 
@@ -647,7 +647,7 @@ impl crate::Engine {
             } else {
                 self.workflow.processor_host_tensor_allocator(
                     memory.authority_id(Tier::Host),
-                    &self.governor.process_memory_manager(),
+                    &self.governor.allocation_registry(),
                 )?
             };
             // A primitive-only workflow has no provider allocator at all. Its
@@ -656,16 +656,16 @@ impl crate::Engine {
             let Some(allocator) = allocator else {
                 return ProcessorAllocationScope::external_host(
                     memory,
-                    &self.governor.process_memory_manager(),
+                    &self.governor.allocation_registry(),
                 );
             };
             return ProcessorAllocationScope::host(
                 memory,
-                &self.governor.process_memory_manager(),
+                &self.governor.allocation_registry(),
                 allocator,
             );
         }
-        ProcessorAllocationScope::external_host(memory, &self.governor.process_memory_manager())
+        ProcessorAllocationScope::external_host(memory, &self.governor.allocation_registry())
     }
 }
 
@@ -784,7 +784,7 @@ pub(crate) mod tests {
     fn assert_engine_scope_process_quota_and_last_owner(
         engine: crate::Engine,
     ) -> anyhow::Result<()> {
-        let manager = engine.governor.process_memory_manager();
+        let manager = engine.governor.allocation_registry();
         let scope = engine.processor_allocation_scope()?;
         let before = manager.process_used(Tier::Host);
         manager.set_process_limit(Tier::Host, before.checked_add(8).unwrap())?;

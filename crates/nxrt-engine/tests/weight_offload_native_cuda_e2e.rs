@@ -245,7 +245,7 @@ fn vram_limit_auto_enables_offload_or_fails_at_load() -> anyhow::Result<()> {
     };
 
     let used = engine
-        .governor()
+        .resources()
         .leased_bytes_on(nxrt_memory_api::Tier::Device);
     let limit = engine
         .resource_snapshot()

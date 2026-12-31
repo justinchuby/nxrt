@@ -160,7 +160,7 @@ impl ManagedLoadOptions {
         let allocator = HostTensorAllocator::new(cpu.clone())?;
         let scope = crate::ProcessorAllocationScope::host(
             Arc::new(governor.memory().clone()),
-            &governor.process_memory_manager(),
+            &governor.allocation_registry(),
             allocator.clone(),
         )?;
         Ok(Self {

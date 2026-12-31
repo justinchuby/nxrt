@@ -115,7 +115,7 @@ fn sealed_weights_share_native_admission_and_refuse_capture_before_allocation() 
     )
     .expect("sealed native admission regression requires CUDA");
     let runtime = provider.runtime();
-    let manager = provider.process_memory_manager();
+    let manager = provider.allocation_registry();
     let bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
     let before = manager.snapshot().unwrap().allocations.len();
     let counts = provider.device_allocation_counts().unwrap();

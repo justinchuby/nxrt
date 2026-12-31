@@ -2343,18 +2343,18 @@ impl Engine {
     }
 
     /// Access the engine-owned Resource Governor handle.
-    pub fn governor(&self) -> &EngineResources {
+    pub fn resources(&self) -> &EngineResources {
         &self.governor
     }
 
     /// Convenience snapshot of configured and live resource state.
     pub fn resource_snapshot(&self) -> ResourceSnapshot {
-        self.governor().snapshot()
+        self.resources().snapshot()
     }
 
     /// Bytes by which the device memory ledger exceeds its live ceiling.
     pub fn device_oversubscribed_bytes(&self) -> u64 {
-        self.governor().device_oversubscribed_bytes()
+        self.resources().device_oversubscribed_bytes()
     }
 
     /// Static weight placement computed from `device_policy` at model load.
@@ -2371,7 +2371,7 @@ impl Engine {
         &self,
         limit: ResourceLimit,
     ) -> Result<ResourceChange, EngineResourceError> {
-        self.governor().set_vram_limit(limit)
+        self.resources().set_vram_limit(limit)
     }
 
     /// Cumulative KV page activity: allocations, frees, and evictions.

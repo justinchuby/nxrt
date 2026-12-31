@@ -376,7 +376,7 @@ mod native_owner_pressure_tests {
             "ordinary existing allocation policy must not opt in merely because the backend is Native"
         );
         let memory = engine.governor.memory();
-        let process = engine.governor.process_memory_manager();
+        let process = engine.governor.allocation_registry();
         let before = (memory.used(Tier::Host), process.process_used(Tier::Host));
         let error = target.validate_historical_host_arena().expect_err("missing actual ordinary Host funding proof must refuse readiness, never mean unmanaged success");
         assert!(
@@ -490,7 +490,7 @@ mod native_owner_pressure_tests {
             assert!(format!("{rejected:#}").contains("poison"), "{rejected:#}");
             drop(rejected);
             let memory = engine.governor.memory().clone();
-            let process = engine.governor.process_memory_manager();
+            let process = engine.governor.allocation_registry();
             drop((head, tokens, engine));
             assert_eq!(
                 memory.used(Tier::Host),

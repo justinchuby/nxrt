@@ -2982,7 +2982,7 @@ mod mtp_execution_tests {
             0,
         )?;
         let books = governor.memory().clone();
-        let manager = governor.process_memory_manager();
+        let manager = governor.allocation_registry();
         let memory = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, Arc::new(books.clone()))?;
         let head = NativeProposerGraph::load(NativeProposerGraphLoad {
             onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
@@ -3121,7 +3121,7 @@ mod mtp_execution_tests {
             0,
         )?;
         let books = governor.memory().clone();
-        let manager = governor.process_memory_manager();
+        let manager = governor.allocation_registry();
         let resources = governor.cpu_memory_resources(nxrt_ep_cpu::CpuCacheRetention::new(false));
         let admission = governor.mapping_admission();
         manager.set_process_limit(Tier::Host, mapped - 1)?;

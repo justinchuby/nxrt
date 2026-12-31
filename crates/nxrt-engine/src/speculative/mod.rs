@@ -1768,8 +1768,8 @@ mod tests {
         )?;
         assert!(
             engine
-                .governor()
-                .process_memory_manager()
+                .resources()
+                .allocation_registry()
                 .is_same_instance(&manager)
         );
         assert!(

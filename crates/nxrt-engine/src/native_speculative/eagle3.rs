@@ -36,7 +36,7 @@ fn build_eagle3_session(
     let cpu_resources = governor.cpu_memory_resources(Default::default());
     let state_scope = crate::ProcessorAllocationScope::external_host(
         Arc::new(governor.memory().clone()),
-        &governor.process_memory_manager(),
+        &governor.allocation_registry(),
     )?;
     let preference = match device {
         crate::NativeDecodeDevice::Cpu => DevicePreference::Cpu,

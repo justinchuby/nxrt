@@ -321,7 +321,7 @@ fn resident_named_turn_uses_commit_and_abort_boundary() -> anyhow::Result<()> {
 fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
     let mut engine = tiny_native_cold_engine()?;
     let (_directory, decoder) =
-        crate::native_decode::resident::fixture_decoder(engine.governor(), growing)?;
+        crate::native_decode::resident::fixture_decoder(engine.resources(), growing)?;
     {
         let session = decoder.inference_session();
         let plan = session.heterogeneous_plan().expect("one decoder region");
@@ -362,7 +362,7 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let mut engine = tiny_native_cold_engine()?;
     engine.native_session = Some(crate::native_decode::resident::load_resident_fixture(
-        engine.governor(),
+        engine.resources(),
         directory.path(),
         true,
         trusted,
@@ -411,7 +411,7 @@ fn explicit_native_cuda_resolves_and_runs_a_named_decoder() -> anyhow::Result<()
     let directory = tempfile::tempdir()?;
     let mut engine = tiny_native_cold_engine()?;
     engine.native_session = Some(crate::native_decode::resident::load_resident_fixture(
-        engine.governor(),
+        engine.resources(),
         directory.path(),
         false,
         spec,
@@ -482,7 +482,7 @@ fn disposable_resident_turn_keeps_named_state_after_fenced_failure_and_retry() -
     let mut engine = tiny_native_cold_engine()?;
     let (_directory, mut decoder) =
         crate::native_decode::resident::fixture_decoder_with_registration(
-            engine.governor(),
+            engine.resources(),
             false,
             "decoder-disposable",
         )?;
@@ -539,7 +539,7 @@ fn disposable_resident_turn_quarantines_an_unknown_fence() -> anyhow::Result<()>
     let mut engine = tiny_native_cold_engine()?;
     let (_directory, mut decoder) =
         crate::native_decode::resident::fixture_decoder_with_registration(
-            engine.governor(),
+            engine.resources(),
             false,
             "decoder-disposable",
         )?;
@@ -571,7 +571,7 @@ fn disposable_resident_turn_quarantines_an_unknown_fence() -> anyhow::Result<()>
 fn retained_amd_close_retires_only_the_settled_active_owner() -> anyhow::Result<()> {
     let mut engine = tiny_native_cold_engine()?;
     let (_directory, decoder) =
-        crate::native_decode::resident::retained_close_fixture_decoder(engine.governor())?;
+        crate::native_decode::resident::retained_close_fixture_decoder(engine.resources())?;
     let origin = decoder.physical_output_origin().clone();
     engine.native_session = Some(decoder);
     let mut request = disposable_request(vec![7], false);
@@ -627,7 +627,7 @@ fn retained_amd_close_retires_only_the_settled_active_owner() -> anyhow::Result<
 fn retained_amd_close_preserves_unknown_completion_quarantine() -> anyhow::Result<()> {
     let mut engine = tiny_native_cold_engine()?;
     let (_directory, decoder) =
-        crate::native_decode::resident::retained_close_fixture_decoder(engine.governor())?;
+        crate::native_decode::resident::retained_close_fixture_decoder(engine.resources())?;
     engine.native_session = Some(decoder);
     let owner = engine.create_session()?;
     let mut request = disposable_request(vec![7], false);
@@ -990,7 +990,7 @@ fn explicit_cuda_disposable_resident_turns_match_host_control() -> anyhow::Resul
     use crate::native_decode::resident::disposable_successor_retired;
     use crate::pipeline::{GenerationBoundary, GenerationControl};
     let (_directory, mut engine, mut host) = authored_fixed_resident_engines()?;
-    let authority = engine.governor().device_authority();
+    let authority = engine.resources().device_authority();
     let wait_for_bytes = |expected| -> anyhow::Result<()> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while authority.used_bytes() != expected {

@@ -208,7 +208,7 @@ fn native_decision_batch_refusal_cancel_and_retry_preserve_live_data() {
         .unwrap();
     live.as_mut_slice().copy_from_slice(&[11., 22., 33.]);
     let pointer = live.as_slice().as_ptr();
-    let memory = engine.governor().memory().clone();
+    let memory = engine.resources().memory().clone();
     let holder = crate::engine::memory_plan::Holder::Activations;
     let blocker = memory
         .reserve(

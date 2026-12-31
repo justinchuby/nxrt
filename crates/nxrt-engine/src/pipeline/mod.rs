@@ -1511,7 +1511,7 @@ impl WorkflowRuntime {
         let workflow = &directory.spec.workflow;
         let scope = crate::ProcessorAllocationScope::external_host(
             Arc::new(governor.memory().clone()),
-            &governor.process_memory_manager(),
+            &governor.allocation_registry(),
         )?;
         let mut assets = nxrt_model_io::PipelineAssets::hosted(
             directory.clone(),
@@ -1904,7 +1904,7 @@ impl WorkflowRuntime {
             workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
         let session_allocation_scope = crate::ProcessorAllocationScope::external_host(
             Arc::new(resource_governor.memory().clone()),
-            &resource_governor.process_memory_manager(),
+            &resource_governor.allocation_registry(),
         )
         .context("bind workflow state tables to the actual Engine Host authority")?;
         let native_components = if decode_backend == EngineDecodeBackend::Native {

@@ -513,7 +513,7 @@ fn prepare_engine_worker<DropProbe>(
     ));
     let effective_max_batch = batching.effective_max_batch;
     let continuous_batch_supported = engine.continuous_batch_manager(effective_max_batch).is_ok();
-    let memory_accounting = Some(engine.governor().memory_accounting());
+    let memory_accounting = Some(engine.resources().memory_accounting());
     let kv_telemetry = Arc::new(KvTelemetry::default());
     if engine.attach_kv_telemetry(Arc::clone(&kv_telemetry)) {
         kv_telemetry.set_applicable();

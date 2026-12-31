@@ -1245,7 +1245,7 @@ impl CudaExecutionProvider {
 
     /// Process manager coordinating this provider's memory registrations and
     /// allocation transactions.
-    pub fn process_memory_manager(&self) -> AllocationRegistry {
+    pub fn allocation_registry(&self) -> AllocationRegistry {
         self.allocation_domain.memory_binding.manager.clone()
     }
 

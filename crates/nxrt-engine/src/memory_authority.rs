@@ -69,7 +69,7 @@ impl HostMemoryAuthority {
     pub fn disk_authority_id(&self) -> MemoryAuthorityId {
         self.local.authority_id(Tier::Disk)
     }
-    pub(crate) fn governor(&self) -> MemoryLedger {
+    pub(crate) fn ledger(&self) -> MemoryLedger {
         self.local.clone()
     }
 }
@@ -415,7 +415,7 @@ impl DomainBindings {
         self.device.clone()
     }
 
-    fn governor(&self, tier: Tier) -> &MemoryLedger {
+    fn ledger(&self, tier: Tier) -> &MemoryLedger {
         match tier {
             Tier::Device => &self.device.governor,
             Tier::Host | Tier::Disk => &self.local,
@@ -451,6 +451,7 @@ impl EngineMemoryAccounting {
     pub fn refresh_snapshot(&self, snapshot: &mut ResourceSnapshot) {
         snapshot.vram = self.tier_snapshot(Tier::Device);
         snapshot.host_ram = self.tier_snapshot(Tier::Host);
+        snapshot.resolved_limits.host_ram_bytes = snapshot.host_ram.limit;
         if let Some(disk) = snapshot.disk_spill.as_mut() {
             *disk = self.tier_snapshot(Tier::Disk);
         }
@@ -488,18 +489,18 @@ impl EngineMemoryAccounting {
         TierSnapshot {
             used,
             limit,
-            headroom: limit.saturating_sub(used),
+            headroom: self.memory.available(tier),
         }
     }
 }
 
 impl MemoryAuthority for DomainBindings {
     fn pressure_registry(&self, tier: Tier) -> Option<nxrt_memory_governor::PressureRegistry> {
-        self.governor(tier).pressure_registry(tier)
+        self.ledger(tier).pressure_registry(tier)
     }
 
     fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
-        self.governor(tier).authority_id(tier)
+        self.ledger(tier).authority_id(tier)
     }
 
     fn reserve(
@@ -509,7 +510,7 @@ impl MemoryAuthority for DomainBindings {
         role: MemoryRole,
         holder: HolderId,
     ) -> Result<MemoryLease, MemoryError> {
-        self.governor(tier).reserve(tier, bytes, role, holder)
+        self.ledger(tier).reserve(tier, bytes, role, holder)
     }
 
     fn try_reserve_range(
@@ -519,7 +520,7 @@ impl MemoryAuthority for DomainBindings {
         role: MemoryRole,
         holder: HolderId,
     ) -> Result<Option<MemoryLease>, MemoryError> {
-        self.governor(tier)
+        self.ledger(tier)
             .try_reserve_range(tier, capacity, role, holder)
     }
 
@@ -530,7 +531,7 @@ impl MemoryAuthority for DomainBindings {
         role: MemoryRole,
         holder: HolderId,
     ) -> Result<MemoryLease, MemoryError> {
-        self.governor(tier)
+        self.ledger(tier)
             .record_committed(tier, bytes, role, holder)
     }
 
@@ -541,7 +542,7 @@ impl MemoryAuthority for DomainBindings {
         role: MemoryRole,
         holder: HolderId,
     ) -> Result<MappedAllowance, MemoryError> {
-        self.governor(tier)
+        self.ledger(tier)
             .reserve_mapped_allowance(tier, bytes, role, holder)
     }
 
@@ -565,15 +566,15 @@ impl MemoryAuthority for DomainBindings {
     }
 
     fn available(&self, tier: Tier) -> u64 {
-        self.governor(tier).available(tier)
+        self.ledger(tier).available(tier)
     }
 
     fn oversubscribed_bytes(&self, tier: Tier) -> u64 {
-        self.governor(tier).oversubscribed_bytes(tier)
+        self.ledger(tier).oversubscribed_bytes(tier)
     }
 
     fn used(&self, tier: Tier) -> u64 {
-        self.governor(tier).used(tier)
+        self.ledger(tier).used(tier)
     }
 }
 

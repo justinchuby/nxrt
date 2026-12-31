@@ -56,7 +56,7 @@ credit and check the actual publication outcome.
 | --- | --- |
 | What would fit? | `ResourcePlan::snapshot` reports a derived budget and reservation breakdown. It grants no capacity. |
 | What is charged? | `resources.host_ledger()?` reports used and available bytes. Its `ledger()` exposes peak, pending growth and cumulative returned bytes per tier. |
-| What is resident? | `resources.process_memory_manager().snapshot()?` separates reservations, known physical and mapped bytes, and unknown allocations. |
+| What is resident? | `resources.allocation_registry().snapshot()?` separates reservations, known physical and mapped bytes, and unknown allocations. |
 | What can be reused? | Consult the owning cache, for example `LargeAllocCacheStats::retained_bytes`. A retained block remains subject to its owner's reuse rules. |
 | Which returns are pending? | Mechanism snapshots report queued release and quarantined bytes. Neither is free capacity. |
 

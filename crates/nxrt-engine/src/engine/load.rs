@@ -454,7 +454,7 @@ impl Engine {
             metadata.speculative.clone(),
             crate::ProcessorAllocationScope::external_host(
                 std::sync::Arc::new(governor.memory().clone()),
-                &governor.process_memory_manager(),
+                &governor.allocation_registry(),
             )?,
         )?))
     }
@@ -1703,7 +1703,7 @@ impl Engine {
                 onnx_load_limits: &config.onnx_load_limits,
                 state_scope: crate::ProcessorAllocationScope::external_host(
                     Arc::new(governor.memory().clone()),
-                    &governor.process_memory_manager(),
+                    &governor.allocation_registry(),
                 )?,
                 parameter_overlay_sources: native_adapter_plan
                     .as_ref()
@@ -1716,7 +1716,7 @@ impl Engine {
                 #[cfg(feature = "native-cuda")]
                 cuda_memory_governor: std::sync::Arc::new(governor.memory().clone()),
                 #[cfg(feature = "native-cuda")]
-                process_memory_manager: governor.process_memory_manager(),
+                process_memory_manager: governor.allocation_registry(),
                 io: metadata.decoder_io(),
                 metadata_max_len: metadata
                     .model
@@ -2208,7 +2208,7 @@ impl Engine {
                 )?;
                 let scope = crate::ProcessorAllocationScope::external_host(
                     Arc::new(governor.memory().clone()),
-                    &governor.process_memory_manager(),
+                    &governor.allocation_registry(),
                 )?;
                 let model = super::native_proposer::NativeDraftExecutor::load_package(
                     &directory,
@@ -2224,7 +2224,7 @@ impl Engine {
                         #[cfg(feature = "native-cuda")]
                         governor: Arc::new(governor.memory().clone()),
                         #[cfg(feature = "native-cuda")]
-                        process: governor.process_memory_manager(),
+                        process: governor.allocation_registry(),
                     },
                 )?;
                 Ok(Arc::new(model))
@@ -2251,7 +2251,7 @@ impl Engine {
                         mapping: Some(governor.mapping_admission()),
                         scope: crate::ProcessorAllocationScope::external_host(
                             Arc::new(governor.memory().clone()),
-                            &governor.process_memory_manager(),
+                            &governor.allocation_registry(),
                         )?,
                     },
                 )?,

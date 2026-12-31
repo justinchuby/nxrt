@@ -410,7 +410,7 @@ fn assert_fresh_mtp_engine_import_failures(root: &Path) -> anyhow::Result<()> {
         .capture_execution_state()?
         .semantic_contents()?;
     let memory = destination.governor.memory().clone();
-    let process = destination.governor.process_memory_manager();
+    let process = destination.governor.allocation_registry();
     if let Some(registry) = memory.pressure_registry(Tier::Host) {
         registry.reclaim(u64::MAX)?;
     }

@@ -36,7 +36,7 @@ mod tests {
         let engine = Engine::from_dir(&root, crate::fixture_engine_config()).unwrap();
         let bytes = std::fs::read(root.join("white.png")).unwrap();
         let tier = nxrt_memory_api::Tier::Host;
-        let before = engine.governor().leased_bytes_on(tier);
+        let before = engine.resources().leased_bytes_on(tier);
         let value = engine
             .encoded_media_value("request.picture", &bytes)
             .unwrap();
@@ -45,16 +45,16 @@ mod tests {
             .expect("owned image must retain its lease through aliases")
             .unwrap();
         assert_eq!(
-            engine.governor().leased_bytes_on(tier),
+            engine.resources().leased_bytes_on(tier),
             before + bytes.len() as u64
         );
         drop(value);
         assert_eq!(
-            engine.governor().leased_bytes_on(tier),
+            engine.resources().leased_bytes_on(tier),
             before + bytes.len() as u64
         );
         assert_eq!(alias.as_raw_bytes().unwrap(), bytes.as_slice());
         drop(alias);
-        assert_eq!(engine.governor().leased_bytes_on(tier), before);
+        assert_eq!(engine.resources().leased_bytes_on(tier), before);
     }
 }

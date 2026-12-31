@@ -173,7 +173,7 @@ mod tests {
     fn intrinsic_snapshot_descriptors_charge_empty_pure_semantic_state_and_outlive_executor()
     -> anyhow::Result<()> {
         let mut engine = engine("tiny-native-random-state")?;
-        let manager = engine.governor().process_memory_manager();
+        let manager = engine.resources().allocation_registry();
         let before = manager.process_used(Tier::Host);
         let native = engine
             .native_session
@@ -209,7 +209,7 @@ mod tests {
     fn intrinsic_snapshot_descriptors_pressure_refuses_before_copy_and_retries_without_state_change()
     -> anyhow::Result<()> {
         let mut engine = engine("tiny-native-random-state")?;
-        let manager = engine.governor().process_memory_manager();
+        let manager = engine.resources().allocation_registry();
         let native = engine
             .native_session
             .as_mut()
@@ -248,8 +248,8 @@ mod tests {
         use NativeSnapshotPurpose::{Independent, Retained, Temporary};
         let mut engine = engine("tiny-native-engine")?;
         let memory = nxrt_ep_cpu::CpuBufferMemory::governed(
-            &engine.governor().process_memory_manager(),
-            Arc::new(engine.governor().memory().clone()),
+            &engine.resources().allocation_registry(),
+            Arc::new(engine.resources().memory().clone()),
         )?;
         let governed = crate::processor_memory::tests::allocator_in_memory(memory);
         let external = nxrt_session::HostTensorAllocator::standalone();
@@ -343,7 +343,7 @@ mod tests {
     fn intrinsic_snapshot_descriptors_zero_payload_still_requires_fresh_metadata_admission()
     -> anyhow::Result<()> {
         let mut engine = engine("tiny-native-engine")?;
-        let manager = engine.governor().process_memory_manager();
+        let manager = engine.resources().allocation_registry();
         let native = engine
             .native_session
             .as_mut()

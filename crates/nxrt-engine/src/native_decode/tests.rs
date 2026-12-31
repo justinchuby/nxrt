@@ -6176,7 +6176,7 @@ fn cpu_prefix_engine() -> anyhow::Result<crate::Engine> {
 #[test]
 fn tiered_cpu_prefix_reuses_capacity_and_writes_only_unpublished_rows() -> anyhow::Result<()> {
     let mut engine = cpu_prefix_engine()?;
-    let memory = engine.governor().memory().clone();
+    let memory = engine.resources().memory().clone();
     let native = engine.native_decode_session_mut().unwrap();
     native.prefill_prefix(&[1, 2, 3, 4, 5, 6])?;
     let (block, _lease) = native.export_tiered_prefix_block(None, None, &memory)?;
@@ -6230,7 +6230,7 @@ fn tiered_cpu_prefix_keeps_a_shorter_cut_available_under_host_pressure() -> anyh
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::MemoryAuthority;
     let mut engine = cpu_prefix_engine()?;
-    let memory = engine.governor().memory().clone();
+    let memory = engine.resources().memory().clone();
     let native = engine.native_decode_session_mut().unwrap();
     native.prefill_prefix(&[1, 2, 3, 4, 5, 6])?;
     let (short, _short_lease) = native.export_tiered_prefix_block(None, None, &memory)?;
@@ -8793,7 +8793,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
             onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
             state_scope: crate::ProcessorAllocationScope::external_host(
                 Arc::new(governor.memory().clone()),
-                &governor.process_memory_manager(),
+                &governor.allocation_registry(),
             )?,
             parameter_overlay_sources: &[],
             external_mapping_admission: Some(governor.mapping_admission()),
@@ -8804,7 +8804,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
             #[cfg(feature = "native-cuda")]
             cuda_memory_governor: Arc::new(governor.memory().clone()),
             #[cfg(feature = "native-cuda")]
-            process_memory_manager: governor.process_memory_manager(),
+            process_memory_manager: governor.allocation_registry(),
             io: Some(&io),
             metadata_max_len: Some(64),
             key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,

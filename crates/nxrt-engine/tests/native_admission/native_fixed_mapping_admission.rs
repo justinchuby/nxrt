@@ -114,11 +114,11 @@ fn native_external_weights_refuse_in_early_planning_and_retry_on_same_process_po
     );
     assert!(
         engine
-            .governor()
-            .process_memory_manager()
+            .resources()
+            .allocation_registry()
             .is_same_instance(&manager)
     );
-    assert!(engine.governor().memory_accounting().host_snapshot().used >= MAPPED_CAPACITY as u64);
+    assert!(engine.resources().memory_accounting().host_snapshot().used >= MAPPED_CAPACITY as u64);
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![0]));
     request.options.max_new_tokens = 2;
     request.options.temperature = 0.0;

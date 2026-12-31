@@ -1312,7 +1312,7 @@ fn eagle_complete_file_preflight_truncation_pressure_and_last_alias_preserve_act
         registry.reclaim(u64::MAX)?;
     }
     let used = memory.used(Tier::Host);
-    let process = destination.governor.process_memory_manager();
+    let process = destination.governor.allocation_registry();
     let process_used = process.process_used(Tier::Host);
     for case in 0..3 {
         let (bad, end) = rewritten_eagle_manifest(&bytes, |state| match case {
@@ -1446,7 +1446,7 @@ fn eagle_complete_file_late_target_install_failure_retires_import_and_history_be
     destination.restore_native_session_state(did, &mut bytes.as_slice(), limits)?;
     let saved = model(&destination)?.capture_state()?;
     let memory = destination.governor.memory().clone();
-    let manager = destination.governor.process_memory_manager();
+    let manager = destination.governor.allocation_registry();
     if let Some(registry) = memory.pressure_registry(Tier::Host) {
         registry.reclaim(u64::MAX)?;
     }

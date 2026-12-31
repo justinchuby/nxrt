@@ -478,9 +478,9 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
     .unwrap();
     assert!(
         engine
-            .governor()
-            .process_memory_manager()
-            .is_same_instance(&policy.process_memory_manager())
+            .resources()
+            .allocation_registry()
+            .is_same_instance(&policy.allocation_registry())
     );
     let source = std::fs::read(root.join("audio/opus/celt-2.mp4")).unwrap();
     let reference = std::fs::read(root.join("audio/opus/celt-2.reference.f32"))
@@ -576,7 +576,7 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
     // This malformed point occurs only on a later fractional repeat cycle,
     // after private PCM exists. It must not publish or retain partial owners.
     engine.take_committed_workflow_publications();
-    let before_bad_repeat = policy.process_memory_manager().process_used(Tier::Host);
+    let before_bad_repeat = policy.allocation_registry().process_used(Tier::Host);
     let short = mp4_support::first_packet_media(&source, 2);
     let bad_repeat = mp4_support::affine_edits(&short, &[(1, 7, -65536)], 240000, 35);
     let bad_repeat = mp4_support::rewrite(&bad_repeat, b"elst", |p| p[3] = 1);
@@ -586,11 +586,11 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
         .expect("later repeated-phase source underflow must fail atomically");
     assert!(format!("{failed_repeat:#}").contains("actual global-grid sample"));
     assert_eq!(
-        policy.process_memory_manager().process_used(Tier::Host),
+        policy.allocation_registry().process_used(Tier::Host),
         before_bad_repeat
     );
     assert!(engine.take_committed_workflow_publications().is_empty());
-    let before_bad_composition = policy.process_memory_manager().process_used(Tier::Host);
+    let before_bad_composition = policy.allocation_registry().process_used(Tier::Host);
     let overlap = mp4_support::composition(
         &mp4_support::edit(&source, 0, 11640),
         1,
@@ -602,7 +602,7 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
         .expect("ambiguous composition must fail before workflow semantic publication");
     assert!(format!("{failed_composition:#}").contains("overlap"));
     assert_eq!(
-        policy.process_memory_manager().process_used(Tier::Host),
+        policy.allocation_registry().process_used(Tier::Host),
         before_bad_composition
     );
     assert!(engine.take_committed_workflow_publications().is_empty());
@@ -620,7 +620,7 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
         .unwrap();
     assert_eq!(warm.aggregate("audio.raw").unwrap().shape(), [1, 960]);
     drop(warm);
-    let manager = policy.process_memory_manager().clone();
+    let manager = policy.allocation_registry().clone();
     let before = manager.process_used(Tier::Host);
     // Use the actual retained-owner baseline: a stateless head can release
     // all buffers, while a configured pool may retain already-funded capacity.

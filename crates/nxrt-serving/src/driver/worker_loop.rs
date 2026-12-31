@@ -1445,7 +1445,7 @@ pub(super) fn handle_driver_command(
         }
         #[cfg(any(test, feature = "test-support"))]
         DriverCommand::MemoryPlanHoldings(reply) => {
-            let _ = reply.send(engine.governor().leased_breakdown());
+            let _ = reply.send(engine.resources().leased_breakdown());
         }
         DriverCommand::SetVramLimit { limit, reply } => {
             let result = engine

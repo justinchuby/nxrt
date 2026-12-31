@@ -241,11 +241,11 @@ fn host_placement_is_per_graph_and_reused_only_by_its_sibling() -> anyhow::Resul
     )?;
     let scope = crate::ProcessorAllocationScope::external_host(
         Arc::new(governor.memory().clone()),
-        &governor.process_memory_manager(),
+        &governor.allocation_registry(),
     )?;
     let policy = Policy::default();
     let file = root.path().join("file.onnx.textproto");
-    let manager = governor.process_memory_manager();
+    let manager = governor.allocation_registry();
     let placement: Option<HostBinding<'_>> = Some((&policy, &scope));
     assert!(
         crate::pipeline::file_mapping_admission(&NativeDecodeDevice::Cpu, None, &governor)

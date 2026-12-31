@@ -388,7 +388,7 @@ fn disk_spill_measurement_path() -> std::path::PathBuf {
 pub struct EngineResources {
     sizing: std::sync::Mutex<ResourcePlan>,
     allow_runtime_override: bool,
-    /// Grants the tier budgets that `inner` merely reports.
+    /// Binds the actual authorities for this plan.
     ///
     /// Shared, so every lease this engine hands out is counted against the same
     /// ledger; a per-caller governor would let each holder believe it had the
@@ -442,15 +442,15 @@ impl HostPlanningDomain {
                     resolved.host_ram_bytes,
                     resolved.disk_spill_bytes.unwrap_or(0),
                 )?
-                .governor(),
+                .ledger(),
             None => crate::HostMemoryAuthority::new(
                 resolved.host_ram_bytes,
                 resolved.disk_spill_bytes.unwrap_or(0),
             )
-            .governor(),
+            .ledger(),
         };
         let manager = match provider {
-            Some(provider) => provider.process_memory_manager(),
+            Some(provider) => provider.allocation_registry(),
             None => nxrt_memory_governor::AllocationRegistry::new()?,
         };
         let host_sources =
@@ -822,7 +822,7 @@ impl EngineResources {
                                     error.reallocate_into_boxed_dyn_error_without_backtrace(),
                                 )
                             })?;
-                        DomainBindings::with_local(device, host.governor())
+                        DomainBindings::with_local(device, host.ledger())
                     }
                     None => DomainBindings::new(
                         device,
@@ -831,7 +831,7 @@ impl EngineResources {
                     ),
                 };
                 let process_memory_manager = match provider {
-                    Some(provider) => provider.process_memory_manager(),
+                    Some(provider) => provider.allocation_registry(),
                     None => nxrt_memory_governor::AllocationRegistry::new().map_err(|error| {
                         ResourceError::initialization(
                             "constructing the local process memory manager",
@@ -1057,29 +1057,18 @@ impl EngineResources {
         EngineMemoryAccounting::new(self.memory.clone())
     }
 
-    pub fn process_memory_manager(&self) -> nxrt_memory_governor::AllocationRegistry {
+    pub fn allocation_registry(&self) -> nxrt_memory_governor::AllocationRegistry {
         self.process_memory_manager.clone()
     }
 
     /// Point-in-time configured, resolved, derived, and live per-tier state.
     pub fn snapshot(&self) -> ResourceSnapshot {
-        use nxrt_memory_api::Tier;
-
         let mut snapshot = self
             .sizing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .snapshot();
-        snapshot.vram = Self::tier_snapshot_from_ledger(
-            &self.memory,
-            Tier::Device,
-            self.memory.device_authority().limit_bytes(),
-        );
-        snapshot.host_ram =
-            Self::tier_snapshot_from_ledger(&self.memory, Tier::Host, snapshot.host_ram.limit);
-        if let Some(disk) = snapshot.disk_spill.as_mut() {
-            *disk = Self::tier_snapshot_from_ledger(&self.memory, Tier::Disk, disk.limit);
-        }
+        self.memory_accounting().refresh_snapshot(&mut snapshot);
         snapshot
     }
 
@@ -1113,23 +1102,6 @@ impl EngineResources {
         }
         *current = next;
         Ok(outcome)
-    }
-
-    /// Report live use from the lease ledger, not from the scheduler's transient
-    /// byte budget. The server metrics read this snapshot after model load; using
-    /// the budget here made a loaded model look like 0 bytes until a scheduled
-    /// request happened to be active, so admission saw an empty card (#706).
-    fn tier_snapshot_from_ledger(
-        memory: &DomainBindings,
-        tier: nxrt_memory_api::Tier,
-        limit: u64,
-    ) -> nxrt_scheduler::TierSnapshot {
-        let used = nxrt_memory_governor::MemoryAuthority::used(memory, tier);
-        nxrt_scheduler::TierSnapshot {
-            used,
-            limit,
-            headroom: limit.saturating_sub(used),
-        }
     }
 
     pub(crate) fn byte_budget_after_native_load(&self) -> nxrt_scheduler::ByteBudget {
@@ -1787,7 +1759,7 @@ mod tests {
             governor.memory().authority_id(Tier::Host),
             books.authority_id(Tier::Host)
         );
-        assert!(governor.process_memory_manager().is_same_instance(&manager));
+        assert!(governor.allocation_registry().is_same_instance(&manager));
         assert_eq!(governor.memory().used(Tier::Host), 16);
         let extra = governor.memory().reserve(
             Tier::Host,
@@ -1826,7 +1798,7 @@ mod tests {
             governor_no_paged_kv_config(&EngineConfig::default())?,
             0,
         )?;
-        let manager = root.process_memory_manager();
+        let manager = root.allocation_registry();
         manager.set_process_limit(Tier::Host, 64)?;
         assert!(
             root.cpu_memory_resources(nxrt_ep_cpu::CpuCacheRetention::new(true))

@@ -954,7 +954,7 @@ pub(crate) fn load_resident_fixture(
             onnx_load_limits: &Default::default(),
             state_scope: crate::ProcessorAllocationScope::external_host(
                 Arc::new(governor.memory().clone()),
-                &governor.process_memory_manager(),
+                &governor.allocation_registry(),
             )?,
             parameter_overlay_sources: &[],
             external_mapping_admission: Some(governor.mapping_admission()),
@@ -965,7 +965,7 @@ pub(crate) fn load_resident_fixture(
             #[cfg(feature = "native-cuda")]
             cuda_memory_governor: Arc::new(governor.memory().clone()),
             #[cfg(feature = "native-cuda")]
-            process_memory_manager: governor.process_memory_manager(),
+            process_memory_manager: governor.allocation_registry(),
             io: Some(&io),
             metadata_max_len: Some(16),
             key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
@@ -1263,7 +1263,7 @@ mod tests {
                 onnx_load_limits: &Default::default(),
                 state_scope: crate::ProcessorAllocationScope::external_host(
                     Arc::new(governor.memory().clone()),
-                    &governor.process_memory_manager(),
+                    &governor.allocation_registry(),
                 )?,
                 parameter_overlay_sources: &[],
                 external_mapping_admission: None,
@@ -1274,7 +1274,7 @@ mod tests {
                 #[cfg(feature = "native-cuda")]
                 cuda_memory_governor: Arc::new(governor.memory().clone()),
                 #[cfg(feature = "native-cuda")]
-                process_memory_manager: governor.process_memory_manager(),
+                process_memory_manager: governor.allocation_registry(),
                 io: Some(&io),
                 metadata_max_len: Some(5),
                 key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,

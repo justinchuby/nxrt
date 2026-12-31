@@ -70,9 +70,8 @@ mod tests {
             if !disconnect {
                 assert!(load.take().unwrap().await.unwrap().is_err());
             }
-            let manager = nxrt_engine::ResourceManager::process_memory_manager(
-                registry.authorities_for_test(),
-            );
+            let manager =
+                nxrt_engine::ResourceManager::allocation_registry(registry.authorities_for_test());
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     if manager.snapshot().unwrap().process_used == [0, 0, 0] {

@@ -932,7 +932,7 @@ mod tests {
         )?;
         let mut engine = Engine::from_dir(package.path(), crate::fixture_engine_config())?;
         let memory = engine.governor.memory().clone();
-        let manager = engine.governor.process_memory_manager();
+        let manager = engine.governor.allocation_registry();
         let tokenizer = engine
             .workflow_runtime()
             .package_tokenizer()

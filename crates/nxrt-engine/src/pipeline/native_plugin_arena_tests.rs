@@ -54,7 +54,7 @@ fn named_host_plugin_preserves_compiled_identity_across_siblings() -> anyhow::Re
     )?;
     let scope = crate::ProcessorAllocationScope::external_host(
         Arc::new(governor.memory().clone()),
-        &governor.process_memory_manager(),
+        &governor.allocation_registry(),
     )?;
     let fallback = WorkflowPlugins {
         default: Some(plugin),
@@ -363,7 +363,7 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
         nxrt_scheduler::ModelKvConfig::known(1, 1),
         0,
     )?;
-    let manager = governor.process_memory_manager();
+    let manager = governor.allocation_registry();
     let device = NativeDecodeDevice::Plugin {
         library,
         registration_name: None,
