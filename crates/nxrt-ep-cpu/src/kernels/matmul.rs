@@ -1644,7 +1644,7 @@ pub fn gemm_bt_serial_with_backend(
 /// *better* layout for the dot-product formulation: both operands are contiguous
 /// along `k`, so the inner loop is a pure contiguous dot product.
 ///
-/// Parallelized identically to [`gemm_generic`]: row blocks of `c` across the
+/// Short products stay on the calling thread. Larger ones use row blocks across the
 /// process Rayon pool, or column strips when `m` is smaller than the pool. The
 /// per-block inner kernel dispatches to an AVX2+FMA path at runtime (with a
 /// portable scalar fallback), mirroring the softmax kernel's structure. Result
@@ -1658,6 +1658,16 @@ pub(crate) fn gemm_bt(
     n: usize,
 ) -> Result<()> {
     if m == 0 || n == 0 {
+        return Ok(());
+    }
+    // Short projections measured by bench_expert_projection_dispatch cost
+    // less than a pool handoff. Count an empty dot as one output store.
+    // Keep x86 row-band boundaries where a four-row tile changes
+    // reduction order relative to the remainder dot kernel.
+    const SERIAL_MAC_LIMIT: usize = 64 * 1024;
+    let serial_safe = !cfg!(any(target_arch = "x86", target_arch = "x86_64")) || m < 4;
+    if serial_safe && m.saturating_mul(n).saturating_mul(k.max(1)) <= SERIAL_MAC_LIMIT {
+        gemm_bt_block(a, bt, c, m, k, n);
         return Ok(());
     }
     let threads = rayon::current_num_threads();
@@ -10956,6 +10966,71 @@ mod tests {
         }
     }
 
+    // Hold weights, output allocation and pool width fixed. This intentionally
+    // measures dispatch inside a resident pool, without a per-call install.
+    #[test]
+    #[ignore = "release timing, run via tq with --nocapture"]
+    fn bench_expert_projection_dispatch() {
+        use std::{hint::black_box, time::Instant};
+        for workers in [2, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let shapes = [
+                    (1, 32, 64),
+                    (2, 64, 32),
+                    (6, 32, 64),
+                    (1, 128, 128),
+                    (1, 256, 128),
+                    (1, 256, 256),
+                    (1, 512, 512),
+                    (1, 1024, 1024),
+                    (1, 2048, 1536),
+                ];
+                for (m, k, n) in shapes {
+                    let a: Vec<_> = (0..m * k).map(|i| (i % 19) as f32 * 0.01 - 0.09).collect();
+                    let b: Vec<_> = (0..k * n).map(|i| (i % 31) as f32 * 0.017 - 0.21).collect();
+                    let mut c = vec![0.; m * n];
+                    let mut expected = c.clone();
+                    gemm_bt_block(&a, &b, &mut expected, m, k, n);
+                    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+                    let iterations = (8_000_000usize / (m * k * n)).clamp(16, 512);
+                    for arm in [0, 1, 2, 2, 1, 0, 1, 2, 0, 0, 2, 1] {
+                        c.fill(f32::NAN);
+                        let start = Instant::now();
+                        for _ in 0..iterations {
+                            let out = black_box(&mut c);
+                            match arm {
+                                0 => gemm_bt_col_parallel(&a, &b, out, m, k, n, workers),
+                                1 => gemm_bt_block(&a, &b, out, m, k, n),
+                                _ => gemm_bt(&a, &b, out, m, k, n).unwrap(),
+                            }
+                            black_box(&*out);
+                        }
+                        samples[arm].push(start.elapsed().as_secs_f64() * 1e6 / iterations as f64);
+                        assert!(
+                            c.iter()
+                                .zip(&expected)
+                                .all(|(x, y)| (x - y).abs() <= 1e-4 * y.abs().max(1.))
+                        );
+                        #[cfg(target_arch = "aarch64")]
+                        assert_eq!(c, expected);
+                    }
+                    let us = samples.map(|mut xs| {
+                        xs.sort_by(f64::total_cmp);
+                        (xs[1] + xs[2]) * 0.5
+                    });
+                    eprintln!(
+                        "expert workers={workers} shape={m}x{k}x{n} strips_us={:.3} serial_us={:.3} dispatch_us={:.3}",
+                        us[0], us[1], us[2]
+                    );
+                }
+            });
+        }
+    }
+
     /// `gemm_bt` must match the independent naive oracle across every shape that
     /// exercises the `4×2` interior tile, the `dot` edge/GEMV path, `k % 8`
     /// tails, odd `n`, leftover rows (`rows % 4`), the `m == 1` decode case and
@@ -10969,6 +11044,7 @@ mod tests {
             (1, 8, 5),     // m=1, exact k block, odd n
             (1, 9, 5),     // m=1, k tail 1, odd n
             (1, 1024, 64), // decode: single token, large k
+            (1, 1025, 67), // parallel output with a short final strip
             (1, 300, 300), // decode: rectangular
             (4, 16, 2),    // exactly one interior tile
             (4, 17, 2),    // interior tile + k tail
