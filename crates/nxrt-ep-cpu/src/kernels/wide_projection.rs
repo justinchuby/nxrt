@@ -895,7 +895,7 @@ mod tests {
     #[test]
     fn f64_projection_records_actual_provider_metrics_on_all_four_entries() {
         use nxrt_ep_api::ExecutionProvider;
-        use nxrt_ir::{Node, NodeId};
+        use nxrt_ir::NodeId;
         use nxrt_tracer::TraceContext;
         let provider = crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {

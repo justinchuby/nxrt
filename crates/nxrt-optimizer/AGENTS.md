@@ -105,3 +105,6 @@ Keep candidate discovery on a single borrowed revision.
 Reject malformed stride ranks even if selection requests no additional
 constraints. Keep offered alternatives local to the borrowed revision.
 Do not use an offered view as evidence of an existing physical binding.
+
+Infer transpose candidates through `TensorLayout::transpose_declared`.
+Check constraints in destination axis order. Leave symbols unresolved.

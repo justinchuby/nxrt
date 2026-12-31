@@ -44,12 +44,10 @@ pub(crate) fn check_inputs(
         ));
     }
     let concrete = nxrt_ir::as_static_shape(lhs);
-    if [lhs_layout, rhs_layout].iter().any(|layout| {
-        layout.strides.is_some()
-            && !concrete
-                .as_ref()
-                .is_some_and(|shape| layout.is_contiguous(shape))
-    }) {
+    if [lhs_layout, rhs_layout]
+        .iter()
+        .any(|layout| !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, lhs))
+    {
         return Err(unsupported(
             op,
             "materialize noncontiguous inputs before binding",
@@ -282,6 +280,20 @@ impl Fp32Pair {
 mod tests {
     use super::*;
     use nxrt_ir::{Dim, SymbolId};
+
+    #[test]
+    fn dense_batch_strides_are_checked_on_both_residual_inputs() {
+        let shape = vec![Dim::Symbolic(SymbolId(0)), 19.into()];
+        let inputs = [shape.clone(), shape];
+        let dense = TensorLayout::strided(vec![19, 1]);
+        let check = |layouts: &[TensorLayout]| {
+            check_inputs("Add", &inputs, &[DataType::Float32; 2], layouts)
+        };
+        assert!(check(&[dense.clone(), dense.clone()]).is_ok());
+        let padded = TensorLayout::strided(vec![20, 1]);
+        assert!(check(&[padded.clone(), dense.clone()]).is_err());
+        assert!(check(&[dense, padded]).is_err());
+    }
 
     #[test]
     fn residual_add_requires_proven_equal_fp32_shapes() {

@@ -55,11 +55,7 @@ pub fn check_dense_layouts(shapes: &[Shape], layouts: &[TensorLayout]) -> Result
     };
     if [(data, data_layout), (indices, indices_layout)]
         .iter()
-        .any(|(shape, layout)| {
-            layout.strides.is_some()
-                && !nxrt_ir::as_static_shape(shape)
-                    .is_some_and(|shape| layout.is_contiguous(&shape))
-        })
+        .any(|(shape, layout)| !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape))
     {
         return Err(invalid(
             EXTRACT,
@@ -86,11 +82,10 @@ pub fn read_vectorizer(node: &Node, opset: u64) -> Result<FeatureWidths> {
 
 pub fn check_dense_vectorizer_layouts(shapes: &[Shape], layouts: &[TensorLayout]) -> Result<()> {
     if shapes.len() != layouts.len()
-        || shapes.iter().zip(layouts).any(|(shape, layout)| {
-            layout.strides.is_some()
-                && !nxrt_ir::as_static_shape(shape)
-                    .is_some_and(|shape| layout.is_contiguous(&shape))
-        })
+        || shapes
+            .iter()
+            .zip(layouts)
+            .any(|(shape, layout)| !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape))
     {
         return Err(invalid(
             VECTOR,

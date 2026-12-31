@@ -489,13 +489,15 @@ pub(crate) fn lowered_arithmetic_work(graph: &Graph, node: &Node) -> Option<Kern
     };
     let output = graph.values().get(*output)?;
     let shape = output.tensor_shape()?;
-    if output.layout.strides.is_some() {
+    if !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(output) {
         return None;
     }
     let mut inputs = [DataType::Undefined; 2];
     for (dtype, id) in inputs.iter_mut().zip(node.inputs().iter().copied()) {
         let value = graph.values().get(id?)?;
-        if value.layout.strides.is_some() || value.tensor_shape() != Some(shape) {
+        if !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(value)
+            || value.tensor_shape() != Some(shape)
+        {
             return None;
         }
         *dtype = value.tensor_dtype()?;

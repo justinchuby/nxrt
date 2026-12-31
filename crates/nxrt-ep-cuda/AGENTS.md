@@ -82,3 +82,6 @@ during source recognition. Keep live device strides checked at submission.
 Use `lookup_node` after GGUF specialization for execution, claims and
 weight metadata. Keep the exact shared packed call revision and positional
 contract from nxrt-ep-ops when adding CUDA-specific device checks.
+
+Check declared FFT layouts with `LayoutConstraint::Contiguous` even for
+symbolic batches. Keep bounded output geometry checks for NMS and Unique.

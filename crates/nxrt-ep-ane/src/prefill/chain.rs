@@ -153,8 +153,8 @@ pub(super) fn supports(
         && d.len() == s.len()
         && l.len() == s.len()
         && l.iter()
-            .zip(&shapes)
-            .all(|(layout, shape)| layout.is_contiguous(shape))
+            .zip(s)
+            .all(|(layout, shape)| nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape))
         && p.min_rows.get() > 1
         && parse(n, &shapes).is_some_and(|r| p.select(n, &r))
 }

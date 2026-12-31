@@ -22,9 +22,7 @@ pub(crate) fn admit(shapes: &[Shape], dtypes: &[DataType], layouts: &[TensorLayo
             "AMD GPU OneHotEncoder: bind one input with shape and layout metadata".into(),
         ));
     };
-    if layout.strides.is_some()
-        && !nxrt_ir::as_static_shape(shape).is_some_and(|shape| layout.is_contiguous(&shape))
-    {
+    if !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape) {
         return Err(EpError::KernelFailed(
             "AMD GPU OneHotEncoder: materialize noncontiguous input before binding".into(),
         ));

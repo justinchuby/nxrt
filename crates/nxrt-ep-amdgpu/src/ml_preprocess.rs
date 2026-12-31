@@ -23,9 +23,7 @@ pub(crate) fn admit(
             "AMD GPU ML preprocessing: supply one input layout".into(),
         ));
     };
-    if layout.strides.is_some()
-        && !nxrt_ir::as_static_shape(shape).is_some_and(|shape| layout.is_contiguous(&shape))
-    {
+    if !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape) {
         return Err(EpError::KernelFailed(
             "AMD GPU ML preprocessing requires contiguous input; materialize strided tensors before binding".into(),
         ));

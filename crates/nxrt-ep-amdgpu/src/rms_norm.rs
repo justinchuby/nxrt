@@ -110,11 +110,8 @@ impl Spec {
             scale[0].as_static(),
         )?;
         let concrete_x = nxrt_ir::as_static_shape(x);
-        if !(x_layout.strides.is_none()
-            || concrete_x
-                .as_ref()
-                .is_some_and(|shape| x_layout.is_contiguous(shape)))
-            || !scale_layout.is_contiguous(&[width])
+        if !nxrt_ir::LayoutConstraint::Contiguous.accepts(x_layout, x)
+            || !nxrt_ir::LayoutConstraint::Contiguous.accepts(scale_layout, scale)
         {
             return Err(unavailable(
                 "materialize noncontiguous X or scale before binding",
@@ -177,9 +174,7 @@ pub(crate) fn replay_spec(graph: &Graph, node: &Node, opset: u64) -> Result<Spec
     )?;
     if y.dtype() != DataType::Float32
         || y.shape() != x.shape()
-        || !(y.layout.strides.is_none()
-            || nxrt_ir::as_static_shape(y.shape())
-                .is_some_and(|shape| y.layout.is_contiguous(&shape)))
+        || !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(y)
     {
         return Err(unavailable(
             "retained RMSNorm output must preserve the exact dense FP32 input shape",

@@ -169,11 +169,8 @@ impl Geometry {
             )));
         }
         let concrete_x = nxrt_ir::as_static_shape(x);
-        let x_contiguous = x_layout.strides.is_none()
-            || concrete_x
-                .as_ref()
-                .is_some_and(|shape| x_layout.is_contiguous(shape));
-        if !x_contiguous || !w_layout.is_contiguous(&[self.packed_bytes]) {
+        let x_contiguous = nxrt_ir::LayoutConstraint::Contiguous.accepts(x_layout, x);
+        if !x_contiguous || !nxrt_ir::LayoutConstraint::Contiguous.accepts(w_layout, w) {
             return Err(EpError::KernelFailed(
                 "AMD GPU packed projection requires contiguous device tensors; materialize strided operands before binding".into(),
             ));
@@ -360,8 +357,7 @@ pub(crate) fn replay_geometry(
         &[x.dtype(), weight.dtype()],
         &[x.layout.clone(), weight.layout.clone()],
     )?;
-    let dense_y = y.layout.strides.is_none()
-        || nxrt_ir::as_static_shape(y.shape()).is_some_and(|shape| y.layout.is_contiguous(&shape));
+    let dense_y = nxrt_ir::LayoutConstraint::Contiguous.accepts_value(y);
     if y.dtype() != DataType::Float32
         || !dense_y
         || !matches!(y.shape().split_last(), Some((last, leading))

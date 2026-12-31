@@ -67,7 +67,7 @@ pub(crate) fn replay_spec(graph: &Graph, node: &Node, opset: u64) -> Result<(Spe
         || indices.shape() != [Dim::Static(1)]
         || result.dtype() != DataType::Float32
         || result.shape() != [Dim::Static(1), Dim::Static(1), Dim::Static(*width)]
-        || !(result.layout.strides.is_none() || result.layout.is_contiguous(&[1, 1, *width]))
+        || !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(result)
     {
         return Err(unavailable(
             "bind one INT64 [1] index and a dense FP32 [1, 1, W] result from a positive logical sequence extent",

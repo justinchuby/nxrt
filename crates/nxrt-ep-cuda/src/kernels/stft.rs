@@ -714,19 +714,11 @@ pub(crate) fn unsupported_reason(
             }
             if let Some(layout) = input_layouts.get(index)
                 && layout.strides.is_some()
+                && input_shapes.get(index).is_none_or(|shape| {
+                    !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape)
+                })
             {
-                let Some(shape) = input_shapes
-                    .get(index)
-                    .and_then(|shape| nxrt_ir::as_static_shape(shape))
-                else {
-                    return Err(format!(
-                        "input {index} has explicit strides but symbolic shape metadata, so \
-                         contiguous layout cannot be proven"
-                    ));
-                };
-                if !layout.is_contiguous(&shape) {
-                    return Err(format!("input {index} layout must be contiguous"));
-                }
+                return Err(format!("input {index} layout must be contiguous"));
             }
         }
         Ok(())
