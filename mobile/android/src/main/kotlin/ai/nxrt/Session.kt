@@ -130,6 +130,7 @@ enum class ExecutionDevice(internal val wire: String) {
 }
 
 sealed class PlacementPolicy(val device: ExecutionDevice?) {
+    internal val target: String? get() = if (this === RequireDriftGles) "ml_drift:opengl_es" else device?.wire
     object Automatic : PlacementPolicy(null)
     /** Requires the app's Drift GLES libraries. Host I/O, exclusive plugin ownership. */
     object RequireDriftGles : PlacementPolicy(null)
@@ -203,8 +204,7 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
     val requestedPlacement = placement
     private val owner = Thread.currentThread()
     private var handle = admission.withGrant { host ->
-        val target = if (placement === PlacementPolicy.RequireDriftGles) "ml_drift:opengl_es" else placement.device?.wire
-        sessionNative.open(path.utf8("Model path"), diagnostics, limit, target?.encodeToByteArray(),
+        sessionNative.open(path.utf8("Model path"), diagnostics, limit, placement.target?.encodeToByteArray(),
             placement is PlacementPolicy.Prefer, host)
     }
 

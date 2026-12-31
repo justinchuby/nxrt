@@ -14,7 +14,7 @@ public enum PlacementPolicy: Sendable, Equatable {
   case prefer(ExecutionDevice)
   case require(ExecutionDevice)
 
-  func apply(_ options: OpaquePointer?) throws {
+  package func apply(_ options: OpaquePointer?) throws {
     switch self {
     #if os(iOS)
     case .requireDriftMetal:

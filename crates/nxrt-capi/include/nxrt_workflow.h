@@ -220,6 +220,8 @@ void nxrt_release_workflow(struct NxrtWorkflow *workflow);
 
 /*
  Read bounded local workflow declarations without opening graphs or weights.
+ Resolve the session device request against the managed owner. Descriptors
+ expose strict exclusions, permitted fallback and workflow I/O estimates.
  # Safety
  Borrow a UTF-8 path and optional options and provide a writable out slot.
  Serialize all use and release on the creating thread.

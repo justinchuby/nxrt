@@ -56,6 +56,21 @@ with materialized results. Prepare once per inspection. Each run starts fresh.
 Keep files immutable until close. Reinspect after changing the installation
 or after failed preparation. Keep Kotlin calls on the owning worker thread.
 
+Pass a placement policy to `Model.inspect` to check feasibility before
+loading graphs. The managed workflow owner uses Native CPU. A strict request
+for another device or exclusive provider returns an unavailable descriptor
+with field `execution.device`. A preference permits CPU and records the reason
+in `execution.fallback`. For example, use `placement: .prefer(.webGPU)` in
+Swift or `placement = PlacementPolicy.Prefer(ExecutionDevice.WEBGPU)` in Kotlin.
+Per-graph sessions have their own provider selection and placement report.
+
+Each descriptor exposes the candidate provider and device, the binary graph
+load limit, and optional `execution.workflowIOBytes`. The estimate counts one
+copy of each declared workflow input and output using tensor shapes and storage
+types. It is absent for symbolic sizes or overflow. It excludes adapter payloads,
+weights, caches, queues and scratch. Preparation still checks the graphs and
+memory policy. The estimate reserves no memory.
+
 Playground selects execution explicitly. Independent stages use the prepared
 tensor model. The synthesis driver opens the directory interpreter when the
 contract declares private node state such as random sampling. Stages carrying declared outputs to the
@@ -165,21 +180,28 @@ Supply `input` and request either or both vectors, `indices` (int64) and
 `probabilities` (float32). To access raw logits, open a fresh inspection
 and select `nxrt.tensor`. Close the model when done.
 
+For [oriented RGB images](catalog/workflows/mobilenet/rgb.json), call
+`classifyImage(rgb)` on the classifier. Supply packed sRGB8 with shape
+`[1, height, width, 3]`. Rust returns the actual crop and display names in
+rank order. Dynamic callers can also request `canvas` and `labels` when
+declared. See the [label and geometry rules](catalog/README.md#two-stage-image-inference).
+
 ## Segment a foreground
 
 The [foreground workflow](catalog/workflows/u2netp/inference_metadata.json)
 bundles an [input graph](catalog/workflows/u2netp/input.onnx.textproto)
-alongside the downloaded model. The app fits the image to the declared
+alongside the downloaded model. Rust fits the image to the declared
 RGB8 canvas, including black borders. The workflow scales by the brightest
 channel value with a minimum divisor of one, normalizes and transposes.
 Use `try await model.prepareForeground()` in Swift or
 `model.prepareForeground()` in Kotlin, then call `segment(rgb)` on the
 prepared model. The result contains one float32 probability per canvas
-pixel. Choose the threshold and overlay in the app.
+pixel. Use `segmentAligned(rgb)` for the matching canvas and mask.
+Choose the threshold and overlay in the app.
 
 The dynamic contract `pkg.nxrt.foreground` version 1 takes `rgb` of shape
 `[1, height, width, 3]` and returns `mask` of shape
-`[1, 1, height, width]`. Rust checks the declared dimensions during inspection
+`[1, 1, canvasHeight, canvasWidth]` with optional `canvas`. Rust checks the declared dimensions during inspection
 and validates alignment and the probability range on every call.
 
 ## Synthesize a sentence

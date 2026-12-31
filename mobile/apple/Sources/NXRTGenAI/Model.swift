@@ -9,11 +9,27 @@ public final class Model: Sendable {
     public let contract: String
     public let version: UInt32
     public let availability: Availability
+    public let execution: Execution
+
+    public struct Execution: Decodable, Sendable {
+      public let provider, device: String
+      public let fallback, exclusion: String?
+      public let binaryLimitBytes: Int
+      public let workflowIOBytes: Int?
+      public let estimateSource: String
+
+      private enum CodingKeys: String, CodingKey {
+        case provider, device, fallback, exclusion
+        case binaryLimitBytes = "binary_limit_bytes"
+        case workflowIOBytes = "workflow_io_bytes"
+        case estimateSource = "estimate_source"
+      }
+    }
 
     fileprivate let speech: SpeechCapability?
     public let transducer: TransducerCapability?
 
-    private enum Key: String, CodingKey { case entry, contract, version, availability }
+    private enum Key: String, CodingKey { case entry, contract, version, availability, execution }
     private enum Field: String, CodingKey { case io }
 
     public init(from decoder: Decoder) throws {
@@ -21,6 +37,7 @@ public final class Model: Sendable {
       entry = try data.decodeIfPresent(String.self, forKey: .entry)
       contract = try data.decode(String.self, forKey: .contract)
       version = try data.decode(UInt32.self, forKey: .version)
+      execution = try data.decode(Execution.self, forKey: .execution)
       availability = try data.decode(Availability.self, forKey: .availability)
       if contract == "pkg.nxrt.speech.transducer", version == 1, availability.status == "needs_preparation" {
         transducer = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
@@ -59,7 +76,7 @@ public final class Model: Sendable {
   }
 
   public static func inspect(_ root: URL, maxLoadBytes: Int? = nil,
-                             admission: HostAdmission? = nil) async throws -> Model {
+                             admission: HostAdmission? = nil, placement: PlacementPolicy = .automatic) async throws -> Model {
     try Task.checkCancellation()
     let path = root.path(percentEncoded: false)
     guard root.isFileURL, !path.isEmpty, !path.utf8.contains(0), (maxLoadBytes ?? 1) > 0 else {
@@ -70,6 +87,7 @@ public final class Model: Sendable {
       var options: OpaquePointer?
       try check(nxrt_create_session_options(&options), "Creating inspection options")
       defer { nxrt_release_session_options(options) }
+      try placement.apply(options)
       if let admission {
         try check(nxrt_set_session_admission(options, admission.handle), "Binding model admission")
       }

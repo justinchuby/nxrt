@@ -7,8 +7,11 @@ import org.json.JSONArray
 class Model private constructor(private var handle: Long, val descriptorJson: String) : Closeable {
     private val owner = Thread.currentThread()
 
+    data class Execution(val provider: String, val device: String, val fallback: String?, val exclusion: String?,
+                         val binaryLimitBytes: Long, val workflowIOBytes: Long?, val estimateSource: String)
+
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
-                          val status: String, val field: String?, val reason: String?)
+                          val status: String, val field: String?, val reason: String?, val execution: Execution)
 
     val descriptors: List<Descriptor>
     /** Declaration only. Prepare to verify weights and memory. */
@@ -21,10 +24,16 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         descriptors = List(entries.length()) { index ->
             val d = entries.getJSONObject(index)
             val availability = d.getJSONObject("availability")
+            val e = d.getJSONObject("execution")
+            val execution = Execution(e.getString("provider"), e.getString("device"),
+                if (e.isNull("fallback")) null else e.getString("fallback"),
+                if (e.isNull("exclusion")) null else e.getString("exclusion"),
+                e.getLong("binary_limit_bytes"), if (e.isNull("workflow_io_bytes")) null else e.getLong("workflow_io_bytes"),
+                e.getString("estimate_source"))
             Descriptor(if (d.isNull("entry")) null else d.getString("entry"),
                 d.getString("contract"), d.getInt("version"), availability.getString("status"),
                 if (availability.has("field")) availability.getString("field") else null,
-                if (availability.has("reason")) availability.getString("reason") else null)
+                if (availability.has("reason")) availability.getString("reason") else null, execution)
         }
         transducer = descriptors.indexOfFirst {
             it.contract == "pkg.nxrt.speech.transducer" && it.version == 1 && it.status == "needs_preparation"
@@ -43,10 +52,12 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     }
 
     companion object {
-        fun inspect(path: String, maxLoadBytes: Long? = null, admission: HostAdmission? = null): Model {
+        fun inspect(path: String, maxLoadBytes: Long? = null, admission: HostAdmission? = null,
+                    placement: PlacementPolicy = PlacementPolicy.Automatic): Model {
             require((maxLoadBytes ?: 1) > 0) { "Choose a positive model load limit." }
             val ptr = admission.withGrant { grant ->
-                nativeBinding(ModelNative).inspect(path.utf8("Package path"), maxLoadBytes ?: 0, grant)
+                nativeBinding(ModelNative).inspect(path.utf8("Package path"), maxLoadBytes ?: 0, grant,
+                    placement.target?.encodeToByteArray(), placement is PlacementPolicy.Prefer)
             }
             try {
                 return Model(ptr, ModelNative.descriptors(ptr).decodeToString(throwOnInvalidSequence = true))
@@ -133,7 +144,7 @@ class TensorModel internal constructor(private val live: () -> Long) {
 }
 
 private object ModelNative {
-    external fun inspect(path: ByteArray, limit: Long, host: Long): Long
+    external fun inspect(path: ByteArray, limit: Long, host: Long, device: ByteArray?, fallback: Boolean): Long
     external fun descriptors(handle: Long): ByteArray
     external fun prepare(handle: Long, entry: ByteArray?, contract: ByteArray, version: Int)
     external fun run(handle: Long, names: Array<ByteArray>, values: Array<Tensor>, outputs: Array<ByteArray>): Array<Tensor>

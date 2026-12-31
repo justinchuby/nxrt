@@ -258,6 +258,8 @@ impl NamedRun for NxrtModel {
 }
 
 /// Read bounded local workflow declarations without opening graphs or weights.
+/// Resolve the session device request against the managed owner. Descriptors
+/// expose strict exclusions, permitted fallback and workflow I/O estimates.
 /// # Safety
 /// Borrow a UTF-8 path and optional options and provide a writable out slot.
 /// Serialize all use and release on the creating thread.
@@ -277,8 +279,13 @@ pub unsafe extern "C" fn nxrt_inspect_workflow_model(
                 onnx_load_limits: options.map(|o| o.load_limits).unwrap_or_default(),
                 ..Default::default()
             };
-            let inspected =
-                InspectedModel::inspect(Path::new(text(path)?), config).map_err(failed)?;
+            let inspected = InspectedModel::inspect_for(
+                Path::new(text(path)?),
+                config,
+                &Default::default(),
+                options.map(|o| o.device).unwrap_or_default(),
+            )
+            .map_err(failed)?;
             let descriptors = inspected.describe_json().map_err(failed)?;
             drop(_permit);
             Ok(NxrtModel {

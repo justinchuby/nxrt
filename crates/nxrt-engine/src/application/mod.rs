@@ -5,6 +5,8 @@ mod canvas;
 pub mod classification;
 pub mod completion;
 mod discovery;
+mod execution;
+pub use execution::Execution;
 pub mod entailment;
 pub mod foreground;
 pub use discovery::{
