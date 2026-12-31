@@ -9,8 +9,8 @@ use nxrt_engine::{
     },
 };
 use nxrt_engine::{
-    application::{Session, StreamOutcome, StreamRequest},
-    transcription::transducer::{Request, Step},
+    application::{Session, StreamRequest},
+    transcription::transducer::Request,
 };
 use std::{ffi::c_char, num::NonZeroUsize, ptr};
 
@@ -409,74 +409,5 @@ pub unsafe extern "C" fn nxrt_start_transducer(
                 l.input_bytes,
             ))))
         })
-    }
-}
-pub struct NxrtTransducerStep(Lease<Step>);
-#[repr(C)]
-pub struct NxrtStepInfo {
-    pub text: *const u8,
-    pub text_len: usize,
-    pub elapsed_ns: u64,
-    pub flushing: i32,
-}
-/// Status 0 pending, 1 step, 2 completed, 3 cancelled, 4 end.
-/// UTF-8 is valid until nxrt_release_transducer_step returns its queue credit.
-/// # Safety
-/// Borrow a live run with one reader and independent writable output slots.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_transducer_next(
-    run: *const NxrtStreamRun,
-    out: *mut *mut NxrtTransducerStep,
-    info: *mut NxrtStepInfo,
-    status: *mut i32,
-) -> *mut OrtStatus {
-    guard(|| {
-        // SAFETY: independent live slots are borrowed for this call.
-        let (Some(r), Some(out), Some(info), Some(status)) =
-            (unsafe { (run.as_ref(), out.as_mut(), info.as_mut(), status.as_mut()) })
-        else {
-            return Err(invalid(
-                "provide a live transducer run, step, info and status slots",
-            ));
-        };
-        *out = ptr::null_mut();
-        let Stream::Transducer(r) = &r.0 else {
-            return Err(invalid("start a transducer before reading steps"));
-        };
-        let mut reader = r
-            .reader
-            .try_lock()
-            .map_err(|_| invalid("use one transducer reader"))?;
-        *status = match reader.try_next() {
-            Delivery::Pending => 0,
-            Delivery::End => 4,
-            Delivery::Terminal(s) => match &*s {
-                StreamOutcome::Completed => 2,
-                StreamOutcome::Cancelled => 3,
-                StreamOutcome::Failed(e) => return Err(failed(e)),
-            },
-            Delivery::Publication(step) => {
-                let lease = Box::new(NxrtTransducerStep(step));
-                let v = &lease.0;
-                *info = NxrtStepInfo {
-                    text: v.delta.as_ptr(),
-                    text_len: v.delta.len(),
-                    elapsed_ns: v.elapsed.as_nanos().try_into().unwrap_or(u64::MAX),
-                    flushing: i32::from(v.flushing),
-                };
-                *out = Box::into_raw(lease);
-                1
-            }
-        };
-        Ok(())
-    })
-}
-/// # Safety
-/// Pass null or an owned step exactly once after copying the text.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_release_transducer_step(step: *mut NxrtTransducerStep) {
-    if !step.is_null() {
-        // SAFETY: ownership returns exactly once.
-        drop(unsafe { Box::from_raw(step) });
     }
 }

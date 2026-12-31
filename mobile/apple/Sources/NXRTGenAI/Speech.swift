@@ -593,7 +593,11 @@ public struct TransducerModel: Sendable {
     }
     return try await run.scope(onMetrics, produce: {
       try await run.producePCM(source, origin: 0)
-    }, read: { try run.nextStep() }, body)
+    }, read: {
+      try run.nextStep(operation: 1) { text, info in
+        TranscriptStep(delta: text, elapsed: .nanoseconds(info.elapsed_ns), flushing: info.flushing != 0)
+      }
+    }, body)
   }
 }
 
@@ -612,26 +616,72 @@ private extension StreamRun {
     }
   }
 
-  func nextStep() throws -> TranscriptStep? {
-    guard readLock.try() else { throw NXRTError("Use one transducer reader at a time.") }
+  func nextStep<T>(operation: Int32, project: (String, NxrtStepInfo) -> T) throws -> T? {
+    guard readLock.try() else { throw NXRTError("Use one text reader at a time.") }
     defer { readLock.unlock() }
     if closed { return nil }
     while true {
       var status: Int32 = 0
       var event: OpaquePointer?
       var info = NxrtStepInfo()
-      try check(nxrt_transducer_next(run, &event, &info, &status), "Reading transducer output")
+      try check(nxrt_text_next(run, &event, &info, &status), "Reading text output")
       if let event {
-        defer { nxrt_release_transducer_step(event) }
+        defer { nxrt_release_text_step(event) }
         let bytes = UnsafeBufferPointer(start: info.text, count: info.text_len)
         guard let text = String(bytes: bytes, encoding: .utf8) else {
-          throw NXRTError("Expected a UTF-8 delta. Check the native SDK version.")
+          throw NXRTError("Expected UTF-8 text. Check the native SDK version.")
         }
-        return TranscriptStep(delta: text, elapsed: .nanoseconds(info.elapsed_ns), flushing: info.flushing != 0)
+        guard info.operation == operation else { throw NXRTError("Unexpected text operation. Check the native SDK version.") }
+        return project(text, info)
       }
       if status == 3 { throw CancellationError() }
       if status != 0 { return nil }
-      try check(nxrt_stream_wait(consumer), "Waiting for transducer output")
+      try check(nxrt_stream_wait(consumer), "Waiting for text output")
     }
+  }
+}
+
+extension Model {
+  public func prepareCompletion() async throws -> CompletionModel {
+    try await worker.perform { try check(nxrt_prepare_completion($0), "Preparing completion") }
+    return CompletionModel(model: self)
+  }
+}
+
+public struct TextSnapshot: Sendable {
+  public let text: String
+  public let elapsed: Duration
+  public let token: UInt32
+  public let stopped, changed: Bool
+  public let rows, feedbackBytes: Int
+}
+
+public struct CompletionModel: Sendable {
+  fileprivate let model: Model
+
+  /// Each snapshot replaces the entire text, including the prompt.
+  public func withSnapshots<T: Sendable>(
+    _ prompt: String, maxPromptTokens: Int, maxNewTokens: Int,
+    queueItems: Int = 2, outputBytes: Int = 1024 * 1024,
+    onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
+    _ body: @Sendable @escaping (StreamEvents<TextSnapshot>) async throws -> T
+  ) async throws -> T {
+    guard maxPromptTokens > 0, maxNewTokens > 0, queueItems > 0, outputBytes > 0 else {
+      throw NXRTError("Choose positive completion token and queue limits.")
+    }
+    let run = try await model.worker.perform { model in
+      var handle: OpaquePointer?
+      let bytes = Array(prompt.utf8)
+      try check(nxrt_start_completion(model, bytes, bytes.count, maxPromptTokens, maxNewTokens,
+                                      queueItems, outputBytes, &handle), "Starting completion")
+      return try StreamRun(handle: handle)
+    }
+    return try await run.scope(onMetrics, produce: {}, read: {
+      try run.nextStep(operation: 2) { text, info in
+        TextSnapshot(text: text, elapsed: .nanoseconds(info.elapsed_ns), token: info.token,
+                     stopped: info.stopped != 0, changed: info.changed != 0,
+                     rows: info.rows, feedbackBytes: info.feedback_bytes)
+      }
+    }, body)
   }
 }

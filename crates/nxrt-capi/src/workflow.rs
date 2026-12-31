@@ -1,4 +1,5 @@
 //! Optional managed workflow ABI. One worker owns a sequence and its tensors.
+pub mod completion;
 pub mod preview;
 pub mod publications;
 pub mod speech;
@@ -233,6 +234,9 @@ enum ModelState {
     Preview(Box<nxrt_engine::application::Session<nxrt_engine::application::Preview>>),
     Upload(Box<nxrt_engine::application::Session<nxrt_engine::application::UploadRequest>>),
     TensorStream(Box<nxrt_engine::application::Session<nxrt_engine::application::TensorMap>>),
+    Completion(
+        Box<nxrt_engine::application::Session<nxrt_engine::application::completion::Completion>>,
+    ),
     Transducer(
         Box<nxrt_engine::application::Session<nxrt_engine::transcription::transducer::Request>>,
     ),

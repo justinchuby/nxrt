@@ -1,8 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
-import ai.nxrt.Tensor
-import ai.nxrt.Tokenizer
+import java.util.concurrent.Executors
 import android.content.Context
 import android.os.SystemClock.elapsedRealtimeNanos
 import androidx.compose.material3.Button
@@ -27,63 +26,27 @@ internal class Stories(context: Context) {
     val model = context.pin("tiny.json")
     val tokenizer = context.pin("tiny_tokenizer.json")
 
-    private fun ids(values: LongArray) = Tensor.longs(longArrayOf(1, values.size.toLong()), values)
-
-    // Keep every native call, including close, on the same worker.
-    suspend fun generate(root: File, host: ai.nxrt.HostAdmission, prompt: String, update: (String) -> Unit) = coroutineScope {
-        val ui = this
+    suspend fun generate(root: File, host: ai.nxrt.HostAdmission, prompt: String, update: (String) -> Unit): StreamTiming {
         val start = elapsedRealtimeNanos()
         val timing = StreamTiming()
-        withContext(Dispatchers.IO) {
-            require(prompt.isNotBlank() && prompt.toByteArray().size <= 1024) { "Enter 1–1024 bytes of text." }
-            val path = model.open(root)
-            Tokenizer(tokenizer.open(root).readBytes()).use { codec ->
-                var next = codec.encode(prompt)
-                require(next.size in 1..promptLimit) { "Enter 1–64 prompt tokens." }
-                val sequence = next.toMutableList()
-                ensureActive()
-                Stage.open("tiny", path.absolutePath, maxLoadBytes = 16_000_000, admission = host, execution = Stage.Execution.FEEDBACK).use { session ->
-                    val vocab = session.workflow.info().vocabulary
-                    require(vocab > 0) { "Missing decoder vocabulary." }
-                    var offset = 0
-                    var previous = codec.decode(sequence.toLongArray(), skipSpecialTokens = true)
-                    for (step in 0 until generationLimit) {
+        require(prompt.isNotBlank() && prompt.toByteArray().size <= 1024) { "Enter 1–1024 bytes of text." }
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
+            withContext(worker) {
+                Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { packageModel ->
+                    val decoder = packageModel.prepareCompletion()
+                    var first = true
+                    decoder.snapshots(prompt, promptLimit, generationLimit).collect { step ->
                         ensureActive()
-                        val inputs = mapOf(
-                            "input_ids" to ids(next),
-                            "position_ids" to ids(LongArray(next.size) { (offset + it).toLong() }),
-                            "attention_mask" to ids(LongArray(offset + next.size) { 1L }),
-                        )
-                        val runStart = elapsedRealtimeNanos()
-                        val result = session.run(inputs, listOf("logits"))
-                        if (step == 0) {
-                            val seconds = (elapsedRealtimeNanos() - runStart) / 1e9
-                            if (seconds > 0) timing.prefillRate = next.size / seconds
-                        }
-                        ensureActive()
-                        val logits = result.getValue("logits").toFloatArray()
-                        check(logits.size == vocab * next.size)
-                        val id = (0 until vocab).maxBy { logits[logits.size - vocab + it].also { check(it.isFinite()) } }
-                        val info = session.workflow.info(id.toLong())
-                        if (info.stop || step == generationLimit - 1) {
-                            timing.cacheSummary = "Retained KV · ${offset + next.size} rows · ${info.feedbackBytes} B"
-                        }
-                        if (info.stop) {
-                            timing.record((elapsedRealtimeNanos() - start) / 1e9, false)
-                            break
-                        }
-                        offset += next.size
-                        next = longArrayOf(id.toLong())
-                        sequence.add(id.toLong())
-                        val text = codec.decode(sequence.toLongArray(), skipSpecialTokens = true)
-                        timing.record((elapsedRealtimeNanos() - start) / 1e9, text != previous)
-                        previous = text
-                        ui.launch { update(text) }
+                        if (first && step.elapsedNs > 0) timing.prefillRate = step.rows / (step.elapsedNs / 1e9)
+                        first = false
+                        timing.cacheSummary = "Retained KV · ${step.rows} rows · ${step.feedbackBytes} B"
+                        timing.record((elapsedRealtimeNanos() - start) / 1e9, step.changed)
+                        if (!step.stopped) withContext(Dispatchers.Main.immediate) { update(step.text) }
                     }
                 }
             }
         }
-        timing
+        return timing
     }
 }
 
