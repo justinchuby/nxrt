@@ -61,19 +61,20 @@ impl Bank {
         let zero = match x {
             Int4 | Uint4 => {
                 bytes = vec![0x11; self.side() / 2];
-                bytes[0] = 0x13;
+                bytes[0] = if x == Int4 { 0x1f } else { 0x13 };
                 1
             }
             Int8 | Uint8 => {
                 bytes.fill(1);
-                bytes[0] = 3;
+                bytes[0] = if x == Int8 { 0xff } else { 3 };
                 1
             }
             _ => {
                 bytes[0] = match x {
-                    Float8E4M3FN | Float8E5M2 => 0x40,
-                    Float8E4M3FNUZ => 0x48,
-                    Float8E5M2FNUZ => 0x44,
+                    Float8E4M3FN => 0xc4,
+                    Float8E5M2 => 0xc2,
+                    Float8E4M3FNUZ => 0xcc,
+                    Float8E5M2FNUZ => 0xc6,
                     _ => unreachable!(),
                 };
                 0
@@ -127,7 +128,9 @@ impl Bank {
                         let lanes = codes.collect::<Vec<_>>();
                         (lanes.chunks_exact(2).map(|p| p[0] | p[1] << 4).collect(), 1)
                     }
-                    DataType::Int8 | DataType::Uint8 => (codes.collect(), 1),
+                    DataType::Int8 | DataType::Uint8 => {
+                        (codes.map(|q| q.wrapping_sub(8)).collect(), 1)
+                    }
                     _ => (codes.map(|q| 0x30 + q + (q % 2) * 128).collect(), 0),
                 };
                 (dtype, bytes, zero)
@@ -401,7 +404,8 @@ pub fn expected(op: &str, bank: Bank) -> anyhow::Result<Vec<f32>> {
                 let q = match dtype {
                     DataType::Int4 => ((b << (4 * (1 - i % 2))) as i8 >> 4) as f32,
                     DataType::Uint4 => ((b >> (4 * (i % 2))) & 15) as f32,
-                    DataType::Int8 | DataType::Uint8 => b as f32,
+                    DataType::Int8 => (b as i8) as f32,
+                    DataType::Uint8 => b as f32,
                     _ => {
                         let (mantissa, bias) = match dtype {
                             DataType::Float8E4M3FN => (3, 7),
@@ -420,13 +424,25 @@ pub fn expected(op: &str, bank: Bank) -> anyhow::Result<Vec<f32>> {
             })
             .collect(),
     };
+    let amplitude = match bank {
+        Bank::Dual(DataType::Int4 | DataType::Int8, _) => -1.,
+        Bank::Dual(DataType::Uint4 | DataType::Uint8, _) => 1.,
+        Bank::Dual(_, _) => -1.5,
+        _ => 1.,
+    };
     let values = if op.ends_with("GroupedMatMul") {
-        [&dense[side * side..side * side + side], &dense[..side]].concat()
+        [&dense[side * side..side * side + side], &dense[..side]]
+            .concat()
+            .into_iter()
+            .map(|v| amplitude * v)
+            .collect()
     } else if op == "PackedGather" {
         dense[side * (side - 1)..side * side].to_vec()
     } else {
         let bias = if op.ends_with("Gemm") { 2. } else { 0. };
-        (0..side).map(|i| dense[i * side] + bias).collect()
+        (0..side)
+            .map(|i| amplitude * dense[i * side] + bias)
+            .collect()
     };
     Ok(values)
 }

@@ -2030,9 +2030,11 @@ SIMD reduction with FP32 products and accumulation. Its consumer does
 not require a dense activation from an upstream node.
 
 All 192 dual cases showed exact enabled/disabled parity for the scaled
-basis input and agreed with the independent oracle on reload. The median
-enabled/disabled ratios across pairs were 0.926 for MatMul, 0.937 for
-Gemm and 0.909 for GroupedMatMul. These are small static fixtures with
+basis input and agreed with the independent oracle on reload. Signed
+integer activations use −1, unsigned activations use +1 and FP8 uses
+−1.5. The weight bytes span both sides of the INT8 sign boundary.
+Median enabled/disabled ratios across pairs were 0.930 for MatMul, 0.934
+for Gemm and 0.901 for GroupedMatMul. These are small static fixtures with
 scalar scales. They do not establish a speedup against the prior release
 or prove that every source graph elides its dequantization producers.
 

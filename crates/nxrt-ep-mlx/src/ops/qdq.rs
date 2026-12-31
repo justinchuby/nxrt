@@ -971,7 +971,12 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
     } else {
         None
     };
-    if pattern.x.is_some() && quantized_x.is_none() {
+    // A source MatMul with a higher-rank activation may still use the
+    // weight-only FP8 path. A standalone call has only codes in this slot.
+    if pattern.x.is_some()
+        && quantized_x.is_none()
+        && (w.float8.is_none() || !node.domain.is_empty())
+    {
         return Ok(false);
     }
     let x = if let Some(x) = quantized_x {
