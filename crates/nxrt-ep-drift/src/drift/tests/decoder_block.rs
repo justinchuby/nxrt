@@ -11167,9 +11167,15 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
     let depth = 128usize;
 
     for dtype in [DataType::BFloat16, DataType::Float16] {
-        // Exercise both simdgroup_64x32 (rows=70, cols=40: tail rows & cols)
-        // and narrow prefill (rows=11, cols=1 and cols=5).
-        for (rows, cols) in [(70usize, 40usize), (11usize, 1usize), (11usize, 5usize)] {
+        // Exercise simdgroup_64x32 (rows=70, cols=40),
+        // narrow prefill and mixed tensor ops with partial and complete tiles.
+        for (rows, cols) in [
+            (70usize, 40usize),
+            (11usize, 1usize),
+            (11usize, 5usize),
+            (137, 131),
+            (256, 256),
+        ] {
             let mut weights_bytes = Vec::with_capacity(cols * depth * 2);
             let mut weights_f32 = vec![0.0f32; cols * depth];
             for c in 0..cols {
@@ -11231,7 +11237,7 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
             }])?;
             let tensor_ops = device.supports_tensor_ops()?;
             let diff = max_abs_difference(by.host_bytes()?, &expected);
-            let tol = if !tensor_ops {
+            let tol = if !tensor_ops || rows >= 128 {
                 1e-4
             } else if dtype == DataType::BFloat16 {
                 3e-2
@@ -15937,13 +15943,13 @@ fn metal_dense_prefill_keeps_adjacent_rows_independent() -> anyhow::Result<()> {
     let device = metal_device()?;
     // Complete matrix tiles, an overlapping final key tile, paired queries
     // and the odd-row fallback. Even key counts keep both signs balanced.
-    for (queries, keys, heads, kv_heads) in [
-        (1024, 1024, 1, 1),
-        (1056, 1030, 4, 2),
-        (1026, 1024, 1, 1),
-        (1027, 1024, 1, 1),
+    for (queries, keys, heads, kv_heads, dim) in [
+        (1024, 1024, 1, 1, 512),
+        (1056, 1030, 4, 2, 512),
+        (1026, 1024, 1, 1, 512),
+        (1027, 1024, 1, 1, 512),
+        (750, 754, 4, 2, 128),
     ] {
-        let dim = 512;
         let mut graph = ir();
         graph.set_opset_import(String::new(), 29);
         let [q, k, v, y] = [
@@ -16054,6 +16060,123 @@ fn metal_fixed_attention_aligns_queries_to_each_valid_prefix() -> anyhow::Result
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_dense_attention_keeps_last_query_and_key() -> anyhow::Result<()> {
+    use nxrt_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    // Only the final key has a nonzero value. Only the final query assigns
+    // extra weight to that key. Alternate signs across independent batches.
+    for (batch, queries, keys, dim) in [
+        (2, 1025, 1025, 64),
+        (2, 1024, 1027, 64),
+        (1, 375, 375, 128),
+        (1, 751, 751, 128),
+    ] {
+        let mut graph = ir();
+        graph.set_opset_import(String::new(), 29);
+        let [q, k, v, y] = [queries, keys, keys, queries]
+            .map(|n| graph.create_value(DataType::Float32, static_shape([batch, 1, n, dim])));
+        for id in [q, k, v] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![y],
+        ));
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let last = |n: usize, scale: f32, alternate: bool| {
+            let mut data = vec![0.; batch * n * dim];
+            for (b, rows) in data.chunks_exact_mut(n * dim).enumerate() {
+                rows[(n - 1) * dim..].fill(if alternate && b % 2 != 0 {
+                    -scale
+                } else {
+                    scale
+                });
+            }
+            data
+        };
+        let query = shared(&device, &last(queries, 1. / (dim as f32).sqrt(), false))?;
+        let key = shared(&device, &last(keys, 1., false))?;
+        let value = shared(&device, &last(keys, keys as f32, true))?;
+        let qb = batch * queries * dim * 4;
+        let kb = batch * keys * dim * 4;
+        let mut out = device.allocate(qb, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[query.span(0..qb)?, key.span(0..kb)?, value.span(0..kb)?],
+            outputs: &[out.span(0..qb)?],
+        }])?;
+        let e = std::f32::consts::E;
+        let mut expected = last(queries, keys as f32 * e / (keys as f32 - 1. + e), true);
+        for (b, rows) in expected.chunks_exact_mut(queries * dim).enumerate() {
+            rows[..(queries - 1) * dim].fill(if b % 2 == 0 { 1. } else { -1. });
+        }
+        assert!(max_abs_difference(out.host_bytes()?, &expected) < 1e-4);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_local_prefill_clips_asymmetric_window_at_both_ends() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
+    let device = metal_device()?;
+    let n = 39usize;
+    let dim = 8;
+    for (left, right) in [(0, 0), (16, 3), (2, 17), (5, 0), (7, 55)] {
+        let mut graph = ir();
+        graph.set_opset_import(String::new(), 29);
+        let [q, k, v, y] = [2, 1, 1, 2]
+            .map(|heads| graph.create_value(DataType::Float32, static_shape([1, heads, n, dim])));
+        for id in [q, k, v] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![y],
+        );
+        node.attributes
+            .insert("left_window_size".into(), Attribute::Int(left as i64));
+        node.attributes
+            .insert("right_window_size".into(), Attribute::Int(right as i64));
+        graph.insert_node(node);
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        // Equal logits average the visible absolute key positions.
+        let q = shared(&device, &vec![0.; 2 * n * dim])?;
+        let k = shared(&device, &vec![0.; n * dim])?;
+        let v = shared(
+            &device,
+            &(0..n * dim).map(|i| (i / dim) as f32).collect::<Vec<_>>(),
+        )?;
+        let bytes = n * dim * 4;
+        let mut out = device.allocate(2 * bytes, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[q.span(0..2 * bytes)?, k.span(0..bytes)?, v.span(0..bytes)?],
+            outputs: &[out.span(0..2 * bytes)?],
+        }])?;
+        let expected = (0..2 * n * dim)
+            .map(|i| {
+                let row = i / dim % n;
+                (row.saturating_sub(left) + (row + right).min(n - 1)) as f32 * 0.5
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            max_abs_difference(out.host_bytes()?, &expected) < 1e-4,
+            "left={left}, right={right}"
+        );
     }
     Ok(())
 }

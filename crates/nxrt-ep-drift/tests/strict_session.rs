@@ -26631,6 +26631,19 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         let output = session.run(&[("left", &a), ("right", &b)])?;
         assert_eq!(output[0].to_vec_f32(), [6., 15., 28., 45., 6., 7., 8., 9.]);
     }
+    // A routed session retains the source IR. Count its compiled partitions,
+    // while a single-provider session exposes the fused graph directly.
+    let check_partition = |session: &InferenceSession| {
+        if let Some(plan) = session.heterogeneous_plan() {
+            assert_eq!(plan.partitions.len(), 1);
+            assert!(plan.transfers.is_empty());
+            assert_eq!(plan.node_placement.len(), session.graph().num_nodes());
+        } else {
+            assert_eq!(session.graph().num_nodes(), 1);
+            let node = session.graph().nodes().values().next().unwrap();
+            assert!(nxrt_session::plugin_interop::plugin_shape_graph(node).is_some());
+        }
+    };
     // One-row GEMV reads the original [N,K] weights. Both K and N exercise
     // a partial four-value slice, and exporting the transpose keeps it live.
     for export_transpose in [false, true] {
@@ -26662,7 +26675,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
             .model_graph(model, Arc::new(Default::default()))
             .execution_provider(provider.clone())
             .build()?;
-        assert_eq!(session.graph().nodes().len(), 1);
+        check_partition(&session);
         let a = Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?;
         let b = Tensor::from_f32(
             &[3, 5],
@@ -26733,7 +26746,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .model_graph(packed, Arc::new(Default::default()))
         .execution_provider(provider.clone())
         .build()?;
-    assert_eq!(packed_session.graph().nodes().len(), 1);
+    check_partition(&packed_session);
     let mut bytes = Vec::new();
     for column in 0..columns {
         for _ in 0..depth / 32 {
@@ -26792,7 +26805,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .model_graph(model, Arc::new(Default::default()))
         .execution_provider(provider)
         .build()?;
-    assert_eq!(session.graph().nodes().len(), 1);
+    check_partition(&session);
     let outputs = session.run(&[
         ("x", &Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?),
         (
