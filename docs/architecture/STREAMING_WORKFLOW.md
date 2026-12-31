@@ -1,6 +1,6 @@
 # Streaming workflows across SDKs
 
-Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-30T23:09:47-08:00`
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T07:32:08-08:00`
 
 Design proposal · companion to [the SDK design](SDK_DESIGN.md). Names in examples are proposed APIs. First ship the portable semantics in Rust. Bind them to Swift and Kotlin without requiring a mobile event loop in the engine.
 
@@ -330,6 +330,28 @@ Start with existing declarations. When two packages using the same driver requir
 
 ## Publish with the engine
 
+**Two outcomes for one turn.** A provisional event must be identifiable as provisional. Commit-only consumers never see that branch.
+
+```mermaid
+sequenceDiagram
+  participant A as Application
+  participant R as StreamRun
+  participant E as Engine
+  A->>R: Input frame and position
+  R->>E: Invoke against the committed history
+  opt Revisions allowed
+    E-->>R: Candidate event
+    R-->>A: Provisional update with revision ID
+  end
+  alt Commit wins
+    E-->>R: Published version and outputs
+    R-->>A: Committed result
+  else Failure or cancellation wins
+    E-->>R: Aborted turn and retained version
+    R-->>A: Report resolution and invalidate provisional work
+  end
+```
+
 Reuse [WorkflowOutputPublication and TypedRevisionEnvelope](../../crates/nxrt-engine/src/pipeline/output.rs) and [TurnTransactionOutcome](../../crates/nxrt-engine/src/pipeline/turn_transaction.rs). The adapter adds run identity and a monotonic delivery ordinal for ordered observation. Preserve engine transaction, stream identity, sequence, revision, base and lineage. Delivery order cannot substitute for any of those. Preserve payload types and existing validation. Where a finite managed call exposes only results, add an engine publication sink at the existing publication boundary. Do not reconstruct token or revision history from final tensors.
 
 | Existing publication | Receiver action |
@@ -354,6 +376,23 @@ view     "good morning"
 **Irreversible consumers** such as speakers, file writers and tool calls accept only committed output by default. A TTS driver that can commit audio blocks may play them incrementally. A single atomic model invocation must buffer until commit or explicitly reject low-latency playback. Cancellation stops future playback and cannot unplay earlier sound. A device failure after commit is a delivery failure with a committed cut. Never rerun a tool or roll back engine state to conceal it.
 
 ## Backpressure and cancellation
+
+**A slow reader holds real capacity.** A dequeued payload can still own bytes. Return its credit only after release.
+
+```mermaid
+sequenceDiagram
+  participant P as Producer
+  participant Q as Bounded output
+  participant C as Consumer
+  P->>Q: Publish within item and byte limits
+  Q->>C: Deliver leased payload
+  P->>Q: Request more capacity
+  Q-->>P: No byte credit yet
+  Note over P,C: Pause production without spinning
+  C->>Q: Release the last payload reference
+  Q-->>P: Wake eligible producer
+  P->>Q: Recheck limits before publishing
+```
 
 ```text
                 finish last required port

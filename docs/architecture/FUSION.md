@@ -64,6 +64,27 @@ when a benchmark links multiple EPs into one binary.
 
 ## Choose how to execute a region
 
+**The selection point.** Each provider can offer a different representation of the same source work. Only selected work executes.
+
+```mermaid
+flowchart TD
+  G["Validated source graph and observable effects"] --> A["Provider A offers"]
+  G --> B["Provider B offers"]
+  A --> P["Select legal source coverage including boundary costs"]
+  B --> P
+  P --> V["Validate selected boundaries and effects"]
+  V --> S["Standard op"]
+  V --> O["Private op"]
+  V --> R["Direct region binding"]
+  V --> C["Compiled partition"]
+  S --> K["Eligible kernels and workspace"]
+  O --> K
+  R --> K
+  K --> X["Prepared executable and guards"]
+  C --> X
+  X --> F["Fresh frame per invocation"]
+```
+
 **A region is a unit of optimization and execution. A private operator is
 one possible representation of that region.** Choose independently per
 region. These alternatives describe the architectural contract. They do

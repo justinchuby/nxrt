@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T07:28:36-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T07:32:08-08:00`
 
 **Any Model, Anywhere.**
 
@@ -20,7 +20,8 @@ joint compilation. See [implementation boundaries](#implementation-boundaries)
 for current paths. This document introduces no API, wire fields or mandatory
 compiler dependency.
 
-For concrete examples, read the [design decisions](decisions/README.md).
+For concrete examples, [find a diagram by scenario](decisions/README.md#find-a-diagram-by-scenario)
+or read the [design decisions](decisions/README.md).
 They trace a request across import, preparation, state, scheduling and
 placement, including what can go wrong at each boundary.
 
@@ -46,6 +47,27 @@ as long as those assumptions hold. A device can run a highly specialized
 program while the host remains free to decide when to admit the next call.
 
 ## The whole system
+
+**Follow one request.** The upper paths differ in who drives execution. They converge on the same component contracts. A bare graph client can enter at the session.
+
+```mermaid
+flowchart TB
+  A["Application"] --> D["Direct SDK call"]
+  A --> H["Optional Model Host"]
+  T["Custom server or protocol adapter"] --> H
+  D --> E["Engine and task driver"]
+  H --> E
+  E --> W["Workflow runtime"]
+  W --> X["Encoder session"]
+  W --> Y["Decoder session"]
+  B["Graph caller"] --> Y
+  X --> P["Provider execution plans"]
+  Y --> P
+  S["Scheduler"] -. ready work .-> W
+  R["Resource Manager"] -. leases .-> P
+  P --> C["Completion and state resolution"]
+  C -. next step if needed .-> W
+```
 
 ```text
                  Application / SDK / CLI / server / OS
@@ -443,6 +465,23 @@ dialect stack, schedule language or search engine is required. A provider
 can use code generation when it improves its own implementation.
 
 ## Prepared execution without freezing the request
+
+**What survives a call?** Cache the reusable plan. Bind current inputs and state anew, including on a replay hit.
+
+```mermaid
+flowchart TD
+  M["Logical component"] --> A["Portable graph"]
+  A --> V["Validate eligible variants"]
+  K["Cached or packaged plans"] --> V
+  F["Current shape, effects, device and limits"] --> V
+  V --> G{"Compatible plan?"}
+  G -->|yes| B["Bind fresh invocation and acquire leases"]
+  G -->|no| L["Prepare legal fallback or specialize"]
+  L -->|validated| B
+  L -->|unsupported| U["Report unmet requirement"]
+  B -->|admitted| E["Execute or replay"]
+  E --> R["Resolve effects and retire after completion"]
+```
 
 For CPU, the reference point is a handwritten call sequence using the same
 kernels. Start with the executor's existing node plans, prebound kernel

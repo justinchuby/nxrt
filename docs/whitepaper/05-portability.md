@@ -1,6 +1,6 @@
 # 5 · One model, many executions
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:28:36-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:32:08-08:00`
 
 > **Any Model, Anywhere.**
 >
@@ -88,6 +88,21 @@ caller the same preprocessing and embedding semantics. The author need
 only describe the encoder once.
 
 ## The decoder illustrates the distinction
+
+**Specialization changes execution.** A long prompt and a short verification segment can share the same authored component. The caller specifies the outputs it needs.
+
+```mermaid
+flowchart TD
+  A["One symbolic decoder and shared weights"] --> B["Resolve request, device and shape"]
+  B --> C["Prompt chunk plan"]
+  B --> D["Decode plan"]
+  B --> E["Verification plan"]
+  B --> F["General dynamic plan"]
+  C --> G["Requested outputs and successor state"]
+  D --> G
+  E --> G
+  F --> G
+```
 
 A prompt chunk, a tool result appended to a long history and a single
 generated token can invoke the same symbolic decoder. Each call supplies

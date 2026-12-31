@@ -1,6 +1,6 @@
 # Building a portable model
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T07:33:42-08:00`
 
 **Decision.** Resolve each fact where the evidence for it exists. A weight
 file can tell us the stored shape of a matrix. It cannot tell us which
@@ -35,6 +35,31 @@ then benefits every frontend that invokes it.
 
 ## Where third parties enter
 
+**Where frontends converge.** A graph importer can enter below a model definition. Checkpoint importers can reuse whole components. These are extension points, not a list of shipped importers.
+
+```mermaid
+flowchart TB
+    PT["Torch ExportedProgram .pt2"] --> G["Graph frontend"]
+    TF["TFLite or another exported graph"] --> G
+    GG["GGUF importer"] --> R["Resolve checkpoint roles"]
+    HF["Transformers config + SafeTensors"] --> R
+    MX["MLX checkpoint conventions"] --> R
+    subgraph Mobius
+        M["models: architecture definitions and I/O"]
+        C["components: blocks and subnetworks"]
+        N["nn: parameterized modules"]
+        F["functional: operations over graph values"]
+        B["builder: typed emission and state declarations"]
+        M --> C --> N --> F --> B
+    end
+    R --> M
+    R --> C
+    G --> F
+    G -->|equivalent expansion| B
+    B --> I["Graph, weight keys and signature"]
+    I --> V["Validate → optimize → EP claim and compile"]
+```
+
 Use the smallest extension that owns the missing information.
 
 | Contributor | Supplies | Reuses |
@@ -54,6 +79,22 @@ See [Mobius modeling](../MOBIUS_MODELING.md), [Torch import](../TORCH_IMPORTER.m
 and the [plugin contract](../EP_PLUGIN_ABI.md).
 
 ## Assemble once, invoke two ways
+
+**Two ways to supply the same bindings.** The application can supply the next invocation itself or use a packaged workflow.
+
+```text
+Programmatic caller                         Self-contained .nxrtpackage
+graph + weights + state values              graph + weights + assets
+caller chooses next input                    entrypoint + workflow + bindings
+             |                                            |
+             +----- typed port and constraint checks -----+
+                                  |
+              optional managed bindings / workflow plan
+                                  |
+             same executor, state stores and EP negotiation
+                           /                  \
+                    direct results       CLI / API service
+```
 
 The component owns its port types, local roles and state operations. Assembly
 resolves symbolic references against the final graph after renaming and
@@ -82,6 +123,28 @@ These layers describe a possible interchange direction. NXRT extensions
 are not automatically part of the upstream ONNX standard.
 
 ## Follow one byte range
+
+**Trace the package through warmup.** The return edge is an explicit export. Loading a model never silently rewrites the distribution.
+
+```mermaid
+flowchart TB
+    A["ModelAssembly: validated portable model"] --> W["Package writer"]
+    W --> D["Canonical directory"]
+    W --> Z["Standard ZIP / ZIP64 .nxrtpackage"]
+    D --> I["One manifest and artifact index"]
+    Z --> I
+    R["Optional remote range adapter"] --> I
+    I --> S["Select components, compatible variants and dependencies"]
+    S --> G["Graphs, typed contracts and assets"]
+    S --> M["Shared weight ranges"]
+    S --> T["Compatible compiled artifacts"]
+    G --> L["Loader and shared weight owners"]
+    M --> L
+    L --> P["Runtime placement and EP execution"]
+    T --> P
+    P -->|warmup and compile| K["Local artifact cache"]
+    K -->|explicit export| W
+```
 
 A directory and a seekable `.nxrtpackage` expose the same relative paths.
 The archive uses ZIP with ZIP64 when needed. For an uncompressed member,

@@ -1,6 +1,6 @@
 # Topology and residency
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T23:28:00-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T07:33:42-08:00`
 
 **Design target.** Keep three questions independent. Where is the operation
 executed? Which part of a logical value is available there? Where are the
@@ -8,6 +8,21 @@ bytes resident now? Moving one operation to a GPU, splitting it across
 two GPUs and streaming its weights through one GPU answer different questions.
 
 ## Begin with the smallest system
+
+**From logical intent to actual ranks.** A configuration can guide partitioning. Deployment must still discover endpoints and agree on the communication schedule.
+
+```mermaid
+flowchart TD
+  M["Graph and optional ONNX device hints"] --> P["Plan legal partitions"]
+  T["Devices, links and memory domains"] --> P
+  P --> L["Local execution"]
+  P --> H["Heterogeneous regions with transfers"]
+  P --> D["Distributed stages or shards"]
+  D --> A["Agree on ranks, epoch and collectives"]
+  A --> B["Reserve per-rank peaks"]
+  B -->|all ready| X["Execute with peer transfers"]
+  B -->|refusal| R["Release provisional grants and replan or stop"]
+```
 
 | Situation | First plan to compare | Cost that can overturn it |
 | --- | --- | --- |
@@ -30,6 +45,19 @@ configuration against real endpoints. The planner still needs operation
 rules, legal transfers and the order of collectives. A local EP owns local
 kernels and layouts. The transport owns movement and completion. The
 scheduler decides which ready batch or microbatch proceeds.
+
+**A topology is a set of links.** Model the path in each direction. A peer link within a host and an inter-host hop can have very different costs.
+
+```text
+Host A                                        Host B
+CPU -- shared memory -- GPU / NPU              CPU -- GPU
+  \               device events                 /
+   +---------- network / staged copy -----------+
+
+GPU 0 ===== GPU 1      fast peer link
+  |           |        slower or asymmetric paths
+GPU 2 ===== GPU 3      separate memory budgets
+```
 
 ## Who admits a distributed step?
 
@@ -89,6 +117,18 @@ All-gather can reconstruct shards but does not sum partial contributions.
 Account for uneven splits, quantization groups and tied weights. Reject
 a split that cannot preserve their semantics or admitted numerical bounds.
 
+**What each rank loads.** The logical slice may span multiple storage ranges. Charge conversion or packing separately when it needs extra backing.
+
+```text
+logical weight key + global shape/dtype
+                 |
+       rank-specific TensorRegion
+                 |
+     storage range(s) / strided reads / quantization blocks
+                 |
+      local allocation -> optional EP packing -> local kernel
+```
+
 Pipeline stages can solve a capacity problem while making one request
 slower. At batch one and width 8,192, a single FP16 activation vector
 occupies 16 KiB. Three stage crossings move at least 48 KiB per token
@@ -96,7 +136,35 @@ in this simple example. Latency includes every startup, return dependency
 and live side input. Other requests can fill pipeline bubbles. Contrast
 that with a reduction in every layer before picking tensor parallelism.
 
+**Four Macs, one sequence.** The arrows highlight activation transfers in an illustrative 80-layer model. Control traffic and side inputs are omitted. Each stage retains its own layer state.
+
+```text
+Mac A                 Mac B             Mac C             Mac D
+embedding             layers 20–39      layers 40–59      layers 60–79
+layers 0–19  -------> local state ----> local state ----> final head
+local state             activations at boundaries             |
+     ^                                                        |
+     +----------- next token if sampled at the end ------------+
+```
+
 ## Move weights or move work?
+
+**Two ways to handle a cold expert.** Compare weight bytes in A with round-trip activation bytes and CPU time in B.
+
+```text
+A. Stream weights                         B. Execute near the weights
+
++-------------------------+                +-------------------------+
+| GPU attention + router  |                | GPU attention + router  |
+| GPU expert compute      |                | GPU shared experts      |
++------------^------------+                +------|------------^-----+
+             |                                    | activation | result
+             | selected weight blocks             v            |
++------------+------------+                +-------------------------+
+| DRAM expert bank        |                | CPU quantized GEMV      |
+|                         |                | DRAM expert bank        |
++-------------------------+                +-------------------------+
+```
 
 At an ideal four bits per parameter, 671 billion parameters occupy 335.5 GB
 in decimal units before scales, metadata, higher-precision layers, state
@@ -121,7 +189,34 @@ prefetch before investing in per-token SSD streaming. Measure useful bytes,
 page faults, amplification, hit rates and tail stalls with cold and warm
 file caches. Treat SSD streaming as research.
 
+**A different reuse pattern.** The denoiser runs many times. The encoder and decoder may occupy the same capacity at different times if no live users overlap.
+
+```text
+Stable Diffusion example                         time -->
+text encoder    [ encode ] release if idle
+conditioning             [ retain through last consumer ]
+denoiser                  [ step 1 ... step N ] release
+latent state              [ update .......... ] ---> decode
+VAE                                     prefetch [ decode ]
+```
+
 ## Make failure and cost inspectable
+
+**Expert parallelism.** Trace a token out and back. The inverse map restores its original position before combination. Failure during either exchange blocks publication.
+
+```text
+hidden states -> router -> top-k (token, expert, weight)
+                               |
+                    bucket by owner + retain inverse map
+                               |
+                 exchange counts -> AllToAllV dispatch
+                               |
+                   rank-local grouped expert computation
+                               |
+                    reverse AllToAllV -> unpermute
+                               |
+                weighted combine + shared expert path if present
+```
 
 Before committing a large allocation, show a proposed plan with local
 weight ranges, peak live bytes including transfer overlap, repeated traffic,

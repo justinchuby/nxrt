@@ -1,6 +1,6 @@
 # 6 · The cost of a prepared call
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:43:19-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:33:42-08:00`
 
 Imagine hand-writing the inner loop of a model. The weights are already
 packed. The buffer offsets are known. The loop calls a handful of tuned
@@ -52,6 +52,19 @@ its cost independently. A sequence of calls to handwritten kernels is a
 perfectly useful compilation result.
 
 ## When does preparation pay off?
+
+**Which work repeats?** Each call pays for binding and execution. A cache hit avoids the preparation cost only while its assumptions hold.
+
+```mermaid
+flowchart TD
+  A["New request"] --> G{"Compatible prepared work?"}
+  G -->|hit| B["Bind current inputs and outputs"]
+  G -->|miss| P["Prepare and validate"]
+  P --> B
+  B --> E["Execute and observe completion"]
+  E --> R["Retain eligible work within budget"]
+  R -. later request .-> G
+```
 
 The repository's [decoder experiment](../benchmarks/decoder-plans.md)
 compared one dynamic CPU session with two specialized sessions prepared

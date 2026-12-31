@@ -1,6 +1,6 @@
 # Model hosting without a server
 
-Created `2026-12-31T06:57:18-08:00` · Last updated `2026-12-31T07:08:36-08:00`
+Created `2026-12-31T06:57:18-08:00` · Last updated `2026-12-31T07:32:08-08:00`
 
 **Decision · [#6973](https://github.com/justinchuby/nxrt/issues/6973).**
 Evolve `nxrt-serving` in place. Model Host names the job of its existing
@@ -154,6 +154,27 @@ versions, diagnostics, docs and protocol mappings together. Physical crate
 names can follow dependency boundaries.
 
 ## Prove the design offline
+
+**The interruption test.** Application policy decides to stop playback. The engine decides which work actually committed.
+
+```mermaid
+sequenceDiagram
+  participant App as Voice app
+  participant Host as Model Host
+  participant E as Engine
+  participant Sink as Playback
+  App->>Host: Open recognition and submit speech
+  Host->>E: Drive recognition, generation and synthesis
+  E-->>Host: Committed phrase and audio
+  Host-->>App: Bounded audio event
+  App->>Sink: Play once
+  App->>Host: New speech interrupts the reply
+  App->>Sink: Stop queued playback
+  Host->>E: Cancel outstanding reply work
+  E-->>Host: Actual committed cut and pending uses
+  Host-->>App: Report cut and resume eligible recognition
+  Note over App,Sink: Already audible output remains external
+```
 
 Build a standalone Rust consumer of the public hosting API. Use three local
 packages and a prerecorded PCM trace. Make the playback sink controllably
