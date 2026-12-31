@@ -71,6 +71,17 @@ class ReaderTests(unittest.TestCase):
             Path("crates/nxrt-ort-testkit/src/lib.rs"): read,
         }), {})
 
+    def test_visible_modules_require_a_test_guard_to_exclude_descendants(self):
+        child = Path("crates/nxrt-server/src/graph/replay/controls/timing.rs")
+        for visibility in ("", "pub ", "pub(crate) ", "pub(in crate::graph) "):
+            for guard in ("", "#[cfg(all(test, unix))]"):
+                with self.subTest(visibility=visibility, guard=guard):
+                    found = collect_reads({
+                        Path("crates/nxrt-server/src/graph.rs"): f"{guard}\n{visibility}mod replay;",
+                        child: 'fn runs() { std::env::var("NXRT_RUNS"); }',
+                    })
+                    self.assertEqual(set(found), set() if guard else {("NXRT_RUNS", "nxrt-server", "runtime")})
+
     def test_native_reads_use_patch_additions_and_keep_line_numbers(self):
         reads = collect_reads({
             Path("crates/nxrt-ep-drift/native/metal.mm"): '''
