@@ -118,29 +118,21 @@ impl<'g> Revision<'g> {
 pub(in super::super) fn materialize<'g>(
     selection: &selection::Selection<'g>,
     steps: &mut [plan::Step],
-    direct: &HashMap<NodeId, ValueId>,
+    mut fixed: HashMap<NodeId, Node>,
 ) -> Result<Revision<'g>> {
     let calls = steps.iter().filter_map(|step| match &step.op {
         Operation::Private(call) => Some((step.anchor, call.proof.kind())),
         _ => None,
     });
     let revision = selection
-        .rewrite_mixed(calls, |graph| {
+        .rewrite_mixed(calls, |_| {
             steps
                 .iter()
                 .filter_map(|step| {
-                    let Operation::Product(id) = step.op else {
+                    let Operation::Fixed(id) = step.op else {
                         return None;
                     };
-                    let &right = direct.get(&id)?;
-                    let n = graph.node(id);
-                    let op = crate::fused_matmul::TransposedProduct {
-                        left: n.inputs()[0].expect("admitted projection input"),
-                        right,
-                        output: n.outputs()[0].expect("admitted projection output"),
-                        trans_b: 1,
-                    };
-                    Some((id, op.into_node()))
+                    Some((id, fixed.remove(&id)?))
                 })
                 .collect::<Vec<_>>()
         })
@@ -150,7 +142,7 @@ pub(in super::super) fn materialize<'g>(
             ))
         })?;
     for step in steps {
-        if let Operation::Product(id) = &mut step.op
+        if let Operation::Fixed(id) = &mut step.op
             && let Some(call) = revision.call(step.anchor)
         {
             *id = call;
@@ -216,7 +208,6 @@ operators! {
     GatedProjection(Q8ScalarGate) => |ep, _id, value| ep.gated_projection(value);
     InputGate(Q8VectorInputGate) => |ep, id, value| ep.input_gate(id, value);
     GatedNorm(GatedRms) => |ep, id, value| ep.gated_norm(id, value);
-    Snake(snake::Snake) => |ep, _id, value| ep.snake(value);
     L2Norm(ValueId) => |ep, id, value| ep.l2_norm(id, value);
     TokenMajorConv(plan::TokenMajorConv) => |ep, id, token| ep.causal_conv(id, Some(token));
     LinearAttention(plan::Recurrence) => |ep, id, payload| ep.recurrence(id, payload);
@@ -294,7 +285,7 @@ mod tests {
                     .is_err()
             );
             g.validate().unwrap();
-            let mut revision = materialize(&selection, &mut steps, &HashMap::new())?;
+            let mut revision = materialize(&selection, &mut steps, HashMap::new())?;
             let other = g.clone();
             let mut unrelated = selection::Selection::new(&other, &[mul, sum]);
             assert!(unrelated.commit(

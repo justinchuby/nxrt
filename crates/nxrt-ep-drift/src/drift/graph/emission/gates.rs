@@ -213,17 +213,23 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn snake(&mut self, fusion: snake::Snake) -> Result<()> {
-        let graph = self.plan.graph;
-        let [x, a, b] = fusion
-            .inputs
+    pub(super) fn snake(&mut self, op: snake::Snake, selected: bool) -> Result<()> {
+        let graph = self.revision.graph();
+        let [x, a, b] = [op.x, op.alpha, op.gain]
             .map(|v| bind_value(graph, &mut self.builder, &mut self.inputs.values, v));
-        let result = snake::emit(
-            &mut self.builder,
-            [x?, a?, b?],
-            tensor(graph, fusion.output)?,
-        )?;
-        self.inputs.values.insert(fusion.output, result);
+        let (x, a, b) = (x?, a?, b?);
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let result = if selected || dispatch!(DriftSnake, api) {
+            snake::emit(&mut self.builder, [x, a, b], tensor(graph, op.output)?)?
+        } else {
+            let phase = self.builder.binary(Binary::Mul, &x, &a)?;
+            let wave = self.builder.unary(Unary::Sin, &phase)?;
+            let square = self.builder.binary(Binary::Mul, &wave, &wave)?;
+            let scaled = self.builder.binary(Binary::Mul, &square, &b)?;
+            self.builder.binary(Binary::Add, &x, &scaled)?
+        };
+        self.inputs.values.insert(op.output, result);
         Ok(())
     }
 

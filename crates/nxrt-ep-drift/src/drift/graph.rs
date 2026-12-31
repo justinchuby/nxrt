@@ -43,6 +43,7 @@ mod scatter_pairs;
 pub(crate) use half_attention::dense_float_source;
 use nxrt_optimizer::selection;
 mod admission;
+mod fixed;
 mod half_causal;
 mod half_layer;
 mod half_layout;

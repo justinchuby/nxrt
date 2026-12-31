@@ -849,7 +849,7 @@ fn metal_v5_topk_constant_tail_preserves_values_and_indices() -> anyhow::Result<
 }
 
 #[cfg(target_os = "macos")]
-mod decoder_block;
+pub(super) mod decoder_block;
 
 #[test]
 fn direct_graph_rewrites_selected_packed_rows_before_lowering() {

@@ -745,6 +745,9 @@ pub(super) fn admits_source_node<'g>(
         return false;
     }
     if !effective.is_default_domain() {
+        if fixed::select(graph, effective).is_some() {
+            return supports_whole_graph();
+        }
         return crate::packed_codecs::is_dequantize_gather(effective, version)
             || crate::packed_matmul::accepts_graph(effective)
             || crate::packed_grouped::accepts_graph(effective);

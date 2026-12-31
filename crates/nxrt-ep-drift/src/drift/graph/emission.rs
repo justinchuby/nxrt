@@ -75,7 +75,17 @@ impl Emitter<'_, '_> {
             return Ok(());
         }
         match step.op {
-            Operation::Product(call) => self.direct_mat_mul(call, self.revision.selected(id)),
+            Operation::Fixed(call) => {
+                let g = self.revision.graph();
+                let node = g.node(call);
+                let selected = self.revision.selected(id);
+                match fixed::select(g, node).ok_or_else(|| {
+                    unsupported(node, "invalid fixed signature or unsupported tensor layout")
+                })? {
+                    fixed::Kernel::Product(op) => self.direct_mat_mul(call, op, selected),
+                    fixed::Kernel::Snake(op) => self.snake(op, selected),
+                }
+            }
             Operation::Reserved => Ok(()),
             Operation::Private(call) => call.emit(id, self),
             Operation::SampleLogits => self.sample_logits(id),

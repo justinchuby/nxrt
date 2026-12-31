@@ -115,17 +115,14 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn direct_mat_mul(&mut self, id: NodeId, already_selected: bool) -> Result<()> {
+    pub(super) fn direct_mat_mul(
+        &mut self,
+        id: NodeId,
+        op: crate::fused_matmul::TransposedProduct,
+        already_selected: bool,
+    ) -> Result<()> {
         let graph = self.revision.graph();
         let node = graph.node(id);
-        let op = nxrt_ep_api::registry::select_typed(
-            &[crate::fused_matmul::DenseProduct],
-            graph,
-            id,
-            graph,
-        )
-        .ok_or_else(|| unsupported(node, "expected a dense transposed FP32 product"))?
-        .op;
         let left = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.left)?;
         let right = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.right)?;
         let output = op.output;

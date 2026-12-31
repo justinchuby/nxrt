@@ -50,7 +50,7 @@ pub(super) struct Step {
 pub(super) enum Operation {
     Reserved,
     Private(Box<Call>),
-    Product(NodeId),
+    Fixed(NodeId),
     SampleLogits,
     ProjectionSlices,
     Visibility,
@@ -140,7 +140,7 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         || !graph
             .nodes()
             .values()
-            .all(|n| crate::fused_matmul::private_kernel(graph, n).is_some())
+            .all(|n| fixed::select(graph, n).is_some())
     {
         return Ok(None);
     }
@@ -152,7 +152,7 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         .into_iter()
         .map(|anchor| Step {
             anchor,
-            op: Operation::Product(anchor),
+            op: Operation::Fixed(anchor),
         })
         .collect();
     let program = super::emission::private::Revision::borrowed(&layout.selection)?;
@@ -449,8 +449,20 @@ impl<'g> Discovery<'g> {
         schedule.place(&mut self.gate.permuted_gates, Proof::PermutedGate);
         schedule.place(&mut self.projection.paired_matmuls, Proof::PairedProjection);
         schedule.place(&mut self.projection.packed_rhs_matmuls, Proof::PackedRhs);
-        for &id in self.projection.direct_matmuls.keys() {
-            schedule.proposals[positions[&id]].get_or_insert(Operation::Product(id));
+        let mut signatures = HashMap::new();
+        for (&id, &right) in &self.projection.direct_matmuls {
+            let n = self.layout.graph.node(id);
+            schedule.fixed(
+                &mut signatures,
+                id,
+                crate::fused_matmul::TransposedProduct {
+                    left: n.inputs()[0].expect("admitted projection input"),
+                    right,
+                    output: n.outputs()[0].expect("admitted projection output"),
+                    trans_b: 1,
+                }
+                .into_node(),
+            );
         }
         schedule.place(
             &mut self.terminal.biased_projections,
@@ -477,7 +489,9 @@ impl<'g> Discovery<'g> {
         schedule.place(&mut self.quantized.q8_gated_projs, Proof::GatedProjection);
         schedule.place(&mut self.quantized.q8_input_gated_projs, Proof::InputGate);
         schedule.place(&mut self.gate.gated_norms, Proof::GatedNorm);
-        schedule.place(&mut self.projection.snakes, Proof::Snake);
+        for (id, op) in self.projection.snakes.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
         schedule.place(&mut self.projection.l2_normalizations, Proof::L2Norm);
 
         let mut steps: Vec<_> = order
@@ -496,11 +510,8 @@ impl<'g> Discovery<'g> {
                 Step { anchor, op }
             })
             .collect();
-        let program = super::emission::private::materialize(
-            &self.layout.selection,
-            &mut steps,
-            &self.projection.direct_matmuls,
-        )?;
+        let program =
+            super::emission::private::materialize(&self.layout.selection, &mut steps, signatures)?;
         Ok(LoweringPlan {
             program,
             steps,
@@ -511,8 +522,8 @@ impl<'g> Discovery<'g> {
     fn classify(&mut self, id: NodeId) -> Operation {
         let graph = self.layout.graph;
         let node = graph.node(id);
-        if crate::fused_matmul::private_kernel(graph, node).is_some() {
-            return Operation::Product(id);
+        if fixed::select(graph, node).is_some() {
+            return Operation::Fixed(id);
         }
         if self.layout.fused_visibility_bound && is_drift_op(node, crate::drift::visibility::OP) {
             return Operation::Visibility;
@@ -592,6 +603,12 @@ struct Schedule<'a> {
     proposals: &'a mut [Option<Operation>],
 }
 impl Schedule<'_> {
+    fn fixed(&mut self, calls: &mut HashMap<NodeId, Node>, id: NodeId, node: Node) {
+        self.proposals[self.positions[&id]].get_or_insert_with(|| {
+            calls.insert(id, node);
+            Operation::Fixed(id)
+        });
+    }
     fn install(&mut self, id: NodeId, proof: Proof) {
         self.proposals[self.positions[&id]]
             .get_or_insert_with(|| Operation::Private(proof.lower(id)));

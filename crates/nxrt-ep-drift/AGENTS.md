@@ -59,3 +59,8 @@ Exercise the same selection and rewrite API in tests and production. A wire
 round trip through expansion proves fallback only. For direct lowering, drop
 the producing graph and match state and assert that semantic discovery never
 runs when executing the serialized private call on a supported device.
+
+Register fixed calls in `drift/graph/fixed.rs` and schedule their full ONNX
+signatures with `Schedule::fixed`. Recheck typed admission at dispatch.
+Ablating a serialized call must execute its semantics without running source
+discovery again. Test the actual serialized winner under both policies.

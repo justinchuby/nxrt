@@ -630,3 +630,22 @@ with zero applied changes during proposal generation. The Linux path
 passed `cargo clippy --locked -p nxrt-ep-amdgpu --tests --features fusion-ablation --target x86_64-unknown-linux-gnu -- -D warnings`.
 These checks leave HIP execution, actual captured launches, numerical
 agreement and performance open.
+
+### Drift fixed Snake and projection dispatch
+
+The fixed program path in `drift/graph/fixed.rs` checks the typed call on
+its actual revision. `Schedule::fixed` submits the complete signatures to
+the same Selection batch as the remaining body definitions. A reloaded
+`pkg.nxrt._private.drift::Snake(x, alpha, gain) -> y` requires contiguous
+FP32 tensors and matching channel broadcast geometry. Its disabled kernel
+uses separate multiply, sine, square, scale and residual operations.
+
+Run `cargo test -p nxrt-ep-drift --lib --features fusion-ablation` and,
+with the Metal backend configured, rerun with
+`-- --ignored --test-threads=1 metal_reloaded_snake metal_snake_activation metal_direct_projection_reports_only_emitted_work metal_reloaded_projection_dispatches_without_discovery`.
+The four Metal tests passed locally. The Snake wire test drops the producing
+graph, checks zero discovery calls, distinct plans and exact hit/skip counts,
+and compares both executions against a scalar oracle on two batches with
+five-channel tails. An extra attribute rejects the call. The source test also
+publishes the intermediate sine. This establishes replay and dispatch, with
+no latency claim.

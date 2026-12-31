@@ -112,7 +112,7 @@ fn block(width: i32, history: i32) -> (Vec<Shape>, Vec<Step>) {
     (inputs, steps)
 }
 
-fn host_run(
+pub(in crate::drift) fn host_run(
     executable: &Executable,
     values: &mut [Vec<f32>],
     input: &[usize],
@@ -14764,7 +14764,7 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
     Ok(())
 }
 
-fn snake_graph(batch: i32) -> nxrt_ir::Graph {
+pub(in crate::drift) fn snake_graph(batch: i32) -> nxrt_ir::Graph {
     snake_with_scales(batch, 1)
 }
 

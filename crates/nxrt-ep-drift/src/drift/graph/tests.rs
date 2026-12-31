@@ -4545,3 +4545,68 @@ fn check_bfloat_filter(shape: [usize; 4], shifted: bool) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_snake_runs_both_kernels_without_discovery() -> anyhow::Result<()> {
+    use crate::drift::tests::decoder_block::{host_run, snake_graph};
+    use nxrt_optimizer::ablation::Ablation;
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the built Metal backend"))?;
+    // SAFETY: the backend is supplied by the operator for this hardware test.
+    let base = unsafe { Device::open(std::path::Path::new(&path), 0)? };
+    let rule = crate::fusion::Rules::DriftSnake;
+    let bytes = {
+        let g = snake_graph(2);
+        let selected = plan::discover(&g, &base.info()?, true, &[], base.api())?;
+        let lowered = selected.program.graph();
+        assert_eq!(lowered.num_nodes(), 1);
+        let op = lowered.nodes().values().next().unwrap();
+        assert_eq!(op.op_type, "Snake");
+        assert!(op.attributes.is_empty() && lowered.subgraphs().is_empty());
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(lowered))?
+    };
+    let mut graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    assert!(admits_source(&graph));
+    let run = |policy: Ablation, enabled: bool| -> anyhow::Result<_> {
+        let mut api = base.api().clone();
+        api.ablation = policy.observed();
+        let device = Device::open_device(api, 0)?;
+        let before = plan::DISCOVERIES.with(|v| v.get());
+        let exe = compile(&device, &graph)?;
+        assert_eq!(plan::DISCOVERIES.with(|v| v.get()), before);
+        let mut values = vec![
+            (0..60).map(|i| (i as f32 - 15.) * 0.25).collect(),
+            vec![1., 2., 3., 4., 5.],
+            vec![0.1, 0.2, 0.3, 0.4, 0.5],
+            vec![f32::NAN; 60],
+        ];
+        host_run(&exe, &mut values, &[0, 1, 2], &[3])?;
+        for i in 0..60 {
+            let x = values[0][i];
+            let sine = (x * values[1][i % 5]).sin();
+            let want = x + sine * sine * values[2][i % 5];
+            assert!((values[3][i] - want).abs() < 2e-6);
+        }
+        let report = &device.api().ablation;
+        let counts = report.snapshot().remove(&rule).unwrap_or_default();
+        assert_eq!(
+            (counts.changed, counts.skipped),
+            (usize::from(enabled), usize::from(!enabled))
+        );
+        Ok(report.partitions())
+    };
+    let on = run(Ablation::default(), true)?;
+    let off = run(Ablation::default().without_exact([rule.clone()]), false)?;
+    assert_eq!((on.len(), off.len()), (1, 1));
+    assert_ne!(on, off);
+    let id = graph.nodes().keys().next().unwrap();
+    graph
+        .node_mut(id)
+        .attributes_mut()
+        .insert("gain".into(), nxrt_ir::Attribute::Int(1));
+    assert!(!admits_source(&graph));
+    assert!(plan::lowered(&graph, true)?.is_none());
+    Ok(())
+}
