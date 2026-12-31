@@ -107,3 +107,8 @@ For worker attribution, hold output partitioning fixed between serial and
 parallel arms. Share the production loop with a minimal marker control.
 Report the paired difference separately from full kernel timings and
 identify the actual pool. See the [projection protocol](../nxrt-session/benches/README.md#cpu-projection-forkjoin-control).
+
+For projection epilogues, preserve both MatMul and Add rounding boundaries.
+Test strided channel bias, staged broadcasts and overlap on rebinding.
+Compare the [classifier](../nxrt-session/benches/README.md#cpu-classifier-application)
+at all three batch sizes against both the prior binary and exact ablation.

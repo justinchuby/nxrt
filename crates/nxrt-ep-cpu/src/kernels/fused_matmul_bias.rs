@@ -175,19 +175,25 @@ pub(super) fn direct_bias_output(inputs: &[TensorView], output: &TensorMut) -> b
         && output_is_direct_f32_eligible(&inputs[0], &inputs[2], output)
 }
 
+/// Apply the post-add transform in the same traversal. Narrow projections
+/// must round at the Add boundary before running a separate activation.
+#[inline]
 pub(super) fn add_projection_bias(
     out: &mut [f32],
     out_shape: &[usize],
     bias: &[f32],
     bias_shape: &[usize],
+    post: impl Fn(f32) -> f32,
 ) -> Result<()> {
     if !channel_bias(bias_shape, out_shape) {
-        return broadcast_apply(bias, bias_shape, out_shape, |i, v| out[i] += v);
+        return broadcast_apply(bias, bias_shape, out_shape, |i, v| {
+            out[i] = post(out[i] + v)
+        });
     }
     if !bias.is_empty() {
         for row in out.chunks_exact_mut(bias.len()) {
             for (value, &b) in row.iter_mut().zip(bias) {
-                *value += b;
+                *value = post(*value + b);
             }
         }
     }
@@ -332,7 +338,13 @@ impl FusedMatMulBiasKernel {
                 }
                 let out = out.initialized();
                 round_projection_boundary(out, inputs, dtype);
-                add_projection_bias(out, &out_shape, &bias, inputs[2].shape)?;
+                add_projection_bias(
+                    out,
+                    &out_shape,
+                    &bias,
+                    inputs[2].shape,
+                    std::convert::identity,
+                )?;
                 Ok(())
             })
         }

@@ -43,14 +43,15 @@ pub static RELU_F32_FAST_TEST_HITS: std::sync::atomic::AtomicU64 =
 /// NaN is propagated (not clamped to 0): ONNX/numpy `maximum(0, NaN)` is NaN.
 /// Uses PartialOrd comparison rather than `f32::max` (which suppresses NaN).
 pub(crate) fn relu_in_place(data: &mut [f32]) {
-    for v in data.iter_mut() {
-        // `*v < 0.0` is false for NaN → NaN passes through unchanged.
-        // -0.0 < 0.0 is false in IEEE 754 → -0.0 preserved (acceptable:
-        // no consumer distinguishes ±0 in Relu output).
-        if *v < 0.0 {
-            *v = 0.0;
-        }
+    for v in data {
+        *v = relu_value(*v);
     }
+}
+
+/// Preserve NaN and negative zero, including in fused projection tails.
+#[inline]
+pub(super) fn relu_value(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else { x }
 }
 
 /// Stateless f32 ReLU kernel. Carries the static output element count (when

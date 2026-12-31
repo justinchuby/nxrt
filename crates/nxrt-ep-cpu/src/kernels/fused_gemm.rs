@@ -22,7 +22,7 @@ use super::check_arity;
 use super::fused_matmul_bias::{add_projection_bias, direct_bias_output};
 use super::matmul::operation::{DecodeRoutes, OperationPlan, ResultPlan, ResultStorage};
 use super::matmul::{MatMulPrepack, matmul_projection_into};
-use super::relu::relu_in_place;
+use super::relu::{relu_in_place, relu_value};
 use crate::dtype::{round_projection_boundary, to_dense_f32_widen};
 
 /// f32 `Relu(MatMul(A, B) + bias)` kernel with initializer-only prepacking.
@@ -176,9 +176,21 @@ impl FusedGemmKernel {
                 )?;
                 let out = out.initialized();
                 round_projection_boundary(out, inputs, dtype);
-                add_projection_bias(out, &out_shape, &bias, inputs[2].shape)?;
-                round_projection_boundary(out, inputs, dtype);
-                relu_in_place(out);
+                // FP32 Add is already at its publication precision. Fold
+                // Relu into that write without changing storage admission.
+                if dtype == nxrt_ir::DataType::Float32 {
+                    add_projection_bias(out, &out_shape, &bias, inputs[2].shape, relu_value)?;
+                } else {
+                    add_projection_bias(
+                        out,
+                        &out_shape,
+                        &bias,
+                        inputs[2].shape,
+                        std::convert::identity,
+                    )?;
+                    round_projection_boundary(out, inputs, dtype);
+                    relu_in_place(out);
+                }
                 Ok(())
             })
         }
@@ -189,6 +201,36 @@ mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
     use crate::kernels::testutil::PreparedTestKernel;
+
+    #[test]
+    fn strided_bias_and_broadcast_share_the_fp32_activation_including_the_tail() {
+        let kernel = FusedGemmKernel::default();
+        let a = Owned::f32(&[2, 1], &[1., -1.]);
+        let b = Owned::f32(&[1, 17], &[2.; 17]);
+        let mut values = [99.; 34];
+        for i in 0..17 {
+            values[2 * i + 1] = i as f32 - 8.;
+        }
+        values[1] = f32::NAN;
+        values[33] = f32::NEG_INFINITY;
+        let bias = Owned::f32(&[34], &values);
+        for (shape, strides) in [(&[17][..], &[2][..]), (&[1, 17][..], &[34, 2][..])] {
+            let mut view = bias.view();
+            view.shape = shape;
+            view.strides = strides;
+            view.byte_offset = 4;
+            let mut y = Owned::zeros_f32(&[2, 17]);
+            kernel
+                .execute_prepared(&[a.view(), b.view(), view], &mut [y.view_mut()])
+                .unwrap();
+            for (row, dot) in y.to_f32().chunks_exact(17).zip([2., -2.]) {
+                assert!(row[0].is_nan());
+                for i in 1..17 {
+                    assert_eq!(row[i], (dot + values[2 * i + 1]).max(0.));
+                }
+            }
+        }
+    }
 
     #[test]
     fn live_bias_overlap_requires_staging_even_after_a_direct_call() {
