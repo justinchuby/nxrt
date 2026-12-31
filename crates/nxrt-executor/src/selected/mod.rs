@@ -957,8 +957,6 @@ pub use capture::{
 };
 pub use kernel_cache::CacheStats;
 use kernel_cache::*;
-#[cfg(test)]
-pub(crate) use kernel_cache::{PREBIND_FALLBACK_TEST_HITS, PREBIND_FAST_PATH_TEST_HITS};
 mod dynamic_shapes;
 mod geometry;
 pub(crate) use dynamic_shapes::bind_shape_symbols;

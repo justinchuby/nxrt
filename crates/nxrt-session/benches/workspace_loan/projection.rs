@@ -104,6 +104,7 @@ pub(super) fn run(samples: usize, smoke: bool) {
             "FusedGemm rows={rows} k={k} n={n} build={build:?} first={cold:?} workspace={:?}",
             req.capacity
         );
+        let initial = session.cache_stats();
         for sample in 0..=samples {
             for arm in [sample % 2, 1 - sample % 2] {
                 if arm == 0 {
@@ -122,6 +123,12 @@ pub(super) fn run(samples: usize, smoke: bool) {
             session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
             expected
         );
+        let warm = session.cache_stats();
+        assert_eq!(warm.entries, 1);
+        assert_eq!(warm.misses, initial.misses);
+        assert_eq!(warm.evictions, initial.evictions);
+        assert!(warm.prebind_hits > initial.prebind_hits);
+        println!("cache initial={initial:?} warm={warm:?}");
         if let Some(owner) = owner {
             provider.deallocate_workspace(owner).unwrap();
         }

@@ -3450,3 +3450,25 @@ output ownership, packs and peak process memory. This probe does not
 measure plan misses, worker coordination or application throughput. The
 remaining Session gap includes output allocation and retirement. It cannot
 justify a second execution path. P7 and P8 remain open.
+
+### P7 guarded CPU dispatch (#6928)
+
+The selected executor already guards prebound calls by input shapes, shape
+facts and entry lifetime. Workspace preparation can install a new binding
+before dispatch. One invocation can therefore record both a miss and a
+prebind hit. The static and dynamic tests in
+[`decode_memo_and_capture`](../../crates/nxrt-executor/src/selected/tests/decode_memo_and_capture.rs)
+check the exact executor, changed rows, rebound values and retained output.
+Run `cargo test -p nxrt-executor --lib` and `cargo test -p nxrt-session --lib`.
+The latter also checks cancellation during transfer and rejection of a
+cancelled successor at a reused epoch.
+
+Repeat the P6 protocol against c7ec738e3 with the domain lookup moved
+to the binding miss path. The three warmed cases each held one variant,
+one cumulative miss and zero evictions. The first candidate process ended
+with 69,379 / 35,203 / 5,331 prebind hits respectively. Session medians
+in µs were 1.692 → 1.720, 3.534 → 3.364 and 22.262 → 22.722. All three
+wall ranges overlap and the direct control also moved. Keep the simpler
+miss-only lookup. There is no measured case for another interpreter or
+an additional replay cache on this projection. Worker scaling and
+application-level performance remain unverified.

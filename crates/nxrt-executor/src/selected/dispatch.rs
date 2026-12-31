@@ -1003,7 +1003,6 @@ impl Executor {
             );
         }
 
-        let opset = effective_opset(ctx.graph, node);
         let compiled: &super::kernel_cache::CachedKernel = {
             let _s = phase_span!("exec_kernel.get_kernel");
             // Single-lookup prebound fast path: check `get_prebound` once and
@@ -1017,6 +1016,9 @@ impl Executor {
                 // pinned for the rest of `exec_kernel_node`.
                 unsafe { &*ptr }
             } else {
+                // A prebound kernel already belongs to this immutable graph
+                // revision. Only compilation needs the domain import again.
+                let opset = effective_opset(ctx.graph, node);
                 let constant_inputs: Vec<bool> = inputs
                     .iter()
                     .map(|input| {
