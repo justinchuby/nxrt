@@ -135,7 +135,7 @@ def android(root, version):
                 ("genai", "GenerationNative"),
                 ("genai", "WorkflowNative"),
                 ("genai", "ModelNative"),
-                ("genai", "SpeechNative"),
+                ("genai", "StreamNative"),
                 ("genai", "UtteranceNative"),
             ):
                 if feature in features:

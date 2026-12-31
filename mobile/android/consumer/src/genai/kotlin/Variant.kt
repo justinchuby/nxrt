@@ -46,6 +46,20 @@ private fun checkInspectedTensors(context: Context) {
             context.assets.open(asset).use { input -> root.resolve(name).outputStream().use { input.copyTo(it) } }
         }
         val pixels = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 2f, 0f, 3f))
+        Model.inspect(root.path).use { model ->
+            val stream = model.prepareTensorStream()
+            runBlocking {
+                withTimeout(15_000) {
+                    val calls = stream.map(kotlinx.coroutines.flow.flowOf(pixels, pixels, pixels),
+                        "pixels", "scores", 16, 16, queueItems = 1)
+                    check(calls.take(1).toList().size == 1)
+                    val all = calls.toList()
+                    check(all.size == 3 && all.all {
+                        it.toFloatArray().contentEquals(floatArrayOf(0f, 2f, 0f, 3f))
+                    })
+                }
+            }
+        }
         val ranking = Model.inspect(root.path).use { it.prepareClassifier().classify(pixels) }
         check(ranking.indices.contentEquals(longArrayOf(3, 1, 0, 2)))
         Model.inspect(root.path).use { model ->

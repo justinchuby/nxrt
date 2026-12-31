@@ -177,6 +177,36 @@ This is sentence-level generation. Keep the returned samples for exact replay
 when the graph samples randomly. The private-node executor needs a directory.
 Use the ordinary package executor for graphs without private node state.
 
+## Stream independent tensor calls
+
+Choose a single-input tensor workflow and one declared output. Every packet
+is a complete invocation with fresh state. Outputs arrive in order while
+the source is still open. For example, the [activation fixture](native/tests/classifier.json)
+takes four float32 values per packet. Use a demand-driven source or bound
+its own queue separately.
+
+```swift
+let stream = try await model.prepareTensorStream()
+try await stream.withOutputs(packets, input: "pixels", output: "scores",
+                             inputBytes: 16, outputBytes: 16, queueItems: 1) { events in
+  for try await tensor in events { print(try tensor.floats()) }
+}
+await stream.close()
+```
+
+```kotlin
+val stream = model.prepareTensorStream()
+stream.map(packets, "pixels", "scores", inputBytes = 16, outputBytes = 16,
+           queueItems = 1).collect { println(it.toFloatArray().contentToString()) }
+```
+
+Collect Kotlin flows on the model owner. Ending collection early or returning
+from the Swift closure cancels outstanding work. Each new collection or
+closure starts a fresh run. Use `onMetrics` to inspect queue peaks and
+cancellation latency. Both tensor and speech streams share the generated
+`NxrtStreamRun` and `NxrtStreamWait` handles. Tensor results transfer to
+the caller at dequeue. Account separately for results retained by the app.
+
 ## Stream paired speech
 
 The GenAI distribution exposes `pkg.nxrt.speech.encoder_decoder` version 1.

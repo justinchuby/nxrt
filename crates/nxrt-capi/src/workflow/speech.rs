@@ -1,28 +1,16 @@
 //! Duplex transport for a prepared paired speech owner. No graph decisions
 //! or decoding rules cross the boundary.
+use super::stream::{NxrtStreamRun, Ports, Stream};
 use super::{ModelState, NxrtModel, OrtStatus, admission, create, failed, guard, invalid, text};
 use nxrt_engine::{
-    application::transport::{self, Delivery, Epoch, Lease, Limits, Rejected},
+    application::transport::{Delivery, Lease, Limits, Rejected},
     transcription::paired::{
-        CaptionWindow, PcmPacket, SpeechControl, SpeechOutcome, SpeechOwner, SpeechRequest,
-        SpeechStatus, Stop,
+        CaptionWindow, PcmPacket, SpeechOwner, SpeechRequest, SpeechStatus, Stop,
     },
 };
-use std::{ffi::c_char, num::NonZeroUsize, ptr, sync::Mutex};
-
-pub struct NxrtSpeechRun {
-    sender: Mutex<transport::Sender<PcmPacket, CaptionWindow, SpeechOutcome>>,
-    reader: Mutex<transport::Reader<PcmPacket, CaptionWindow, SpeechOutcome>>,
-    control: SpeechControl,
-    input_limit: usize,
-}
+use std::{ffi::c_char, num::NonZeroUsize, ptr};
 
 pub struct NxrtCaption(Lease<CaptionWindow>);
-pub struct NxrtSpeechWait {
-    control: SpeechControl,
-    observed: Mutex<Epoch>,
-}
-
 #[repr(C)]
 pub struct NxrtSpeechOptions {
     pub origin: u64,
@@ -86,7 +74,7 @@ pub unsafe extern "C" fn nxrt_prepare_speech(model: *mut NxrtModel) -> *mut OrtS
 pub unsafe extern "C" fn nxrt_start_speech(
     model: *mut NxrtModel,
     options: *const NxrtSpeechOptions,
-    out: *mut *mut NxrtSpeechRun,
+    out: *mut *mut NxrtStreamRun,
 ) -> *mut OrtStatus {
     // SAFETY: live model, counted configuration and output by contract.
     unsafe {
@@ -139,12 +127,10 @@ pub unsafe extern "C" fn nxrt_start_speech(
                 },
             };
             let run = owner.start(request).map_err(failed)?;
-            Ok(NxrtSpeechRun {
-                sender: Mutex::new(run.input),
-                reader: Mutex::new(run.output),
-                control: run.control,
-                input_limit: o.input_bytes,
-            })
+            Ok(NxrtStreamRun(Stream::Speech(Ports::new(
+                run,
+                o.input_bytes,
+            ))))
         })
     }
 }
@@ -156,7 +142,7 @@ pub unsafe extern "C" fn nxrt_start_speech(
 /// Use one ordered producer, which may run concurrently with the reader.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_speech_send(
-    run: *const NxrtSpeechRun,
+    run: *const NxrtStreamRun,
     offset: u64,
     samples: *const f32,
     count: usize,
@@ -167,6 +153,9 @@ pub unsafe extern "C" fn nxrt_speech_send(
         let (r, status) = unsafe { (run.as_ref(), status.as_mut()) };
         let r = r.ok_or_else(|| invalid("start a speech run before sending"))?;
         let status = status.ok_or_else(|| invalid("provide a send status slot"))?;
+        let Stream::Speech(r) = &r.0 else {
+            return Err(invalid("expected a speech stream, start speech first"));
+        };
         if samples.is_null()
             || count == 0
             || count > r.input_limit.min(isize::MAX as usize) / size_of::<f32>()
@@ -199,23 +188,6 @@ pub unsafe extern "C" fn nxrt_speech_send(
     })
 }
 
-/// Finish input once all accepted PCM has been sent. Repeated finish is safe.
-/// # Safety
-/// Borrow a live run and serialize with sends.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_speech_finish(run: *const NxrtSpeechRun) -> *mut OrtStatus {
-    guard(|| {
-        // SAFETY: run is borrowed through return.
-        let r = unsafe { run.as_ref() }
-            .ok_or_else(|| invalid("start speech before finishing input"))?;
-        r.sender
-            .try_lock()
-            .map_err(|_| invalid("finish after the pending speech send"))?
-            .finish();
-        Ok(())
-    })
-}
-
 /// Status 0 would block, 1 returns an owned caption, 2 completed,
 /// 3 cancelled, 4 end after terminal. Failure returns an error after draining.
 /// # Safety
@@ -223,7 +195,7 @@ pub unsafe extern "C" fn nxrt_speech_finish(run: *const NxrtSpeechRun) -> *mut O
 /// Release each returned caption independently even after run release.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_speech_next(
-    run: *const NxrtSpeechRun,
+    run: *const NxrtStreamRun,
     out: *mut *mut NxrtCaption,
     status: *mut i32,
 ) -> *mut OrtStatus {
@@ -234,6 +206,9 @@ pub unsafe extern "C" fn nxrt_speech_next(
         let out = out.ok_or_else(|| invalid("provide a caption output slot"))?;
         *out = ptr::null_mut();
         let status = status.ok_or_else(|| invalid("provide a caption status slot"))?;
+        let Stream::Speech(r) = &r.0 else {
+            return Err(invalid("expected a speech stream, start speech first"));
+        };
         let mut reader = r
             .reader
             .try_lock()
@@ -334,65 +309,6 @@ pub unsafe extern "C" fn nxrt_caption_unit(
     })
 }
 
-/// Create one independent wait and cancellation handle per task. It retains
-/// the control state after run release. Create before the first attempt.
-/// # Safety
-/// Borrow a live run and writable output slot.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_speech_waiter(
-    run: *const NxrtSpeechRun,
-    out: *mut *mut NxrtSpeechWait,
-) -> *mut OrtStatus {
-    // SAFETY: run and output live through return.
-    unsafe {
-        create(out, || {
-            let control = run
-                .as_ref()
-                .ok_or_else(|| invalid("start a run before creating a waiter"))?
-                .control
-                .clone();
-            Ok(NxrtSpeechWait {
-                observed: Mutex::new(control.epoch()),
-                control,
-            })
-        })
-    }
-}
-
-/// Wait after would-block. Retry the operation on wake. Never hold the model
-/// owner or a UI thread while waiting. Use a separate waiter per direction.
-/// # Safety
-/// Keep the waiter alive through return. Do not wait twice concurrently.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_speech_wait(wait: *const NxrtSpeechWait) -> *mut OrtStatus {
-    guard(|| {
-        // SAFETY: caller retains the waiter during this call.
-        let w = unsafe { wait.as_ref() }.ok_or_else(|| invalid("create a speech waiter first"))?;
-        let mut observed = w
-            .observed
-            .try_lock()
-            .map_err(|_| invalid("create a separate waiter for each task"))?;
-        w.control.wait(*observed);
-        *observed = w.control.epoch();
-        Ok(())
-    })
-}
-
-/// Request cancellation from any thread, including during a wait.
-/// # Safety
-/// Retain the waiter through return.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_speech_cancel(wait: *const NxrtSpeechWait) -> *mut OrtStatus {
-    guard(|| {
-        // SAFETY: caller retains the waiter through return.
-        unsafe { wait.as_ref() }
-            .ok_or_else(|| invalid("create a speech waiter first"))?
-            .control
-            .cancel();
-        Ok(())
-    })
-}
-
 /// # Safety
 /// Release one owned caption exactly once after reading its borrowed data.
 #[unsafe(no_mangle)]
@@ -401,126 +317,4 @@ pub unsafe extern "C" fn nxrt_release_caption(caption: *mut NxrtCaption) {
         // SAFETY: ownership returns exactly once.
         drop(unsafe { Box::from_raw(caption) });
     }
-}
-/// # Safety
-/// Release once after all in-flight calls on this waiter return.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_release_speech_waiter(wait: *mut NxrtSpeechWait) {
-    if !wait.is_null() {
-        // SAFETY: ownership returns exactly once.
-        drop(unsafe { Box::from_raw(wait) });
-    }
-}
-/// Abandon delivery and wait for the owner to settle. Held captions remain valid.
-/// # Safety
-/// Release once after all calls on this run return. Independent waiters remain valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_release_speech_run(run: *mut NxrtSpeechRun) {
-    if !run.is_null() {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: ownership returns exactly once.
-            let run = unsafe { Box::from_raw(run) };
-            run.control.cancel();
-            loop {
-                let epoch = run.control.epoch();
-                if run.control.outcome().is_some() {
-                    break;
-                }
-                run.control.wait(epoch);
-            }
-        }));
-    }
-}
-
-/// Read a summary without draining events. Status 0 pending, 2 completed,
-/// 3 cancelled or 5 failed. On failure the error includes the worker cause.
-/// A published end is an exclusive sample offset, never a resume checkpoint.
-/// # Safety
-/// Borrow a retained waiter and three writable, disjoint scalar slots.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_speech_outcome(
-    wait: *const NxrtSpeechWait,
-    status: *mut i32,
-    has_end: *mut i32,
-    end: *mut u64,
-) -> *mut OrtStatus {
-    guard(|| {
-        // SAFETY: live waiter and independent outputs through return.
-        let (Some(wait), Some(status), Some(has_end), Some(end)) = (unsafe {
-            (
-                wait.as_ref(),
-                status.as_mut(),
-                has_end.as_mut(),
-                end.as_mut(),
-            )
-        }) else {
-            return Err(invalid(
-                "provide a speech waiter and status, has_end and end slots",
-            ));
-        };
-        let outcome = wait.control.outcome();
-        let position = outcome.as_ref().and_then(|o| o.published_end);
-        *has_end = i32::from(position.is_some());
-        *end = position.unwrap_or_default();
-        *status = match outcome.as_ref().map(|o| &o.status) {
-            None => 0,
-            Some(SpeechStatus::Completed) => 2,
-            Some(SpeechStatus::Cancelled) => 3,
-            Some(SpeechStatus::Failed(e)) => {
-                *status = 5;
-                return Err(failed(e));
-            }
-        };
-        Ok(())
-    })
-}
-
-/// Peaks include leased payloads. Blocked counts measure attempts, including
-/// retries. Times are nanoseconds, or -1 when the interval was not observed.
-#[repr(C)]
-pub struct NxrtSpeechMetrics {
-    pub input_peak_items: usize,
-    pub input_peak_bytes: usize,
-    pub input_accepted: u64,
-    pub input_blocked: u64,
-    pub output_peak_items: usize,
-    pub output_peak_bytes: usize,
-    pub output_accepted: u64,
-    pub output_blocked: u64,
-    pub first_publication_ns: i64,
-    pub cancellation_to_outcome_ns: i64,
-}
-
-/// Snapshot the run without draining publications. A waiter retained across
-/// run release can read the final metrics after the owner has settled.
-/// # Safety
-/// Borrow a live waiter and a disjoint writable metrics slot through return.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_speech_metrics(
-    wait: *const NxrtSpeechWait,
-    out: *mut NxrtSpeechMetrics,
-) -> *mut OrtStatus {
-    guard(|| {
-        // SAFETY: caller keeps both slots live and disjoint.
-        let (Some(wait), Some(out)) = (unsafe { (wait.as_ref(), out.as_mut()) }) else {
-            return Err(invalid("provide a speech waiter and a metrics slot"));
-        };
-        let m = wait.control.metrics();
-        let nanos = |time: Option<std::time::Duration>| {
-            time.map_or(-1, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-        };
-        *out = NxrtSpeechMetrics {
-            input_peak_items: m.input.peak_items,
-            input_peak_bytes: m.input.peak_bytes,
-            input_accepted: m.input.accepted,
-            input_blocked: m.input.blocked_attempts,
-            output_peak_items: m.output.peak_items,
-            output_peak_bytes: m.output.peak_bytes,
-            output_accepted: m.output.accepted,
-            output_blocked: m.output.blocked_attempts,
-            first_publication_ns: nanos(m.first_publication),
-            cancellation_to_outcome_ns: nanos(m.cancellation_to_outcome),
-        };
-        Ok(())
-    })
 }

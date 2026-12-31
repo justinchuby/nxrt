@@ -107,9 +107,9 @@ struct Outputs {
 
 using TensorHandle = std::unique_ptr<NxrtValue, decltype(&nxrt_release_value)>;
 
-std::vector<TensorHandle> readTensors(JNIEnv *env, const Names &input, jobjectArray tensors) {
+std::vector<TensorHandle> readTensors(JNIEnv *env, size_t expected, jobjectArray tensors) {
     const jsize count = env->GetArrayLength(tensors);
-    if (static_cast<size_t>(count) != input.pointers.size())
+    if (static_cast<size_t>(count) != expected)
         throw std::length_error("Provide one tensor for each NXRT input name");
 
     auto type = required(env->FindClass("ai/nxrt/Tensor"));
@@ -140,6 +140,10 @@ std::vector<TensorHandle> readTensors(JNIEnv *env, const Names &input, jobjectAr
     }
 
     return owned;
+}
+
+std::vector<TensorHandle> readTensors(JNIEnv *env, const Names &input, jobjectArray tensors) {
+    return readTensors(env, input.pointers.size(), tensors);
 }
 
 jobjectArray copyOutputs(JNIEnv *env, const Outputs &result) {
@@ -718,13 +722,13 @@ Java_ai_nxrt_TextNative_release(JNIEnv *, jobject, jlong handle) {
 #include <nxrt_workflow.h>
 
 namespace {
-struct SpeechRun {
-    NxrtSpeechRun *run = nullptr;
-    NxrtSpeechWait *input = nullptr, *output = nullptr;
-    ~SpeechRun() {
-        nxrt_release_speech_run(run);
-        nxrt_release_speech_waiter(input);
-        nxrt_release_speech_waiter(output);
+struct StreamRun {
+    NxrtStreamRun *run = nullptr;
+    NxrtStreamWait *input = nullptr, *output = nullptr;
+    ~StreamRun() {
+        nxrt_release_stream_run(run);
+        nxrt_release_stream_waiter(input);
+        nxrt_release_stream_waiter(output);
     }
 };
 }
@@ -775,14 +779,69 @@ extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_UtteranceNative_close(JNIEnv *, j
     nxrt_release_utterances(reinterpret_cast<NxrtUtterances *>(ptr));
 }
 
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_prepare(JNIEnv *env, jobject, jlong model) {
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepareMap(
+        JNIEnv *env, jobject, jlong model, jbyteArray key) {
+    guarded<int>(env, [&] {
+        const auto entry = key ? utf8(env, key) : std::string();
+        check(env, nxrt_prepare_tensor_stream(reinterpret_cast<NxrtModel *>(model), key ? entry.c_str() : nullptr));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startMap(
+        JNIEnv *env, jobject, jlong model, jbyteArray input, jbyteArray output, jint items, jint inBytes, jint outBytes) {
+    return guarded<jlong>(env, [&] {
+        if (items <= 0 || inBytes <= 0 || outBytes <= 0)
+            throw std::invalid_argument("Supply positive tensor stream queue limits");
+        const NxrtStreamLimits limits = { static_cast<size_t>(items), static_cast<size_t>(inBytes),
+                                          static_cast<size_t>(items), static_cast<size_t>(outBytes) };
+        auto holder = std::make_unique<StreamRun>();
+        check(env, nxrt_start_tensor_stream(reinterpret_cast<NxrtModel *>(model), utf8(env, input).c_str(),
+              utf8(env, output).c_str(), &limits, &holder->run));
+        check(env, nxrt_stream_waiter(holder->run, &holder->input));
+        check(env, nxrt_stream_waiter(holder->run, &holder->output));
+        return reinterpret_cast<jlong>(holder.release());
+    });
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_ai_nxrt_StreamNative_sendTensor(
+        JNIEnv *env, jobject, jlong ptr, jobjectArray values) {
+    return guarded<jboolean>(env, [&] {
+        auto &r = *reinterpret_cast<StreamRun *>(ptr);
+        auto input = readTensors(env, 1, required(values));
+        for (;;) {
+            int32_t status = 0;
+            check(env, nxrt_stream_send_tensor(r.run, input[0].get(), &status));
+            if (status) return status == 1;
+            check(env, nxrt_stream_wait(r.input));
+        }
+    });
+}
+
+extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_StreamNative_nextTensor(
+        JNIEnv *env, jobject, jlong ptr) {
+    return guarded<jobject>(env, [&]() -> jobject {
+        auto &r = *reinterpret_cast<StreamRun *>(ptr);
+        Outputs result(1);
+        for (;;) {
+            int32_t status = 0;
+            check(env, nxrt_stream_next_tensor(r.run, &result.values[0], &status));
+            if (status == 1) return required(env->GetObjectArrayElement(copyOutputs(env, result), 0));
+            if (status == 3) throw std::runtime_error("Tensor stream cancelled");
+            if (status) return nullptr;
+            check(env, nxrt_stream_wait(r.output));
+        }
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepare(JNIEnv *env, jobject, jlong model) {
     guarded<int>(env, [&] {
         check(env, nxrt_prepare_speech(reinterpret_cast<NxrtModel *>(model)));
         return 0;
     });
 }
 
-extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_SpeechNative_start(
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_start(
     JNIEnv *env, jobject, jlong model, jlong origin, jint rate, jbyteArray language, jbyteArray mode,
     jboolean timing, jboolean resample, jint samples, jint items, jint input, jint output) {
     return guarded<jlong>(env, [&] {
@@ -796,18 +855,18 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_SpeechNative_start(
             static_cast<size_t>(samples), static_cast<size_t>(items), static_cast<size_t>(input),
             static_cast<size_t>(items), static_cast<size_t>(output)
         };
-        auto holder = std::make_unique<SpeechRun>();
+        auto holder = std::make_unique<StreamRun>();
         check(env, nxrt_start_speech(reinterpret_cast<NxrtModel *>(model), &options, &holder->run));
-        check(env, nxrt_speech_waiter(holder->run, &holder->input));
-        check(env, nxrt_speech_waiter(holder->run, &holder->output));
+        check(env, nxrt_stream_waiter(holder->run, &holder->input));
+        check(env, nxrt_stream_waiter(holder->run, &holder->output));
         return reinterpret_cast<jlong>(holder.release());
     });
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_ai_nxrt_SpeechNative_send(
+extern "C" JNIEXPORT jboolean JNICALL Java_ai_nxrt_StreamNative_send(
     JNIEnv *env, jobject, jlong ptr, jlong position, jfloatArray pcm) {
     return guarded<jboolean>(env, [&] {
-        auto &r = *reinterpret_cast<SpeechRun *>(ptr);
+        auto &r = *reinterpret_cast<StreamRun *>(ptr);
         const auto n = env->GetArrayLength(required(pcm));
         for (;;) {
             int32_t status = 0;
@@ -816,40 +875,40 @@ extern "C" JNIEXPORT jboolean JNICALL Java_ai_nxrt_SpeechNative_send(
             env->ReleaseFloatArrayElements(pcm, data, JNI_ABORT);
             check(env, error);
             if (status != 0) return status == 1;
-            check(env, nxrt_speech_wait(r.input));
+            check(env, nxrt_stream_wait(r.input));
         }
     });
 }
 
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_finish(JNIEnv *env, jobject, jlong ptr) {
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_finish(JNIEnv *env, jobject, jlong ptr) {
     guarded<int>(env, [&] {
-        check(env, nxrt_speech_finish(reinterpret_cast<SpeechRun *>(ptr)->run));
+        check(env, nxrt_stream_finish(reinterpret_cast<StreamRun *>(ptr)->run));
         return 0;
     });
 }
 
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_cancel(JNIEnv *env, jobject, jlong ptr) {
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_cancel(JNIEnv *env, jobject, jlong ptr) {
     guarded<int>(env, [&] {
-        check(env, nxrt_speech_cancel(reinterpret_cast<SpeechRun *>(ptr)->output));
+        check(env, nxrt_stream_cancel(reinterpret_cast<StreamRun *>(ptr)->output));
         return 0;
     });
 }
 
-extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_SpeechNative_next(JNIEnv *env, jobject, jlong ptr) {
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_next(JNIEnv *env, jobject, jlong ptr) {
     return guarded<jlong>(env, [&]() -> jlong {
-        auto &r = *reinterpret_cast<SpeechRun *>(ptr);
+        auto &r = *reinterpret_cast<StreamRun *>(ptr);
         for (;;) {
             NxrtCaption *caption = nullptr;
             int32_t status = 0;
             check(env, nxrt_speech_next(r.run, &caption, &status));
             if (caption) return reinterpret_cast<jlong>(caption);
             if (status != 0) return status == 3 ? -1 : 0;
-            check(env, nxrt_speech_wait(r.output));
+            check(env, nxrt_stream_wait(r.output));
         }
     });
 }
 
-extern "C" JNIEXPORT jlongArray JNICALL Java_ai_nxrt_SpeechNative_info(JNIEnv *env, jobject, jlong ptr) {
+extern "C" JNIEXPORT jlongArray JNICALL Java_ai_nxrt_StreamNative_info(JNIEnv *env, jobject, jlong ptr) {
     return guarded<jlongArray>(env, [&] {
         NxrtCaptionInfo info{};
         check(env, nxrt_caption_info(reinterpret_cast<NxrtCaption *>(ptr), &info));
@@ -862,7 +921,7 @@ extern "C" JNIEXPORT jlongArray JNICALL Java_ai_nxrt_SpeechNative_info(JNIEnv *e
     });
 }
 
-extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_SpeechNative_text(
+extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_StreamNative_text(
     JNIEnv *env, jobject, jlong ptr, jint index, jlongArray range) {
     return guarded<jbyteArray>(env, [&] {
         auto caption = reinterpret_cast<NxrtCaption *>(ptr);
@@ -882,18 +941,18 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_SpeechNative_text(
     });
 }
 
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_release(JNIEnv *, jobject, jlong ptr) {
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_release(JNIEnv *, jobject, jlong ptr) {
     nxrt_release_caption(reinterpret_cast<NxrtCaption *>(ptr));
 }
-extern "C" JNIEXPORT jlongArray JNICALL Java_ai_nxrt_SpeechNative_close(
+extern "C" JNIEXPORT jlongArray JNICALL Java_ai_nxrt_StreamNative_close(
         JNIEnv *env, jobject, jlong ptr, jboolean collect) {
-    std::unique_ptr<SpeechRun> holder(reinterpret_cast<SpeechRun *>(ptr));
+    std::unique_ptr<StreamRun> holder(reinterpret_cast<StreamRun *>(ptr));
     if (!collect) return nullptr;
     return guarded<jlongArray>(env, [&] {
-        nxrt_release_speech_run(holder->run);
+        nxrt_release_stream_run(holder->run);
         holder->run = nullptr;
-        NxrtSpeechMetrics m{};
-        check(env, nxrt_speech_metrics(holder->output, &m));
+        NxrtStreamMetrics m{};
+        check(env, nxrt_stream_metrics(holder->output, &m));
         const auto count = [](uint64_t n) {
             return n > INT64_MAX ? INT64_MAX : static_cast<jlong>(n);
         };

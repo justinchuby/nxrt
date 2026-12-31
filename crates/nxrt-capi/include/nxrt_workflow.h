@@ -17,9 +17,9 @@ typedef struct NxrtJournal NxrtJournal;
  */
 typedef struct NxrtModel NxrtModel;
 
-typedef struct NxrtSpeechRun NxrtSpeechRun;
+typedef struct NxrtStreamRun NxrtStreamRun;
 
-typedef struct NxrtSpeechWait NxrtSpeechWait;
+typedef struct NxrtStreamWait NxrtStreamWait;
 
 typedef struct NxrtUtterances NxrtUtterances;
 
@@ -82,7 +82,7 @@ typedef struct NxrtCaptionInfo {
  Peaks include leased payloads. Blocked counts measure attempts, including
  retries. Times are nanoseconds, or -1 when the interval was not observed.
  */
-typedef struct NxrtSpeechMetrics {
+typedef struct NxrtStreamMetrics {
   size_t input_peak_items;
   size_t input_peak_bytes;
   uint64_t input_accepted;
@@ -93,7 +93,14 @@ typedef struct NxrtSpeechMetrics {
   uint64_t output_blocked;
   int64_t first_publication_ns;
   int64_t cancellation_to_outcome_ns;
-} NxrtSpeechMetrics;
+} NxrtStreamMetrics;
+
+typedef struct NxrtStreamLimits {
+  size_t input_items;
+  size_t input_bytes;
+  size_t output_items;
+  size_t output_bytes;
+} NxrtStreamLimits;
 
 typedef struct NxrtUtterance {
   const float *samples;
@@ -258,7 +265,7 @@ struct NxrtStatus *nxrt_prepare_speech(struct NxrtModel *model);
  */
 struct NxrtStatus *nxrt_start_speech(struct NxrtModel *model,
                                      const struct NxrtSpeechOptions *options,
-                                     struct NxrtSpeechRun **out);
+                                     struct NxrtStreamRun **out);
 
 /*
  Nonblocking mono f32 send. Status 1 accepts a copy, 0 would block,
@@ -267,18 +274,11 @@ struct NxrtStatus *nxrt_start_speech(struct NxrtModel *model,
  Borrow a live run, count readable aligned samples and a writable status.
  Use one ordered producer, which may run concurrently with the reader.
  */
-struct NxrtStatus *nxrt_speech_send(const struct NxrtSpeechRun *run,
+struct NxrtStatus *nxrt_speech_send(const struct NxrtStreamRun *run,
                                     uint64_t offset,
                                     const float *samples,
                                     size_t count,
                                     int32_t *status);
-
-/*
- Finish input once all accepted PCM has been sent. Repeated finish is safe.
- # Safety
- Borrow a live run and serialize with sends.
- */
-struct NxrtStatus *nxrt_speech_finish(const struct NxrtSpeechRun *run);
 
 /*
  Status 0 would block, 1 returns an owned caption, 2 completed,
@@ -287,7 +287,7 @@ struct NxrtStatus *nxrt_speech_finish(const struct NxrtSpeechRun *run);
  Borrow one live run and disjoint writable slots. Use one reader.
  Release each returned caption independently even after run release.
  */
-struct NxrtStatus *nxrt_speech_next(const struct NxrtSpeechRun *run,
+struct NxrtStatus *nxrt_speech_next(const struct NxrtStreamRun *run,
                                     struct NxrtCaption **out,
                                     int32_t *status);
 
@@ -313,12 +313,25 @@ struct NxrtStatus *nxrt_caption_unit(const struct NxrtCaption *caption,
                                      size_t *size);
 
 /*
+ # Safety
+ Release one owned caption exactly once after reading its borrowed data.
+ */
+void nxrt_release_caption(struct NxrtCaption *caption);
+
+/*
+ Finish input once all packets have been sent. Repeated finish is safe.
+ # Safety
+ Borrow a live run and serialize with sends.
+ */
+struct NxrtStatus *nxrt_stream_finish(const struct NxrtStreamRun *run);
+
+/*
  Create one independent wait and cancellation handle per task. It retains
  the control state after run release. Create before the first attempt.
  # Safety
  Borrow a live run and writable output slot.
  */
-struct NxrtStatus *nxrt_speech_waiter(const struct NxrtSpeechRun *run, struct NxrtSpeechWait **out);
+struct NxrtStatus *nxrt_stream_waiter(const struct NxrtStreamRun *run, struct NxrtStreamWait **out);
 
 /*
  Wait after would-block. Retry the operation on wake. Never hold the model
@@ -326,42 +339,36 @@ struct NxrtStatus *nxrt_speech_waiter(const struct NxrtSpeechRun *run, struct Nx
  # Safety
  Keep the waiter alive through return. Do not wait twice concurrently.
  */
-struct NxrtStatus *nxrt_speech_wait(const struct NxrtSpeechWait *wait);
+struct NxrtStatus *nxrt_stream_wait(const struct NxrtStreamWait *wait);
 
 /*
  Request cancellation from any thread, including during a wait.
  # Safety
  Retain the waiter through return.
  */
-struct NxrtStatus *nxrt_speech_cancel(const struct NxrtSpeechWait *wait);
-
-/*
- # Safety
- Release one owned caption exactly once after reading its borrowed data.
- */
-void nxrt_release_caption(struct NxrtCaption *caption);
+struct NxrtStatus *nxrt_stream_cancel(const struct NxrtStreamWait *wait);
 
 /*
  # Safety
  Release once after all in-flight calls on this waiter return.
  */
-void nxrt_release_speech_waiter(struct NxrtSpeechWait *wait);
+void nxrt_release_stream_waiter(struct NxrtStreamWait *wait);
 
 /*
- Abandon delivery and wait for the owner to settle. Held captions remain valid.
+ Abandon delivery and wait for the owner to settle. Held publications remain valid.
  # Safety
  Release once after all calls on this run return. Independent waiters remain valid.
  */
-void nxrt_release_speech_run(struct NxrtSpeechRun *run);
+void nxrt_release_stream_run(struct NxrtStreamRun *run);
 
 /*
  Read a summary without draining events. Status 0 pending, 2 completed,
  3 cancelled or 5 failed. On failure the error includes the worker cause.
- A published end is an exclusive sample offset, never a resume checkpoint.
+ For speech a published end is an exclusive sample offset, never a resume checkpoint.
  # Safety
  Borrow a retained waiter and three writable, disjoint scalar slots.
  */
-struct NxrtStatus *nxrt_speech_outcome(const struct NxrtSpeechWait *wait,
+struct NxrtStatus *nxrt_stream_outcome(const struct NxrtStreamWait *wait,
                                        int32_t *status,
                                        int32_t *has_end,
                                        uint64_t *end);
@@ -372,8 +379,47 @@ struct NxrtStatus *nxrt_speech_outcome(const struct NxrtSpeechWait *wait,
  # Safety
  Borrow a live waiter and a disjoint writable metrics slot through return.
  */
-struct NxrtStatus *nxrt_speech_metrics(const struct NxrtSpeechWait *wait,
-                                       struct NxrtSpeechMetrics *out);
+struct NxrtStatus *nxrt_stream_metrics(const struct NxrtStreamWait *wait,
+                                       struct NxrtStreamMetrics *out);
+
+/*
+ Prepare independent complete tensor calls on a reusable stream session.
+ # Safety
+ Exclusively borrow the inspection on its owner thread. Entry is null
+ or a borrowed UTF-8 key through return.
+ */
+struct NxrtStatus *nxrt_prepare_tensor_stream(struct NxrtModel *model, const char *entry);
+
+/*
+ Map each complete input tensor to one selected output in FIFO order.
+ # Safety
+ Exclusively borrow the prepared model on its owner thread. Supply live
+ UTF-8 names, limits and an independent writable output for this call.
+ */
+struct NxrtStatus *nxrt_start_tensor_stream(struct NxrtModel *model,
+                                            const char *input,
+                                            const char *output,
+                                            const struct NxrtStreamLimits *limits,
+                                            struct NxrtStreamRun **out);
+
+/*
+ Copy one complete tensor. Status 1 accepted, 0 retry after credit, 2 closed.
+ # Safety
+ Borrow a live run, input and writable status through return. Serialize sends and finish.
+ */
+struct NxrtStatus *nxrt_stream_send_tensor(const struct NxrtStreamRun *run,
+                                           const struct NxrtValue *value,
+                                           int32_t *status);
+
+/*
+ Status 0 pending, 1 caller-owned tensor, 2 completed, 3 cancelled, 4 end.
+ Output queue credit returns on transfer. Release returned tensors normally.
+ # Safety
+ Borrow a live run and two disjoint writable slots. Use a single reader.
+ */
+struct NxrtStatus *nxrt_stream_next_tensor(const struct NxrtStreamRun *run,
+                                           struct NxrtValue **out,
+                                           int32_t *status);
 
 /*
  Open a mono PCM segmenter from a UTF-8 JSON policy. Limit bounds the
