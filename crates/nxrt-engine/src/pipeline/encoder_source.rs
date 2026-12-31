@@ -15,9 +15,9 @@ pub(super) struct EncoderSource {
 }
 
 pub(super) fn is_encoder_cell(cell: &ResolvedStateCell) -> bool {
-    cell.service.as_ref().is_some_and(|service| {
-        matches!(service.kind, StateKind::Encoder | StateKind::CrossAttention)
-    })
+    cell.service
+        .as_ref()
+        .is_some_and(|service| service.kind == StateKind::Encoder)
 }
 
 fn extent(shape: &[i64], axis: usize) -> anyhow::Result<usize> {
@@ -117,13 +117,11 @@ impl WorkflowRuntime {
         let table = self.worker.session_state.borrow();
         let mut sources = BTreeMap::new();
         for (name, group) in plan.tensor_groups().filter(|(_, group)| {
-            matches!(
-                group.binding.kind,
-                StateKind::Encoder | StateKind::CrossAttention
-            ) && group.binding.members.keys().any(|name| {
-                plan.cell(name)
-                    .is_some_and(|cell| cell.lifecycle.scope == WorkflowStateScope::Session)
-            })
+            group.binding.kind == StateKind::Encoder
+                && group.binding.members.keys().any(|name| {
+                    plan.cell(name)
+                        .is_some_and(|cell| cell.lifecycle.scope == WorkflowStateScope::Session)
+                })
         }) {
             if group
                 .binding

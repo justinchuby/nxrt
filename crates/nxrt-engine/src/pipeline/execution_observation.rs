@@ -199,11 +199,7 @@ impl WorkflowExecutionObservation {
             ProviderObservation::Decoder(forward) => {
                 if let Some(serving) = &workflow.serving {
                     for group in serving.state_service.groups.values() {
-                        if matches!(
-                            group.binding.kind,
-                            nxrt_metadata::StateKind::Encoder
-                                | nxrt_metadata::StateKind::CrossAttention
-                        ) {
+                        if group.binding.kind == nxrt_metadata::StateKind::Encoder {
                             continue;
                         }
                         if let Some(aliases) = group.binding.ports.get(component) {
@@ -462,10 +458,7 @@ fn decoder_facts(
             let Some(aliases) = group.binding.ports.get(component) else {
                 continue;
             };
-            if matches!(
-                group.binding.kind,
-                StateKind::Encoder | StateKind::CrossAttention
-            ) {
+            if group.binding.kind == StateKind::Encoder {
                 continue;
             }
             let mut logical = None;

@@ -2727,12 +2727,19 @@ pub(super) fn validate_state_port_layers(
             }
         }
 
+        if group.binding.kind == crate::schema::StateKind::Encoder {
+            if let Err(detail) = crate::decoder_abi::projection_ports(bindings) {
+                errors.push(format!(
+                    "state service group '{group_name}' component '{component_name}': {detail}"
+                ));
+            }
+            continue;
+        }
         let is_attention = matches!(
             group.binding.kind,
             crate::schema::StateKind::FullAttention
                 | crate::schema::StateKind::SlidingAttention
                 | crate::schema::StateKind::MultiLatentAttention
-                | crate::schema::StateKind::CrossAttention
         );
         let key_aliases = by_role.get(&crate::schema::StatePortRole::Key);
         let value_aliases = by_role.get(&crate::schema::StatePortRole::Value);

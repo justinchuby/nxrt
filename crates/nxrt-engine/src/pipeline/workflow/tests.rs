@@ -1256,7 +1256,7 @@ serving:
     groups:
       source:
         binding:
-          kind: cross_attention
+          kind: encoder
           layout: source_frames
           sequence_axis: 0
           update: { kind: replace }

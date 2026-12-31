@@ -178,7 +178,7 @@ impl From<&TensorStateGroup> for ResolvedStateGroup {
     fn from(group: &TensorStateGroup) -> Self {
         let domain = match group.binding.kind {
             StateKind::CompressedAttention => StateCoordinateDomain::CompressedRecords,
-            StateKind::Encoder | StateKind::CrossAttention => StateCoordinateDomain::EncoderSource,
+            StateKind::Encoder => StateCoordinateDomain::EncoderSource,
             _ => StateCoordinateDomain::Sequence,
         };
         Self {
@@ -539,9 +539,7 @@ pub(crate) fn resolve_with_slots(
                     | StateKind::CompressedAttention,
                 ) => StateSemanticRole::AttentionKv,
                 Some(StateKind::Recurrent) => StateSemanticRole::RecurrentOrConvolution,
-                Some(StateKind::CrossAttention | StateKind::Encoder) | None => {
-                    StateSemanticRole::GenericFeature
-                }
+                Some(StateKind::Encoder) | None => StateSemanticRole::GenericFeature,
             }
         };
 

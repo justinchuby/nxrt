@@ -194,7 +194,7 @@ They impose no fields on opaque slots. A workflow may use both paths.
 | Resolved tensor fact | Canonical source |
 | --- | --- |
 | Tensor KV input/output pairs, per layer | self-attention `state_service` groups |
-| Explicit cross-attention K/V pairs | `cross_attention` tensor bindings with key/value roles and layer correspondence |
+| Explicit cross-attention K/V pairs | `encoder` tensor bindings with writable key/value roles and layer correspondence |
 | fixed loop-carried state pairs | `recurrent` or replace-updated groups |
 | compressed record/carry pairs and cadence | `compressed_attention` groups |
 | Tensor `aliasing` and observable KV layout | the owning tensor binding |
@@ -1031,7 +1031,7 @@ observable ABI. In v2, this binding requires `kind` and `layout`.
 | v2 tensor `kind` | What the consumer must preserve |
 | --- | --- |
 | `full_attention`, `sliding_attention`, `multi_latent_attention` | Sequence coordinates and declared port geometry. A visibility window alone grants no eviction right. |
-| `encoder`, `cross_attention` | Source identity and source coordinates. The decoder ABI also identifies projected cross K/V pairs. Rewinding generated text must not truncate the encoder source. |
+| `encoder` | Source identity and source coordinates. The decoder ABI also identifies projected cross K/V pairs. Rewinding generated text must not truncate the encoder source. |
 | `recurrent` | Complete replacement of a carry, including its shape recurrence. |
 | `compressed_attention` | Record cadence and the associated replacement carries (§12.2d). |
 

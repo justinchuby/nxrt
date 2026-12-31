@@ -6234,13 +6234,8 @@
           "type": "string"
         },
         {
-          "const": "cross_attention",
-          "description": "Cross-attention state keyed by an encoder result.",
-          "type": "string"
-        },
-        {
           "const": "encoder",
-          "description": "Encoder output retained across decoder steps.",
+          "description": "Encoder source or its explicitly bound projections retained across decoder steps.",
           "type": "string"
         }
       ]

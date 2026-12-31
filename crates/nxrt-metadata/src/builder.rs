@@ -157,11 +157,6 @@ impl TensorStateGroupBuilder {
         builder
     }
 
-    /// Start a cross-attention state group (`sequence_axis = Some(2)`).
-    pub fn cross_attention(layout: impl Into<String>) -> Self {
-        Self::new(StateKind::CrossAttention, layout, Some(2))
-    }
-
     /// Start a retained encoder-output state group (`sequence_axis = Some(1)`).
     pub fn encoder(layout: impl Into<String>) -> Self {
         Self::new(StateKind::Encoder, layout, Some(1))

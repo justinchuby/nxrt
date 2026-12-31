@@ -424,7 +424,7 @@ fn decoder_workflow_impl(
         builder.state_group(KV_GROUP, StateKind::FullAttention, abi, &kv, true, None);
         builder.state_group(
             CROSS_KV_GROUP,
-            StateKind::CrossAttention,
+            StateKind::Encoder,
             abi,
             &cross_kv,
             true,
@@ -2143,6 +2143,55 @@ mod tests {
             read_back.encoder_hidden_states_input,
             abi.encoder_hidden_states_input
         );
+    }
+
+    #[test]
+    fn source_projection_uses_ports_and_access_instead_of_cell_names() {
+        use crate::schema::StatePortAccess;
+        let abi = DecoderAbi {
+            token_input: Some("ids".into()),
+            logits_output: Some("y".into()),
+            cross_kv_inputs: Some(vec!["z".into(), "a".into()]),
+            cross_kv_outputs: Some(vec!["n".into(), "m".into()]),
+            ..Default::default()
+        };
+        let mut workflow = decoder_workflow(
+            &abi,
+            ComponentImplementation::Graph,
+            &DecoderFacts::default(),
+        )
+        .unwrap();
+        let read = |w: &WorkflowSpec| crate::decoder_abi::decoder_abi(w, DECODER_COMPONENT);
+        fn aliases(w: &mut WorkflowSpec) -> &mut BTreeMap<String, StatePortAlias> {
+            w.serving
+                .as_mut()
+                .unwrap()
+                .state_service
+                .groups
+                .get_mut(CROSS_KV_GROUP)
+                .unwrap()
+                .binding
+                .ports
+                .get_mut(DECODER_COMPONENT)
+                .unwrap()
+        }
+        for port in aliases(&mut workflow).values_mut() {
+            port.layer = None;
+        }
+        let resolved = read(&workflow).unwrap();
+        assert_eq!(resolved.cross_kv_inputs, abi.cross_kv_inputs);
+        assert_eq!(resolved.cross_kv_outputs, abi.cross_kv_outputs);
+        aliases(&mut workflow).values_mut().next().unwrap().access = StatePortAccess::ReadOnly;
+        assert!(read(&workflow).is_none());
+        for port in aliases(&mut workflow).values_mut() {
+            port.access = StatePortAccess::ReadOnly;
+        }
+        assert!(read(&workflow).unwrap().cross_kv_inputs.is_none());
+        for port in aliases(&mut workflow).values_mut() {
+            port.role = None;
+            port.access = StatePortAccess::ReadWrite;
+        }
+        assert!(read(&workflow).unwrap().cross_kv_inputs.is_none());
     }
 
     #[test]
