@@ -143,6 +143,13 @@ context owns its argument positions and symbolic dimensions. Each invocation
 binds current shapes and storage. A rejected bind clears both tables and
 leaves the other context unchanged.
 
+Typed map arguments use the same name, key type, value type and duplicate
+checks for direct and routed calls. A routed `run_outputs_with_maps` binds
+each caller map to its source value before dispatch. Host regions can consume
+it with `DictVectorizer` or `CastMap`. Only their tensor results cross
+device boundaries. A forwarded map keeps its declared output position.
+This does not enable intermediate map transfers or arbitrary container ops.
+
 Verification, single-trip Scan specialization and fixed append share one
 preparation boundary. Before reserving storage they check the original Host
 arena, settle outstanding transfers and validation, and reject quarantined
@@ -161,6 +168,11 @@ warming boundaries. Direct and routed plans both require a complete, empty
 inventory because a rejected step cannot roll back an implicit cursor.
 The same inventory checks apply to single-trip Scan specialization so a
 switch from prefill to decode cannot restart a hidden random stream.
+A routed decode sibling specializes visible Native Scan bodies in place
+in the region order. Its new executors retain caller-provided outputs and
+must preserve ordered port names, types and shapes. Opaque Device programs
+keep their original claims. If no Native body can be specialized,
+`enable_decode_inline` returns false.
 The primary writer's in-place authorization stays private. Bind a separate
 verification output.
 Use `session.bound_program(ProgramTarget::Verify)?` for one-shot execution
@@ -1181,8 +1193,17 @@ outside this slice.
 
 When a numeric graph or boundary cannot split safely, the automatic path keeps
 whole-graph preparation and its existing fallback rules. Accepted compilation
-failures are not retried on another provider. Control-flow child executors do
-not split by default.
+failures are not retried on another provider. A Native control-flow owner passes its placement
+policy to each body. A direct child can borrow the parent workspace only
+from the same provider instance. A split body retains its region schedule
+and independent workspaces in the shape cache. Stateless bodies require a
+complete empty inventory on every region. For a stateful body, each extracted
+region maps its prepared nodes back to the original operations and ordered
+results before kernel creation. A mutable node must keep its provider
+instance and state codec. All cached shapes borrow the same logical state,
+so capture and restore use the parent path even after eviction. Missing
+or ambiguous mappings and changes of state owner fail before execution.
+Private compiled Host bodies stay with their original compiler.
 
 Even with mixed placement disabled, a complete compiled Host cover can
 contain multiple regions from one provider. The session keeps their original
@@ -1388,6 +1409,24 @@ compatibility checks.
 The compile-only CPU also validates each batch before retaining it for the
 next storage mode. If the batch would create a cycle, it keeps the first
 schedulable alternatives in provider order.
+
+A caller with a `hetero::HeterogeneousPlan` can consume it with
+`plan.into_session(&graph, &weights, &providers, &limits)`. Pass the same
+source, initializer store and provider instances used for discovery. Keep
+the returned session across requests and use `session.run(&feeds)` for
+each invocation. This keeps compiled artifacts and workspaces alive across
+input changes.
+
+Whole Device programs and selected cuts bind their runtime inputs in
+discovery order before scheduling. A successful whole probe supplies a
+compiled kernel. Only a pre-Compile decline can start a search for cuts.
+A selected batch checks stream support before compiling any region.
+The stream check belongs to the immutable offer slice. A batch cannot
+reuse that proof with changed offers. The factory must still confirm its
+actual capability when loaded. Source validation can be reused only while
+placement borrows the same graph. A legalized copy requires fresh validation.
+Both paths verify registered device ordinals and bind execution resources
+before assembly. A pending EPContext is published only for an accepted plan.
 
 For Host graphs with fixed ports, `hetero::plan_with_selected_host_regions` accepts
 whole offers from providers exposing a Host region compiler. It keeps those
@@ -1915,12 +1954,38 @@ uploads even if their values match. The lane rejects other shared Device
 inputs, uncovered writers and unknown or mutable Native state. It never
 duplicates a planned upload or inserts an extra Host bridge.
 
+For both whole and mixed graphs, the compiled writer identifies its one
+Host output. Replay reserves that destination inline and returns its slot
+and owned readback after the fence. The session routes it directly to the
+next consumer without building a per-writer list of private output slots.
+The caller still receives every graph output in its original order.
+
 Only after all regions, fences and output conversions succeed does the
 lane publish a common prefix. A failed step can leave bytes in the private
 suffix. Retry at the previous committed length to overwrite them.
 `lane.truncate(rows)` checks every writer before discarding a suffix.
 Zero starts a new request. Unconfirmed completion quarantines the affected
 writer and prevents reuse of the group.
+
+A single append writer keeps its turn on the stack. With multiple writers,
+the lane reuses the turn vector across calls. Each call discards all position
+proofs, including on preparation, dispatch or commit failure.
+
+### Live boundary payload
+
+Call `InferenceSession::enable_region_activation_memory_plans` before a
+diagnostic run. On a routed plan, `region_boundary_memory_stats()` reports
+the largest live payload sampled after a batch completes and before its last
+uses retire. A failed dispatch preserves the previous successful sample.
+For example, a 16-byte producer, its separate transfer destination and a
+16-byte result occupy three slots at that point, for 48 bytes total.
+
+Each live slot contributes its logical payload, even when two slots alias.
+Moved readbacks contribute only at the destination. A sample with private
+ports, unknown string payloads or overflow sets `complete` to false.
+External bindings, provider workspaces and allocator capacity are outside
+this measurement. The result cannot be added to per-region activation peaks
+or used to infer process RSS.
 
 ### Region inputs and transfers
 

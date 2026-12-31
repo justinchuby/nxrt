@@ -15,9 +15,26 @@ pub(super) static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     )
 });
 
-pub(super) struct Snake {
-    pub output: ValueId,
-    pub inputs: [ValueId; 3],
+nxrt_ir::define_operator!(pub(super) Snake,crate::drift::DRIFT_DOMAIN,"Snake",1,
+    inputs [x,alpha,gain], optional [], outputs [output], optional [], attributes []);
+
+pub(super) struct Broadcast;
+impl nxrt_ep_api::registry::KernelSpec for Broadcast {
+    type Op<'g> = Snake;
+    type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
+    fn admits(&self, op: &Snake, graph: &Graph) -> bool {
+        let layout = nxrt_optimizer::layout::LayoutAnalysis::new(graph);
+        [op.x, op.alpha, op.gain, op.output].into_iter().all(|v| {
+            graph
+                .try_value(v)
+                .is_some_and(|v| v.dtype() == DataType::Float32)
+                && layout
+                    .select(v, &[nxrt_ir::LayoutConstraint::Contiguous])
+                    .is_some()
+        }) && op.broadcast(graph).is_some()
+    }
 }
 
 impl Snake {
@@ -35,15 +52,21 @@ impl Snake {
             return None;
         }
         let get = |name| capture_value(matched, name).ok();
-        let inputs = [get("x")?, get("alpha")?, get("gain")?];
-        if !inputs
-            .iter()
-            .all(|&id| graph.value(id).dtype() == DataType::Float32)
-        {
-            return None;
-        }
-        let output = get("out")?;
-        let [x, a, b] = inputs;
+        let op = Self {
+            x: get("x")?,
+            alpha: get("alpha")?,
+            gain: get("gain")?,
+            output: get("out")?,
+        };
+        nxrt_ep_api::registry::KernelSpec::admits(&Broadcast, &op, graph).then_some(op)
+    }
+    fn broadcast(&self, graph: &Graph) -> Option<()> {
+        let Self {
+            x,
+            alpha: a,
+            gain: b,
+            output,
+        } = *self;
         let shape = logical_shape(graph, x).ok()?;
         let scale = logical_shape(graph, a).ok()?;
         if shape.len() > 4
@@ -54,7 +77,7 @@ impl Snake {
         {
             return None;
         }
-        Some(Self { inputs, output })
+        Some(())
     }
 }
 

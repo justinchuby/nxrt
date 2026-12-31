@@ -12,10 +12,10 @@ use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{Attribute, DataType, DeviceId, Node, NodeId};
 use std::hint::black_box;
 
-fn output(ptr: *mut f32) -> TensorMut<'static> {
+fn output(ptr: *mut u16, dtype: DataType) -> TensorMut<'static> {
     TensorMut::new(
         DevicePtrMut(ptr.cast()),
-        DataType::Float32,
+        dtype,
         &[65, 65],
         &[65, 1],
         DeviceId::cpu(),
@@ -59,12 +59,16 @@ fn gemm_half_panels_borrow_one_operation_lane_across_row_callbacks() {
                 let provider = CpuExecutionProvider::new().unwrap();
                 let mut node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
                 node.attributes.insert("transA".into(), Attribute::Int(1));
-                let kernel = provider.get_kernel(&node, &[], 13).unwrap();
-                let mut y = vec![f32::NAN; 65 * 65];
-                let mut prepared =
-                    PreparedKernel::new(&provider, kernel, &inputs, &[output(y.as_mut_ptr())]);
+                let kernel = provider.get_kernel(&node, &[], 29).unwrap();
+                let mut y = vec![bits(f32::NAN); 65 * 65];
+                let mut prepared = PreparedKernel::new(
+                    &provider,
+                    kernel,
+                    &inputs,
+                    &[output(y.as_mut_ptr(), dtype)],
+                );
                 prepared
-                    .execute(&inputs, &mut [output(y.as_mut_ptr())])
+                    .execute(&inputs, &mut [output(y.as_mut_ptr(), dtype)])
                     .unwrap();
                 // Old per-callback Vec capacities: 64*128 f32 for the first A,
                 // 1*128 for the last A and 128*64 for each B panel. The nested lane
@@ -79,16 +83,16 @@ fn gemm_half_panels_borrow_one_operation_lane_across_row_callbacks() {
                     for value in [2., 1., 2., 1.] {
                         a.fill(bits(value));
                         black_box(&a);
-                        y.fill(f32::NAN);
+                        y.fill(bits(f32::NAN));
                         let (result, counts) = watched(sizes, || {
-                            prepared.execute(&inputs, &mut [output(y.as_mut_ptr())])
+                            prepared.execute(&inputs, &mut [output(y.as_mut_ptr(), dtype)])
                         });
                         result.unwrap();
                         assert_eq!(
                             counts, expected,
                             "{dtype:?}, watched panel/output sizes {sizes:?}"
                         );
-                        assert!(y.iter().all(|&v| v == 129. * value));
+                        assert!(y.iter().all(|&v| v == bits(129. * value)));
                     }
                 }
             }

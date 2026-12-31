@@ -141,7 +141,14 @@ pub fn cpu_conformance() {
     for case in cases() {
         let output = [(case.expected.dtype, case.expected.shape)];
         assert_eq!(
-            run_cpu(OP, "", case.opset, &case.inputs, &output, &case.attrs)[0],
+            run_cpu(
+                OP,
+                "",
+                nxrt_ir::TARGET_ONNX_OPSET,
+                &case.inputs,
+                &output,
+                &case.attrs
+            )[0],
             case.expected.bytes,
             "{output:?} at opset {}",
             case.opset
@@ -151,7 +158,7 @@ pub fn cpu_conformance() {
         let err = try_run_cpu(
             OP,
             "",
-            22,
+            nxrt_ir::TARGET_ONNX_OPSET,
             &inputs,
             &[(DataType::Float32, vec![1; 4])],
             &[("pooled_shape", Attribute::Ints(vec![1, 1]))],

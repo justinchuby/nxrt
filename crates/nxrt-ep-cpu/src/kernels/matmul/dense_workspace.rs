@@ -104,6 +104,11 @@ impl Plan {
             self.run(a, b, c, scratch)
         } else {
             self.validate(a, b, c)?;
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if let Some(plan) = &self.native {
+                record_gemm(self.backend, self.m, self.k, self.n);
+                return plan.run_unpacked(a, b, c);
+            }
             gemm_with_backend(CpuBackend::Generic, a, b, c, self.m, self.k, self.n)
         }
     }

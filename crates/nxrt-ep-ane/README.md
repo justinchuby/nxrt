@@ -483,6 +483,17 @@ Dense video feeds with extra batch axes can enter through Reshape and
 exit through a terminal Reshape. The physical surface combines leading
 batch axes and stacks frames along height while the ABI retains all axes.
 
+With FP16 compute enabled, static FP32 NCTHW convolutions can share
+dense surfaces with padding, temporal slices and concatenation, Swish,
+same-shape Add and Mul, and spatial Resize with explicit axes. Overlapping
+convolutions require constant filters, at most three temporal taps, unit
+temporal stride and dilation, and a separate Pad for time. Frames stay
+independent during spatial filtering and resampling. GroupNormalization
+still requires the appropriate statistics policy. A fixed axis-2 Gather
+can double the frame count, preserving a singleton first frame for odd
+clips. Other fixed frame selections allow up to 16 contiguous runs.
+Large volumes can exceed device compilation or memory limits.
+
 Video padding can feed dense patch views. A terminal unit-step Slice
 can crop frames, height and width while preserving batch and channels.
 GatherND and additive ScatterND accept constant consecutive outer rows

@@ -239,7 +239,7 @@ impl NativeComponentSet {
 // These types encode only the raw complete MTP graph semantic payload.
 use super::{NativeProposerGraph, portable::ComponentStateLayout};
 use crate::native_decode::NativeStateFileLimits;
-use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryAuthority, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
@@ -262,7 +262,7 @@ pub(crate) struct ValidatedNativeGraphPortableLayout<'a> {
     // Retained until the validated layout backing has been dropped.
     metadata: MemoryLease,
 }
-fn graph_reserve(memory: &dyn MemoryGovernor, bytes: u64) -> anyhow::Result<MemoryLease> {
+fn graph_reserve(memory: &dyn MemoryAuthority, bytes: u64) -> anyhow::Result<MemoryLease> {
     memory
         .reserve(
             nxrt_memory_api::Tier::Host,
@@ -300,7 +300,7 @@ impl NativeGraphExecutionState {
         &self,
         head: &NativeProposerGraph,
         limits: NativeStateFileLimits,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> anyhow::Result<NativeGraphPortableLayout> {
         limits.validate()?;
         let identity = head.portable_identity.context("Native proposer graph portable state is disabled; reload the owning Engine with native_state_files=Required before exporting")?;
@@ -395,7 +395,7 @@ impl NativeProposerGraph {
         &self,
         layout: NativeGraphPortableLayout,
         limits: NativeStateFileLimits,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> anyhow::Result<ValidatedNativeGraphPortableLayout<'_>> {
         limits.validate()?;
         anyhow::ensure!(
@@ -434,7 +434,7 @@ impl NativeProposerGraph {
         &self,
         validated: ValidatedNativeGraphPortableLayout<'_>,
         reader: &mut impl Read,
-        _memory: &dyn MemoryGovernor,
+        _memory: &dyn MemoryAuthority,
         raw_metadata: Arc<MemoryLease>,
         publication: crate::native_file_publication::NativeFileReadLease,
     ) -> anyhow::Result<NativeGraphExecutionState> {
@@ -512,7 +512,7 @@ mod tests {
     use crate::ProcessorAllocationScope;
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager,
+        AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger, ProcessMemoryLimits,
     };
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -582,13 +582,13 @@ graph {
     -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let path = graph(root.path())?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024 * 1024,
             0,
         )));
-        let manager = ProcessMemoryManager::new()?;
+        let manager = AllocationRegistry::new()?;
         let resources = nxrt_ep_cpu::CpuMemoryResources::default().with_buffer_memory(
             nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?,
         )?;
@@ -744,11 +744,11 @@ graph {
     -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let path = graph(root.path())?;
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 1024 * 1024,
             ..ProcessMemoryLimits::UNLIMITED
         })?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024 * 1024,

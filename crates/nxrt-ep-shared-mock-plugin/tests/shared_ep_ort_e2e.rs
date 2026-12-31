@@ -103,6 +103,10 @@ impl Fixture {
             &format!("{what}: {PLUGIN_PACKAGE} cdylib not found"),
         )?;
 
+        assert!(
+            plugin_path.is_absolute(),
+            "ORT and the test must resolve the same plugin"
+        );
         // SAFETY: the path points at a real shared library produced by this
         // workspace's build. ORT itself is held by the process-wide testkit.
         let plugin_lib = unsafe { libloading::Library::new(&plugin_path) }

@@ -371,7 +371,7 @@ pub(super) fn sdpa_f32_into(
 ) {
     // Accelerate (cblas_sgemm) fast path for macOS/iOS: replaces the NEON
     // scalar dot/axpy loops with AMX-backed GEMMs for QK^T and probs·V,
-    // parallelized across (batch, head) tiles via Rayon.
+    // scheduled across (batch, head) tiles according to query and KV work.
     //
     // For decode (q_seq=1) with small per-head work, bypass Accelerate and use
     // inline NEON instead. The cblas_sgemm framework call + AMX dispatch setup
@@ -415,7 +415,7 @@ pub(super) fn sdpa_f32_into(
         return;
     }
     #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
-    if qk.is_none() && crate::backend::has_simd_x86() {
+    if qk.is_none() && (cfg!(target_feature = "sse2") || crate::backend::has_simd_x86()) {
         sdpa_f32_simd(t, cfg, bias, mask, y);
         return;
     }
@@ -435,7 +435,7 @@ pub(super) fn sdpa_f32_windowed(
     if qk.is_none() {
         let simd = cfg!(target_arch = "aarch64");
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let simd = simd || crate::backend::has_simd_x86();
+        let simd = simd || cfg!(target_feature = "sse2") || crate::backend::has_simd_x86();
         let max_width = bounds
             .iter()
             .map(|(start, end)| end - start)
@@ -463,7 +463,7 @@ pub fn sdpa_f32_native(
     #[cfg(not(target_arch = "aarch64"))]
     {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if crate::backend::has_simd_x86() {
+        if cfg!(target_feature = "sse2") || crate::backend::has_simd_x86() {
             sdpa_f32_simd(t, cfg, bias, mask, y);
             return;
         }
@@ -1028,9 +1028,49 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        return dot_neon(a, b);
+        dot_neon(a, b)
     }
-    #[allow(unreachable_code)]
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    {
+        assert_eq!(a.len(), b.len());
+        let mut sum = 0.;
+        let mut i = 0;
+        // SAFETY: SSE2 is enabled. Each load covers four elements of both slices.
+        unsafe {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86::*;
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64::*;
+            while i + 4 <= a.len() {
+                let mut product = [0.; 4];
+                _mm_storeu_ps(
+                    product.as_mut_ptr(),
+                    _mm_mul_ps(
+                        _mm_loadu_ps(a.as_ptr().add(i)),
+                        _mm_loadu_ps(b.as_ptr().add(i)),
+                    ),
+                );
+                for x in product {
+                    sum += x;
+                }
+                i += 4;
+            }
+        }
+        for j in i..a.len() {
+            sum += a[j] * b[j];
+        }
+        sum
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        )
+    )))]
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
@@ -1048,9 +1088,39 @@ fn axpy_f32(dst: &mut [f32], scalar: f32, src: &[f32]) {
     #[cfg(target_arch = "aarch64")]
     {
         axpy_neon(dst, scalar, src);
-        return;
     }
-    #[allow(unreachable_code)]
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    {
+        assert_eq!(dst.len(), src.len());
+        let mut i = 0;
+        // SAFETY: SSE2 is enabled and each vector covers four complete lanes.
+        unsafe {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86::*;
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64::*;
+            let factor = _mm_set1_ps(scalar);
+            while i + 4 <= dst.len() {
+                let d = dst.as_mut_ptr().add(i);
+                let v = _mm_mul_ps(factor, _mm_loadu_ps(src.as_ptr().add(i)));
+                _mm_storeu_ps(d, _mm_add_ps(_mm_loadu_ps(d), v));
+                i += 4;
+            }
+        }
+        for j in i..dst.len() {
+            dst[j] += scalar * src[j];
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        )
+    )))]
     for (d, s) in dst.iter_mut().zip(src) {
         *d += scalar * s;
     }
@@ -2002,6 +2072,29 @@ fn accelerate_products(
             run_head(&mut Vec::new());
         }
     };
+
+    // A single query makes BHSD and BSHD identical contiguous head tiles.
+    // Crossing the per-head BLAS threshold does not make a whole call worth
+    // waking a second worker pool. Use the SIMD path's aggregate work gate
+    // and CPU task runtime, preserving explicit decode scopes below.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+    if q_seq == 1 && !crate::kernels::matmul_nbits::decode_pool_active() {
+        let work = kv_seq.saturating_mul(head_size.saturating_add(v_head_size));
+        let grain = sdpa_rows_per_task(total_heads, work).unwrap_or(total_heads);
+        match y {
+            DenseOutput::Initialized(out) => {
+                crate::task_runtime::chunks_mut(out, tile_v, grain, |bh, tile| {
+                    head_body(bh, tile.as_mut_ptr());
+                });
+            }
+            DenseOutput::Fresh(out) => {
+                crate::task_runtime::chunks_mut(out, tile_v, grain, |bh, tile| {
+                    head_body(bh, tile.as_mut_ptr().cast());
+                });
+            }
+        }
+        return;
+    }
 
     #[cfg(not(miri))]
     if let ProductLayout::Bshd = layout {
@@ -3145,9 +3238,7 @@ mod tests {
 
     /// The *dispatcher* (not the vectorised body called directly) must stay
     /// within tolerance of the scalar oracle for batched, grouped, causal and
-    /// softcapped shapes. This is the entry point `Attention`,
-    /// `MultiHeadAttention`, `com.microsoft.Attention` and `VarLenAttention`
-    /// actually call, so it is what production numerics depend on.
+    /// softcapped shapes. This covers the production dispatch path.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn sdpa_dispatch_matches_scalar_oracle_across_shapes() {
@@ -3412,6 +3503,59 @@ mod tests {
             "sdpa_f32 did not take the inline NEON decode path for small per-head work"
         );
         assert!(y.iter().all(|v| v.is_finite()));
+    }
+
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
+    #[test]
+    fn accelerate_decode_matches_reference_across_layouts_and_work_gates() {
+        // Either side of the inline SIMD cutoff, then enough aggregate work
+        // to schedule more than one task. Asymmetric V catches stride errors.
+        for len in [128, 129, 4096] {
+            let (batch, heads, groups, d, dv) = (2, 6, 2, 64, 32);
+            let t = SdpaTensors {
+                q: &deterministic_values(batch * heads * d, 1, 0.5),
+                k: &deterministic_values(batch * groups * len * d, 2, 0.5),
+                v: &deterministic_values(batch * groups * len * dv, 3, 0.5),
+                batch,
+                num_heads: heads,
+                num_kv_heads: groups,
+                q_seq: 1,
+                kv_seq: len,
+                head_size: d,
+                v_head_size: dv,
+            };
+            let cfg = SdpaConfig {
+                scale: ScaleMode::PostDot(0.125),
+                softcap: None,
+                causal: true,
+                past_seq: len - 1,
+                causal_fill: f32::MIN,
+            };
+            let reference = sdpa_f64_reference(&t, &cfg, &NoBias, &NoMask);
+            // Observe the real dispatch without timing assertions or global counters.
+            struct Local(std::thread::ThreadId);
+            impl AttnBias for Local {
+                fn at(&self, _: usize, _: usize, _: usize, _: usize) -> f32 {
+                    assert_eq!(self.0, std::thread::current().id());
+                    0.0
+                }
+            }
+            let local = Local(std::thread::current().id());
+            let bias: &dyn AttnBias = if len <= 129 { &local } else { &NoBias };
+            let mut y = vec![f32::NAN; batch * heads * dv];
+            sdpa_f32(&t, &cfg, bias, &NoMask, &mut y, None);
+            let mut packed = vec![std::mem::MaybeUninit::new(f32::NAN); y.len()];
+            assert!(try_sdpa_bshd(&t, &cfg, bias, &mut packed));
+            for ((got, packed), want) in y.into_iter().zip(packed).zip(reference) {
+                // SAFETY: each element started initialized, including untouched lanes.
+                let packed = unsafe { packed.assume_init() };
+                assert!((got - want).abs() < 1e-4, "BHSD at {len}: {got} vs {want}");
+                assert!(
+                    (packed - want).abs() < 1e-4,
+                    "BSHD at {len}: {packed} vs {want}"
+                );
+            }
+        }
     }
 
     /// Numerics parity: inline NEON decode path vs Accelerate and scalar

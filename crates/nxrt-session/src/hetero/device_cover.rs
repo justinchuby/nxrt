@@ -122,6 +122,20 @@ pub(super) enum DeviceSelection<'a> {
     },
 }
 
+impl DeviceSelection<'_> {
+    /// Kernel slots follow discovery order even when placement later
+    /// reorders the partitions. A precompiled program occupies one slot.
+    pub(super) fn ports(&self) -> impl Iterator<Item = &DeviceRegionPorts> {
+        let (ready, pending) = match self {
+            Self::Complete(ports, _) => (Some(ports), &[][..]),
+            Self::Batch { offers, .. } => (None, offers.as_slice()),
+        };
+        ready
+            .into_iter()
+            .chain(pending.iter().map(|offer| &offer.admission().ports))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum DeviceHostTrialOrder {
     HostFirst,
@@ -710,18 +724,15 @@ impl SessionPlan {
                     "selected Device/Host offers changed a pinned source assignment; supply closed offers that respect every pin".into(),
                 ));
             }
-            if !StrictDeviceRegionOffer::batch_stream_support(&offers)?
-                && let Some(value) = synchronous_device_cut_resident_input(&plan, graph)?
+            if let Some(placement_summary) =
+                device_stream_refusal(&DeviceBatch::new(&offers)?, &plan, graph)?
             {
                 if require_complete_cover {
                     return Err(SessionError::HeterogeneousExecutionUnsupported {
-                        placement_summary: resident_device_stream_requirement(graph, value),
+                        placement_summary,
                     });
                 }
-                tracing::trace!(
-                    value = value.0,
-                    "declining pinned cover without a Device stream"
-                );
+                tracing::trace!(%placement_summary,"declining pinned cover without a Device stream");
                 return Ok(None);
             }
             plan.host_model_path = build.model_path.map(Path::to_path_buf);

@@ -10,6 +10,8 @@ categories = ["science", "hardware-support"]
 
 [features]
 fusion-ablation = ["nxrt-optimizer/fusion-ablation"]
+# Portable integer microkernels for targets without baseline vector instructions.
+scalar-fallback = []
 default = ["full"]
 # Default-on compatibility umbrella. Minimal builds disable defaults and select
 # only the capability groups emitted by the operator-selection manifest.
@@ -82,6 +84,7 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [dev-dependencies]
+nxrt-session = { path = "../nxrt-session" }
 nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.9", features = ["ort-bridge"] }
 nxrt-loader = { workspace = true }
 nxrt-quantization = { workspace = true, features = ["test-conformance"] }

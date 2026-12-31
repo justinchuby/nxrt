@@ -42,6 +42,29 @@ impl Kernel for ProbeKernel {
     }
 }
 impl ExecutionProvider for Probe {
+    fn synchronous_host_workspace(&self) -> Option<&dyn nxrt_ep_api::SynchronousHostWorkspace> {
+        self.inner.synchronous_host_workspace()
+    }
+
+    fn select_host_root(
+        self: Arc<Self>,
+        graph: &nxrt_ir::Graph,
+        compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
+        _: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ep_api::Result<Option<nxrt_ep_api::HostRootOffer>> {
+        // Keep the observing kernel on the actual execution path.
+        compiler.offer_host_root(graph, self)
+    }
+
+    // Keep the file's original opset at ingress. The wrapped provider
+    // prepares its private graph before the probe observes kernel inputs.
+    fn lower_closed_region(
+        &self,
+        source: &nxrt_ir::Graph,
+    ) -> nxrt_ir::graph_rewrite::Result<Option<nxrt_ir::Graph>> {
+        self.inner.lower_closed_region(source)
+    }
+
     fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
         self.inner.independent_regions()
     }
@@ -80,6 +103,7 @@ impl ExecutionProvider for Probe {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
+        assert_eq!(opset, nxrt_ir::TARGET_ONNX_OPSET);
         Ok(Box::new(ProbeKernel {
             inner: self.inner.get_kernel(node, shapes, opset)?,
             identity: self.identity.clone(),
@@ -186,7 +210,7 @@ fn early_mapping_domain_reaches_final_provider_and_real_external_file_run() -> a
     )?;
     assert!(early.graph().is_ok());
     drop(early); // Release the planning map before final load.
-    let governor = EngineResourceGovernor::new_with_authority_and_reservation(
+    let governor = EngineResources::new_with_authority_and_reservation(
         limits,
         false,
         ModelKvConfig::known(1, 1),

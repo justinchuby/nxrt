@@ -3,7 +3,7 @@ use super::*;
 use nxrt_engine::native_decode::{ContiguousKvStore, PagedKvStore};
 use nxrt_ir::{Graph, state::KvEmptyError};
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 use nxrt_session::{
     ExecutionProviderOrder,
     state::{InvocationOutputs, InvocationSession, InvocationType, KvOwner, StateValue},
@@ -69,8 +69,8 @@ fn split_broadcasts(g: &mut Graph) -> usize {
     nodes.len()
 }
 
-fn contiguous(capacity: usize, budget: u64) -> (ContiguousKvStore, Arc<LedgerGovernor>) {
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+fn contiguous(capacity: usize, budget: u64) -> (ContiguousKvStore, Arc<MemoryLedger>) {
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         budget,
@@ -112,15 +112,15 @@ fn staging_allocator(
     budget: u64,
 ) -> anyhow::Result<(
     nxrt_session::HostTensorAllocator,
-    Arc<LedgerGovernor>,
+    Arc<MemoryLedger>,
     nxrt_ep_cpu::CpuBufferMemory,
 )> {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
-    use nxrt_memory_governor::ProcessMemoryManager;
+    use nxrt_memory_governor::AllocationRegistry;
     use nxrt_session::HostTensorAllocator;
 
-    let manager = ProcessMemoryManager::new()?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new()?;
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         budget,
@@ -1063,11 +1063,11 @@ fn bounded_pages(
 ) -> anyhow::Result<PagedKvStore> {
     use nxrt_kv::{KvQuantConfig, PageTable};
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
     let layers = vec![layer];
     let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
     let bytes = PageTable::planned_pool_bytes(rows, pages, &layers, Some(&quant));
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(0, bytes, 0));
     let cache = PagedKvCache::new_leased(
         rows,
         quant,

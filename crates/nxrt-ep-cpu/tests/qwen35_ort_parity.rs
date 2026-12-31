@@ -134,7 +134,7 @@ fn run_u16(
 
     CpuExecutionProvider::new()
         .unwrap()
-        .get_kernel(node, input_shapes, 1)
+        .get_kernel(node, input_shapes, 29)
         .expect("Qwen3.5 kernel should be registered")
         .execute(&inputs, &mut outputs)
         .expect("Qwen3.5 kernel execution should succeed");
@@ -143,7 +143,7 @@ fn run_u16(
 
 fn causal_conv_node(silu: bool) -> Node {
     let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-    node.set_domain("com.microsoft");
+    node.version = Some(29);
     node.attributes.insert("ndim".into(), Attribute::Int(1));
     node.attributes.insert(
         "activation".into(),
@@ -154,7 +154,7 @@ fn causal_conv_node(silu: bool) -> Node {
 
 fn linear_attention_node(heads: usize, scale: f32) -> Node {
     let mut node = Node::new(NodeId(0), "LinearAttention", vec![], vec![]);
-    node.set_domain("com.microsoft");
+    node.version = Some(29);
     node.attributes
         .insert("q_num_heads".into(), Attribute::Int(heads as i64));
     node.attributes
@@ -327,57 +327,6 @@ fn linear_attention_matches_onnxruntime_1_26() {
         assert_close(&outputs[0], output, &format!("{name} output"));
         assert_close(&outputs[1], present, &format!("{name} present_state"));
     }
-}
-
-/// The standard ONNX-domain spelling (opset 27) must dispatch to
-/// the SAME fused CPU kernel as `com.microsoft` and produce byte-identical
-/// output — proving the dual-domain registration is wired through the CPU EP.
-#[test]
-fn linear_attention_standard_domain_matches_com_microsoft() {
-    use la as g;
-
-    let [batch, heads, d_k, d_v, sequence] = g::LAA_DIMS;
-    let input_shapes = vec![
-        vec![batch, sequence, heads * d_k],
-        vec![batch, sequence, heads * d_k],
-        vec![batch, sequence, heads * d_v],
-        vec![batch, heads, d_k, d_v],
-        vec![batch, sequence, heads],
-        vec![batch, sequence, heads],
-    ];
-    let input_data = vec![
-        bits(&g::LAA_Q[..]),
-        bits(&g::LAA_K[..]),
-        bits(&g::LAA_V[..]),
-        bits(&g::LAA_STATE[..]),
-        bits(&g::LAA_G[..]),
-        bits(&g::LAA_BETA[..]),
-    ];
-    let output_shapes = vec![
-        vec![batch, sequence, heads * d_v],
-        vec![batch, heads, d_k, d_v],
-    ];
-
-    let msft_node = linear_attention_node(heads, g::LAA_SCALE);
-    let mut std_node = linear_attention_node(heads, g::LAA_SCALE);
-    std_node.set_domain(String::new());
-    std_node.version = Some(27);
-
-    let msft = run_f32(&msft_node, &input_shapes, &input_data, &output_shapes);
-    let std = run_f32(&std_node, &input_shapes, &input_data, &output_shapes);
-
-    // Same kernel → bit-identical outputs across the two domain spellings.
-    assert_eq!(
-        msft, std,
-        "standard-domain vs com.microsoft LinearAttention"
-    );
-    // And the standard-domain result still matches the ORT golden.
-    assert_close(&std[0], &g::LAA_O[..], "standard-domain output");
-    assert_close(
-        &std[1],
-        &g::LAA_PRESENT[..],
-        "standard-domain present_state",
-    );
 }
 
 #[test]

@@ -156,6 +156,7 @@ pub(crate) struct RegionRouting {
     pub(super) persistent_aliases: HashSet<(ValueId, ValueId)>,
     // Only port identities and empty binding capacity survive a call.
     pub(super) scratch_bindings: HostBindings<'static>,
+    pub(crate) boundary_memory: Option<Box<residents::BoundaryTracker>>,
     pub(super) scratch_values: residents::ResidentScratch,
     // The session-facing owner can differ from every private compiler.
     pub(crate) host_output_allocator: crate::HostTensorAllocator,
@@ -289,6 +290,7 @@ impl RegionRouting {
             }),
             persistent_aliases: Default::default(),
             scratch_bindings: Default::default(),
+            boundary_memory: None,
             scratch_values: Default::default(),
             host_output_allocator,
             program,
@@ -392,6 +394,25 @@ impl RegionRouting {
             .iter()
             .filter(|part| matches!(part.execution, PartitionExecution::CompiledHost(_)))
             .count()
+    }
+
+    // A fresh CPU worker replays source operators. Compiled offers may
+    // instead own private kernels, resources or state that cannot be cloned.
+    pub(crate) fn cpu_worker_source(&self) -> Result<crate::cpu_workers::CpuWorkerSource<'_>> {
+        if self.program.plan.partitions.iter().any(|part| {
+            !matches!(part.execution, PartitionExecution::Extracted)
+                || self.program.providers[&part.ep].device_type() != DeviceType::Cpu
+        }) {
+            return Err(SessionError::UnsupportedCpuWorkerPlan {
+                reason: "CPU workers require extracted CPU regions. Compiled offers and non-CPU providers can own private execution state".into(),
+            });
+        }
+        let build = &self.program.build;
+        Ok(crate::cpu_workers::CpuWorkerSource {
+            graph: self.graph(),
+            load_limits: build.limits,
+            execution_resources: build.execution_resources.as_ref(),
+        })
     }
 
     pub(crate) fn weights(&self) -> &Arc<WeightStore> {

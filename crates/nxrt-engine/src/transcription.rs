@@ -1,5 +1,9 @@
 //! One-pass frame decoding through a package-declared acoustic workflow.
+pub mod acoustic;
 pub mod generative;
+pub mod paired;
+pub mod transducer;
+pub mod utterances;
 use crate::{Engine, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest};
 use anyhow::{Context, ensure};
 use nxrt_metadata::transcription::{
@@ -248,13 +252,48 @@ fn decode(
     output_limit: Option<NonZeroUsize>,
 ) -> anyhow::Result<TranscriptionResult> {
     let spec = contract.decoding();
-    let strides = (0..shape.len())
-        .map(|axis| shape[axis + 1..].iter().product::<usize>())
-        .collect::<Vec<_>>();
     let vocab = spec
         .vocabulary
         .as_ref()
         .context("admitted transcription vocabulary is missing")?;
+    decode_frames(
+        FrameRules {
+            logits: contract.logits(),
+            time_axis: spec.time_axis,
+            class_axis: spec.class_axis,
+            blank_id: spec.blank_id,
+            collapse_repeats: spec.collapse_repeats,
+            word_delimiter: vocab.word_delimiter.as_deref(),
+        },
+        vocabulary,
+        shape,
+        data,
+        valid,
+        limits,
+        output_limit,
+    )
+}
+
+struct FrameRules<'a> {
+    logits: &'a str,
+    time_axis: usize,
+    class_axis: usize,
+    blank_id: Option<u32>,
+    collapse_repeats: bool,
+    word_delimiter: Option<&'a str>,
+}
+fn decode_frames(
+    spec: FrameRules<'_>,
+    vocabulary: &ResolvedVocabulary,
+    shape: &[usize],
+    data: &[f32],
+    valid: usize,
+    limits: TranscriptionLimits,
+    output_limit: Option<NonZeroUsize>,
+) -> anyhow::Result<TranscriptionResult> {
+    let strides = (0..shape.len())
+        .map(|axis| shape[axis + 1..].iter().product::<usize>())
+        .collect::<Vec<_>>();
     let mut previous = None;
     let mut token_ids = Vec::new();
     let mut text = String::new();
@@ -266,7 +305,7 @@ fn decode(
             ensure!(
                 value.is_finite(),
                 "transcription logits '{}' frame {frame}, class {class} is nonfinite; correct the acoustic head output",
-                contract.logits()
+                spec.logits
             );
             if value > maximum {
                 maximum = value;
@@ -293,7 +332,7 @@ fn decode(
             break;
         }
     }
-    if let Some(delimiter) = &vocab.word_delimiter {
+    if let Some(delimiter) = spec.word_delimiter {
         text = text
             .split(delimiter)
             .filter(|part| !part.is_empty())

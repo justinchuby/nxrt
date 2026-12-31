@@ -23,3 +23,44 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - EP contract layer; depends downward only on `nxrt-ir`, `nxrt-memory-api`, and foundation crates. Must never depend on `nxrt-session`, concrete EPs, or `onnx-genai-*`.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Keep fusion diagnostics a separately discoverable, optional contract. Keep the
+base `ExecutionProvider` trait usable without it. Third-party providers can
+use their own compiler. Ordinary execution must work without optimizer
+types, a fusion registry, observers or diagnostic callbacks.
+
+## Typed lowering
+
+Keep ordered implementation probes in `registry`. Use `KernelSpec` for
+typed IR families. Decode once, in provider order probe capabilities without
+side effects, then construct the winner. Propagate construction failures.
+Resolve detached rewrite proposals with `select_typed_node`. The provisional
+ID may still point to the old operator. Use `select_typed` for an installed
+call. Keep the implementation that passed admission through preparation.
+
+Preserve V1 diagnostic size probes and copy only a complete response into
+caller storage. Leave catalog construction and session policy to the EP.
+
+Keep accepts_owned_device_call disabled by default. A provider's ability
+to decode a wire call is independent of its graph kernel claim and the
+host's authority to place or retain initializer storage.
+
+At typed selection, check all present value IDs and the family's
+`KernelSpec::PORT_LAYOUT` before invoking decoders. Use the conjunction
+only for requirements shared by every port and implementation. A family
+with different per-slot needs can leave the list empty and apply its own
+checks in `admits`. Keep device probes after layout and schema validation.
+Provisional node IDs may name a source node. Decode the proposed node
+itself and keep arena ownership checks for graph-owned attributes.
+
+Use `select_contiguous_node` for a single dense implementation when
+the owned schema already checks dtype and geometry. Keep competing
+variants and device-specific probes in the provider's KernelSpec.
+
+For detached leaf dispatch, bind exact private revisions to a
+`CallSignature` and the original factory. Keep visibility independent of
+slot checks. Use `lookup_node` for calls and `lookup` for catalog queries.
+Preserve version ranges for standard schemas. Keep the concrete operator
+contracts in the owning EP or shared operator crate.

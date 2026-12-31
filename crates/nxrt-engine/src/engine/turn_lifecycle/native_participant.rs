@@ -276,7 +276,7 @@ impl NativeTurnBaseline {
         }
         let purpose = crate::native_decode::NativeSnapshotPurpose::Retained;
         let bytes = native.snapshot_reservation_for(purpose)?;
-        let lease = nxrt_memory_governor::MemoryGovernor::reserve(
+        let lease = nxrt_memory_governor::MemoryAuthority::reserve(
             engine.governor.memory(),
             nxrt_memory_api::Tier::Host,
             bytes,
@@ -681,7 +681,7 @@ impl NativeDecoderTurnParticipant {
             {
                 None
             } else {
-                let lease = nxrt_memory_governor::MemoryGovernor::reserve(
+                let lease = nxrt_memory_governor::MemoryAuthority::reserve(
                     engine.governor.memory(),
                     nxrt_memory_api::Tier::Host,
                     bytes,

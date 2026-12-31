@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn opaque_placement_budgets_follow_storage_on_unified_hardware() {
     use nxrt_cost_model::MemoryTopology;
-    use nxrt_memory_governor::LedgerGovernor;
+    use nxrt_memory_governor::MemoryLedger;
 
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "opaque-budget",
@@ -14,7 +14,7 @@ fn opaque_placement_budgets_follow_storage_on_unified_hardware() {
         (DeviceType::Custom(42), MemoryTopology::DiscreteDevice),
     ] {
         let (device, ledger, _) = deferred_region_provider_on(path.clone(), "ordered", kind);
-        let governor = LedgerGovernor::new(ledger);
+        let governor = MemoryLedger::new(ledger);
         let opaque = EpCandidate::from_provider(EpId(1), device);
         assert_eq!(opaque.hardware_profile.memory_topology, topology);
         assert_eq!(
@@ -567,7 +567,7 @@ fn ordered_unexecutable_legacy_splits_allow_a_closed_device_host_cover() {
         );
         if graph_claim {
             let source = placement_source(&graph, &slots, &limits, executor_owns_node).unwrap();
-            let discovery = place_regions(source, &slots).unwrap();
+            let discovery = place_regions(source, &slots, None).unwrap();
             assert!(
                 matches!(discovery, ControlFlow::Break(placement_summary)
                     if placement_summary.contains("graph-backed claim")),

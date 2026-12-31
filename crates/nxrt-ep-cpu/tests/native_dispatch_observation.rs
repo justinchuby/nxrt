@@ -59,10 +59,10 @@ fn native_observations_match_executed_families_and_shapes_without_loss() {
         )
     };
     let matmul = provider
-        .get_kernel(&Node::new(NodeId(0), "MatMul", vec![], vec![]), &[], 13)
+        .get_kernel(&Node::new(NodeId(0), "MatMul", vec![], vec![]), &[], 29)
         .unwrap();
     let softmax = provider
-        .get_kernel(&Node::new(NodeId(1), "Softmax", vec![], vec![]), &[], 13)
+        .get_kernel(&Node::new(NodeId(1), "Softmax", vec![], vec![]), &[], 29)
         .unwrap();
     let mut matmul = PreparedKernel::new(&provider, matmul, &inputs, &[product_view()]);
     let mut softmax =

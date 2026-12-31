@@ -39,12 +39,20 @@ With `NUM_CODE_GROUPS = 4`, `MAX_FRAMES = 2`, `P = 2`, `T = 2`, prompt `[8]`
 so the pool codes `talker.output_codes` are `[[9,10,11,12],[43,44,45,46]]` —
 clearly distinct from the ZERO-SEED (no-prefill) path (`[[1,2,3,4],[10,11,12,13]]`),
 proving the prefill + trailing-text path is exercised.
+
+The v2 graph fixture exposes tensor calls. The caller implements any
+iteration, selection and media processing described above.
 """
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 from onnxscript import ir
@@ -594,76 +602,6 @@ def build_vocoder(path: Path) -> None:
     )
 
 
-def write_metadata(path: Path) -> None:
-    path.write_text(
-        f"""# Tiny PREFILL + TRAILING-TEXT pre-embedder-driven nested-autoregressive
-# (multi-decoder TTS) fixture. Built by scripts/build_tiny_tts_nested_prefill.py;
-# exercises the OPTIONAL `prefill_embedder` extension of the nested_autoregressive
-# contract (DESIGN.md §20.3). A `talker_prefill_embedder` (prompt_only) maps the
-# tokenized prompt `text_ids` -> `prefill_embeds` (the talker's frame-0
-# multi-position PREFILL sequence, fed DIRECTLY on frame 0) + `trailing_text_embeds`
-# (one vector per outer frame k>=1, fed as the pre-embedder's `text_embed`). The
-# per-frame `talker_step_embedder` pre-embedder and the inner code_predictor loop
-# are unchanged from tiny-tts-nested-preembed.
-pipeline:
-  models:
-    talker:
-      filename: talker.onnx.textproto
-      type: decoder
-      tokenizer: tokenizer.json
-    talker_prefill_embedder:
-      filename: talker_prefill_embedder.onnx.textproto
-      type: embedding
-    talker_step_embedder:
-      filename: talker_step_embedder.onnx.textproto
-      type: embedding
-    code_predictor:
-      filename: code_predictor.onnx.textproto
-      type: decoder
-    vocoder:
-      filename: vocoder.onnx.textproto
-      type: vocoder
-  dataflow:
-    # Per-step pre-embedder feed: the talker's inputs_embeds each frame (k>=1).
-    - from: talker_step_embedder.inputs_embeds
-      to: talker.inputs_embeds
-      dtype: fp32
-      device_transfer: false
-    # Per-frame hidden binding: inner step 0 seed.
-    - from: talker.last_hidden_state
-      to: code_predictor.inputs_embeds
-      dtype: fp32
-      device_transfer: false
-    # Assembled per-frame codes -> vocoder.
-    - from: talker.output_codes
-      to: vocoder.codes
-      dtype: int64
-      device_transfer: false
-  strategy:
-    kind: composite
-    stages:
-      - name: generate_codes
-        strategy:
-          kind: nested_autoregressive
-          outer: talker
-          inner: code_predictor
-          pre_embedder: talker_step_embedder
-          prefill_embedder: talker_prefill_embedder
-          num_code_groups: {NUM_CODE_GROUPS}
-          max_tokens: {MAX_FRAMES}
-      - name: vocode
-        strategy:
-          kind: single_pass
-          model: vocoder
-  phases:
-    talker_prefill_embedder:
-      run_on: prompt_only
-    talker_step_embedder:
-      run_on: on_demand
-"""
-    )
-
-
 def _expected_pool_codes(prompt_ids: list[int]) -> np.ndarray:
     """Simulate the engine's prefill + trailing-text loop to get the pool codes."""
     ts = int(sum(prompt_ids))
@@ -800,7 +738,7 @@ def main() -> None:
     build_code_predictor(args.output / "code_predictor.onnx.textproto")
     build_vocoder(args.output / "vocoder.onnx.textproto")
     write_tokenizer(args.output / "tokenizer.json", VOCAB)
-    write_metadata(args.output / "inference_metadata.yaml")
+    write_stages(args.output, "talker_prefill_embedder", "talker_step_embedder", "talker", "code_predictor", "vocoder")
     if not args.no_validate:
         validate_with_ort(args.output)
     total_size = sum(path.stat().st_size for path in args.output.iterdir())

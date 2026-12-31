@@ -311,7 +311,7 @@ fn sibling_qkv_merge_dispatch_reachability() {
 
     for node in fg.nodes().values() {
         match (node.domain(), node.op_type.as_str()) {
-            ("com.microsoft", "FusedMatMulBias") => fused_count += 1,
+            ("pkg.nxrt._private", "FusedMatMulBias") => fused_count += 1,
             ("", "Split") => split_count += 1,
             ("", "MatMul") => matmul_count += 1,
             ("", "Add") => add_count += 1,

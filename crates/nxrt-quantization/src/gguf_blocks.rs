@@ -187,25 +187,47 @@ fn decode_validated(format: Format, b: &[u8], values: &mut [f32]) {
         Format::Q6K => return decode_q6_k_block(b, values),
         _ => {}
     }
-    let affine = matches!(format, Format::Q4_1 | Format::Q5_1);
-    let five = matches!(format, Format::Q5_0 | Format::Q5_1);
-    let h = if affine { 4 } else { 2 };
+    match format {
+        Format::Q4_0 => decode_nibbles::<false, false>(b, values),
+        Format::Q4_1 => decode_nibbles::<false, true>(b, values),
+        Format::Q5_0 => decode_nibbles::<true, false>(b, values),
+        Format::Q5_1 => decode_nibbles::<true, true>(b, values),
+        _ => unreachable!("validated GGUF block codec"),
+    }
+}
+
+#[inline]
+fn decode_nibbles<const FIVE: bool, const AFFINE: bool>(b: &[u8], values: &mut [f32]) {
+    let h = if AFFINE { 4 } else { 2 };
     let d = f16_le_to_f32([b[0], b[1]]);
-    for (j, value) in values.iter_mut().enumerate() {
-        // Preserve the original CPU plane order, high-bit placement and
-        // multiplication/addition order rather than re-quantizing inputs.
-        let low = b[h + if five { 4 } else { 0 } + j % 16];
-        let q = i32::from((low >> (4 * (j / 16))) & 15)
-            + if five {
-                16 * i32::from((b[h + j / 8] >> (j % 8)) & 1)
-            } else {
-                0
-            };
-        *value = if affine {
-            d * q as f32 + f16_le_to_f32([b[2], b[3]])
+    let m = if AFFINE {
+        f16_le_to_f32([b[2], b[3]])
+    } else {
+        0.
+    };
+    let quants = &b[h + if FIVE { 4 } else { 0 }..];
+    // Each high-bit byte covers eight consecutive output lanes.
+    for (group, out) in values.chunks_exact_mut(8).enumerate() {
+        let high = if FIVE { b[h + group] } else { 0 };
+        let shift = 4 * (group / 2);
+        let low = &quants[8 * (group % 2)..][..8];
+        let zero = if AFFINE {
+            0
+        } else if FIVE {
+            16
         } else {
-            d * (q - if five { 16 } else { 8 }) as f32
+            8
         };
+        let codes = std::array::from_fn(|i| {
+            let q = ((low[i] >> shift) & 15) | (((high >> i) & 1) << 4);
+            q as i8 - zero
+        });
+        let op = if AFFINE {
+            crate::Reconstruction::Affine(d, m)
+        } else {
+            crate::Reconstruction::Scale(d)
+        };
+        op.write(codes, out.try_into().expect("eight GGUF lanes"));
     }
 }
 
@@ -217,16 +239,17 @@ fn decode_q2_k_block(block: &[u8], output: &mut [f32]) {
     let d = half::f16::from_le_bytes([block[80], block[81]]).to_f32();
     let dmin = half::f16::from_le_bytes([block[82], block[83]]).to_f32();
 
-    for half in 0..2 {
-        for lane in 0..32 {
-            let quant = quants[half * 32 + lane];
-            let scale_base = 8 * half + lane / 16;
-            for quarter in 0..4 {
-                let scale = scales[scale_base + 2 * quarter];
-                output[128 * half + 32 * quarter + lane] =
-                    d * f32::from(scale & 0x0f) * f32::from((quant >> (2 * quarter)) & 3)
-                        - dmin * f32::from(scale >> 4);
-            }
+    for (group, out) in output.chunks_exact_mut(16).enumerate() {
+        let scale = d * f32::from(scales[group] & 15);
+        let bias = dmin * f32::from(scales[group] >> 4);
+        let shift = 2 * ((group / 2) % 4);
+        let start = 32 * (group / 8) + 16 * (group % 2);
+        let q = &quants[start..][..16];
+        for (j, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            crate::Reconstruction::Minimum(scale, bias).write(
+                std::array::from_fn(|i| ((q[j * 8 + i] >> shift) & 3) as i8),
+                dst,
+            );
         }
     }
 }
@@ -252,16 +275,22 @@ fn decode_q3_k_block(block: &[u8], output: &mut [f32]) {
     let scales = &block[96..108];
     let d = half::f16::from_le_bytes([block[108], block[109]]).to_f32();
 
-    for half in 0..2 {
-        for quarter in 0..4 {
-            for lane in 0..32 {
-                let scale_index = 8 * half + 2 * quarter + lane / 16;
-                let low = ((quants[32 * half + lane] >> (2 * quarter)) & 3) as i8;
-                let high = high_mask[lane] & (1 << (4 * half + quarter)) != 0;
-                let quant = if high { low } else { low - 4 };
-                output[128 * half + 32 * quarter + lane] =
-                    d * f32::from(q3_k_scale(scales, scale_index)) * f32::from(quant);
-            }
+    for (group, out) in output.chunks_exact_mut(16).enumerate() {
+        let scale = d * f32::from(q3_k_scale(scales, group));
+        let shift = 2 * ((group / 2) % 4);
+        let lane = 16 * (group % 2);
+        let start = 32 * (group / 8) + lane;
+        let low = &quants[start..][..16];
+        let high = &high_mask[lane..][..16];
+        for (j, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            crate::Reconstruction::Scale(scale).write(
+                std::array::from_fn(|i| {
+                    let i = j * 8 + i;
+                    let correction = ((!high[i] >> (group / 2)) & 1) << 2;
+                    ((low[i] >> shift) & 3) as i8 - correction as i8
+                }),
+                dst,
+            );
         }
     }
 }
@@ -286,28 +315,18 @@ fn decode_q5_k_block(block: &[u8], output: &mut [f32]) {
     let high_bits = &block[16..48];
     let quants = &block[48..176];
 
-    for quarter in 0..4 {
-        let (scale0, min0) = q4_k_scale_min(scales, 2 * quarter);
-        let (scale1, min1) = q4_k_scale_min(scales, 2 * quarter + 1);
-        for lane in 0..32 {
-            let packed = quants[32 * quarter + lane];
-            let high = high_bits[lane];
-            let low_quant = (packed & 0x0f)
-                + if high & (1 << (2 * quarter)) != 0 {
-                    16
-                } else {
-                    0
-                };
-            let high_quant = (packed >> 4)
-                + if high & (1 << (2 * quarter + 1)) != 0 {
-                    16
-                } else {
-                    0
-                };
-            output[64 * quarter + lane] =
-                d * f32::from(scale0) * f32::from(low_quant) - dmin * f32::from(min0);
-            output[64 * quarter + 32 + lane] =
-                d * f32::from(scale1) * f32::from(high_quant) - dmin * f32::from(min1);
+    for (sub, group) in output.chunks_exact_mut(32).enumerate() {
+        let (scale, min) = q4_k_scale_min(scales, sub);
+        let op = crate::Reconstruction::Minimum(d * f32::from(scale), dmin * f32::from(min));
+        let qs = &quants[32 * (sub / 2)..][..32];
+        for (j, dst) in group.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            op.write(
+                std::array::from_fn(|i| {
+                    let i = j * 8 + i;
+                    (((qs[i] >> (4 * (sub % 2))) & 15) | (((high_bits[i] >> sub) & 1) << 4)) as i8
+                }),
+                dst,
+            );
         }
     }
 }
@@ -346,9 +365,16 @@ fn decode_q6_k_block_portable(block: &[u8], output: &mut [f32]) {
                 let values = &mut output[128 * half + 32 * quarter + 16 * group..][..16];
                 let low_shift = if quarter < 2 { 0 } else { 4 };
                 let high_shift = 2 * quarter;
-                for ((value, &low), &high) in values.iter_mut().zip(low).zip(high) {
-                    let quant = ((low >> low_shift) & 15) | (((high >> high_shift) & 3) << 4);
-                    *value = scale * f32::from(quant as i8 - 32);
+                for (j, dst) in values.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    crate::Reconstruction::Scale(scale).write(
+                        std::array::from_fn(|i| {
+                            let i = j * 8 + i;
+                            let q =
+                                ((low[i] >> low_shift) & 15) | (((high[i] >> high_shift) & 3) << 4);
+                            q as i8 - 32
+                        }),
+                        dst,
+                    );
                 }
             }
         }
@@ -385,9 +411,11 @@ fn decode_q4_k_block_portable(block: &[u8], output: &mut [f32]) {
         let minimum = dmin * f32::from(minimum);
         let quants = &block[16 + subblock / 2 * 32..][..32];
         let shift = 4 * (subblock % 2);
-        for (value, &packed) in values.iter_mut().zip(quants) {
-            let quant = (packed >> shift) & 15;
-            *value = scale * f32::from(quant) - minimum;
+        for (j, dst) in values.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            crate::Reconstruction::Minimum(scale, minimum).write(
+                std::array::from_fn(|i| ((quants[j * 8 + i] >> shift) & 15) as i8),
+                dst,
+            );
         }
     }
 }

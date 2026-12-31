@@ -107,7 +107,8 @@ fn ort_mod_keeps_one_unbounded_legacy_entry() {
         .map(|key| (key.since_version, native.explicit_end_version(key)))
         .collect();
     native_ranges.sort_unstable();
-    assert_eq!(native_ranges, [(10, 27), (28, u64::MAX)]);
+    let target = nxrt_ir::TARGET_ONNX_OPSET;
+    assert_eq!(native_ranges, [(target, target)]);
     assert_eq!(
         (entry.domain, entry.since_version, entry.end_version),
         ("", 10, i32::MAX)
@@ -539,20 +540,17 @@ mod tests {
     }
 
     #[test]
-    fn causal_conv_factory_advertises_only_legacy_schemas() {
+    fn causal_conv_factory_advertises_only_standard_legacy_schemas() {
         let mut entries = super::build_kernel_registry_entries(super::CpuBackend::detect());
         nxrt_ep_plugin::factory::apply_operator_exclusions(
             &mut entries,
             nxrt_ep_plugin::ep::SHIPPED_ORT_EXCLUSIONS,
         );
-        assert_eq!(
-            causal_conv_ranges(&entries),
-            [("", 27, 28), ("com.microsoft", 1, i32::MAX)]
-        );
+        assert_eq!(causal_conv_ranges(&entries), [("", 27, 28)]);
     }
 
     #[test]
-    fn hosted_causal_conv_factory_advertises_only_legacy_schemas() {
+    fn hosted_causal_conv_factory_advertises_only_standard_legacy_schemas() {
         use nxrt_api as ort;
         use nxrt_ep_plugin::factory::ExportedFactory;
         use std::ptr;
@@ -584,6 +582,6 @@ mod tests {
             &unsafe { &*factory.cast::<ExportedFactory>() }.kernel_registry_entries,
         );
         assert!(unsafe { super::ReleaseEpFactory(factory) }.is_null());
-        assert_eq!(ranges, [("", 27, 28), ("com.microsoft", 1, i32::MAX)]);
+        assert_eq!(ranges, [("", 27, 28)]);
     }
 }

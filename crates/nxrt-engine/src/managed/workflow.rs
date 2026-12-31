@@ -248,21 +248,37 @@ struct SlotTransfer<'a> {
 
 impl SlotTransfer<'_> {
     fn host_footprint(&self) -> Result<HostTransferFootprint> {
-        self.total_footprint(self.migrations.iter().map(|(id, migration)| {
-            let cost = migration
-                .host_footprint()
-                .with_context(|| format!("cannot price destination slot {id:?}"))?;
-            Ok((u64::try_from(migration.payload_bytes())?, cost))
-        }))
+        Self::total_footprint(
+            self.host_copy_bytes,
+            self.migrations.iter().map(|(id, migration)| {
+                let cost = migration
+                    .host_footprint()
+                    .with_context(|| format!("cannot price destination slot {id:?}"))?;
+                Ok((u64::try_from(migration.payload_bytes())?, cost))
+            }),
+        )
+    }
+
+    // Bind each component of the same forecast we check in aggregate.
+    // Earlier slots can change the receiver's costs during serial staging.
+    fn bind_host_footprint(&mut self) -> Result<HostTransferFootprint> {
+        Self::total_footprint(
+            self.host_copy_bytes,
+            self.migrations.iter_mut().map(|(id, migration)| {
+                let cost = migration
+                    .bind_host_footprint()
+                    .with_context(|| format!("cannot price destination slot {id:?}"))?;
+                Ok((u64::try_from(migration.payload_bytes())?, cost))
+            }),
+        )
     }
 
     // Replace logical slot bytes with receiving costs. The remainder is
     // tensor carries and retained outputs, copied once across scopes.
     fn total_footprint(
-        &self,
+        mut tensors: u64,
         costs: impl Iterator<Item = Result<(u64, HostTransferFootprint)>>,
     ) -> Result<HostTransferFootprint> {
-        let mut tensors = self.host_copy_bytes;
         let mut total = HostTransferFootprint::default();
         for cost in costs {
             let (bytes, host) = cost?;
@@ -401,9 +417,9 @@ impl SlotTransfer<'_> {
     }
 
     // plan_slots has already bounded logical copies by quote.copy_bytes.
-    fn check_quote(&self, offer: QuotedTransfer, slots: &StateSlots) -> Result<()> {
+    fn check_quote(&mut self, offer: QuotedTransfer, slots: &StateSlots) -> Result<()> {
         let quote = offer.quote;
-        let cost = self.host_footprint()?;
+        let cost = self.bind_host_footprint()?;
         ensure!(
             cost.retained_bytes <= quote.retained_bytes,
             "destination storage exceeds the quoted {} bytes, replan the workflow move",
@@ -494,6 +510,18 @@ impl<Source: Deref<Target = ManagedWorkflowState>> WorkflowHandoff<'_, Source> {
     /// supply a bound. Explicit installation does not require a forecast.
     pub fn host_footprint(&self) -> Result<HostTransferFootprint> {
         self.slot_plan.host_footprint()
+    }
+
+    /// Bound additional Host payload during installation. Include destination
+    /// storage and peak transfer scratch. This does not reserve memory.
+    pub fn with_host_peak_limit(mut self, bytes: u64) -> Result<Self> {
+        let cost = self.slot_plan.bind_host_footprint()?;
+        ensure!(
+            cost.peak_bytes() <= u128::from(bytes),
+            "workflow transfer needs {} peak Host bytes, limit {bytes}, share owners or choose a smaller destination",
+            cost.peak_bytes()
+        );
+        Ok(self)
     }
 
     /// Peak provisional Host KV tensor payload. Slots stage serially, so
@@ -656,10 +684,30 @@ impl ManagedWorkflowState {
     }
 }
 
+/// An inspected program may have no opaque participant. Keep its worker
+/// private without fabricating slots or exposing unsupported state APIs.
+pub(crate) struct ProgramState(ProgramStorage);
+enum ProgramStorage {
+    Slots(ManagedWorkflowState),
+    Tensors {
+        policy: Arc<BundlePolicy>,
+        runtime: WorkflowRuntime,
+    },
+}
+
 #[derive(Clone, Copy)]
-enum Driver {
+enum Delivery {
+    Direct,
+    CommittedJournal,
+}
+
+#[derive(Clone, Copy)]
+enum Driver<T = crate::NativeStateFilePolicy> {
     Explicit,
-    Engine(crate::NativeStateFilePolicy),
+    /// A validated driver supplies the entire logical interface, including
+    /// any tensor carries. It cannot install generation policy bindings.
+    Inspected,
+    Engine(T, Delivery),
 }
 
 // Resolve file permission before opening any component. Only the opt-in
@@ -679,6 +727,9 @@ fn tensor_request(inputs: pipeline::PipelineTensors) -> PipelineGenerateRequest 
     request.inputs = inputs;
     request
 }
+
+mod host;
+pub use host::HostWorkflow;
 
 impl ManagedWorkflow {
     /// Bind every invoked graph. Tensor-only sessions must be free of hidden
@@ -727,7 +778,7 @@ impl ManagedWorkflow {
                     "component {id} requires an unsupported binding, supply a graph or a registered token policy"
                 );
                 ensure!(
-                    matches!(driver, Driver::Engine(_)),
+                    matches!(driver, Driver::Engine(..)),
                     "component {id} delegates token selection, use Engine::from_workflow_package and generate"
                 );
             }
@@ -751,8 +802,10 @@ impl ManagedWorkflow {
             );
         }
         ensure!(
-            w.effects.is_empty() && w.publication_mode == WorkflowPublicationMode::CommitOnly,
-            "in-memory managed workflows require commit_only and no external effects"
+            w.effects.is_empty()
+                && (w.publication_mode == WorkflowPublicationMode::CommitOnly
+                    || matches!(driver, Driver::Engine(_, Delivery::CommittedJournal))),
+            "managed workflows require no external effects and commit_only unless a committed journal is requested"
         );
         for (id, input) in &w.inputs {
             ensure!(
@@ -785,14 +838,16 @@ impl ManagedWorkflow {
                 .get_or_insert_with(|| format!("state cell {id}"));
         }
         let portable = match driver {
-            Driver::Engine(crate::NativeStateFilePolicy::Disabled) => false,
-            Driver::Engine(crate::NativeStateFilePolicy::Required) => {
+            Driver::Engine(crate::NativeStateFilePolicy::Disabled, _) => false,
+            Driver::Engine(crate::NativeStateFilePolicy::Required, _) => {
                 policy
                     .require_portable()
                     .context("managed state files required by deployment")?;
                 true
             }
-            Driver::Engine(crate::NativeStateFilePolicy::WhenSupported) | Driver::Explicit => {
+            Driver::Engine(crate::NativeStateFilePolicy::WhenSupported, _)
+            | Driver::Explicit
+            | Driver::Inspected => {
                 policy.private_group.is_none() && policy.blocked_branch.is_none()
             }
         };
@@ -962,6 +1017,29 @@ impl ManagedWorkflow {
         self.graphs.park_fixed_feedback()
     }
 
+    /// Create a zero-length value for a required KV slot at the requested batch.
+    /// All other dimensions must follow from the consumers. Pass the result to
+    /// [Self::start] alongside any other required initial values.
+    pub fn empty_kv(&self, slot: &str, batch: NonZeroUsize) -> Result<StateValue> {
+        let input = self.required_input(slot)?;
+        let mut requirements = input.kv_requirements().with_context(|| {
+            format!("slot {slot:?} must be a KVCache to initialize with empty_kv")
+        })?;
+        if let Some(expected) = requirements.batch {
+            ensure!(
+                batch.get() == expected,
+                "slot {slot:?} requires batch {expected}, got {batch}. Supply the declared batch size"
+            );
+        }
+        requirements.batch = Some(batch.get());
+        let history = requirements.empty_history().with_context(|| format!(
+            "cannot initialize slot {slot:?} at batch {batch} from {requirements:?}. Supply a compatible K/V pair via initial_kv"
+        ))?;
+        input.empty_with(history).with_context(|| format!(
+            "cannot create empty KV for slot {slot:?} at batch {batch}. Check the configured KV owner"
+        ))
+    }
+
     /// Import a caller-provided history under the shared requirements of
     /// all graphs using this slot. No execution or publication occurs.
     pub fn initial_kv(&self, slot: &str, pair: [Tensor; 2]) -> Result<StateValue> {
@@ -986,6 +1064,79 @@ impl ManagedWorkflow {
             "slot {slot:?} starts automatically, omit the supplied value"
         );
         Ok(shared)
+    }
+
+    pub(crate) fn initial_feedback(&self) -> Result<pipeline::PipelineTensors> {
+        host::initial_feedback(&self.assets().directory.spec.workflow, &self.allocator)
+    }
+
+    pub(crate) fn start_program(&self) -> Result<ProgramState> {
+        Ok(ProgramState(if self.graphs.slots.is_empty() {
+            ProgramStorage::Tensors {
+                policy: self.graphs.policy.clone(),
+                runtime: self.plan.worker(),
+            }
+        } else {
+            ProgramStorage::Slots(self.start(&[])?)
+        }))
+    }
+
+    pub(crate) fn check_program(&self, state: &ProgramState) -> Result<()> {
+        let policy = match &state.0 {
+            ProgramStorage::Slots(state) => &state.policy,
+            ProgramStorage::Tensors { policy, .. } => policy,
+        };
+        ensure!(
+            Arc::ptr_eq(&self.graphs.policy, policy),
+            "foreign program state, start with this managed workflow"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn run_program(
+        &mut self,
+        state: &mut ProgramState,
+        inputs: pipeline::PipelineTensors,
+    ) -> Result<PipelineOutputs> {
+        self.check_program(state)?;
+        match &mut state.0 {
+            ProgramStorage::Slots(state) => self.run_tensors(state, inputs),
+            ProgramStorage::Tensors { runtime, .. } => {
+                let mut host = Host {
+                    frame: TurnFrame::TensorOnly,
+                    tensors: &mut self.tensors,
+                    allocator: &self.allocator,
+                    committed: Publication::Session(None),
+                };
+                runtime.execute_managed(tensor_request(inputs), &mut host)
+            }
+        }
+    }
+
+    pub(crate) fn assets(&self) -> &nxrt_model_io::PipelineAssets {
+        self.plan.assets()
+    }
+    /// Bind committed snapshots only to required read-only ports. Mutable
+    /// continuations still require the normal handoff or fork authorization.
+    pub(crate) fn start_program_with_readers(
+        &self,
+        source: &ProgramState,
+        group: &str,
+    ) -> Result<ProgramState> {
+        let ProgramState(ProgramStorage::Slots(source)) = source else {
+            anyhow::bail!("shared readers need opaque state, bind tensor inputs explicitly")
+        };
+        let groups = &self.assets().directory.spec.workflow.slot_groups;
+        let group = groups.get(group).context("missing shared reader group")?;
+        let mut values = Vec::new();
+        for (name, slot) in &group.binding.slots {
+            ensure!(
+                slot.bindings.values().all(|b| b.successor.is_none()),
+                "shared slot {name} must be read-only"
+            );
+            values.push((name.as_str(), source.slots.get(name)?.clone()));
+        }
+        Ok(ProgramState(ProgramStorage::Slots(self.start(&values)?)))
     }
 
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedWorkflowState> {
@@ -1174,7 +1325,7 @@ impl ManagedWorkflow {
         })
     }
 
-    fn check(&self, state: &ManagedWorkflowState) -> Result<()> {
+    pub(crate) fn check(&self, state: &ManagedWorkflowState) -> Result<()> {
         ensure!(
             Arc::ptr_eq(&self.graphs.policy, &state.policy),
             "foreign workflow state, start with this managed workflow"
@@ -1617,9 +1768,9 @@ impl ManagedBackend {
         pinned_bytes: u64,
         limits: crate::WorkflowStateFileLimits,
     ) -> Result<Arc<StateSlots>> {
-        let plan = self.plan_pinned_slots(frame, pinned_bytes)?;
+        let mut plan = self.plan_pinned_slots(frame, pinned_bytes)?;
         if limits.max_restore_slot_host_bytes.is_some() {
-            limits.check_slot_restore(plan.host_footprint()?)?;
+            limits.check_slot_restore(plan.bind_host_footprint()?)?;
         }
         plan.stage(&self.program, frame)
     }
@@ -1676,12 +1827,15 @@ impl ManagedBackend {
         let mut groups =
             Vec::with_capacity(runtime.resolved_state_plan().opaque_slots().groups().len());
         let mut priced = 0;
-        let cost = plan.total_footprint(plan.group_estimates(runtime, slots).map(|entry| {
-            let (name, group) = entry?;
-            priced += group.transfer.migrated_slots;
-            groups.push((name.to_owned(), group));
-            Ok((group.transfer.host_copy_bytes, group.host))
-        }))?;
+        let cost = SlotTransfer::total_footprint(
+            plan.host_copy_bytes,
+            plan.group_estimates(runtime, slots).map(|entry| {
+                let (name, group) = entry?;
+                priced += group.transfer.migrated_slots;
+                groups.push((name.to_owned(), group));
+                Ok((group.transfer.host_copy_bytes, group.host))
+            }),
+        )?;
         ensure!(
             priced == plan.migrations.len(),
             "source groups cover {priced} of {} migrations, check the package slot contracts",
@@ -1718,7 +1872,7 @@ impl ManagedBackend {
             HandoffLimit::Logical(bytes) => *bytes,
             HandoffLimit::Quoted(offer) => offer.quote.copy_bytes,
         };
-        let plan =
+        let mut plan =
             self.program
                 .plan_slots(runtime, session, slots, Transfer::Resume(max_host_bytes))?;
         if let HandoffLimit::Quoted(offer) = limit {

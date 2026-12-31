@@ -39,7 +39,7 @@ pub(super) fn permutation(g: &Graph, n: &Node) -> Option<Vec<usize>> {
     Some(perm)
 }
 
-pub(super) fn indexed_rotary(g: &Graph, n: &Node) -> bool {
+pub(super) fn packed_rotary(g: &Graph, n: &Node) -> bool {
     if n.op_type != "RotaryEmbedding"
         || !n.is_default_domain()
         || n.has_runtime_artifact()
@@ -49,24 +49,28 @@ pub(super) fn indexed_rotary(g: &Graph, n: &Node) -> bool {
     {
         return false;
     }
-    let ([Some(x), Some(c), Some(s), Some(p)], [Some(y)]) = (n.inputs(), n.outputs()) else {
+    let [Some(y)] = n.outputs() else {
         return false;
     };
-    let ports = [x, c, s, p].map(|&id| g.value(id));
-    let dtype = ports[0].dtype();
-    if !matches!(dtype, DataType::Float16 | DataType::BFloat16) || g.value(*y).dtype() != dtype {
+    let dtype = g.value(*y).dtype();
+    if !matches!(dtype, DataType::Float16 | DataType::BFloat16)
+        || !matches!(n.inputs().len(), 3 | 4)
+    {
         return false;
     }
-    let [Some(x), Some(c), Some(s), Some(p)] = ports.map(|v| v.tensor_shape()) else {
-        return false;
-    };
-    crate::rotary::admit_dynamic(
-        n,
-        g.effective_opset(n).unwrap_or(0),
-        &[x.clone(), c.clone(), s.clone(), p.clone()],
-        &ports.map(|v| v.dtype()),
-    )
-    .is_ok()
+    let mut shapes = Vec::with_capacity(n.inputs().len());
+    let mut types = Vec::with_capacity(n.inputs().len());
+    for id in n.input_values() {
+        let port = g.value(id);
+        let Some(shape) = port.tensor_shape() else {
+            return false;
+        };
+        shapes.push(shape.clone());
+        types.push(port.dtype());
+    }
+    types.first() == Some(&dtype)
+        && crate::rotary::admit_dynamic(n, g.effective_opset(n).unwrap_or(0), &shapes, &types)
+            .is_ok()
 }
 
 pub(super) fn rotary_view(g: &Graph, n: &Node) -> Option<(ValueId, ValueId)> {
@@ -79,7 +83,7 @@ pub(super) fn rotary_view(g: &Graph, n: &Node) -> Option<(ValueId, ValueId)> {
     let [(consumer, 0)] = g.uses(*y)[..] else {
         return None;
     };
-    if g.outputs().contains(y) || !indexed_rotary(g, g.node(consumer)) {
+    if g.outputs().contains(y) || !packed_rotary(g, g.node(consumer)) {
         return None;
     }
     permutation(g, n)?;
@@ -435,6 +439,110 @@ mod tests {
                 .insert("axis".into(), nxrt_ir::Attribute::Int(-2));
             g.insert_node(node);
             crate::drift::tests::assert_single_shader(&g)?;
+        }
+        Ok(())
+    }
+
+    fn direct_rotary(dtype: DataType) -> Graph {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(dtype, static_shape([2, 3, 8]));
+        let c = g.create_value(dtype, static_shape([2, 3, 2]));
+        let s = g.create_value(dtype, static_shape([2, 3, 2]));
+        let y = g.create_value(dtype, static_shape([2, 3, 8]));
+        g.set_inputs(vec![x, c, s]);
+        g.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "RotaryEmbedding",
+            vec![Some(x), Some(c), Some(s)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_heads".into(), Attribute::Int(2));
+        g.insert_node(node);
+        g
+    }
+
+    #[test]
+    fn preselected_half_rotary_checks_cache_geometry() -> anyhow::Result<()> {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut g = direct_rotary(dtype);
+            assert!(admits_source(&g));
+            #[cfg(target_os = "macos")]
+            crate::drift::tests::assert_single_shader(&g)?;
+            let c = g.inputs()[1];
+            let s = g.inputs()[2];
+            g.value_mut(c).set_dtype(DataType::Float32);
+            assert!(!admits_source(&g));
+            g.value_mut(c).set_dtype(dtype);
+            for id in [c, s] {
+                g.value_mut(id).set_shape(static_shape([1, 6, 2]));
+            }
+            assert!(!admits_source(&g));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Metal backend"]
+    fn metal_preselected_half_rotary_uses_each_batch_and_token() -> anyhow::Result<()> {
+        let path = std::env::var_os(crate::BACKEND_PATH)
+            .ok_or_else(|| anyhow::anyhow!("select a Metal backend"))?;
+        let backend = crate::Backend::load(std::path::Path::new(&path))?;
+        let cpu = DeviceId::cpu();
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let encode = |v| {
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(v).to_bits()
+                } else {
+                    half::bf16::from_f32(v).to_bits()
+                }
+            };
+            let kernel = prepare(backend.primitive_api.clone(), &direct_rotary(dtype))?;
+            let x: [u16; 48] = std::array::from_fn(|i| encode((i % 8 + 1) as f32));
+            let c = [encode(0.); 12];
+            let s: [u16; 12] = std::array::from_fn(|i| encode((i + 1) as f32));
+            let mut y = [0u16; 48];
+            let cache = |v: &[u16]| {
+                TensorView::new(
+                    DevicePtr(v.as_ptr().cast()),
+                    dtype,
+                    &[2, 3, 2],
+                    &[6, 2, 1],
+                    cpu,
+                )
+            };
+            kernel.execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(x.as_ptr().cast()),
+                        dtype,
+                        &[2, 3, 8],
+                        &[24, 8, 1],
+                        cpu,
+                    ),
+                    cache(&c),
+                    cache(&s),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(y.as_mut_ptr().cast()),
+                    dtype,
+                    &[2, 3, 8],
+                    &[24, 8, 1],
+                    cpu,
+                )],
+            )?;
+            for (i, value) in y.into_iter().enumerate() {
+                let partner = ((i % 8) ^ 2) + 1;
+                let factor = i / 8 * 2 + i % 2 + 1;
+                let expected = (partner * factor) as f32;
+                assert_eq!(
+                    value,
+                    encode(if i % 4 < 2 { -expected } else { expected }),
+                    "{dtype:?} {i}"
+                );
+            }
         }
         Ok(())
     }

@@ -19,7 +19,7 @@ use nxrt_cuda_memory::virtual_memory::{
     trim_physical_handle_pools,
 };
 use nxrt_memory_api::{MemoryRole, Tier};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 use nxrt_virtual_memory::{ReservationBacking, VirtualBuffer};
 
 const HOLDER: HolderId = HolderId::new(11);
@@ -185,7 +185,7 @@ fn one_address_spans_two_separate_physical_allocations() {
 fn a_device_buffer_grows_without_moving() {
     let backing = require_cuda_backing();
     let granule = backing.granularity();
-    let governor = LedgerGovernor::new(LeaseLedger::new(64 << 20, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(64 << 20, 0, 0));
 
     let mut buffer = VirtualBuffer::with_backing(
         backing,
@@ -236,7 +236,7 @@ fn a_device_buffer_grows_without_moving() {
 fn a_multi_granule_growth_can_shrink_one_granule() {
     let backing = require_cuda_backing();
     let granule = backing.granularity();
-    let governor = LedgerGovernor::new(LeaseLedger::new(64 << 20, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(64 << 20, 0, 0));
     let mut buffer = VirtualBuffer::with_backing(
         backing,
         granule * 2,
@@ -269,7 +269,7 @@ fn a_multi_granule_growth_can_shrink_one_granule() {
 #[test]
 fn pooled_handles_move_between_separate_reservations() {
     let context = CudaContext::new(0).expect("CUDA driver");
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let probe = CudaVirtualBacking::new(Arc::clone(&context), 0);
     let granule = probe.granularity();
     let count = 3usize;
@@ -383,7 +383,7 @@ fn pooled_handles_move_between_separate_reservations() {
 #[test]
 fn lowering_an_authority_can_trim_unmapped_pool_handles() {
     let context = CudaContext::new(0).expect("CUDA driver");
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let granule = CudaVirtualBacking::new(Arc::clone(&context), 0).granularity();
     let pool = PhysicalHandlePool::get_or_create(
         context,
@@ -446,7 +446,7 @@ fn deferred_pool_disposal_restores_the_capture_threads_cuda_context() {
     let pool_context = CudaContext::new(0).expect("CUDA driver");
     let pool_identity = current();
     assert!(!pool_identity.is_null());
-    let governor = LedgerGovernor::new(LeaseLedger::new(64 << 20, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(64 << 20, 0, 0));
     let granule = CudaVirtualBacking::new(Arc::clone(&pool_context), 0).granularity();
     let pool = PhysicalHandlePool::get_or_create(
         pool_context,
@@ -511,7 +511,7 @@ fn failed_teardown_synchronization_never_reuses_or_releases_a_live_handle() {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     let context = CudaContext::new(0).expect("CUDA driver");
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let granule = CudaVirtualBacking::new(Arc::clone(&context), 0).granularity();
     let pool = PhysicalHandlePool::get_or_create(
         context,
@@ -613,7 +613,7 @@ fn successful_teardown_synchronization_allows_later_reuse() {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     let context = CudaContext::new(0).expect("CUDA driver");
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let granule = CudaVirtualBacking::new(Arc::clone(&context), 0).granularity();
     let pool = PhysicalHandlePool::get_or_create(
         context,
@@ -660,7 +660,7 @@ fn authority_write_gate_freezes_pool_checkout_and_return() {
     };
 
     let context = CudaContext::new(0).expect("CUDA driver");
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let granule = CudaVirtualBacking::new(Arc::clone(&context), 0).granularity();
     let pool = PhysicalHandlePool::get_or_create(
         context,
@@ -776,7 +776,7 @@ fn authority_write_gate_freezes_pool_checkout_and_return() {
 #[test]
 fn physical_pool_releases_handles_above_its_bound() {
     let context = CudaContext::new(0).expect("CUDA driver");
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let probe = CudaVirtualBacking::new(Arc::clone(&context), 0);
     let granule = probe.granularity();
     let pool = PhysicalHandlePool::get_or_create(
@@ -819,8 +819,8 @@ fn physical_pool_releases_handles_above_its_bound() {
 #[test]
 fn different_authorities_use_different_pools() {
     let context = CudaContext::new(0).expect("CUDA driver");
-    let first_governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
-    let second_governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let first_governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
+    let second_governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let granule = CudaVirtualBacking::new(Arc::clone(&context), 0).granularity();
     let first = PhysicalHandlePool::get_or_create(
         Arc::clone(&context),
@@ -868,7 +868,7 @@ fn different_authorities_use_different_pools() {
 #[test]
 fn pooled_virtual_buffer_is_not_double_charged() {
     let context = CudaContext::new(0).expect("CUDA driver");
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let granule = CudaVirtualBacking::new(Arc::clone(&context), 0).granularity();
     let pool = PhysicalHandlePool::get_or_create(
         context,

@@ -31,7 +31,7 @@ private struct Version {
 }
 
 struct StateLab: View {
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let accepting: Bool
   @Environment(\.scenePhase) private var phase
   @State private var graph = Graph.sum
@@ -70,7 +70,7 @@ struct StateLab: View {
 
 private struct StateRun: View {
   let graph: Graph
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   @State private var session: InvocationSession?
   @State private var current: Version?
   @State private var saved: Version?

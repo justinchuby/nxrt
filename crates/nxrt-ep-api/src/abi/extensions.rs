@@ -67,6 +67,37 @@ pub const CAP_ORDERED_DEVICE_COMPUTE_V1: u64 = 1 << 16;
 pub const CAP_BOUND_DEVICE_GRAPH_V1: u64 = 1 << 17;
 /// Certify a nonblocking ORT notification edge between two ordered calls.
 pub const CAP_DEVICE_QUEUE_EDGE_V1: u64 = 1 << 18;
+/// Optional test instrumentation. Never required for placement or inference.
+pub const CAP_FUSION_DIAGNOSTICS_V1: u64 = 1 << 19;
+/// Query zero for the catalog or a live session's nonzero diagnostic ID for
+/// its report. Returns the required UTF-8 JSON length, or usize::MAX on error.
+/// A null or short buffer is a size probe. See nxrt_ep_extensions.h.
+pub type FusionDiagnosticsV1 = unsafe extern "C" fn(u64, *mut u8, usize) -> usize;
+pub const FUSION_OPTIONS_V1: &str = "nxrt.fusion.v1";
+
+/// Implement the V1 size probe and copy contract without exposing Rust
+/// object lifetimes across plugin boundaries. Fail closed on encoder panic.
+///
+/// # Safety
+/// A non-null output must be writable for capacity bytes and disjoint
+/// from the owned response.
+pub unsafe fn respond_fusion_diagnostics(
+    out: *mut u8,
+    capacity: usize,
+    payload: impl FnOnce() -> Option<Vec<u8>> + std::panic::UnwindSafe,
+) -> usize {
+    std::panic::catch_unwind(|| {
+        let bytes = payload()?;
+        if !out.is_null() && capacity >= bytes.len() {
+            // SAFETY: capacity covers the response and the caller owns out.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+        }
+        Some(bytes.len())
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(usize::MAX)
+}
 
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
@@ -98,7 +129,8 @@ pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
     | CAP_PROBE_DEVICE_MEMORY_V1
     | CAP_ORDERED_DEVICE_COMPUTE_V1
     | CAP_BOUND_DEVICE_GRAPH_V1
-    | CAP_DEVICE_QUEUE_EDGE_V1;
+    | CAP_DEVICE_QUEUE_EDGE_V1
+    | CAP_FUSION_DIAGNOSTICS_V1;
 
 /// Return the largest complete V1 prefix byte size (`<= struct_size`) that ends
 /// cleanly on a whole callback-slot boundary (never splitting a function pointer).
@@ -123,6 +155,7 @@ pub const fn negotiated_v1_size(struct_size: u32) -> u32 {
         std::mem::offset_of!(NxrtEpExtensionsV1, ordered_device_compute) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, query_bound_device_graph_api) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, device_queue_edge) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, fusion_diagnostics) as u32 + ptr_size,
     ];
     let mut best = EP_EXTENSIONS_V1_BASE_SIZE;
     let mut i = 0;
@@ -199,6 +232,10 @@ pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
     if struct_size >= std::mem::offset_of!(NxrtEpExtensionsV1, device_queue_edge) as u32 + ptr_size
     {
         mask |= CAP_DEVICE_QUEUE_EDGE_V1;
+    }
+    if struct_size >= std::mem::offset_of!(NxrtEpExtensionsV1, fusion_diagnostics) as u32 + ptr_size
+    {
+        mask |= CAP_FUSION_DIAGNOSTICS_V1;
     }
     mask
 }
@@ -679,6 +716,8 @@ pub struct NxrtEpExtensionsV1 {
     pub query_bound_device_graph_api: Option<QueryBoundDeviceGraphApiV1>,
     pub reserved_device_queue_edge: MaybeUninit<u32>,
     pub device_queue_edge: Option<DeviceQueueEdgeV1>,
+    pub reserved_fusion: MaybeUninit<u32>,
+    pub fusion_diagnostics: Option<FusionDiagnosticsV1>,
 }
 
 const _: () = {
@@ -744,6 +783,8 @@ impl Default for NxrtEpExtensionsV1 {
             query_bound_device_graph_api: None,
             reserved_device_queue_edge: MaybeUninit::new(0),
             device_queue_edge: None,
+            reserved_fusion: MaybeUninit::new(0),
+            fusion_diagnostics: None,
         }
     }
 }
@@ -771,6 +812,7 @@ pub struct ResolvedPluginExtensions {
     pub ordered_device_compute: Option<OrderedDeviceComputeV1>,
     pub query_bound_device_graph_api: Option<QueryBoundDeviceGraphApiV1>,
     pub device_queue_edge: Option<DeviceQueueEdgeV1>,
+    pub fusion_diagnostics: Option<FusionDiagnosticsV1>,
 }
 
 /// Write a NUL-terminated UTF-8 diagnostic into a caller-supplied C buffer.
@@ -1061,6 +1103,13 @@ pub fn validate_extensions_table(
             "device_queue_edge",
             table.device_queue_edge,
         )?,
+        fusion_diagnostics: require_slot(
+            path,
+            caps,
+            CAP_FUSION_DIAGNOSTICS_V1,
+            "fusion_diagnostics",
+            table.fusion_diagnostics,
+        )?,
     })
 }
 
@@ -1326,6 +1375,39 @@ mod tests {
         0
     }
 
+    unsafe extern "C" fn dummy_fusion(_: u64, _: *mut u8, _: usize) -> usize {
+        0
+    }
+    #[test]
+    fn fusion_diagnostics_require_a_complete_negotiated_slot() {
+        let mut t = NxrtEpExtensionsV1 {
+            capabilities: CAP_FUSION_DIAGNOSTICS_V1,
+            ..Default::default()
+        };
+        let path = Path::new("diagnostic.so");
+        assert!(validate_extensions_table(path, &t).is_err());
+        t.fusion_diagnostics = Some(dummy_fusion);
+        assert!(
+            validate_extensions_table(path, &t)
+                .unwrap()
+                .fusion_diagnostics
+                .is_some()
+        );
+        let previous = (std::mem::offset_of!(NxrtEpExtensionsV1, device_queue_edge)
+            + std::mem::size_of::<Option<DeviceQueueEdgeV1>>())
+        .next_multiple_of(std::mem::align_of::<NxrtEpExtensionsV1>());
+        assert!(previous <= std::mem::offset_of!(NxrtEpExtensionsV1, fusion_diagnostics));
+        t.struct_size = previous as u32;
+        assert!(validate_extensions_table(path, &t).is_err());
+        t.capabilities = 0;
+        assert!(
+            validate_extensions_table(path, &t)
+                .unwrap()
+                .fusion_diagnostics
+                .is_none()
+        );
+    }
+
     #[test]
     fn empty_table_is_valid_for_pure_ort_plugin() {
         let table = NxrtEpExtensionsV1::default();
@@ -1369,6 +1451,7 @@ mod tests {
             ordered_device_compute: Some(ordered_compute),
             query_bound_device_graph_api: Some(dummy_bound_graph),
             device_queue_edge: Some(dummy_queue_edge),
+            fusion_diagnostics: Some(dummy_fusion),
             ..NxrtEpExtensionsV1::default()
         };
         let resolved = validate_extensions_table(Path::new("full.so"), &table).unwrap();
@@ -1657,7 +1740,9 @@ mod tests {
                 .device_queue_edge
                 .is_none()
         );
-        table.struct_size -= 1;
+        table.struct_size = (std::mem::offset_of!(NxrtEpExtensionsV1, device_queue_edge)
+            + std::mem::size_of::<Option<DeviceQueueEdgeV1>>()
+            - 1) as u32;
         assert!(validate_extensions_table(path, &table).is_err());
     }
 

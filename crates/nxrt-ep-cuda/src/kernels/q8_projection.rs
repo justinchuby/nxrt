@@ -375,7 +375,7 @@ pub(super) fn status_error(format: Q8Format, rows: usize, k: usize, status: u32)
         causes.push("the activation contains non-finite values");
     }
     if status & 2 != 0 {
-        causes.push("an activation block scale cannot be stored as a finite nonzero f16");
+        causes.push("an activation block scale cannot be stored as a finite f16");
     }
     if status & 4 != 0 {
         causes.push("a weight block has a non-finite scale");

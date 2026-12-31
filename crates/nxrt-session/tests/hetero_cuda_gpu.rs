@@ -14,7 +14,7 @@ use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ep_cuda::CudaExecutionProvider;
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, Shape, TensorLayout, static_shape};
 use nxrt_loader::{OnnxLoadLimits, WeightStore};
-use nxrt_session::hetero::{ProviderPlacement, execute, plan};
+use nxrt_session::hetero::{ProviderPlacement, plan};
 use nxrt_session::{InferenceSession, Tensor};
 
 #[test]
@@ -282,16 +282,14 @@ fn cuda_cpu_cuda_chain_executes_on_both_real_providers() {
     assert_eq!(plan.transfers.len(), 2);
 
     let input = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
-    let output = execute(
-        &plan,
-        &graph,
-        &Arc::new(WeightStore::new()),
-        &providers,
-        &[("x", &input)],
-        &limits,
-    )
-    .expect("heterogeneous CUDA execution");
+    let mut session = plan
+        .into_session(&graph, &Arc::new(WeightStore::new()), &providers, &limits)
+        .expect("compile heterogeneous CUDA session");
+    let output = session.run(&[("x", &input)]).expect("first CUDA run");
     assert_eq!(output[0].to_vec_f32(), vec![-0.0, -2.0, -0.0, -4.0]);
+    let changed = Tensor::from_f32(&[4], &[3.0, -1.0, 4.0, -2.0]).unwrap();
+    let next = session.run(&[("x", &changed)]).expect("reuse CUDA session");
+    assert_eq!(next[0].to_vec_f32(), vec![-3.0, -0.0, -4.0, -0.0]);
 }
 
 #[cfg_attr(

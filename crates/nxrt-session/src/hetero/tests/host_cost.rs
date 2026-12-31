@@ -309,25 +309,25 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
     }
     let mut changed_plan = selected.clone();
     changed_plan.legalized_graph = Some(Arc::new(revision));
-    let error = execute(&changed_plan, &graph, &weights, &providers, &[], &limits)
+    let error = changed_plan
+        .into_session(&graph, &weights, &providers, &limits)
+        .and_then(|mut session| session.run(&[]))
         .expect_err("a modified plan must not compile a discovered offer on another graph");
     assert!(error.to_string().contains("discovery source"));
     let replaced_weights = Arc::new(WeightStore::new());
-    let error = execute(
-        &selected,
-        &graph,
-        &replaced_weights,
-        &providers,
-        &[],
-        &limits,
-    )
-    .expect_err("an unrelated store must not be used to compile a discovered offer");
+    let error = selected
+        .clone()
+        .into_session(&graph, &replaced_weights, &providers, &limits)
+        .and_then(|mut session| session.run(&[]))
+        .expect_err("an unrelated store must not be used to compile a discovered offer");
     assert!(
         error
             .to_string()
             .contains("initializer store from discovery")
     );
-    let error = execute(&selected, &graph, &weights, &providers, &[], &limits)
+    let error = selected
+        .into_session(&graph, &weights, &providers, &limits)
+        .and_then(|mut session| session.run(&[]))
         .expect_err("the fixture must stop at the first winning region's compile");
     assert!(error.to_string().contains("recorded model source path"));
     assert_eq!(
@@ -1822,7 +1822,7 @@ fn host_cover_search_skips_mixed_offers_from_an_exclusive_provider() {
 #[test]
 fn forwarding_only_host_cover_has_no_scoped_allocation_owner() {
     use nxrt_ep_api::resources::{ExecutionResources, ResourceDomain};
-    use nxrt_memory_governor::ProcessMemoryManager;
+    use nxrt_memory_governor::AllocationRegistry;
 
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -1856,7 +1856,7 @@ fn forwarding_only_host_cover_has_no_scoped_allocation_owner() {
         select().into_session().unwrap().run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [3.],
     );
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let resources =
         Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), vec![]).unwrap());
     let Err(error) = select().into_session_with_resources(resources) else {

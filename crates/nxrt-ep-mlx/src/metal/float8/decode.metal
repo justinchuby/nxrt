@@ -1,5 +1,5 @@
 
-inline float mlx_fp8(uint b) {{
+inline float {name}(uint b) {{
     uint e = (b >> {mantissa_bits}) & {exponent_mask}u;
     uint m = b & {mantissa_mask}u;
     float v = e == 0u ? float(m) * as_type<float>({subnormal}u)

@@ -212,7 +212,7 @@ fn extreme_blocks_match_independent_integer_oracle_on_every_dispatch() {
     for x in &activations {
         let activation = quantized(x);
         let check = |format: KFormat, weight: &[u8], expected: f32| {
-            let scalar = format.scalar_row_dot()(weight, &activation);
+            let scalar = format.baseline_row_dot()(weight, &activation);
             assert!(scalar.is_finite());
             assert_eq!(
                 scalar.to_bits(),
@@ -360,7 +360,7 @@ fn integer_dots_match_decoded_reference_and_avx2_is_bit_identical() {
             let mut rng = Lcg(seed + 100);
             let x: Vec<f32> = (0..blocks * QK_K).map(|_| 3. * rng.unit()).collect();
             let activations = quantized(&x);
-            let scalar = format.scalar_row_dot()(&weights, &activations);
+            let scalar = format.baseline_row_dot()(&weights, &activations);
             assert_eq!(
                 scalar.to_bits(),
                 format.row_dot()(&weights, &activations).to_bits(),
@@ -413,12 +413,12 @@ fn tiled_dots_are_bit_identical_to_single_row_dots() {
             let activations = quantized(&x);
             let rows: [&[u8]; TILE] =
                 std::array::from_fn(|lane| &weights[lane * stride..(lane + 1) * stride]);
-            for tile in [format.tile_dot(), format.scalar_tile_dot()] {
+            for tile in [format.tile_dot(), format.baseline_tile_dot()] {
                 let dots = tile(rows, &activations);
                 for lane in 0..TILE {
                     assert_eq!(
                         dots[lane].to_bits(),
-                        format.scalar_row_dot()(rows[lane], &activations).to_bits(),
+                        format.baseline_row_dot()(rows[lane], &activations).to_bits(),
                         "{format:?} blocks={blocks} lane={lane}"
                     );
                 }
@@ -472,7 +472,7 @@ fn q2_k_dots_preserve_signed_wire_codes_and_per_row_truncation() {
                 ("short activation", rows, short_activation),
                 ("unequal weights", unequal_rows, activation),
             ] {
-                let expected = rows.map(|row| q2_k_row_scalar(row, activation).to_bits());
+                let expected = rows.map(|row| q2_k_row_baseline(row, activation).to_bits());
                 assert_eq!(
                     format.tile_dot()(rows, activation).map(f32::to_bits),
                     expected,
@@ -530,7 +530,7 @@ fn projection_handles_rows_bias_partial_k_and_rejects_non_finite_body(n: usize) 
             padded.resize(blocks * QK_K, 0.);
             let activations = quantized(&padded);
             for feature in 0..n {
-                let expected = format.scalar_row_dot()(
+                let expected = format.baseline_row_dot()(
                     &packed[feature * stride..(feature + 1) * stride],
                     &activations,
                 ) + bias[feature];
@@ -598,26 +598,27 @@ fn rows8_repack_dots_are_bit_identical_to_original_rows() {
         let group_stride = blocks * Q4_K_ROWS8_BYTES;
         for group in 0..n / ROWS8 {
             let packed_group = &repacked[group * group_stride..][..group_stride];
-            for gemm in [rows8_gemm_dot(), q4_k_rows8_gemm_scalar as Rows8GemmDot] {
+            for gemm in [rows8_gemm_dot(), q4_k_rows8_gemm_baseline as Rows8GemmDot] {
                 for (activation, dots) in tile.iter().zip(gemm(packed_group, tile)) {
                     for (lane, dot) in dots.iter().enumerate() {
                         let row = group * ROWS8 + lane;
                         assert_eq!(
                             dot.to_bits(),
-                            q4_k_row_scalar(&weights[row * stride..][..stride], activation)
+                            q4_k_row_baseline(&weights[row * stride..][..stride], activation)
                                 .to_bits(),
                             "gemm blocks={blocks} row={row}"
                         );
                     }
                 }
             }
-            for dot in [rows8_dot(), q4_k_rows8_scalar as Rows8Dot] {
+            for dot in [rows8_dot(), q4_k_rows8_baseline as Rows8Dot] {
                 let dots = dot(packed_group, &activations);
                 for (lane, dot) in dots.iter().enumerate() {
                     let row = group * ROWS8 + lane;
                     assert_eq!(
                         dot.to_bits(),
-                        q4_k_row_scalar(&weights[row * stride..][..stride], &activations).to_bits(),
+                        q4_k_row_baseline(&weights[row * stride..][..stride], &activations)
+                            .to_bits(),
                         "blocks={blocks} row={row}"
                     );
                 }
@@ -631,7 +632,8 @@ fn rows8_repack_dots_are_bit_identical_to_original_rows() {
                     let row = group * ROWS8 + lane;
                     assert_eq!(
                         dot.to_bits(),
-                        q4_k_row_scalar(&weights[row * stride..][..stride], &activations).to_bits(),
+                        q4_k_row_baseline(&weights[row * stride..][..stride], &activations)
+                            .to_bits(),
                         "avx2 rows8 blocks={blocks} row={row}"
                     );
                 }
@@ -643,7 +645,7 @@ fn rows8_repack_dots_are_bit_identical_to_original_rows() {
                         let row = group * ROWS8 + lane;
                         assert_eq!(
                             dot.to_bits(),
-                            q4_k_row_scalar(&weights[row * stride..][..stride], activation)
+                            q4_k_row_baseline(&weights[row * stride..][..stride], activation)
                                 .to_bits(),
                             "avx2 rows8 gemm blocks={blocks} row={row}"
                         );
@@ -658,7 +660,8 @@ fn rows8_repack_dots_are_bit_identical_to_original_rows() {
                 for (lane, dot) in dots.iter().enumerate() {
                     assert_eq!(
                         dot.to_bits(),
-                        q4_k_row_scalar(&weights[lane * stride..][..stride], activation).to_bits(),
+                        q4_k_row_baseline(&weights[lane * stride..][..stride], activation)
+                            .to_bits(),
                         "rows16 gemm4 blocks={blocks} row={lane}"
                     );
                 }
@@ -672,7 +675,8 @@ fn rows8_repack_dots_are_bit_identical_to_original_rows() {
                 for (lane, dot) in dots.iter().enumerate() {
                     assert_eq!(
                         dot.to_bits(),
-                        q4_k_row_scalar(&weights[lane * stride..][..stride], activation).to_bits(),
+                        q4_k_row_baseline(&weights[lane * stride..][..stride], activation)
+                            .to_bits(),
                         "rows16 gemm8 blocks={blocks} row={lane}"
                     );
                 }
@@ -814,7 +818,7 @@ fn q6_k_tile_gemm_m_is_bit_identical_to_scalar() {
                 for (lane, dot) in dots.into_iter().enumerate() {
                     assert_eq!(
                         dot.to_bits(),
-                        q6_k_row_scalar(tile_w[lane], a4[r]).to_bits(),
+                        q6_k_row_baseline(tile_w[lane], a4[r]).to_bits(),
                         "q6_k gemm4 blocks={blocks} r={r} lane={lane}"
                     );
                 }
@@ -826,7 +830,7 @@ fn q6_k_tile_gemm_m_is_bit_identical_to_scalar() {
                 for (lane, dot) in dots.into_iter().enumerate() {
                     assert_eq!(
                         dot.to_bits(),
-                        q6_k_row_scalar(tile_w[lane], a8[r]).to_bits(),
+                        q6_k_row_baseline(tile_w[lane], a8[r]).to_bits(),
                         "q6_k gemm8 blocks={blocks} r={r} lane={lane}"
                     );
                 }
@@ -838,7 +842,7 @@ fn q6_k_tile_gemm_m_is_bit_identical_to_scalar() {
                 for (lane, dot) in dots.into_iter().enumerate() {
                     assert_eq!(
                         dot.to_bits(),
-                        q6_k_row_scalar(tile_w[lane], a16[r]).to_bits(),
+                        q6_k_row_baseline(tile_w[lane], a16[r]).to_bits(),
                         "q6_k gemm16 blocks={blocks} r={r} lane={lane}"
                     );
                 }
@@ -876,13 +880,13 @@ fn avx_vnni_q4_k_rows8_rows16_and_gemm4_match_scalar_bit_for_bit() {
         .collect();
     let a_refs: [&[u8]; GEMM_ROWS] = std::array::from_fn(|r| act_rows[r].as_slice());
 
-    let want_g1 = q4_k_rows8_scalar(g1, a_refs[0]);
+    let want_g1 = q4_k_rows8_baseline(g1, a_refs[0]);
     let check = |m1: [f32; ROWS8],
                  r16: ([f32; ROWS8], [f32; ROWS8]),
                  m4: [[f32; ROWS8]; GEMM_ROWS],
                  label: &str| {
         for r in 0..GEMM_ROWS {
-            let want_g0 = q4_k_rows8_scalar(g0, a_refs[r]);
+            let want_g0 = q4_k_rows8_baseline(g0, a_refs[r]);
             for lane in 0..ROWS8 {
                 assert_eq!(
                     m4[r][lane].to_bits(),
@@ -912,5 +916,34 @@ fn avx_vnni_q4_k_rows8_rows16_and_gemm4_match_scalar_bit_for_bit() {
             unsafe { avx_vnni::evex_test::q4_k_rows8_gemm(g0, a_refs) },
             "evex256",
         );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn ssse3_affine_dots_keep_extreme_codes_and_partial_blocks_exact() {
+    if !std::arch::is_x86_feature_detected!("ssse3") {
+        return;
+    }
+    for format in [KFormat::Q2K, KFormat::Q5K] {
+        let (row, tile) = ssse3::for_format(format).unwrap();
+        let mut a = quantized(&[1.; 3 * QK_K]);
+        for (i, block) in a.chunks_exact_mut(ACTIVATION_BYTES).enumerate() {
+            block[CODES_OFFSET..SUMS_OFFSET].fill([128, 127, 255][i]);
+        }
+        a.push(1);
+        let mut w = weight_blocks(format, 3, 123);
+        let block = w.len() / 3;
+        w[block..2 * block].fill(0xff);
+        let offset = if matches!(format, KFormat::Q2K) {
+            80
+        } else {
+            0
+        };
+        w[block + offset..block + offset + 4].copy_from_slice(&[0, 60, 0, 56]);
+        let inputs = [&w[..], &w[..block + 1], &w[block..], &w[..block - 1]];
+        let expected = inputs.map(|x| format.baseline_row_dot()(x, &a).to_bits());
+        assert_eq!(inputs.map(|x| row(x, &a).to_bits()), expected);
+        assert_eq!(tile(inputs, &a).map(f32::to_bits), expected);
     }
 }

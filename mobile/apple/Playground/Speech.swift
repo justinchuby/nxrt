@@ -1,5 +1,7 @@
+import PlaygroundKit
 import AVFoundation
 import NXRT
+import NXRTWorkflow
 import NXRTHub
 import SwiftUI
 import UniformTypeIdentifiers
@@ -16,10 +18,10 @@ private enum SpeechError: LocalizedError {
 
 struct SpeechTiming {
   let frames: Int64
-  let input, features, recognition, decoding: Duration
+  let input, preparation, recognition, cleanup: Duration
 
   var audioSeconds: Double { Double(frames) / 16_000 }
-  var elapsed: Duration { input + features + recognition + decoding }
+  var elapsed: Duration { input + preparation + recognition + cleanup }
   var realTimeFactor: Double { elapsed / .seconds(audioSeconds) }
 
   var summary: String {
@@ -27,8 +29,8 @@ struct SpeechTiming {
     let ratio = String(format: "%.3f", realTimeFactor)
     return """
     Audio \(Int((audioSeconds * 1000).rounded())) ms · total \(ms(elapsed)) ms · RTF \(ratio)
-    Input and verification \(ms(input)) ms · features \(ms(features)) ms
-    Recognition \(ms(recognition)) ms · decoding \(ms(decoding)) ms
+    Input and verification \(ms(input)) ms · preparation \(ms(preparation)) ms
+    Recognition \(ms(recognition)) ms · cleanup \(ms(cleanup)) ms
     """
   }
 }
@@ -62,59 +64,40 @@ enum Speech {
                   shape: [1, file.length])
   }
 
-  static func run(_ path: URL, admission: HostAdmission, inputs: [String: Tensor], outputs: [String]) async throws -> [String: Tensor] {
-    let session = try await Session.load(path, maxLoadBytes: 30_000_000, admission: admission)
+  static func withCTC<T: Sendable>(_ path: URL, admission: ConcurrencyLimiter,
+                                   _ body: @Sendable (CTCModel) async throws -> T) async throws -> T {
+    let folder = try Stage.assemble(resource("workflows").appendingPathComponent("nemo/ctc.json"), files: [
+      (path, "model.onnx"), (resource("nemo_features.onnx.textproto"), "features.onnx.textproto"),
+      (resource("nemo_tokens.txt"), "tokens.txt")
+    ])
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let model = try await Model.inspect(folder, maxLoadBytes: 30_000_000, admission: admission)
     do {
-      let result = try await session.run(inputs, outputs: outputs)
-      await session.close()
+      let result = try await body(model.prepareCTC())
+      await model.close()
       return result
     } catch {
-      await session.close()
+      await model.close()
       throw error
     }
   }
 
-  fileprivate static func transcribe(_ file: URL, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> Transcript {
+  fileprivate static func transcribe(_ file: URL, pin: HubArtifact, root: URL, admission: ConcurrencyLimiter) async throws -> Transcript {
     let start = ContinuousClock.now
     let samples = try waveform(file)
     let path = try pin.open(in: root)
     let ready = ContinuousClock.now
     try Task.checkCancellation()
-    let features = try await run(resource("nemo_features.onnx.textproto"),
-                                 admission: admission, inputs: ["pcm": samples], outputs: ["audio_signal", "length"])
-    let prepared = ContinuousClock.now
-    try Task.checkCancellation()
-    let result = try await run(path, admission: admission, inputs: features, outputs: ["logprobs"])
-    let recognized = ContinuousClock.now
-    try Task.checkCancellation()
-    let decoded = try decode(result, tokens: tokens())
-    let end = ContinuousClock.now
-    return Transcript(text: decoded, timing: SpeechTiming(
-      frames: samples.shape[1], input: ready - start, features: prepared - ready,
-      recognition: recognized - prepared, decoding: end - recognized))
-  }
-
-  static func tokens() throws -> [Substring] {
-    try String(contentsOf: resource("nemo_tokens.txt"), encoding: .utf8)
-      .split(separator: "\n").map { $0.prefix { $0 != " " } }
-  }
-
-  static func decode(_ result: [String: Tensor], tokens: [Substring]) throws -> String {
-    guard tokens.count == 1025, tokens.last == "<blk>",
-          let logits = result["logprobs"], logits.shape.count == 3,
-          logits.shape[0] == 1, logits.shape[2] == Int64(tokens.count) else { throw SpeechError.model }
-    let values = try logits.floats()
-    guard values.count.isMultiple(of: tokens.count), values.allSatisfy(\.isFinite) else { throw SpeechError.model }
-    let blank = tokens.count - 1
-    var previous = blank
-    var text = ""
-    for offset in stride(from: 0, to: values.count, by: tokens.count) {
-      var best = 0
-      for i in 1..<tokens.count where values[offset + i] > values[offset + best] { best = i }
-      if best != previous && best != blank { text += tokens[best] }
-      previous = best
+    let (text, prepared, recognized) = try await withCTC(path, admission: admission) { recognizer in
+      let prepared = ContinuousClock.now
+      try Task.checkCancellation()
+      let text = try await recognizer.transcribe(samples, sampleRate: 16_000)
+      return (text, prepared, ContinuousClock.now)
     }
-    return text.replacingOccurrences(of: "▁", with: " ").trimmingCharacters(in: .whitespaces)
+    try Task.checkCancellation()
+    return Transcript(text: text, timing: SpeechTiming(
+      frames: samples.shape[1], input: ready - start, preparation: prepared - ready,
+      recognition: recognized - prepared, cleanup: ContinuousClock.now - recognized))
   }
 }
 
@@ -129,7 +112,7 @@ struct SpeechLab: View {
     descriptor: Data(contentsOf: Speech.resource("nemo.json")), maxBytes: 30_000_000)
   let pin: HubArtifact
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let openTicket: ((String) -> Void)?
   let openStory: ((String) -> Void)?
   let start: (@escaping @MainActor () async throws -> Void) -> Void
@@ -230,6 +213,57 @@ struct SpeechLab: View {
       let result = try await Speech.transcribe(url, pin: pin, root: root, admission: admission)
       try Task.checkCancellation()
       transcript = result
+    }
+  }
+}
+
+struct PackageSpeech: View {
+  // The WAV reader accepts 16 kHz. Limit the model context to one minute.
+  static let windowLimit = 60 * 16_000
+  let open: () async throws -> URL
+  let admission: ConcurrencyLimiter
+  let limit: Int
+  let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @State private var captions: String?
+  @State private var picker = false
+
+  var body: some View {
+    Section("Package transcription") {
+      Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.").font(.footnote)
+      Button("Transcribe bundled WAV") { run(nil) }
+      Button("Choose WAV") { picker = true }
+        .fileImporter(isPresented: $picker, allowedContentTypes: [.wav]) { run($0) }
+      if let captions { Text(captions).textSelection(.enabled) }
+    }
+  }
+
+  private func run(_ file: Result<URL, Error>?) {
+    start {
+      captions = nil
+      let audio = try file?.get() ?? Speech.resource("brother.wav")
+      captions = try await Self.transcribe(open(), audio: audio, admission: admission, limit: limit)
+    }
+  }
+
+  static func transcribe(_ path: URL, audio: URL, admission: ConcurrencyLimiter, limit: Int) async throws -> String {
+    let pcm = try Speech.waveform(audio).floats()
+    let model = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
+    do {
+      let speech = try await model.prepareSpeech()
+      let packets = AsyncStream<[Float]> { sink in sink.yield(pcm); sink.finish() }
+      let options = SpeechModel.Options(sampleRate: 16000, maxWindowSamples: windowLimit)
+      let text = try await speech.withCaptions(packets, options: options) { captions in
+        var lines = [String]()
+        for try await caption in captions {
+          lines.append(caption.transcript + (caption.stop == .length ? " [length limit]" : ""))
+        }
+        return lines.filter { !$0.isEmpty }.joined(separator: "\n")
+      }
+      await model.close()
+      return text.isEmpty ? "No speech detected" : text
+    } catch {
+      await model.close()
+      throw error
     }
   }
 }

@@ -41,12 +41,20 @@ Token determinism and the GQA numerical path are deliberately isolated:
 
 Usage:
     python scripts/build_tiny_gqa_embeds_cuda.py [out_dir]
+
+The v2 graph fixture exposes tensor calls. The caller implements any
+iteration, selection and media processing described above.
 """
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 
@@ -198,68 +206,6 @@ def build_decoder_gqa(path: Path) -> None:
     )
 
 
-METADATA = """\
-# Capturing tiny Gemma4-style inputs_embeds pipeline fixture (Inc3c). Identical
-# closed-form tokens ([3, 7] -> [0, 5, 6, 7]) and pipeline shape as
-# tiny-gemma4-vlm-cuda, but the decoder routes its KV through a real
-# GroupQueryAttention op (seqlens_k / total_sequence_length), so its KV/mask
-# bindings stay at fixed physical capacity and the native CUDA decode path
-# ENGAGES whole-graph CUDA-graph capture. This lets the Inc3c captured
-# per-step-input decode path be proven (not just the eager path). Built by
-# build_tiny_gqa_embeds_cuda.py.
-pipeline:
-  models:
-    vision_encoder:
-      filename: vision_encoder.onnx.textproto
-      type: vision_encoder
-    embedding:
-      filename: embedding.onnx.textproto
-      type: encoder
-      io:
-        token_input: input_ids
-    decoder:
-      filename: decoder.onnx.textproto
-      type: decoder
-      tokenizer: tokenizer.json
-      io:
-        sequence_source: inputs_embeds
-        inputs_embeds_input: inputs_embeds
-        attention_mask_input: attention_mask
-        position_ids_input: position_ids
-        logits_output: logits
-        kv_inputs:
-          - past_key_values.0.key
-          - past_key_values.0.value
-        kv_outputs:
-          - present.0.key
-          - present.0.value
-  dataflow:
-    - from: vision_encoder.image_features
-      to: embedding.image_features
-      dtype: fp32
-      device_transfer: false
-    - from: embedding.inputs_embeds
-      to: decoder.inputs_embeds
-      dtype: fp32
-      device_transfer: false
-  phases:
-    embedding:
-      run_on: every_step
-  strategy:
-    kind: composite
-    stages:
-      - name: encode_vision
-        strategy:
-          kind: single_pass
-          model: vision_encoder
-      - name: decode
-        strategy:
-          kind: autoregressive
-          decoder: decoder
-          max_tokens: 4
-"""
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -280,7 +226,13 @@ def main() -> None:
     build_embedding(out_dir / "embedding.onnx.textproto")
     build_decoder_gqa(out_dir / "decoder.onnx.textproto")
     write_tokenizer(out_dir / "tokenizer.json")
-    (out_dir / "inference_metadata.yaml").write_text(METADATA)
+    write_stages(
+        out_dir, "vision_encoder", "embedding", "decoder",
+        links=[
+            ("embedding", {"image_features": "image_features"}),
+            ("decoder", {"inputs_embeds": "inputs_embeds"}),
+        ],
+    )
     print(f"wrote capturing GQA inputs_embeds fixture to {out_dir}")
 
 

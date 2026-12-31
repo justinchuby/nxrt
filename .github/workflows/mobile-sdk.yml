@@ -51,6 +51,8 @@ jobs:
             --target aarch64-apple-ios --target aarch64-apple-ios-sim
           mobile/apple/stage-swift.sh
           mobile/apple/check-swift.sh
+          mobile/apple/stage-swift.sh --workflow
+          mobile/apple/check-swift.sh --workflow
           mobile/apple/stage-swift.sh --genai
           mobile/apple/check-swift.sh --genai
           python3 - <<'PYTHON'
@@ -90,6 +92,7 @@ jobs:
           path: |
             mobile/apple/Artifacts/build-info.txt
             mobile/apple/Artifacts/release/
+            mobile/apple/Artifacts/release-workflow/
             mobile/apple/Artifacts/release-genai/
           compression-level: 0
           retention-days: 7
@@ -121,7 +124,9 @@ jobs:
           AR_aarch64_linux_android="$tools/llvm-ar" \
           cargo check --locked -p nxrt-genai-capi --target aarch64-linux-android
           mobile/android/stage-maven.sh :playground:assembleDebug :playground:assembleDebugAndroidTest \
-            :playground:testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest --tests ai.nxrt.playground.SpeechStreamTest
+            :playground:testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest --tests ai.nxrt.playground.SpeechStreamTest --tests ai.nxrt.playground.CatalogTest
+          python3 mobile/test_stage_speech.py
+          python3 mobile/test_catalog.py
           python3 mobile/test_replay.py
           python3 mobile/test_startup.py
           python3 mobile/test_drift_attention.py

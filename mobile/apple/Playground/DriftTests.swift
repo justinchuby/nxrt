@@ -37,7 +37,7 @@ final class DriftTests: XCTestCase {
     ]
     let outputs = ["y", "key", "value"]
     for cancel in [false, true] {
-      let host = try HostAdmission(limit: 1)
+      let host = try ConcurrencyLimiter(limit: 1)
       let session = try await Session.load(url, diagnostics: true, placement: .require(.cpu), admission: host)
       let call = Task.detached { try await session.run(feeds, outputs: outputs) }
       let deadline = ContinuousClock.now + .seconds(5)

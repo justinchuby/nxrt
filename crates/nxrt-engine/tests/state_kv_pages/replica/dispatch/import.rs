@@ -11,11 +11,11 @@ const ROW_BYTES: usize = 2 * WIDTH * size_of::<f32>();
 
 fn leased(layer: LayerTensorConfig, pages: usize) -> anyhow::Result<PagedKvCache> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
     let layers = vec![layer];
     let quant = nxrt_kv::KvQuantConfig::homogeneous(KvDType::F32, 1);
     let bytes = PageTable::planned_pool_bytes(PAGE, pages, &layers, Some(&quant));
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(0, bytes, 0));
     Ok(PagedKvCache::new_leased(
         PAGE,
         quant,

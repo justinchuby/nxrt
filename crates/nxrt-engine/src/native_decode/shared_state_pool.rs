@@ -316,10 +316,10 @@ mod tests {
 
     #[test]
     fn peer_claim_reclaims_idle_outputs_without_touching_live_state() -> anyhow::Result<()> {
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-        let manager = ProcessMemoryManager::new()?;
+        use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
+        let manager = AllocationRegistry::new()?;
         let ledger = LeaseLedger::new_for_device(nxrt_memory_api::DeviceKey::HOST, 0, 128, 0);
-        let memory = Arc::new(LedgerGovernor::new(ledger.clone()));
+        let memory = Arc::new(MemoryLedger::new(ledger.clone()));
         let scope = ProcessorAllocationScope::external_host(memory.clone(), &manager)?;
         let peer = ProcessorAllocationScope::external_host(memory, &manager)?;
         let pool = Pool::new(&scope)?;

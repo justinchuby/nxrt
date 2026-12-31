@@ -57,17 +57,16 @@ fn real_fft_roundtrip_loads_and_executes_with_real_inverse_output() {
 fn governed_fourier_graph_reuses_one_peak_and_refuses_unfunded_scratch() {
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-        ProcessMemoryManager,
+        AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
     };
     for budget in [127u64, 128] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             budget,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),

@@ -5,8 +5,8 @@
 > [nxrt inference architecture](../../architecture/DESIGN.md).
 
 **Audience:** the ONNX Runtime and ONNX Runtime GenAI (OGA) teams at Microsoft.
-**Companion:** [`CPP_VS_RUST.md`](../../architecture/CPP_VS_RUST.md),
-[`ORT2.md`](../../architecture/ORT2.md),
+**Companion:** [`CPP_VS_RUST.md`](CPP_VS_RUST.md),
+[`ORT2.md`](ORT2.md),
 [`DESIGN.md`](../../architecture/DESIGN.md).
 
 This is a proposal for *how* we could move, incrementally and low-risk, toward a Rust,

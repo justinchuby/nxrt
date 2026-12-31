@@ -148,7 +148,7 @@ impl Engine {
             };
             let bytes=copied.checked_add(features).and_then(|n|n.checked_mul(4)).context("embedding conversion/pooling allocation size overflow; reduce the output shape")?;
             let holder = crate::engine::memory_plan::Holder::Activations;
-            let _staging = nxrt_memory_governor::MemoryGovernor::reserve(
+            let _staging = nxrt_memory_governor::MemoryAuthority::reserve(
                 self.governor.memory(),
                 nxrt_memory_api::Tier::Host,
                 u64::try_from(bytes)?,

@@ -1,5 +1,10 @@
 # EP-owned graph preparation
 
+See [the runtime design](RUNTIME_ARCHITECTURE.md#how-much-compiler-does-a-provider-need)
+for the boundary between graph rewrites, kernel choices and prepared regions.
+A provider can bind an existing implementation directly. A new tile size,
+ISA or weight pack alone does not require a new graph operator.
+
 ## Authored graphs
 
 First-party importers and graph builders use `nxrt_ir::TARGET_ONNX_OPSET`
@@ -411,6 +416,21 @@ Export suppresses optional upgrades even in mixed partitions.
 
 ## Native compiled graph replay
 
+**Replay is conditional.** A stable source region can still need new bindings or preparation. A provider may decline capture and execute prepared steps.
+
+```mermaid
+flowchart TD
+  A["Prepared steps and current bindings"] --> B{"Replay supported and safe?"}
+  B -->|no| E["Submit prepared steps"]
+  B -->|yes| C{"Capture guards still hold?"}
+  C -->|yes| D["Replay with validated bindings"]
+  C -->|no| F["Rebind or rebuild before use"]
+  F -->|ordinary route valid| E
+  F -->|new capture validated| D
+  D --> G["Wait for completion before releasing uses"]
+  E --> G
+```
+
 A compiled partition belongs to the session graph that uses it. Two sessions
 can bind different binaries with identical graph names through one provider.
 
@@ -497,6 +517,11 @@ separately. Hardware-specific kernels require their respective device suites.
 
 ## Measuring fusion on identical graphs
 
+This section describes the current implementation. The
+[fusion target architecture](FUSION.md) tracks the migration from the central
+test catalog to provider-local registration and optional discovery. Today
+`--list` reads the compiled catalog and cannot prove device availability.
+
 Use the opt-in Cargo feature `fusion-ablation` in Rust tests. A control
 clones the source graph and passes an `Ablation` to a fresh provider. The
 candidate passes the default policy to the same provider factory. Keep
@@ -513,13 +538,123 @@ let group = single.without([Fusion::PackedBias, Fusion::PackedSwiGlu]);
 let all_enrolled = Ablation::ALL;
 ```
 
-CPU and CUDA accept the policy with `with_ablation`. Drift's Rust
-`open_provider_with_ablation` carries it to whole-graph compilation as
-well as pass registration. The policy is local to the provider. It adds
-no environment switch, model metadata or plugin ABI entry. `ALL` covers
-only explicitly enrolled rules. It does not promise scalar execution or
-disable opaque vendor kernels. Enroll alternative matching sites together
-and verify the resulting plan before attributing time to a rule.
+### Registering a fusion path
+
+Declare shared IDs in `nxrt-optimizer/src/ablation.rs` and private IDs in
+the owning provider's `src/fusion.rs`. The diagnostic-only
+`nxrt_optimizer::fusion_rules!` macro generates local constants for direct
+selections and a catalog. The header lists shared rules explicitly, for
+example `Rules, "example", [LocalSwish, PackedGather];`. Omit unimplemented
+passes. Family-only entries cannot be selected with `--exact`.
+The provider attaches its own pass descriptors
+with `with_registry(Rules::RULES)`. Each pass uses its stable name within
+that registry. Register the ordered list with `policy.register(&mut passes)`,
+use `policy.run` for individual passes and stage speculative compiler work
+with `policy.staged()`. Use `propose` before consuming producers and `changed`
+when the lowering survives. Publish a partition and its observations after
+successful compilation. Preserve fallback when a choice is disabled.
+Mandatory lowering, cleanup and opaque compilers remain enabled.
+
+CPU, CUDA, AMDGPU and ANE accept `with_ablation`. Drift uses
+`open_provider_with_ablation` and QNN uses its configuration. Only enabled
+adapters can list rules. The catalog includes eligible families and portable
+tools. Use the session report to establish what actually ran.
+
+MLX and independent host plugins can opt into the
+[V1 diagnostics extension](../../crates/nxrt-ep-api/include/nxrt_ep_extensions.h).
+Use `--ep mlx --library PATH` or `--ep NAME --plugin --library PATH` with a
+trusted library. Query zero lists descriptors. Before building each session,
+the host sets `nxrt.fusion.v1` with a unique positive ID and disabled
+owner/name pairs. Query that ID while the session is alive for counters and
+committed partition plans. The host copies the data before releasing the
+library. An absent callback makes the experiment unsupported. Production
+plugins need no new entry point.
+
+On Linux, use a trusted first-party AMDGPU library built with
+`fusion-ablation`. List the strict Device catalog without initializing HIP.
+
+```sh
+cargo build --locked -p nxrt-ep-amdgpu --features fusion-ablation
+cargo build --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench
+target/debug/nxrt-bench ablate --ep amdgpu --plugin --library target/debug/libnxrt_ep_amdgpu.so --list
+```
+
+For a static model, replace `--list` with `--device 0 --model model.onnx
+--fusion amdgpu-fuse-swish-mul --exact --verify-only`. The default mode
+uses HIPRTC when available. Select `--amdgpu-profile masked` for region
+recording or `--amdgpu-profile aggregate` for cooperating projections,
+recurrent and shared-mask calls. Both arms must run on the same strict
+Device profile. A source graph without a supported unfused Device path
+cannot substantiate a speedup. The private partition inside the plugin
+is separate from the session graph exported by `--verify-reload`.
+
+Use `--fusion owner/name` to disambiguate names. The default disables family
+alternatives. Add `--exact` to disable just the selected sites. An explicit
+unmatched request fails validation. The all sweep uses exact selections.
+
+### Comparing plans
+
+```sh
+cargo build --release --locked -p nxrt-bench --bin nxrt-bench --features fusion-ablation
+target/release/nxrt-bench ablate --ep cpu --list
+target/release/nxrt-bench ablate --model net.onnx --fusion Activation --verify-only
+tq run target/release/nxrt-bench ablate --model net.onnx --fusion all --runs 15
+```
+
+Add `--verify-reload` to qualify the active graph after the comparison.
+The command appends a `reloaded` JSON record only after a new session
+reproduces the graph calls, execution plan and exact output bytes.
+Optional graph rewrites are disabled on reload. Physical compiler choices
+stay available. The check serializes the final graph with inline weights
+in memory, so use bounded fixtures. It requires host-readable output
+tensors and does not measure replay latency. A plugin whose internal
+lowering is opaque can only demonstrate replay of its visible graph.
+
+Use `ablate-cuda`, `ablate-amdgpu`, `ablate-drift` or `ablate-ane` for the
+corresponding direct adapter. Supply a trusted `--library` for Drift or MLX,
+or an SDK directory for AMDGPU or QNN. Select `--backend htp` or `gpu` for QNN.
+Build MLX separately with `fusion-ablation`. ANE uses a CPU host and controls
+only its own passes. Availability depends on the hardware and EP profile.
+
+`all` sweeps individual observed rules. `all-off` disables optional rules
+together. Comma-separated names or groups form a single arm. Disabling a
+family also suppresses its registered alternatives. Use `--exact` to isolate a single site as in the `all` sweep. Explicit requests fail if the arm cannot be verified. Supply dynamic dimensions
+with `--shape ids=1,128` and representative little-endian data with
+`--input ids=ids.bin`. Defaults are deterministic floats and zeros for other
+types. Both sessions see the same source graph and inputs.
+
+JSON lines distinguish pass attempts, proposals, changed invocations and
+skips. A skipped pass can be filtered at registration. A proposal alone
+does not prove a committed rewrite. The benchmark requires different final plans and
+evidence the requested rule was skipped. Internal compiler choices also need
+two distinct nonempty partition reports. The benchmark then checks output
+shape, type and values before timing. Unsupported, unverified and unmatched
+cases carry no speedup claim. Timings alternate execution order after warmup.
+Speedup is disabled median divided by default median. The activation estimate
+covers the session memory plan only. Vendor compiler internals remain opaque.
+
+The `rules` array describes the requested control. `observed_rules`
+lists disabled sites with a committed default change and a
+corresponding skip in the control. A grouped result measures the whole
+group. It cannot attribute a speedup to each member. Empty partitions
+and blank operations contribute no compiler evidence. A control with
+any disabled site still reporting a committed change is unverified.
+
+Timed results include `default_startup` and `disabled_startup`. Each
+records three wall-clock observations in milliseconds.
+
+| Field | Scope |
+| --- | --- |
+| `provider_ms` | Construct the selected EP after discovery. |
+| `session_ms` | Build the session on an already cloned graph and weights, including eager compilation. |
+| `first_run_ms` | Run the parity inputs once, including deferred provider work. |
+
+The default startup is measured once per invocation and reused across
+controls. Model loading, catalog discovery, input generation and report
+import are outside these intervals. Caches can carry across sessions.
+For kernel compilation alone, collect the provider's own trace separately.
+`default_ms` and `disabled_ms` remain medians after the indicated warmup
+count. Verification-only, mismatched and unverified arms omit timings.
 
 For the packed CPU probe, run from the checkout root under the default
 shared queue. For CUDA add `gpu-tests` and select `packed_fusion_cuda_release_ab`.

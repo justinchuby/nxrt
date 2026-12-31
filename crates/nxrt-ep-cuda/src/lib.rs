@@ -57,6 +57,9 @@
 //! addresses in [`nxrt_ep_api::DeviceBuffer`] and are never
 //! dereferenced on the host.
 
+#[cfg(feature = "fusion-ablation")]
+pub mod fusion;
+
 #[cfg(not(any(
     feature = "cuda-12060",
     feature = "cuda-12080",

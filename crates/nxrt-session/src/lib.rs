@@ -1671,7 +1671,11 @@ impl SessionBuilder {
                           dtypes: &[nxrt_ir::DataType],
                           function: &nxrt_ir::onnx::FunctionProto,
                           has_local_calls: bool| {
-            provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
+            // Keep ingress calls until graph-level lowering can inspect the actual
+            // operands. Unresolved calls still have their model-local fallback
+            // in the IR function catalog for provider legalization.
+            nxrt_optimizer::MicrosoftDomainLowering::is_ingress_candidate(node, Some(opset))
+                || provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
         };
         let (graph, weights, model_dir, model_path, metadata) = match self.model_source.take() {
             Some(ModelSource::Bound(mut model)) => {
@@ -2457,12 +2461,12 @@ fn amdgpu_plugin_provider(
 ///
 /// Forwards registered wheel search roots (`set_cuda_plugin_search_paths`),
 /// the target GPU `ordinal`, an optional [`nxrt_ep_api::offload::DeviceOffloadPolicy`],
-/// and an optional host [`nxrt_memory_governor::MemoryGovernor`] via
+/// and an optional host [`nxrt_memory_governor::MemoryAuthority`] via
 /// `nxrt_ep_query_extensions_v1` (`configure` + `create_governed_factory`).
 pub fn load_cuda_plugin_provider(
     ordinal: u32,
     offload_policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
-    governor: Option<std::sync::Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>>,
+    governor: Option<std::sync::Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>>,
     cpu: std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
     use crate::plugin_interop::cuda;
@@ -2514,7 +2518,7 @@ fn cuda_execution_provider(
     use crate::plugin_interop::cuda;
     use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceGeometry};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use std::sync::Arc;
 
     if nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().enabled {
@@ -2537,7 +2541,7 @@ fn cuda_execution_provider(
     }
     let ledger =
         LeaseLedger::new_for_device(DeviceKey::device(index), info.free_bytes as u64, 0, 0);
-    let memory = GovernedDeviceMemory::new(index, Arc::new(LedgerGovernor::new(ledger)))
+    let memory = GovernedDeviceMemory::new(index, Arc::new(MemoryLedger::new(ledger)))
         .map_err(|error| unavailable(&error))?;
     // SAFETY: discovery selects the trusted first-party CUDA plugin image.
     let spec =
@@ -2616,25 +2620,58 @@ fn lower_ingress(
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     allow_opset_bump: bool,
 ) -> Result<()> {
-    if !graph
+    use nxrt_ir::Attribute;
+    // Lower the parent first so any opset bump pins the original operators
+    // in nested scopes before those scopes introduce newer operators.
+    let imported = graph.opset_import("com.microsoft");
+    if graph
         .nodes()
         .values()
-        .any(|n| n.domain() == "com.microsoft" && n.op_type != "EPContext")
-        || graph.validate().is_err()
+        .any(|n| nxrt_optimizer::MicrosoftDomainLowering::is_ingress_candidate(n, imported))
+        && graph.validate().is_ok()
     {
-        return Ok(());
+        let pass = nxrt_optimizer::MicrosoftDomainLowering::with_config(
+            nxrt_optimizer::MicrosoftDomainLoweringConfig {
+                allow_opset_bump,
+                ..Default::default()
+            },
+        );
+        let ctx = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
+            std::sync::Arc::new(nxrt_executor::WeightStoreInitializerResolver(
+                weights.clone(),
+            )),
+        );
+        nxrt_optimizer::run_passes(graph, &[Box::new(pass)], &ctx)?;
     }
-    let pass = nxrt_optimizer::MicrosoftDomainLowering::with_config(
-        nxrt_optimizer::MicrosoftDomainLoweringConfig {
-            allow_opset_bump,
-            ..Default::default()
-        },
-    );
-    let ctx =
-        nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(std::sync::Arc::new(
-            nxrt_executor::WeightStoreInitializerResolver(weights.clone()),
-        ));
-    nxrt_optimizer::run_passes(graph, &[Box::new(pass)], &ctx)?;
+    // A model with only standard control flow at its root can still have
+    // legacy operators in its branches. Both forms of graph storage occur
+    // before provider preparation. Avoid taking mutable handles on leaf nodes.
+    for child in graph.subgraph_values_mut() {
+        lower_ingress(child, weights, allow_opset_bump)?;
+    }
+    let owners: Vec<_> = graph
+        .nodes()
+        .iter()
+        .filter_map(|(id, n)| {
+            n.attributes
+                .values()
+                .any(|a| matches!(a, Attribute::Graph(_) | Attribute::Graphs(_)))
+                .then_some(id)
+        })
+        .collect();
+    for id in owners {
+        for attr in graph.node_mut(id).attributes_mut().values_mut() {
+            match attr {
+                Attribute::Graph(child) => lower_ingress(child, weights, allow_opset_bump)?,
+                Attribute::Graphs(children) => {
+                    for child in children {
+                        lower_ingress(child, weights, allow_opset_bump)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2714,7 +2751,7 @@ pub struct BlockQuantizedMoeTrafficObserver<'a> {
     inputs: &'a [IoMeta],
     phase: BlockQuantizedMoeTrafficPhase,
     request_id: u32,
-    active: bool,
+    armed: smallvec::SmallVec<bool, 1>,
 }
 
 fn validate_warmup_shapes(inputs: &[IoMeta], shapes: &[WarmupShape]) -> Result<()> {
@@ -2729,25 +2766,34 @@ fn validate_warmup_shapes(inputs: &[IoMeta], shapes: &[WarmupShape]) -> Result<(
 }
 
 impl BlockQuantizedMoeTrafficObserver<'_> {
-    // Only the counters belong to the selected executor. Use the session
-    // plan for every execution, workspace request and graph operation.
-    fn counters(&mut self) -> Result<&mut executor::Executor> {
-        self.plan
-            .require_persistent_mut("BlockQuantizedMoE traffic observation")
+    fn settle_counters(&mut self) -> Result<()> {
+        for (region, &active) in self.plan.native_regions_mut().zip(&self.armed) {
+            if active {
+                region.finish_device_validation_boundary()?;
+            }
+        }
+        Ok(())
     }
 
     pub fn reset_phase(&mut self, phase: BlockQuantizedMoeTrafficPhase) -> Result<()> {
-        let counters = self.counters()?;
-        counters.finish_device_validation_boundary()?;
-        counters.reset_block_quantized_moe_traffic()?;
+        self.settle_counters()?;
+        for (region, &active) in self.plan.native_regions_mut().zip(&self.armed) {
+            if active {
+                region.reset_block_quantized_moe_traffic()?;
+            }
+        }
         self.phase = phase;
         Ok(())
     }
 
     pub fn snapshot(&mut self) -> Result<BlockQuantizedMoeTrafficSnapshot> {
-        let counters = self.counters()?;
-        counters.finish_device_validation_boundary()?;
-        let traffic = counters.snapshot_block_quantized_moe_traffic()?;
+        self.settle_counters()?;
+        let traffic = executor::Executor::snapshot_region_traffic(
+            self.plan
+                .native_regions()
+                .zip(&self.armed)
+                .filter_map(|(r, &armed)| armed.then_some(r)),
+        )?;
         Ok(BlockQuantizedMoeTrafficSnapshot {
             phase: self.phase,
             request_id: self.request_id,
@@ -2801,11 +2847,17 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
     }
 
     fn cleanup(&mut self) -> Result<()> {
-        let counters = self.counters()?;
-        let validation = counters.finish_device_validation_boundary();
-        let disarm = counters.disarm_block_quantized_moe_traffic();
-        if disarm.is_ok() {
-            self.active = false;
+        // Even on validation failure every armed region needs disarming.
+        let mut validation = Ok(());
+        let mut disarm = Ok(());
+        for (region, active) in self.plan.native_regions_mut().zip(&mut self.armed) {
+            if !*active {
+                continue;
+            }
+            validation = validation.and(region.finish_device_validation_boundary());
+            let result = region.disarm_block_quantized_moe_traffic();
+            *active = result.is_err();
+            disarm = disarm.and(result);
         }
         match (validation, disarm) {
             (Ok(()), Ok(())) => Ok(()),
@@ -2820,7 +2872,7 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
 
 impl Drop for BlockQuantizedMoeTrafficObserver<'_> {
     fn drop(&mut self) {
-        if self.active
+        if self.armed.contains(&true)
             && let Err(error) = self.cleanup()
         {
             eprintln!(
@@ -3259,7 +3311,7 @@ impl InferenceSession {
     /// Mixed plans validate every input before dispatch and borrow the same
     /// views for each region. Graph outputs always own their storage.
     pub fn run_host_inputs(&mut self, inputs: &[(&str, HostTensorRef<'_>)]) -> Result<Vec<Tensor>> {
-        self.exec.run_host_inputs(inputs)
+        self.exec.run_inputs(RegionInputs::Host(inputs), None)
     }
 
     /// Execute with invocation-scoped Host inputs. Eligible aligned read-only
@@ -3273,7 +3325,7 @@ impl InferenceSession {
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        self.exec.run_scoped_host_inputs(inputs)
+        self.exec.run_inputs(RegionInputs::ScopedHost(inputs), None)
     }
 
     /// Check the loaded storage/inventory and exact Host funding without
@@ -3306,7 +3358,7 @@ impl InferenceSession {
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
         ticket.0.execute(self.exec.instance_id(), || {
-            self.exec.run_scoped_host_inputs(inputs)
+            self.run_scoped_host_inputs(inputs)
         })
     }
     pub fn run_in_temporary_host_arena_with_device_bindings(
@@ -3316,8 +3368,7 @@ impl InferenceSession {
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
         ticket.0.execute(self.exec.instance_id(), || {
-            self.exec
-                .run_scoped_host_inputs_with_device_bindings(inputs, bindings)
+            self.run_host_inputs_with_device_bindings(inputs, bindings)
         })
     }
     /// Reject semantic writes while storage retirement is unresolved.
@@ -3335,7 +3386,7 @@ impl InferenceSession {
 
     /// Run inference and preserve tensor, map, or sequence outputs.
     pub fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
-        self.exec.run_outputs(inputs)
+        self.exec.run_input_values(RegionInputs::Tensors(inputs))
     }
 
     /// Run with tensor inputs and explicitly declared, typed Host maps.
@@ -3382,6 +3433,46 @@ impl InferenceSession {
         };
         exec.enable_activation_memory_plan();
         true
+    }
+
+    /// Measure each Native region on subsequent eager runs. Returns the
+    /// number of participating regions. Opaque Device calls are excluded.
+    /// Also sample live boundary slots on routed plans, even with no Native regions.
+    /// Use a separate session for latency measurements.
+    pub fn enable_region_activation_memory_plans(&mut self) -> usize {
+        if let Some((routing, _)) = self.exec.routed_mut() {
+            routing.boundary_memory.get_or_insert_with(Default::default);
+        }
+        let regions = self.exec.native_regions_mut();
+        let count = regions.len();
+        for region in regions {
+            region.enable_activation_memory_plan();
+        }
+        count
+    }
+
+    /// Last successful routed execution measured after enabling region plans.
+    /// Excludes external bindings and provider internals. Never add this peak
+    /// to local activation peaks, which may overlap or occur at different times.
+    pub fn region_boundary_memory_stats(&self) -> Option<hetero::RegionBoundaryMemoryStats> {
+        self.exec.routing()?.boundary_memory.as_ref()?.last
+    }
+
+    /// Last local estimate per Native executor. A region without a measured
+    /// eager run returns None. Replay may retain an earlier measurement.
+    /// Peaks exclude inter-region storage and cannot be added to obtain a
+    /// whole-session peak.
+    pub fn region_activation_memory_plan_stats(
+        &self,
+    ) -> impl ExactSizeIterator<
+        Item = (
+            nxrt_ep_api::executor_artifacts::ExecutorInstanceId,
+            Option<ActivationMemoryPlanStats>,
+        ),
+    > + '_ {
+        self.exec
+            .native_regions()
+            .map(|region| (region.instance_id(), region.activation_memory_plan_stats()))
     }
 
     /// Most recent activation-memory planner measurement. Mixed plans have
@@ -3440,7 +3531,7 @@ impl InferenceSession {
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
         self.exec
-            .run_scoped_host_inputs_with_device_bindings(inputs, bindings)
+            .run_bound(RegionInputs::ScopedHost(inputs), bindings, None)
     }
 
     /// Run with compact loans for certified terminal KV outputs and original
@@ -3472,30 +3563,35 @@ impl InferenceSession {
             .run_with_caller_sized_kv_tails(inputs, bindings, pairs, positions, false, None)
     }
 
+    /// Counts only prepared Native kernels with traffic support. Opaque device
+    /// partitions do not expose their internal counters.
     /// Arm production BlockQuantizedMoE traffic before capture and hold
     /// exclusive session ownership through all observed phases.
     pub fn observe_block_quantized_moe_traffic(
         &mut self,
         config: BlockQuantizedMoeTrafficConfig,
     ) -> Result<BlockQuantizedMoeTrafficObserver<'_>> {
-        self.exec.ensure_original_host_arena()?;
-        let armed = self
-            .exec
-            .run_identity("BlockQuantizedMoE traffic observation", |exec| {
-                Ok(exec.arm_block_quantized_moe_traffic(config.request_id)?)
-            })?;
-        if armed == 0 {
-            return Err(SessionError::Internal(
-                "session has no prepared BlockQuantizedMoE kernel to observe".into(),
-            ));
-        }
-        Ok(BlockQuantizedMoeTrafficObserver {
+        self.exec.prepare_traffic_observation()?;
+        let slots = self.exec.native_regions().len();
+        let mut observer = BlockQuantizedMoeTrafficObserver {
             plan: &mut self.exec,
             inputs: &self.inputs,
             phase: BlockQuantizedMoeTrafficPhase::Load,
             request_id: config.request_id,
-            active: true,
-        })
+            armed: smallvec::SmallVec::with_capacity(slots),
+        };
+        for region in observer.plan.native_regions_mut() {
+            // Drop rolls back earlier successful regions if a later arm fails.
+            observer
+                .armed
+                .push(region.arm_block_quantized_moe_traffic(config.request_id)? != 0);
+        }
+        if !observer.armed.contains(&true) {
+            return Err(SessionError::Internal(
+                "session has no prepared BlockQuantizedMoE kernel to observe".into(),
+            ));
+        }
+        Ok(observer)
     }
 
     /// Reserve known metadata workspace bounds without launching kernels. Inspect
@@ -3807,9 +3903,7 @@ impl InferenceSession {
     /// `1` for a whole-subgraph capture; `>= 2` when the CUDA EP claimed the
     /// subgraph but split it into segments around non-capturable seam nodes.
     pub fn captured_graph_segment_count(&self) -> usize {
-        self.exec
-            .single()
-            .map_or(0, |exec| exec.captured_segment_count())
+        self.exec.captured_segment_count()
     }
 
     /// Structured, transparent segment boundaries from the most recent capture:
@@ -3817,9 +3911,7 @@ impl InferenceSession {
     /// segments (with its structural seam kind and `CaptureSupport` decline reason).
     /// Empty for a whole-subgraph capture.
     pub fn capture_segmentation(&self) -> &[CaptureDecline] {
-        self.exec
-            .single()
-            .map_or(&[], |exec| exec.capture_segmentation())
+        self.exec.capture_segmentation()
     }
 
     /// Read (without clearing) any latching device capture-safety error recorded
@@ -3861,7 +3953,7 @@ impl InferenceSession {
 
     pub fn adopt_memory_governor(
         &self,
-        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        governor: &dyn nxrt_memory_governor::MemoryAuthority,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> Result<u64> {
@@ -3879,9 +3971,7 @@ impl InferenceSession {
     /// never capture -- a prompt-phase vision encoder is the motivating case,
     /// where holding all 2545 intermediates at once cost ~20x the live set.
     pub fn set_release_dead_values(&mut self, enabled: bool) {
-        for region in self.exec.native_regions_mut() {
-            region.set_release_dead_values(enabled);
-        }
+        self.exec.set_release_dead_values(enabled);
     }
 
     pub fn set_weight_residency_budget(&self, budget_bytes: u64) -> Result<Option<u64>> {

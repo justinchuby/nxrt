@@ -203,15 +203,10 @@ fn constant_b_numel(node: &Node, graph: &Graph) -> Option<(u64, DataType)> {
 /// Per-node contribution to [`weight_transpose_cache_predicted_bytes`]. Mirrors
 /// exactly the kernel call sites documented there.
 fn node_weight_transpose_cache_bytes(node: &Node, graph: &Graph) -> u64 {
-    // Domain gate. `Gemm`/`MatMul` are default-domain ops; `FusedMatMulBias` is
-    // emitted by the optimizer's `MatMul + Add` fusion into the *contrib*
-    // domain (`optimizer.rs`, `MICROSOFT_DOMAIN`) and its kernel is registered
-    // there (`kernels/mod.rs`). A blanket `!node.is_default_domain()` bail
-    // therefore silently zeroed every fused projection -- the node this
-    // predictor most needs to account for after #1702 was the one node it
-    // could never see. Each op below states the domain it actually ships in.
-    let contrib = node.domain() == "com.microsoft";
-    if !node.is_default_domain() && !contrib {
+    // Include CPU-private fused projections when predicting cache demand.
+    // Counting only standard MatMul and Gemm misses weights after recovery.
+    let private = node.domain() == nxrt_ir::RUNTIME_DOMAIN;
+    if !node.is_default_domain() && !private {
         return 0;
     }
     // All platforms: `Gemm` with `transB != 0` transposes a constant `B[N,K]`
@@ -244,16 +239,16 @@ fn node_weight_transpose_cache_bytes(node: &Node, graph: &Graph) -> u64 {
     // Fused MatMul+bias+Relu reaches the shared dense-f32 compute path.
     // On Apple its optional f32 transpose is a 4-byte output even when the
     // original source needs widening. Same-half execution can retain less.
-    if node.op_type == "FusedGemm" && contrib {
+    if node.op_type == "FusedGemm" && private {
         return if cfg!(any(target_os = "macos", target_os = "ios")) {
             constant_b_numel(node, graph).map_or(0, |(elements, _)| elements.saturating_mul(4))
         } else {
             0
         };
     }
-    // `MatMul` ships in the default domain, `FusedMatMulBias` in contrib.
+    // `MatMul` ships in the default domain, `FusedMatMulBias` in private.
     if (node.op_type == "MatMul" && node.is_default_domain())
-        || (node.op_type == "FusedMatMulBias" && contrib)
+        || (node.op_type == "FusedMatMulBias" && private)
     {
         let Some((numel, dtype)) = constant_b_numel(node, graph) else {
             return 0;
@@ -310,7 +305,9 @@ fn node_matmul_dense_cache_bytes(node: &Node, graph: &Graph) -> u64 {
     // cover the same resource-bearing family, including both fused forms.
     let uses_dense_prepack = match node.domain() {
         "" | "ai.onnx" => matches!(node.op_type.as_str(), "MatMul" | "Gemm"),
-        "com.microsoft" => matches!(node.op_type.as_str(), "FusedMatMulBias" | "FusedGemm"),
+        nxrt_ir::RUNTIME_DOMAIN => {
+            matches!(node.op_type.as_str(), "FusedMatMulBias" | "FusedGemm")
+        }
         _ => false,
     };
     if !uses_dense_prepack {
@@ -4457,6 +4454,24 @@ mod result_workspace_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Mixed Gemm storage is an ORT-bridge contract. Test its underlying
+    // factory directly while exercising native dispatch for the other ops.
+    fn mixed_projection_kernel(
+        provider: &crate::CpuExecutionProvider,
+        resources: &CpuMemoryResources,
+        node: &nxrt_ir::Node,
+        shapes: &[Vec<usize>],
+    ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
+        use nxrt_ep_api::{ExecutionProvider, KernelFactory};
+        if node.op_type == "Gemm" {
+            let mut legacy = node.clone();
+            legacy.version = Some(17);
+            return crate::kernels::gemm::GemmFactory::new(resources.clone(), provider.backend())
+                .create(&legacy, shapes);
+        }
+        provider.get_kernel(node, shapes, if node.is_default_domain() { 29 } else { 1 })
+    }
+
     #[test]
     fn graph_projection_resolves_broadcast_and_vector_matmul() {
         let kernel = MatMulKernel::default();
@@ -4505,12 +4520,17 @@ mod tests {
         let bias = Owned::f64(&[1], &[0.5]);
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             let provider = crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                node.set_domain("com.microsoft");
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
             let mut kernel = provider
-                .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 17)
+                .get_kernel(
+                    &node,
+                    &[vec![1, 2], vec![2, 1], vec![1]],
+                    if node.is_default_domain() { 29 } else { 1 },
+                )
                 .unwrap();
             kernel.set_constant_inputs(&[false, true, true]);
             let mut output = Owned::zeros(DataType::Float64, &[1, 1]);
@@ -4855,10 +4875,10 @@ mod tests {
             return;
         }
         use crate::kernels::testutil::RecordingGovernor;
-        use nxrt_ep_api::ExecutionProvider;
+
         use nxrt_ir::{Attribute, NodeId};
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         for prefill in [false, true] {
             for op in ["MatMul", "FusedMatMulBias", "FusedGemm", "Gemm"] {
                 let gemm = op == "Gemm";
@@ -4869,11 +4889,13 @@ mod tests {
                     Default::default(),
                 )
                 .unwrap();
-                let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
+                let provider =
+                    crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
                 assert_eq!(provider.backend(), CpuBackend::Accelerate);
-                let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+                let mut node =
+                    crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
                 if fused {
-                    node.set_domain("com.microsoft");
+                    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
                 if gemm {
                     node.attributes.insert("transB".into(), Attribute::Int(1));
@@ -4882,9 +4904,13 @@ mod tests {
                 let b = Owned::bf16(&shape, &[0.5; 6]);
                 let bias = Owned::f32(&[2], &[0.125; 2]);
                 let make = |rows| {
-                    let mut kernel = provider
-                        .get_kernel(&node, &[vec![rows, 3], shape.clone()], 17)
-                        .unwrap();
+                    let mut kernel = mixed_projection_kernel(
+                        &provider,
+                        &resources,
+                        &node,
+                        &[vec![rows, 3], shape.clone()],
+                    )
+                    .unwrap();
                     kernel.set_constant_inputs(&[false, true]);
                     kernel
                 };
@@ -4972,14 +4998,15 @@ mod tests {
             let resources =
                 CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
                     .unwrap();
-            let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let provider = crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             if fused {
-                node.set_domain("com.microsoft");
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
-            let mut kernel = provider
-                .get_kernel(&node, &[vec![1, 3], vec![3, 2]], 17)
-                .unwrap();
+            let mut kernel =
+                mixed_projection_kernel(&provider, &resources, &node, &[vec![1, 3], vec![3, 2]])
+                    .unwrap();
             kernel.set_constant_inputs(&[true, true]);
             let a = Owned::bf16(&[1, 3], &[0.25; 3]);
             let b = Owned::f32(&[3, 2], &[0.5; 6]);
@@ -5009,7 +5036,7 @@ mod tests {
     fn f32_transpose_is_funded_reclaimable_and_warm_without_accounting() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let books = RecordingGovernor::new(24);
         let resources =
             CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
@@ -5162,7 +5189,7 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::{Attribute, NodeId};
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         for (op, vector) in [
             ("MatMul", false),
             ("FusedMatMulBias", false),
@@ -5182,9 +5209,10 @@ mod tests {
                     .unwrap();
             let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             assert_eq!(provider.backend(), CpuBackend::Accelerate);
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             if fused {
-                node.set_domain("com.microsoft");
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
             if gemm {
                 node.attributes.insert("transB".into(), Attribute::Int(1));
@@ -5215,7 +5243,7 @@ mod tests {
                     .into(),
                 ),
             );
-            let mut forecast_node = node.clone();
+            let mut forecast_node = node.clone().with_outputs(vec![]);
             forecast_node.set_inputs(vec![Some(a_id), Some(b_id)]);
             graph.insert_node(forecast_node);
             assert_eq!(
@@ -5224,7 +5252,11 @@ mod tests {
                 "{op}: declared transpose footprint must cover the executed f32 route"
             );
             let mut kernel = provider
-                .get_kernel(&node, &[vec![1, 5], shape.clone()], 17)
+                .get_kernel(
+                    &node,
+                    &[vec![1, 5], shape.clone()],
+                    if node.is_default_domain() { 29 } else { 1 },
+                )
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let a = Owned::f32(&[1, 5], &[0.25; 5]);
@@ -5281,7 +5313,7 @@ mod tests {
     fn half_transpose_grants_follow_shared_node_readers_and_host_pressure() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         for format in [HalfFormat::F16, HalfFormat::Bf16] {
             let books = RecordingGovernor::new(12);
             let resources =
@@ -5459,7 +5491,7 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::NodeId;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         for op in ["MatMul", "FusedMatMulBias"] {
             let books = RecordingGovernor::new(70);
             let resources =
@@ -5467,12 +5499,17 @@ mod tests {
                     .unwrap();
             let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             assert_eq!(provider.backend(), CpuBackend::Accelerate);
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             if op == "FusedMatMulBias" {
-                node.set_domain("com.microsoft");
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
             let mut kernel = provider
-                .get_kernel(&node, &[vec![1, 5], vec![5, 7]], 17)
+                .get_kernel(
+                    &node,
+                    &[vec![1, 5], vec![5, 7]],
+                    if node.is_default_domain() { 29 } else { 1 },
+                )
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let a = Owned::f16(&[1, 5], &[0.25; 5]);
@@ -5534,7 +5571,7 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::NodeId;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         for retained in [true, false] {
             let books = RecordingGovernor::new(1024 * 1024);
 
@@ -5547,7 +5584,7 @@ mod tests {
             let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
             let mut kernel = provider
-                .get_kernel(&node, &[vec![2, 3], vec![3, 2]], 17)
+                .get_kernel(&node, &[vec![2, 3], vec![3, 2]], 29)
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let a = Owned::f32(&[2, 3], &[0.25; 6]);
@@ -5619,7 +5656,7 @@ mod tests {
     #[test]
     fn materialized_constant_copies_distinguish_complete_logical_views() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let layouts = [
             ([2, 3], [4, 1], [5., 6., 7., 9., 10., 11.]),
             ([2, 3], [1, 2], [5., 7., 9., 6., 8., 10.]),
@@ -5629,7 +5666,7 @@ mod tests {
         ];
         for (half_copy, slot) in [(false, 0), (false, 1), (true, 1)] {
             let payload_bytes = if half_copy { 12 } else { 24 };
-            let books = LedgerGovernor::new(LeaseLedger::new(0, payload_bytes * 5, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, payload_bytes * 5, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -5737,20 +5774,29 @@ mod tests {
             for slot in [0, 1] {
                 let provider =
                     crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
-                let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+                let mut node =
+                    crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                    node.set_domain("com.microsoft");
+                    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
                 let (m, k, n) = if slot == 0 { (2, 3, 2) } else { (2, 2, 3) };
                 let a = Owned::f64(&[m, k], &vec![1.; m * k]);
                 let b = Owned::f64(&[k, n], &vec![1.; k * n]);
                 let bias = Owned::f64(&[n], &vec![0.; n]);
                 let mut first = provider
-                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 17)
+                    .get_kernel(
+                        &node,
+                        &[vec![m, k], vec![k, n]],
+                        if node.is_default_domain() { 29 } else { 1 },
+                    )
                     .unwrap();
                 first.set_constant_inputs(&[slot == 0, slot == 1]);
                 let mut peer = provider
-                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 17)
+                    .get_kernel(
+                        &node,
+                        &[vec![m, k], vec![k, n]],
+                        if node.is_default_domain() { 29 } else { 1 },
+                    )
                     .unwrap();
                 peer.set_constant_inputs(&[slot == 0, slot == 1]);
                 for (index, strides) in [[4, 1], [1, 2], [4, 1]].iter().enumerate() {
@@ -5804,16 +5850,16 @@ mod tests {
         ) {
             return;
         }
-        use nxrt_ep_api::ExecutionProvider;
+
         use nxrt_ir::NodeId;
         use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, LeaseLedger, LedgerGovernor, MemoryAuthorityId, MemoryGovernor, MemoryLease,
+            HolderId, LeaseLedger, MemoryAuthority, MemoryAuthorityId, MemoryLease, MemoryLedger,
         };
         // No pressure callback can hide duplicate preparation by evicting a
         // sibling. Both variants must execute under exactly one payload budget.
-        struct FixedBooks(LedgerGovernor);
-        impl MemoryGovernor for FixedBooks {
+        struct FixedBooks(MemoryLedger);
+        impl MemoryAuthority for FixedBooks {
             fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
                 self.0.authority_id(tier)
             }
@@ -5835,15 +5881,17 @@ mod tests {
         }
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             for constant_slot in [0, 1] {
-                let books = FixedBooks(LedgerGovernor::new(LeaseLedger::new(0, 24, 0)));
+                let books = FixedBooks(MemoryLedger::new(LeaseLedger::new(0, 24, 0)));
                 let memory =
                     crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
                 assert!(!memory.supports_pressure_reclaim());
                 let resources = CpuMemoryResources::new(memory, Default::default()).unwrap();
-                let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
-                let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+                let provider =
+                    crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
+                let mut node =
+                    crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                    node.set_domain("com.microsoft");
+                    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
                 let (a_shape, b_shape, next_a, next_b) = if constant_slot == 0 {
                     ([2, 3], [3, 4], [2, 3], [3, 1])
@@ -5872,20 +5920,20 @@ mod tests {
                 };
                 let bias = Owned::f32(&[b_shape[1]], &vec![0.; b_shape[1]]);
                 let bias2 = Owned::f32(&[next_b[1]], &vec![0.; next_b[1]]);
-                let mut first = provider
-                    .get_kernel(
-                        &node,
-                        &[a_shape.to_vec(), b_shape.to_vec(), vec![b_shape[1]]],
-                        17,
-                    )
-                    .unwrap();
-                let mut peer = provider
-                    .get_kernel(
-                        &node,
-                        &[next_a.to_vec(), next_b.to_vec(), vec![next_b[1]]],
-                        17,
-                    )
-                    .unwrap();
+                let mut first = mixed_projection_kernel(
+                    &provider,
+                    &resources,
+                    &node,
+                    &[a_shape.to_vec(), b_shape.to_vec(), vec![b_shape[1]]],
+                )
+                .unwrap();
+                let mut peer = mixed_projection_kernel(
+                    &provider,
+                    &resources,
+                    &node,
+                    &[next_a.to_vec(), next_b.to_vec(), vec![next_b[1]]],
+                )
+                .unwrap();
                 let flags = [constant_slot == 0, constant_slot == 1, true];
                 first.set_constant_inputs(&flags);
                 peer.set_constant_inputs(&flags);
@@ -5966,7 +6014,7 @@ mod tests {
     fn prepared_operands_keep_funded_readers_and_pack_identity_through_concurrent_compute() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let backends = vec![CpuBackend::Generic, CpuBackend::from_env().unwrap()];
 
         for backend in backends {
@@ -6199,8 +6247,8 @@ mod tests {
 
     #[test]
     fn matmul_shared_weights_reject_foreign_sources_and_constant_flags() {
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 1024, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 1024, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6262,8 +6310,8 @@ mod tests {
     #[test]
     fn matmul_funded_transpose_survives_shared_owners_and_executing_readers() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 48, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 48, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6306,7 +6354,7 @@ mod tests {
             let mut node = graph.nodes_mut().next().unwrap();
             node.set_op_type(op);
             node.set_domain(if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                "com.microsoft"
+                nxrt_ir::RUNTIME_DOMAIN
             } else {
                 ""
             });
@@ -6333,7 +6381,7 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::NodeId;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let (m, k, n) = (3, 17, 9);
         let a = Owned::f16(&[m, k], &vec![0.25; m * k]);
         let b = Owned::f16(&[k, 2 * n], &vec![0.5; k * 2 * n]);
@@ -6341,7 +6389,7 @@ mod tests {
         let strides = [(2 * n) as i64, 2];
         let bytes = (k * n * 2) as u64;
         for retained in [true, false] {
-            let books = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, bytes, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -6351,7 +6399,7 @@ mod tests {
             let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
             let mut kernel = provider
-                .get_kernel(&node, &[vec![m, k], vec![k, n]], 17)
+                .get_kernel(&node, &[vec![m, k], vec![k, n]], 29)
                 .unwrap();
             kernel.set_constant_inputs(&[false, true]);
             let run = || {
@@ -6387,8 +6435,8 @@ mod tests {
     fn half_copy_rejects_invalid_sources_before_admission_and_handles_empty_layouts() {
         use nxrt_ir::DeviceId;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 0, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 0, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6422,7 +6470,7 @@ mod tests {
     #[test]
     fn half_copy_grants_cover_readers_refusal_and_idle_reclamation() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let values = [0.25f32, -0.5, 1.0, 2.0, -4.0, 0.0];
         let storage: Vec<f32> = values.iter().rev().flat_map(|&v| [v, -99.]).collect();
         let weight = Owned::f16(&[3, 4], &storage);
@@ -6435,7 +6483,7 @@ mod tests {
         let expected = values.map(|v| half::f16::from_f32(v).to_bits());
         let bytes = values.len() * 2;
         for retained in [false, true] {
-            let books = LedgerGovernor::new(LeaseLedger::new(0, bytes as u64, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, bytes as u64, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -6515,13 +6563,13 @@ mod tests {
     #[test]
     fn dense_operand_grants_cover_retained_and_call_owned_readers() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let values = [0.25f64, -0.5, 1.0, 2.0, -4.0, 0.0];
         let weight = Owned::f64(&[3, 2], &values);
         let view = weight.view();
         let bytes = values.len() * 4;
         for retained in [false, true] {
-            let books = LedgerGovernor::new(LeaseLedger::new(0, bytes as u64, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, bytes as u64, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -6597,7 +6645,7 @@ mod tests {
             assert_eq!(books.used(Tier::Host), 0);
         }
         // Borrowing an unchanged constant f32 input requires no grant at all.
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 0, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 0, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6616,8 +6664,8 @@ mod tests {
     #[test]
     fn original_view_transpose_identity_does_not_pin_a_conversion() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 48, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 48, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6655,8 +6703,8 @@ mod tests {
     #[test]
     fn half_copy_concurrent_builders_share_one_granted_payload() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 12, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 12, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6701,8 +6749,8 @@ mod tests {
     #[test]
     fn dense_operand_concurrent_builders_share_one_granted_payload() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 24, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 24, 0));
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -6750,30 +6798,36 @@ mod tests {
         ) {
             return;
         }
-        use nxrt_ep_api::ExecutionProvider;
+
         use nxrt_ir::NodeId;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let a = Owned::f32(&[2, 3], &[0.25; 6]);
         let b = Owned::bf16(&[3, 2], &[0.5; 6]);
         let bias = Owned::f32(&[2], &[0.; 2]);
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             for retained in [true, false] {
-                let books = LedgerGovernor::new(LeaseLedger::new(0, 24, 0));
+                let books = MemoryLedger::new(LeaseLedger::new(0, 24, 0));
                 let resources = CpuMemoryResources::new(
                     crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                     Default::default(),
                 )
                 .unwrap()
                 .with_cache_retention(crate::CpuCacheRetention::new(retained));
-                let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
-                let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+                let provider =
+                    crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
+                let mut node =
+                    crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                    node.set_domain("com.microsoft");
+                    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
-                let mut kernel = provider
-                    .get_kernel(&node, &[vec![2, 3], vec![3, 2], vec![2]], 17)
-                    .unwrap();
+                let mut kernel = mixed_projection_kernel(
+                    &provider,
+                    &resources,
+                    &node,
+                    &[vec![2, 3], vec![3, 2], vec![2]],
+                )
+                .unwrap();
                 kernel.set_constant_inputs(&[false, true, true]);
                 let run = || {
                     let mut out = Owned::zeros(DataType::Float32, &[2, 2]);
@@ -6881,11 +6935,11 @@ mod tests {
     }
 
     /// Mutation guard: `FusedMatMulBias` ships in the optimizer's
-    /// `com.microsoft` domain, never the default domain. A predictor gated on
+    /// `pkg.nxrt._private` domain, never the default domain. A predictor gated on
     /// `node.is_default_domain()` alone silently zeros every fused node here —
     /// the exact defect #1702 fixed in `node_weight_transpose_cache_bytes` but
     /// which this predictor still carried until this test caught it. `MatMul`
-    /// (default domain) and `FusedMatMulBias` (`com.microsoft`) with identical
+    /// (default domain) and `FusedMatMulBias` (`pkg.nxrt._private`) with identical
     /// geometry must be budgeted identically.
     #[test]
     fn fused_matmul_bias_dense_cache_is_budgeted_in_its_shipping_domain() {
@@ -6910,7 +6964,7 @@ mod tests {
             vec![Some(a), Some(b), Some(bias)],
             vec![y],
         );
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         graph.insert_node(node);
         graph.add_output(y);
         graph.set_initializer(
@@ -6924,7 +6978,7 @@ mod tests {
         assert_eq!(
             fused_bytes, matmul_bytes,
             "FusedMatMulBias must be budgeted exactly like MatMul in its \
-             shipping (`com.microsoft`) domain -- a 0 here means the domain \
+             shipping (`pkg.nxrt._private`) domain -- a 0 here means the domain \
              gate silently excludes every fused node again"
         );
     }
@@ -6933,7 +6987,7 @@ mod tests {
     #[test]
     fn predicted_dense_bytes_equal_actual_after_matmul_execution() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         // Half-to-F32 still owns one shared granted conversion. F64 instead
         // reads its original storage and must own no narrowed cache at all.
         for dtype in [DataType::BFloat16, DataType::Float64] {
@@ -6948,7 +7002,7 @@ mod tests {
                     (k * n * 4) as u64
                 }
             );
-            let books = LedgerGovernor::new(LeaseLedger::new(0, predicted, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, predicted, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -7118,9 +7172,10 @@ mod tests {
         for (op, domain) in [
             ("MatMul", ""),
             ("MatMul", "ai.onnx"),
-            ("FusedMatMulBias", "com.microsoft"),
+            ("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN),
         ] {
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             node.set_domain(domain);
             for (admitted, constant_a) in [(false, false), (true, false), (true, true)] {
                 let resources = crate::CpuMemoryResources::default()
@@ -7131,7 +7186,7 @@ mod tests {
                 let state = provider
                     .prepare_static_constants(
                         &node,
-                        17,
+                        if node.is_default_domain() { 29 } else { 1 },
                         &[constant_a, true],
                         &[
                             None,
@@ -7150,7 +7205,11 @@ mod tests {
                     assert!(prepack.weights.half_transposes.test_first().is_some());
                     let weights = prepack.weights.clone();
                     let mut runtime = provider
-                        .get_kernel(&node, &[vec![1, 5], vec![5, 7]], 17)
+                        .get_kernel(
+                            &node,
+                            &[vec![1, 5], vec![5, 7]],
+                            if node.is_default_domain() { 29 } else { 1 },
+                        )
                         .unwrap();
                     runtime.set_constant_inputs(&[constant_a, true]);
                     assert!(runtime.adopt_shareable_constant_state(state).unwrap());
@@ -7208,7 +7267,7 @@ mod tests {
             let second = make(!first_admitted);
             let compile = |provider: &crate::CpuExecutionProvider| {
                 let mut kernel = provider
-                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 17)
+                    .get_kernel(&node, &[vec![m, k], vec![k, n]], 29)
                     .unwrap();
                 kernel.set_constant_inputs(&[false, true]);
                 kernel
@@ -8373,9 +8432,9 @@ mod tests {
             .collect();
         for admitted in [false, true] {
             use nxrt_memory_api::Tier;
-            use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+            use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
             let bytes = (k * n * 2) as u64;
-            let books = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, bytes, 0));
             let resources = CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -11304,6 +11363,7 @@ mod weight_cache_accounting {
             // packed cache, #1619/#1628). They never call the f32/f16
             // weight-transpose caches this predictor covers.
             "MatMulNBits"
+            | crate::optimizer::POST_BIAS
             | "MatMulInteger"
             | "QLinearMatMul"
             | "DynamicQuantizeMatMul"
@@ -11313,7 +11373,7 @@ mod weight_cache_accounting {
             | "BlockQuantizedSwiGLU"
             | "BlockQuantizedShortConv"
             | "BlockQuantizedMoE"
-            | "GatherBlockQuantized" => {
+            | "BlockwiseEmbedding" => {
                 NoWeightCache("owns a separately governed packed-weight cache")
             }
 
@@ -11342,8 +11402,8 @@ mod weight_cache_accounting {
             "RNN" | "GRU" | "LSTM" => {
                 NoWeightCache("W/R weights and any transformed staging remain execution-local")
             }
-            "CDist" | "Inverse" => {
-                NoWeightCache("distance and inversion scratch is local to each execution")
+            "PairwiseDistance" | "PairwiseSquaredDistance" => {
+                NoWeightCache("distance scratch is local to each execution")
             }
             "linalg_inv"
             | "linalg_cholesky_ex"
@@ -11374,7 +11434,9 @@ mod weight_cache_accounting {
                 "borrows expert banks and decodes dot products into execution-local scratch without retaining transposes",
             ),
 
-            nxrt_ir::packed_matmul::OP | nxrt_ir::packed_matmul::HALF_OP => NoWeightCache(
+            nxrt_ir::packed_matmul::OP
+            | nxrt_ir::packed_matmul::ROUNDED_OP
+            | nxrt_ir::packed_matmul::HALF_OP => NoWeightCache(
                 "reads packed or pre-transposed half weights directly without MatMulPrepack caching",
             ),
             "ArgSort" | "CountEqual" | "GeluErf" | "GeluQuick" | "GetRowsBack"
@@ -11398,13 +11460,11 @@ mod weight_cache_accounting {
             // (Q·K^T, ·V), whose operands are not graph-constant, so no
             // constant weight ever reaches a transpose cache.
             "FusedAttention"
-            | "MultiHeadAttention"
             | "GroupQueryAttention"
             | "Attention"
             | "SparseAttention"
-            | "MoE"
-            | "QMoE"
-            | "PackedMultiHeadAttention"
+            | "SelectedExperts"
+            | "SelectedQuantizedExperts"
             | "PackedVarlenAttention"
             | "VarlenAttention"
             | "LinearAttention"
@@ -11461,7 +11521,7 @@ mod weight_cache_accounting {
             "Atanh",
             "AveragePool",
             "BatchNormalization",
-            "BiasGelu",
+            "ChannelGelu",
             "BiasSplitGelu",
             "BitShift",
             "BitwiseAnd",
@@ -11503,7 +11563,7 @@ mod weight_cache_accounting {
             "Exp",
             "Expand",
             "EyeLike",
-            "FastGelu",
+            "ChannelTanhGelu",
             "Flatten",
             "Floor",
             "Gather",
@@ -11570,7 +11630,7 @@ mod weight_cache_accounting {
             "QLinearSigmoid",
             "QLinearSoftmax",
             "QuantizeLinear",
-            "QuickGelu",
+            "GuardedSwish",
             "RMSNormalization",
             "RandomNormal",
             "RandomNormalLike",
@@ -11608,8 +11668,8 @@ mod weight_cache_accounting {
             "Sinh",
             "Size",
             "Skip",
-            "SkipLayerNormalization",
-            "SkipSimplifiedLayerNormalization",
+            "ResidualLayerNormalization",
+            "ResidualRmsNormalization",
             "Slice",
             "Softmax",
             "SoftmaxCrossEntropyLoss",
@@ -11778,7 +11838,7 @@ mod weight_cache_accounting {
     /// So this checks **both** predictors, and it takes the domain from
     /// `OpRegistry::keys()` rather than from a literal. That is the whole
     /// point: the registry is the only place that knows an op ships in
-    /// `com.microsoft`, so a predictor that gates on the wrong domain is
+    /// `pkg.nxrt._private`, so a predictor that gates on the wrong domain is
     /// caught by construction instead of by someone remembering. A third
     /// weight-scaled predictor added later gets covered by adding one line
     /// here, and until then its absence is at least visible in one place.
@@ -11796,7 +11856,7 @@ mod weight_cache_accounting {
             }
             // Built with the domain the registry says this op ships in. A
             // predictor gated on `is_default_domain()` returns 0 here for any
-            // contrib-domain op while still looking correct in a test that
+            // private-domain op while still looking correct in a test that
             // hardcodes `domain = ""`.
             let graph = transpose_weight_graph(&key.op_type, &key.domain, k, n);
             let node = graph.nodes().values().next().expect("single-node graph");
@@ -11855,11 +11915,11 @@ mod weight_cache_accounting {
         // are the same code path. That equality is the invariant, so the test
         // does not need to know which target it is on.
         let matmul = bytes("MatMul", "");
-        // The *shipping* domain: the optimizer emits the fusion into contrib,
+        // The *shipping* domain: the optimizer emits the fusion into private,
         // and the predictor's blanket non-default-domain bail used to zero it
         // there even once the op name was accepted. Passing "" here would make
         // this test pass against a predictor that is dead in production.
-        let fused = bytes("FusedMatMulBias", "com.microsoft");
+        let fused = bytes("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN);
         assert_eq!(
             fused, matmul,
             "since #1702 `FusedMatMulBias` routes through the *same* \
@@ -11887,7 +11947,7 @@ mod weight_cache_accounting {
             vec![Some(a), Some(b)],
             vec![y],
         );
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         graph.insert_node(node);
         graph.add_output(y);
         // No `set_initializer`: `B` stays an activation.

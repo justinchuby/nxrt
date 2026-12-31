@@ -1,0 +1,123 @@
+{
+  "schema_version": "v2",
+  "package": {"tokenizer": {"vocab_size": 50257, "special_tokens": {"eos_token_id": [50256]}}},
+  "extensions": {
+    "pkg.nxrt.text.greedy": {
+      "version": "1", "requirement": "ignorable",
+      "config": {
+        "tokenizer": "text.json", "add_special": false, "parse_special": true,
+        "ids": "input_ids", "mask": "attention_mask", "positions": "position_ids",
+        "logits": "logits", "feedback": "matching_zero", "max_rows": 95
+      }
+    }
+  },
+  "pipeline": {
+    "workflow": {
+      "publication_mode": "commit_only",
+      "inputs": {
+        "input_ids": {"contract": {"dtype": "int64", "shape": [1, "sequence_length"]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "input_ids"}},
+        "cache0": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache0"}},
+        "cache1": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache1"}},
+        "cache2": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache2"}},
+        "cache3": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache3"}},
+        "cache4": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache4"}},
+        "cache5": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache5"}},
+        "cache6": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache6"}},
+        "cache7": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache7"}},
+        "cache8": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache8"}},
+        "cache9": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache9"}},
+        "cache10": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache10"}},
+        "cache11": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache11"}},
+        "cache12": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache12"}},
+        "cache13": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache13"}},
+        "cache14": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache14"}},
+        "cache15": {"contract": {"dtype": "float32", "shape": [1, 16, "past_sequence_length", 4]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache15"}},
+        "attention_mask": {"contract": {"dtype": "int64", "shape": [1, "history_next"]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "attention_mask"}},
+        "position_ids": {"contract": {"dtype": "int64", "shape": [1, "sequence_length"]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "position_ids"}}
+      },
+      "outputs": {
+        "logits": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, "sequence_length", 50257]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache0": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache1": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache2": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache3": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache4": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache5": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache6": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache7": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache8": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache9": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache10": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache11": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache12": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache13": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache14": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"},
+        "cache15": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16, "history_next", 4]}, "role": "tensor", "stage": "pre_adapter"}
+      },
+      "components": {"tiny": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "tiny",
+          "inputs": {
+            "input_ids": "input_ids",
+            "past_key_values.0.key": "cache0",
+            "past_key_values.0.value": "cache1",
+            "past_key_values.1.key": "cache2",
+            "past_key_values.1.value": "cache3",
+            "past_key_values.2.key": "cache4",
+            "past_key_values.2.value": "cache5",
+            "past_key_values.3.key": "cache6",
+            "past_key_values.3.value": "cache7",
+            "past_key_values.4.key": "cache8",
+            "past_key_values.4.value": "cache9",
+            "past_key_values.5.key": "cache10",
+            "past_key_values.5.value": "cache11",
+            "past_key_values.6.key": "cache12",
+            "past_key_values.6.value": "cache13",
+            "past_key_values.7.key": "cache14",
+            "past_key_values.7.value": "cache15",
+            "attention_mask": "attention_mask",
+            "position_ids": "position_ids"
+          },
+          "outputs": {
+            "logits": "r.logits",
+            "present.0.key": "r.cache0",
+            "present.0.value": "r.cache1",
+            "present.1.key": "r.cache2",
+            "present.1.value": "r.cache3",
+            "present.2.key": "r.cache4",
+            "present.2.value": "r.cache5",
+            "present.3.key": "r.cache6",
+            "present.3.value": "r.cache7",
+            "present.4.key": "r.cache8",
+            "present.4.value": "r.cache9",
+            "present.5.key": "r.cache10",
+            "present.5.value": "r.cache11",
+            "present.6.key": "r.cache12",
+            "present.6.value": "r.cache13",
+            "present.7.key": "r.cache14",
+            "present.7.value": "r.cache15"
+          }
+        },
+        {"kind": "emit", "value": "r.logits", "output": "logits", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache0", "output": "cache0", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache1", "output": "cache1", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache2", "output": "cache2", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache3", "output": "cache3", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache4", "output": "cache4", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache5", "output": "cache5", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache6", "output": "cache6", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache7", "output": "cache7", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache8", "output": "cache8", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache9", "output": "cache9", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache10", "output": "cache10", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache11", "output": "cache11", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache12", "output": "cache12", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache13", "output": "cache13", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache14", "output": "cache14", "mode": "replace"},
+        {"kind": "emit", "value": "r.cache15", "output": "cache15", "mode": "replace"}
+      ]
+    }
+  }
+}

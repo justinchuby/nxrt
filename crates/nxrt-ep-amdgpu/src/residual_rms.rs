@@ -1,32 +1,32 @@
-use std::{
-    collections::HashSet,
-    ffi::c_void,
-    sync::{Arc, LazyLock},
-};
-
+use crate::closed::DOMAIN;
+#[cfg(target_os = "linux")]
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
+use crate::{fp32_pair, rms_norm};
+use nxrt_ep_api::Result;
+#[cfg(target_os = "linux")]
 use nxrt_ep_api::{
-    Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    Kernel, TensorMetadata, TensorMut, TensorView,
     device_recording::{DeviceRecording, DeviceRecordingKernel},
 };
+use nxrt_ir::DataType;
+#[cfg(target_os = "linux")]
+use nxrt_ir::DeviceId;
 use nxrt_ir::{
-    DataType, DeviceId, Graph, Node, ValueId,
+    Graph, Node, ValueId,
     graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext},
-    pattern::{BoundaryPolicy, MatchBudgetScope, MatchOptions, MatchSession, Pattern},
+    pattern::Pattern,
 };
-
-use crate::{
-    fp32_pair,
-    hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg},
-    pointwise, rms_norm,
-};
-
-const DOMAIN: &str = "pkg.nxrt._private.amdgpu";
+use std::sync::LazyLock;
+#[cfg(target_os = "linux")]
+use std::{ffi::c_void, sync::Arc};
 pub(crate) const OP: &str = "ResidualRms";
+#[cfg(target_os = "linux")]
 pub(crate) const SOURCE: &str = concat!(
     "#define NXRT_RESIDUAL_RMS\n",
     include_str!("rms_norm.hip"),
     "\0"
 );
+#[cfg(target_os = "linux")]
 const SHARED_BYTES: u32 = rms_norm::THREADS * size_of::<f32>() as u32;
 
 static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
@@ -53,32 +53,12 @@ impl OptimizationPass for Fuse {
         "amdgpu-fuse-residual-rms"
     }
     fn run(&self, _: &mut Graph, _: &PassContext) -> graph_rewrite::Result<()> {
-        // Only the strict adapter can admit and bind the closed replacement.
+        // The strict adapter schedules closed multi-output replacements.
         Ok(())
     }
 
     fn closed_replacements(&self, graph: &Graph) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
-        if graph.opset_import("") != Some(crate::ONNX_OPSET) {
-            return Ok(Vec::new());
-        }
-        let session = MatchSession::new(graph)?;
-        let mut claimed = HashSet::new();
-        let mut replacements = Vec::new();
-        for matched in session.find_matches(
-            &PATTERN,
-            MatchOptions {
-                boundary: BoundaryPolicy::OrtBoundary,
-                budget_scope: MatchBudgetScope::Root,
-                ..Default::default()
-            },
-        )? {
-            if matched
-                .nodes()
-                .iter()
-                .any(|id| claimed.contains(id) || graph.node(*id).has_runtime_artifact())
-            {
-                continue;
-            }
+        crate::closed::select(graph, &PATTERN, |matched| {
             let capture = |name| {
                 matched.value(name).map(|v| {
                     v.expect("fixed ResidualRms pattern captures every slot")
@@ -99,36 +79,37 @@ impl OptimizationPass for Fuse {
                     .producer()
                     .expect("pattern RMS producer"),
             );
-            if !matches!(
-                pointwise::Op::parse(add, graph.effective_opset(add).unwrap_or(0)),
-                Ok(pointwise::Op::Add)
-            ) || !observed(graph, outputs[0], Some(norm.id()))
+            if !add.is_default_domain()
+                || add.op_type != "Add"
+                || graph.effective_opset(add) != Some(crate::ONNX_OPSET)
+                || !add.overload.is_empty()
+                || !add.attributes.is_empty()
+                || !matches!(add.inputs(), [Some(_), Some(_)])
+                || add.outputs() != [Some(outputs[0])]
+                || !observed(graph, outputs[0], Some(norm.id()))
                 || !observed(graph, outputs[1], None)
             {
-                continue;
+                return Ok(None);
             }
             let Ok(spec) = rms_norm::Spec::parse(norm, graph.effective_opset(norm).unwrap_or(0))
             else {
-                continue;
+                return Ok(None);
             };
             if check_values(graph, Slots { inputs, outputs }, &spec).is_err() {
-                continue;
+                return Ok(None);
             }
-            let mut replacement =
-                Node::new(norm.id(), OP, inputs.map(Some).to_vec(), outputs.to_vec());
-            replacement.set_domain(DOMAIN);
-            replacement.version = Some(1);
-            replacement.set_required_runtime_artifact(Arc::new(Proof {
-                slots: Slots { inputs, outputs },
-                spec,
-            }));
-            claimed.extend(matched.nodes().iter().copied());
-            replacements.push(ClosedReplacement {
-                source_nodes: matched.nodes().to_vec(),
-                replacement,
-            });
-        }
-        Ok(replacements)
+            let mut replacement = ResidualCall {
+                lhs: inputs[0],
+                rhs: inputs[1],
+                scale: inputs[2],
+                residual: outputs[0],
+                normalized: outputs[1],
+                epsilon: spec.epsilon,
+            }
+            .into_node();
+            replacement.set_id(norm.id());
+            Ok(Some(replacement))
+        })
     }
 }
 
@@ -140,9 +121,27 @@ fn observed(graph: &Graph, value: ValueId, internal: Option<nxrt_ir::NodeId>) ->
             .any(|&(user, _)| Some(user) != internal)
 }
 
-struct Proof {
-    slots: Slots,
-    spec: rms_norm::Spec,
+nxrt_ir::define_operator!(pub(crate) ResidualCall, DOMAIN,OP,1,
+    inputs [lhs,rhs,scale], optional [], outputs [residual,normalized], optional [],
+    attributes [epsilon:f32="epsilon"=>1e-5]);
+
+struct DenseResidual;
+impl nxrt_ep_api::registry::KernelSpec for DenseResidual {
+    type Op<'g> = ResidualCall;
+    type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
+    fn admits(&self, op: &ResidualCall, g: &Graph) -> bool {
+        let slots = Slots {
+            inputs: [op.lhs, op.rhs, op.scale],
+            outputs: [op.residual, op.normalized],
+        };
+        op.epsilon.is_finite()
+            && op.epsilon >= 0.
+            && op.residual != op.normalized
+            && slots.outputs.iter().all(|v| !slots.inputs.contains(v))
+            && check_values(g, slots, &rms_norm::Spec::final_axis(op.epsilon)).is_ok()
+    }
 }
 
 pub(crate) fn matches(node: &Node) -> bool {
@@ -170,34 +169,22 @@ fn check_values(graph: &Graph, slots: Slots, spec: &rms_norm::Spec) -> Result<()
 }
 
 pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<rms_norm::Spec> {
-    let ([Some(lhs), Some(rhs), Some(scale)], [Some(residual), Some(normalized)]) =
-        (node.inputs(), node.outputs())
-    else {
+    if opset != 1
+        || !matches(node)
+        || graph.opset_import(DOMAIN) != Some(1)
+        || !graph
+            .try_node(node.id())
+            .is_some_and(|n| std::ptr::eq(n, node))
+    {
         return Err(unsupported(
-            "compile the original Add/RMSNormalization graph with three inputs and two outputs",
+            "bind a graph-owned revision 1 ResidualRms call before kernel selection",
         ));
-    };
-    let slots = Slots {
-        inputs: [*lhs, *rhs, *scale],
-        outputs: [*residual, *normalized],
-    };
-    let Some(proof) = node
-        .runtime_artifact::<Proof>()
-        .filter(|proof| proof.slots == slots)
-        .filter(|_| {
-            matches(node)
-                && opset == 1
-                && node.overload.is_empty()
-                && node.attributes.is_empty()
-                && graph.owns_required_runtime_artifact(node)
-        })
-    else {
-        return Err(unsupported(
-            "missing graph-owned proof for these ordered slots; compile the original Add/RMSNormalization graph",
-        ));
-    };
-    check_values(graph, slots, &proof.spec)?;
-    Ok(proof.spec)
+    }
+    let selected = nxrt_ep_api::registry::select_typed_node(&[DenseResidual],graph,node,graph)
+        .ok_or_else(||unsupported(
+            "bind three dense FP32 operands and two distinct equal-shape results with a final-axis scale and finite nonnegative epsilon",
+        ))?;
+    Ok(rms_norm::Spec::final_axis(selected.op.epsilon))
 }
 
 pub(crate) fn replay_spec(
@@ -239,6 +226,7 @@ pub(crate) fn replay_spec(
     Ok((spec, width))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct ResidualRms {
     pub(crate) spec: rms_norm::Spec,
     pub(crate) kernel: Arc<HipKernel>,
@@ -246,6 +234,7 @@ pub(crate) struct ResidualRms {
     pub(crate) retained: Option<(GraphApi, usize)>,
 }
 
+#[cfg(target_os = "linux")]
 impl ResidualRms {
     pub(crate) fn replay_width(&self) -> Option<usize> {
         self.retained
@@ -265,6 +254,7 @@ impl ResidualRms {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Kernel for ResidualRms {
     fn supports_metadata_output_shapes(&self) -> bool {
         true
@@ -305,6 +295,7 @@ impl Kernel for ResidualRms {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DeviceRecordingKernel for ResidualRms {
     fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
         let (api, _) = self
@@ -329,6 +320,7 @@ impl DeviceRecordingKernel for ResidualRms {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl ResidualRms {
     fn execute_bound(
         &self,
@@ -445,7 +437,7 @@ mod tests {
     use nxrt_ir::{Attribute, Dim, NodeId, static_shape};
 
     #[test]
-    fn preserves_both_live_slots_with_proof_and_declines_unproved_metadata() {
+    fn reloaded_residual_preserves_both_live_slots_and_rechecks_metadata() {
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
         let s = Dim::Symbolic(graph.intern_symbol("s"));
@@ -465,6 +457,8 @@ mod tests {
         norm.attributes
             .insert("epsilon".into(), Attribute::Float(1e-4));
         let norm = graph.insert_node(norm);
+        #[cfg(feature = "fusion-ablation")]
+        crate::closed::check_ablation(&graph, crate::fusion::Rules::AmdgpuFuseResidualRms, 1);
         let [proposal] = Fuse
             .closed_replacements(&graph)
             .unwrap()
@@ -498,5 +492,34 @@ mod tests {
             check_node(&graph, graph.node(norm), 1).unwrap().epsilon,
             1e-4
         );
+        assert!(!graph.node(norm).has_runtime_artifact());
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+        drop(graph);
+        let mut graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+        let id = graph.value(graph.outputs()[0]).producer().unwrap();
+        let n = graph.node(id);
+        assert_eq!(
+            n.outputs(),
+            [Some(graph.outputs()[1]), Some(graph.outputs()[0])]
+        );
+        assert_eq!(check_node(&graph, n, 1).unwrap().epsilon, 1e-4);
+        assert!(check_node(&graph, n, 2).is_err());
+        assert!(replay_spec(&graph, n, 1).is_err());
+        let b = n.inputs()[1].unwrap();
+        let shape = graph.value(b).shape().to_vec();
+        graph.value_mut(b).set_shape(static_shape([17]));
+        assert!(check_node(&graph, graph.node(id), 1).is_err());
+        graph.value_mut(b).set_shape(shape);
+        for bad in [
+            Attribute::Float(-1.),
+            Attribute::Float(f32::NAN),
+            Attribute::Int(1),
+        ] {
+            graph
+                .node_mut(id)
+                .attributes_mut()
+                .insert("epsilon".into(), bad);
+            assert!(check_node(&graph, graph.node(id), 1).is_err());
+        }
     }
 }

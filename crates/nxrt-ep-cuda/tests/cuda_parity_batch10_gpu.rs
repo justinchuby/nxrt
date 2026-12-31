@@ -323,34 +323,26 @@ fn lp_normalization_supported_dtypes_are_admitted_across_opsets_gpu() {
         &[3.0, 4.0, 0.0, 0.0, 0.0, 5.0],
     )];
     let outputs = vec![(DataType::BFloat16, vec![2, 3])];
-    let attrs = vec![("fused_reduce_chain", Attribute::Int(1))];
-    let (graph, node_id) = build_graph("LpNormalization", "", 21, &inputs, &outputs, &attrs);
+    let attrs = vec![
+        ("axis", Attribute::Int(-1)),
+        ("round_square", Attribute::Int(0)),
+    ];
+    let domain = "pkg.nxrt._private.cuda";
+    let (graph, node_id) = build_graph("RoundedL2", domain, 1, &inputs, &outputs, &attrs);
     let model = Model::new(&graph);
     let claim = ep.supports_op(
         model.graph.node(node_id),
-        21,
+        1,
         &[static_shape([2, 3])],
         &[DataType::BFloat16],
         &[],
     );
     assert!(
         claim.is_supported(),
-        "optimizer-created BF16 LpNormalization must remain claimable: {:?}",
+        "BF16 RoundedL2 must remain claimable: {:?}",
         claim.reason()
     );
-    let cuda = run_cuda(
-        &ep,
-        "LpNormalization",
-        "",
-        21,
-        &inputs,
-        &outputs,
-        &[
-            ("axis", Attribute::Int(-1)),
-            ("p", Attribute::Int(2)),
-            ("fused_reduce_chain", Attribute::Int(1)),
-        ],
-    );
+    let cuda = run_cuda(&ep, "RoundedL2", domain, 1, &inputs, &outputs, &attrs);
     assert_close(
         "optimizer-created LpNormalization independent golden",
         DataType::BFloat16,

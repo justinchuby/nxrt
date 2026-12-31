@@ -16,11 +16,15 @@ cargo_args=(--locked)
 while (( $# )); do
     case "$1" in
         --release) profile=release; cargo_args+=(--release) ;;
+        --workflow) features=workflow ;;
         --genai) features=genai ;;
-        *) echo "Usage: $0 [--release] [--genai]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--release] [--workflow|--genai]" >&2; exit 2 ;;
     esac
     shift
 done
+if [[ $features != sdk ]]; then
+    cp crates/nxrt-capi/include/nxrt_workflow.h "$work/Headers/"
+fi
 if [[ $features == genai ]]; then
     cp crates/nxrt-genai-capi/include/onnx_genai.h "$work/Headers/"
 fi

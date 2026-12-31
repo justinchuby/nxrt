@@ -49,7 +49,9 @@ use nxrt_loader::{OnnxLoadLimits, WeightStore};
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
 use crate::placement::{EpCandidate, LoweredCoverCost, PlacementControl, PlacementPlanner};
-use crate::plugin_provider::{DeviceRegionPorts, StrictDeviceAdmission, StrictDeviceRegionOffer};
+use crate::plugin_provider::{
+    DeviceBatch, DeviceRegionPorts, StrictDeviceAdmission, StrictDeviceRegionOffer,
+};
 use crate::session_plan::{NativeRegions, RecordingOwner, SessionPlan};
 use crate::tensor::{DeviceIoBinding, Tensor};
 
@@ -77,6 +79,7 @@ mod program;
 mod fixed_append;
 mod host_bindings;
 mod residents;
+pub use residents::RegionBoundaryMemoryStats;
 mod shared;
 mod storage;
 mod transfers;
@@ -103,7 +106,7 @@ pub use decisions::{
     PlacementDecision, classify_placement, guard_heterogeneous_fallback, placement_summary,
 };
 pub(crate) use decisions::{place_regions, standalone_shape_refusal};
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use device_cover::checked_device_proposal_members;
 use device_cover::{AutomaticDeviceCoverDecline, DeviceSelection, OrderedCuts};
 pub(crate) use device_cover::{
@@ -111,7 +114,6 @@ pub(crate) use device_cover::{
     OrderedDeviceOffers, PinnedDeviceHostAssignment, RegionSource,
 };
 use device_dispatch::DeviceSubmission;
-pub use execution::execute;
 use execution::{ProducerlessSource, Publication};
 use extraction::{
     extract_compiled_host_region, extract_subgraph, preserves_host_ports, subgraph_value_name,
@@ -161,14 +163,13 @@ use partitions::{
 };
 pub use partitions::{HeterogeneousPlan, Partition, Transfer};
 pub(crate) use partitions::{HostCompilerFork, MixedHostWorkCache};
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use ports::FixedSpan;
 use ports::{
     CompletedBatch, DeviceBindings, DeviceCall, DevicePorts, DeviceWorkspace, FixedPorts,
     FixedSequence, FixedSequencePolicy, FixedSequences, InputSource, NativeRegionId, OutputSlot,
     ProducerPort, ReadbackUse, RegionInput, RegionRelease, RegionStep, RegionTarget,
-    can_share_fence, host_output_copy, plan_inline_destinations,
-    resident_device_stream_requirement, synchronous_device_cut_resident_input,
+    can_share_fence, device_stream_refusal, host_output_copy, plan_inline_destinations,
 };
 pub(crate) use ports::{DeviceLane, host_regions_publish_all_outputs};
 use priority::{

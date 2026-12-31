@@ -41,12 +41,20 @@ fn invalid(reason: impl std::fmt::Display) -> EpError {
 }
 
 pub(super) fn matches(node: &Node) -> bool {
-    node.domain() == RUNTIME_DOMAIN
-        && matches!(node.op_type.as_str(), OP | HALF_OP)
-        && node.version == Some(1)
+    matches_at(node, 0)
 }
 
-struct Matrix {
+/// Serialized nodes usually inherit the graph import. A locally generated
+/// projection can instead have a version independent of its source domain.
+pub(super) fn matches_at(node: &Node, imported: u64) -> bool {
+    node.domain() == RUNTIME_DOMAIN
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && matches!(node.op_type.as_str(), OP | HALF_OP)
+        && node.local_opset().unwrap_or(imported) == 1
+}
+
+pub(crate) struct Matrix {
     n: usize,
     k: usize,
     row_bytes: usize,
@@ -55,6 +63,24 @@ struct Matrix {
 }
 
 impl Matrix {
+    /// The logical call determines the descriptor for all of its banks.
+    /// Require exact byte lengths before the shader reads packed words.
+    pub(crate) fn packed_banks<const N: usize>(
+        n: usize,
+        k: usize,
+        format: Format,
+        lengths: [usize; N],
+    ) -> Option<Self> {
+        let matrix = Self::with_format(n, k, DataType::Uint8, Some(format)).ok()?;
+        let bytes = matrix.row_bytes * n;
+        (matches!(format, Format::Q4_0 | Format::Q8_0)
+            && N > 0
+            && lengths == [bytes; N]
+            && bytes.is_multiple_of(4)
+            && bytes <= (i32::MAX - 48) as usize)
+            .then_some(matrix)
+    }
+
     fn from_node(node: &Node) -> Result<Self> {
         if node.op_type == HALF_OP {
             let ([n, k], dtype) = half_metadata(node).map_err(invalid)?;
@@ -66,6 +92,13 @@ impl Matrix {
                 ));
             }
             return Self::new(n, k, dtype);
+        }
+        use nxrt_ir::packed_arithmetic::ActivationArithmetic;
+        if ActivationArithmetic::from_node(node).map_err(invalid)? != ActivationArithmetic::Float32
+        {
+            return Err(invalid(
+                "Drift PackedMatMul requires float32 activation arithmetic. Select a provider that supports integer activations",
+            ));
         }
         let metadata = Metadata::from_node(node).map_err(invalid)?;
         let [n, k] = *metadata.shape() else {
@@ -80,7 +113,7 @@ impl Matrix {
         Self::with_format(n, k, DataType::Uint8, Some(format))
     }
 
-    fn new(n: usize, k: usize, weights: DataType) -> Result<Self> {
+    pub(crate) fn new(n: usize, k: usize, weights: DataType) -> Result<Self> {
         let format = (weights == DataType::Uint8).then_some(Format::Q8_0);
         Self::with_format(n, k, weights, format)
     }
@@ -164,11 +197,8 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
 /// The weight port retains its original GGUF bytes, viewed as little-endian words.
 pub(crate) fn accepts_graph(node: &Node) -> bool {
     matches(node)
-        && Matrix::from_node(node).is_ok_and(|m| {
-            m.weights != DataType::Float32
-                && (m.n * m.row_bytes).is_multiple_of(4)
-                && m.format.is_none_or(|f| !packed_codecs::iq::needs_grid(f))
-        })
+        && Matrix::from_node(node)
+            .is_ok_and(|m| m.weights != DataType::Float32 && (m.n * m.row_bytes).is_multiple_of(4))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -215,8 +245,38 @@ pub(crate) fn emit_graph_with_gate(
     scalar_sigmoid_gate: Option<&crate::drift::builder::Value>,
     input_gate: Option<&crate::drift::builder::Value>,
 ) -> Result<crate::drift::builder::Value> {
+    emit_matrix(
+        builder,
+        &Matrix::from_node(node)?,
+        activation,
+        weights,
+        input_shape,
+        (weight_dtype, weight_shape),
+        output_shape,
+        subgroup,
+        activation_matches_weights,
+        head_view,
+        scalar_sigmoid_gate,
+        input_gate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_matrix(
+    builder: &mut crate::drift::builder::Builder,
+    matrix: &Matrix,
+    activation: &crate::drift::builder::Value,
+    weights: &crate::drift::builder::Value,
+    input_shape: &[usize],
+    (weight_dtype, weight_shape): (DataType, &[usize]),
+    output_shape: &[usize],
+    subgroup: bool,
+    activation_matches_weights: bool,
+    head_view: Option<[i32; 3]>,
+    scalar_sigmoid_gate: Option<&crate::drift::builder::Value>,
+    input_gate: Option<&crate::drift::builder::Value>,
+) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
-    let matrix = Matrix::from_node(node)?;
     let Some((&depth, prefix)) = input_shape.split_last() else {
         return Err(invalid(
             "whole-graph projection needs an activation channel axis",
@@ -248,7 +308,7 @@ pub(crate) fn emit_graph_with_gate(
     }
     let wire_words = i32::try_from(weight_bytes / 4)
         .map_err(|_| invalid("packed word count exceeds GPU limits"))?;
-    if weight_bytes % 4 != 0 || weights.shape() != [1, 1, 1, wire_words] {
+    if !weight_bytes.is_multiple_of(4) || weights.shape() != [1, 1, 1, wire_words] {
         return Err(invalid(
             "whole-graph weight port must preserve the exact word-aligned input bytes",
         ));
@@ -304,270 +364,374 @@ pub(crate) fn emit_graph_with_gate(
         (builder.reshape(activation, activation_wire)?, None)
     };
     if matrix.weights != DataType::Uint8 {
-        let result = if rows == 1 && depth.is_multiple_of(8) && subgroup {
-            // Single-dispatch subgroup-parallel BF16/F16 GEMV: each 32-lane
-            // simdgroup computes four output columns (one float4 slice) while
-            // reading x once and loading 16-byte (8-element) weight vectors.
-            let slices = columns.div_ceil(4);
-            let vec8 = depth / 8;
-            let sg_per_slice = if slices >= 512 || vec8 < 64 {
-                1usize
-            } else if slices < 128 && vec8 >= 256 && builder.supports_x_workgroup(256)? {
-                8
-            } else if slices < 128 && vec8 >= 128 && builder.supports_x_workgroup(128)? {
-                4
-            } else if builder.supports_x_workgroup(64)? {
-                2
-            } else {
-                1
-            };
-            let (launch, group, source) = if sg_per_slice == 1 {
-                let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
-                    4usize
-                } else {
+        use nxrt_ep_api::registry::try_select_kernel;
+        enum Half {
+            Vector8,
+            Partial4,
+            Verify8,
+            Short4,
+            WideTile,
+            NarrowTile,
+            General,
+        }
+        // Keep the reduction and intermediate precision of each implementation.
+        // Check device limits lazily, in priority order.
+        const KERNELS: &[Half] = &[
+            Half::Vector8,
+            Half::Partial4,
+            Half::Verify8,
+            Half::Short4,
+            Half::WideTile,
+            Half::NarrowTile,
+            Half::General,
+        ];
+        let choice = try_select_kernel(KERNELS, |kind| -> Result<bool> {
+            Ok(match kind {
+                Half::Vector8 => rows == 1 && depth.is_multiple_of(8) && subgroup,
+                Half::Partial4 => rows == 1 && depth.is_multiple_of(4),
+                Half::Verify8 => {
+                    subgroup
+                        && (2..=8).contains(&rows)
+                        && depth.is_multiple_of(8)
+                        && builder.supports_x_workgroup(32)?
+                }
+                Half::Short4 => {
+                    subgroup
+                        && (2..=3).contains(&rows)
+                        && depth.is_multiple_of(4)
+                        && builder.supports_x_workgroup(32)?
+                }
+                Half::WideTile => {
+                    subgroup
+                        && rows >= 4
+                        && depth.is_multiple_of(32)
+                        && columns >= 8
+                        && builder.supports_x_workgroup(128)?
+                }
+                Half::NarrowTile => {
+                    subgroup
+                        && rows >= 4
+                        && depth.is_multiple_of(8)
+                        && columns < 8
+                        && builder.supports_x_workgroup(128)?
+                }
+                Half::General => true,
+            })
+        })?;
+        let result = match choice.expect("unconditional general kernel").implementation {
+            Half::Vector8 => {
+                // Single-dispatch subgroup-parallel BF16/F16 GEMV: each 32-lane
+                // simdgroup computes four output columns (one float4 slice) while
+                // reading x once and loading 16-byte (8-element) weight vectors.
+                let slices = columns.div_ceil(4);
+                let vec8 = depth / 8;
+                let sg_per_slice = if slices >= 512 || vec8 < 64 {
                     1usize
-                };
-                let wg_threads = (sg_per_wg * 32) as u32;
-                let groups_z = slices.div_ceil(sg_per_wg) as u32;
-                (
-                    Some([wg_threads, 1, groups_z]),
-                    Some([wg_threads, 1, 1]),
-                    metal_half_gemv_4col(matrix.weights, columns, depth, sg_per_wg),
-                )
-            } else {
-                let wg_threads = (sg_per_slice * 32) as u32;
-                (
-                    Some([wg_threads, 1, slices as u32]),
-                    Some([wg_threads, 1, 1]),
-                    metal_half_gemv_4col_split(matrix.weights, columns, depth, sg_per_slice),
-                )
-            };
-            // SAFETY: metal_half_gemv reads one activation row and indexes only
-            // validated word-aligned packed BF16/F16 weight extents.
-            unsafe {
-                builder.shader(
-                    &source,
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    launch,
-                    group,
-                )
-            }?[0]
-                .clone()
-        } else if rows == 1 && depth.is_multiple_of(4) {
-            let partials = depth.div_ceil(HALF_VALUES_PER_PARTIAL).min(MAX_PARTIALS);
-            // The native sum combines sixteen partials in increasing order.
-            // Keep those partials local for narrow, otherwise dispatch-bound projections.
-            let fused = partials == 16
-                && columns.div_ceil(4) <= 32
-                && subgroup
-                && builder.supports_x_workgroup(16)?;
-            let partial_shape = [
-                1,
-                if fused { 1 } else { partials as i32 },
-                1,
-                columns as i32,
-            ];
-            let launch = fused.then_some([16, 1, columns.div_ceil(4) as u32]);
-            let group = fused.then_some([16, 1, 1]);
-            // SAFETY: half_dot reads one row and indexes only validated packed words.
-            let partial = unsafe {
-                builder.shader(
-                    &half_dot(matrix.weights, columns, depth, partials, fused, subgroup),
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(partial_shape, Scalar::F32)?)],
-                    launch,
-                    group,
-                )
-            }?;
-            if fused || partials == 1 {
-                partial[0].clone()
-            } else {
-                builder.reduce(crate::drift::builder::Reduction::Sum, &partial[0], 1 << 1)?
-            }
-        } else if subgroup
-            && (2..=8).contains(&rows)
-            && depth.is_multiple_of(8)
-            && builder.supports_x_workgroup(32)?
-        {
-            // Small-M BF16/F16 weight-reusing GEMM (for speculative verify S=2..8):
-            // each 32-lane simdgroup owns 4 columns and reuses every 16-byte weight
-            // load across all `rows` tokens, with K-split for narrow matrices.
-            let slices = columns.div_ceil(4);
-            let vec8 = depth / 8;
-            let sg_per_slice = if slices >= 256 || vec8 < 32 {
-                1usize
-            } else if slices < 128 && vec8 >= 256 && builder.supports_x_workgroup(256)? {
-                8
-            } else if slices <= 128 && vec8 >= 128 && builder.supports_x_workgroup(128)? {
-                4
-            } else if builder.supports_x_workgroup(64)? {
-                2
-            } else {
-                1
-            };
-            let (launch, group, source) = if sg_per_slice == 1 {
-                let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
-                    4usize
-                } else {
-                    1usize
-                };
-                let wg_threads = (sg_per_wg * 32) as u32;
-                (
-                    Some([wg_threads, 1, slices.div_ceil(sg_per_wg) as u32]),
-                    Some([wg_threads, 1, 1]),
-                    metal_half_gemm_small_m(matrix.weights, rows, columns, depth, sg_per_wg, 1),
-                )
-            } else {
-                let wg_threads = (sg_per_slice * 32) as u32;
-                (
-                    Some([wg_threads, 1, slices as u32]),
-                    Some([wg_threads, 1, 1]),
-                    metal_half_gemm_small_m(matrix.weights, rows, columns, depth, 1, sg_per_slice),
-                )
-            };
-            // SAFETY: validated packed BF16/F16 weight layout and 8-aligned depth.
-            unsafe {
-                builder.shader(
-                    &source,
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    launch,
-                    group,
-                )
-            }?[0]
-                .clone()
-        } else if subgroup
-            && (2..=3).contains(&rows)
-            && depth.is_multiple_of(4)
-            && builder.supports_x_workgroup(32)?
-        {
-            // Reuse each weight vector across the short row tile while
-            // accumulating in the order of the native F32 convolution.
-            // SAFETY: every workgroup owns output slices across all input
-            // rows, and the aligned packed weight layout was validated above.
-            unsafe {
-                builder.shader(
-                    &half_short_prefill(matrix.weights, columns, depth, rows),
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    Some([32, 1, columns.div_ceil(32) as u32]),
-                    Some([32, 1, 1]),
-                )
-            }?[0]
-                .clone()
-        } else if subgroup
-            && rows >= 4
-            && depth.is_multiple_of(32)
-            && columns >= 8
-            && builder.supports_x_workgroup(128)?
-        {
-            // Both tensor paths stage the activation in the filter dtype.
-            // An FP32 input may only take this path after a matching widening cast.
-            let tensor_ops = activation_matches_weights && builder.supports_tensor_ops()?;
-            if tensor_ops
-                && let Some(x_packed) =
-                    builder.pack_half_rowmajor(&activation, matrix.weights, rows, depth)?
-            {
-                let split_k: usize = if depth >= 8192
-                    && rows <= 64
-                    && columns >= 32
-                    && columns.is_multiple_of(32)
-                    && (rows.div_ceil(64) * columns.div_ceil(32)) <= 256
-                {
-                    if depth.is_multiple_of(3072) {
-                        3
-                    } else if depth.is_multiple_of(4096) {
-                        4
-                    } else if depth.is_multiple_of(2048) {
-                        2
-                    } else {
-                        1
-                    }
+                } else if slices < 128 && vec8 >= 256 && builder.supports_x_workgroup(256)? {
+                    8
+                } else if slices < 128 && vec8 >= 128 && builder.supports_x_workgroup(128)? {
+                    4
+                } else if builder.supports_x_workgroup(64)? {
+                    2
                 } else {
                     1
                 };
-                let split_words = if split_k > 1 {
-                    split_k
-                        .checked_mul(rows)
-                        .and_then(|v| v.checked_mul(columns))
-                        .and_then(|v| i32::try_from(v).ok())
+                let (launch, group, source) = if sg_per_slice == 1 {
+                    let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
+                        4usize
+                    } else {
+                        1usize
+                    };
+                    let wg_threads = (sg_per_wg * 32) as u32;
+                    let groups_z = slices.div_ceil(sg_per_wg) as u32;
+                    (
+                        Some([wg_threads, 1, groups_z]),
+                        Some([wg_threads, 1, 1]),
+                        metal_half_gemv_4col(matrix.weights, columns, depth, sg_per_wg),
+                    )
+                } else {
+                    let wg_threads = (sg_per_slice * 32) as u32;
+                    (
+                        Some([wg_threads, 1, slices as u32]),
+                        Some([wg_threads, 1, 1]),
+                        metal_half_gemv_4col_split(matrix.weights, columns, depth, sg_per_slice),
+                    )
+                };
+                // SAFETY: metal_half_gemv reads one activation row and indexes only
+                // validated word-aligned packed BF16/F16 weight extents.
+                unsafe {
+                    builder.shader(
+                        &source,
+                        &[(c"x", &activation), (c"weights", weights)],
+                        &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                        launch,
+                        group,
+                    )
+                }?[0]
+                    .clone()
+            }
+            Half::Partial4 => {
+                let partials = depth.div_ceil(HALF_VALUES_PER_PARTIAL).min(MAX_PARTIALS);
+                // The native sum combines sixteen partials in increasing order.
+                // Keep those partials local for narrow, otherwise dispatch-bound projections.
+                let fused = partials == 16
+                    && columns.div_ceil(4) <= 32
+                    && subgroup
+                    && builder.supports_x_workgroup(16)?;
+                let partial_shape = [
+                    1,
+                    if fused { 1 } else { partials as i32 },
+                    1,
+                    columns as i32,
+                ];
+                let launch = fused.then_some([16, 1, columns.div_ceil(4) as u32]);
+                let group = fused.then_some([16, 1, 1]);
+                // SAFETY: half_dot reads one row and indexes only validated packed words.
+                let partial = unsafe {
+                    builder.shader(
+                        &half_dot(matrix.weights, columns, depth, partials, fused, subgroup),
+                        &[(c"x", &activation), (c"weights", weights)],
+                        &[(c"output", Tensor::new(partial_shape, Scalar::F32)?)],
+                        launch,
+                        group,
+                    )
+                }?;
+                if fused || partials == 1 {
+                    partial[0].clone()
+                } else {
+                    builder.reduce(crate::drift::builder::Reduction::Sum, &partial[0], 1 << 1)?
+                }
+            }
+            Half::Verify8 => {
+                // Small-M BF16/F16 weight-reusing GEMM (for speculative verify S=2..8):
+                // each 32-lane simdgroup owns 4 columns and reuses every 16-byte weight
+                // load across all `rows` tokens, with K-split for narrow matrices.
+                let slices = columns.div_ceil(4);
+                let vec8 = depth / 8;
+                let sg_per_slice = if slices >= 256 || vec8 < 32 {
+                    1usize
+                } else if slices < 128 && vec8 >= 256 && builder.supports_x_workgroup(256)? {
+                    8
+                } else if slices <= 128 && vec8 >= 128 && builder.supports_x_workgroup(128)? {
+                    4
+                } else if builder.supports_x_workgroup(64)? {
+                    2
+                } else {
+                    1
+                };
+                let (launch, group, source) = if sg_per_slice == 1 {
+                    let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
+                        4usize
+                    } else {
+                        1usize
+                    };
+                    let wg_threads = (sg_per_wg * 32) as u32;
+                    (
+                        Some([wg_threads, 1, slices.div_ceil(sg_per_wg) as u32]),
+                        Some([wg_threads, 1, 1]),
+                        metal_half_gemm_small_m(matrix.weights, rows, columns, depth, sg_per_wg, 1),
+                    )
+                } else {
+                    let wg_threads = (sg_per_slice * 32) as u32;
+                    (
+                        Some([wg_threads, 1, slices as u32]),
+                        Some([wg_threads, 1, 1]),
+                        metal_half_gemm_small_m(
+                            matrix.weights,
+                            rows,
+                            columns,
+                            depth,
+                            1,
+                            sg_per_slice,
+                        ),
+                    )
+                };
+                // SAFETY: validated packed BF16/F16 weight layout and 8-aligned depth.
+                unsafe {
+                    builder.shader(
+                        &source,
+                        &[(c"x", &activation), (c"weights", weights)],
+                        &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                        launch,
+                        group,
+                    )
+                }?[0]
+                    .clone()
+            }
+            Half::Short4 => {
+                // Reuse each weight vector across the short row tile while
+                // accumulating in the order of the native F32 convolution.
+                // SAFETY: every workgroup owns output slices across all input
+                // rows, and the aligned packed weight layout was validated above.
+                unsafe {
+                    builder.shader(
+                        &half_short_prefill(matrix.weights, columns, depth, rows),
+                        &[(c"x", &activation), (c"weights", weights)],
+                        &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                        Some([32, 1, columns.div_ceil(32) as u32]),
+                        Some([32, 1, 1]),
+                    )
+                }?[0]
+                    .clone()
+            }
+            Half::WideTile => {
+                // Repack widened activations at their original precision. For large
+                // native FP32 inputs, amortize a cached BHWC4-to-row-major reshape
+                // across the output tiles without narrowing the activation.
+                let tensor_ops = activation_matches_weights && builder.supports_tensor_ops()?;
+                let mixed = !activation_matches_weights
+                    && mixed_projection_fits(rows, columns, depth)
+                    && builder.supports_tensor_ops()?;
+                let packed = if mixed {
+                    Some(builder.reshape(&activation, [1, rows as i32, (depth / 4) as i32, 4])?)
+                } else if tensor_ops {
+                    builder.pack_half_rowmajor(&activation, matrix.weights, rows, depth)?
                 } else {
                     None
                 };
-                if let Some(partial_words) = split_words {
-                    let tile_m = if rows >= 48 { 64 } else { 32 };
-                    let row_tiles = rows.div_ceil(tile_m);
-                    let col_tiles = columns.div_ceil(32);
-                    let k_chunk = depth / split_k;
-                    let mm_source = metal_half_gemm_m4_direct_splitk(
-                        matrix.weights,
-                        rows,
-                        columns,
-                        depth,
-                        tile_m,
-                        row_tiles,
-                        k_chunk,
-                    );
-                    // SAFETY: `x_packed`, `weights`, and `partial` are contiguous
-                    // flat buffers covering `[rows, depth]`, `[columns, depth]`,
-                    // and `[split_k, rows, columns]` respectively (`columns % 32 == 0`).
-                    let partial = unsafe {
-                        builder.shader(
-                            &mm_source,
-                            &[(c"x", &x_packed), (c"weights", weights)],
-                            &[(
-                                c"output",
-                                Tensor::new([1, 1, 1, partial_words], Scalar::F32)?,
-                            )],
-                            Some([128, (split_k * row_tiles) as u32, col_tiles as u32]),
-                            Some([128, 1, 1]),
-                        )
-                    }?[0]
-                        .clone();
-                    let slices = columns / 4;
-                    let red_wg = if slices >= 256 && builder.supports_x_workgroup(256)? {
-                        256usize
+                if let Some(x_packed) = packed {
+                    // Split-K only handles short rows with matching half inputs.
+                    let split_k: usize = if depth >= 8192
+                        && rows <= 64
+                        && columns >= 32
+                        && columns.is_multiple_of(32)
+                        && (rows.div_ceil(64) * columns.div_ceil(32)) <= 256
+                    {
+                        if depth.is_multiple_of(3072) {
+                            3
+                        } else if depth.is_multiple_of(4096) {
+                            4
+                        } else if depth.is_multiple_of(2048) {
+                            2
+                        } else {
+                            1
+                        }
                     } else {
-                        128usize
+                        1
                     };
-                    let red_source = metal_half_gemm_splitk_reduce(rows, slices, split_k, red_wg);
-                    // SAFETY: reduces `split_k` contiguous `[rows, slices]` float4
-                    // slices from `partial` into `args.output` `[1, 1, rows, columns]`.
-                    unsafe {
-                        builder.shader(
-                            &red_source,
-                            &[(c"partial", &partial)],
-                            &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                            Some([red_wg as u32, rows as u32, slices.div_ceil(red_wg) as u32]),
-                            Some([red_wg as u32, 1, 1]),
-                        )
-                    }?[0]
-                        .clone()
+                    let split_words = if split_k > 1 {
+                        split_k
+                            .checked_mul(rows)
+                            .and_then(|v| v.checked_mul(columns))
+                            .and_then(|v| i32::try_from(v).ok())
+                    } else {
+                        None
+                    };
+                    if let Some(partial_words) = split_words {
+                        let tile_m = if rows >= 48 { 64 } else { 32 };
+                        let row_tiles = rows.div_ceil(tile_m);
+                        let col_tiles = columns.div_ceil(32);
+                        let k_chunk = depth / split_k;
+                        let mm_source = metal_half_gemm_m4_direct_splitk(
+                            matrix.weights,
+                            rows,
+                            columns,
+                            depth,
+                            tile_m,
+                            row_tiles,
+                            k_chunk,
+                        );
+                        // SAFETY: `x_packed`, `weights`, and `partial` are contiguous
+                        // flat buffers covering `[rows, depth]`, `[columns, depth]`,
+                        // and `[split_k, rows, columns]` respectively (`columns % 32 == 0`).
+                        let partial = unsafe {
+                            builder.shader(
+                                &mm_source,
+                                &[(c"x", &x_packed), (c"weights", weights)],
+                                &[(
+                                    c"output",
+                                    Tensor::new([1, 1, 1, partial_words], Scalar::F32)?,
+                                )],
+                                Some([128, (split_k * row_tiles) as u32, col_tiles as u32]),
+                                Some([128, 1, 1]),
+                            )
+                        }?[0]
+                            .clone();
+                        let slices = columns / 4;
+                        let red_wg = if slices >= 256 && builder.supports_x_workgroup(256)? {
+                            256usize
+                        } else {
+                            128usize
+                        };
+                        let red_source =
+                            metal_half_gemm_splitk_reduce(rows, slices, split_k, red_wg);
+                        // SAFETY: reduces `split_k` contiguous `[rows, slices]` float4
+                        // slices from `partial` into `args.output` `[1, 1, rows, columns]`.
+                        unsafe {
+                            builder.shader(
+                                &red_source,
+                                &[(c"partial", &partial)],
+                                &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                                Some([red_wg as u32, rows as u32, slices.div_ceil(red_wg) as u32]),
+                                Some([red_wg as u32, 1, 1]),
+                            )
+                        }?[0]
+                            .clone()
+                    } else {
+                        let (tile_m, tile_n) = if rows >= 128 && columns >= 64 {
+                            (64usize, 64usize)
+                        } else if rows >= 48 && columns >= 32 {
+                            (64usize, 32usize)
+                        } else {
+                            (32usize, 32usize)
+                        };
+                        let row_tiles = rows.div_ceil(tile_m) as u32;
+                        let col_tiles = columns.div_ceil(tile_n) as u32;
+                        let source = metal_half_gemm_m4_direct(
+                            matrix.weights,
+                            mixed,
+                            rows,
+                            columns,
+                            depth,
+                            tile_m,
+                            tile_n,
+                        );
+                        // SAFETY: `x_packed` and `weights` are contiguous row-major
+                        // buffers (FP32 or matching half input, half weights).
+                        // Bounds are clamped via `dextents`.
+                        unsafe {
+                            builder.shader(
+                                &source,
+                                &[(c"x", &x_packed), (c"weights", weights)],
+                                &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                                Some([128, row_tiles, col_tiles]),
+                                Some([128, 1, 1]),
+                            )
+                        }?[0]
+                            .clone()
+                    }
                 } else {
-                    let (tile_m, tile_n) = if rows >= 128 && columns >= 64 {
-                        (64usize, 64usize)
-                    } else if rows >= 48 && columns >= 32 {
-                        (64usize, 32usize)
+                    let use_m4_32x32 =
+                        tensor_ops && (rows.div_ceil(64) * columns.div_ceil(64)) < 256;
+                    let (row_tiles, col_tiles, source) = if use_m4_32x32 {
+                        (
+                            rows.div_ceil(32) as u32,
+                            columns.div_ceil(32) as u32,
+                            metal_half_gemm_m4_32x32(matrix.weights, rows, columns, depth / 32),
+                        )
+                    } else if tensor_ops {
+                        (
+                            rows.div_ceil(64) as u32,
+                            columns.div_ceil(64) as u32,
+                            metal_half_gemm_m4_64x64(matrix.weights, rows, columns, depth / 32),
+                        )
                     } else {
-                        (32usize, 32usize)
+                        (
+                            rows.div_ceil(64) as u32,
+                            columns.div_ceil(32) as u32,
+                            metal_half_gemm_simdgroup_64x32(
+                                matrix.weights,
+                                rows,
+                                columns,
+                                depth / 32,
+                            ),
+                        )
                     };
-                    let row_tiles = rows.div_ceil(tile_m) as u32;
-                    let col_tiles = columns.div_ceil(tile_n) as u32;
-                    let source = metal_half_gemm_m4_direct(
-                        matrix.weights,
-                        rows,
-                        columns,
-                        depth,
-                        tile_m,
-                        tile_n,
-                    );
-                    // SAFETY: `x_packed` and `weights` are contiguous row-major
-                    // BF16/FP16 buffers with bounds clamped via `dextents`.
+                    // SAFETY: validated packed BF16/F16 weight layout and aligned depth.
                     unsafe {
                         builder.shader(
                             &source,
-                            &[(c"x", &x_packed), (c"weights", weights)],
+                            &[(c"x", &activation), (c"weights", weights)],
                             &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
                             Some([128, row_tiles, col_tiles]),
                             Some([128, 1, 1]),
@@ -575,73 +739,38 @@ pub(crate) fn emit_graph_with_gate(
                     }?[0]
                         .clone()
                 }
-            } else {
-                let use_m4_32x32 = tensor_ops && (rows.div_ceil(64) * columns.div_ceil(64)) < 256;
-                let (row_tiles, col_tiles, source) = if use_m4_32x32 {
-                    (
-                        rows.div_ceil(32) as u32,
-                        columns.div_ceil(32) as u32,
-                        metal_half_gemm_m4_32x32(matrix.weights, rows, columns, depth / 32),
-                    )
-                } else if tensor_ops {
-                    (
-                        rows.div_ceil(64) as u32,
-                        columns.div_ceil(64) as u32,
-                        metal_half_gemm_m4_64x64(matrix.weights, rows, columns, depth / 32),
-                    )
-                } else {
-                    (
-                        rows.div_ceil(64) as u32,
-                        columns.div_ceil(32) as u32,
-                        metal_half_gemm_simdgroup_64x32(matrix.weights, rows, columns, depth / 32),
-                    )
-                };
+            }
+            Half::NarrowTile => {
+                let row_groups = rows.div_ceil(4) as u32;
+                let source = metal_half_gemm_narrow(matrix.weights, rows, columns, depth);
                 // SAFETY: validated packed BF16/F16 weight layout and aligned depth.
                 unsafe {
                     builder.shader(
                         &source,
                         &[(c"x", &activation), (c"weights", weights)],
                         &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                        Some([128, row_tiles, col_tiles]),
+                        Some([128, row_groups, 1]),
                         Some([128, 1, 1]),
                     )
                 }?[0]
                     .clone()
             }
-        } else if subgroup
-            && rows >= 4
-            && depth.is_multiple_of(8)
-            && columns < 8
-            && builder.supports_x_workgroup(128)?
-        {
-            let row_groups = rows.div_ceil(4) as u32;
-            let source = metal_half_gemm_narrow(matrix.weights, rows, columns, depth);
-            // SAFETY: validated packed BF16/F16 weight layout and aligned depth.
-            unsafe {
-                builder.shader(
-                    &source,
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    Some([128, row_groups, 1]),
-                    Some([128, 1, 1]),
-                )
-            }?[0]
-                .clone()
-        } else {
-            // SAFETY: half_transpose emits a checked [K,N] matrix from the validated packed words.
-            let rhs = unsafe {
-                builder.shader(
-                    &half_transpose(matrix.weights, depth),
-                    &[(c"weights", weights)],
-                    &[(
-                        c"output",
-                        Tensor::new([1, 1, depth as i32, columns as i32], Scalar::F32)?,
-                    )],
-                    None,
-                    None,
-                )
-            }?;
-            builder.matmul(&activation, &rhs[0])?
+            Half::General => {
+                // SAFETY: half_transpose emits a checked [K,N] matrix from the validated packed words.
+                let rhs = unsafe {
+                    builder.shader(
+                        &half_transpose(matrix.weights, depth),
+                        &[(c"weights", weights)],
+                        &[(
+                            c"output",
+                            Tensor::new([1, 1, depth as i32, columns as i32], Scalar::F32)?,
+                        )],
+                        None,
+                        None,
+                    )
+                }?;
+                builder.matmul(&activation, &rhs[0])?
+            }
         };
         return builder.reshape(&result, output_shape);
     }
@@ -652,10 +781,20 @@ pub(crate) fn emit_graph_with_gate(
         }
         let (block, _) = format.block();
         let blocks = depth / block;
+        let table = packed_codecs::iq::needs_grid(format)
+            .then(|| builder.iq_table())
+            .transpose()?;
+        let mut inputs = vec![(c"x", &activation), (c"weights", weights)];
+        inputs.extend(table.as_ref().map(|value| (c"iq_table", value)));
         if subgroup
             && matches!(
                 format,
-                Format::Q4_0 | Format::Q4K | Format::Q5K | Format::Q6K
+                Format::Q4_0
+                    | Format::Q4K
+                    | Format::Q5K
+                    | Format::Q6K
+                    | Format::Iq4Xs
+                    | Format::Iq3S
             )
             && rows <= 65535
             && builder.supports_x_workgroup(32)?
@@ -673,11 +812,11 @@ pub(crate) fn emit_graph_with_gate(
                 metal_k_projection(format, rows, columns, blocks, sg_per_wg)
             };
             // SAFETY: reads validated `[1, 1, rows, depth]` FP32 activations and exact
-            // block-aligned packed Q4_0/Q4_K/Q5_K/Q6_K weights (`columns * row_bytes`).
+            // block-aligned packed weights (`columns * row_bytes`).
             let result = unsafe {
                 builder.shader(
                     &source,
-                    &[(c"x", &activation), (c"weights", weights)],
+                    &inputs,
                     &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
                     Some([wg_threads, groups_y as u32, groups_z]),
                     Some([wg_threads, 1, 1]),
@@ -712,17 +851,9 @@ pub(crate) fn emit_graph_with_gate(
                 None,
             )
         };
-        // SAFETY: projection_shader reads validated `[1, 1, rows, depth]` activations and
-        // exact block-aligned packed GGUF weights.
-        let partial = unsafe {
-            builder.shader(
-                &source,
-                &[(c"x", &activation), (c"weights", weights)],
-                &[(c"output", out_desc)],
-                grid,
-                group,
-            )
-        }?;
+        // SAFETY: validated packed geometry and the canonical grid used by codec_dot.
+        let partial =
+            unsafe { builder.shader(&source, &inputs, &[(c"output", out_desc)], grid, group) }?;
         let result = if use_subgroup || partials == 1 {
             partial[0].clone()
         } else {
@@ -1404,16 +1535,19 @@ impl Kernel for PackedMatMul {
     }
 }
 
-// Single-row Q4_0 has no row parallelism or cross-slice sharing. Schedule
-// each four-column slice independently so narrow projections can fan out.
-// Keep the existing four-subgroup tiles for prefill and K-block formats.
+// Single-row projections have no row parallelism or cross-slice sharing.
+// Schedule each four-column slice independently for the 4/5-bit affine
+// formats. Keep groups of four SIMD groups for tiled projections.
 fn projection_subgroups(
     builder: &crate::drift::builder::Builder,
     format: Format,
     rows: usize,
     slices: usize,
 ) -> Result<usize> {
-    if (format == Format::Q4_0 && rows == 1) || slices < 4 || !builder.supports_x_workgroup(128)? {
+    if (matches!(format, Format::Q4_0 | Format::Q4K | Format::Q5K) && rows == 1)
+        || slices < 4
+        || !builder.supports_x_workgroup(128)?
+    {
         Ok(1)
     } else {
         Ok(4)
@@ -1497,18 +1631,30 @@ fn metal_k_projection(
     blocks: usize,
     sg_per_wg: usize,
 ) -> (String, usize) {
-    let tile = rows.min(4);
+    // Balance partial tiles without adding any workgroups. In particular
+    // nine rows now evaluate three groups of three instead of twelve rows.
+    let tile = rows.div_ceil(rows.div_ceil(4));
     let bytes = format.block().1;
     let scales = r#"
-      float d = float(*reinterpret_cast<device const half*>(p));
-      float dm = float(*reinterpret_cast<device const half*>(p+2));
-      int i = (g & 1)*2;
-      uint2 s = uint2(p[4+i], p[5+i]);
-      uint2 m = uint2(p[8+i], p[9+i]);
-      uint2 extra = uint2(p[12+i], p[13+i]);
-      uint2 scale = g < 2 ? s & 63u : (extra & 15u) | ((s >> 6u) << 4u);
-      uint2 bias = g < 2 ? m & 63u : (extra >> 4u) | ((m >> 6u) << 4u);
+      float2 factors = float2(*reinterpret_cast<device const half2*>(p));
+      float d = factors.x, dm = factors.y;
+      // Two consecutive 32-element groups share each pair of scale bytes.
+      // Extract both byte fields in parallel before widening to float.
+      device const ushort* meta = reinterpret_cast<device const ushort*>(p+4) + (g & 1);
+      uint s = meta[0], m = meta[2], extra = meta[4];
+      uint ds = g < 2 ? s & 0x3f3fu : (extra & 0x0f0fu) | ((s & 0xc0c0u) >> 2);
+      uint ms = g < 2 ? m & 0x3f3fu : ((extra >> 4) & 0x0f0fu) | ((m & 0xc0c0u) >> 2);
+      uint2 scale = uint2(ds & 255u, ds >> 8);
+      uint2 bias = uint2(ms & 255u, ms >> 8);
 "#;
+    // Four lanes share a 32-value IQ subscale. Each lane reads two
+    // four-element vectors sixteen positions apart. K formats use 64-value groups.
+    let width = if matches!(format, Format::Iq4Xs | Format::Iq3S) {
+        4
+    } else {
+        8
+    };
+    let iq_decode;
     let (header, decode) = match format {
         Format::Q4K => (
             scales,
@@ -1544,7 +1690,51 @@ fn metal_k_projection(
       float4 hi = float4(((b >> shift) & uchar4(15)) | ((top & uchar4(12)) << 2)) - 32.0f;
 "#,
         ),
-        _ => unreachable!("K projection requires a Q4_K, Q5_K or Q6_K bank"),
+        Format::Iq4Xs => {
+            iq_decode = format!(
+                r#"
+      const char digits[16] = {{ {} }};
+      float d = float(*reinterpret_cast<device const half*>(p));
+      int low = (p[4+g/2] >> (4*(g%2))) & 15;
+      int high = (p[2+g/4] >> (2*(g%4))) & 3;
+      float delta = d * float((low | (high << 4)) - 32);
+      uchar4 codes = *reinterpret_cast<device const uchar4*>(p+8+16*g+j);
+      float4 lo, hi;
+      #pragma unroll
+      for (int t=0;t<4;++t) {{
+        lo[t] = delta * float(digits[codes[t] & 15]);
+        hi[t] = delta * float(digits[codes[t] >> 4]);
+      }}
+"#,
+                nxrt_quantization::IQ4_NL_CODEBOOK
+                    .iter()
+                    .map(i8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            ("", iq_decode.as_str())
+        }
+        Format::Iq3S => {
+            iq_decode = format!(
+                r#"
+      float d = float(*reinterpret_cast<device const half*>(p));
+      float delta = d * float(1 + 2*((p[106+g/2] >> (4*(g%2))) & 15));
+      float4 values[2];
+      #pragma unroll
+      for (int t=0;t<2;++t) {{
+        int v = j/4 + 4*t;
+        int word = {grid} + int(p[2+8*g+v]) + (((p[66+g] >> v) & 1) << 8);
+        uchar4 mag = as_type<uchar4>(args.iq_table.Read(0,0,word/4)[word%4]);
+        uint signs = uint(p[74+4*g+v/2]) >> (4*(v%2));
+        values[t] = select(float4(mag), -float4(mag), (uint4(signs) & uint4(1,2,4,8)) != 0u) * delta;
+      }}
+      float4 lo = values[0], hi = values[1];
+"#,
+                grid = packed_codecs::iq::IQ3S
+            );
+            ("", iq_decode.as_str())
+        }
+        _ => unreachable!("unsupported tiled projection bank"),
     };
     let dot = if matches!(format, Format::Q4K | Format::Q5K) {
         r#"float4 a = xl[r], b = xh[r];
@@ -1553,6 +1743,8 @@ fn metal_k_projection(
         float sl = a.x+a.y+a.z+a.w, sh = b.x+b.y+b.z+b.w;
         acc[r][c] += d * (float(scale.x)*dl + float(scale.y)*dh)
                    - dm * (float(bias.x)*sl + float(bias.y)*sh);"#
+    } else if width == 4 {
+        "acc[r][c] += dot(lo, xl[r]) + dot(hi, xh[r]);"
     } else {
         "acc[r][c] += d * (scale.x*dot(lo, xl[r]) + scale.y*dot(hi, xh[r]));"
     };
@@ -1565,20 +1757,20 @@ MAIN_FUNCTION($0) {{
   int col = slice * 4;
   if (col >= {columns}) return;
   int row = ucl::GetGroupId<1>() * {tile};
-  int g = lane >> 3;
-  int j = (lane & 7) * 4;
+  int g = lane / {width};
+  int j = (lane % {width}) * 4;
   device const uchar* bank = reinterpret_cast<device const uchar*>(args.weights.GetHandle());
   float4 acc[{tile}];
   #pragma unroll
   for (int r=0; r<{tile}; ++r) acc[r] = float4(0.0f);
   for (int blk=0; blk<{blocks}; ++blk) {{
-    int x = blk * 64 + g * 16 + (lane & 7);
+    int x = blk * 64 + g * (2*{width}) + (lane % {width});
     float4 xl[{tile}], xh[{tile}];
     #pragma unroll
     for (int r=0; r<{tile}; ++r) {{
       int src = min(row+r, {rows}-1);
       xl[r] = args.x.Read(src, 0, x);
-      xh[r] = args.x.Read(src, 0, x+8);
+      xh[r] = args.x.Read(src, 0, x+{width});
     }}
     #pragma unroll
     for (int c=0; c<4; ++c) {{
@@ -1877,6 +2069,26 @@ fn q8_gate(enabled: bool, row: &str) -> impl std::fmt::Display + '_ {
             Ok(())
         }
     })
+}
+
+#[test]
+fn k_projection_balances_rows_without_extra_weight_reads() {
+    for (rows, tile, groups) in [
+        (1, 1, 1),
+        (4, 4, 1),
+        (5, 3, 2),
+        (6, 3, 2),
+        (7, 4, 2),
+        (8, 4, 2),
+        (9, 3, 3),
+        (10, 4, 3),
+        (16, 4, 4),
+        (33, 4, 9),
+    ] {
+        let (source, actual) = metal_k_projection(Format::Q4K, rows, 13, 2, 1);
+        assert_eq!(actual, groups);
+        assert!(source.contains(&format!("float4 acc[{tile}]")));
+    }
 }
 
 #[test]
@@ -2293,8 +2505,35 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+// The reshape uses the height axis for rows and signed element offsets.
+fn mixed_projection_fits(rows: usize, columns: usize, depth: usize) -> bool {
+    (128..=65535).contains(&rows)
+        && columns >= 128
+        && rows
+            .checked_mul(depth)
+            .is_some_and(|n| i32::try_from(n).is_ok())
+}
+
+#[test]
+fn mixed_projection_preserves_activation_width_and_limits() {
+    assert!(mixed_projection_fits(128, 128, 32));
+    assert!(!mixed_projection_fits(127, 128, 32));
+    assert!(!mixed_projection_fits(128, 127, 32));
+    assert!(!mixed_projection_fits(65536, 128, 32));
+    assert!(!mixed_projection_fits(65535, 128, 65536));
+    for (dtype, element) in [(DataType::Float16, "half"), (DataType::BFloat16, "bfloat")] {
+        for mixed in [false, true] {
+            let source = metal_half_gemm_m4_direct(dtype, mixed, 137, 131, 128, 64, 64);
+            let input = if mixed { "float" } else { element };
+            assert!(source.contains(&format!("device {input}* x_ptr")));
+            assert!(source.contains(&format!("device {element}* w_ptr")));
+        }
+    }
+}
+
 fn metal_half_gemm_m4_direct(
     dtype: DataType,
+    mixed: bool,
     rows: usize,
     columns: usize,
     depth: usize,
@@ -2306,6 +2545,7 @@ fn metal_half_gemm_m4_direct(
     } else {
         "half"
     };
+    let input = if mixed { "float" } else { elem };
     let slab_floats = tile_m * tile_n;
     let m_halves = tile_m / 32;
     let slices_per_vec = tile_n / 16;
@@ -2330,11 +2570,11 @@ MAIN_FUNCTION($0) {{
   int col0 = ucl::GetGroupId<2>() * {tile_n};
   int m_rem = min({tile_m}, {rows} - row0);
   int n_rem = min({tile_n}, {columns} - col0);
-  device {elem}* x_ptr =
-      reinterpret_cast<device {elem}*>(args.x.GetHandle()) + ulong(row0) * {depth};
+  device {input}* x_ptr =
+      reinterpret_cast<device {input}*>(args.x.GetHandle()) + ulong(row0) * {depth};
   device {elem}* w_ptr =
       reinterpret_cast<device {elem}*>(args.weights.GetHandle()) + ulong(col0) * {depth};
-  auto tA = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+  auto tA = tensor<device {input}, dextents<int32_t, 2>, tensor_inline>(
       x_ptr, dextents<int32_t, 2>({depth}, m_rem));
   auto tB = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
       w_ptr, dextents<int32_t, 2>({depth}, n_rem));
@@ -3185,7 +3425,7 @@ MAIN_FUNCTION($0) {{
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_q8_split_gate(
     builder: &mut crate::drift::builder::Builder,
-    proj: &Node,
+    matrix: &Matrix,
     activation: &crate::drift::builder::Value,
     weights: &crate::drift::builder::Value,
     input_shape: &[usize],
@@ -3198,7 +3438,6 @@ pub(crate) fn emit_graph_q8_split_gate(
 ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
     use crate::drift::builder::{Scalar, Tensor};
 
-    let matrix = Matrix::from_node(proj)?;
     let depth = *input_shape
         .last()
         .ok_or_else(|| invalid("Q8 split-gate requires activation depth"))?;
@@ -3343,9 +3582,8 @@ fn pair_bias_ports<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_q8_qkv_gate(
     builder: &mut crate::drift::builder::Builder,
-    q_proj: &Node,
-    k_proj: &Node,
-    v_proj: &Node,
+    mq: &Matrix,
+    mk: &Matrix,
     activation: &crate::drift::builder::Value,
     w_q: &crate::drift::builder::Value,
     w_k: &crate::drift::builder::Value,
@@ -3368,9 +3606,6 @@ pub(crate) fn emit_graph_q8_qkv_gate(
 )> {
     use crate::drift::builder::{Scalar, Tensor};
 
-    let mq = Matrix::from_node(q_proj)?;
-    let mk = Matrix::from_node(k_proj)?;
-    let mv = Matrix::from_node(v_proj)?;
     let depth = *input_shape
         .last()
         .ok_or_else(|| invalid("Q8 QKV+gate requires activation depth"))?;
@@ -3380,12 +3615,10 @@ pub(crate) fn emit_graph_q8_qkv_gate(
     if rows != 1
         || mq.weights != DataType::Uint8
         || mk.weights != DataType::Uint8
-        || mv.weights != DataType::Uint8
+        || mk.format != Some(Format::Q8_0)
         || mq.k != depth
         || mk.k != depth
-        || mv.k != depth
         || mq.n != q_columns
-        || mk.n != mv.n
         || !half_width.is_multiple_of(4)
         || !mk.n.is_multiple_of(4)
         || depth / 32 <= BLOCKS_PER_PARTIAL
@@ -3425,7 +3658,7 @@ pub(crate) fn emit_graph_q8_qkv_gate(
         (c"w_k", w_k),
         (c"w_v", w_v),
     ];
-    let [bias_a, bias_b] = pair_bias_ports(&mut ports, biases, [mk.n, mv.n], ["local_slice"; 2])?;
+    let [bias_a, bias_b] = pair_bias_ports(&mut ports, biases, [mk.n, mk.n], ["local_slice"; 2])?;
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -3530,8 +3763,7 @@ MAIN_FUNCTION($0) {{
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_q8_kv_pair(
     builder: &mut crate::drift::builder::Builder,
-    proj_a: &Node,
-    proj_b: &Node,
+    ma: &Matrix,
     activation: &crate::drift::builder::Value,
     weights_a: &crate::drift::builder::Value,
     weights_b: &crate::drift::builder::Value,
@@ -3542,8 +3774,6 @@ pub(crate) fn emit_graph_q8_kv_pair(
 ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
     use crate::drift::builder::{Scalar, Tensor};
 
-    let ma = Matrix::from_node(proj_a)?;
-    let mb = Matrix::from_node(proj_b)?;
     let depth = *input_shape
         .last()
         .ok_or_else(|| invalid("Q8 KV pair requires activation depth"))?;
@@ -3551,10 +3781,8 @@ pub(crate) fn emit_graph_q8_kv_pair(
         .ok_or_else(|| invalid("Q8 KV pair row count overflows"))?;
     if rows != 1
         || ma.weights != DataType::Uint8
-        || mb.weights != DataType::Uint8
+        || ma.format != Some(Format::Q8_0)
         || ma.k != depth
-        || mb.k != depth
-        || ma.n != mb.n
         || !ma.n.is_multiple_of(4)
         || depth / 32 <= BLOCKS_PER_PARTIAL
     {
@@ -3660,8 +3888,8 @@ MAIN_FUNCTION($0) {{
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_q8_half_pair(
     builder: &mut crate::drift::builder::Builder,
-    q8_proj: &Node,
-    half_proj: &Node,
+    mq: &Matrix,
+    mh: &Matrix,
     activation: &crate::drift::builder::Value,
     q8_weights: &crate::drift::builder::Value,
     half_weights: &crate::drift::builder::Value,
@@ -3672,8 +3900,6 @@ pub(crate) fn emit_graph_q8_half_pair(
 ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
     use crate::drift::builder::{Scalar, Tensor};
 
-    let mq = Matrix::from_node(q8_proj)?;
-    let mh = Matrix::from_node(half_proj)?;
     let depth = *input_shape
         .last()
         .ok_or_else(|| invalid("Q8+half pair requires activation depth"))?;
@@ -3899,8 +4125,7 @@ MAIN_FUNCTION($0) {{
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_packed_swiglu(
     builder: &mut crate::drift::builder::Builder,
-    gate_node: &Node,
-    up_node: &Node,
+    matrix: &Matrix,
     activation: &crate::drift::builder::Value,
     gate_weights: &crate::drift::builder::Value,
     up_weights: &crate::drift::builder::Value,
@@ -3908,8 +4133,6 @@ pub(crate) fn emit_graph_packed_swiglu(
     output_shape: &[usize],
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
-    let gate_m = Matrix::from_node(gate_node)?;
-    let up_m = Matrix::from_node(up_node)?;
     let Some((&depth, prefix)) = input_shape.split_last() else {
         return Err(invalid("packed SwiGLU needs an activation channel axis"));
     };
@@ -3918,26 +4141,22 @@ pub(crate) fn emit_graph_packed_swiglu(
     let Some((&columns, out_prefix)) = output_shape.split_last() else {
         return Err(invalid("packed SwiGLU needs an output channel axis"));
     };
-    let Some(format @ (Format::Q4_0 | Format::Q8_0)) = gate_m.format else {
+    let Some(format @ (Format::Q4_0 | Format::Q8_0)) = matrix.format else {
         return Err(invalid(format!(
             "packed SwiGLU gate has format {:?}. Use Q4_0 or Q8_0 for both banks",
-            gate_m.format
+            matrix.format
         )));
     };
-    if gate_m.weights != DataType::Uint8
-        || up_m.weights != DataType::Uint8
-        || up_m.format != gate_m.format
-        || gate_m.n != columns
-        || up_m.n != columns
-        || gate_m.k != depth
-        || up_m.k != depth
+    if matrix.weights != DataType::Uint8
+        || matrix.n != columns
+        || matrix.k != depth
         || prefix != out_prefix
         || rows == 0
         || rows > 8
     {
         return Err(invalid(format!(
-            "packed SwiGLU requires matching Q4_0 or Q8_0 banks [{columns}, {depth}] and 1..=8 matching rows, got gate {:?} [{}, {}], up {:?} [{}, {}], input {input_shape:?}, output {output_shape:?}. Use separate projections for incompatible banks",
-            gate_m.format, gate_m.n, gate_m.k, up_m.format, up_m.n, up_m.k
+            "packed SwiGLU requires matching Q4_0 or Q8_0 banks [{columns}, {depth}] and 1..=8 matching rows, got bank {:?} [{}, {}], input {input_shape:?}, output {output_shape:?}. Use separate projections for incompatible banks",
+            matrix.format, matrix.n, matrix.k
         )));
     }
     let (block, _) = format.block();
@@ -4031,8 +4250,7 @@ pub(crate) fn emit_graph_packed_swiglu(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_q8_swiglu_router(
     builder: &mut crate::drift::builder::Builder,
-    gate_node: &Node,
-    up_node: &Node,
+    matrix: &Matrix,
     activation: &crate::drift::builder::Value,
     gate_weights: &crate::drift::builder::Value,
     up_weights: &crate::drift::builder::Value,
@@ -4050,8 +4268,6 @@ pub(crate) fn emit_graph_q8_swiglu_router(
     crate::drift::builder::Value,
 )> {
     use crate::drift::builder::{Scalar, Tensor};
-    let gate_m = Matrix::from_node(gate_node)?;
-    let up_m = Matrix::from_node(up_node)?;
     let Some((&depth, prefix)) = input_shape.split_last() else {
         return Err(invalid("Q8 SwiGLU+router needs activation depth"));
     };
@@ -4063,14 +4279,10 @@ pub(crate) fn emit_graph_q8_swiglu_router(
     let router_cols = router_out_shape[3] as usize;
     if rows != 1
         || prefix != out_prefix
-        || gate_m.weights != DataType::Uint8
-        || up_m.weights != DataType::Uint8
-        || gate_m.format != Some(Format::Q8_0)
-        || up_m.format != Some(Format::Q8_0)
-        || gate_m.n != columns
-        || up_m.n != columns
-        || gate_m.k != depth
-        || up_m.k != depth
+        || matrix.weights != DataType::Uint8
+        || matrix.format != Some(Format::Q8_0)
+        || matrix.n != columns
+        || matrix.k != depth
         || !columns.is_multiple_of(4)
         || !router_cols.is_multiple_of(4)
         || !depth.is_multiple_of(32)

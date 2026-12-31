@@ -422,12 +422,10 @@ fn one_retained_snapshot_has_no_warm_issuer_callbacks_and_trims_exactly() {
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
-    };
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     use std::sync::Arc;
     let books = Arc::new(RecordingGovernor::new_host(96));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources =
         crate::CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
@@ -629,7 +627,11 @@ fn simd_planes_preserve_nonfinite_zero_variance_and_signed_zero_edges() {
         let m = decode(&mean);
         let v = decode(&var);
 
-        let mut y = owned(dtype, &[1, channels, spatial], &vec![0.0; channels * spatial]);
+        let mut y = owned(
+            dtype,
+            &[1, channels, spatial],
+            &vec![0.0; channels * spatial],
+        );
         BatchNormalization { epsilon: 0.0 }
             .execute_prepared(
                 &[x.view(), scale.view(), bias.view(), mean.view(), var.view()],

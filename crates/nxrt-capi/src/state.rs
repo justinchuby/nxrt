@@ -16,7 +16,7 @@ pub struct NxrtStateOwner(StateOwner);
 pub struct NxrtState(StateValue);
 pub struct NxrtInvocation(
     InvocationSession,
-    Option<nxrt_session::admission::Admission>,
+    Option<nxrt_session::admission::ConcurrencyLimiter>,
 );
 pub struct NxrtResults {
     tensors: HashMap<String, SessionOutput>,
@@ -52,12 +52,12 @@ fn load_source(
     nxrt_loader::load_model_ir_with_weights(path, limits)
 }
 
-fn invalid(message: impl Into<String>) -> Error {
+pub(super) fn invalid(message: impl Into<String>) -> Error {
     (OrtErrorCode::InvalidArgument, message.into())
 }
 
 // All non-null arguments to these helpers must be valid for the call.
-unsafe fn text<'a>(s: *const c_char) -> Result<&'a str, Error> {
+pub(super) unsafe fn text<'a>(s: *const c_char) -> Result<&'a str, Error> {
     if s.is_null() {
         return Err(invalid("missing name or path"));
     }
@@ -66,7 +66,7 @@ unsafe fn text<'a>(s: *const c_char) -> Result<&'a str, Error> {
         .to_str()
         .map_err(|_| invalid("expected UTF-8"))
 }
-unsafe fn inputs<'a, T>(p: *const T, n: usize) -> Result<&'a [T], Error> {
+pub(super) unsafe fn inputs<'a, T>(p: *const T, n: usize) -> Result<&'a [T], Error> {
     if n == 0 {
         return Ok(&[]);
     }
@@ -76,7 +76,10 @@ unsafe fn inputs<'a, T>(p: *const T, n: usize) -> Result<&'a [T], Error> {
     // SAFETY: caller guarantees n initialized entries.
     Ok(unsafe { std::slice::from_raw_parts(p, n) })
 }
-unsafe fn create<T>(out: *mut *mut T, build: impl FnOnce() -> Result<T, Error>) -> *mut OrtStatus {
+pub(super) unsafe fn create<T>(
+    out: *mut *mut T,
+    build: impl FnOnce() -> Result<T, Error>,
+) -> *mut OrtStatus {
     guard(|| {
         if out.is_null() {
             return Err(invalid("provide a handle output"));
@@ -127,7 +130,7 @@ pub unsafe extern "C" fn nxrt_create_invocation(
     max_bytes: usize,
     owners: *const NxrtOwnerInput,
     count: usize,
-    host: *const super::admission::NxrtAdmission,
+    host: *const super::admission::NxrtConcurrencyLimiter,
     out: *mut *mut NxrtInvocation,
 ) -> *mut OrtStatus {
     // SAFETY: arguments are borrowed for this call only.

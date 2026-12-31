@@ -1,26 +1,33 @@
-use std::{
-    collections::{BTreeMap, HashSet},
-    ffi::c_void,
-    sync::{Arc, LazyLock},
-};
-
 use nxrt_ep_api::{
-    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    EpError, Result,
+    registry::{KernelSpec, select_typed_node},
+};
+#[cfg(target_os = "linux")]
+use nxrt_ep_api::{
+    Kernel, TensorMetadata, TensorMut, TensorView,
     device_recording::{DeviceRecording, DeviceRecordingKernel},
 };
+#[cfg(target_os = "linux")]
+use nxrt_ir::Dim;
 use nxrt_ir::{
-    DataType, Dim, Graph, Node, TensorLayout, ValueId,
+    DataType, Graph, Node, TensorLayout, ValueId,
     graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext},
     pattern::{BoundaryPolicy, MatchBudgetScope, MatchOptions, MatchSession, Pattern},
 };
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::LazyLock,
+};
+#[cfg(target_os = "linux")]
+use std::{ffi::c_void, sync::Arc};
 
+#[cfg(target_os = "linux")]
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, mask_conversion_grid, overlaps, ptr_arg};
 use crate::{
     attention::{self, MaskBinding},
-    hip::{GraphApi, HipKernel, InvocationGraph, mask_conversion_grid, overlaps, ptr_arg},
-    pointwise,
+    closed::DOMAIN,
 };
 
-const DOMAIN: &str = "pkg.nxrt._private.amdgpu";
 const OP: &str = "AttentionF16Cache";
 const MASKED_OP: &str = "MaskedFlashF16Cache";
 const SHARED_FLASH: &str = "SharedMaskFlashF16Cache";
@@ -70,10 +77,111 @@ struct Slots {
     outputs: [ValueId; 3],
 }
 
-struct Proof {
+// All three forms use the ONNX Attention slot order, including a hole at
+// input 3 for the unmasked form. Only the fixed cache precision and mask
+// representation differ from the source graph.
+struct CacheCall {
     slots: Slots,
     spec: attention::Spec,
     binding: Option<MaskBinding>,
+}
+
+impl nxrt_ir::operator::Operator<'_> for CacheCall {
+    fn decode(graph: &Graph, node: &Node) -> Option<Self> {
+        if !matches(node)
+            || graph.effective_opset(node) != Some(1)
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+            || node.version.is_some_and(|v| v != 1)
+        {
+            return None;
+        }
+        let [Some(q), Some(k), Some(v), mask, Some(pk), Some(pv)] = node.inputs() else {
+            return None;
+        };
+        let [Some(y), Some(nk), Some(nv)] = node.outputs() else {
+            return None;
+        };
+        let binding = mask_binding(node);
+        let slots = Slots {
+            inputs: [Some(*q), Some(*k), Some(*v), *mask, Some(*pk), Some(*pv)],
+            outputs: [*y, *nk, *nv],
+        };
+        if mask.is_some() != binding.is_some()
+            || y == nk
+            || y == nv
+            || nk == nv
+            || slots
+                .inputs
+                .iter()
+                .flatten()
+                .any(|id| slots.outputs.contains(id))
+        {
+            return None;
+        }
+        Some(Self {
+            slots,
+            spec: attention::Spec::cache_spec(node).ok()?,
+            binding,
+        })
+    }
+}
+
+impl CacheCall {
+    fn into_node(self, attention: &Node) -> Node {
+        let mut node = Node::new(
+            attention.id(),
+            match self.binding {
+                Some(MaskBinding::Raw) => MASKED_OP,
+                Some(MaskBinding::Converted) => SHARED_FLASH,
+                None => OP,
+            },
+            self.slots.inputs.to_vec(),
+            self.slots.outputs.to_vec(),
+        );
+        node.name = attention.name.clone();
+        node.set_domain(DOMAIN);
+        node.version = Some(1);
+        self.spec.write_cache_attributes(&mut node);
+        node
+    }
+}
+
+struct DenseCache;
+impl KernelSpec for DenseCache {
+    type Op<'g> = CacheCall;
+    type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
+    fn admits(&self, call: &CacheCall, graph: &Graph) -> bool {
+        check_slots(graph, call.slots, &call.spec, call.binding).is_ok()
+    }
+}
+
+nxrt_ir::define_operator!(MaskCall, DOMAIN, MASK_CONVERSION,1,
+    inputs [raw],optional [],outputs [mask],optional [],attributes []);
+
+struct DenseMask;
+impl KernelSpec for DenseMask {
+    type Op<'g> = MaskCall;
+    type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
+    fn admits(&self, call: &MaskCall, graph: &Graph) -> bool {
+        let a = graph.value(call.raw);
+        let b = graph.value(call.mask);
+        a.dtype() == DataType::Int64
+            && b.dtype() == DataType::Bool
+            && matches!(a.shape(),[batch,total] if b.shape()==[*batch,1.into(),1.into(),*total])
+    }
+}
+
+fn live(graph: &Graph, node: &Node, opset: u64) -> bool {
+    opset == 1
+        && graph.opset_import(DOMAIN) == Some(1)
+        && graph
+            .try_node(node.id())
+            .is_some_and(|current| std::ptr::eq(current, node))
 }
 
 fn unsupported(reason: impl std::fmt::Display) -> EpError {
@@ -191,8 +299,7 @@ fn mask_source(
 }
 
 fn dense(shape: &[nxrt_ir::Dim], layout: &TensorLayout) -> bool {
-    layout.strides.is_none()
-        || nxrt_ir::as_static_shape(shape).is_some_and(|shape| layout.is_contiguous(&shape))
+    nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape)
 }
 
 fn plain_cast(graph: &Graph, from: ValueId, to: ValueId, src: DataType, dst: DataType) -> bool {
@@ -211,10 +318,7 @@ fn plain_cast(graph: &Graph, from: ValueId, to: ValueId, src: DataType, dst: Dat
         })
         && dense(input.shape(), &input.layout)
         && dense(output.shape(), &output.layout)
-        && matches!(
-            pointwise::Op::parse(node, graph.effective_opset(node).unwrap_or(0)),
-            Ok(pointwise::Op::Cast(target)) if target == dst
-        )
+        && crate::closed::cast_target(node,graph.effective_opset(node).unwrap_or(0))==Some(dst)
 }
 
 pub(crate) struct Fuse;
@@ -231,8 +335,9 @@ impl OptimizationPass for MaskedFuse {
 
     fn closed_replacements(&self, graph: &Graph) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
         let session = MatchSession::new(graph)?;
-        let mut proposals = replacements(graph, &session, Some(MaskBinding::Raw))?;
-        proposals.extend(shared_replacements(graph, &session)?);
+        let mut planner = crate::closed::Planner::new(graph);
+        let mut proposals = select(graph, &session, Some(MaskBinding::Raw), &mut planner)?;
+        proposals.extend(shared_replacements(graph, &session, &mut planner)?);
         Ok(proposals)
     }
 }
@@ -243,13 +348,33 @@ impl OptimizationPass for Fuse {
     }
 
     fn run(&self, _: &mut Graph, _: &PassContext) -> graph_rewrite::Result<()> {
-        // Only the strict adapter can bind and retain graph-owned proof.
+        // The strict adapter validates the complete source region before binding.
         Ok(())
     }
 
     fn closed_replacements(&self, graph: &Graph) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
-        replacements(graph, &MatchSession::new(graph)?, None)
+        select(
+            graph,
+            &MatchSession::new(graph)?,
+            None,
+            &mut crate::closed::Planner::new(graph),
+        )
     }
+}
+
+fn select(
+    graph: &Graph,
+    session: &MatchSession<'_>,
+    binding: Option<MaskBinding>,
+    planner: &mut crate::closed::Planner<'_>,
+) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
+    let mut selected = Vec::new();
+    for region in replacements(graph, session, binding)? {
+        if planner.reserve([&region])? {
+            selected.push(region);
+        }
+    }
+    Ok(selected)
 }
 
 fn replacements(
@@ -257,7 +382,6 @@ fn replacements(
     session: &MatchSession<'_>,
     binding: Option<MaskBinding>,
 ) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
-    let mut claimed = HashSet::new();
     let mut replacements = Vec::new();
     let options = MatchOptions {
         boundary: BoundaryPolicy::OrtBoundary,
@@ -272,7 +396,7 @@ fn replacements(
     for matched in session.find_matches(pattern, options)? {
         if matched.nodes().iter().any(|id| {
             let node = graph.node(*id);
-            claimed.contains(id) || node.has_runtime_artifact() || !node.overload.is_empty()
+            node.has_runtime_artifact() || !node.overload.is_empty()
         }) {
             continue;
         }
@@ -354,25 +478,12 @@ fn replacements(
         if check_slots(graph, slots, &spec, binding).is_err() {
             continue;
         }
-        let mut replacement = Node::new(
-            attention.id(),
-            match binding {
-                Some(MaskBinding::Raw) => MASKED_OP,
-                Some(MaskBinding::Converted) => SHARED_FLASH,
-                None => OP,
-            },
-            slots.inputs.to_vec(),
-            slots.outputs.to_vec(),
-        );
-        replacement.name = attention.name.clone();
-        replacement.set_domain(DOMAIN);
-        replacement.version = Some(1);
-        replacement.set_required_runtime_artifact(Arc::new(Proof {
+        let replacement = CacheCall {
             slots,
             spec,
             binding,
-        }));
-        claimed.extend(matched.nodes().iter().copied());
+        }
+        .into_node(attention);
         replacements.push(ClosedReplacement {
             source_nodes: matched.nodes().to_vec(),
             replacement,
@@ -384,6 +495,7 @@ fn replacements(
 fn shared_replacements(
     graph: &Graph,
     session: &MatchSession<'_>,
+    planner: &mut crate::closed::Planner<'_>,
 ) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
     let mut fanouts = BTreeMap::<ValueId, Vec<ClosedReplacement>>::new();
     for proposal in replacements(graph, session, Some(MaskBinding::Converted))? {
@@ -452,28 +564,21 @@ fn shared_replacements(
         {
             continue;
         }
-        let mut node = Node::new(view.id(), MASK_CONVERSION, vec![Some(*raw)], vec![mask]);
+        let mut node = MaskCall { raw: *raw, mask }.into_node();
+        node.set_id(view.id());
         node.name = view.name.clone();
-        node.set_domain(DOMAIN);
-        node.version = Some(1);
-        node.set_required_runtime_artifact(Arc::new(ConversionProof {
-            raw: *raw,
-            mask,
-            readers: expected,
-        }));
-        result.push(ClosedReplacement {
+        let conversion = ClosedReplacement {
             source_nodes: members.to_vec(),
             replacement: node,
-        });
-        result.extend(consumers);
+        };
+        // The shared conversion changes the mask storage contract for
+        // every reader. Never leave a partially converted fanout.
+        if planner.reserve(std::iter::once(&conversion).chain(&consumers))? {
+            result.push(conversion);
+            result.extend(consumers);
+        }
     }
     Ok(result)
-}
-
-struct ConversionProof {
-    raw: ValueId,
-    mask: ValueId,
-    readers: HashSet<(nxrt_ir::NodeId, u32)>,
 }
 
 pub(crate) fn is_mask_conversion(node: &Node) -> bool {
@@ -481,44 +586,36 @@ pub(crate) fn is_mask_conversion(node: &Node) -> bool {
 }
 
 pub(crate) fn check_conversion(graph: &Graph, node: &Node, opset: u64) -> Result<()> {
-    let ([Some(raw)], [Some(mask)]) = (node.inputs(), node.outputs()) else {
-        return Err(unsupported(
-            "bind the original shared INT64 mask and its internal BOOL view",
-        ));
-    };
-    let a = graph.value(*raw);
-    let b = graph.value(*mask);
-    if !is_mask_conversion(node)
-        || opset != 1
-        || !node.attributes.is_empty()
-        || !node.overload.is_empty()
-        || !graph.owns_required_runtime_artifact(node)
-        || !node.runtime_artifact::<ConversionProof>().is_some_and(|p| {
-            let uses = graph.uses(*mask);
-            p.raw == *raw
-                && p.mask == *mask
-                && uses.len() == p.readers.len()
-                && uses.into_iter().all(|port @ (id, _)| {
-                    let reader = graph.node(id);
-                    p.readers.contains(&port)
-                        && mask_binding(reader) == Some(MaskBinding::Converted)
-                        && graph.owns_required_runtime_artifact(reader)
-                })
+    if !live(graph, node, opset) {
+        return Err(unsupported("bind a live revision 1 mask conversion"));
+    }
+    let call = select_typed_node(&[DenseMask], graph, node, graph)
+        .ok_or_else(|| unsupported("bind dense INT64 [B,T] and BOOL [B,1,1,T] mask tensors"))?
+        .op;
+    let mask = call.mask;
+    let uses = graph.uses(mask);
+    // Validate the current fanout, never cached NodeIds. Reader admission
+    // checks metadata only here to avoid recursing through check_node.
+    if graph.value(mask).producer() != Some(node.id())
+        || graph.value(mask).is_graph_input()
+        || graph.is_initializer(mask)
+        || nxrt_optimizer::selection::observable(graph, mask)
+        || uses.len() < 2
+        || uses.into_iter().any(|(id, slot)| {
+            let reader = graph.node(id);
+            slot != 3
+                || mask_binding(reader) != Some(MaskBinding::Converted)
+                || select_typed_node(&[DenseCache], graph, reader, graph).is_none()
         })
-        || b.is_graph_output()
-        || a.dtype() != DataType::Int64
-        || b.dtype() != DataType::Bool
-        || !dense(a.shape(), &a.layout)
-        || !dense(b.shape(), &b.layout)
-        || !matches!(a.shape(), [batch,total] if b.shape()==[*batch,1.into(),1.into(),*total])
     {
         return Err(unsupported(
-            "missing graph-owned proof for the ordered internal shared mask conversion",
+            "share the private converted mask only among valid masked Flash readers at slot 3",
         ));
     }
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct MaskConversion {
     pub(crate) kernel: Arc<HipKernel>,
     pub(crate) graph_api: GraphApi,
@@ -526,6 +623,7 @@ pub(crate) struct MaskConversion {
     pub(crate) aggregate: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl MaskConversion {
     fn geometry(input: TensorMetadata<'_>) -> Result<([usize; 4], usize, u32)> {
         let [batch, total] = input.shape else {
@@ -550,6 +648,7 @@ impl MaskConversion {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Kernel for MaskConversion {
     fn supports_metadata_output_shapes(&self) -> bool {
         true
@@ -579,6 +678,7 @@ impl Kernel for MaskConversion {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DeviceRecordingKernel for MaskConversion {
     fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
         if !self.aggregate {
@@ -608,6 +708,7 @@ impl DeviceRecordingKernel for MaskConversion {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl MaskConversion {
     fn execute_bound(
         &self,
@@ -679,50 +780,31 @@ impl MaskConversion {
 }
 
 pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<attention::Spec> {
-    let ([Some(q), Some(k), Some(v), mask, Some(pk), Some(pv)], [Some(y), Some(nk), Some(nv)]) =
-        (node.inputs(), node.outputs())
-    else {
-        return Err(unsupported(
-            "compile the original causal Attention and closed cache Cast region",
-        ));
-    };
-    let slots = Slots {
-        inputs: [Some(*q), Some(*k), Some(*v), *mask, Some(*pk), Some(*pv)],
-        outputs: [*y, *nk, *nv],
-    };
-    let binding = mask_binding(node);
-    let Some(proof) = node
-        .runtime_artifact::<Proof>()
-        .filter(|proof| proof.slots == slots && proof.binding == binding)
-        .filter(|_| {
-            matches(node)
-                && binding.is_some() == mask.is_some()
-                && opset == 1
-                && node.overload.is_empty()
-                && node.attributes.is_empty()
-                && graph.owns_required_runtime_artifact(node)
-        })
-    else {
-        return Err(unsupported(
-            "missing graph-owned proof for the ordered cache region; compile the original ONNX graph",
-        ));
-    };
-    check_slots(graph, slots, &proof.spec, binding)?;
-    if binding == Some(MaskBinding::Converted) {
-        let mask = mask.expect("checked mask binding");
-        let producer = graph.value(mask).producer().map(|id|graph.node(id)).ok_or_else(||unsupported(
-            "a shared BOOL mask must come from this partition's graph-owned conversion, not a public port"))?;
+    if !live(graph, node, opset) {
+        return Err(unsupported("bind a live revision 1 cache attention call"));
+    }
+    let call = select_typed_node(&[DenseCache], graph, node, graph)
+        .ok_or_else(|| {
+            unsupported("bind valid head counts, scale and dense ordered query, key, value and cache tensors")
+        })?
+        .op;
+    if call.binding == Some(MaskBinding::Converted) {
+        let producer = call.slots.inputs[3]
+            .and_then(|id| graph.value(id).producer())
+            .ok_or_else(|| unsupported("a shared BOOL mask requires its private conversion"))?;
+        let producer = graph.node(producer);
         check_conversion(
             graph,
             producer,
             graph.effective_opset(producer).unwrap_or(0),
         )?;
     }
-    Ok(proof.spec.clone())
+    Ok(call.spec)
 }
 
 /// Called only after `check_node` proves the ordered MaskedFlash region.
 /// The retained scratch descriptor inherits the full shape of the live Q route.
+#[cfg(target_os = "linux")]
 pub(crate) fn retained_context_width(graph: &Graph, node: &Node) -> Result<Option<usize>> {
     let ([Some(q), ..], [Some(y), Some(_), Some(_)]) = (node.inputs(), node.outputs()) else {
         return Err(unsupported(
@@ -822,8 +904,118 @@ mod tests {
     }
 
     #[test]
+    fn cache_calls_reload_without_proof_and_validate_the_live_mask_fanout() {
+        for (kind, mut graph, scale) in [
+            (OP, region().0, None),
+            (MASKED_OP, masked_region(false).0, Some(0.25)),
+            (SHARED_FLASH, masked_region(true).0, Some(0.125)),
+        ] {
+            let ids = graph.nodes().keys().collect::<Vec<_>>();
+            for id in ids {
+                if attention::matches(graph.node(id)) {
+                    if let Some(scale) = scale {
+                        graph
+                            .node_mut(id)
+                            .attributes_mut()
+                            .insert("scale".into(), Attribute::Float(scale));
+                    } else {
+                        attention::Spec::parse(graph.node(id), crate::ONNX_OPSET).unwrap();
+                    }
+                }
+            }
+            let replacements = if kind == OP {
+                Fuse.closed_replacements(&graph)
+            } else {
+                MaskedFuse.closed_replacements(&graph)
+            }
+            .unwrap();
+            assert_eq!(replacements.len(), if kind == SHARED_FLASH { 3 } else { 1 });
+            graph.set_opset_import(DOMAIN, 1);
+            for region in replacements {
+                let id = region.replacement.id();
+                graph.replace_node(id, region.replacement);
+                for member in region.source_nodes.into_iter().filter(|&n| n != id) {
+                    graph.remove_node(member);
+                }
+            }
+            for (i, id) in graph
+                .values()
+                .keys()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .enumerate()
+            {
+                graph.value_mut(id).set_name(Some(format!("v{i}")));
+            }
+            graph.validate().unwrap();
+            let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+            drop(graph);
+            let mut loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+            let order = loaded.topological_order().unwrap();
+            for &id in &order {
+                let node = loaded.node(id);
+                assert!(!node.has_runtime_artifact());
+                assert_eq!(is_masked(node), kind != OP);
+                if is_mask_conversion(node) {
+                    check_conversion(&loaded, node, 1).unwrap();
+                    continue;
+                }
+                assert_eq!(node.op_type, kind);
+                assert_eq!(node.inputs()[3].is_none(), kind == OP);
+                assert_eq!(node.attr("scale").and_then(Attribute::as_float), scale);
+                let spec = check_node(&loaded, node, 1).unwrap();
+                let mut copy = Node::new(NodeId(0), kind, vec![], vec![]);
+                spec.write_cache_attributes(&mut copy);
+                assert_eq!(copy.attr("scale").and_then(Attribute::as_float), scale);
+                assert_eq!(
+                    copy.attr("q_num_heads").and_then(Attribute::as_int),
+                    Some(3)
+                );
+                assert_eq!(
+                    copy.attr("kv_num_heads").and_then(Attribute::as_int),
+                    Some(1)
+                );
+                assert!(check_node(&loaded, node, 2).is_err());
+                assert!(check_node(&loaded, &node.clone(), 1).is_err());
+            }
+            let id = *order.last().unwrap();
+            for (key, bad) in [
+                ("scale", Attribute::Float(f32::NAN)),
+                ("scale", Attribute::Int(1)),
+                ("kv_num_heads", Attribute::Int(0)),
+                ("q_num_heads", Attribute::Int(2)),
+                ("is_causal", Attribute::Int(0)),
+            ] {
+                let mut changed = loaded.clone();
+                changed
+                    .node_mut(id)
+                    .attributes_mut()
+                    .insert(key.into(), bad);
+                assert!(
+                    check_node(&changed, changed.node(id), 1).is_err(),
+                    "{kind} {key}"
+                );
+                if kind == SHARED_FLASH {
+                    assert!(check_conversion(&changed, changed.node(order[0]), 1).is_err());
+                }
+            }
+            if kind == SHARED_FLASH {
+                let mask = loaded.node(id).inputs()[3].unwrap();
+                loaded.add_output(mask);
+                assert!(check_node(&loaded, loaded.node(id), 1).is_err());
+            } else {
+                let query = loaded.node(id).inputs()[0];
+                loaded.replace_input(id, 4, query);
+                assert!(check_node(&loaded, loaded.node(id), 1).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn cache_attention_fold_preserves_existing_output_ids_and_proves_ordered_operands() {
         let (graph, _, _, _) = region();
+        #[cfg(feature = "fusion-ablation")]
+        crate::closed::check_ablation(&graph, crate::fusion::Rules::AmdgpuFuseF16CacheAttention, 1);
         let replacements = Fuse.closed_replacements(&graph).unwrap();
         let [one] = replacements.as_slice() else {
             panic!("expected exactly one cache fold");
@@ -839,7 +1031,7 @@ mod tests {
         );
         assert!(
             check_node(&graph, &one.replacement, 1).is_err(),
-            "proof must bind to the installed graph, not a detached replacement"
+            "admission requires an installed call"
         );
     }
 
@@ -897,7 +1089,7 @@ mod tests {
         let axes = graph.create_value(DataType::Int64, vec![2.into()]);
         graph.set_initializer(
             axes,
-            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+            nxrt_ir::WeightRef::Inline(std::sync::Arc::new(nxrt_ir::TensorData::from_raw(
                 DataType::Int64,
                 vec![2],
                 [1i64.to_le_bytes(), 2i64.to_le_bytes()].concat(),
@@ -955,6 +1147,12 @@ mod tests {
     #[test]
     fn masked_flash_owns_the_closed_mask_program_and_exact_state_ports() {
         let (mut graph, raw, _, _, mask, kh) = masked_region(false);
+        #[cfg(feature = "fusion-ablation")]
+        crate::closed::check_ablation(
+            &graph,
+            crate::fusion::Rules::AmdgpuFuseGraphMaskedF16CacheAttention,
+            1,
+        );
         assert!(Fuse.closed_replacements(&graph).unwrap().is_empty());
         let mut rewrites = MaskedFuse.closed_replacements(&graph).unwrap();
         assert_eq!(rewrites.len(), 1);
@@ -984,6 +1182,12 @@ mod tests {
     #[test]
     fn masked_flash_converts_a_private_shared_mask_once() {
         let (mut graph, raw, _, _, mask, _) = masked_region(true);
+        #[cfg(feature = "fusion-ablation")]
+        crate::closed::check_ablation(
+            &graph,
+            crate::fusion::Rules::AmdgpuFuseGraphMaskedF16CacheAttention,
+            3,
+        );
         let inputs = graph.inputs().to_vec();
         let outputs = graph.outputs().to_vec();
         let replacements = MaskedFuse.closed_replacements(&graph).unwrap();
@@ -1025,6 +1229,7 @@ mod tests {
         assert!(check_node(&graph, graph.node(order[1]), 1).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn retained_masked_flash_context_binds_only_an_exact_private_q8_projection() {
         use nxrt_ir::{WeightRef, dequantize_packed::Format, gguf_functions};

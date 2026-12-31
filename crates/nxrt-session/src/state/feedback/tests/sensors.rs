@@ -3,7 +3,7 @@ use super::*;
 use crate::HostTensorRef;
 use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_memory_api::DeviceKey;
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
 fn graph() -> Graph {
     let mut g = Graph::new();
@@ -85,8 +85,8 @@ fn reuse_a_frame_before_publication_and_discard_late_or_cancelled_updates() {
 
     // CPU payload funding is smaller than a single frame. The caller owns
     // the frame. Any full input staging would exceed the actual grant.
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 * 1024,

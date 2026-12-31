@@ -1,0 +1,216 @@
+//! Snapshot completion and append-only UTF-8 stream delivery.
+use super::{
+    ModelState, NxrtModel, OrtStatus, admission, create, failed, guard, invalid,
+    stream::{NxrtStreamRun, Ports, Stream},
+};
+use nxrt_engine::{
+    application::{
+        StreamOutcome, StreamRequest, StreamRunner,
+        completion::{Completion, Snapshot},
+        transport::{Delivery, Lease, Limits},
+    },
+    transcription::transducer::Step,
+};
+use std::{num::NonZeroUsize, ptr};
+
+/// Prepare all declared completion programs on one owner.
+/// # Safety
+/// Exclusively borrow an inspected model on the owner thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_prepare_completion(model: *mut NxrtModel) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: owner grants exclusive access for preparation.
+        let m = unsafe { model.as_mut() }
+            .ok_or_else(|| invalid("inspect a completion package first"))?;
+        let _permit = admission::enter(m.host.as_ref())?;
+        if !matches!(m.state, ModelState::Inspected(_)) {
+            return Err(invalid(
+                "consumed inspection, inspect a new completion package",
+            ));
+        }
+        if let ModelState::Inspected(inspection) =
+            std::mem::replace(&mut m.state, ModelState::Failed)
+        {
+            m.state = ModelState::Completion(Box::new(
+                StreamRunner::prepare(move || inspection.prepare_completion(), m.host.clone())
+                    .map_err(failed)?,
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// Start one independent completion with a fixed UTF-8 prompt.
+/// # Safety
+/// Exclusively borrow the prepared model, readable prompt bytes and writable out slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_start_completion(
+    model: *mut NxrtModel,
+    prompt: *const u8,
+    length: usize,
+    max_prompt: usize,
+    max_new: usize,
+    items: usize,
+    bytes: usize,
+    out: *mut *mut NxrtStreamRun,
+) -> *mut OrtStatus {
+    // SAFETY: the caller grants exclusive access and valid input through return.
+    unsafe {
+        create(out, || {
+            let m = model
+                .as_mut()
+                .ok_or_else(|| invalid("provide a prepared completion model"))?;
+            let ModelState::Completion(runner) = &mut m.state else {
+                return Err(invalid("call nxrt_prepare_completion before starting"));
+            };
+            if prompt.is_null() || length == 0 || length > isize::MAX as usize {
+                return Err(invalid("supply a nonempty UTF-8 prompt"));
+            }
+            let prompt = std::str::from_utf8(std::slice::from_raw_parts(prompt, length))
+                .map_err(|e| invalid(format!("supply valid UTF-8 prompt bytes: {e}")))?;
+            let positive = |n, field: &str| {
+                NonZeroUsize::new(n)
+                    .ok_or_else(|| invalid(format!("completion {field} must be positive")))
+            };
+            let run = runner
+                .start(Completion {
+                    prompt: prompt.to_owned(),
+                    max_prompt_tokens: positive(max_prompt, "max_prompt")?,
+                    max_new_tokens: positive(max_new, "max_new")?,
+                    output: Limits {
+                        items: positive(items, "items")?,
+                        bytes: positive(bytes, "bytes")?,
+                    },
+                })
+                .map_err(failed)?;
+            Ok(NxrtStreamRun(Stream::Completion(Ports::new(run, 0))))
+        })
+    }
+}
+
+pub struct NxrtTextStep(Text);
+enum Text {
+    Append(Lease<Step>),
+    Replace(Lease<Snapshot>),
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct NxrtStepInfo {
+    /// 1 appends a transducer delta. 2 replaces the complete decoded text.
+    pub operation: i32,
+    pub text: *const u8,
+    pub text_len: usize,
+    pub elapsed_ns: u64,
+    /// Set on final padding steps of an append stream.
+    pub flushing: i32,
+    /// Replacement fields. Stop tokens leave the text unchanged.
+    pub token: u32,
+    pub stopped: i32,
+    pub changed: i32,
+    pub rows: usize,
+    pub feedback_bytes: usize,
+}
+impl Text {
+    fn info(&self) -> NxrtStepInfo {
+        let (s, elapsed, mut info) = match self {
+            Self::Append(v) => (
+                &v.delta,
+                v.elapsed,
+                NxrtStepInfo {
+                    operation: 1,
+                    flushing: i32::from(v.flushing),
+                    ..Default::default()
+                },
+            ),
+            Self::Replace(v) => (
+                &v.text,
+                v.elapsed,
+                NxrtStepInfo {
+                    operation: 2,
+                    token: v.token,
+                    stopped: i32::from(v.stop),
+                    changed: i32::from(v.changed),
+                    rows: v.rows,
+                    feedback_bytes: v.feedback_bytes,
+                    ..Default::default()
+                },
+            ),
+        };
+        info.text = s.as_ptr();
+        info.text_len = s.len();
+        info.elapsed_ns = elapsed.as_nanos().try_into().unwrap_or(u64::MAX);
+        info
+    }
+}
+
+fn read<R: StreamRequest<Outcome = StreamOutcome>>(
+    r: &Ports<R>,
+    wrap: impl FnOnce(Lease<R::Output>) -> Text,
+    out: &mut *mut NxrtTextStep,
+    info: &mut NxrtStepInfo,
+) -> Result<i32, super::Error> {
+    let mut reader = r
+        .reader
+        .try_lock()
+        .map_err(|_| invalid("use one text reader"))?;
+    Ok(match reader.try_next() {
+        Delivery::Pending => 0,
+        Delivery::End => 4,
+        Delivery::Terminal(s) => match &*s {
+            StreamOutcome::Completed => 2,
+            StreamOutcome::Cancelled => 3,
+            StreamOutcome::Failed(e) => return Err(failed(e)),
+        },
+        Delivery::Publication(step) => {
+            let lease = Box::new(NxrtTextStep(wrap(step)));
+            *info = lease.0.info();
+            *out = Box::into_raw(lease);
+            1
+        }
+    })
+}
+
+/// Status 0 pending, 1 step, 2 completed, 3 cancelled, 4 end.
+/// UTF-8 is valid until nxrt_release_text_step returns its queue credit.
+/// # Safety
+/// Borrow a live run with one reader and independent writable output slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_text_next(
+    run: *const NxrtStreamRun,
+    out: *mut *mut NxrtTextStep,
+    info: *mut NxrtStepInfo,
+    status: *mut i32,
+) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: independent live slots are borrowed for this call.
+        let (Some(r), Some(out), Some(info), Some(status)) =
+            (unsafe { (run.as_ref(), out.as_mut(), info.as_mut(), status.as_mut()) })
+        else {
+            return Err(invalid(
+                "provide a live text run, step, info and status slots",
+            ));
+        };
+        *out = ptr::null_mut();
+        *status = match &r.0 {
+            Stream::Transducer(p) => read(p, Text::Append, out, info)?,
+            Stream::Completion(p) => read(p, Text::Replace, out, info)?,
+            _ => {
+                return Err(invalid(
+                    "start a transducer or completion before reading text steps",
+                ));
+            }
+        };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Pass null or an owned text step exactly once after copying its text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_release_text_step(step: *mut NxrtTextStep) {
+    if !step.is_null() {
+        // SAFETY: ownership returns exactly once.
+        drop(unsafe { Box::from_raw(step) });
+    }
+}

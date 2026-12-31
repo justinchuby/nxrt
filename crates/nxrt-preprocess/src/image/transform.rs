@@ -320,9 +320,62 @@ pub(super) fn resize_image_to(
 ) -> anyhow::Result<RgbImage> {
     validate_image_dimensions(width, height, "resized image")?;
     let rgb = image.to_rgb8();
-    match config.resize_mode {
+    render(
+        rgb,
+        width,
+        height,
+        config.resize_mode,
+        config.interpolation,
+        config.resize_pad_rgb,
+    )
+}
+
+/// Geometry for oriented, tightly packed sRGB8 images. Both policies use
+/// bilinear sampling, nearest integer sizes and floor-centered offsets.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CanvasPolicy {
+    CenterCrop,
+    Letterbox { pad_rgb: [u8; 3] },
+}
+
+impl CanvasPolicy {
+    pub fn apply(
+        self,
+        pixels: &[u8],
+        source: [u32; 2],
+        target: [u32; 2],
+    ) -> anyhow::Result<Vec<u8>> {
+        let [w, h] = source;
+        validate_image_dimensions(w, h, "packed RGB source")?;
+        let [width, height] = target;
+        validate_image_dimensions(width, height, "RGB canvas")?;
+        anyhow::ensure!(
+            pixels.len() == checked_image_elements(w as usize, h as usize, "packed RGB")?,
+            "expected packed RGB8 rows for {w}x{h}, got {} bytes",
+            pixels.len()
+        );
+        let rgb =
+            RgbImage::from_raw(w, h, pixels.to_vec()).context("check packed RGB8 dimensions")?;
+        let (mode, pad) = match self {
+            Self::CenterCrop => (ResizeMode::ShortestEdgeCenterCrop, [0; 3]),
+            Self::Letterbox { pad_rgb } => (ResizeMode::LongestEdgePad, pad_rgb),
+        };
+        Ok(render(rgb, width, height, mode, Interpolation::Bilinear, pad)?.into_raw())
+    }
+}
+
+fn render(
+    rgb: RgbImage,
+    width: u32,
+    height: u32,
+    mode: ResizeMode,
+    interpolation: Interpolation,
+    pad: [u8; 3],
+) -> anyhow::Result<RgbImage> {
+    match mode {
         ResizeMode::Fixed | ResizeMode::PixelArea | ResizeMode::PatchBudget => {
-            resize_rgb(&rgb, width, height, config.interpolation)
+            resize_rgb(&rgb, width, height, interpolation)
         }
         ResizeMode::ShortestEdgeCenterCrop => {
             let scale =
@@ -334,7 +387,7 @@ pub(super) fn resize_image_to(
                 resized_height,
                 "center-crop intermediate image",
             )?;
-            let resized = resize_rgb(&rgb, resized_width, resized_height, config.interpolation)?;
+            let resized = resize_rgb(&rgb, resized_width, resized_height, interpolation)?;
             Ok(image::imageops::crop_imm(
                 &resized,
                 (resized_width - width) / 2,
@@ -347,23 +400,22 @@ pub(super) fn resize_image_to(
         ResizeMode::LongestEdgePad | ResizeMode::LongestEdgePadCeil => {
             let scale =
                 (width as f64 / rgb.width() as f64).min(height as f64 / rgb.height() as f64);
-            let (resized_width, resized_height) =
-                if config.resize_mode == ResizeMode::LongestEdgePadCeil {
-                    // PAD_CEIL declares float32 scale and floor centered offsets.
-                    let scale = (width as f32 / rgb.width() as f32)
-                        .min(height as f32 / rgb.height() as f32);
-                    (
-                        ((rgb.width() as f32 * scale).ceil() as u32).clamp(1, width),
-                        ((rgb.height() as f32 * scale).ceil() as u32).clamp(1, height),
-                    )
-                } else {
-                    (
-                        ((rgb.width() as f64 * scale).round() as u32).clamp(1, width),
-                        ((rgb.height() as f64 * scale).round() as u32).clamp(1, height),
-                    )
-                };
-            let resized = resize_rgb(&rgb, resized_width, resized_height, config.interpolation)?;
-            let mut padded = RgbImage::from_pixel(width, height, Rgb(config.resize_pad_rgb));
+            let (resized_width, resized_height) = if mode == ResizeMode::LongestEdgePadCeil {
+                // PAD_CEIL declares float32 scale and floor centered offsets.
+                let scale =
+                    (width as f32 / rgb.width() as f32).min(height as f32 / rgb.height() as f32);
+                (
+                    ((rgb.width() as f32 * scale).ceil() as u32).clamp(1, width),
+                    ((rgb.height() as f32 * scale).ceil() as u32).clamp(1, height),
+                )
+            } else {
+                (
+                    ((rgb.width() as f64 * scale).round() as u32).clamp(1, width),
+                    ((rgb.height() as f64 * scale).round() as u32).clamp(1, height),
+                )
+            };
+            let resized = resize_rgb(&rgb, resized_width, resized_height, interpolation)?;
+            let mut padded = RgbImage::from_pixel(width, height, Rgb(pad));
             image::imageops::replace(
                 &mut padded,
                 &resized,

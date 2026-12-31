@@ -361,11 +361,11 @@ fn one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     use std::sync::Arc;
     let expected = bytes(8 + 2 * 64, 8);
     let books = Arc::new(RecordingGovernor::new_host(expected as u64));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources =
         crate::CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
@@ -879,7 +879,7 @@ fn check_grouped_pool_routes(provider: &crate::CpuExecutionProvider, expect_spmd
     let bank = Owned::u8(&[packed.len()], &packed);
     let routes = Owned::i64(&[TOKENS, SELECTIONS], &[5, 0, 3, 1, 4, 2]);
     for (per_route, staged) in [(false, false), (true, false), (true, true)] {
-        let mut node = Node::new(NodeId(0), PACKED_OP, vec![], vec![]);
+        let mut node = crate::kernels::test_call(NodeId(0), PACKED_OP, 3);
         node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert(
             "format".into(),

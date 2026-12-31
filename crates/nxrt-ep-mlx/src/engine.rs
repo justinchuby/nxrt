@@ -246,12 +246,53 @@ pub struct NodeDesc {
     pub outputs: Vec<OutRef>,
     /// Body subgraphs for a control-flow node (If/Scan/Loop). Empty for every ordinary op.
     pub subgraphs: Vec<SubgraphDesc>,
+    /// Process-local dispatch only. Rebind after rewriting a descriptor.
+    pub(crate) binding: Option<crate::registry::Binding>,
     /// Recognized DQ operands for a private quantized kernel, never a public ONNX op.
     pub(crate) qdq: Option<Box<crate::ops::qdq::QuantizedMatMul>>,
-    pub(crate) lut4: Option<Box<crate::ops::lut4::LookupMatMul>>,
+    /// Diagnostic provenance only. A pre-lowered call did not run discovery.
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) lookup_rewrite: bool,
     pub(crate) packed_weight: Option<Box<crate::ops::packed::FusedWeight>>,
     /// Static output column width for `GatedDeltaNet` output 2 (`[B, cols]`), if known.
     pub gdn_updates_cols: Option<i64>,
+}
+
+pub(crate) fn schedule_uses(nodes: &[NodeDesc], names: &mut HashSet<String>) {
+    for node in nodes {
+        node.visit_runtime_dependencies(&mut |input| {
+            names.insert(input.name.clone());
+        });
+    }
+    nested_captures(nodes, names);
+}
+
+/// Lexical captures are readers even if their only use is in a private
+/// descriptor. Local definitions shadow outer names throughout a body.
+pub(crate) fn nested_captures(nodes: &[NodeDesc], names: &mut HashSet<String>) {
+    for node in nodes {
+        for body in &node.subgraphs {
+            // Only lexical captures escape a body scope. Local formals,
+            // produced values and initializers can shadow outer names, even
+            // inside private descriptors or a deeper nested body.
+            let mut captures: HashSet<_> = body.output_names.iter().cloned().collect();
+            schedule_uses(&body.nodes, &mut captures);
+            for name in body.input_names.iter().chain(&body.local_initializer_names) {
+                captures.remove(name);
+            }
+            for inner in &body.nodes {
+                for output in &inner.outputs {
+                    captures.remove(&output.name);
+                }
+                inner.visit_runtime_dependencies(&mut |input| {
+                    if input.source == Src::Initializer {
+                        captures.remove(&input.name);
+                    }
+                });
+            }
+            names.extend(captures);
+        }
+    }
 }
 
 impl NodeDesc {
@@ -267,13 +308,14 @@ impl NodeDesc {
                 visit(input);
             }
         }
+        self.visit_private_dependencies(visit);
+    }
+
+    pub(crate) fn visit_private_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
         if let Some(pattern) = &self.packed_weight {
             pattern.visit_dependencies(visit);
         }
         if let Some(pattern) = &self.qdq {
-            pattern.visit_dependencies(visit);
-        }
-        if let Some(pattern) = &self.lut4 {
             pattern.visit_dependencies(visit);
         }
     }
@@ -294,9 +336,6 @@ impl NodeDesc {
             pattern.visit_dependencies_mut(visit);
         }
         if let Some(pattern) = &mut self.qdq {
-            pattern.visit_dependencies_mut(visit);
-        }
-        if let Some(pattern) = &mut self.lut4 {
             pattern.visit_dependencies_mut(visit);
         }
     }
@@ -325,8 +364,10 @@ impl NodeDesc {
             outputs: Vec::new(),
             subgraphs: Vec::new(),
             qdq: None,
-            lut4: None,
+            #[cfg(feature = "fusion-ablation")]
+            lookup_rewrite: false,
             packed_weight: None,
+            binding: None,
             gdn_updates_cols: None,
         }
     }
@@ -669,6 +710,8 @@ pub struct Plan {
     /// General static-shape compiled fast-path state (see [`CompiledConfig::general`]).
     pub general: CompiledSubgraph,
     /// Cold internal array schedule; never an ORT boundary or a second executor.
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) proof: Option<Box<crate::fusion::ExecutionProof>>,
     pub(crate) regional: Option<crate::regional::Schedule>,
     /// Set if the custom Metal TopK kernel fails at evaluation time so recovery rebuilds with argsort.
     pub fast_topk_disabled: bool,
@@ -734,9 +777,6 @@ impl ScatterPlanStats {
                     pattern.visit_dependencies(&mut visit_dep);
                 }
                 if let Some(pattern) = &node.qdq {
-                    pattern.visit_dependencies(&mut visit_dep);
-                }
-                if let Some(pattern) = &node.lut4 {
                     pattern.visit_dependencies(&mut visit_dep);
                 }
                 for output in &node.outputs {
@@ -1089,6 +1129,8 @@ impl Plan {
             compiled: CompiledSubgraph::new(CompiledConfig::decode()),
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
+            #[cfg(feature = "fusion-ablation")]
+            proof: None,
             regional: None,
             fast_topk_disabled: false,
             graph_output_ctx_indices: HashSet::new(),
@@ -1577,7 +1619,11 @@ impl<'a> TranslationContext<'a> {
     /// `kernel` is the MLX kernel name (e.g. `"mlx_fast_sdpa"`). Cheap no-op when tracing is off.
     #[inline]
     pub fn mark_fast(&mut self, kernel: &'static str) {
-        if self.trace_enabled {
+        #[cfg(feature = "fusion-ablation")]
+        let observe = self.plan.proof.is_some();
+        #[cfg(not(feature = "fusion-ablation"))]
+        let observe = false;
+        if self.trace_enabled || observe {
             self.path_mark = Some(crate::trace::PathMark::Fast(kernel));
         }
     }
@@ -4251,6 +4297,22 @@ impl<'a> TranslationContext<'a> {
 
     /// Translate every node, cast+collect boundary outputs, one `mlx_eval`, copy each output back
     /// across the ORT boundary. Faithful port of `ExecuteEager`.
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) fn record_dispatch(&mut self, rule: nxrt_optimizer::ablation::Fusion) {
+        if let Some(proof) = &mut self.plan.proof
+            && let Some(crate::trace::PathMark::Fast(kernel)) = &self.path_mark
+        {
+            proof.dispatch(rule, kernel);
+        }
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) fn record_capture(&mut self, range: std::ops::Range<usize>) {
+        if let Some(proof) = &mut self.plan.proof {
+            proof.applied(range);
+        }
+    }
+
     pub fn execute(&mut self) -> Result<(), MlxError> {
         let result = self.execute_once(true);
         if result.is_err()
@@ -4279,6 +4341,10 @@ impl<'a> TranslationContext<'a> {
     }
 
     fn execute_once(&mut self, allow_regional: bool) -> Result<(), MlxError> {
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(proof) = &mut self.plan.proof {
+            proof.route("eager");
+        }
         let nodes = std::mem::take(&mut self.plan.nodes);
         // Detach the schedule while its independent templates may trace. No
         // callback reaches this ParentPlan or borrows this TranslationContext.

@@ -66,6 +66,10 @@ pub struct ExportedFactory {
     /// Strict Device factories may opt into deterministic `closed_replacements`
     /// from their custom passes. Enable only on the Native factory.
     pub device_initializer_rewrites: bool,
+    /// Optional strict Device pass catalog. Each CreateEp owns its own
+    /// registration, even if allocator and stream are factory-shared.
+    #[cfg(feature = "fusion-ablation")]
+    pub device_diagnostics: Option<&'static nxrt_optimizer::ablation::Diagnostics>,
     /// Custom operator domains contributed by this factory. ORT borrows these
     /// pointers until the factory is released.
     pub custom_op_domains: Vec<*mut ort::OrtCustomOpDomain>,
@@ -225,6 +229,8 @@ fn build_factory(
         workspace_execution: None,
         device_initializer_ownership: DeviceInitializerOwnership::None,
         device_initializer_rewrites: false,
+        #[cfg(feature = "fusion-ablation")]
+        device_diagnostics: None,
         custom_op_domains: Vec::new(),
         custom_op_domain_releasers: Vec::new(),
     })
@@ -1149,7 +1155,13 @@ unsafe fn session_config(
     };
     let prefix = format!("ep.{}.", provider.to_ascii_lowercase());
     for &key in keys {
-        let name = std::ffi::CString::new(format!("{prefix}{key}"))
+        // Only explicit consumers can request the unprefixed extension key.
+        let name = if key == nxrt_ep_api::abi::extensions::FUSION_OPTIONS_V1 {
+            key.to_owned()
+        } else {
+            format!("{prefix}{key}")
+        };
+        let name = std::ffi::CString::new(name)
             .map_err(|_| fail_status("CreateEp: invalid provider option name"))?;
         let mut present = 0;
         // SAFETY: CreateEp owns a live options handle throughout this call.
@@ -1279,6 +1291,34 @@ unsafe extern "C" fn factory_create_ep(
         exported_ep.workspace_execution = exported.workspace_execution.clone();
         exported_ep.device_initializer_ownership = exported.device_initializer_ownership;
         exported_ep.device_initializer_rewrites = exported.device_initializer_rewrites;
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(diagnostics) = exported.device_diagnostics {
+            use nxrt_ep_api::abi::extensions::FUSION_OPTIONS_V1;
+            // SAFETY: only this new adapter reads the explicitly declared
+            // extension key. The shared provider is never reconfigured.
+            let config = match unsafe {
+                session_config(
+                    host_api().as_ref(),
+                    "",
+                    &[FUSION_OPTIONS_V1],
+                    session_options,
+                )
+            } {
+                Ok(config) => config,
+                Err(status) => return status,
+            };
+            if let Some(options) = config.options.get(FUSION_OPTIONS_V1) {
+                if !exported.device_initializer_rewrites || exported_ep.host_accessible {
+                    return fail_status(
+                        "CreateEp: fusion diagnostics require strict Device rewrites",
+                    );
+                }
+                exported_ep.device_fusion = match diagnostics.register(options) {
+                    Ok(binding) => Some(binding),
+                    Err(reason) => return fail_status(reason),
+                };
+            }
+        }
         exported_ep.inventories_node_run_state = compile_only;
         if exported.device_initializer_ownership == DeviceInitializerOwnership::Governed {
             match native_session_marker(
@@ -1703,6 +1743,7 @@ mod tests {
             for (name, value) in [
                 (c"ep.test.label", c"测试"),
                 (c"ep.test.empty", c""),
+                (c"nxrt.fusion.v1", c"diagnostic"),
                 (c"ep.other.label", c"other"),
                 (c"ep.test.undeclared", c"unused"),
             ] {
@@ -1711,13 +1752,19 @@ mod tests {
                         .is_null()
                 );
             }
-            let keys = ["label", "empty", "missing"];
+            let keys = [
+                "label",
+                "empty",
+                "missing",
+                nxrt_ep_api::abi::extensions::FUSION_OPTIONS_V1,
+            ];
             let config = session_config(Some(api), "Test", &keys, options).unwrap();
             assert_eq!(
                 config.options,
                 HashMap::from([
                     ("label".to_owned(), "测试".to_owned()),
-                    ("empty".to_owned(), String::new())
+                    ("empty".to_owned(), String::new()),
+                    ("nxrt.fusion.v1".to_owned(), "diagnostic".to_owned())
                 ])
             );
             assert!(
@@ -1784,7 +1831,9 @@ mod tests {
         native.initialize(&EpConfig::default()).unwrap();
         let native_claims = ort_view.query_capabilities(&native).unwrap();
         assert_eq!(native_claims.len(), 1);
-        assert_eq!(native_claims[0].node_ids, nodes);
+        // Direct native admission requires the target revision. The hosted
+        // factory below claims the two legacy revisions instead.
+        assert_eq!(native_claims[0].node_ids, [nodes[1]]);
 
         let mut factory = build_factory(
             CString::new("linear_attention_scope_test").unwrap(),
@@ -1833,7 +1882,7 @@ mod tests {
         };
         let mut factory = build_factory(
             CString::new("test_rnn_factory").unwrap(),
-            Box::new(|| Box::new(CpuExecutionProvider::new().unwrap())),
+            Box::new(|| Box::new(CpuExecutionProvider::for_ort_plugin().unwrap())),
         );
         factory.kernel_registry_entries = vec![
             entry("", "RNN", 14),
@@ -1853,7 +1902,7 @@ mod tests {
             [("example", "RNN", 1), ("", "Identity", 19)]
         );
 
-        let ep = CpuExecutionProvider::new().unwrap();
+        let ep = CpuExecutionProvider::for_ort_plugin().unwrap();
         for revision in [14, 22] {
             let mut graph = Graph::new();
             graph.set_opset_import(String::new(), revision as u64);
@@ -1956,7 +2005,7 @@ mod tests {
 
         let mut factory = build_factory(
             CString::new("scope_test").unwrap(),
-            Box::new(|| Box::new(CpuExecutionProvider::new().unwrap())),
+            Box::new(|| Box::new(CpuExecutionProvider::for_ort_plugin().unwrap())),
         );
         factory.kernel_registry_entries = [
             ("", "ReverseSequence", 10),
@@ -1986,7 +2035,7 @@ mod tests {
             [("", "Identity"), ("example", "ReverseSequence")],
         );
 
-        let mut ep = CpuExecutionProvider::new().unwrap();
+        let mut ep = CpuExecutionProvider::for_ort_plugin().unwrap();
         ep.initialize(&EpConfig::default()).unwrap();
         for opset in [10, 28] {
             let mut graph = Graph::new();

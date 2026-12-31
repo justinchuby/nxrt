@@ -292,7 +292,7 @@ impl WorkflowAttempt<'_> {
         program: &mut ManagedWorkflow,
         inputs: PipelineTensors,
         transfer: Option<Transfer>,
-        check: impl FnOnce(&WorkflowHandoff<'_>) -> Result<()>,
+        check: impl FnOnce(&mut WorkflowHandoff<'_>) -> Result<()>,
     ) -> Result<Self> {
         self.prepare_turn()?;
         self.cuts
@@ -307,13 +307,13 @@ impl WorkflowAttempt<'_> {
                 // Even the first private turn can be inspected and discarded.
                 // An immediate move into a non-branchable program is weaker.
                 program.graphs.policy.require_branch()?;
-                let plan = program.plan_transfer(source, mode)?;
+                let mut plan = program.plan_transfer(source, mode)?;
                 ensure!(
                     !matches!(mode, Transfer::Handoff) || plan.host_copy_bytes() == 0,
                     "handoff requires {} Host payload bytes, share the allocation scope or use advance_migrated with an explicit budget",
                     plan.host_copy_bytes()
                 );
-                check(&plan)?;
+                check(&mut plan)?;
                 plan.stage()?.1
             }
             None => program.fork(source)?,

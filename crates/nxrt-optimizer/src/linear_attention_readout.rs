@@ -1032,15 +1032,13 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
     fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
         let proposals = self.closed_replacements(graph)?;
         if !proposals.is_empty() {
-            let outputs = graph.outputs().iter().copied().collect();
-            graph.replace_node_groups(
+            graph.try_replace_node_groups(
                 proposals
                     .into_iter()
                     .map(|proposal| (proposal.source_nodes, proposal.replacement))
                     .collect(),
-                &outputs,
-            );
-            graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
+                Some((RUNTIME_DOMAIN, 1)),
+            )?;
         }
         Ok(())
     }
@@ -1158,15 +1156,13 @@ impl OptimizationPass for StreamAttentionFusion {
     fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
         let proposals = self.closed_replacements(graph)?;
         if !proposals.is_empty() {
-            let outputs = graph.outputs().iter().copied().collect();
-            graph.replace_node_groups(
+            graph.try_replace_node_groups(
                 proposals
                     .into_iter()
                     .map(|r| (r.source_nodes, r.replacement))
                     .collect(),
-                &outputs,
-            );
-            graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
+                Some((RUNTIME_DOMAIN, 1)),
+            )?;
         }
         Ok(())
     }

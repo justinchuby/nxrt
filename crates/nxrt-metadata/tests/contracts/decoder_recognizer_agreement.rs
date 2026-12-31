@@ -63,8 +63,39 @@ const fn row(
 
 use GraphCardinality::{Composite, NoGraph, SingleGraph};
 
+const fn tensor_stage(path: &'static str) -> Row {
+    row(path, 1, SingleGraph, None, false, None)
+}
+
 /// Every workflow this repository maintains, and how it classifies.
 const MATRIX: &[Row] = &[
+    // These catalog stages expose application tensors, including the two
+    // explicit-feedback logits stages. None is a generation entrypoint.
+    tensor_stage("mobile/catalog/workflows/kolam/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/mms/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/mnist/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/mnli/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/mobilenet/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/nanoDecoder/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/nanoEncoder/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/nanoFeatures/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/nemo/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/nemoFeatures/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/normalize/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/starlingDecoder/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/starlingEncoder/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/starlingFeatures/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/starlingJoiner/inference_metadata.json"),
+    tensor_stage("mobile/catalog/workflows/tiny/inference_metadata.json"),
+    // The foreground workflow runs its RGB preprocessor and mask graph.
+    row(
+        "mobile/catalog/workflows/u2netp/inference_metadata.json",
+        2,
+        Composite,
+        None,
+        false,
+        None,
+    ),
     row(
         "tests/fixtures/onnx_genai_workflows/shared_generation_decision/inference_metadata.yaml",
         3,
@@ -1053,6 +1084,12 @@ fn collect_workflows(directory: &Path, root: &Path, found: &mut BTreeSet<String>
             // Root convenience links point back into Bazel's generated
             // runfiles (including copies of every maintained workflow).
             if directory == root && name.starts_with("bazel-") && path.is_symlink() {
+                continue;
+            }
+            // Mobile builds bundle the catalog verbatim in their application resources.
+            if path == root.join("mobile/android/playground/build")
+                || path == root.join("mobile/apple/DerivedData")
+            {
                 continue;
             }
             let cargo_or_tool_cache = path.join("CACHEDIR.TAG").is_file();

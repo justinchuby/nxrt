@@ -19,11 +19,89 @@ _MANUAL = {
     "onnx-gguf-importer": ["modern_gguf_architectures"],
 }
 
-# Tests that assert Cargo's own layout or the user's profile, which a Bazel
-# test does not have. Keyed by Bazel test target.
+# Cargo owns ONNX Runtime tests. Keep the libraries available to native
+# tests that use shared fixtures or compile a reference implementation.
+_ORT_SUITES = {
+    "nxrt-engine": [
+        "phi35_mini_fp16_decode_lock",
+        "phi35_mini_native_cuda_lock",
+        "phi4_mini_divergence",
+        "qwen2_5_0_5b_divergence",
+        "qwen2_5_1_5b_divergence",
+        "qwen2_5_7b_divergence",
+        "qwen3_0_6b_native_cuda_e2e",
+        "reference_decode",
+    ],
+    "nxrt-ep-cpu-plugin": ["layernorm_dynamic_axis", "optional_slots", "plugin_survives_unregister"],
+    "nxrt-ep-plugin": ["shared_gpu_conformance"],
+}
+
+# Mixed targets keep their native tests. Skip only cases that load ORT or
+# assume the user's profile (libtest substring filters scoped to one target).
 _SKIPPED = {
-    "nxrt-ep-cuda-test": ["kernel_cache::tests::the_windows_cache_root_is_machine_local"],
-    "nxrt-ort-testkit-test": ["tests::derived_target_dir_is_an_actual_cargo_target_root"],
+    "nxrt-engine-test": [
+        "decision::set::tests::native_private_set_contract_rejects_explicit_ort_without_forward",
+        "embedding::tests::pools_fixture_hidden_states_with_mean_last_and_normalization",
+        "engine::load::pool_sizing_tests::native_f32_graph_keeps_its_width_while_default_ort_mirror_uses_half",
+        "engine::workflow_api::tests::reference_workflow_builds_component_sessions",
+        "keyed_weights_tests::keyed_containers_execute_native_and_bind_portable_state_to_their_content",
+        "kv_bridge::tests::actual_reference_verification_survives_post_provider_kv_and_logits_failures",
+        "kv_bridge::tests::configured_dtype_f32_flows_into_page_tensor_config",
+        "kv_bridge::tests::configured_dtype_fp8_e4m3fn_flows_into_page_tensor_config",
+        "kv_bridge::tests::configured_dtype_fp8_e5m2_flows_into_page_tensor_config",
+        "kv_bridge::tests::configured_dtype_int8_flows_into_page_tensor_config",
+        "kv_bridge::tests::explicit_io_binds_decode_ports_purely_from_metadata_names",
+        "kv_bridge::tests::model_backed_bridge_paths_are_deterministic",
+        "kv_bridge::tests::ort_recurrent_state_guard_is_noop_for_attention_only_model",
+        "kv_bridge::tests::ort_recurrent_state_guard_trips_for_hybrid_recurrent_model",
+        "kv_bridge::tests::reference_paged_kv_restores_exact_logits",
+        "kv_bridge::tests::windowed_past_present_keeps_absolute_positions_with_bounded_past",
+        "kv_bridge::tests::windowed_past_present_pins_attention_sink_rows",
+        "native_workflow_parity::chained_speculative_proposal_parity",
+        "native_workflow_parity::codec_workflow_parity",
+        "native_workflow_parity::diffusion_loop_parity",
+        "native_workflow_parity::guided_diffusion_workflow_parity",
+        "native_workflow_parity::masked_workflow_parity",
+        "native_workflow_parity::nested_loop_branch_and_state_parity",
+        "native_workflow_parity::reference_reports_its_own_provider",
+        "native_workflow_parity::single_pass_parity_and_native_used",
+        "native_workflow_parity::speculative_workflow_parity",
+        "native_workflow_parity::speech_wav_mixed_audio_workflow_parity",
+        "native_workflow_parity::speech_wav_two_adapters_workflow_parity",
+        "native_workflow_parity::speech_wav_two_audio_workflow_parity",
+        "native_workflow_parity::speech_wav_workflow_parity",
+        "native_workflow_parity::static_cache_autoregressive_parity",
+        "native_workflow_parity::topk_int64_workflow_parity",
+        "native_workflow_parity::tts_workflow_parity",
+        "native_workflow_parity::video_workflow_parity",
+        "native_workflow_parity::vlm_workflow_parity",
+        "::ort_reference_",
+        "pipeline::native_component::mtp_execution_tests::native_mtp_head_matches_reference_and_runs_without_ort",
+        "speculative::tests::chained_proposer_applies_declared_vocabulary_mapping",
+        "speculative::tests::eagle3_proposer_accept_then_propose_resets_draft_state",
+        "speculative::tests::eagle3_proposer_loads_fixture_and_returns_shape_correct_proposal",
+        "speculative::tests::eagle3_token_map_rejects_ids_beyond_target_vocab",
+        "speculative::tests::mtp_proposer_threads_rank4_hc_state_across_drafts",
+        "speculative::tests::mtp_proposer_uses_real_head_and_returns_guaranteed_plus_k_drafts",
+    ],
+    "nxrt-engine-test-deepseek_v4_tiny_qmoe_e2e": ["deepseek_v4_tiny_stock_ort_matches_native_cpu"],
+    "nxrt-engine-test-dflash_fixture_sync": ["maintained_dflash_admission_models_execute"],
+    "nxrt-engine-test-dflash_flat_block": ["ort_reference_"],
+    "nxrt-engine-test-glm_tiny_full_attention_e2e": ["glm_tiny_full_attention_stock_ort_matches_native_cpu"],
+    "nxrt-engine-test-model_package": ["fixed_cache_package_matches_stock_ort"],
+    "nxrt-engine-test-mtp_full": ["native_mtp_matches_stock_ort_target"],
+    "nxrt-engine-test-phi35_fp16_decode_parity": ["phi35_fp16_decode_parity_report"],
+    "nxrt-engine-test-workflow_performance_conformance": [
+        "native_workflows_are_competitive_with_direct_composites",
+        "real_muse_policy_chain_matches_direct_ort",
+    ],
+    "nxrt-ep-cpu-plugin-test": ["hosted_causal_conv_factory_advertises_only_legacy_schemas"],
+    "nxrt-ep-cuda-test": [
+        "cuda_factory_advertises_linear_attention_only_through_28",
+        "kernel_cache::tests::the_windows_cache_root_is_machine_local",
+    ],
+    "nxrt-ep-plugin-test": ["ort_unranked_past_metadata_types_causal_conv_scratch"],
+    "nxrt-serving-test": ["ort_reference_package_lifecycle"],
 }
 
 _IGNORED = ["target/**", "**/__pycache__/**", "**/node_modules/**"]
@@ -96,6 +174,12 @@ def crate_options(name, spec, config = None):
     resolved = TEST_CONFIGS[config] if config else {}
     extra = resolved.get("extra", {}).get(name, [])
 
+    if name == "nxrt-ep-cpu":
+        extra = extra + select({
+            ":cpu_scalar_fallback": ["scalar-fallback"],
+            "//conditions:default": [],
+        })
+
     # Optional dependencies that the configuration's features enable.
     enabled = _platform_deps(resolved.get("deps", {}).get(name, {}), config)
     enabled += _by_platform(resolved.get("crates", {}).get(name, {}))
@@ -163,15 +247,29 @@ def _cargo_test_impl(ctx):
         ])
     else:
         launcher = ctx.actions.declare_file(ctx.label.name + ".sh")
+        setup = []
+        if ctx.attr.python:
+            # Embedded CPython has no interpreter executable from which to
+            # discover its standard library. Use the same toolchain as the linker.
+            runtime = ctx.attr.python[platform_common.ToolchainInfo].py3_runtime
+            home = runtime.interpreter.short_path.rsplit("/", 2)[0]
+            setup = [
+                'export PYTHONHOME="$PWD/{}"'.format(home),
+                "unset PYTHONPATH",
+                "export PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1",
+            ]
         content = "\n".join([
             "#!/usr/bin/env bash",
             'test="$PWD/{}"'.format(binary.short_path),
+        ] + setup + [
             'cd "{}" || exit 1'.format(ctx.attr.directory),
             'exec "$test" "$@"',
             "",
         ])
     ctx.actions.write(launcher, content, is_executable = True)
     runfiles = ctx.runfiles(files = [binary]).merge(test[DefaultInfo].default_runfiles)
+    if ctx.attr.python:
+        runfiles = runfiles.merge(ctx.attr.python[DefaultInfo].default_runfiles)
     providers = [DefaultInfo(executable = launcher, runfiles = runfiles)]
     if RunEnvironmentInfo in test:
         providers.append(test[RunEnvironmentInfo])
@@ -185,6 +283,7 @@ cargo_test = rule(
     attrs = {
         "test": attr.label(mandatory = True, cfg = _test_transition),
         "directory": attr.string(mandatory = True),
+        "python": attr.label(),
         "_windows": attr.label(default = "@platforms//os:windows"),
     },
 )
@@ -202,6 +301,8 @@ def crate_tests(name, spec, library):
         spec: The package entry from PACKAGES.
         library: Library attributes in the package's test configuration, or None.
     """
+    if name in ["nxrt-ort", "nxrt-ort-sys", "nxrt-ort-testkit"]:
+        return
     test = spec.get("test", {})
     config = test.get("config")
     path = spec["path"]
@@ -255,12 +356,22 @@ def crate_tests(name, spec, library):
         )
 
     def declare(target, tags, target_compatible_with = [], **attrs):
+        python = None
+        if target in ["nxrt-python-test", "onnx-std-python-test"]:
+            # Only test executables embed CPython. Extension modules retain
+            # their normal Python-hosted symbol resolution.
+            runtime = "@rules_python//python:current_py_toolchain"
+            libs = ["@rules_python//python/cc:current_py_cc_libs"]
+            python = select({":macos": runtime, ":linux": runtime, "//conditions:default": None})
+            attrs["deps"] = attrs["deps"] + select({":macos": libs, ":linux": libs, "//conditions:default": []})
+            attrs["rustc_flags"] = []
         rust_test(name = "_" + target, tags = [t for t in tags if t != "manual"] + ["manual"], target_compatible_with = target_compatible_with, **attrs)
         cargo_test(
             name = target,
             test = ":_" + target,
             target_compatible_with = target_compatible_with,
             directory = path,
+            python = python,
             args = [a for t in _SKIPPED.get(target, []) for a in ["--skip", t]],
             size = "medium",
             timeout = "long",
@@ -284,6 +395,8 @@ def crate_tests(name, spec, library):
     for binary in test.get("bins", []):
         target = "{}-test-bin-{}".format(name, binary)
         binary_config = bin_configs.get(binary, config)
+        if binary_config == "nxrt-bench+bench-ort":
+            continue
         attrs = options(binary_config)
         declare(
             target,
@@ -297,6 +410,8 @@ def crate_tests(name, spec, library):
     sources = native.glob([path + "/tests/**/*.rs"], allow_empty = True)
     test_configs = test.get("features", {})
     for suite, source in test.get("tests", {}).items():
+        if suite.endswith("_ort_e2e") or suite in _ORT_SUITES.get(name, []):
+            continue
         target = "{}-test-{}".format(name, suite)
         suite_config = test_configs.get(suite, config)
         features = TEST_CONFIGS[test_configs[suite]]["features"] if suite in test_configs else []

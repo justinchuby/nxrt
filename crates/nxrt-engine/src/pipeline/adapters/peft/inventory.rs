@@ -9,7 +9,7 @@ fn discover(
     config: &peft_lora::Config,
     artifact: &AdapterArtifact,
     header: &peft_lora::Header<'_>,
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
 ) -> anyhow::Result<SourceFactors> {
     let options = config.options(|bytes| reserve(authority, bytes))?;
     let (rank, alpha) = options.defaults();
@@ -76,7 +76,7 @@ pub(crate) fn inspect_source(
     root: &Path,
     weight: &AdapterWeightArtifact,
     artifact: &AdapterArtifact,
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
 ) -> anyhow::Result<PeftSourceInventory> {
     ensure!(
         matches!(weight.format, nxrt_metadata::AdapterWeightFormat::HfPeft),
@@ -124,7 +124,7 @@ pub(crate) fn inspect_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, fs::File, io::Write};
 
@@ -164,7 +164,7 @@ mod tests {
         config: &serde_json::Map<String, Value>,
         artifact: &AdapterArtifact,
         shapes: &Shapes,
-        authority: &dyn MemoryGovernor,
+        authority: &dyn MemoryAuthority,
     ) -> anyhow::Result<SourceFactors> {
         let file = tempfile::NamedTempFile::new()?;
         write_factors(file.as_file(), shapes)?;
@@ -190,7 +190,7 @@ mod tests {
     fn peft_discovery_uses_literal_saved_pairs_without_manual_target_bindings() {
         let (config, artifact, index) = fixture();
         assert!(artifact.bindings.is_empty());
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 1 << 20, 0));
         let found = discover_fixture(&config, &artifact, &index, &governor).unwrap();
         assert_eq!(found.entries.len(), 1);
         let entry = &found.entries[0];
@@ -233,7 +233,7 @@ mod tests {
                 [5, 2],
             ),
         ]);
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 4 << 20, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 4 << 20, 0));
         let found =
             discover_fixture(config.as_object().unwrap(), &artifact, &shapes, &governor).unwrap();
         let pair = &found.entries[0];
@@ -269,7 +269,7 @@ mod tests {
         drop(file);
         // The payload alone exceeds this actual Host budget. Successful source
         // inspection therefore cannot be the old full-container staging path.
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 64 * 1024, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 64 * 1024, 0));
         let facts = inspect_source(root.path(), &weight(), &artifact, &governor).unwrap();
         assert_eq!(facts.factors.entries[0].output_features, output);
         assert_eq!(
@@ -302,7 +302,7 @@ mod tests {
         .unwrap();
         write_factors(&File::create(&foreign).unwrap(), &shapes).unwrap();
         weight.location = foreign.to_str().unwrap().into();
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 64 * 1024, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 64 * 1024, 0));
         let error = inspect_source(root.path(), &weight, &artifact, &governor)
             .err()
             .unwrap();
@@ -320,7 +320,7 @@ mod tests {
     #[test]
     fn peft_discovery_refuses_quota_and_unpaired_or_non_linear_source_metadata() {
         let (config, artifact, mut index) = fixture();
-        let tiny = LedgerGovernor::new(LeaseLedger::new(0, 0, 0));
+        let tiny = MemoryLedger::new(LeaseLedger::new(0, 0, 0));
         let error = discover_fixture(&config, &artifact, &index, &tiny)
             .err()
             .unwrap();
@@ -329,7 +329,7 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(tiny.used(nxrt_memory_api::Tier::Host), 0);
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 1 << 20, 0));
         let b = index
             .get_mut("base_model.model.模块.投影.lora_B.weight")
             .unwrap();
@@ -353,7 +353,7 @@ mod tests {
             let shape = index[&format!("base_model.model.模块.投影.lora_{suffix}.weight")];
             index.insert(format!("模块.投影.lora_{suffix}.weight"), shape);
         }
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 1 << 20, 0));
         let error = discover_fixture(&config, &artifact, &index, &governor)
             .err()
             .unwrap();
@@ -396,7 +396,7 @@ mod tests {
             .keys()
             .filter_map(|name| name.strip_suffix(".lora_A.weight"))
             .collect::<Vec<_>>();
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 1 << 20, 0));
         let found = discover_fixture(&config, &artifact, &index, &governor).unwrap();
         assert_eq!(
             found

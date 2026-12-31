@@ -32,13 +32,13 @@ fn pattern(g: &Graph, y: &nxrt_ir::ValueId) -> Option<Pattern> {
     let k = shape.last()?.as_static()?;
     if g.value(*x).dtype() != DataType::Float32
         || g.value(*y).dtype() != DataType::Float32
+        || norm.has_runtime_artifact()
         || !norm.is_default_domain()
         || norm.op_type != "RMSNormalization"
         || !norm.overload.is_empty()
         || g.effective_opset(norm)? < 23
         || norm.outputs() != [Some(*y)]
-        || g.num_uses(*y) != 1
-        || g.outputs().contains(y)
+        || nxrt_optimizer::selection::private_use(g, *y).is_none()
         || shape != g.value(*y).shape()
         || k == 0
         || g.value(*scale).shape() != [nxrt_ir::Dim::Static(k)]
@@ -77,15 +77,14 @@ pub(super) fn after(
     n: &Node,
     raw: nxrt_ir::ValueId,
 ) -> Option<(nxrt_ir::ValueId, Pattern)> {
-    let [consumer] = g.consumers(raw)[..] else {
+    let (consumer, 0) = nxrt_optimizer::selection::private_use(g, raw)? else {
         return None;
     };
     let [Some(y)] = g.node(consumer).outputs() else {
         return None;
     };
     let p = pattern(g, y)?;
-    (p.x == raw && !g.outputs().contains(&raw) && n.attr("N")?.as_int()? == p.k as i64)
-        .then_some((*y, p))
+    (p.x == raw && n.attr("N")?.as_int()? == p.k as i64).then_some((*y, p))
 }
 
 pub(super) fn fold(g: &Graph, n: &Node) -> Option<(Node, nxrt_ir::NodeId)> {
@@ -232,7 +231,11 @@ impl Norm {
         );
         rms.attributes
             .insert("epsilon".into(), Attribute::Float(epsilon));
-        let kernel = host.get_kernel(&rms, &[vec![rows, width], vec![width]], 23)?;
+        let kernel = host.get_kernel(
+            &rms,
+            &[vec![rows, width], vec![width]],
+            nxrt_ir::TARGET_ONNX_OPSET,
+        )?;
         Ok(Self {
             kernel,
             kind,
@@ -512,6 +515,8 @@ mod tests {
         );
         n.attributes.insert(EPS.into(), Attribute::Float(0.25));
         let shapes = [vec![ROWS, WIDTH], vec![], vec![], vec![], vec![WIDTH]];
+        // Untiled host execution also dispatches a newly authored RMS node.
+        assert_eq!(Norm::compile(&cpu, &n, &shapes, None)?.unwrap().rows, ROWS);
         let norm = Norm::compile(&cpu, &n, &shapes, Some(ROWS))?.unwrap();
         let bytes = norm.requirement()?.capacity.preferred() as usize;
         assert!(bytes < ROWS * WIDTH * 4 && !ROWS.is_multiple_of(norm.rows));
@@ -681,6 +686,19 @@ mod tests {
                     assert_eq!(fused.attr(POST).unwrap().as_float(), Some(0.25));
                     assert_eq!(fused.outputs(), [Some(sum)]);
                     assert_eq!(fused.op_type, if linear { residual::LINEAR } else { OP });
+                    assert!(profile.candidate(&g, fused));
+                    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap();
+                    let loaded =
+                        nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+                    let output = loaded.outputs()[0];
+                    let node = loaded.node(loaded.value(output).producer().unwrap());
+                    assert!(profile.candidate(&loaded, node));
+                    let mut invalid = node.clone();
+                    invalid.attributes.insert(POST.into(), Attribute::Int(1));
+                    assert!(!profile.candidate(&loaded, &invalid));
+                    let mut overridable = loaded.clone();
+                    overridable.add_input(node.inputs().last().copied().flatten().unwrap());
+                    assert!(!profile.candidate(&overridable, overridable.node(node.id())));
                     let region = Region::from_graph(&g, fused, 128).unwrap();
                     assert_eq!(region.staged_width(fused), if linear { 32 } else { 0 });
                     let plain = residual::plain(fused);

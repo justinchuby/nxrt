@@ -26,13 +26,13 @@ fn quantize_block(input: &[f32], row: usize, block: usize) -> Result<ActivationB
     let maximum = input.iter().fold(0f32, |a, v| a.max(v.abs()));
     let scale = maximum / 127.;
     let stored_scale = f16::from_f32(scale);
-    if !stored_scale.is_finite() || (maximum != 0. && stored_scale == f16::ZERO) {
+    if !stored_scale.is_finite() {
         return Err(format!(
-            "Q8 experiment activation row {row} block {block} scale {scale} is outside nonzero finite f16 storage; use the existing f32 projection"
+            "Q8 experiment activation row {row} block {block} scale {scale} is outside finite f16 storage; use the existing f32 projection"
         ));
     }
     let mut quants = [0; WIDTH];
-    if maximum != 0. {
+    if scale != 0. && scale.recip().is_finite() {
         for (quant, value) in quants.iter_mut().zip(input) {
             // The prototype's policy is explicit: nearest, ties away from zero,
             // with the original f32 scale for quantization and f16 stored scale.
@@ -131,6 +131,9 @@ fn activation_policy_has_literal_codes_and_zero_padding() {
     let zero = quantize_block(&[0.; WIDTH], 0, 0).unwrap();
     assert_eq!(zero.scale, f16::ZERO);
     assert_eq!(zero.quants, [0; WIDTH]);
+    let tiny = quantize_block(&[f32::MIN_POSITIVE], 0, 0).unwrap();
+    assert_eq!(tiny.scale, f16::ZERO);
+    assert_eq!(tiny.quants, [0; WIDTH]);
 }
 
 #[test]
@@ -213,13 +216,7 @@ fn activation_quantization_can_flip_the_winner_of_the_current_f32_projection() {
 
 #[test]
 fn unsupported_activation_ranges_report_the_row_and_block_without_changing_default_math() {
-    for value in [
-        f32::NAN,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::MAX,
-        f32::MIN_POSITIVE,
-    ] {
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
         let message = project(&[value], &weights(1, 1), 1, 1, 1).unwrap_err();
         assert!(
             message.contains("row 0 block 0") && message.contains("existing f32 projection"),

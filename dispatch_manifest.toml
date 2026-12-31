@@ -423,7 +423,7 @@ variant = "f32_native_polynomial"
 platform = "aarch64"
 minimum_tier = "tier2"
 counter = "ERF_NEON_TEST_HITS"
-file = "crates/nxrt-ep-cpu/src/kernels/simd_activations_neon.rs"
+file = "crates/nxrt-ep-cpu/src/kernels/simd_activations_four.rs"
 description = "Native f32 slices at SIMD_MIN_LEN use the NEON Erf polynomial including tails"
 
 [[claim]]
@@ -432,7 +432,7 @@ variant = "f32_native_exact_polynomial"
 platform = "aarch64"
 minimum_tier = "tier2"
 counter = "GELU_NEON_TEST_HITS"
-file = "crates/nxrt-ep-cpu/src/kernels/simd_activations_neon.rs"
+file = "crates/nxrt-ep-cpu/src/kernels/simd_activations_four.rs"
 description = "Native exact f32 GELU fuses the NEON Erf polynomial without intermediate allocation"
 
 [[claim]]

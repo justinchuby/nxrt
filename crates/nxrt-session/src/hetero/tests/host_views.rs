@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn a_private_view_uses_the_region_executor_without_escaping_its_binding() {
     let mut graph = Graph::new();
-    graph.set_opset_import("", 17);
+    graph.set_opset_import("", 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
     let transposed =
         graph.create_named_value("transposed", DataType::Float32, static_shape([3, 2]));
@@ -57,7 +57,7 @@ fn a_private_view_uses_the_region_executor_without_escaping_its_binding() {
 #[test]
 fn expand_materializes_independent_region_outputs() {
     let mut graph = Graph::new();
-    graph.set_opset_import("", 17);
+    graph.set_opset_import("", 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
     graph.set_initializer(shape, inline_i64(&[2], &[3, 2]));
@@ -118,7 +118,7 @@ fn view_producing_kernel_is_rejected_before_partition_execution() {
 #[test]
 fn transpose_packed_cpu_is_admitted_by_heterogeneous_preflight() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 25);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Uint2, static_shape([3, 5]));
     let y = graph.create_named_value("y", DataType::Uint2, static_shape([5, 3]));
     graph.add_input(x);
@@ -127,15 +127,10 @@ fn transpose_packed_cpu_is_admitted_by_heterogeneous_preflight() {
     let providers = vec![cpu_slot(0)];
     let packed = Tensor::from_raw(DataType::Uint2, vec![3, 5], &[0xac, 0xc1, 0x1a, 0xec]).unwrap();
     let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
-    let outputs = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &packed)],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let outputs = plan
+        .into_session(&graph, &weights(), &providers, &OnnxLoadLimits::default())
+        .and_then(|mut session| session.run(&[("x", &packed)]))
+        .unwrap();
     assert_eq!(outputs[0].as_bytes(), &[0xd0, 0xe0, 0xe8, 0x29]);
 }
 
@@ -163,7 +158,7 @@ fn host_kernel_sized_unique_is_rejected_before_partition_execution() {
     .err()
     .expect("declared static shape must not admit runtime-sized Unique")
     .to_string();
-    assert!(error.contains("ai.onnx::Unique@17"), "{error}");
+    assert!(error.contains("ai.onnx::Unique@29"), "{error}");
     assert!(error.contains("cpu_ep"), "{error}");
     assert!(error.contains("HostOwned"), "{error}");
     assert!(error.contains("runtime cardinality may differ"), "{error}");
@@ -198,7 +193,7 @@ fn real_cuda_device_workspace_unique_hits_the_generic_gate() {
     .err()
     .expect("real CUDA Unique must hit the kernel-sized output gate")
     .to_string();
-    assert!(error.contains("ai.onnx::Unique@17"), "{error}");
+    assert!(error.contains("ai.onnx::Unique@29"), "{error}");
     assert!(error.contains("cuda_ep"), "{error}");
     assert!(error.contains("DeviceWorkspace"), "{error}");
 }
@@ -206,7 +201,7 @@ fn real_cuda_device_workspace_unique_hits_the_generic_gate() {
 #[test]
 fn host_kernel_sized_nms_is_rejected_despite_static_declared_output() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let boxes = graph.create_named_value("boxes", DataType::Float32, static_shape([1, 3, 4]));
     graph.add_input(boxes);
     let scores = graph.create_named_value("scores", DataType::Float32, static_shape([1, 1, 3]));
@@ -244,7 +239,7 @@ fn host_kernel_sized_nms_is_rejected_despite_static_declared_output() {
     .err()
     .expect("declared [3,3] must not preallocate a data-dependent NMS output")
     .to_string();
-    assert!(error.contains("ai.onnx::NonMaxSuppression@17"), "{error}");
+    assert!(error.contains("ai.onnx::NonMaxSuppression@29"), "{error}");
     assert!(error.contains("cpu_ep"), "{error}");
     assert!(error.contains("HostOwned"), "{error}");
 }
@@ -252,7 +247,7 @@ fn host_kernel_sized_nms_is_rejected_despite_static_declared_output() {
 #[test]
 fn device_workspace_kernel_sized_policy_hits_the_same_capability_gate() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     graph.set_opset_import("test.dynamic", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
@@ -420,13 +415,20 @@ fn mixed_host_views_rebind_without_enabling_capture() {
     assert!(executor.heterogeneous_placement_report().is_some());
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let view = crate::HostTensorRef::new(DataType::Float32, &[4], input.as_bytes()).unwrap();
-    let first = executor.run_host_inputs(&[("x", view)]).unwrap();
-    let scoped = executor.run_scoped_host_inputs(&[("x", view)]).unwrap();
+    let first = executor
+        .run_inputs(RegionInputs::Host(&[("x", view)]), None)
+        .unwrap();
+    let scoped = executor
+        .run_inputs(RegionInputs::ScopedHost(&[("x", view)]), None)
+        .unwrap();
     assert_byte_identical(&scoped, &first);
     let next = {
         let changed = Tensor::from_f32(&[4], &[7., -5., 3., 0.]).unwrap();
         executor
-            .run_scoped_host_inputs(&[("x", changed.borrow_host().unwrap())])
+            .run_inputs(
+                RegionInputs::ScopedHost(&[("x", changed.borrow_host().unwrap())]),
+                None,
+            )
             .unwrap()
     };
     assert_eq!(first[0].to_vec_f32(), [-0., -2., -0., -4.]);
@@ -442,19 +444,28 @@ fn mixed_host_views_rebind_without_enabling_capture() {
 }
 
 #[test]
-fn logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portability() {
+fn logical_child_mixed_execution_requires_complete_inventory() {
     let graph = build_chain(&["Relu", "Abs"]);
     let input = Tensor::from_f32(&[4], &[-2.0, 1.0, -3.0, 4.0]).unwrap();
     let inputs = [("x", &input)];
     let expected = reference(&graph, &inputs);
-    let (mut child, parent_inventory) =
+    let build = |ep| {
         crate::session_build::build_logical_child_with_heterogeneous_enabled(
-            graph,
+            graph.clone(),
             weights(),
-            accel_slot(0, vec!["Relu"]).provider,
+            Arc::new(ep),
             &OnnxLoadLimits::default(),
         )
-        .unwrap();
+    };
+    let ep = AcceleratorEp::new(vec!["Relu"]);
+    let error = build(ep).err().unwrap().to_string();
+    assert!(
+        error.contains("semantic-state inventory") && error.contains("then_branch"),
+        "{error}"
+    );
+    let mut ep = AcceleratorEp::new(vec!["Relu"]);
+    ep.cpu_inventory = true;
+    let (mut child, parent_inventory) = build(ep).unwrap();
     let report = child.heterogeneous_placement_report().unwrap();
     assert!(report.contains("1 node(s) on accel_ep"), "{report}");
     assert!(report.contains("1 node(s) on cpu_ep"), "{report}");
@@ -462,21 +473,11 @@ fn logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portab
         child.run(&inputs).unwrap()[0].as_bytes(),
         expected[0].as_bytes()
     );
-    let child_error = child.into_control_flow_child().err().unwrap().to_string();
-    assert!(
-        child_error.contains("identical provider instance"),
-        "{child_error}"
-    );
-    let error = parent_inventory.unwrap_err().to_string();
-    assert!(error.contains("then_branch"), "{error}");
-    assert!(
-        error.contains("executed across multiple providers"),
-        "{error}"
-    );
-    assert!(
-        error.contains("before portable capture or restore"),
-        "{error}"
-    );
+    parent_inventory.unwrap();
+    assert!(matches!(
+        child.into_control_flow_child().unwrap(),
+        nxrt_executor::selected::ChildProgram::Routed(_)
+    ));
 }
 
 #[test]
@@ -527,7 +528,7 @@ fn expand_model_function_nodes_inlines_declined_call_and_refreshes_shapes() {
 }
 
 #[test]
-fn all_partitions_share_runtime_ir_but_choose_their_own_opsets() {
+fn all_cpu_backed_partitions_share_runtime_ir_and_current_opset() {
     let mut graph = build_chain(&["Relu", "Abs", "Neg"]);
     graph.ir_version = Some(9);
     let source = graph.clone();
@@ -543,7 +544,7 @@ fn all_partitions_share_runtime_ir_but_choose_their_own_opsets() {
         whole.graph().ir_version,
         Some(nxrt_loader::DEFAULT_IR_VERSION)
     );
-    assert_eq!(whole.graph().opset_import(""), Some(17));
+    assert_eq!(whole.graph().opset_import(""), Some(29));
     nxrt_executor::selected::prepare_execution(&mut graph).unwrap();
     let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
     let limits = OnnxLoadLimits::default();
@@ -572,19 +573,14 @@ fn all_partitions_share_runtime_ir_but_choose_their_own_opsets() {
             exec.graph().ir_version,
             Some(nxrt_loader::DEFAULT_IR_VERSION)
         );
-        assert_eq!(exec.graph().opset_import(""), Some(17));
+        assert_eq!(exec.graph().opset_import(""), Some(29));
         assert_eq!(exec.routing().unwrap().program.steps.len(), 3);
         for partition in &exec.routing().unwrap().program.steps {
             let RegionTarget::Native(index) = &partition.runner else {
                 panic!("expected an ordinary partition executor");
             };
             let candidate = exec.native_regions().as_slice()[index.0].graph();
-            let opset = if partition.ep == EpId(1) {
-                nxrt_ir::TARGET_ONNX_OPSET
-            } else {
-                17
-            };
-            assert_eq!(candidate.opset_import(""), Some(opset));
+            assert_eq!(candidate.opset_import(""), Some(nxrt_ir::TARGET_ONNX_OPSET));
             assert_eq!(candidate.ir_version, Some(nxrt_loader::DEFAULT_IR_VERSION));
         }
         assert_byte_identical(&exec.run(&feeds).unwrap(), &expected);
@@ -662,7 +658,7 @@ fn region_inventory_refuses_unknown_suffix_before_lending_a_mutable_prefix() {
 #[test]
 fn region_node_state_restores_colliding_local_ids_in_source_order() {
     let mut graph = Graph::new();
-    graph.set_opset_import("", 22);
+    graph.set_opset_import("", 29);
     let [x, a, b] = ["x", "a", "b"]
         .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
     graph.add_input(x);

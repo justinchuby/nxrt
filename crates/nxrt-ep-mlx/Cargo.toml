@@ -11,6 +11,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
+fusion-ablation = ["nxrt-optimizer/fusion-ablation"]
 completion-test-probe = ["nxrt-mlx-sys/completion-test-probe"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
@@ -18,6 +19,7 @@ nxrt-mlx-sys = { path = "../nxrt-mlx-sys", version = "=0.1.0-dev.9" }
 nxrt-api.workspace = true
 nxrt-ep-api.workspace = true
 nxrt-ir.workspace = true
+nxrt-optimizer.workspace = true
 nxrt-tracer.workspace = true
 nxrt-ep-ops = { workspace = true, features = ["image-decoder", "onnx-passes"] }
 log = { version = "0.4", features = ["std"] }
@@ -33,6 +35,7 @@ bindgen = "0.73"
 hex.workspace = true
 nxrt-ep-cpu.workspace = true
 nxrt-session.workspace = true
+nxrt-loader.workspace = true
 anyhow.workspace = true
 
 [lints]

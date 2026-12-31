@@ -514,13 +514,19 @@ mod tests {
                 {
                     if crate::kernels::simd_activations::vector_path_available() {
                         Isa::Avx2Fma
+                    } else if !cfg!(miri) {
+                        Isa::SseBaseline
                     } else {
                         Isa::Scalar
                     }
                 }
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 {
-                    Isa::Scalar
+                    if cfg!(all(target_arch = "x86", target_feature = "sse2", not(miri))) {
+                        Isa::SseBaseline
+                    } else {
+                        Isa::Scalar
+                    }
                 }
             };
             assert!(
@@ -540,7 +546,7 @@ mod tests {
         let _guard = recorder_guard();
         enable();
         reset();
-        for columns in [3usize, 1013] {
+        for columns in [3usize, 4, 7, 8, 1013] {
             let x = vec![0.25; columns];
             let mut y = vec![0.; columns];
             crate::kernels::softmax::softmax_rows_serial_out_native(&x, &mut y, columns).unwrap();
@@ -555,8 +561,15 @@ mod tests {
                 }
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 {
-                    if crate::isa::avx2_fma() {
+                    if columns >= 8 && crate::isa::avx2_fma() {
                         Isa::Avx2Fma
+                    } else if columns >= 4
+                        && cfg!(all(
+                            not(miri),
+                            any(target_arch = "x86_64", target_feature = "sse2")
+                        ))
+                    {
+                        Isa::SseBaseline
                     } else {
                         Isa::Scalar
                     }

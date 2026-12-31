@@ -36,7 +36,7 @@ let weights = imported.weights; // Keep with the graph; owns the original byte w
 ```
 
 To supply your own KV history, use
-`import_dense_with_history_checkpoint(directory, admission, options, None, None)`.
+`import_dense_with_history_checkpoint(directory, admission, options, None, DenseHistoryOptions::default())`.
 Pass `Some(&resolvers)` as the fourth argument for registered dense architectures. The result contains
 a raw graph, its original weight mappings and an effective context limit.
 Bind one opaque owner per `past.i` in an `InvocationSession`. Pass the returned
@@ -44,8 +44,13 @@ Bind one opaque owner per `past.i` in an `InvocationSession`. Pass the returned
 The [two-layer example](tests/support/dense_history.rs) checks both branches
 against full-prefix evaluation.
 
-The last argument names an optional INT64 [batch,total_tokens] key mask.
-Pass `None` for unpadded chunks. For example, with `Some("attention_mask")`
+The last argument selects the ports. By default the graph returns all logits
+and KV successors. Set `output_hidden_state: true` for the full hidden segment.
+Use `logits_rows: LogitsRows::Shared("rows")` or `LogitsRows::PerLane("rows")`
+to [select segment rows before projection](../../docs/state/STATEFUL_INFERENCE.md#select-logits-before-projection).
+
+The optional INT64 [batch,total_tokens] key mask defaults to absent.
+With `attention_mask_input: Some("attention_mask")`
 the caller supplies one row per lane covering both past and new keys.
 Zero hides a key. Every token still contributes to the next history.
 Full and windowed layers reuse the same projected Boolean mask.
@@ -1687,6 +1692,87 @@ and its audio-placeholder assembly graph. Pass packed `audio_embeds` as
 zero feature rows on ordinary continuation calls. The decoder consumes
 `inputs_embeds`, chronological positions, and its declared KV feedback.
 
+### Cohere Transcribe 2.0 Nano
+
+Use the original [BF16 checkpoint](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+with its config, processor, generation settings, and **both** tokenizer JSON files.
+Keep the source alignment tokenizer in `alignment_tokenizer/tokenizer.json`.
+
+```sh
+nxrt import ./cohere-transcribe-2.0-nano --package speech.nxrtpackage
+nxrt transcribe speech.nxrtpackage clip.wav --format json --word-timestamps
+nxrt transcribe speech.nxrtpackage - --language zh --transcript-mode clean < clip.wav
+```
+
+`import_cohere_asr_v2_checkpoint` builds the same assembly in Rust. Generic
+`import_for_export` returns `CheckpointExport::Assembly` for this family and
+`Single` for single-graph exports. A graph alone cannot carry both entrypoints.
+The exported package contains a portable workflow, deduplicated external
+weights, the text tokenizer and a flat `alignment_tokenizer.json`.
+If you already imported with `--package-dir ./speech`, run
+`nxrt pack ./speech -o speech.nxrtpackage` to build the same
+[workflow archive](../../docs/genai/MODEL_PACKAGE.md). Both `SpeechModel::open` and `nxrt transcribe` accept
+this `.nxrtpackage` as well as the portable directory.
+
+```text
+mono PCM → normalized log-Mel + mask
+                   │
+root           encoder ──→ CTC + boundary logits ─────────────┐
+                   ├─────→ encoder mask ────────────┐         │
+                   └─────→ prepare → audio KV ─────┤         │
+                                                   ↓         │
+decode      prompt or token + positions ───────→ decoder     │
+                                  text KV ────────↑ │        │
+                                    ↑               ├→ logits → text
+                                    └── append ←────┘        │    │
+                                                   timing ←──┴────┘
+```
+
+The root program computes cross-attention projections once per clip. Each
+decoder invocation reads immutable audio and the committed text prefix. It
+scores the current rows causally before publishing only the new rows through
+`KVAppend`. The separate writer graphs consume projected rows directly,
+preserving BF16 rounding and allowing the runtime to validate append inputs.
+One state owns one stream. An EP chooses the physical cache layout. The
+portable `KVRead` path can materialize history and does not promise zero-copy.
+
+The typed `pkg.nxrt.speech.encoder_decoder` v1 extension describes the
+deterministic frontend, six-token prompt, language and mode maps, generation
+limits, state roles and both alignment heads. Tensor-only callers can use the
+workflow without this extension. The speech API validates it before inference.
+Provide `ManagedLoadOptions` with Native resources, mapping admission and
+capacity covering both groups (512 rows for the original Nano settings).
+
+```rust,ignore
+use nxrt_engine::transcription::paired::SpeechModel;
+
+let mut model = SpeechModel::open(std::path::Path::new("speech/portable"), options)?;
+let audio = model.encode(&samples, 16_000)?;
+let mut cursor = model.start(&audio, None, None)?;
+while let Some(id) = model.step(&mut cursor)? {
+    on_token(id);
+}
+let text = model.text(&cursor)?;
+let times = model.timestamps(&cursor)?;
+let clean = model.transcribe(&audio, Some("zh"), Some("clean"))?;
+```
+
+Use mono samples in [-1, 1] with the source rate (resampled to 16 kHz), or pass normalized time-major features
+to `encode_features`. The frontend disables random dither for reproducible
+inference. Each clip can be at most 35 seconds. The CLI segments files and stdin, emitting completed segments or timed units. A live application owns
+segmentation, overlap reconciliation, partial caption revision and the stream
+clock. Encode a new snapshot when a clip changes. Start a fresh cursor for
+each retry, even on the same clip. Dropping a cursor cancels that decode.
+Read `stop()` to distinguish EOS, no speech and the generation limit.
+
+Timing is optional. CTC alignment uses a separate vocabulary and may split
+frames for fast speech. The boundary head refines ordered spans on a 10 ms
+grid. Times are clip-relative half-open milliseconds. Chinese and Japanese
+use token pieces, other languages use whitespace units. If alignment fails,
+keep the transcript. Do not reuse timing evidence across clips.
+
+### Individual speech components
+
 `import_cohere_asr_v2_subsampler_checkpoint` imports the mel subsampler from
 the original Cohere Transcribe 2.0 parent. Pass checkpoint-dtype
 `input_features` shaped `[batch, frames, mel_bins]` and a Boolean
@@ -2373,7 +2459,10 @@ and emits logits only for the new tokens. Cross-attention reads the encoder
 outputs without retaining a separate cross-attention cache.
 
 `import_t5_encoder_checkpoint` and `import_t5_encoder_batch` accept
-standalone `T5EncoderModel` and `UMT5EncoderModel` checkpoints. Both take
+standalone `T5EncoderModel` and `UMT5EncoderModel` checkpoints. When both
+default weight files are absent, a declared float16 or bfloat16 dtype also
+accepts the corresponding Diffusers variant (for example,
+`model.fp16.safetensors` or `model.safetensors.index.fp16.json`). Both take
 Int64 token IDs and attention masks. UMT5 defaults to gated GELU and
 requires a separate relative position bias table in each block. T5 uses
 the first block's table throughout the encoder.

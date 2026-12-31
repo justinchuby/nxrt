@@ -53,7 +53,7 @@ use nxrt_ep_cuda::weight_paging::DeviceOffloadPolicy;
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
 };
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
 // Serialize GPU test bodies in this binary: the coarse gate is a process-global
 // env var, so two tests toggling it concurrently would race.
@@ -155,8 +155,8 @@ impl Drop for ScopedGate {
 /// is `Some` and the install seam can get past `OffloadDisabled`), or `None` when
 /// no CUDA device is present (the test then skips, staying green on CPU-only CI).
 fn offload_provider_or_skip(label: &str) -> Option<CudaExecutionProvider> {
-    let governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync> =
-        Arc::new(LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0)));
+    let governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync> =
+        Arc::new(MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0)));
     let policy = DeviceOffloadPolicy {
         enabled: true,
         device_budget_bytes: Some((2usize << 20) as u64),
@@ -175,8 +175,8 @@ fn offload_provider_with_route_config_or_skip(
     label: &str,
     route_config: ExecutorRouteResidencyConfig,
 ) -> Option<CudaExecutionProvider> {
-    let governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync> =
-        Arc::new(LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0)));
+    let governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync> =
+        Arc::new(MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0)));
     let policy = DeviceOffloadPolicy {
         enabled: true,
         device_budget_bytes: Some((2usize << 20) as u64),

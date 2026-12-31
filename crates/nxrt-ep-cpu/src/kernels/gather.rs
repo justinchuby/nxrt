@@ -496,7 +496,7 @@ mod tests {
         let model = Model::new(&graph);
         CpuExecutionProvider::new()
             .unwrap()
-            .get_kernel(model.graph.node(node), &[], 13)
+            .get_kernel(model.graph.node(node), &[], 29)
             .unwrap()
             .execute(&[data.view(), idx.view()], &mut [out.view_mut()])
     }

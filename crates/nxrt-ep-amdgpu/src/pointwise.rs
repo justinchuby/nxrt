@@ -8,7 +8,9 @@ use nxrt_ep_api::{
     device_recording::{DeviceRecording, DeviceRecordingKernel},
 };
 use nxrt_ep_ops::arithmetic::broadcast_effective_strides;
-use nxrt_ir::{Attribute, DataType, DeviceId, Graph, Node, Shape, TensorLayout, broadcast_shapes};
+#[cfg(test)]
+use nxrt_ir::Attribute;
+use nxrt_ir::{DataType, DeviceId, Graph, Node, Shape, TensorLayout, broadcast_shapes};
 
 use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
 
@@ -98,15 +100,22 @@ fn fast_add<'a, T: PartialEq>(
     if !matches!(kind, Kind::AddF32) {
         return None;
     }
-    if left == right {
-        Some((Kind::DenseAddF32, left))
-    } else if left.len() == 1 && right.len() > 1 && left.last() == right.last() {
-        Some((Kind::AddF32LeftVector, right))
-    } else if right.len() == 1 && left.len() > 1 && left.last() == right.last() {
-        Some((Kind::AddF32RightVector, left))
-    } else {
-        None
+    enum Add {
+        Dense,
+        LeftVector,
+        RightVector,
     }
+    use Add::*;
+    nxrt_ep_api::registry::probe_kernel(&[Dense, LeftVector, RightVector], |kind| match kind {
+        Dense if left == right => Some((Kind::DenseAddF32, left)),
+        LeftVector if left.len() == 1 && right.len() > 1 && left.last() == right.last() => {
+            Some((Kind::AddF32LeftVector, right))
+        }
+        RightVector if right.len() == 1 && left.len() > 1 && left.last() == right.last() => {
+            Some((Kind::AddF32RightVector, left))
+        }
+        _ => None,
+    })
 }
 
 impl Module {
@@ -238,8 +247,9 @@ fn replay_bias_width(graph: &Graph, node: &Node, opset: u64) -> Result<usize> {
     )?;
     if x.dtype() != DataType::Float32
         || y.dtype() != DataType::Float32
-        || !(y.layout.strides.is_none()
-            || nxrt_ir::as_static_shape(y.shape()).is_some_and(|s| y.layout.is_contiguous(&s)))
+        || nxrt_optimizer::layout::LayoutAnalysis::new(graph)
+            .select(y.id(), &[nxrt_ir::LayoutConstraint::Contiguous])
+            .is_none()
     {
         return Err(invalid(
             "retained Add needs dense FP32 activation, bias and output",
@@ -334,24 +344,13 @@ impl Op {
 
     pub(crate) fn parse(node: &Node, opset: u64) -> Result<Self> {
         let op = if node.is_default_domain() && node.op_type == "Cast" {
-            let target = node
-                .attr("to")
-                .and_then(Attribute::as_int)
-                .and_then(|value| i32::try_from(value).ok())
-                .and_then(DataType::from_onnx);
-            match target {
-                Some(target @ (DataType::Float16 | DataType::Float32))
-                    if node.attributes.len() == 1 =>
-                {
-                    Self::Cast(target)
-                }
-                _ => {
-                    return Err(invalid(format_args!(
-                        "Cast requires to=Float16 or to=Float32 with no other attributes, got {:?}; use another provider for other Cast targets or options",
-                        node.attributes
-                    )));
-                }
-            }
+            let target = crate::closed::cast_target(node, opset).ok_or_else(|| {
+                invalid(format_args!(
+                    "Cast requires opset 29, one input and output, and only to=Float16 or to=Float32, got {:?}",
+                    node.attributes
+                ))
+            })?;
+            Self::Cast(target)
         } else if let Some(op) = named_op(node) {
             op
         } else {
@@ -448,9 +447,7 @@ impl Op {
             return Err(invalid("supply shape and layout metadata for each input"));
         }
         for (shape, layout) in shapes.iter().zip(layouts) {
-            if layout.strides.is_some()
-                && !nxrt_ir::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
-            {
+            if !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape) {
                 return Err(invalid("materialize noncontiguous inputs before binding"));
             }
         }
@@ -492,13 +489,15 @@ pub(crate) fn lowered_arithmetic_work(graph: &Graph, node: &Node) -> Option<Kern
     };
     let output = graph.values().get(*output)?;
     let shape = output.tensor_shape()?;
-    if output.layout.strides.is_some() {
+    if !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(output) {
         return None;
     }
     let mut inputs = [DataType::Undefined; 2];
     for (dtype, id) in inputs.iter_mut().zip(node.inputs().iter().copied()) {
         let value = graph.values().get(id?)?;
-        if value.layout.strides.is_some() || value.tensor_shape() != Some(shape) {
+        if !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(value)
+            || value.tensor_shape() != Some(shape)
+        {
             return None;
         }
         *dtype = value.tensor_dtype()?;

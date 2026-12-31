@@ -1697,6 +1697,9 @@ fn unpinned_host_placement_keeps_required_provider_preparation_for_ineligible_ca
         .insert("axes".into(), Attribute::Ints(vec![0]));
     graph.insert_node(expand);
     let mut primary = AcceleratorEp::new(vec!["Unsqueeze"]);
+    // This source-version provider can handle the original axes attribute.
+    primary.inner = CpuExecutionProvider::for_ort_plugin().unwrap();
+    primary.inner.initialize(&EpConfig::default()).unwrap();
     primary.device = DeviceId::cpu();
     primary.host_model_paths = Some(ModelPathLog::default());
     primary.host_root_probes = Some(Arc::new(AtomicUsize::new(0)));
@@ -1816,7 +1819,7 @@ fn exclusive_host_placement_preserves_export_and_reports_selected_compile_failur
                     SessionError::RegionBuild {
                         provider, region, source: nxrt_ep_api::EpError::KernelFailed(message),
                     } if provider == "accel_ep"
-                        && region.contains("ai.onnx::Relu@17")
+                        && region.contains("ai.onnx::Relu@29")
                         && message == "recorded model source path"
                 ),
                 "{error}"
@@ -2004,9 +2007,9 @@ fn private_host_root_retains_the_exact_prepared_resource_envelope() {
     use nxrt_ep_api::resources::{ExecutionResources, ResourceDomain};
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-    let manager = ProcessMemoryManager::new().unwrap();
-    let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
+    let manager = AllocationRegistry::new().unwrap();
+    let ledger = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,

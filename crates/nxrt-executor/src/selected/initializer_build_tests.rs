@@ -4,7 +4,7 @@ use nxrt_ep_api::{EpConfig, Fence, HostPayloadFunding, Kernel, KernelMatch};
 use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager,
+    AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger, ProcessMemoryLimits,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -194,7 +194,7 @@ impl ExecutionProvider for FaultCpu {
 }
 fn graph() -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let mut inputs = Vec::new();
     for (name, value) in [("a", 1_f32), ("b", 2_f32), ("c", 3_f32)] {
         let id = graph.create_named_value(name, DataType::Float32, vec![Dim::Static(2)]);
@@ -228,16 +228,13 @@ fn graph() -> Graph {
     graph.add_output(output);
     graph
 }
-fn resources(
-    fault: Fault,
-    limit: u64,
-) -> (Arc<FaultCpu>, ProcessMemoryManager, Arc<LedgerGovernor>) {
-    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+fn resources(fault: Fault, limit: u64) -> (Arc<FaultCpu>, AllocationRegistry, Arc<MemoryLedger>) {
+    let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
         host_bytes: limit,
         ..ProcessMemoryLimits::UNLIMITED
     })
     .unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1024 * 1024,
@@ -294,7 +291,7 @@ fn build(ep: Arc<FaultCpu>) -> Result<Executor> {
         graph.add_output(branch_output);
         for attribute in ["then_branch", "else_branch"] {
             let mut body = Graph::new();
-            body.set_opset_import(String::new(), 17);
+            body.set_opset_import(String::new(), 29);
             let captured =
                 body.create_named_value("result", DataType::Float32, vec![Dim::Static(2)]);
             let output =
@@ -318,7 +315,7 @@ fn build(ep: Arc<FaultCpu>) -> Result<Executor> {
         &Default::default(),
     )
 }
-fn zero(ep: &FaultCpu, manager: &ProcessMemoryManager, books: &LedgerGovernor) {
+fn zero(ep: &FaultCpu, manager: &AllocationRegistry, books: &MemoryLedger) {
     assert!(ep.allocations.load(Ordering::Relaxed) >= 2);
     assert_eq!(
         manager.process_used(Tier::Host),
@@ -571,7 +568,7 @@ fn readonly_inline_initializers_borrow_at_dtype_alignment_without_heap_copies() 
     // of allocator or Miri. Must borrow zero-copy aliasing that exact pointer.
     let (ep, manager, books) = resources(Fault::None, 1024 * 1024);
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(4)]);
     let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(4)]);
     let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(4)]);
@@ -622,7 +619,7 @@ fn readonly_inline_initializers_borrow_at_dtype_alignment_without_heap_copies() 
     // fall back to an owned, aligned upload rather than borrowing misaligned bytes.
     let (ep2, manager2, books2) = resources(Fault::None, 1024 * 1024);
     let mut g2 = Graph::new();
-    g2.set_opset_import(String::new(), 17);
+    g2.set_opset_import(String::new(), 29);
     let x2 = g2.create_named_value("x", DataType::Float32, vec![Dim::Static(4)]);
     let w2 = g2.create_named_value("w", DataType::Float32, vec![Dim::Static(4)]);
     let y2 = g2.create_named_value("y", DataType::Float32, vec![Dim::Static(4)]);

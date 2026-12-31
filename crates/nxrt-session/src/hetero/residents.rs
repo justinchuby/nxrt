@@ -201,7 +201,57 @@ impl ResidentScratch {
     }
 }
 
+/// Live routed payload sampled before each completed batch retires its inputs.
+/// Counts each resident slot, including copies and outputs. Aliased slots can
+/// share storage. This measures logical liveness, not allocation size or RSS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionBoundaryMemoryStats {
+    /// Maximum sum of known payload sizes at any sample.
+    pub peak_bytes: usize,
+    /// False if private ports, strings or overflow prevent exact accounting.
+    pub complete: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct BoundaryTracker {
+    pub(super) current: Option<RegionBoundaryMemoryStats>,
+    pub(crate) last: Option<RegionBoundaryMemoryStats>,
+}
+
 impl RegionValues {
+    pub(super) fn sample(
+        &self,
+        layouts: &BoundaryLayouts,
+        batch: CompletedBatch,
+        tracker: &mut BoundaryTracker,
+    ) {
+        let stats = tracker.current.get_or_insert(RegionBoundaryMemoryStats {
+            peak_bytes: 0,
+            complete: true,
+        });
+        stats.complete &= matches!(batch, CompletedBatch::Ordinary(_));
+        let mut bytes = 0usize;
+        for (slot, value) in &self.live {
+            let size = match value {
+                RegionValue::Buffer(buffer) => layouts
+                    .planned(*slot)
+                    .map_or_else(|| buffer.buffer().len(), |layout| layout.bytes),
+                RegionValue::Opaque(tensor) => tensor.byte_len(),
+                RegionValue::Readback(Some(port)) => port.buffer().len(),
+                RegionValue::Readback(None) => continue, // moved to a Native slot
+                RegionValue::Strings(_) | RegionValue::FixedOutput { .. } => {
+                    stats.complete = false;
+                    continue;
+                }
+            };
+            bytes = bytes.checked_add(size).unwrap_or_else(|| {
+                stats.complete = false;
+                usize::MAX
+            });
+        }
+        stats.peak_bytes = stats.peak_bytes.max(bytes);
+    }
+
     pub(super) fn start(&mut self, count: usize) {
         debug_assert!(self.live.is_empty());
         self.positions.resize(count, None);
@@ -287,6 +337,13 @@ fn sparse_lifetimes_repair_moved_slots_and_clear_on_partial_drain() {
     values.start(10000);
     values.insert(a, output(0)).unwrap();
     values.insert(b, output(1)).unwrap();
+    let mut tracker = BoundaryTracker::default();
+    values.sample(
+        &BoundaryLayouts::default(),
+        CompletedBatch::Ordinary(1),
+        &mut tracker,
+    );
+    assert!(!tracker.current.unwrap().complete);
     assert!(values.insert(b, output(2)).is_err());
     assert!(values.pair_mut(b, b).is_none());
     assert!(values.pair_mut(a, b).is_some());

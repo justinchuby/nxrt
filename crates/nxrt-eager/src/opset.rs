@@ -14,13 +14,7 @@
 
 /// The latest ONNX opset the runtime targets, used as the default for the
 /// standard (`""`) domain when a domain has no registered default.
-///
-/// The design fixes this at **26** ("latest at nxrt release").
-/// The lower runtime layers key inference/kernel lookup on the *graph's*
-/// `opset_imports` and have no single shared constant (the session executor
-/// falls back to `u64::MAX`, `nxrt-session/src/executor.rs`), so the
-/// design doc is the authoritative source for the eager default.
-pub const LATEST_ONNX_OPSET: u64 = 26;
+pub const LATEST_ONNX_OPSET: u64 = nxrt_ir::TARGET_ONNX_OPSET;
 
 /// Resolve the effective opset for a domain.
 ///

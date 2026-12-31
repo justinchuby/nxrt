@@ -4,7 +4,7 @@ use crate::{InferenceSession, SessionBuilder, SharedWeightGroup, Tensor};
 use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_memory_api::DeviceKey;
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 use std::collections::HashMap;
 
 const ROWS: usize = 32768;
@@ -34,8 +34,8 @@ fn ranker(group: &SharedWeightGroup, profile: &str) -> InferenceSession {
     graph.set_outputs(vec![out]);
 
     // Governed payload memory cannot stage a full 256 KiB table.
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 * 1024,

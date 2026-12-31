@@ -43,6 +43,8 @@ pub mod decode_contract;
 mod input_artifacts;
 pub mod io_roles;
 pub mod model_assets;
+mod pack;
+pub use pack::pack_directory;
 mod package_writer;
 pub use package_writer::{
     ModelFormat, WeightExport, WorkflowPackage, write_external_graph, write_model_package,
@@ -55,8 +57,8 @@ pub use package_members::{
 pub mod pipeline_admission;
 mod pipeline_assets;
 pub use model_assets::{
-    DiscoveredModelDirectory, ModelDirectory, ModelPackageMetadata, PipelineModelDirectory,
-    PipelineTokenizerAssets, discover_model_directories, graph_io_from_ir,
+    DiscoveredModelDirectory, InspectedPackage, ModelDirectory, ModelPackageMetadata,
+    PipelineModelDirectory, PipelineTokenizerAssets, discover_model_directories, graph_io_from_ir,
     graph_io_from_model_bytes, graph_io_from_model_path, graph_io_from_model_path_for_kv_pairs,
     graph_io_from_model_path_for_names, model_weight_bytes,
 };

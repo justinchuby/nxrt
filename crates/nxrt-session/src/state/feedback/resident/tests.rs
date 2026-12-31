@@ -583,7 +583,9 @@ fn captured_dispatch_pins_outputs_through_independent_work() {
         .unwrap();
     let mut sequence = stream.prepare_fixed_sequence(&mut [dispatch]).unwrap();
     drop(feed);
-    sequence.run_with_capture_attempt().unwrap();
+    sequence
+        .run_with_recording_during(&mut nxrt_ep_api::abi::FixedRecording::Initial, || {})
+        .unwrap();
     assert!(sequence.is_captured());
     sequence.refill_input(0, 1, &5f32.to_ne_bytes()).unwrap();
     let mut observed = false;

@@ -70,7 +70,9 @@ encoding. A new package directory defaults to binary.
 
 ```sh
 nxrt import ./checkpoint -o ./checkpoint/model.onnx.json
+nxrt import ./checkpoint --package assistant.nxrtpackage
 nxrt import ./checkpoint --package-dir model-package --model-format textproto
+nxrt pack model-package -o assistant-text.nxrtpackage
 nxrt import model.gguf -o decoder.onnx
 nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
 nxrt import model.gguf --package-dir graph-only --exclude-weights
@@ -92,7 +94,7 @@ includes ONNX function bodies for supported GGUF operators. Other operators
 still require runtime support.
 
 For [Diffusers](crates/onnx-diffusers-importer/README.md), pass the directory
-containing `model_index.json`. Multi-graph pipelines require `--package-dir`,
+containing `model_index.json`. Multi-graph pipelines require either `--package` or `--package-dir`, plus
 `--latent-height`, `--latent-width` and `--steps`. Use `--batch` (default 1)
 and `--guidance-scale` as needed. FLUX also requires `--t5-tokens`.
 For guided profiles, `--guidance-scale` sets an overridable FP32 scalar
@@ -156,7 +158,7 @@ nxrt version
 If there is no wheel for your platform, build from source using [Bazelisk](bazel/README.md)
 and the repository's pinned Rust toolchain. Native dependencies and binding generation may need
 a C compiler and libclang. The CPU EP uses Rust for
-[`RegexFullMatch`](docs/architecture/STRING_TENSOR_RUNTIME.md) and requires no C++ compiler of its own.
+[`RegexFullMatch`](crates/nxrt-ep-cpu/src/kernels/text.rs) and requires no C++ compiler of its own.
 Drift and C++ conformance tools use C++20.
 
 ```bash
@@ -171,7 +173,7 @@ Cargo remains supported with `cargo build --release --locked -p nxrt-cli --bin n
 
 The default CLI build enables native CPU execution. Native CUDA requires the
 `native-cuda` build feature and its build prerequisites; installing an ORT CUDA
-extra does not enable nxrt's CUDA kernels. See [build features](docs/build-features.md).
+extra does not enable nxrt's CUDA kernels. See [build features](docs/architecture/build-features.md).
 
 For Python inference, eager operations, and local generation, install `nxrt`:
 
@@ -196,11 +198,11 @@ metadata. Metadata describes the workflow and port roles; a model name alone
 does not establish compatibility.
 
 - [Model packages](docs/genai/MODEL_PACKAGE.md): package layout and loading.
-- [Run a stateful model](docs/STATEFUL_INFERENCE.md) with a bare graph, shared slots or a package. Try the [streaming sum](docs/STATEFUL_INFERENCE.md#run-a-streaming-sum) on CPU with `cargo run -p nxrt-engine --example streaming_sum`.
+- [Run a stateful model](docs/state/STATEFUL_INFERENCE.md) with a bare graph, shared slots or a package. Try the [streaming sum](docs/state/STATEFUL_INFERENCE.md#run-a-streaming-sum) on CPU with `cargo run -p nxrt-engine --example streaming_sum`.
 - [Save and resume a workflow session](docs/genai/WORKFLOW_CHECKPOINTS.md) with a runnable Rust example.
-- [Inference metadata](docs/genai/INFERENCE_METADATA_DECISIONS.md): the execution contract.
+- [Inference metadata](docs/architecture/INFERENCE_METADATA.md) and [v2 specification](specs/INFERENCE_METADATA.md).
 - [Examples](examples/README.md): package and workflow examples.
-- [Bare GGUF import](docs/BARE_GGUF_IMPORT.md): supported direct-import behavior
+- [Bare GGUF import](docs/genai/BARE_GGUF_IMPORT.md): supported direct-import behavior
   and limitations. This path currently targets native CPU execution.
 
 The commands below use `./models/my-model` as a placeholder for a compatible
@@ -244,8 +246,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 Clients can use `http://127.0.0.1:8080/v1` as their base URL. API compatibility
-is endpoint- and capability-specific; see the [endpoint matrix](docs/LLAMA_CPP_ENDPOINT_MATRIX.md)
-and [compatibility guide](docs/LLAMA_CPP_COMPATIBILITY.md).
+is endpoint- and capability-specific; see the [endpoint matrix](docs/server/LLAMA_CPP_ENDPOINT_MATRIX.md)
+and [compatibility guide](docs/server/LLAMA_CPP_COMPATIBILITY.md).
 
 The server binds to loopback by default. Configure authentication with
 `--api-key-file` and appropriate transport/access controls before exposing it
@@ -273,7 +275,7 @@ from this workspace. It uses the patched MLX SDK and the Metal GPU.
 Images, audio, speech synthesis, and diffusion require packages that declare
 the corresponding workflow and preprocessing contracts. An arbitrary text
 model cannot accept those inputs simply because an endpoint exists. See
-[transcription](docs/TRANSCRIPTION.md), [workflow components](docs/WORKFLOW_POLICY_COMPONENTS.md),
+[transcription](docs/server/TRANSCRIPTION.md), [workflow components](docs/genai/WORKFLOW_POLICY_COMPONENTS.md),
 and [ComfyUI import](docs/genai/COMFYUI_IMPORT.md).
 
 ## How it fits together
@@ -308,18 +310,20 @@ hard process RSS ceiling.
 | GGUF model frontend | `crates/onnx-gguf-importer` |
 | Generation and workflows | `crates/nxrt-engine`, `nxrt-metadata` |
 | KV storage and scheduling | `crates/nxrt-kv`, `nxrt-scheduler` |
-| [Rust serving API](docs/RUST_SERVING.md) | `nxrt-serving`, `nxrt` with feature `serving` |
+| [Rust serving API](docs/server/RUST_SERVING.md) | `nxrt-serving`, `nxrt` with feature `serving` |
 | CLI and HTTP serving | `crates/nxrt-cli`, `nxrt-server` |
 
 ## Documentation and development
 
-Build a [custom Rust server](docs/RUST_SERVING.md) with the same generation and continuous batching APIs as `nxrt-server`.
+Build a [custom Rust server](docs/server/RUST_SERVING.md) with the same generation and continuous batching APIs as `nxrt-server`.
 
-Start with the [documentation index](docs/README.md). Design documents can
+Start with the [documentation index](docs/README.md), [server routes](docs/server/README.md),
+[model guides](docs/genai/README.md) or [state guide](docs/state/README.md). Design documents can
 include proposed work; use implementation notes, tests, and dated validation
 records to establish what a particular revision supports.
 
-- [Runtime architecture](docs/architecture/ORT2.md) and [GenAI design](docs/architecture/DESIGN.md).
+- [White paper · Designing for continuous optimization](docs/whitepaper/README.md).
+- [Runtime architecture and design principles](docs/architecture/RUNTIME_ARCHITECTURE.md) and [inference contracts](docs/architecture/DESIGN.md).
 - [Crate boundaries and inventory](docs/architecture/CRATE_BOUNDARIES.md).
 - [Execution-provider conformance](docs/execution/EP_CONFORMANCE.md) and [claim diagnostics](docs/execution/EP_CLAIM_DIAGNOSTICS.md).
 - [Resource-limit principles](docs/architecture/RESOURCE_LIMITS.md) and [memory architecture](docs/memory/MEMORY_ARCHITECTURE.md).

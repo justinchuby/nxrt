@@ -24,6 +24,8 @@ pub use sana::{SanaImage, SanaVideo};
 use std::sync::Arc;
 pub use world::SanaWorld;
 
+pub(crate) const PIXART_CLASSES: &[&str] = &["PixArtTransformer2DModel", "Transformer2DModel"];
+
 #[derive(Clone, Copy)]
 pub enum PatchImageModel {
     DiT,
@@ -70,6 +72,13 @@ struct Config {
     interpolation_scale: Option<f32>,
     use_additional_conditions: Option<bool>,
     attention_type: Option<String>,
+    #[serde(default)]
+    double_self_attention: bool,
+    #[serde(default)]
+    only_cross_attention: bool,
+    #[serde(default)]
+    use_linear_projection: bool,
+    num_vector_embeds: Option<usize>,
 }
 
 impl SourceProfile for Config {
@@ -96,13 +105,13 @@ impl PatchImageModel {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ComponentGraph> {
-        let name = match self {
-            Self::DiT => "DiTTransformer2DModel",
-            Self::PixArt { .. } => "PixArtTransformer2DModel",
-            Self::Latte { .. } => "LatteTransformer3DModel",
-            Self::Allegro { .. } => "AllegroTransformer3DModel",
+        let classes: &[&str] = match self {
+            Self::DiT => &["DiTTransformer2DModel"],
+            Self::PixArt { .. } => PIXART_CLASSES,
+            Self::Latte { .. } => &["LatteTransformer3DModel"],
+            Self::Allegro { .. } => &["AllegroTransformer3DModel"],
         };
-        let source = Component::read(dir.into(), Role::Denoiser, name.into(), config)?;
+        let source = Component::read_one_of(dir.into(), Role::Denoiser, classes, config)?;
         self.bind_transformer(
             &source,
             batch,
@@ -125,6 +134,17 @@ impl PatchImageModel {
     ) -> Result<(ComponentGraph, Option<nxrt_ir::Graph>)> {
         let c: Config =
             serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
+        ensure!(
+            !c.double_self_attention
+                && !c.only_cross_attention
+                && !c.use_linear_projection
+                && c.num_vector_embeds.is_none(),
+            "transformer/config.json: expected continuous patch inputs and standard attention, got double_self_attention={}, only_cross_attention={}, use_linear_projection={}, num_vector_embeds={:?}",
+            c.double_self_attention,
+            c.only_cross_attention,
+            c.use_linear_projection,
+            c.num_vector_embeds
+        );
         let d = c
             .num_attention_heads
             .checked_mul(c.attention_head_dim)
@@ -397,7 +417,22 @@ impl PatchImageModel {
                 (graph, Some(positions))
             }
         };
-        Ok((bind.finish(graph, inspected, admission)?, positions))
+        // Some original PixArt checkpoints save a training-only caption
+        // dropout table. Inference receives explicit positive/negative states.
+        const TABLE: &str = "caption_projection.y_embedding";
+        let model = if matches!(self, Self::PixArt { .. })
+            && let Some(table) = bind.tensors.get(TABLE)
+        {
+            ensure!(
+                matches!(table.logical_shape.as_slice(), [rows, width] if *rows > 0 && Some(*width) == c.caption_channels),
+                "{TABLE} must contain one or more rows of caption features, got {:?}",
+                table.logical_shape
+            );
+            bind.finish_omitting(graph, inspected, admission, [TABLE.into()])?
+        } else {
+            bind.finish(graph, inspected, admission)?
+        };
+        Ok((model, positions))
     }
 }
 

@@ -288,6 +288,47 @@ fn short_scratch_refuses_before_activation_validation_or_destination_writes() {
 }
 
 #[test]
+fn q8_0_scale_underflow_preserves_codes_and_neighboring_dots() {
+    // Half of the smallest f16 subnormal is a tie to zero. The next
+    // larger f32 scale must round up to the first subnormal.
+    let tie = 2.0_f32.powi(-25);
+    let mut x = [0.0; 2 * QK];
+    x[0] = -127. * tie;
+    x[QK] = 127. * tie.next_up();
+    let mut packed = [0xff; 2 * ACTIVATION_BYTES];
+    quantize_q8_0_row(0, &x, &mut packed).unwrap();
+    let (tiny, live) = packed.split_at(ACTIVATION_BYTES);
+    assert_eq!(&tiny[..3], &[0, 0, (-127i8) as u8]);
+    assert_eq!(&live[..3], &[1, 0, 127]);
+
+    let mut weights = [0; 2 * ACTIVATION_BYTES];
+    for w in weights.chunks_exact_mut(ACTIVATION_BYTES) {
+        w[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+        w[2] = 1;
+    }
+    let plan = PackedProjectionPlan::Q8_0;
+    let mut storage = vec![0.; plan.layout(1, x.len(), 1).unwrap().bytes() / 4];
+    let mut scratch = ProjectionScratch::test_binding(&mut storage);
+    let mut out = [0.];
+    for v in [x[0], 1.876e-6, f32::MIN_POSITIVE, f32::from_bits(1)] {
+        x[0] = v;
+        plan.project(
+            BlockFormat::Q8_0,
+            &weights,
+            &x,
+            1,
+            x.len(),
+            1,
+            None,
+            &mut scratch,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [127. * half::f16::from_bits(1).to_f32()]);
+    }
+}
+
+#[test]
 fn unsupported_formats_and_activation_or_weight_ranges_have_actionable_errors() {
     assert!(
         validate_format(ActivationArithmetic::Q8_0, BlockFormat::Mxfp4)
@@ -300,7 +341,7 @@ fn unsupported_formats_and_activation_or_weight_ranges_have_actionable_errors() 
     let mut storage = vec![0.; plan.layout(1, 32, 1).unwrap().bytes() / 4];
     let mut scratch = ProjectionScratch::test_binding(&mut storage);
     let mut out = [71.];
-    for value in [f32::NAN, f32::INFINITY, f32::MAX, f32::MIN_POSITIVE] {
+    for value in [f32::NAN, f32::INFINITY, f32::MAX] {
         let message = plan
             .project(
                 BlockFormat::Q8_0,
@@ -378,6 +419,8 @@ fn q8_0_dispatch_block_dots_are_bit_identical_to_scalar_at_byte_extremes() {
                 }
             }
             let scalar = q8_0_row_dot_scalar(format, 0, &weights, &activations).unwrap();
+            let baseline = q8_baseline(format, 0, &weights, [&activations[..]; 4]).unwrap();
+            assert_eq!(baseline.map(f32::to_bits), [scalar.to_bits(); 4]);
             let dispatched = q8_0_row_dot(format, 0, &weights, &activations).unwrap();
             assert_eq!(
                 scalar.to_bits(),

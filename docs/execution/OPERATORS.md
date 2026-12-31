@@ -3,7 +3,7 @@
 This document defines the operators our runtime (`nxrt-ep-cpu`, `nxrt-ep-cuda`) must implement.
 
 **Scope:**
-- ONNX standard ops: opset 17–26 (latest)
+- Standard ONNX operators through opset 29
 - Microsoft contrib ops (`com.microsoft` domain): subset used by Mobius-generated GenAI models
 
 **Non-goal:** We don't implement the full ~180 ONNX op catalog. We target ops used by
@@ -12,7 +12,16 @@ plugin EPs (via C ABI bridge) handle them.
 
 ---
 
-## 1. ONNX Standard Ops (opset 17–26)
+## 1. ONNX Standard Ops
+
+Table versions identify source schema revisions. The Native CPU provider
+converts supported older models on a private graph before kernel selection.
+Direct CPU calls for the empty domain or `ai.onnx` must use
+`nxrt_ir::TARGET_ONNX_OPSET` (29), including any node-local revision.
+Load older models through a session so their attributes, inputs and semantics
+can be converted together. A conversion that cannot preserve semantics may
+decline the graph. Changing a version number alone is unsafe. Other domains
+and the external ORT plugin use their own version ranges.
 
 ### Tier 1: Required (LLM decode path — every token hits these)
 

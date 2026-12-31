@@ -74,7 +74,7 @@ fn qmoe_layers(graph: &Graph) -> anyhow::Result<Vec<OwnedLayerWeightRegions>> {
 }
 
 fn is_qmoe(node: &Node) -> bool {
-    node.op_type == "QMoE" && (node.domain().is_empty() || node.domain() == "com.microsoft")
+    nxrt_ep_api::LazyWeightBoundary::QMoe.matches(node.domain(), &node.op_type)
 }
 
 fn qmoe_layer(

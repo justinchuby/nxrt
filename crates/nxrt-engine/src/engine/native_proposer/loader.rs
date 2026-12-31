@@ -18,9 +18,9 @@ pub(crate) struct NativeDraftLoadResources {
     pub(crate) mapping: Option<Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>>,
     pub(crate) scope: ProcessorAllocationScope,
     #[cfg(feature = "native-cuda")]
-    pub(crate) governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+    pub(crate) governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
     #[cfg(feature = "native-cuda")]
-    pub(crate) process: nxrt_memory_governor::ProcessMemoryManager,
+    pub(crate) process: nxrt_memory_governor::AllocationRegistry,
 }
 
 impl NativeDraftExecutor {

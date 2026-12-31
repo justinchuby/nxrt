@@ -12,20 +12,9 @@ autoregressive decoder ever runs:
   * ``decoder``: ``inputs_embeds -> logits + KV`` — an autoregressive decoder
     whose **prompt** input is ``inputs_embeds`` (not raw ``input_ids``).
 
-nxrt runs this as a ``composite`` pipeline (DESIGN.md §20): two
-``prompt_only`` single-pass stages (vision + fusion) feed an ``autoregressive``
-decode stage that consumes ``inputs_embeds``. The crux this fixture proves,
-that the tiny-vlm 2-model fixture does *not*, is **inputs_embeds fusion**:
-
-  1. the prompt token ids must be seeded into the shared pool as
-     ``embedding.input_ids`` so the fusion model can run in the prompt phase, and
-  2. each decode step must re-embed the *generated* token through the fusion
-     model to produce that step's single-token ``inputs_embeds`` — the decoder
-     has no ``input_ids`` input of its own.
-
-This script builds the smallest possible trio with onnx-ir so the pipeline
-*contract* (not VLM quality) can be tested end to end and asserted against exact
-token ids.
+The root invokes these three stages for one forward pass. Additional
+entrypoints let a caller reuse vision outputs and feed each generated
+token through embedding and decoding with explicit KV inputs.
 
 Closed form (H = 4 hidden, V = 8 vocab, placeholder token = 7):
 
@@ -50,6 +39,11 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 from onnxscript import ir
@@ -325,65 +319,6 @@ def write_tokenizer(path: Path) -> None:
     path.write_text(json.dumps(tokenizer, indent=2) + "\n")
 
 
-METADATA = """\
-# Tiny Gemma4-style VLM composite pipeline fixture with inputs_embeds fusion.
-# Built by scripts/build_tiny_gemma4_vlm.py; exercises the composite strategy
-# with a prompt_only vision stage plus an every_step embedding component (its
-# `input_ids` seeded with the running token each step via the declared
-# io.token_input) feeding an autoregressive decoder that consumes inputs_embeds
-# (DESIGN.md §20). The embedding runs generically as an every_step component;
-# no tensor-name special case is involved.
-pipeline:
-  models:
-    vision_encoder:
-      filename: vision_encoder.onnx.textproto
-      type: vision_encoder
-    embedding:
-      filename: embedding.onnx.textproto
-      type: encoder
-      io:
-        token_input: input_ids
-    decoder:
-      filename: decoder.onnx.textproto
-      type: decoder
-      tokenizer: tokenizer.json
-      io:
-        sequence_source: inputs_embeds
-        inputs_embeds_input: inputs_embeds
-        logits_output: logits
-        kv_inputs:
-          - past_key_values.0.key
-          - past_key_values.0.value
-        kv_outputs:
-          - present.0.key
-          - present.0.value
-  dataflow:
-    - from: vision_encoder.image_features
-      to: embedding.image_features
-      dtype: fp32
-      device_transfer: false
-    - from: embedding.inputs_embeds
-      to: decoder.inputs_embeds
-      dtype: fp32
-      device_transfer: false
-  phases:
-    embedding:
-      run_on: every_step
-  strategy:
-    kind: composite
-    stages:
-      - name: encode_vision
-        strategy:
-          kind: single_pass
-          model: vision_encoder
-      - name: decode
-        strategy:
-          kind: autoregressive
-          decoder: decoder
-          max_tokens: 4
-"""
-
-
 def tiny_pixels() -> np.ndarray:
     return np.arange(12, dtype=np.float32).reshape(1, 3, 2, 2) / 12.0
 
@@ -480,7 +415,13 @@ def main() -> None:
     build_embedding(out_dir / "embedding.onnx.textproto")
     build_decoder(out_dir / "decoder.onnx.textproto")
     write_tokenizer(out_dir / "tokenizer.json")
-    (out_dir / "inference_metadata.yaml").write_text(METADATA)
+    write_stages(
+        out_dir, "vision_encoder", "embedding", "decoder",
+        links=[
+            ("embedding", {"image_features": "image_features"}),
+            ("decoder", {"inputs_embeds": "inputs_embeds"}),
+        ],
+    )
 
     prompt = [3, PLACEHOLDER_ID]
     max_new_tokens = 4

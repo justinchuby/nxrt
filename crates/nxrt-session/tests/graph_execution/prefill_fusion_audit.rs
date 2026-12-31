@@ -130,17 +130,31 @@ fn prefill_fusion_audit() {
     println!("{}", "-".repeat(62));
 
     let patterns = vec![
-        ("Attention (SDPA)", FusionPattern::attention()),
+        (
+            "Attention (SDPA)",
+            FusionPattern::attention("pkg.nxrt._private"),
+        ),
         ("LayerNorm", FusionPattern::layernorm()),
         ("Gelu (Erf)", FusionPattern::gelu()),
         (
             "MatMul+Bias+Relu",
-            FusionPattern::new("MatMul+Bias+Relu", &["MatMul", "Add", "Relu"], "FusedGemm")
-                .unwrap(),
+            FusionPattern::new(
+                "pkg.nxrt._private",
+                "MatMul+Bias+Relu",
+                &["MatMul", "Add", "Relu"],
+                "FusedGemm",
+            )
+            .unwrap(),
         ),
         (
             "MatMul+Bias",
-            FusionPattern::new("MatMul+Bias", &["MatMul", "Add"], "FusedMatMulBias").unwrap(),
+            FusionPattern::new(
+                "pkg.nxrt._private",
+                "MatMul+Bias",
+                &["MatMul", "Add"],
+                "FusedMatMulBias",
+            )
+            .unwrap(),
         ),
     ];
 
@@ -222,19 +236,16 @@ fn prefill_fusion_audit() {
     println!("\n\n=== Key Diagnostics ===");
     let softmax_count = hist_final.get("Softmax").copied().unwrap_or(0);
     let fused_attn = hist_final
-        .get("com.microsoft::FusedAttention")
+        .get("pkg.nxrt._private::FusedAttention")
         .copied()
         .unwrap_or(0);
     let matmul_count = hist_final.get("MatMul").copied().unwrap_or(0);
     let fused_matmul_bias = hist_final
-        .get("com.microsoft::FusedMatMulBias")
+        .get("pkg.nxrt._private::FusedMatMulBias")
         .copied()
         .unwrap_or(0);
-    let layernorm_count = hist_final
-        .get("com.microsoft::LayerNormalization")
-        .copied()
-        .unwrap_or(0);
-    let gelu_count = hist_final.get("com.microsoft::Gelu").copied().unwrap_or(0);
+    let layernorm_count = hist_final.get("LayerNormalization").copied().unwrap_or(0);
+    let gelu_count = hist_final.get("Gelu").copied().unwrap_or(0);
     let matmul_nbits = hist_final
         .get("com.microsoft::MatMulNBits")
         .copied()
@@ -273,7 +284,7 @@ fn prefill_fusion_audit() {
     let mut input_to_matmul: HashMap<ValueId, Vec<NodeId>> = HashMap::new();
     for (id, node) in graph.nodes().iter() {
         if ((node.op_type == "MatMul" && node.is_default_domain())
-            || (node.op_type == "FusedMatMulBias" && node.domain() == "com.microsoft"))
+            || (node.op_type == "FusedMatMulBias" && node.domain() == "pkg.nxrt._private"))
             && let Some(Some(input)) = node.inputs().first()
         {
             input_to_matmul.entry(*input).or_default().push(id);

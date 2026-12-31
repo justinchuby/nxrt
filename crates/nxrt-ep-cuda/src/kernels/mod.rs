@@ -698,7 +698,8 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
             nxrt_ir::standard_math::DTYPES,
 
         // Block-quantized GEMM / MoE: f16/f32 activation + Uint8 packed weight.
-        ("MatMulNBits", "com.microsoft")
+        (crate::optimizer::GATE_UP_OP, crate::CUDA_DOMAIN)
+        | ("MatMulNBits", "com.microsoft")
         | ("QMoE", "com.microsoft")
         | ("BlockQuantizedMatMul", _)
         | ("BlockQuantizedMoE", _)
@@ -892,9 +893,39 @@ pub fn build_cuda_registry(runtime: Arc<CudaRuntime>) -> OpRegistry {
 // Internal standalone rewrite targets must not enter the ORT registry descriptor projection.
 pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<CudaRuntime>) {
     reg.register_native_only(
+        OpKey::new(crate::optimizer::RSQRT_OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(UnaryMathFactory {
+            op: UnaryMathOp::Rsqrt,
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
+        OpKey::new(crate::optimizer::L2_OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(global_reduction::LpNormalizationFactory {
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
         OpKey::new(nxrt_ir::storage_attention::OP, nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(standard_attention::StorageAttentionFactory {
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
+        OpKey::new(crate::optimizer::SILU_MUL_OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(BinaryFactory {
+            op: BinaryOp::Mul,
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
+        OpKey::new(crate::optimizer::GATE_UP_OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::Metadata,
+        Box::new(matmul_nbits::MatMulNBitsFactory {
             runtime: runtime.clone(),
         }),
     );
@@ -961,6 +992,17 @@ pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<Cud
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(affine_moe::Factory(runtime)),
     );
+}
+
+fn unary_output_shape(
+    inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+) -> nxrt_ep_api::Result<Option<Vec<Vec<usize>>>> {
+    match inputs {
+        [input] if input.present => Ok(Some(vec![input.shape.to_vec()])),
+        _ => Err(nxrt_ep_api::EpError::KernelFailed(
+            "cuda_ep: expected one activation to size the unary output".into(),
+        )),
+    }
 }
 
 /// Like [`build_cuda_registry`] but threads a shared [`CsaMetrics`] telemetry
@@ -3381,7 +3423,7 @@ pub(crate) fn describe_capture_error(flags: u32) -> Option<String> {
         ),
         (
             Q8_CAPTURE_ERROR_ARITHMETIC,
-            "BlockQuantizedMatMul integer activation_arithmetic (q8_k/q8_0) saw a non-finite activation, an activation block scale not representable as finite nonzero f16, or a non-finite q8_0 weight scale; use activation_arithmetic='float32' (import the model with pkg.nxrt.packed_activation_arithmetic=float32) for such inputs",
+            "BlockQuantizedMatMul integer activation_arithmetic (q8_k/q8_0) saw a non-finite activation, an activation block scale not representable as finite f16, or a non-finite q8_0 weight scale; use activation_arithmetic='float32' (import the model with pkg.nxrt.packed_activation_arithmetic=float32) for such inputs",
         ),
     ];
     let mut causes = Vec::new();

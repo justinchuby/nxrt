@@ -1,4 +1,4 @@
-//! `com.microsoft::SkipSimplifiedLayerNormalization`: fused residual add and
+//! `pkg.nxrt._private::ResidualRmsNormalization`: fused residual add and
 //! last-axis RMS normalization.
 //!
 //! Floating-point inputs are widened to f32 for the calculation and narrowed
@@ -238,7 +238,7 @@ impl SkipSimplifiedLayerNormKernel {
     /// through raw pointers so uninitialized `HostAllocator` outputs remain
     /// sound without forming `&mut [f32]` / `&mut [u16]`.
     fn try_row_staged(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<bool> {
-        const OP: &str = "SkipSimplifiedLayerNormalization";
+        const OP: &str = "ResidualRmsNormalization";
         let shape = inputs[0].shape;
         let Some(&hidden) = shape.last() else {
             return Ok(false);
@@ -277,13 +277,17 @@ impl SkipSimplifiedLayerNormKernel {
         };
         let input_geoms = &input_geoms[..input_geom_count];
 
-        let writes_mean = outputs
-            .get(1)
-            .is_some_and(|output| is_stats_shape(output.shape, shape));
+        let sum_slot = if outputs.len() == 2 { 1 } else { 3 };
+        let writes_mean = sum_slot != 1
+            && outputs
+                .get(1)
+                .is_some_and(|output| is_stats_shape(output.shape, shape));
         let writes_inv_std = outputs
             .get(2)
             .is_some_and(|output| is_stats_shape(output.shape, shape));
-        let writes_sum = outputs.get(3).is_some_and(|output| output.shape == shape);
+        let writes_sum = outputs
+            .get(sum_slot)
+            .is_some_and(|output| output.shape == shape);
 
         let groups = total_elems / hidden;
         let mean_geom = if writes_mean {
@@ -333,7 +337,7 @@ impl SkipSimplifiedLayerNormKernel {
             let Some((target, _)) = try_row_output(
                 OP,
                 "input_skip_bias_sum",
-                &mut outputs[3],
+                &mut outputs[sum_slot],
                 shape,
                 total_elems,
                 &sum_disjoint,
@@ -438,7 +442,7 @@ impl SkipSimplifiedLayerNormKernel {
 
 impl Kernel for SkipSimplifiedLayerNormKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        const OP: &str = "SkipSimplifiedLayerNormalization";
+        const OP: &str = "ResidualRmsNormalization";
         check_arity(OP, inputs, outputs, 3, 4, 1)?;
         if outputs.len() > 4 {
             return Err(EpError::KernelFailed(format!(
@@ -490,13 +494,17 @@ impl Kernel for SkipSimplifiedLayerNormKernel {
         }
 
         let groups = input.len() / hidden;
-        let writes_mean = outputs
-            .get(1)
-            .is_some_and(|output| is_stats_shape(output.shape, shape));
+        let sum_slot = if outputs.len() == 2 { 1 } else { 3 };
+        let writes_mean = sum_slot != 1
+            && outputs
+                .get(1)
+                .is_some_and(|output| is_stats_shape(output.shape, shape));
         let writes_inv_std = outputs
             .get(2)
             .is_some_and(|output| is_stats_shape(output.shape, shape));
-        let writes_sum = outputs.get(3).is_some_and(|output| output.shape == shape);
+        let writes_sum = outputs
+            .get(sum_slot)
+            .is_some_and(|output| output.shape == shape);
 
         // General path: broadcasting `skip`, strided/unaligned/aliased views,
         // or Float64 storage. `skip` is resolved one row at a time — the
@@ -594,7 +602,7 @@ impl Kernel for SkipSimplifiedLayerNormKernel {
             write_dense_f32_narrow(OP, &mut outputs[2], &inv_std_vars)?;
         }
         if writes_sum {
-            write_dense_f32_narrow(OP, &mut outputs[3], &sum_scratch)?;
+            write_dense_f32_narrow(OP, &mut outputs[sum_slot], &sum_scratch)?;
         }
         Ok(())
     }
@@ -653,7 +661,7 @@ mod tests {
 
     fn kernel(epsilon: Option<f32>, with_bias: bool, with_sum: bool) -> Box<dyn Kernel> {
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let mut inputs = Vec::new();
         for (name, shape) in [
             ("input", vec![1, 2, 4]),
@@ -684,13 +692,8 @@ mod tests {
         } else {
             vec![output]
         };
-        let mut node = Node::new(
-            NodeId(0),
-            "SkipSimplifiedLayerNormalization",
-            inputs,
-            outputs,
-        );
-        node.set_domain("com.microsoft");
+        let mut node = Node::new(NodeId(0), "ResidualRmsNormalization", inputs, outputs);
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         if let Some(epsilon) = epsilon {
             node.attributes
                 .insert("epsilon".into(), Attribute::Float(epsilon));
@@ -702,7 +705,7 @@ mod tests {
         let proto = encode_model_proto(&model).unwrap();
         assert_eq!(
             proto.graph.as_ref().unwrap().node[0].op_type,
-            "SkipSimplifiedLayerNormalization"
+            "ResidualRmsNormalization"
         );
         CpuExecutionProvider::new()
             .unwrap()

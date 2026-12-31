@@ -76,6 +76,10 @@ pub(super) fn extract_subgraph(parent: &Graph, partition: &Partition) -> Subgrap
             let pv = parent.value(v);
             let child =
                 sub.create_named_value(subgraph_value_name(v), pv.dtype(), pv.shape().to_vec());
+            if geometry::is_map_input(parent, v) {
+                sub.value_mut(child)
+                    .set_declared_type(pv.declared_type.clone());
+            }
             remap.insert(v, child);
             child
         };

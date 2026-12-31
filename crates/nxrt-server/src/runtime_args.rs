@@ -66,6 +66,7 @@ pub struct EngineArgs {
     pub fixed_attention: bool,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     /// Run the complete decoder through a trusted Drift Metal plugin with mapped weights.
+    /// Uses fixed KV by default for supported single-sequence causal GGUFs.
     #[arg(long, value_name = "DYLIB", conflicts_with = "device")]
     #[arg(conflicts_with = "component_plugins")]
     pub drift_metal: Option<std::path::PathBuf>,
@@ -424,6 +425,7 @@ impl EngineArgs {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(path) = &self.drift_metal {
+            config.gguf_import.prefer_fixed_attention = true;
             anyhow::ensure!(
                 self.device.is_none(),
                 "--drift-metal selects Native execution. Omit --device"
@@ -701,6 +703,11 @@ mod tests {
     #[test]
     fn drift_metal_selects_a_strict_mapped_decoder() -> anyhow::Result<()> {
         use clap::Parser;
+        let auto = NgramCli::try_parse_from(["test", "--drift-metal", "plugin.dylib"])?
+            .engine
+            .to_config()?;
+        assert!(auto.gguf_import.prefer_fixed_attention);
+        assert!(!auto.gguf_import.fixed_attention);
         let config = NgramCli::try_parse_from([
             "test",
             "--drift-metal",

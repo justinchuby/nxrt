@@ -276,7 +276,7 @@ fn managed_workers_share_admitted_sources_and_isolate_equal_session_names() -> a
         // Even the first worker must use the admitted sources.
         fs::rename(path, path.with_extension("moved"))?;
         let mut first = factory.build_worker()?;
-        let accounting = first.governor().memory_accounting();
+        let accounting = first.resources().memory_accounting();
         let first_reply = first.generate_with_pipeline_request(input("same"))?;
         assert_eq!(first_reply.token_ids.as_slice(), tokens);
         {
@@ -295,7 +295,7 @@ fn managed_workers_share_admitted_sources_and_isolate_equal_session_names() -> a
                 .spawn(|| -> anyhow::Result<()> {
                     let mut second = factory.build_worker()?;
                     assert_eq!(
-                        second.governor().memory_accounting().host_authority_id(),
+                        second.resources().memory_accounting().host_authority_id(),
                         accounting.host_authority_id()
                     );
                     let mut biased = input("same");
@@ -733,6 +733,16 @@ fn handoff_engine(
     rows: usize,
     owner: Option<KvOwner>,
 ) -> anyhow::Result<Engine> {
+    funded_handoff_engine(archive, storage, rows, owner, None)
+}
+
+fn funded_handoff_engine(
+    archive: &Path,
+    storage: nxrt_engine::managed::ManagedKvStorage,
+    rows: usize,
+    owner: Option<KvOwner>,
+    authority: Option<Arc<nxrt_engine::ResourceManager>>,
+) -> anyhow::Result<Engine> {
     use nxrt_engine::{NativeStateFilePolicy, managed::PreparedWorkflowPackage};
     let config = EngineConfig {
         native_state_files: NativeStateFilePolicy::Required,
@@ -742,12 +752,67 @@ fn handoff_engine(
     };
     PreparedWorkflowPackage::discover(archive, None, &config)?
         .unwrap()
-        .into_engine_with(rows.try_into()?, None, |bindings| {
+        .into_engine_with(rows.try_into()?, authority, |bindings| {
             if let Some(owner) = owner {
                 bindings.kv_owners.insert("left", owner);
             }
             Ok(())
         })
+}
+
+#[test]
+fn pinned_restore_rechecks_receiver_after_source_exit() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        SessionTransferLimits, SessionTransferStorage, WorkflowStateFileLimits,
+        managed::ManagedKvStorage::Paged,
+    };
+    let temp = tempfile::tempdir()?;
+    let package = handoff_package(temp.path())?;
+    let authority = crate::host_authority::shared_host_policy()?;
+    let mut source = funded_handoff_engine(&package, Paged, 32, None, Some(authority.clone()))?;
+    let from = source.create_session()?;
+    source.generate_in_session(from, input("x").request)?;
+    let (pin, _) = source.capture_session_transfer(
+        from,
+        SessionTransferLimits {
+            storage: SessionTransferStorage::MigratableSlots,
+            workflow: WorkflowStateFileLimits {
+                max_restore_slot_host_bytes: Some(112),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )?;
+    let expected = source.generate_in_session(from, input("x").request)?;
+    drop(source);
+
+    let store = Arc::new(ChangingStore::new(pool(32)?));
+    let owner = KvOwner::with_store(32.try_into()?, store.clone());
+    let foreign = handoff_engine(&package, Paged, 32, Some(owner.clone()))?;
+    let error = pin.estimate_slot_restore(&foreign).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("another memory authority"),
+        "{error:#}"
+    );
+    assert_eq!(store.forecasts.load(Ordering::Relaxed), 0);
+    drop(foreign);
+    let mut peer = funded_handoff_engine(&package, Paged, 32, Some(owner), Some(authority))?;
+    let to = peer.create_session()?;
+    let base = peer.session_version(to)?;
+    let estimate = pin.estimate_slot_restore(&peer)?;
+    assert_eq!(estimate.host.peak_bytes(), 112);
+    store.grow_after_forecast.store(true, Ordering::Relaxed);
+    let err = pin.restore_at_version(&mut peer, &base).unwrap_err();
+    assert!(format!("{err:#}").contains("replan"), "{err:#}");
+    peer.require_session_version(to, &base)?;
+    assert_eq!(store.imports.load(Ordering::Relaxed), 0);
+    assert_eq!(store.pool.live_page_counts()?, (0, 0));
+
+    store.grown.store(false, Ordering::Relaxed);
+    pin.restore_at_version(&mut peer, &base)?;
+    let next = peer.generate_in_session(to, input("x").request)?;
+    assert_eq!(next.token_ids, expected.token_ids);
+    Ok(())
 }
 
 #[test]
@@ -878,13 +943,7 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
     pages.require_session_version(to, &c)?;
 
     // Neither engine advances, but the receiver can change its import offer.
-    let store = Arc::new(ChangingStore {
-        pool: pool(32)?,
-        block_rows: AtomicUsize::new(1),
-        grown: false.into(),
-        forecasts: AtomicUsize::default(),
-        imports: AtomicUsize::default(),
-    });
+    let store = Arc::new(ChangingStore::new(pool(32)?));
     let owner = KvOwner::with_store(32.try_into()?, store.clone());
     let mut volatile = handoff_engine(&package, ManagedKvStorage::Paged, 32, Some(owner))?;
     let slot = volatile.create_session()?;
@@ -944,6 +1003,17 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
     volatile.require_session_version(slot, &stamp)?;
 
     assert_eq!(store.imports.load(Ordering::Relaxed), 0);
+    // The group still fits at preflight. The same transfer now needs
+    // another page by the time the receiver is ready to import.
+    store.block_rows.store(1, Ordering::Relaxed);
+    let late = source.quote_managed_session_handoff(&a, &volatile, &stamp, room, estimate)?;
+    assert!(late.quote().eligible);
+    store.grow_after_forecast.store(true, Ordering::Relaxed);
+    let err = late.install(&mut source, &mut volatile).unwrap_err();
+    assert!(format!("{err:#}").contains("replan"), "{err:#}");
+    assert_eq!(store.imports.load(Ordering::Relaxed), 0);
+    source.require_session_version(from, &a)?;
+    volatile.require_session_version(slot, &stamp)?;
     let fork = source.prepare_session_fork_at_version(from, &a)?;
     let control = source.fork_session(fork)?;
     let report = padded.install(&mut source, &mut pages)?;
@@ -2338,7 +2408,7 @@ fn generation_storage_policy_follows_live_branches() -> anyhow::Result<()> {
         };
         let mut engine =
             Engine::from_workflow_package(&archive, None, &config, 32.try_into()?, None)?;
-        let accounting = engine.governor().memory_accounting();
+        let accounting = engine.resources().memory_accounting();
         let parent = engine.create_session()?;
         let reply = engine.generate_in_session(parent, input("unused").request)?;
         assert_eq!(reply.token_ids.as_slice(), tokens);
@@ -2518,7 +2588,7 @@ fn generation_binds_governed_kv_and_prepared_components() -> anyhow::Result<()> 
         };
         assert_eq!(installed.load(Ordering::Relaxed), 1);
         assert!(group.active_session_count() >= 3);
-        let accounting = engine.governor().memory_accounting();
+        let accounting = engine.resources().memory_accounting();
         let parent = engine.create_session()?;
         let result = engine.generate_in_session(parent, input("unused").request)?;
         assert_eq!(result.token_ids.as_slice(), tokens);
@@ -2587,7 +2657,7 @@ fn generation_pool_pressure_reclaims_private_pages_and_retries_the_same_turn() -
     let package =
         PreparedWorkflowPackage::discover(root.path(), None, &EngineConfig::default())?.unwrap();
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
     // Isolate the KV grant from ordinary Host allocations. No spill or
     // growth beyond seven pages is possible with this external authority.
     let ledger = LeaseLedger::new(0, 7 * 2 * 4 * 4, 0);
@@ -2596,7 +2666,7 @@ fn generation_pool_pressure_reclaims_private_pages_and_retries_the_same_turn() -
         nxrt_kv::KvQuantConfig::homogeneous(nxrt_kv::KvDType::F32, 1),
         vec![nxrt_kv::LayerTensorConfig::new(1, 2)],
         7,
-        &LedgerGovernor::new(ledger.clone()),
+        &MemoryLedger::new(ledger.clone()),
         Tier::Host,
         HolderId::new(1),
     )?)?;

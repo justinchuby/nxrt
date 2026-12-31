@@ -1,0 +1,31 @@
+{
+  "schema_version": "v2",
+  "pipeline": {
+    "workflow": {
+      "publication_mode": "commit_only",
+      "inputs": {
+        "pcm": {"contract": {"dtype": "float32", "shape": [1, "samples"]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "pcm"}}
+      },
+      "outputs": {
+        "audio_signal": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 80, "frames"]}, "role": "tensor", "stage": "pre_adapter"},
+        "length": {"family": {"kind": "materialized"}, "contract": {"dtype": "int64", "shape": [1]}, "role": "tensor", "stage": "pre_adapter"}
+      },
+      "components": {"nemoFeatures": {"implementation": {"kind": "onnx", "artifact": "model.onnx.textproto"}}},
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "nemoFeatures",
+          "inputs": {
+            "pcm": "pcm"
+          },
+          "outputs": {
+            "audio_signal": "r.audio_signal",
+            "length": "r.length"
+          }
+        },
+        {"kind": "emit", "value": "r.audio_signal", "output": "audio_signal", "mode": "replace"},
+        {"kind": "emit", "value": "r.length", "output": "length", "mode": "replace"}
+      ]
+    }
+  }
+}

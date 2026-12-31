@@ -1,5 +1,8 @@
 //! ORT-style plugin callbacks backed by a bundled or explicitly selected ML Drift library.
 
+#[cfg(feature = "fusion-ablation")]
+pub mod fusion;
+
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -255,6 +258,7 @@ struct DriftNode {
 
 use mldrift_sys::v5::NxrtDriftInputMapping as InputMapping;
 
+#[derive(Clone)]
 struct Backend {
     primitive_api: drift::Api,
     name: String,
@@ -1131,6 +1135,8 @@ fn matmul_shape(shapes: &[Vec<usize>]) -> Option<MatMulShape> {
 /// Adapter tensors at the plugin ABI are host allocations. GPU computation and
 /// internal tensors are owned by the selected ML Drift library.
 struct DriftProvider {
+    #[cfg(feature = "fusion-ablation")]
+    diagnostic: Option<nxrt_optimizer::ablation::Registration>,
     backend: Arc<Backend>,
     host_backing: Arc<dyn DeviceAllocator>,
     row_host: Arc<dyn ExecutionProvider>,
@@ -1155,6 +1161,8 @@ impl DriftProvider {
             Arc::clone(&host_backing),
         ));
         Ok(Self {
+            #[cfg(feature = "fusion-ablation")]
+            diagnostic: None,
             backend: Arc::new(backend),
             host_backing,
             row_host: Arc::new(row_host),
@@ -1191,6 +1199,8 @@ impl DriftProvider {
         // that executor prevents the enclosing control-flow node re-claiming
         // itself while its graph kernel is still being built.
         Self {
+            #[cfg(feature = "fusion-ablation")]
+            diagnostic: None,
             backend: Arc::clone(&self.backend),
             host_backing: Arc::clone(&self.host_backing),
             row_host: Arc::clone(&self.row_host),
@@ -1325,7 +1335,10 @@ impl DriftProvider {
             }
             return false;
         }
-        if !drift::graph::admits_default_whole_partition(graph) {
+        if !drift::graph::admits_default_whole_partition(
+            graph,
+            self.backend.builder_api.supports_subgroup(),
+        ) {
             if trace && graph.nodes().len() > 20 {
                 eprintln!(
                     "drift-admits-whole-rejected stage=admits_default_whole_partition nodes={} detail={}",
@@ -1346,6 +1359,98 @@ fn current_opset(graph: &nxrt_ir::Graph) -> Result<std::borrow::Cow<'_, nxrt_ir:
     nxrt_ep_ops::optimize::current_opset_with_ml(graph, "ml_drift")
         .map(nxrt_ep_ops::optimize::CurrentOpset::into_graph)
         .map_err(|e| EpError::KernelFailed(e.to_string()))
+}
+
+// Keep the ordered prerequisite passes available to host-only replay tests.
+// Device probing and the ablation policy stay with the provider instance.
+struct ProjectionPasses {
+    metal: bool,
+    subgroup: bool,
+    whole: bool,
+    tensor_ops: bool,
+}
+impl ProjectionPasses {
+    fn build(self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
+        let mut passes: Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> = Vec::new();
+        let is_metal = self.metal;
+        passes.push(Box::new(
+            nxrt_ep_ops::gguf::SpecializeGgufFunctions::selecting_with_dtypes(
+                move |node, dtypes| accepts_specialized_gguf(is_metal, node, dtypes),
+            ),
+        ));
+        if is_metal {
+            passes.push(Box::new(
+                nxrt_optimizer::linear_attention_readout::StreamAttentionFusion,
+            ));
+        }
+        passes.push(Box::new(
+            nxrt_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
+        ));
+        if is_metal {
+            passes.push(Box::new(nxrt_optimizer::standard_fusion::ChannelBiasFusion));
+            // Keep sibling projections eligible for one parallel kernel.
+            passes.push(Box::new(nxrt_optimizer::packed_matmul::PackedBiasEpilogue(
+                packed_matmul::accepts,
+            )));
+            if self.subgroup && self.whole {
+                passes.push(Box::new(drift::graph::FusePacked));
+                passes.push(Box::new(drift::graph::FuseSplit));
+            }
+            passes.push(Box::new(
+                nxrt_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
+                    packed_matmul::parallel::accepts,
+                ),
+            ));
+            if self.subgroup && self.whole {
+                passes.push(Box::new(drift::graph::FuseMixed));
+                passes.push(Box::new(drift::graph::FuseQ8Pair));
+                passes.push(Box::new(drift::graph::FuseJoint));
+            }
+            passes.push(Box::new(
+                nxrt_optimizer::packed_matmul::PackedMatMulFusion::selecting(
+                    packed_matmul::accepts,
+                ),
+            ));
+            passes.push(Box::new(
+                nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion::selecting(
+                    packed_grouped::accepts,
+                ),
+            ));
+            passes.push(Box::new(
+                nxrt_optimizer::quantized_grouped::PackedGroupedSwiGluFusion::selecting(
+                    packed_grouped::accepts,
+                ),
+            ));
+        }
+        if self.subgroup {
+            passes.push(Box::new(region::HalfConvFusion));
+            // Keep both sibling products visible until the compound
+            // projection has had a chance to claim them.
+            if self.whole {
+                passes.push(Box::new(drift::graph::FuseProjectionPair));
+                if is_metal {
+                    passes.push(Box::new(drift::graph::FuseRouter));
+                }
+                passes.push(Box::new(drift::graph::FuseGatedRms));
+                if is_metal && self.tensor_ops {
+                    passes.push(Box::new(drift::graph::FuseSplitGlu));
+                    passes.push(Box::new(drift::graph::FuseRounded));
+                }
+                passes.push(Box::new(drift::graph::FuseRotary));
+                passes.push(Box::new(drift::graph::FuseElementsPair));
+                passes.push(Box::new(drift::graph::FuseTensorPair));
+                passes.push(Box::new(drift::graph::FuseDense));
+                passes.push(Box::new(drift::graph::FuseIndex));
+                passes.push(Box::new(drift::graph::FuseNgram));
+                passes.push(Box::new(drift::graph::FuseStreamRms));
+                if is_metal {
+                    passes.push(Box::new(drift::graph::FuseQ8Gate));
+                }
+            }
+            passes.push(Box::new(drift::transpose_matmul::Fuse));
+        }
+        passes
+    }
 }
 
 impl ExecutionProvider for DriftProvider {
@@ -1375,7 +1480,23 @@ impl ExecutionProvider for DriftProvider {
     fn device_id(&self) -> DeviceId {
         DeviceId::cpu()
     }
-    fn initialize(&mut self, _: &EpConfig) -> Result<()> {
+    #[cfg(feature = "fusion-ablation")]
+    fn plugin_session_option_keys(&self) -> &'static [&'static str] {
+        &[nxrt_ep_api::abi::extensions::FUSION_OPTIONS_V1]
+    }
+
+    fn initialize(&mut self, _config: &EpConfig) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(request) = _config
+            .options
+            .get(nxrt_ep_api::abi::extensions::FUSION_OPTIONS_V1)
+        {
+            let (guard, policy) = fusion::DIAGNOSTICS
+                .register(request)
+                .map_err(|e| EpError::KernelFailed(format!("Drift fusion diagnostics: {e}")))?;
+            Arc::make_mut(&mut self.backend).primitive_api.ablation = policy;
+            self.diagnostic = Some(guard);
+        }
         Ok(())
     }
     fn shutdown(&mut self) -> Result<()> {
@@ -1417,52 +1538,17 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
-        let mut passes: Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> = Vec::new();
         let is_metal = self.backend.name == "metal";
-        passes.push(Box::new(
-            nxrt_ep_ops::gguf::SpecializeGgufFunctions::selecting_with_dtypes(
-                move |node, dtypes| accepts_specialized_gguf(is_metal, node, dtypes),
-            ),
-        ));
-        if self.backend.name == "metal" {
-            passes.push(Box::new(
-                nxrt_optimizer::linear_attention_readout::StreamAttentionFusion,
-            ));
+        let mut passes = ProjectionPasses {
+            metal: is_metal,
+            subgroup: self.backend.builder_api.supports_subgroup(),
+            whole: whole_partition_enabled() && self.backend.supports_whole_graph(),
+            tensor_ops: self.backend.builder_api.supports_tensor_ops(),
         }
-        passes.push(Box::new(
-            nxrt_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
-        ));
-        if self.backend.name == "metal" {
-            passes.push(Box::new(nxrt_optimizer::standard_fusion::ChannelBiasFusion));
-            // Keep sibling projections eligible for one parallel kernel.
-            passes.push(Box::new(nxrt_optimizer::packed_matmul::PackedBiasEpilogue(
-                packed_matmul::accepts,
-            )));
-            passes.push(Box::new(
-                nxrt_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
-                    packed_matmul::parallel::accepts,
-                ),
-            ));
-            passes.push(Box::new(
-                nxrt_optimizer::packed_matmul::PackedMatMulFusion::selecting(
-                    packed_matmul::accepts,
-                ),
-            ));
-            passes.push(Box::new(
-                nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion::selecting(
-                    packed_grouped::accepts,
-                ),
-            ));
-            passes.push(Box::new(
-                nxrt_optimizer::quantized_grouped::PackedGroupedSwiGluFusion::selecting(
-                    packed_grouped::accepts,
-                ),
-            ));
-        }
-        if self.backend.builder_api.supports_subgroup() {
-            passes.push(Box::new(region::HalfConvFusion));
-            passes.push(Box::new(drift::transpose_matmul::Fuse));
-        }
+        .build();
+        // Let compound consumers see the standard gate. A distinct-input
+        // broadcast product still reaches the private SigmoidMul pass below.
+        passes.push(Box::new(nxrt_optimizer::standard_fusion::LocalSwish));
         // Keep the direct Add + GroupNormalization path ahead of general
         // region formation, which may otherwise claim the Add for a Conv.
         if is_metal && self.backend.builder_api.supports_subgroup() {
@@ -1480,25 +1566,13 @@ impl ExecutionProvider for DriftProvider {
             passes.push(Box::new(drift::graph::prefix::Fuse));
         }
         passes.push(Box::new(region_defaults()));
-        passes.push(Box::new(region::FuseRegions));
+        passes.push(Box::new(region::FuseRegions {
+            #[cfg(feature = "fusion-ablation")]
+            ablation: self.backend.primitive_api.ablation.clone(),
+        }));
         passes.push(Box::new(elementwise::FuseSigmoidMul));
         #[cfg(feature = "fusion-ablation")]
-        {
-            use nxrt_optimizer::ablation::Fusion;
-            let policy = self.backend.primitive_api.ablation;
-            policy.filter(&mut passes);
-            passes.retain(|p| {
-                policy.allows(match p.name() {
-                    "MLDriftFuseSigmoidMul" | "DriftGroupNormSwish" => Fusion::Activation,
-                    "ChannelBiasFusion" => Fusion::Projection,
-                    "DriftIndexedAttention" => Fusion::Attention,
-                    "StreamAttentionFusion" | "LinearAttentionReadoutFusion" => {
-                        Fusion::LinearAttention
-                    }
-                    _ => return true,
-                })
-            });
-        }
+        self.backend.primitive_api.ablation.register(&mut passes);
         passes
     }
 
@@ -1515,15 +1589,15 @@ impl ExecutionProvider for DriftProvider {
                     opset,
                     self.name(),
                     |current, version| {
-                        registry::GraphOp::resolve_ports(graph, current, version).is_some()
+                        registry::GraphOp::resolve_converted(graph, current, version, || {
+                            self.backend.supports_whole_graph()
+                        })
+                        .is_some()
                     },
                     |_| false,
                 )
                 .unwrap_or_else(|| {
-                    registry::GraphOp::resolve(graph, node, opset, || {
-                        self.backend.supports_whole_graph()
-                    })
-                    .is_some()
+                    registry::GraphOp::resolve(graph, node, opset, || &self.backend).is_some()
                 })
             })
             .map(|node| node.id())
@@ -1619,7 +1693,11 @@ impl ExecutionProvider for DriftProvider {
             opset,
             self.name(),
             |node, opset| {
-                if let Some(op) = registry::GraphOp::resolve_ports(request.graph, node, opset) {
+                if let Some(op) =
+                    registry::GraphOp::resolve_converted(request.graph, node, opset, || {
+                        self.backend.supports_whole_graph()
+                    })
+                {
                     op.prepare(
                         self,
                         nxrt_ep_api::GraphKernelRequest { node, ..request },
@@ -1634,12 +1712,15 @@ impl ExecutionProvider for DriftProvider {
         ) {
             return kernel;
         }
-        let op = registry::GraphOp::resolve(request.graph, request.node, opset,
-            || self.backend.supports_whole_graph(),
-        ).ok_or_else(|| EpError::KernelFailed(format!(
-            "ML Drift has no graph kernel for {}::{} at opset {opset}. Check the node schema and input metadata before compiling the partition",
-            request.node.domain(), request.node.op_type
-        )))?;
+        let Some(op) =
+            registry::GraphOp::resolve(request.graph, request.node, opset, || &self.backend)
+        else {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift has no graph kernel for {}::{} at opset {opset}. Check the node schema and input metadata before compiling the partition",
+                request.node.domain(),
+                request.node.op_type
+            )));
+        };
         op.prepare(self, request, shapes, opset)
     }
 
@@ -1749,7 +1830,7 @@ impl ExecutionProvider for DriftProvider {
         }
         let gguf_projection = nxrt_ep_ops::gguf::specialize_packed_mul_mat(node);
         let packed_node = gguf_projection.as_ref().unwrap_or(node);
-        if packed_matmul::matches(packed_node) {
+        if packed_matmul::matches_at(packed_node, opset) {
             if self.backend.name != "metal" {
                 return KernelMatch::unsupported("ML Drift packed MatMul requires Metal");
             }
@@ -2596,7 +2677,7 @@ impl ExecutionProvider for DriftProvider {
         }
         let gguf_projection = nxrt_ep_ops::gguf::specialize_packed_mul_mat(node);
         let packed_node = gguf_projection.as_ref().unwrap_or(node);
-        if packed_matmul::matches(packed_node) {
+        if packed_matmul::matches_at(packed_node, opset) {
             return packed_matmul::prepare(packed_node, Arc::clone(&self.backend));
         }
         let gguf_mlp = nxrt_ep_ops::gguf::specialize_packed_expert_mlp(node)
@@ -3368,7 +3449,7 @@ pub unsafe fn open_provider_with_ablation(
     policy: nxrt_optimizer::ablation::Ablation,
 ) -> Result<Box<dyn ExecutionProvider>> {
     let mut backend = matching_backend(path, Some(expected_backend.as_bytes()))?;
-    backend.primitive_api.ablation = policy;
+    backend.primitive_api.ablation = policy.with_registry(crate::fusion::Rules::RULES);
     Ok(Box::new(DriftProvider::with_native_compiler(backend)?))
 }
 
@@ -3410,6 +3491,12 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         get_shared_tensor_allocator: Some(shared_tensor::nxrt_get_shared_tensor_allocator),
         ..NxrtEpExtensionsV1::default()
     };
+    #[cfg(feature = "fusion-ablation")]
+    let table = NxrtEpExtensionsV1 {
+        capabilities: table.capabilities | nxrt_ep_api::abi::extensions::CAP_FUSION_DIAGNOSTICS_V1,
+        fusion_diagnostics: Some(fusion::query),
+        ..table
+    };
     // SAFETY: forwarded directly from caller contract.
     unsafe { respond_extensions_v1(out, error_buf, error_capacity, table) }
 }
@@ -3438,6 +3525,29 @@ pub unsafe extern "C" fn CreateEpFactories(
             DriftProvider::with_native_compiler(backend).map_err(|error| error.to_string())
         });
         match provider {
+            // Diagnostic sessions need independent policy and counters. Keep
+            // the backend library and host allocator alive across instances.
+            #[cfg(feature = "fusion-ablation")]
+            Ok(provider) => unsafe {
+                nxrt_ep_plugin::factory::create_ep_factories_with_device_support(
+                    api_base,
+                    factories,
+                    capacity,
+                    count,
+                    move || {
+                        Box::new(DriftProvider {
+                            backend: Arc::clone(&provider.backend),
+                            graph_compiler: provider.graph_compiler.clone(),
+                            host_backing: Arc::clone(&provider.host_backing),
+                            row_host: Arc::clone(&provider.row_host),
+                            diagnostic: None,
+                        })
+                    },
+                    Vec::new(),
+                    nxrt_ep_plugin::device::DeviceSupport::cpu_only(),
+                )
+            },
+            #[cfg(not(feature = "fusion-ablation"))]
             Ok(provider) => unsafe {
                 nxrt_ep_plugin::factory::create_ep_factories_for_shared_ep(
                     api_base,

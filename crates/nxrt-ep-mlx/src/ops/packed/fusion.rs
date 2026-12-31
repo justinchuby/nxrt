@@ -1,7 +1,9 @@
 //! Private packed-weight consumers. Original decode/view nodes remain live for shared outputs.
 
+mod wire;
 use std::collections::HashMap;
 use std::fmt::Write;
+pub(in crate::ops) use wire::valid_wire;
 
 use super::super::matmul::fused::{self, KernelKind, Routing};
 use super::{BFLOAT16, FLOAT, FLOAT16, INT64, PackedFormat, dequantize_input, gpu};
@@ -11,6 +13,7 @@ use crate::sys::{mlx, ort};
 
 #[derive(Clone)]
 struct Permutation {
+    axes: Vec<i64>,
     dimensions: Vec<i32>,
     source_strides: Vec<usize>,
 }
@@ -29,9 +32,10 @@ pub(crate) struct FusedWeight {
 #[derive(Clone, Copy)]
 pub(crate) struct GpuLazyRegion(());
 
+use nxrt_optimizer::selection::ChainSelection;
+
 struct LazyPackedChain {
-    producers: Vec<usize>,
-    consumer: usize,
+    selection: ChainSelection,
     expanded: Vec<String>,
 }
 
@@ -58,6 +62,7 @@ impl LazyPackedProducers {
                 uses.entry(&input.name).or_default().push((i, slot));
             }
         }
+        let protected = protected_values(nodes);
         let mut chains = Vec::new();
         for (consumer, node) in nodes.iter().enumerate() {
             let Some(pattern) = &node.packed_weight else {
@@ -67,8 +72,7 @@ impl LazyPackedProducers {
                 continue;
             }
             let (root, mut value) = pattern.deferred_weight(node);
-            let mut next = (consumer, 1);
-            let mut path = Vec::new();
+            let mut selection = ChainSelection::new(consumer, 1);
             let mut expanded = Vec::new();
             for _ in 0..=nodes.len() {
                 let Some(&index) = producers.get(value) else {
@@ -79,19 +83,20 @@ impl LazyPackedProducers {
                     || !producer.subgraphs.is_empty()
                     || !producer.tensors.is_empty()
                     || producer.outputs.len() != 1
-                    || producer.outputs[0].external
-                    || uses.get(value).is_none_or(|uses| uses.as_slice() != [next])
-                    || nested_desc_captures_name(nodes, value)
+                    || !selection.extend(
+                        index,
+                        0,
+                        uses.get(value).map(Vec::as_slice).unwrap_or_default(),
+                        || producer.outputs[0].external || protected.contains(value),
+                    )
                 {
                     break;
                 }
-                path.push(index);
                 expanded.push(value.to_string());
                 if value == root {
                     if gpu_lazy_decode(producer) {
                         chains.push(LazyPackedChain {
-                            producers: path,
-                            consumer,
+                            selection,
                             expanded,
                         });
                     }
@@ -102,7 +107,6 @@ impl LazyPackedProducers {
                 if producer.op_type != "Transpose" || producer.inputs.len() != 1 {
                     break;
                 }
-                next = (index, 0);
                 value = &producer.inputs[0].name;
             }
         }
@@ -111,7 +115,7 @@ impl LazyPackedProducers {
     pub(crate) fn mask(&self, len: usize) -> Vec<bool> {
         let mut mask = vec![false; len];
         for chain in &self.chains {
-            for &index in &chain.producers {
+            for &index in chain.selection.producers() {
                 mask[index] = true;
             }
         }
@@ -119,24 +123,29 @@ impl LazyPackedProducers {
     }
     pub(crate) fn retain_same_span(&mut self, spans: &[Option<usize>]) -> bool {
         let before = self.chains.len();
-        self.chains.retain(|chain| {
-            spans[chain.consumer].is_some()
-                && chain
-                    .producers
-                    .iter()
-                    .all(|&index| spans[index] == spans[chain.consumer])
-        });
+        self.chains
+            .retain(|chain| chain.selection.in_one_region(spans));
         self.chains.len() != before
     }
     pub(crate) fn requirement(&self, range: std::ops::Range<usize>) -> Option<GpuLazyRegion> {
         self.chains
             .iter()
-            .any(|chain| chain.producers.iter().any(|index| range.contains(index)))
+            .any(|chain| {
+                chain
+                    .selection
+                    .producers()
+                    .iter()
+                    .any(|index| range.contains(index))
+            })
             .then_some(GpuLazyRegion(()))
     }
     pub(crate) fn allows_outputs(&self, range: std::ops::Range<usize>, outputs: &[String]) -> bool {
         !self.chains.iter().any(|chain| {
-            chain.producers.iter().any(|index| range.contains(index))
+            chain
+                .selection
+                .producers()
+                .iter()
+                .any(|index| range.contains(index))
                 && chain.expanded.iter().any(|name| outputs.contains(name))
         })
     }
@@ -154,11 +163,11 @@ fn gpu_lazy_decode(node: &NodeDesc) -> bool {
     let Some(format) = node
         .strings
         .get("format")
-        .and_then(|format| PackedFormat::parse(format).ok())
+        .and_then(|format| PackedFormat::parse(format))
     else {
         return false;
     };
-    if format.gpu_id().is_none() {
+    if !super::float_activation(node) {
         return false;
     }
     let Some(shape) = node.int_arrays.get("shape") else {
@@ -168,7 +177,7 @@ fn gpu_lazy_decode(node: &NodeDesc) -> bool {
         || shape
             .iter()
             .any(|&dim| !(0..=i64::from(i32::MAX)).contains(&dim))
-        || shape.last().unwrap() % format.geometry().0 as i64 != 0
+        || shape.last().unwrap() % format.block().0 as i64 != 0
     {
         return false;
     }
@@ -445,8 +454,10 @@ fn trace_weight(
         && node.inputs.len() == 1
         && matches!(node.outputs[0].otype, FLOAT | FLOAT16 | BFLOAT16)
     {
-        let format = PackedFormat::parse(node.strings.get("format")?).ok()?;
-        format.gpu_id()?;
+        let format = PackedFormat::parse(node.strings.get("format")?)?;
+        if !super::float_activation(node) {
+            return None;
+        }
         let shape = node
             .int_arrays
             .get("shape")?
@@ -454,7 +465,7 @@ fn trace_weight(
             .map(|&dim| i32::try_from(dim).ok().filter(|&dim| dim >= 0))
             .collect::<Option<Vec<_>>>()?;
         if shape.is_empty()
-            || *shape.last()? % format.geometry().0 as i32 != 0
+            || *shape.last()? % format.block().0 as i32 != 0
             || strides(&shape).is_none()
         {
             return None;
@@ -497,6 +508,7 @@ fn trace_weight(
                 .map(|&axis| weight.shape[axis as usize])
                 .collect();
             weight.permutations.push(Permutation {
+                axes: axes.clone(),
                 dimensions: shape,
                 source_strides: axes.iter().map(|&axis| source[axis as usize]).collect(),
             });
@@ -771,35 +783,19 @@ fn nested_view_captures_name(views: &[NodeView], name: &str) -> bool {
     false
 }
 
-fn nested_desc_captures_name(nodes: &[NodeDesc], name: &str) -> bool {
-    let mut pending = nodes
-        .iter()
-        .flat_map(|node| node.subgraphs.iter())
-        .collect::<Vec<_>>();
-    while let Some(body) = pending.pop() {
-        let shadowed = body.input_names.iter().any(|local| local == name)
-            || body.nodes.iter().any(|node| {
-                node.outputs.iter().any(|out| out.name == name)
-                    || node
-                        .inputs
-                        .iter()
-                        .any(|input| input.name == name && input.source == Src::Initializer)
-            });
-        if shadowed {
-            continue;
-        }
-        if body.output_names.iter().any(|value| value == name)
-            || body.nodes.iter().any(|node| {
-                node.inputs
-                    .iter()
-                    .any(|input| input.source != Src::Absent && input.name == name)
-            })
-        {
-            return true;
-        }
-        pending.extend(body.nodes.iter().flat_map(|node| node.subgraphs.iter()));
+// The ordinary slot count alone cannot prove exclusivity after
+// another consumer has moved a read into a private certificate.
+fn protected_values(nodes: &[NodeDesc]) -> std::collections::HashSet<String> {
+    let mut protected = std::collections::HashSet::new();
+    crate::engine::nested_captures(nodes, &mut protected);
+    for n in nodes {
+        n.visit_private_dependencies(&mut |v| {
+            if v.source == Src::Intermediate {
+                protected.insert(v.name.clone());
+            }
+        });
     }
-    false
+    protected
 }
 
 pub(crate) fn body_region_rejection(body: &crate::registry::GraphView) -> Option<String> {
@@ -842,7 +838,7 @@ fn routed_packed_source(
     node: &NodeDesc,
     producers: &HashMap<&str, &NodeDesc>,
     boundaries: &std::collections::HashSet<String>,
-    scope_nodes: &[NodeDesc],
+    protected: &std::collections::HashSet<String>,
 ) -> Option<bool> {
     if node.op_type != "GroupedMatMul" || !node.domain.is_empty() {
         return None;
@@ -855,9 +851,7 @@ fn routed_packed_source(
             return None;
         }
         internal &= source.outputs.iter().all(|out| {
-            !out.external
-                && !boundaries.contains(&out.name)
-                && !nested_desc_captures_name(scope_nodes, &out.name)
+            !out.external && !boundaries.contains(&out.name) && !protected.contains(&out.name)
         });
         match source.op_type.as_str() {
             "DequantizePacked" => {
@@ -869,8 +863,8 @@ fn routed_packed_source(
                     && source
                         .strings
                         .get("format")
-                        .and_then(|format| PackedFormat::parse(format).ok())
-                        .is_some_and(|format| format.gpu_id().is_some()))
+                        .and_then(|format| PackedFormat::parse(format))
+                        .is_some())
                 .then_some(internal);
             }
             "Transpose" | "Reshape" => {
@@ -883,10 +877,17 @@ fn routed_packed_source(
 }
 
 pub(crate) fn recognize(
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
     nodes: &mut [NodeDesc],
     boundaries: &std::collections::HashSet<String>,
 ) -> Result<(), MlxError> {
-    recognize_in_scope(nodes, fusion_enabled(), boundaries)
+    recognize_scoped(
+        #[cfg(feature = "fusion-ablation")]
+        ablation,
+        nodes,
+        fusion_enabled(),
+        boundaries,
+    )
 }
 
 #[cfg(test)]
@@ -894,11 +895,32 @@ fn recognize_with_policy(nodes: &mut [NodeDesc], enabled: bool) -> Result<(), Ml
     recognize_in_scope(nodes, enabled, &std::collections::HashSet::new())
 }
 
+#[cfg(test)]
 fn recognize_in_scope(
     nodes: &mut [NodeDesc],
     enabled: bool,
     boundaries: &std::collections::HashSet<String>,
 ) -> Result<(), MlxError> {
+    recognize_scoped(
+        #[cfg(feature = "fusion-ablation")]
+        &Default::default(),
+        nodes,
+        enabled,
+        boundaries,
+    )
+}
+fn recognize_scoped(
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
+    nodes: &mut [NodeDesc],
+    enabled: bool,
+    boundaries: &std::collections::HashSet<String>,
+) -> Result<(), MlxError> {
+    // Both the optional match and mandatory grouped proof terminate at
+    // DequantizePacked. Avoid building producer and routing indexes for
+    // ordinary dense partitions. A disabled policy still checks packed roots.
+    if !nodes.iter().any(|node| node.op_type == "DequantizePacked") {
+        return Ok(());
+    }
     let (found, required) = {
         let producers = nodes
             .iter()
@@ -909,6 +931,7 @@ fn recognize_in_scope(
             })
             .collect();
         let routing = RoutingGraph::new(&producers);
+        let protected = protected_values(nodes);
         (
             nodes
                 .iter()
@@ -916,10 +939,18 @@ fn recognize_in_scope(
                 .collect::<Vec<_>>(),
             nodes
                 .iter()
-                .map(|node| routed_packed_source(node, &producers, boundaries, nodes))
+                .map(|node| routed_packed_source(node, &producers, boundaries, &protected))
                 .collect::<Vec<_>>(),
         )
     };
+    #[cfg(feature = "fusion-ablation")]
+    let found: Vec<_> = found
+        .into_iter()
+        .zip(nodes.iter())
+        .map(|(weight, node)| {
+            weight.filter(|_| !enabled || ablation.propose(crate::fusion::packed_rule(node)))
+        })
+        .collect();
     // Validate the complete plan before installing any certificates. A changed
     // fusion setting between GetCapability and Compile must not select dense W.
     for ((node, weight), required) in nodes.iter().zip(&found).zip(required) {
@@ -1057,7 +1088,7 @@ impl FusedWeight {
     fn header(&self) -> String {
         let mut header = format!(
             "#include <metal_simdgroup_matrix>\n{}\ninline size_t mlx_packed_source_index(size_t i) {{\n",
-            gpu::DECODE
+            gpu::header(self.format)
         );
         for permutation in self.permutations.iter().rev() {
             let output = strides(&permutation.dimensions).expect("validated dimensions");
@@ -1106,8 +1137,8 @@ impl FusedWeight {
         } else {
             format!("mlx_packed_source_index({logical})")
         };
-        let (block, bytes) = self.format.geometry();
-        let format = self.format.gpu_id().expect("recognized format");
+        let (block, bytes) = self.format.block();
+        let format = gpu::id(self.format);
         write!(
             header,
             include_str!("../../metal/fusion/packed_weight.metal"),
@@ -1216,16 +1247,13 @@ fn gather(
         ctx.zeros(&shape, dtype)?
     } else {
         let indices = ctx.contiguous(indices)?;
-        let (block, bytes) = pattern.format.geometry();
-        gpu::Kernel {
+        let (block, bytes) = pattern.format.block();
+        let output = gpu::Kernel {
             name: c"mlx_packed_gather",
             source: include_str!("../../metal/packed/gather.metal"),
             header: &pattern.header(),
             templates: &[
-                (
-                    "FORMAT",
-                    pattern.format.gpu_id().expect("recognized format"),
-                ),
+                ("FORMAT", gpu::id(pattern.format)),
                 ("BLOCK", block as i32),
                 ("BYTES", bytes as i32),
                 ("ROWS", pattern.shape[0]),
@@ -1237,9 +1265,10 @@ fn gather(
             grid: [size, 1, 1],
             group: [size.min(256), 1, 1],
         }
-        .run(ctx, &[("packed", packed), ("indices", indices)])?
+        .run(ctx, &[("packed", packed), ("indices", indices)])?;
+        ctx.mark_fast("mlx_packed_gather");
+        output
     };
-    ctx.mark_fast("mlx_packed_gather");
     ctx.bind(&node.outputs[0], y);
     Ok(true)
 }
@@ -1250,8 +1279,11 @@ fn product(
     pattern: &FusedWeight,
     packed: mlx::mlx_array,
 ) -> Result<bool, MlxError> {
-    let grouped = node.op_type == "GroupedMatMul";
-    let gemm = node.op_type == "Gemm";
+    let grouped = matches!(
+        node.op_type.as_str(),
+        "GroupedMatMul" | "PackedGroupedMatMul"
+    );
+    let gemm = matches!(node.op_type.as_str(), "Gemm" | "PackedGemm");
     let trans_b = (grouped || gemm) && node.ints.get("transB").copied().unwrap_or(0) != 0;
     let mut x = ctx.resolve(&node.inputs[0])?;
     let dtype = mlx_dtype_from_onnx(node.outputs[0].otype);
@@ -1438,7 +1470,10 @@ pub(crate) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
     let Some(pattern) = &node.packed_weight else {
         return Ok(false);
     };
-    let routed = node.op_type == "GroupedMatMul";
+    let routed = matches!(
+        node.op_type.as_str(),
+        "GroupedMatMul" | "PackedGroupedMatMul"
+    );
     if routed && grouped_empty_output(ctx, node, pattern)? {
         return Ok(true);
     }
@@ -1446,7 +1481,7 @@ pub(crate) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         return Ok(false);
     }
     let packed = pattern.payload(ctx)?;
-    let executed = if node.op_type == "Gather" {
+    let executed = if matches!(node.op_type.as_str(), "Gather" | "PackedGather") {
         gather(ctx, node, pattern, packed)?
     } else {
         product(ctx, node, pattern, packed)?
@@ -1510,6 +1545,65 @@ mod certification_tests {
         let mut grouped = node("GroupedMatMul", &["x", "decoded", "indices"], "y");
         grouped.ints.insert("transB".into(), 1);
         vec![decode, grouped]
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn controls_apply_to_certified_consumers_only() {
+        use crate::fusion::Rules;
+        use nxrt_optimizer::ablation::Ablation;
+        for (op, rule) in [
+            ("MatMul", Rules::MlxPackedMatMul),
+            ("Gemm", Rules::MlxPackedMatMul),
+            ("Gather", Rules::MlxPackedGather),
+            ("Conv", Rules::MlxPackedConv),
+            ("GroupedMatMul", Rules::MlxPackedGrouped),
+        ] {
+            let mut graph = source(256);
+            if op != "GroupedMatMul" {
+                graph.pop();
+                let shape = if op == "Conv" {
+                    vec![1, 4, 256]
+                } else {
+                    vec![4, 256]
+                };
+                graph[0].int_arrays.insert("shape".into(), shape);
+                if op == "Conv" {
+                    let mut view = node("Transpose", &["decoded"], "filter");
+                    view.int_arrays.insert("perm".into(), vec![1, 2, 0]);
+                    graph.push(view);
+                }
+                let ports = match op {
+                    "Gather" => ["decoded", "indices"],
+                    "Conv" => ["x", "filter"],
+                    _ => ["x", "decoded"],
+                };
+                graph.push(node(op, &ports, "y"));
+            }
+            for enabled in [true, false] {
+                let mut nodes = graph.clone();
+                let policy = if enabled {
+                    Ablation::default()
+                } else {
+                    Ablation::default().without_exact([rule.clone()])
+                }
+                .observed();
+                let result = recognize_scoped(&policy, &mut nodes, true, &Default::default());
+                assert_eq!(result.is_err(), !enabled && op == "GroupedMatMul", "{op}");
+                assert_eq!(
+                    nodes.last().unwrap().packed_weight.is_some(),
+                    enabled,
+                    "{op}"
+                );
+                let snapshot = policy.snapshot();
+                assert_eq!(snapshot.len(), 1);
+                let count = &snapshot[&rule];
+                assert_eq!(
+                    (count.proposals, count.skipped, count.changed),
+                    (1, usize::from(!enabled), 0)
+                );
+            }
+        }
     }
 
     #[test]
@@ -2365,11 +2459,11 @@ mod certification_tests {
                 "variant {variant} must retain its old producer barriers"
             );
         }
-        let mut cpu_only = base[0].clone();
-        cpu_only
+        let mut incompatible = base[0].clone();
+        incompatible
             .strings
-            .insert("format".into(), "gguf:iq2_xxs".into());
-        assert!(!gpu_lazy_decode(&cpu_only));
+            .insert("activation_arithmetic".into(), "q8_0".into());
+        assert!(!gpu_lazy_decode(&incompatible));
         let mut wrong_dtype = base[0].clone();
         wrong_dtype.outputs[0].otype = super::super::DOUBLE;
         assert!(!gpu_lazy_decode(&wrong_dtype));
@@ -2537,6 +2631,27 @@ mod certification_tests {
             recognize_with_policy(&mut nodes, true).unwrap();
             assert!(nodes[1].packed_weight.is_some());
         }
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn ablation_preserves_grouped_certification() {
+        use crate::fusion::Rules as Fusion;
+        use nxrt_optimizer::ablation::Ablation;
+        let off = Ablation::default()
+            .without([Fusion::MlxPackedGrouped])
+            .observed();
+        let mut nodes = source(256);
+        let bounds = std::collections::HashSet::new();
+        assert!(
+            recognize_scoped(&off, &mut nodes, true, &bounds)
+                .unwrap_err()
+                .contains("cannot certify")
+        );
+        assert!(nodes.iter().all(|n| n.packed_weight.is_none()));
+        assert_eq!(off.snapshot()[&Fusion::MlxPackedGrouped].skipped, 1);
+        recognize_scoped(&Ablation::default(), &mut nodes, true, &bounds).unwrap();
+        assert!(nodes.last().unwrap().packed_weight.is_some());
     }
 
     #[test]
@@ -2782,7 +2897,7 @@ mod certification_tests {
         });
         let mut nodes = source(256);
         nodes.push(outer_if);
-        assert!(nested_desc_captures_name(&nodes, "decoded"));
+        assert!(protected_values(&nodes).contains("decoded"));
         let outputs = std::collections::HashSet::from(["y".into(), "outer_alias".into()]);
         let error = recognize_in_scope(&mut nodes, true, &outputs).unwrap_err();
         assert!(error.contains("internal decoded values=false"), "{error}");
@@ -2790,7 +2905,7 @@ mod certification_tests {
         // A formal binding in the middle scope shadows the ancestor for all
         // deeper bodies, even when their aliases use the same spelling.
         nodes[2].subgraphs[0].input_names.push("decoded".into());
-        assert!(!nested_desc_captures_name(&nodes, "decoded"));
+        assert!(!protected_values(&nodes).contains("decoded"));
         recognize_in_scope(&mut nodes, true, &outputs).unwrap();
     }
 }

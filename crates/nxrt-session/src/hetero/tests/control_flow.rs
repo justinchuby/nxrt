@@ -1765,7 +1765,10 @@ fn linked_cpu_offers_regions_around_retained_and_unconvertible_nodes() {
     assert_eq!(plan.transfers.len(), 2);
     let x = Tensor::from_f32(&[4], &[-3., 1., -2., 5.]).unwrap();
     let feeds = [("x", &x)];
-    let actual = execute(&plan, &graph, &weights, &slots, &feeds, &limits).unwrap();
+    let actual = plan
+        .into_session(&graph, &weights, &slots, &limits)
+        .and_then(|mut session| session.run(&feeds))
+        .unwrap();
     assert_byte_identical(&actual, &reference(&graph, &feeds));
 
     graph.set_opset_import("", 11);
@@ -1791,11 +1794,11 @@ fn linked_cpu_host_body_uses_the_callers_governed_resource_envelope() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        AllocationRegistry, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
     };
 
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,
@@ -1894,4 +1897,266 @@ fn linked_cpu_host_body_uses_the_callers_governed_resource_envelope() {
     drop(scopes);
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn routed_scan_reuses_ports_and_keeps_the_primary_program() {
+    let mut graph = crate::selected_sibling_tests::recurrent_state_graph();
+    for id in [graph.inputs()[1], graph.outputs()[1]] {
+        graph
+            .value_mut(id)
+            .set_tensor_facts(DataType::Float32, static_shape([1, 3]));
+    }
+    let store = weights();
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, store.clone())
+        .execution_provider(linked_compile_only_cpu(&store, OnnxLoadLimits::default()))
+        .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
+        .build()
+        .unwrap();
+    assert!(session.exec.routing().is_some());
+    assert!(session.enable_decode_inline().unwrap());
+    let sibling = session.decode_inline_exec.as_mut().unwrap();
+    assert!(Arc::ptr_eq(
+        &sibling.routing().unwrap().program,
+        &session.exec.routing().unwrap().program
+    ));
+    assert!(sibling.native_regions().all(|exec| {
+        exec.graph()
+            .nodes()
+            .values()
+            .all(|node| node.op_type != "Scan")
+    }));
+    let mut state = Tensor::from_f32(&[3], &[0.; 3]).unwrap();
+    for n in [2., 1., -4.] {
+        let input = Tensor::from_f32(&[1, 3], &[n, 1., -2.]).unwrap();
+        let feeds = [("past_state", &state), ("x", &input)];
+        let mut expected = session.exec.run(&feeds).unwrap();
+        let actual = sibling.run(&feeds).unwrap();
+        assert_byte_identical(&actual, &expected);
+        state = expected.remove(0);
+    }
+}
+
+fn assert_split_body(plan: &SessionPlan, builds: u64, runs: u64) {
+    let stats = plan.control_flow_stats();
+    assert_eq!(stats.subgraph_builds, builds);
+    assert_eq!(stats.subgraph_runs, runs);
+    plan.require_stateless_regions().unwrap();
+}
+
+fn split_body_plan(graph: Graph, ops: Vec<&'static str>) -> SessionPlan {
+    // Advertise an accelerator but execute these ordinary kernels on Host
+    // memory. The delegated CPU registry certifies their semantic state.
+    let mut ep = AcceleratorEp::new(ops);
+    ep.device = DeviceId::cpu();
+    ep.cpu_inventory = true;
+    ep.reported_device_type = Some(DeviceType::Cuda);
+    crate::session_build::build_with_mode(
+        graph,
+        weights(),
+        Arc::new(ep),
+        false,
+        true,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn routed_if_child_reuses_schedule_and_rebinds_lexical_inputs() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.set_inputs(vec![x, cond]);
+    graph.add_output(y);
+    let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![y]));
+    for (name, op) in [("then_branch", "Neg"), ("else_branch", "Abs")] {
+        let mut body = build_chain(&["Relu", op]);
+        body.set_inputs(vec![]);
+        graph.set_subgraph(owner, name, body);
+    }
+    let mut plan = split_body_plan(graph, vec!["Relu", "If"]);
+    for (flag, n) in [(1, 2.), (0, 3.), (1, 4.)] {
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[flag]).unwrap();
+        let x = Tensor::from_f32(&[4], &[-1., n, 0., 1.]).unwrap();
+        let y = if n == 2. {
+            plan.run(&[("x", &x), ("cond", &condition)])
+        } else {
+            plan.run_inputs(
+                crate::RegionInputs::ScopedHost(&[
+                    ("x", x.borrow_host().unwrap()),
+                    ("cond", condition.borrow_host().unwrap()),
+                ]),
+                None,
+            )
+        }
+        .unwrap();
+        let sign = if flag == 1 { -1. } else { 1. };
+        assert_eq!(y[0].to_vec_f32(), [0., sign * n, 0., sign]);
+    }
+    assert_split_body(&plan, 2, 3);
+}
+
+#[test]
+fn routed_scan_child_keeps_one_plan_for_all_iterations() {
+    let mut graph = crate::selected_sibling_tests::recurrent_state_graph();
+    // The mock dispatches CPU kernels directly without a version converter.
+    graph.set_opset_import("", 29);
+    for body in graph.subgraph_values_mut() {
+        body.set_opset_import("", 29);
+    }
+    let mut plan = split_body_plan(graph, vec!["Scan", "Add"]);
+    let past = Tensor::from_f32(&[3], &[0., 1., -1.]).unwrap();
+    let x = Tensor::from_f32(&[3, 3], &[1., 1., 2., 2., 3., 4., -1., 1., 1.]).unwrap();
+    for _ in 0..2 {
+        let result = plan.run(&[("past_state", &past), ("x", &x)]).unwrap();
+        assert_eq!(result[0].to_vec_f32(), [2., 6., 6.]);
+        assert_eq!(
+            result[1].to_vec_f32(),
+            [1., 2., 2., 6., 15., 20., -2., 6., 6.]
+        );
+    }
+    assert_split_body(&plan, 1, 6);
+}
+
+#[test]
+fn routed_loop_child_forwards_condition_and_rebinds_carried_input() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let trip = graph.create_named_value("trip", DataType::Int64, static_shape([]));
+    let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.set_inputs(vec![trip, cond, x]);
+    graph.add_output(y);
+    let owner = graph.insert_node(Node::new(
+        NodeId(0),
+        "Loop",
+        vec![Some(trip), Some(cond), Some(x)],
+        vec![y],
+    ));
+    let mut body = build_chain(&["Neg", "Relu"]);
+    let iteration = body.create_named_value("iteration", DataType::Int64, static_shape([]));
+    let condition = body.create_named_value("condition", DataType::Bool, static_shape([]));
+    body.set_inputs(vec![iteration, condition, body.inputs()[0]]);
+    body.set_outputs(vec![condition, body.outputs()[0]]);
+    graph.set_subgraph(owner, "body", body);
+    let mut plan = split_body_plan(graph, vec!["Loop", "Relu"]);
+    let cond = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    for (count, expected) in [(0, [-1., 2., -3., 4.]), (1, [1., 0., 3., 0.]), (2, [0.; 4])] {
+        let n = Tensor::from_i64(&[], &[count]).unwrap();
+        assert_eq!(
+            plan.run(&[("trip", &n), ("cond", &cond), ("x", &x)])
+                .unwrap()[0]
+                .to_vec_f32(),
+            expected
+        );
+    }
+    assert_split_body(&plan, 1, 3);
+}
+
+#[test]
+fn routed_child_random_state_survives_eviction_and_restore() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let rows = graph.intern_symbol("rows");
+    let [x, y] =
+        ["x", "y"].map(|name| graph.create_named_value(name, DataType::Float32, vec![rows.into()]));
+    let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
+    graph.set_inputs(vec![x, cond]);
+    graph.add_output(y);
+    let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![y]));
+    for (name, op) in [
+        ("then_branch", "RandomUniformLike"),
+        ("else_branch", "Identity"),
+    ] {
+        let mut body = Graph::new();
+        body.set_opset_import("", 29);
+        let rows = body.intern_symbol("rows");
+        let [x, mid, out] = ["x", "mid", "out"]
+            .map(|name| body.create_named_value(name, DataType::Float32, vec![rows.into()]));
+        body.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![mid]));
+        let mut node = Node::new(NodeId(0), op, vec![Some(mid)], vec![out]);
+        if op == "RandomUniformLike" {
+            node.attributes.insert("seed".into(), Attribute::Float(42.));
+        }
+        body.insert_node(node);
+        body.add_output(out);
+        graph.set_subgraph(owner, name, body);
+    }
+    let mut plan = split_body_plan(graph.clone(), vec!["If", "RandomUniformLike"]);
+    let mut reference = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let run = |plan: &mut SessionPlan, n| {
+        let x = Tensor::from_f32(&[n], &vec![1.; n]).unwrap();
+        plan.run(&[("x", &x), ("cond", &condition)])
+            .unwrap()
+            .remove(0)
+    };
+    let save = |plan: &mut SessionPlan| {
+        let mut payload = Vec::new();
+        plan.visit_node_execution_states(&mut |path, state| {
+            assert_eq!(path.node, NodeId(1));
+            assert!(path.to_string().contains("then_branch"));
+            assert!(payload.is_empty());
+            payload.resize(state.portable_len(), 0);
+            state.write_portable(&mut payload)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!payload.is_empty());
+        payload
+    };
+    let initial = save(&mut plan);
+    let first = run(&mut plan, 2);
+    assert_eq!(first.as_bytes(), run(&mut reference.exec, 2).as_bytes());
+    let checkpoint = save(&mut plan);
+    assert_ne!(initial, checkpoint);
+    plan.visit_initial_node_execution_states(&mut |_, state| {
+        let mut payload = vec![0; state.portable_len()];
+        state.write_portable(&mut payload)?;
+        assert_eq!(payload, initial);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(save(&mut plan), checkpoint);
+    let mut expected = Vec::new();
+    for n in [3, 4, 5, 6, 2] {
+        let value = run(&mut plan, n);
+        assert_eq!(value.as_bytes(), run(&mut reference.exec, n).as_bytes());
+        expected.push(value);
+    }
+    assert_eq!(plan.control_flow_stats().subgraph_builds, 6);
+    plan.visit_node_execution_states(&mut |_, state| {
+        state.restore_portable(&checkpoint)?;
+        Ok(())
+    })
+    .unwrap();
+    for value in expected {
+        assert_eq!(run(&mut plan, value.shape[0]).as_bytes(), value.as_bytes());
+    }
+
+    // Moving the stream itself to the fallback provider needs a transfer contract.
+    let mut invalid = split_body_plan(graph, vec!["If", "Relu"]);
+    let before = save(&mut invalid);
+    for _ in 0..2 {
+        let x = Tensor::from_f32(&[2], &[1.; 2]).unwrap();
+        let error = invalid
+            .run(&[("x", &x), ("cond", &condition)])
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("changed provider or state codec"),
+            "{error}"
+        );
+        assert_eq!(save(&mut invalid), before);
+    }
 }

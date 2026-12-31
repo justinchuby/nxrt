@@ -61,13 +61,17 @@ fn dispatch_relu_f32() {
 
 #[test]
 fn dispatch_custom_domain_gelu() {
-    // `Gelu` is registered under `com.microsoft` in ep-cpu — exercises the
-    // custom-domain routing path (opset resolution + shape inference + kernel
-    // lookup keyed on a non-default domain).
+    // Exercise custom-domain routing with an exact GELU and zero channel bias.
     let ctx = EagerContext::new().unwrap();
     let x = Tensor::from_f32(&[4], &[0.0, 1.0, -1.0, 2.0]).unwrap();
     let out = ctx
-        .dispatch("Gelu", "com.microsoft", &[&x], &HashMap::new(), None)
+        .dispatch(
+            "ChannelGelu",
+            nxrt_ir::RUNTIME_DOMAIN,
+            &[&x, &Tensor::from_f32(&[4], &[0.; 4]).unwrap()],
+            &HashMap::new(),
+            Some(1),
+        )
         .unwrap();
     assert_eq!(out[0].shape(), &[4]);
     // Exact GELU: 0.5·x·(1 + erf(x/√2)).
@@ -138,12 +142,15 @@ fn kernel_cache_reuses_same_op_and_shape() {
 
 #[test]
 fn explicit_opset_is_accepted() {
-    // A per-call opset override must still dispatch (priority: explicit > default).
     let ctx = EagerContext::new().unwrap();
     let a = Tensor::from_f32(&[2], &[1.0, 2.0]).unwrap();
     let b = Tensor::from_f32(&[2], &[3.0, 4.0]).unwrap();
+    assert!(
+        ctx.dispatch("Add", "", &[&a, &b], &HashMap::new(), Some(17))
+            .is_err()
+    );
     let out = ctx
-        .dispatch("Add", "", &[&a, &b], &HashMap::new(), Some(17))
+        .dispatch("Add", "", &[&a, &b], &HashMap::new(), Some(29))
         .unwrap();
     assert_close(&out[0].to_vec_f32(), &[4.0, 6.0], 1e-6);
 }

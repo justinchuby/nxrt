@@ -2915,7 +2915,7 @@ mod tests {
     }
 
     #[test]
-    fn topk_24_bfloat16_values_and_indices() {
+    fn topk_current_bfloat16_values_and_indices() {
         let ep = CpuExecutionProvider::new().unwrap();
         let mut node = Node::new(
             NodeId(0),
@@ -2934,8 +2934,8 @@ mod tests {
         {
             node.attributes
                 .insert("largest".into(), Attribute::Int(largest));
-            assert!(claim(&node, 24, DataType::BFloat16).is_supported());
-            let kernel = ep.get_kernel(&node, &[vec![6], vec![1]], 24).unwrap();
+            assert!(claim(&node, 29, DataType::BFloat16).is_supported());
+            let kernel = ep.get_kernel(&node, &[vec![6], vec![1]], 29).unwrap();
             let mut values = Owned::zeros(DataType::BFloat16, &[2]);
             let mut indices = Owned::zeros(DataType::Int64, &[2]);
             kernel

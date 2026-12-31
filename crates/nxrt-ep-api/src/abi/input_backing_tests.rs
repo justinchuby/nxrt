@@ -5,8 +5,8 @@ use nxrt_memory_api::{
     AllocationIdentity, DeviceKey, HostAllocator, MemoryError, MemoryRole, Tier,
 };
 use nxrt_memory_governor::{
-    AllocationPublication, AllocationRequest, HolderId, LeaseLedger, LedgerGovernor,
-    ManagedAllocation, MemoryAuthorityId, MemoryGovernor, MemoryLease, ProcessMemoryManager,
+    AllocationPublication, AllocationRegistry, AllocationRequest, HolderId, LeaseLedger,
+    ManagedAllocation, MemoryAuthority, MemoryAuthorityId, MemoryLease, MemoryLedger,
 };
 use std::sync::{
     Arc,
@@ -14,10 +14,10 @@ use std::sync::{
 };
 
 struct Books {
-    inner: LedgerGovernor,
+    inner: MemoryLedger,
     reserves: AtomicUsize,
 }
-impl MemoryGovernor for Books {
+impl MemoryAuthority for Books {
     fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
         self.inner.authority_id(tier)
     }
@@ -96,13 +96,13 @@ unsafe impl RetainedInputBacking for Backing {
         Box::new(self.clone())
     }
 }
-fn fixture() -> (Backing, Arc<Books>, ProcessMemoryManager) {
-    let manager = ProcessMemoryManager::new().unwrap();
+fn fixture() -> (Backing, Arc<Books>, AllocationRegistry) {
+    let manager = AllocationRegistry::new().unwrap();
     let context = manager
         .register_provider_context(DeviceKey::HOST, "input ABI allocator", Arc::new(()))
         .unwrap();
     let books = Arc::new(Books {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024, 0)),
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024, 0)),
         reserves: AtomicUsize::new(0),
     });
     let authority = manager

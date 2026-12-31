@@ -23,7 +23,7 @@ use nxrt_ir::{
     WeightRef, static_shape,
 };
 use nxrt_loader::{OnnxLoadLimits, WeightStore};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 use nxrt_session::{
     EpCandidate, EpContextDiskCache, EpContextProfileEntry, ExecutionProviderOrder,
     KvPlacementPreference, PhasePlacementOverride, PlacementControl, PlacementPlanner,
@@ -240,7 +240,7 @@ impl ExecutionProvider for WeightSharingCpuEp {
 
 fn make_linear_graph(seq_len: usize, w_vals: &[f32], extra_bias: Option<&[f32]>) -> Graph {
     let mut g = Graph::new();
-    g.set_opset_import("", 21);
+    g.set_opset_import("", 29);
     let x = g.create_named_value("x", DataType::Float32, static_shape([1, seq_len, 4]));
     g.add_input(x);
 
@@ -547,7 +547,7 @@ fn placement_planner_handles_sparse_gather_kv_policy_phase_overrides_and_governo
     // Phase override for Prefill: HostDynamic KV + 1 MiB device budget ->
     // 4 MiB sparse embedding table MUST stay/spill on host CPU, 64 KiB dense
     // projection stays on accelerator, and Attention follows HostDynamic policy!
-    let gov = LedgerGovernor::new(LeaseLedger::new(1024 * 1024, 64 * 1024 * 1024, 0));
+    let gov = MemoryLedger::new(LeaseLedger::new(1024 * 1024, 64 * 1024 * 1024, 0));
     let prefill_ov = PhasePlacementOverride {
         kv_placement: Some(KvPlacementPreference::HostDynamic),
         pinned_regions: vec![(
@@ -612,7 +612,7 @@ fn placement_planner_handles_sparse_gather_kv_policy_phase_overrides_and_governo
 
 fn weighted_if_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import("", 21);
+    graph.set_opset_import("", 29);
     let cond = graph.create_named_value("cond", DataType::Bool, vec![]);
     graph.add_input(cond);
     let shape = vec![nxrt_ir::Dim::Symbolic(graph.intern_symbol("n"))];
@@ -622,7 +622,7 @@ fn weighted_if_graph() -> Graph {
     let node = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![y]));
     for (key, op) in [("then_branch", "Add"), ("else_branch", "Sub")] {
         let mut body = Graph::new();
-        body.set_opset_import("", 21);
+        body.set_opset_import("", 29);
         let x = body.create_named_value("x", DataType::Float32, static_shape([1]));
         let w = body.create_named_value("bias", DataType::Float32, static_shape([1]));
         body.set_initializer(
@@ -700,7 +700,8 @@ fn host_root_moves_the_admitted_lowering_into_optimization_once() {
     let ep = WeightSharingCpuEp::new(Arc::default(), Arc::default(), Arc::default());
     let leaf: Arc<dyn ExecutionProvider> = ep.clone();
     ep.root_leaf.set(Arc::downgrade(&leaf)).unwrap();
-    let source = make_linear_graph(1, &[1.; 16], None);
+    let mut source = make_linear_graph(1, &[1.; 16], None);
+    source.set_opset_import("", 21);
     let mut session = SessionBuilder::new()
         .model_graph(source.clone(), Arc::new(WeightStore::new()))
         .execution_provider(ep.clone())

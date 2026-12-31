@@ -1,0 +1,264 @@
+package ai.nxrt
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.single
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class SpeechCapability(
+    val sampleRate: Int,
+    val windowSamples: Int,
+    val overlapSamples: Int,
+    val languages: List<String>,
+    val modes: List<String>,
+    val defaultMode: String
+)
+
+data class SpeechOptions(
+    val sampleRate: Int,
+    val maxWindowSamples: Int,
+    val origin: Long = 0,
+    val language: String? = null,
+    val mode: String? = null,
+    val timing: Boolean = false,
+    val resample: Boolean = false,
+    val queueItems: Int = 2,
+    val inputBytes: Int = 1024 * 1024,
+    val outputBytes: Int = 1024 * 1024
+)
+
+data class CaptionWindow(
+    val transcript: String,
+    val contextStart: Long,
+    val coverageStart: Long,
+    val endExclusive: Long,
+    val sampleRate: Int,
+    val stop: Stop,
+    val units: List<Unit>?
+) {
+    enum class Stop { END, NO_SPEECH, LENGTH }
+    data class Unit(val text: String, val start: Long, val endExclusive: Long)
+}
+
+data class StreamMetrics(
+    val input: Queue,
+    val output: Queue,
+    val firstPublicationNs: Long?,
+    val cancellationToOutcomeNs: Long?
+) {
+    data class Queue(val peakItems: Long, val peakBytes: Long, val accepted: Long, val blockedAttempts: Long)
+}
+
+/** Collect on the model's owning worker. Each collection opens a fresh run.
+ * Source samples must be contiguous normalized mono PCM. Transcripts include
+ * the whole context, which can overlap the preceding window.
+ */
+class SpeechModel internal constructor(private val live: () -> Long) {
+    fun captions(
+        source: Flow<FloatArray>, options: SpeechOptions,
+        onMetrics: ((StreamMetrics) -> Unit)? = null
+    ): Flow<CaptionWindow> = flow {
+        val run = with(options) {
+            require(origin >= 0 && sampleRate > 0 && maxWindowSamples > 0 &&
+                queueItems > 0 && inputBytes > 0 && outputBytes > 0) {
+                "Choose a nonnegative origin and positive sample rate and speech limits."
+            }
+            StreamNative.start(live(), origin, sampleRate, language?.utf8("Language"), mode?.utf8("Mode"),
+                timing, resample, maxWindowSamples, queueItems, inputBytes, outputBytes)
+        }
+        stream(run, onMetrics, { source.sendPCM(it, options.origin) }, ::readCaption)
+    }
+
+    private fun readCaption(run: Long): CaptionWindow? {
+        val lease = StreamNative.next(run)
+        if (lease == 0L) return null
+        if (lease == -1L) throw CancellationException("Speech recognition cancelled")
+        try {
+            val info = StreamNative.info(lease)
+            val units = if (info[5] < 0) null else List(info[5].toInt()) { index ->
+                val range = LongArray(2)
+                val bytes = StreamNative.text(lease, index, range)
+                CaptionWindow.Unit(bytes.decodeToString(), range[0], range[1])
+            }
+            return CaptionWindow(StreamNative.text(lease, -1, null).decodeToString(),
+                info[0], info[1], info[2], info[3].toInt(), CaptionWindow.Stop.entries[info[4].toInt() - 1], units)
+        } finally {
+            StreamNative.release(lease)
+        }
+    }
+}
+
+/** Each input is an independent complete invocation. Collect on the model owner. */
+class TensorStreamModel internal constructor(private val live: () -> Long) {
+    fun map(source: Flow<Tensor>, input: String, output: String, inputBytes: Int, outputBytes: Int,
+            queueItems: Int = 2, onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<Tensor> = flow {
+        val run = StreamNative.startMap(live(), input.utf8("Input"), output.utf8("Output"),
+            queueItems, inputBytes, outputBytes)
+        stream(run, onMetrics, { handle ->
+            source.collect { packet ->
+                if (!StreamNative.sendTensor(handle, arrayOf(packet))) throw InputClosed()
+            }
+        }, StreamNative::nextTensor)
+    }
+}
+
+private suspend fun <T : Any> kotlinx.coroutines.flow.FlowCollector<T>.stream(
+    run: Long, onMetrics: ((StreamMetrics) -> Unit)?, produce: suspend (Long) -> Unit, read: (Long) -> T?
+) {
+    try {
+        coroutineScope {
+            // Wake both native waits even if either coroutine is blocked in JNI.
+            val cancellation = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                try { awaitCancellation() } finally { StreamNative.cancel(run) }
+            }
+            val producer = launch(Dispatchers.IO) {
+                try {
+                    produce(run)
+                    StreamNative.finish(run)
+                } catch (_: InputClosed) {
+                    // The reader owns the terminal result.
+                } catch (error: Throwable) {
+                    StreamNative.cancel(run)
+                    throw error
+                }
+            }
+            try {
+                while (true) {
+                    val event = withContext(Dispatchers.IO) { read(run) } ?: break
+                    emit(event)
+                }
+            } finally {
+                StreamNative.cancel(run)
+                producer.cancel()
+                cancellation.cancel()
+            }
+        }
+    } finally {
+        // Keep the return to the collector non-cancellable too. A dispatcher
+        // change back to a cancelled Job would discard the settled snapshot.
+        withContext(NonCancellable) {
+            val m = withContext(Dispatchers.IO) { StreamNative.close(run, onMetrics != null) }
+            if (m != null) onMetrics?.invoke(StreamMetrics(
+                StreamMetrics.Queue(m[0], m[1], m[2], m[3]),
+                StreamMetrics.Queue(m[4], m[5], m[6], m[7]),
+                m[8].takeIf { it >= 0 }, m[9].takeIf { it >= 0 }
+            ))
+        }
+    }
+}
+
+private class InputClosed : Exception()
+
+internal object StreamNative {
+    external fun preparePreview(model: Long, entry: ByteArray?)
+    external fun startPreview(model: Long, names: Array<ByteArray>, values: Array<Tensor>, items: Int, limit: Int,
+                              queueItems: Int, queueBytes: Int): Long
+    external fun previewNext(run: Long, header: LongArray): Array<Any?>?
+    external fun decision(run: Long, header: LongArray): ByteArray?
+    external fun cursor(run: Long, index: Int, header: LongArray): Array<ByteArray>
+    external fun prepareTensor(model: Long, entry: ByteArray?, mode: Int)
+    external fun startUpload(model: Long, input: ByteArray, names: Array<ByteArray>, values: Array<Tensor>,
+                             outputs: Array<ByteArray>, staging: Int, items: Int, inputBytes: Int, outputBytes: Int): Long
+    external fun sendChunk(run: Long, offset: Long, values: Array<Tensor>): Boolean
+    external fun uploadNext(run: Long, count: Int): Array<Tensor>?
+    external fun startMap(model: Long, input: ByteArray, output: ByteArray, items: Int, inputBytes: Int, outputBytes: Int): Long
+    external fun sendTensor(run: Long, values: Array<Tensor>): Boolean
+    external fun nextTensor(run: Long): Tensor?
+    external fun prepareCompletion(model: Long)
+    external fun startCompletion(model: Long, prompt: ByteArray, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
+    external fun prepareTransducer(model: Long)
+    external fun startTransducer(model: Long, rate: Int, window: Int, gap: Int, items: Int, input: Int, output: Int): Long
+    external fun nextStep(run: Long, header: LongArray): ByteArray?
+    external fun prepare(model: Long)
+    external fun start(model: Long, origin: Long, rate: Int, language: ByteArray?, mode: ByteArray?,
+        timing: Boolean, resample: Boolean, samples: Int, items: Int, inputBytes: Int, outputBytes: Int): Long
+    external fun send(run: Long, position: Long, samples: FloatArray): Boolean
+    external fun finish(run: Long)
+    external fun cancel(run: Long)
+    external fun next(run: Long): Long
+    external fun info(caption: Long): LongArray
+    external fun text(caption: Long, index: Int, range: LongArray?): ByteArray
+    external fun release(caption: Long)
+    external fun close(run: Long, collect: Boolean): LongArray?
+}
+
+/** Offset counts elements of the flattened input, starting at zero. */
+data class TensorChunk(val offset: Long, val values: Tensor)
+
+class UploadModel internal constructor(private val live: () -> Long) {
+    suspend fun upload(source: Flow<TensorChunk>, input: String, outputs: List<String>,
+                       stagingBytes: Int, inputBytes: Int, outputBytes: Int, queueItems: Int = 2,
+                       fixed: Map<String, Tensor> = emptyMap(),
+                       onMetrics: ((StreamMetrics) -> Unit)? = null): Map<String, Tensor> {
+        val keys = outputs.toList()
+        val pairs = fixed.toList()
+        val result = flow<Array<Tensor>> {
+            val run = StreamNative.startUpload(live(), input.utf8("Input"),
+                Array(pairs.size) { pairs[it].first.utf8("Fixed input") }, Array(pairs.size) { pairs[it].second },
+                Array(keys.size) { keys[it].utf8("Output") }, stagingBytes, queueItems, inputBytes, outputBytes)
+            stream(run, onMetrics, { handle ->
+                source.collect { chunk ->
+                    if (!StreamNative.sendChunk(handle, chunk.offset, arrayOf(chunk.values))) throw InputClosed()
+                }
+            }, { handle -> StreamNative.uploadNext(handle, keys.size) })
+        }.single()
+        return keys.zip(result.asList()).toMap()
+    }
+}
+
+private suspend fun Flow<FloatArray>.sendPCM(run: Long, origin: Long) {
+    var position = origin
+    collect { pcm ->
+        val end = Math.addExact(position, pcm.size.toLong())
+        if (!StreamNative.send(run, position, pcm)) throw InputClosed()
+        position = end
+    }
+}
+
+data class TranscriptStep(val delta: String, val elapsedNs: Long, val flushing: Boolean)
+
+class TransducerModel internal constructor(private val live: () -> Long) {
+    /** Collect once per independent recording on the model owner. Append every delta in order. */
+    fun steps(source: Flow<FloatArray>, sampleRate: Int, maxWindowSamples: Int, lineBreakAfter: Int = 0,
+              queueItems: Int = 2, inputBytes: Int = 1024 * 1024, outputBytes: Int = 1024 * 1024,
+              onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<TranscriptStep> = flow {
+        val run = StreamNative.startTransducer(live(), sampleRate, maxWindowSamples, lineBreakAfter,
+            queueItems, inputBytes, outputBytes)
+        stream(run, onMetrics, { source.sendPCM(it, 0) }) { handle ->
+            readStep(handle, 1) { text, info -> TranscriptStep(text, info[1], info[2] != 0L) }
+        }
+    }
+}
+
+private inline fun <T> readStep(handle: Long, operation: Long, read: (String, LongArray) -> T): T? {
+    val info = LongArray(9)
+    val bytes = StreamNative.nextStep(handle, info)
+    if (info[0] == 3L) throw CancellationException("Text stream cancelled")
+    if (bytes == null) return null
+    check(info[3] == operation) { "Unexpected text operation. Check the native SDK version." }
+    return read(bytes.decodeToString(throwOnInvalidSequence = true), info)
+}
+
+data class TextSnapshot(val text: String, val elapsedNs: Long, val token: Long, val stopped: Boolean,
+                        val changed: Boolean, val rows: Long, val feedbackBytes: Long)
+
+class CompletionModel internal constructor(private val live: () -> Long) {
+    /** Each snapshot replaces all prior text, including the prompt. */
+    fun snapshots(prompt: String, maxPromptTokens: Int, maxNewTokens: Int, queueItems: Int = 2,
+                  outputBytes: Int = 1024 * 1024, onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<TextSnapshot> = flow {
+        val run = StreamNative.startCompletion(live(), prompt.encodeToByteArray(throwOnInvalidSequence = true),
+            maxPromptTokens, maxNewTokens, queueItems, outputBytes)
+        stream(run, onMetrics, {}) { handle ->
+            readStep(handle, 2) { text, info ->
+                TextSnapshot(text, info[1], info[4], info[5] != 0L, info[6] != 0L, info[7], info[8])
+            }
+        }
+    }
+}

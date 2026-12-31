@@ -17,14 +17,14 @@ pub struct FixedAppendLane<'a> {
     bindings: HostBindings<'static>,
     routes: Vec<Route>,
     replays: Vec<PreparedDeviceReplay>,
+    // Always empty between calls. No writer or position proof survives.
+    scratch: Vec<PreparedDeviceReplayTurn<'static>>,
 }
 
 struct Route {
     region: usize,
     positions_from: Option<usize>,
     past: [ValueId; 2],
-    output: ValueId,
-    slot: usize,
 }
 
 fn rejected(reason: impl std::fmt::Display) -> SessionError {
@@ -124,7 +124,7 @@ impl<'a> SessionExecutionLane<'a> {
                     "region {region} requires static state shapes"
                 )));
             }
-            let inputs: Vec<_> = part.input_feeds.iter().map(|f| f.value).collect();
+            let inputs = &part.input_feeds;
             let outputs = execution.program.plan.partitions[region].outputs.as_slice();
             let writer = call.invocation.kernel();
 
@@ -135,13 +135,18 @@ impl<'a> SessionExecutionLane<'a> {
                     outputs.len()
                 )));
             }
-            let slot = |values: &[ValueId], id| {
-                values.iter().position(|&v| v == id).ok_or_else(|| {
-                    rejected(format!("region {region} lacks compiled state port {id:?}"))
-                })
-            };
             let [key, value] = [0, 1].map(|i| -> Result<_> {
-                Ok((slot(&inputs, past[i])?, slot(outputs, present[i])?))
+                let missing =
+                    |id| rejected(format!("region {region} lacks compiled state port {id:?}"));
+                let input = inputs
+                    .iter()
+                    .position(|feed| feed.value == past[i])
+                    .ok_or_else(|| missing(past[i]))?;
+                let output = outputs
+                    .iter()
+                    .position(|&id| id == present[i])
+                    .ok_or_else(|| missing(present[i]))?;
+                Ok((input, output))
             });
             let pairs = [key?, value?];
             let slot = outputs
@@ -152,10 +157,8 @@ impl<'a> SessionExecutionLane<'a> {
                 region,
                 positions_from: shared.as_ref().map(|(index, _)| *index),
                 past,
-                output: outputs[slot],
-                slot,
             };
-            let capacity = match graph.value(route.output).shape() {
+            let capacity = match graph.value(outputs[slot]).shape() {
                 [_, _, Dim::Symbolic(rows), _] => HashMap::from([(*rows, maximum_rows)]),
                 [_, _, Dim::Static(rows), _] if *rows == maximum_rows => HashMap::new(),
                 shape => {
@@ -194,6 +197,11 @@ impl<'a> SessionExecutionLane<'a> {
             execution,
             bindings,
             routes,
+            scratch: if replays.len() > 1 {
+                Vec::with_capacity(replays.len())
+            } else {
+                Vec::new()
+            },
             replays,
         })
     }
@@ -233,16 +241,7 @@ impl Submission<'_, '_> {
                 *payload = Some(read(feed)?);
             }
         }
-        let mut outputs = remaining[0].run_in(&payloads, extents, owner, source)?;
-        Ok((
-            route.slot,
-            outputs[route.slot].take().ok_or_else(|| {
-                SessionError::Internal(format!(
-                    "fixed writer {region} omitted public output {}. Check the compiled writer",
-                    route.slot
-                ))
-            })?,
-        ))
+        Ok(remaining[0].run_single_in(&payloads, extents, owner, source)?)
     }
 }
 
@@ -260,29 +259,40 @@ impl FixedAppendLane<'_> {
     /// order. The new prefix becomes visible only after every region and
     /// output conversion succeeds. Retry errors at the last committed position.
     pub fn run(&mut self, inputs: RegionInputs<'_>) -> Result<crate::DeviceBindingOutputs> {
-        // Preserve the inline single-writer path. Larger groups pass their
-        // existing allocation to the batch commit after output conversion.
-        let mut turns: smallvec::SmallVec<_, 1> = self
-            .replays
-            .iter_mut()
-            .map(PreparedDeviceReplay::begin_turn)
-            .collect::<std::result::Result<_, _>>()?;
-        let binding = Submission {
-            routes: &self.routes,
-            turns: &mut turns,
-            next: 0,
+        let mut dispatch = |turns: &mut [PreparedDeviceReplayTurn<'_>]| {
+            let binding = Submission {
+                routes: &self.routes,
+                turns,
+                next: 0,
+            };
+            self.execution.dispatch_bindings(
+                self.native,
+                inputs,
+                &mut self.bindings,
+                DeviceSubmission::Append(binding),
+            )
         };
-        let outputs = self.execution.dispatch_bindings(
-            self.native,
-            inputs,
-            &mut self.bindings,
-            DeviceSubmission::Append(binding),
-        )?;
-        match turns.into_inner() {
-            Ok([turn]) => turn.commit()?,
-            Err(group) => PreparedDeviceReplayTurn::commit_fixed_appends(group.into_vec())?,
+        if let [writer] = self.replays.as_mut_slice() {
+            let mut turn = writer.begin_turn()?;
+            let outputs = dispatch(std::slice::from_mut(&mut turn))?;
+            turn.commit()?;
+            return Ok(outputs);
         }
-        Ok(outputs)
+
+        let mut turns = std::mem::take(&mut self.scratch);
+        let writers = self.replays.iter_mut();
+        let result = (|| {
+            for writer in writers {
+                turns.push(writer.begin_turn()?);
+            }
+            let outputs = dispatch(&mut turns)?;
+            PreparedDeviceReplayTurn::commit_fixed_appends(&mut turns)?;
+            Ok(outputs)
+        })();
+        // Also drop a partial group if preparation or dispatch failed.
+        turns.clear();
+        self.scratch = turns.into_iter().map(|_| unreachable!()).collect();
+        result
     }
 }
 
@@ -297,7 +307,7 @@ mod tests {
     use nxrt_ir::static_shape;
 
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     const SECOND: [(&str, &str); 2] = [("pk2", "k2"), ("pv2", "v2")];
     const PAIRS: [(&str, &str); 2] = [("pk", "k"), ("pv", "v")];
 
@@ -324,7 +334,7 @@ mod tests {
                 PluginDeviceFactory::Governed(
                     nxrt_ep_api::abi::GovernedDeviceMemory::new(
                         7,
-                        Arc::new(LedgerGovernor::new(ledger)),
+                        Arc::new(MemoryLedger::new(ledger)),
                     )
                     .unwrap(),
                 ),
@@ -569,9 +579,12 @@ mod tests {
                 assert_eq!(lane.execution.last_transfer_count(), 3);
                 Ok::<_, SessionError>(y[0])
             };
+            let storage = lane.scratch.as_ptr();
+            assert!(lane.scratch.capacity() >= 2);
             // Flush adds one to each Y. Neg between the two writers cancels
             // those increments, leaving twice the difference of the prefix sums.
             assert_eq!(step(&mut lane, 0, 0, 1, 4, 0).unwrap(), 6.);
+            assert_eq!(lane.scratch.as_ptr(), storage);
             let addresses = positions();
             assert!(!addresses.contains(&0));
             assert_eq!(addresses[0] == addresses[1], shared);
@@ -582,7 +595,11 @@ mod tests {
             } else {
                 assert!(step(&mut lane, 1, 2, 21, 25, 0).is_err());
             }
+            assert!(lane.scratch.is_empty());
+            assert_eq!(lane.scratch.as_ptr(), storage);
             let error = step(&mut lane, 1, 1, 22, 99, 0).unwrap_err();
+            assert!(lane.scratch.is_empty());
+            assert_eq!(lane.scratch.as_ptr(), storage);
             assert!(
                 error.to_string().contains("failed after private append"),
                 "{error}"

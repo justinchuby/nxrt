@@ -1,4 +1,4 @@
-//! Portable standalone DequantizePacked-29. GGML-derived decoding is covered
+//! Standalone DequantizePacked-29. GGML-derived decoding is covered
 //! by the MIT notice in nxrt-quantization.
 
 #[cfg(test)]
@@ -158,18 +158,7 @@ impl Kernel for PackedKernel {
                     metadata.output_bytes(),
                 )
             };
-            let (width, bytes) = metadata.format().block();
-            let element_bytes = metadata.dtype().byte_size();
-            let mut block = [0.0; 256];
-            let decode = decoder(metadata.format());
-            for (src, dst) in src
-                .chunks_exact(bytes)
-                .zip(dst.chunks_exact_mut(width * element_bytes))
-            {
-                let values = &mut block[..width];
-                decode(src, values);
-                write_values(metadata.dtype(), values, dst);
-            }
+            RowDecoder::new(metadata).decode(src, dst);
         }
         if staged {
             // SAFETY: decoding initialized every staging byte. Source slices
@@ -222,7 +211,7 @@ pub(super) fn packed_output_overlaps(
         && target.start < source.end)
 }
 
-pub(super) fn legacy_block_format(format: Format) -> Option<BlockFormat> {
+pub(super) fn projection_format(format: Format) -> Option<BlockFormat> {
     Some(match format {
         Format::Iq4Nl => BlockFormat::Iq4Nl,
         Format::Iq4Xs => BlockFormat::Iq4Xs,
@@ -242,9 +231,15 @@ pub(super) fn legacy_block_format(format: Format) -> Option<BlockFormat> {
     })
 }
 
+#[cfg(not(feature = "scalar-fallback"))]
+const _: () = assert!(
+    nxrt_quantization::Reconstruction::VECTORIZED,
+    "packed CPU decoding needs SIMD; use nxrt-ep-cpu/scalar-fallback on portable targets"
+);
+
 pub(super) fn decoder(format: Format) -> fn(&[u8], &mut [f32]) {
-    if let Some(legacy) = legacy_block_format(format) {
-        return legacy.scalar_decoder();
+    if let Some(projection) = projection_format(format) {
+        return projection.decoder();
     }
     match format {
         Format::Q1_0 => decode_lanes::<41>,
@@ -265,97 +260,313 @@ pub(super) fn decoder(format: Format) -> fn(&[u8], &mut [f32]) {
     }
 }
 
+mod byte_planes;
+
 fn fp16(data: &[u8], offset: usize) -> f32 {
     half::f16::from_le_bytes([data[offset], data[offset + 1]]).to_f32()
 }
 
-/// Plane-major field order within each byte group.
-fn plane(data: &[u8], j: usize, bits: usize, group: usize) -> i32 {
-    let fields = 8 / bits;
-    let byte = data[j / (group * fields) * group + j % group];
-    i32::from((byte >> (bits * (j / group % fields))) & ((1u16 << bits) - 1) as u8)
-}
-
+// Keep the plane order and exact scale arithmetic from the packed
+// specification. Each inner loop has contiguous reads and a shared scale.
 fn decode_lanes<const FORMAT: u8>(b: &[u8], values: &mut [f32]) {
-    if let Some(format) = match FORMAT {
-        2 => Some(Format::Q4_0),
-        3 => Some(Format::Q4_1),
-        6 => Some(Format::Q5_0),
-        7 => Some(Format::Q5_1),
-        12 => Some(Format::Q4K),
-        _ => None,
-    } {
-        nxrt_quantization::dequantize_gguf_block(format, b, values)
-            .expect("validated canonical GGUF block and output widths");
-        return;
-    }
     const E2M1: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
-    for (j, value) in values.iter_mut().enumerate() {
-        *value = match FORMAT {
-            9 => fp16(b, 0) * f32::from(b[4 + j] as i8),
-            15 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * f32::from(b[4 + j] as i8),
-            34 => {
-                let (start, width, offset) = if j < 160 {
-                    (0, 32, j)
-                } else if j < 240 {
-                    (32, 16, j - 160)
-                } else {
-                    (48, 4, j - 240)
-                };
-                let factor = [1u8, 3, 9, 27, 81][offset / width];
-                let wrapped = b[start + offset % width].wrapping_mul(factor);
-                fp16(b, 52) * (i32::from(wrapped) * 3 / 256 - 1) as f32
+    match FORMAT {
+        2 | 3 | 6 | 7 | 12 => {
+            let format = match FORMAT {
+                2 => Format::Q4_0,
+                3 => Format::Q4_1,
+                6 => Format::Q5_0,
+                7 => Format::Q5_1,
+                _ => Format::Q4K,
+            };
+            nxrt_quantization::dequantize_gguf_block(format, b, values)
+                .expect("validated canonical GGUF block and output widths");
+        }
+        9 | 15 => {
+            let d = if FORMAT == 9 {
+                fp16(b, 0)
+            } else {
+                f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            };
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            if FORMAT == 9 {
+                return byte_planes::neon::q8(&b[4..4 + values.len()], d, values);
             }
-            35 => fp16(b, 64) * (plane(b, j, 2, 32) - 1) as f32,
-            39 => {
-                let e = u32::from(b[0]);
-                let bits = if e < 2 {
-                    0x0020_0000 << e
-                } else {
-                    (e - 1) << 23
-                };
-                f32::from_bits(bits) * f32::from(E2M1[plane(&b[1..], j, 4, 16) as usize])
+            for (dst, q) in values
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(b[4..].as_chunks::<8>().0)
+            {
+                nxrt_quantization::Reconstruction::Scale(d).write(q.map(|x| x as i8), dst);
             }
-            40 => {
-                let group = j / 16;
-                let e = b[group];
+        }
+        34 => {
+            let d = fp16(b, 52);
+            ternary_planes::<32>(&b[..32], &mut values[..160], d);
+            ternary_planes::<16>(&b[32..48], &mut values[160..240], d);
+            // The last four bytes encode only four planes. Pair adjacent
+            // planes so the final 16 values still use two full vectors.
+            for (dst, factors) in values[240..]
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip([[1, 3], [9, 27]])
+            {
+                nxrt_quantization::Reconstruction::Scale(d).write(
+                    std::array::from_fn(|i| trit(b[48 + i % 4], factors[i / 4])),
+                    dst,
+                );
+            }
+        }
+        35 => {
+            let d = fp16(b, 64);
+            for (src, group) in b[..64].chunks_exact(32).zip(values.chunks_exact_mut(128)) {
+                for (i, plane) in group.chunks_exact_mut(32).enumerate() {
+                    for (q, dst) in src
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .zip(plane.as_chunks_mut::<8>().0)
+                    {
+                        nxrt_quantization::Reconstruction::Scale(d)
+                            .write(q.map(|x| ((x >> (2 * i)) & 3) as i8 - 1), dst);
+                    }
+                }
+            }
+        }
+        39 => {
+            // GGUF MXFP4 treats 255 as a finite doubled-code scale, unlike
+            // the OCP E8M0 operator where that exponent is reserved for NaN.
+            let e = u32::from(b[0]);
+            let d = f32::from_bits(if e < 2 {
+                0x0020_0000 << e
+            } else {
+                (e - 1) << 23
+            });
+            decode_nibbles::<16>(&b[1..], values, d, &E2M1);
+        }
+        40 => {
+            for ((&e, src), group) in b[..4]
+                .iter()
+                .zip(b[4..].chunks_exact(8))
+                .zip(values.chunks_exact_mut(16))
+            {
                 let mantissa = e & 7;
                 let exponent = u32::from((e >> 3) & 15);
-                let scale = if e == 0 || e == 127 {
-                    0.0
+                let d = if e == 0 || e == 127 {
+                    0.
                 } else if exponent == 0 {
-                    f32::from(mantissa) * (1.0 / 1024.0)
+                    f32::from(mantissa) * (1. / 1024.)
                 } else {
                     f32::from_bits(((exponent + 119) << 23) | (u32::from(mantissa) << 20))
                 };
-                scale * f32::from(E2M1[plane(&b[4..], j, 4, 8) as usize])
+                decode_nibbles::<8>(src, group, d, &E2M1);
             }
-            41 => {
-                let d = fp16(b, 0);
-                if plane(&b[2..], j, 1, 1) == 1 { d } else { -d }
+        }
+        41 => {
+            let d = fp16(b, 0).to_bits();
+            for (group, &bits) in values.as_chunks_mut::<8>().0.iter_mut().zip(&b[2..]) {
+                byte_planes::signs(bits, d, group);
             }
-            42 => fp16(b, 0) * (plane(&b[2..], j, 2, 1) - 1) as f32,
-            43 => nxrt_ep_ops::block_dequant::decode_e4m3fn(b[j]),
-            _ => unreachable!("checked packed format"),
-        };
+        }
+        42 => {
+            let d = fp16(b, 0);
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            byte_planes::neon::q2(&b[2..], d, values);
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            for (dst, q) in values
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(b[2..].as_chunks::<2>().0)
+            {
+                let bits = u16::from_le_bytes(*q);
+                nxrt_quantization::Reconstruction::Scale(d).write(
+                    std::array::from_fn(|i| ((bits >> (2 * i)) & 3) as i8 - 1),
+                    dst,
+                );
+            }
+        }
+        43 => values[0] = E4M3[usize::from(b[0])],
+        _ => unreachable!("checked packed format"),
     }
 }
 
-pub(super) fn write_values(dtype: DataType, values: &[f32], output: &mut [MaybeUninit<u8>]) {
-    let bytes = dtype.byte_size();
-    for (&value, lane) in values.iter().zip(output.chunks_exact_mut(bytes)) {
-        let mut write = |bytes: &[u8]| {
-            for (out, &byte) in lane.iter_mut().zip(bytes) {
-                out.write(byte);
-            }
-        };
-        match dtype {
-            DataType::Float32 => write(&value.to_ne_bytes()),
-            DataType::Float64 => write(&f64::from(value).to_ne_bytes()),
-            DataType::Float16 => write(&half::f16::from_f32(value).to_ne_bytes()),
-            DataType::BFloat16 => write(&half::bf16::from_f32(value).to_ne_bytes()),
-            _ => unreachable!("Metadata validated output dtype"),
+#[inline]
+fn trit(x: u8, factor: u8) -> i8 {
+    ((u16::from(x.wrapping_mul(factor)) * 3) >> 8) as i8 - 1
+}
+
+#[inline]
+fn ternary_planes<const N: usize>(src: &[u8], out: &mut [f32], d: f32) {
+    const {
+        assert!(N.is_multiple_of(8));
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    byte_planes::neon::ternary(src, d, out);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    for (plane, factor) in out.chunks_exact_mut(N).zip([1, 3, 9, 27, 81]) {
+        for (dst, q) in plane
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<8>().0)
+        {
+            nxrt_quantization::Reconstruction::Scale(d).write(q.map(|x| trit(x, factor)), dst);
         }
+    }
+}
+
+#[inline]
+pub(super) fn decode_nibbles<const N: usize>(
+    src: &[u8],
+    out: &mut [f32],
+    d: f32,
+    table: &[i8; 16],
+) {
+    let (lo, hi) = out[..2 * N].split_at_mut(N);
+    const {
+        assert!(N.is_multiple_of(8));
+    }
+    let op = nxrt_quantization::Reconstruction::Scale(d);
+    for ((q, l), h) in src[..N]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(lo.as_chunks_mut::<8>().0)
+        .zip(hi.as_chunks_mut::<8>().0)
+    {
+        op.write(q.map(|x| table[usize::from(x & 15)]), l);
+        op.write(q.map(|x| table[usize::from(x >> 4)]), h);
+    }
+}
+
+/// Resolve the codec and storage type once per tensor or gather. FP8 has
+/// one byte per block, so process a run instead of calling through a function
+/// pointer and converting the destination dtype for each individual value.
+pub(super) struct RowDecoder {
+    width: usize,
+    bytes: usize,
+    dtype: DataType,
+    decode: fn(&[u8], &mut [f32]),
+}
+
+impl RowDecoder {
+    pub(super) fn new(metadata: &Metadata) -> Self {
+        let (width, bytes) = metadata.format().block();
+        Self {
+            width,
+            bytes,
+            dtype: metadata.dtype(),
+            decode: decoder(metadata.format()),
+        }
+    }
+
+    pub(super) fn decode(&self, packed: &[u8], output: &mut [MaybeUninit<u8>]) {
+        let mut block = [0.; 256];
+        let element = self.dtype.byte_size();
+        if self.width == 1 {
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            let (packed, output) = if self.dtype == DataType::BFloat16 {
+                let n = byte_planes::neon::fp8_bf16(packed, output);
+                (&packed[n..], &mut output[2 * n..])
+            } else {
+                (packed, output)
+            };
+            for (src, dst) in packed.chunks(256).zip(output.chunks_mut(256 * element)) {
+                let values = &mut block[..src.len()];
+                decode_fp8(src, values);
+                write_values(self.dtype, values, dst);
+            }
+            return;
+        }
+        let values = &mut block[..self.width];
+        for (src, dst) in packed
+            .chunks_exact(self.bytes)
+            .zip(output.chunks_exact_mut(self.width * element))
+        {
+            (self.decode)(src, values);
+            write_values(self.dtype, values, dst);
+        }
+    }
+}
+
+pub(super) fn decode_fp8(src: &[u8], values: &mut [f32]) {
+    let done = byte_planes::fp8(src, values);
+    if done == src.len() {
+        return;
+    }
+    let lut = &*E4M3;
+    for (y, &x) in values[done..].iter_mut().zip(&src[done..]) {
+        *y = lut[usize::from(x)];
+    }
+}
+
+static E4M3: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| nxrt_ep_ops::block_dequant::decode_e4m3fn(i as u8))
+});
+
+pub(super) fn write_values(dtype: DataType, values: &[f32], output: &mut [MaybeUninit<u8>]) {
+    fn convert<const N: usize>(
+        values: &[f32],
+        output: &mut [MaybeUninit<u8>],
+        encode: impl Fn(f32) -> [u8; N],
+    ) {
+        for (&value, lane) in values.iter().zip(output.as_chunks_mut::<N>().0) {
+            *lane = encode(value).map(MaybeUninit::new);
+        }
+    }
+    match dtype {
+        DataType::Float32 => {
+            assert_eq!(output.len(), std::mem::size_of_val(values));
+            // SAFETY: the decoded scratch is fully initialized, disjoint
+            // from the equally sized byte destination, which can be unaligned.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    values.as_ptr().cast(),
+                    output.as_mut_ptr(),
+                    output.len(),
+                )
+            }
+        }
+        DataType::Float64 => convert(values, output, |v| f64::from(v).to_ne_bytes()),
+        DataType::Float16 | DataType::BFloat16 if output.as_ptr().cast::<u16>().is_aligned() => {
+            assert_eq!(output.len(), values.len() * 2);
+            let dst = output.as_mut_ptr().cast::<u16>();
+            // SAFETY: checked alignment and capacity. The byte slice is exclusive
+            // and disjoint from the initialized source. No destination read.
+            unsafe {
+                if dtype == DataType::Float16 {
+                    crate::dtype::narrow_f16_slice_into_ptr(values, dst);
+                } else {
+                    crate::dtype::narrow_bf16_slice_into_ptr(values, dst);
+                }
+            }
+        }
+        DataType::Float16 | DataType::BFloat16 => {
+            assert_eq!(output.len(), values.len() * 2);
+            // Keep bulk conversion even for a byte-offset view. Stage at most
+            // one superblock and copy the initialized prefix without alignment.
+            let mut tmp = [0u16; 256];
+            for (src, dst) in values.chunks(256).zip(output.chunks_mut(512)) {
+                let tmp = &mut tmp[..src.len()];
+                if dtype == DataType::Float16 {
+                    crate::dtype::narrow_f16_slice_into(src, tmp);
+                } else {
+                    crate::dtype::narrow_bf16_slice_into(src, tmp);
+                }
+                // SAFETY: tmp has exactly dst.len() initialized bytes and is disjoint.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(tmp.as_ptr().cast(), dst.as_mut_ptr(), dst.len());
+                }
+            }
+        }
+        _ => unreachable!("Metadata validated output dtype"),
     }
 }
 

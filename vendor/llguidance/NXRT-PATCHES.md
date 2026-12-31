@@ -123,3 +123,5 @@ and stop reasons against ordinary serialized creation at limits zero, one and tw
 The opt-in catalog API is proposed upstream in
 [llguidance #469](https://github.com/guidance-ai/llguidance/pull/469), a draft
 stacked on the existing typed-error and root-key-policy contributions #460/#461.
+
+Use web-time for the optional wasm clock. Native builds without the wasm feature continue to re-export std::time::Instant.

@@ -37,6 +37,7 @@ android {
     androidResources { noCompress += "wav" }
     sourceSets["androidTest"].assets.srcDir("../../native/tests")
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("fixture"))
+    sourceSets["main"].resources.srcDir("../../catalog/workflows")
 }
 
 // Bundle only these three trusted native libraries, never an arbitrary download tree.
@@ -65,6 +66,7 @@ val copyFixture by tasks.registering(Sync::class) {
     from("../../catalog/mnist.json")
     from("../../catalog") {
         include("mms.json", "mms_vocab.json", "mnli.json", "mnli_tokenizer.json", "kolam.json", "u2netp.json", "tiny.json", "tiny_tokenizer.json")
+        include("cohere.json", "cohere_features.onnx.textproto")
         include("replay_cases.json", "starling.json", "starling_features.onnx.textproto")
         include("nemo.json", "nemo_features.onnx.textproto", "nemo_tokens.txt", "brother.wav", "Speech-Credits.txt")
     }
@@ -95,7 +97,7 @@ dependencies {
 }
 
 tasks.withType<Test>().configureEach {
-    if (System.getenv("NXRT_MNIST_MODEL") != null) {
+    if (System.getenv("NXRT_MNIST_MODEL") != null || System.getenv("NXRT_CATALOG_ROOT") != null) {
         outputs.upToDateWhen { false }
         jvmArgs("-Xcheck:jni", "-Djava.library.path=" + file("../../../target/debug").absolutePath)
     }

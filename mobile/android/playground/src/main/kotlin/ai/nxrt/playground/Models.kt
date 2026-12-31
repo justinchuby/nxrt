@@ -238,7 +238,7 @@ private fun preview(outputs: Map<String, Tensor>): String = outputs.entries.join
     EditorType.from(tensor.dtype)?.let { info + "\n" + it.preview(tensor.data) } ?: info
 }
 
-private fun conditions(context: Context, host: ai.nxrt.HostAdmission): HostConditions {
+private fun conditions(context: Context, host: ai.nxrt.ConcurrencyLimiter): HostConditions {
     val power = context.getSystemService(android.os.PowerManager::class.java)
     val thermal = if (Build.VERSION.SDK_INT < 29) "unavailable" else when (power.currentThermalStatus) {
         android.os.PowerManager.THERMAL_STATUS_NONE -> "none"
@@ -425,6 +425,10 @@ internal fun Models(lifecycle: Lifecycle) {
     val host = LocalAdmission.current
     val activity = LocalContext.current
     val context = activity.applicationContext
+    val nano = remember {
+        val descriptor = context.assets.open("cohere.json").bufferedReader().use { it.readText() }
+        HubSelection.restore(descriptor, Downloads.ceiling)
+    }
     val starling = remember {
         val descriptor = context.assets.open("starling.json").bufferedReader().use { it.readText() }
         HubSelection.restore(descriptor, Downloads.ceiling)
@@ -477,7 +481,7 @@ internal fun Models(lifecycle: Lifecycle) {
     var message by remember { mutableStateOf<String?>(null) }
     var weights by remember { mutableStateOf<HubGroup?>(null) }
     val dimensions = remember { mutableStateMapOf<Long, String>() }
-    var packageCheck by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var packageCheck by remember { mutableStateOf<Triple<Boolean, String, ai.nxrt.SpeechCapability?>?>(null) }
     var declaration by remember { mutableStateOf<ModelDeclaration?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
     var report by remember { mutableStateOf<Measurement?>(null) }
@@ -597,7 +601,22 @@ internal fun Models(lifecycle: Lifecycle) {
                     false
                 }
                 currentCoroutineContext().ensureActive()
-                packageCheck = available to details.joinToString("\n")
+                val speech = try {
+                    withContext(Dispatchers.IO) {
+                        ai.nxrt.Model.inspect(path.absolutePath, modelLimit, host).use { inspected ->
+                            for (item in inspected.descriptors) {
+                                val status = item.reason ?: "Ready to prepare"
+                                details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
+                            }
+                            inspected.speech
+                        }
+                    }
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    details += "Workflow inspection failed. ${error.message}"
+                    null
+                }
+                packageCheck = Triple(available, details.joinToString("\n"), speech)
             }
             media = null
             declaration = graph
@@ -769,9 +788,9 @@ internal fun Models(lifecycle: Lifecycle) {
             if (slot != null) TextButton({ select(null) }, enabled = idle) { Text("Add model") }
         }
         if (slot != null) {
-            if (slot.source == starling.files.first().url.toString()) {
-                if (modelLimit < starling.bytes) Text("Choose 1024 MiB or higher to run Starling.")
-                else key(slot.root) { StarlingLab(starling, slot.root, lifecycle, idle) { useModel(slot, it) } }
+            listOf(nano, starling).firstOrNull { slot.source == it.files.first().url.toString() }?.let { captions ->
+                if (modelLimit < captions.bytes) Text("Choose 1024 MiB or higher to run captions.")
+                else key(slot.root) { CaptionLab(captions, captions == nano, slot.root, lifecycle, idle) { useModel(slot, it) } }
             }
             if (slot.source == voice.model.url.toString()) {
                 if (modelLimit < voice.model.bytes) {
@@ -785,7 +804,7 @@ internal fun Models(lifecycle: Lifecycle) {
             }
             if (slot.source == stories.model.url.toString()) {
                 key(slot.root) {
-                    declaration?.let { Text(stories.cacheEstimate(it.signature, 0, Stories.maxRows)) }
+                    Text("Story limit · ${Stories.maxRows} rows")
                     StoryLab(stories, slot.root, lifecycle, idle, storyPrompt, { storyPrompt = it }) { useModel(slot, it) }
                 }
             }
@@ -799,12 +818,19 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
             }, enabled = idle) { Text("Delete from Models") }
             if (slot.assembled && declaration == null) Text("External weights installed")
-            packageCheck?.let { (available, details) ->
+            packageCheck?.let { (available, details, speech) ->
                 var showDetails by remember(slot.root, details) { mutableStateOf(false) }
                 TextButton({ showDetails = !showDetails }) {
                     Text(if (available) "Text workflow declared · execution untested" else "Text workflow unavailable")
                 }
                 if (showDetails) Text(details, style = MaterialTheme.typography.bodySmall)
+                if (speech != null) {
+                    if (speech.sampleRate == 16000 && speech.windowSamples <= packageWindowLimit) {
+                        key(slot.root) { PackageSpeech(slot::open, modelLimit, idle) { useModel(slot, it) } }
+                    } else {
+                        Text("Package needs ${speech.sampleRate} Hz and ${speech.windowSamples} samples per window. The WAV reader supports 16 kHz and up to one minute per model window.")
+                    }
+                }
                 if (available) {
                     key(slot.root) { PackageGeneration(slot, lifecycle, idle, { useModel(slot, it) }) { job?.cancel() } }
                 }
@@ -1033,6 +1059,15 @@ internal fun Models(lifecycle: Lifecycle) {
                 start { refresh(library.install(stories.model, null, companions = listOf(stories.tokenizer))) }
             }, enabled = idle) { Text("Download TinyStories") }
             Text("Continuous multilingual captions", style = MaterialTheme.typography.titleMedium)
+            Text("Cohere Transcribe 2 Nano · Q4 · 548 MB · 14 languages · Apache 2.0")
+            TextButton({ links.openUri("https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX") }) {
+                Text("Review Nano model")
+            }
+            if (modelLimit < nano.bytes) Text("Choose 1024 MiB or higher under Model limit.")
+            Button({
+                start { refresh(library.install(nano.files.first(), null, companions = nano.files.drop(1), budget = modelLimit)) }
+            }, enabled = idle && modelLimit >= nano.bytes) { Text("Download Nano") }
+            Text("Streaming with encoder cache", style = MaterialTheme.typography.titleMedium)
             Text("PengChengStarling · 340 MB · 8 languages · License unspecified")
             TextButton({ links.openUri("https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10") }) {
                 Text("Review Starling model and samples")

@@ -2,6 +2,11 @@ use std::{ffi::CStr, rc::Rc};
 
 use super::{Device, Owned, Result, call, entry, ffi, invalid};
 
+/// Reuse the capabilities already queried for a graph compilation.
+pub(super) fn supports_x(info: &ffi::NxrtDriftDeviceInfo, threads: u32) -> bool {
+    threads <= info.max_threads_per_group && threads <= info.max_group_size[0]
+}
+
 impl Device {
     pub(crate) fn builder(&self) -> Result<Builder> {
         let create = entry(self.table().create_builder, "create_builder")?;
@@ -17,7 +22,10 @@ impl Device {
             inputs: Vec::new(),
             reshapes: std::collections::HashMap::new(),
             half_rowmajor: std::collections::HashMap::new(),
+            iq_table: None,
             poisoned: false,
+            #[cfg(feature = "fusion-ablation")]
+            plan: self.api().ablation.observing().then(Vec::new),
         })
     }
 }
@@ -158,13 +166,28 @@ pub(crate) struct Builder {
     reshapes: std::collections::HashMap<(ffi::NxrtDriftValue, [i32; 4]), ffi::NxrtDriftValue>,
     half_rowmajor:
         std::collections::HashMap<(ffi::NxrtDriftValue, [i32; 4], nxrt_ir::DataType), Value>,
+    iq_table: Option<Value>,
     poisoned: bool,
+    // Only compiler operations and shader fingerprints, never diagnostic
+    // rule names. A change to policy alone must leave the plan identical.
+    #[cfg(feature = "fusion-ablation")]
+    plan: Option<Vec<String>>,
 }
 
 impl Builder {
     #[cfg(feature = "fusion-ablation")]
-    pub(super) fn ablation(&self) -> nxrt_optimizer::ablation::Ablation {
-        self.device.api().ablation
+    pub(super) fn finish_plan(&mut self, outputs: &[Value]) -> Vec<String> {
+        let Some(mut plan) = self.plan.take() else {
+            return Vec::new();
+        };
+        plan.push(format!(
+            "outputs {:?}",
+            outputs
+                .iter()
+                .map(|v| (v.id, v.shape()))
+                .collect::<Vec<_>>()
+        ));
+        plan
     }
 
     pub(crate) fn supports_shader(&self) -> bool {
@@ -177,7 +200,7 @@ impl Builder {
 
     pub(crate) fn supports_x_workgroup(&self, threads: u32) -> Result<bool> {
         let info = self.device.info()?;
-        Ok(threads <= info.max_threads_per_group && threads <= info.max_group_size[0])
+        Ok(supports_x(&info, threads))
     }
 
     pub(crate) fn supports_tensor_ops(&self) -> Result<bool> {
@@ -282,6 +305,10 @@ MAIN_FUNCTION($0) {{
     ) -> Result<()> {
         self.check_open()?;
         let result = call(label, |error| invoke(self.handle.ptr(), error));
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(plan) = &mut self.plan {
+            plan.push(label.to_owned());
+        }
         self.poisoned = result.is_err();
         result
     }
@@ -321,6 +348,19 @@ MAIN_FUNCTION($0) {{
         })?;
         self.inputs.push(tensor);
         Ok(self.value(id, tensor))
+    }
+
+    /// All grid-based projections in this executable read the same dictionary.
+    pub(crate) fn iq_table(&mut self) -> Result<Value> {
+        if let Some(value) = &self.iq_table {
+            return Ok(value.clone());
+        }
+        let words = crate::packed_codecs::iq::table_words();
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        let tensor = Tensor::new([1, 1, 1, words.len() as i32], Scalar::I32)?;
+        let value = self.constant(tensor, &bytes)?;
+        self.iq_table = Some(value.clone());
+        Ok(value)
     }
 
     pub(crate) fn constant(&mut self, tensor: Tensor, data: &[u8]) -> Result<Value> {
@@ -909,6 +949,22 @@ MAIN_FUNCTION($0) {{
                 tensor: tensor.raw,
             })
             .collect();
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(plan) = &mut self.plan {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut digest = DefaultHasher::new();
+            source.hash(&mut digest);
+            for slot in &inputs {
+                slot.value.hash(&mut digest);
+            }
+            for (_, tensor) in outputs {
+                tensor.shape().hash(&mut digest);
+            }
+            plan.push(format!(
+                "shader {:016x} {grid:?} {group:?}",
+                digest.finish()
+            ));
+        }
         let shader = ffi::NxrtDriftShaderV1 {
             source: source.as_ptr().cast(),
             source_bytes: source.len(),

@@ -3,7 +3,7 @@
 use super::*;
 use nxrt_kv::PrefixCache;
 use nxrt_memory_api::{MemoryError, Tier};
-use nxrt_memory_governor::{MemoryGovernor, PressureRegistration, PressureResponder};
+use nxrt_memory_governor::{MemoryAuthority, PressureRegistration, PressureResponder};
 use std::sync::Mutex;
 
 pub(crate) struct NativePrefixSnapshot {
@@ -43,7 +43,7 @@ impl NativePrefixSnapshot {
 
     pub(super) fn capture(
         native: &mut crate::native_decode::NativeDecodeSession,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
         key: &[TokenId],
     ) -> anyhow::Result<Self> {
         // Admit the full key even for shared radix edges. Split the grant so
@@ -123,7 +123,7 @@ impl RecurrentPrefixes {
 
     pub(super) fn insert(
         &mut self,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
         key: &[TokenId],
         snapshot: Arc<NativePrefixSnapshot>,
     ) -> anyhow::Result<()> {
@@ -167,7 +167,7 @@ impl PrefixCapture {
     pub(crate) fn stage(
         self,
         native: &mut crate::native_decode::NativeDecodeSession,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> Option<PendingNativePrefix> {
         match self {
             Self::Recurrent(key) => match NativePrefixSnapshot::capture(native, memory, &key) {
@@ -216,7 +216,7 @@ impl PendingNativePrefix {
         self,
         cache: &mut RecurrentPrefixes,
         stats: &mut RecurrentPrefixCacheStats,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) {
         match self {
             Self::Recurrent(key, snapshot) => match cache.insert(memory, &key, snapshot) {

@@ -19,18 +19,24 @@ class MobileArchive(unittest.TestCase):
             symbols = "nxrt_capi.o:\n_nxrt_open\n_nxrt_text_open\n_nxrt_hub_open\n"
             with patch("verify_mobile_archive.subprocess.check_output") as nm:
                 nm.return_value = symbols
-                check(archive, headers, False, "nm")
+                check(archive, headers, "sdk", "nm")
                 nm.return_value += "_oge_run\n"
                 with self.assertRaisesRegex(SystemExit, "unexpected .*oge_run"):
-                    check(archive, headers, False, "nm")
+                    check(archive, headers, "sdk", "nm")
+                (headers / "nxrt_workflow.h").write_text("void nxrt_workflow_run(void);")
+                nm.return_value = symbols + "_nxrt_workflow_run\n"
+                check(archive, headers, "workflow", "nm")
+                nm.return_value += "_oge_run\n"
+                with self.assertRaisesRegex(SystemExit, "unexpected .*oge_run"):
+                    check(archive, headers, "workflow", "nm")
                 (headers / "onnx_genai.h").write_text("void oge_run(void);")
-                check(archive, headers, True, "nm")
+                check(archive, headers, "genai", "nm")
                 nm.return_value += "_oge_run\n"
                 with self.assertRaisesRegex(SystemExit, "duplicates .*oge_run"):
-                    check(archive, headers, True, "nm")
+                    check(archive, headers, "genai", "nm")
                 nm.return_value = symbols
                 with self.assertRaisesRegex(SystemExit, "missing .*oge_run"):
-                    check(archive, headers, True, "nm")
+                    check(archive, headers, "genai", "nm")
 
 
 class AppleProviderBoundary(unittest.TestCase):

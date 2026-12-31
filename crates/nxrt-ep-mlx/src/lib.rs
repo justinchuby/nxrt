@@ -2,6 +2,12 @@
 //! The registry translates each partition to MLX arrays for eager or compiled execution.
 #![cfg(all(target_arch = "aarch64", target_os = "macos"))]
 
+#[cfg(feature = "fusion-ablation")]
+pub mod fusion;
+
+#[cfg(test)]
+#[path = "../tests/weight_cases/blocks.rs"]
+mod blocks;
 mod capability;
 mod compiled;
 #[cfg(feature = "completion-test-probe")]
@@ -196,6 +202,12 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         }
     } else {
         NxrtEpExtensionsV1::default()
+    };
+    #[cfg(feature = "fusion-ablation")]
+    let table = NxrtEpExtensionsV1 {
+        capabilities: table.capabilities | nxrt_ep_api::abi::extensions::CAP_FUSION_DIAGNOSTICS_V1,
+        fusion_diagnostics: Some(fusion::query),
+        ..table
     };
     unsafe { respond_extensions_v1(out, error, capacity, table) }
 }

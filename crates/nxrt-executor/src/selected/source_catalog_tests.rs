@@ -3,7 +3,7 @@ use super::*;
 use nxrt_ep_api::{EpConfig, KernelMatch, resources::*, sources::ResourceMappingAdmission};
 use nxrt_ir::DeviceId;
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 use prost::Message;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -195,7 +195,7 @@ impl Files {
         bytes.extend(3_f32.to_le_bytes());
         std::fs::write(&weights, bytes).unwrap();
         let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(String::new(), 29);
         let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(2)]);
         let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(2)]);
         let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(2)]);
@@ -241,8 +241,8 @@ impl Drop for Files {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-fn cpu(manager: &ProcessMemoryManager) -> Arc<nxrt_ep_cpu::CpuExecutionProvider> {
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+fn cpu(manager: &AllocationRegistry) -> Arc<nxrt_ep_cpu::CpuExecutionProvider> {
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,
@@ -263,7 +263,7 @@ fn serialized_external_model_merges_sources_and_never_certifies_mutable_override
     for overridable in [false, true] {
         let files = Files::new();
         let path = files.model(overridable);
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let inner = cpu(&manager);
         let domain = inner.resource_domain().unwrap().clone();
         let admission = Arc::new(
@@ -363,7 +363,7 @@ fn borrowed_host_body_requires_the_prepared_mapping_envelope_before_build() {
     let mut file_bytes = vec![0; 64];
     file_bytes.extend([2_f32.to_le_bytes(), 3_f32.to_le_bytes()].concat());
     std::fs::write(&path, file_bytes).unwrap();
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let inner = cpu(&manager);
     let domain = inner.resource_domain().unwrap().clone();
     let admission =
@@ -571,7 +571,7 @@ fn temporary_arena_certifies_only_original_mapped_initializer_aliases() {
     for offset in [64, 65] {
         let files = Files::new();
         let path = files.model_at_offset(false, offset);
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let inner = cpu(&manager);
         let domain = inner.resource_domain().unwrap().clone();
         let funding = domain.funding(DeviceKey::HOST).unwrap();

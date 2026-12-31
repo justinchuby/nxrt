@@ -42,6 +42,7 @@ fn unpack_bit_planes(data: &[u8], bits: usize, group: usize) -> Vec<i32> {
 
 pub(super) fn block(format: PackedFormat, block: &[u8]) -> Vec<f32> {
     match format {
+        PackedFormat::F8E4M3 => vec![nxrt_ep_ops::block_dequant::decode_e4m3fn(block[0])],
         PackedFormat::Q4_0
         | PackedFormat::Q4_1
         | PackedFormat::Q5_0

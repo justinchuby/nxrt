@@ -53,6 +53,7 @@ pub fn qlinear_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError>
 
 /// Quantized matmul with packed weights and output width supplied by `N`.
 pub fn quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };
@@ -706,7 +707,25 @@ fn packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         let [n, k] = *metadata.shape() else {
             return Err(invalid("packed weight must have shape [N,K]".into()));
         };
-        ([n, k], metadata.dtype())
+        let dtype = if ctx.node.op_type == nxrt_ir::packed_matmul::ROUNDED_OP {
+            if !matches!(metadata.dtype(), DataType::Float16 | DataType::BFloat16)
+                || ctx.input_dtype(1).is_some_and(|t| t != DataType::Uint8)
+            {
+                return Err(invalid(
+                    "use UINT8 packed weights decoded to FLOAT16 or BFLOAT16".into(),
+                ));
+            }
+            let Some(x) = ctx.input_dtype(0) else {
+                return Ok(());
+            };
+            if x != metadata.dtype() && x != DataType::Float32 {
+                return Err(invalid("use the decoded weight type or FLOAT for X".into()));
+            }
+            x
+        } else {
+            metadata.dtype()
+        };
+        ([n, k], dtype)
     };
     let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
@@ -1440,6 +1459,10 @@ fn cdist(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
             detail: detail.into(),
         }
     })?;
+    pairwise_distance(ctx)
+}
+
+fn pairwise_distance(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let (Some(a), Some(b), Some(dtype)) =
         (ctx.input_shape(0), ctx.input_shape(1), ctx.input_dtype(0))
     else {
@@ -2028,6 +2051,9 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register("", "Gemm", 1, gemm);
     reg.register("", "Det", 11, det);
     reg.register("com.microsoft", "CDist", 1, cdist);
+    for op in ["PairwiseDistance", "PairwiseSquaredDistance"] {
+        reg.register(nxrt_ir::RUNTIME_DOMAIN, op, 1, pairwise_distance);
+    }
     reg.register("com.microsoft", "Inverse", 1, inverse);
     let aten = nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN;
     reg.register_through(aten, "linalg_inv", 1, 1, linalg_inv);
@@ -2104,12 +2130,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         1,
         gated_causal_conv,
     );
-    reg.register(
-        "pkg.nxrt._private",
+    for op in [
         nxrt_ir::packed_matmul::OP,
-        1,
-        packed_matmul,
-    );
+        nxrt_ir::packed_matmul::ROUNDED_OP,
+    ] {
+        reg.register(nxrt_ir::RUNTIME_DOMAIN, op, 1, packed_matmul);
+    }
     reg.register(
         "pkg.nxrt._private",
         nxrt_ir::packed_matmul::PARALLEL_OP,
@@ -2135,15 +2161,29 @@ pub fn register(reg: &mut InferenceRegistry) {
         block_fp4_matmul,
     );
     reg.register("com.microsoft", "MatMulNBits", 1, quantized_matmul);
+    reg.register(nxrt_ir::RUNTIME_DOMAIN, "MatMulNBits", 1, quantized_matmul);
     // com.microsoft fused matmul honors transA/transB/transBatch attributes.
     reg.register("com.microsoft", "FusedMatMul", 1, fused_matmul);
     // The optimizer's MatMul+Add(bias) fusion: output shape == MatMul's.
     reg.register("com.microsoft", "FusedMatMulBias", 1, fused_matmul_bias);
+    reg.register(
+        nxrt_ir::RUNTIME_DOMAIN,
+        "FusedMatMulBias",
+        1,
+        fused_matmul_bias,
+    );
     // The optimizer's MatMul+Add(bias)+Relu fusion: output shape == MatMul's
     // (bias broadcasts, Relu is elementwise).
     reg.register("com.microsoft", "FusedGemm", 1, fused_gemm);
+    reg.register(nxrt_ir::RUNTIME_DOMAIN, "FusedGemm", 1, fused_gemm);
     // The optimizer's SDPA-core fusion: output shape == MatMul(probs, V)'s.
     reg.register("com.microsoft", "FusedAttention", 1, fused_attention);
+    reg.register(
+        nxrt_ir::RUNTIME_DOMAIN,
+        "FusedAttention",
+        1,
+        fused_attention,
+    );
     // Standard ai.onnx::Attention. Added at opset 23; the shape contract is
     // unchanged through opset 26 (the opset-24 revision only adds the
     // `nonpad_kv_seqlen` external-cache input, which never concatenates a past

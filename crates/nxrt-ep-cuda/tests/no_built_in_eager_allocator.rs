@@ -387,8 +387,8 @@ fn user_facing_repository_text_has_no_actionable_deleted_vmm_guidance() {
     assert!(
         files
             .iter()
-            .any(|(path, _)| path == "docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md"),
-        "the repository-wide guidance scan omitted maintained documentation"
+            .any(|(path, _)| path == "docs/archive/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md"),
+        "the repository-wide guidance scan omitted the archived VMM deletion history"
     );
 
     let errors = deleted_vmm_guidance_errors(&files);

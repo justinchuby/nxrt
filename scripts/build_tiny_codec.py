@@ -1,33 +1,20 @@
 #!/usr/bin/env python3
-"""Build the tiny deterministic audio-to-audio (neural codec) pipeline fixture.
+"""Build a two-stage v2 waveform → codes → audio test.
 
-A real neural audio codec (e.g. Kyutai Mimi, EnCodec) is emitted by Mobius as a
-two-model graph:
-
-  * an ``audio_encoder`` that maps a waveform to discrete/continuous codes, and
-  * a ``vocoder`` that reconstructs a waveform from those codes.
-
-nxrt runs this as a ``composite`` pipeline strategy (DESIGN.md §20): an
-ordered chain of two ``single_pass`` stages sharing one tensor pool, wired
-encoder-codes -> vocoder-codes through the pipeline ``dataflow``. This script
-builds the smallest possible pair with onnx-ir so the pipeline *contract* (not
-codec quality) can be tested end to end.
-
-Contract exercised by ``crates/nxrt-engine/tests/codec_pipeline_e2e.rs``:
-
-  encoder: waveform[1, 16] -> codes[1, 8]        codes[i] = (w[2i] + w[2i+1]) / 2
-  vocoder: codes[1, 8]     -> audio[1, 16]       audio[2i] = audio[2i+1]
-                                                            = codes[i] * 2
-
-so ``audio[2i] == audio[2i+1] == w[2i] + w[2i + 1]`` — a closed form the test
-asserts against, proving the composite executor runs both stages in order and
-routes ``encoder.codes -> vocoder.codes`` via the dataflow edge.
+The encoder averages adjacent samples. The vocoder doubles each code and
+repeats it twice. The root wires the stages and publishes the reconstructed
+waveform. Each stage is also independently invocable.
 """
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 from onnxscript import ir
@@ -121,37 +108,6 @@ def build_vocoder(path: Path) -> None:
     )
 
 
-METADATA = """\
-# Tiny audio-to-audio (neural codec) composite pipeline fixture.
-# Built by scripts/build_tiny_codec.py; exercises the composite strategy with
-# two single_pass stages sharing one tensor pool (DESIGN.md §20).
-pipeline:
-  models:
-    encoder:
-      filename: encoder.onnx.textproto
-      type: audio_encoder
-    vocoder:
-      filename: vocoder.onnx.textproto
-      type: vocoder
-  dataflow:
-    - from: encoder.codes
-      to: vocoder.codes
-      dtype: fp32
-      device_transfer: false
-  strategy:
-    kind: composite
-    stages:
-      - name: encode_waveform
-        strategy:
-          kind: single_pass
-          model: encoder
-      - name: synthesize_waveform
-        strategy:
-          kind: single_pass
-          model: vocoder
-"""
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -166,7 +122,12 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     build_encoder(out_dir / "encoder.onnx.textproto")
     build_vocoder(out_dir / "vocoder.onnx.textproto")
-    (out_dir / "inference_metadata.yaml").write_text(METADATA)
+    write_stages(
+        out_dir, "encoder", "vocoder",
+        links=[
+            ("vocoder", {"codes": "codes"}),
+        ],
+    )
     print(f"wrote tiny-codec fixture to {out_dir}")
 
 

@@ -316,6 +316,11 @@ pub struct ExportedEp {
     pub(crate) inventories_node_run_state: bool,
     pub(crate) device_initializer_ownership: crate::factory::DeviceInitializerOwnership,
     pub(crate) device_initializer_rewrites: bool,
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) device_fusion: Option<(
+        nxrt_optimizer::ablation::Registration,
+        nxrt_optimizer::ablation::Ablation,
+    )>,
     pub(crate) staged_device_partitions: bool,
     pub(crate) device_region_proposals_only: bool,
 }
@@ -508,6 +513,8 @@ impl ExportedEp {
             workspace_execution: None,
             device_initializer_ownership: crate::factory::DeviceInitializerOwnership::None,
             device_initializer_rewrites: false,
+            #[cfg(feature = "fusion-ablation")]
+            device_fusion: None,
             inventories_node_run_state: false,
             staged_device_partitions: false,
             device_region_proposals_only: false,
@@ -728,6 +735,13 @@ fn ep_get_capability_inner(
                 graph,
                 &strict_initializers,
                 shape_metadata,
+                // Capability probes respect exclusions but never publish.
+                #[cfg(feature = "fusion-ablation")]
+                exported
+                    .device_fusion
+                    .as_ref()
+                    .map(|(_, p)| p.staged())
+                    .as_ref(),
             )
         }
         .and_then(|rewrite| {
@@ -1208,6 +1222,7 @@ unsafe fn plan_device_initializer_rewrite(
     graph: *const ort::OrtGraph,
     owned: &[nxrt_ir::ValueId],
     shape_metadata: &std::collections::HashMap<String, Arc<nxrt_ir::TensorData>>,
+    #[cfg(feature = "fusion-ablation")] stage: Option<&nxrt_optimizer::ablation::Ablation>,
 ) -> Result<Option<crate::compile_optimizer::DeviceRewrite>, String> {
     if !exported.device_initializer_rewrites
         || exported.host_accessible
@@ -1226,6 +1241,8 @@ unsafe fn plan_device_initializer_rewrite(
             provider,
             &exported.registry_entries,
             exported.operator_exclusions,
+            #[cfg(feature = "fusion-ablation")]
+            stage,
         )
     })?;
     Ok(rewrite.filter(|rewrite| {
@@ -1816,6 +1833,10 @@ fn ep_compile_inner(
         })
     });
 
+    // Any early return (including a late upload error) drops every
+    // provisional report from this Compile call.
+    #[cfg(feature = "fusion-ablation")]
+    let stage = exported.device_fusion.as_ref().map(|(_, p)| p.staged());
     for i in 0..count {
         let graph_ptr = unsafe { *graphs.add(i) };
         if graph_ptr.is_null() {
@@ -1997,6 +2018,8 @@ fn ep_compile_inner(
                     graph_ptr,
                     &owned_initializers,
                     shape_metadata,
+                    #[cfg(feature = "fusion-ablation")]
+                    stage.as_ref(),
                 )
             } {
                 Ok(rewrite) => rewrite,
@@ -2024,6 +2047,10 @@ fn ep_compile_inner(
             };
         }
         let binds_private_device_literals = lowered_region.is_some();
+        #[cfg(feature = "fusion-ablation")]
+        if let (Some(stage), Some(rewrite)) = (&stage, &device_rewrite) {
+            rewrite.stage_changes(stage);
+        }
         let (device_rewrite_graph, device_graph_kernels, packed_bindings) = device_rewrite
             .map(|rewrite| {
                 (
@@ -2622,10 +2649,25 @@ fn ep_compile_inner(
         {
             info.configure_fixed_device_capture(ir_graph);
         }
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(stage) = &stage {
+            stage.compiled_partition(view.nodes().map(|id| {
+                let node = view.node(id);
+                if node.is_default_domain() {
+                    node.op_type.clone()
+                } else {
+                    format!("{}::{}", node.domain(), node.op_type)
+                }
+            }));
+        }
         let info_ptr = Box::into_raw(Box::new(info));
         unsafe { *out_infos.add(i) = info_ptr.cast::<ort::OrtNodeComputeInfo>() };
     }
 
+    #[cfg(feature = "fusion-ablation")]
+    if let (Some((_, policy)), Some(stage)) = (&exported.device_fusion, stage) {
+        policy.publish(stage);
+    }
     ok_status()
 }
 
@@ -5115,14 +5157,14 @@ mod tests {
         use nxrt_ep_cpu::CpuExecutionProvider;
         use nxrt_ir::{Graph, GraphView, GraphViewCache, Node, NodeId, static_shape};
 
-        let mut provider = CpuExecutionProvider::new().unwrap();
+        let mut provider = CpuExecutionProvider::for_ort_plugin().unwrap();
         provider
             .initialize(&nxrt_ep_api::EpConfig::default())
             .unwrap();
         for (domain, revision, allowed) in [
             ("", Some(27), true),
             ("ai.onnx", Some(28), true),
-            ("com.microsoft", Some(1), true),
+            ("com.microsoft", Some(1), false),
             ("", Some(29), false),
             ("ai.onnx", Some(29), false),
             ("", None, false),
@@ -5153,14 +5195,21 @@ mod tests {
 
             let standalone =
                 super::query_plugin_capabilities(&view, &provider, &[], &[], |_, _| true).unwrap();
-            assert_eq!(standalone[0].node_ids, [id], "{domain:?} {revision:?}");
+            if domain == "com.microsoft" {
+                assert!(standalone.is_empty(), "ingress must lower contrib nodes");
+            } else {
+                assert_eq!(standalone[0].node_ids, [id], "{domain:?} {revision:?}");
+            }
             let claims = super::query_plugin_capabilities(
                 &view,
                 &provider,
                 &[],
                 super::STANDALONE_CAUSAL_CONV,
                 |_, _| {
-                    assert!(allowed, "{domain:?} {revision:?} reached plugin admission");
+                    assert!(
+                        domain == "com.microsoft" || allowed,
+                        "{domain:?} {revision:?} reached plugin admission"
+                    );
                     true
                 },
             )
@@ -5268,13 +5317,13 @@ mod tests {
             graph.insert_node(bitshift(vec![Some(converted), Some(unsigned_count)], y));
         let cache = GraphViewCache::build(&graph).unwrap();
         let view = GraphView::new(&graph, &cache);
-        let ep = CpuExecutionProvider::new().unwrap();
+        let ep = CpuExecutionProvider::for_ort_plugin().unwrap();
         let ort = OrtGraphView::new(&view);
 
-        let native_claims = ort.query_capabilities_filtered(&ep, |_, _| true).unwrap();
-        assert_eq!(native_claims.len(), 1);
+        let unfiltered_claims = ort.query_capabilities_filtered(&ep, |_, _| true).unwrap();
+        assert_eq!(unfiltered_claims.len(), 1);
         assert_eq!(
-            native_claims[0].node_ids.as_slice(),
+            unfiltered_claims[0].node_ids.as_slice(),
             &[signed_id, cast_id, unsigned_id]
         );
         let plugin_claims =
@@ -5290,7 +5339,7 @@ mod tests {
                 .iter()
                 .all(|&id| node_passes_dtype_filter(graph.node(id), &graph, &entries))
         };
-        assert!(!passes_final_filter(&native_claims[0]));
+        assert!(!passes_final_filter(&unfiltered_claims[0]));
         assert!(passes_final_filter(&plugin_claims[0]));
         // Compile uses this same check before looking up the native factory.
         assert!(!plugin_bitshift_is_admissible(
@@ -5330,7 +5379,7 @@ mod tests {
             input_dtype_constraints: input_dtype_constraints_for_op("CastLike", ""),
             output_dtype_constraints: output_dtype_constraints_for_op("CastLike", ""),
         }];
-        let provider = CpuExecutionProvider::new().unwrap();
+        let provider = CpuExecutionProvider::for_ort_plugin().unwrap();
         let shapes = [static_shape([2]), static_shape([1])];
         for (opset, fp8) in [(19, DataType::Float8E4M3FN), (24, DataType::Float8E8M0)] {
             for (source, target, allowed) in [
@@ -5345,7 +5394,7 @@ mod tests {
                     provider
                         .supports_op(node, opset, &shapes, &dtypes, &[])
                         .is_supported(),
-                    "native CastLike-{opset} must accept {source:?} -> {target:?}"
+                    "unfiltered CastLike-{opset} must accept {source:?} -> {target:?}"
                 );
                 assert_eq!(
                     super::node_passes_dtype_filter(node, &graph, &entries),

@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Run required Microsoft ingress conversion before placement, including sessions with optional fusions disabled. Compare converted models against independent numerical references. Do not route around ingress to invoke retired provider kernels.
 - Test fusion performance on cloned graphs with tests/support/ablation.rs. Check final plans and parity before timing. Never insert graph barriers to defeat optimization.
 - Use loader admission for named binary, TextFormat and ProtoJSON model sources. Keep unnamed buffers binary and execution format-independent.
 - Retain reusable fixed-bundle code and schemas independently of live instances. Honor explicit pool lifetime and report retained residency. Scope transient pools to one private chain and release before switching components. Reauthorize checkpoint slots and validate capacity on each binding. Park idle fixed invocations only with a reusable EP factory and retain no private pool or replica while parked.
@@ -49,3 +50,17 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## KV storage boundary
 
 Apply KV storage conversions only on explicit execution copies with declared bindings. Keep standard ONNX boundaries visible to EPs. Leave ordinary ONNX model loading and unrelated state untouched. E4M3FN storage uses saturating conversion with unit scale. Packed Q4_1 storage keeps `uint8` rows of self-contained 32-element blocks; it encodes only appended rows and attends over their decoded values, so chunked and one-shot steps store identical bytes.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Keep rule discovery and fusion ordering outside session orchestration. Preserve
+the original graph for other providers and retain the last admitted candidate
+on decline. Never require diagnostics for placement or execution.
+
+Apply source-domain lowering before placement in the root graph and each
+control-flow body. Preserve the parent's opset constraints and lexical captures.
+Leave recognition and kernel recovery to the provider.
+
+## [Prepared execution](../../docs/architecture/FUSION.md#execution-roadmap-after-lowering)
+
+Price competing regions on original boundaries including conversions, transfers, synchronization and live storage. Revalidate changed offers. Keep placement and fallback outside a prepared region. Test independent invocations and cancellation with pending work.

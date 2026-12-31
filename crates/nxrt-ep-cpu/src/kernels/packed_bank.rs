@@ -10,12 +10,76 @@ mod avx2;
 mod neon;
 
 #[cfg(target_arch = "aarch64")]
-pub(super) use neon::{FactoredQ4kBatch, Split21Q4kBatch};
+pub(super) use neon::{ExactSplitQ4kBatch, FactoredQ4kBatch};
 
 /// Exact E2M1 codebook multiplied by 2 so every value fits in signed `i8` for
 /// 1-cycle `vpshufb`/`vqtbl1q_s8` LUT decoding (`decode_e2m1(code) * 2.0`).
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) const E2M1_DOUBLED: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Each lane is an independent token. Do not contract to FMA or reduce
+/// across K, since both would change the final narrow rounding.
+#[inline]
+fn accumulate_four<const N: usize>(sums: &mut [[f32; 4]; N], x: &[[f32; 4]], w: &[[f32; 256]; N]) {
+    assert!(x.len() <= 256);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    // SAFETY: NEON is enabled and each activation and sum spans four floats.
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut acc = sums.map(|v| vld1q_f32(v.as_ptr()));
+        for (k, row) in x.iter().enumerate() {
+            let v = vld1q_f32(row.as_ptr());
+            for i in 0..N {
+                acc[i] = vaddq_f32(acc[i], vmulq_n_f32(v, w[i][k]));
+            }
+        }
+        for (out, v) in sums.iter_mut().zip(acc) {
+            vst1q_f32(out.as_mut_ptr(), v);
+        }
+    }
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    // SAFETY: SSE2 is enabled and each unaligned access spans four floats.
+    unsafe {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+        let mut acc = sums.map(|v| _mm_loadu_ps(v.as_ptr()));
+        for (k, row) in x.iter().enumerate() {
+            let v = _mm_loadu_ps(row.as_ptr());
+            for i in 0..N {
+                acc[i] = _mm_add_ps(acc[i], _mm_mul_ps(v, _mm_set1_ps(w[i][k])));
+            }
+        }
+        for (out, v) in sums.iter_mut().zip(acc) {
+            _mm_storeu_ps(out.as_mut_ptr(), v);
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        )
+    )))]
+    {
+        #[cfg(not(feature = "scalar-fallback"))]
+        compile_error!(
+            "packed four-row projection requires NEON or SSE2. Enable nxrt-ep-cpu/scalar-fallback on portable targets."
+        );
+        #[cfg(feature = "scalar-fallback")]
+        for (k, row) in x.iter().enumerate() {
+            for (column, weights) in sums.iter_mut().zip(w) {
+                for (sum, &a) in column.iter_mut().zip(row) {
+                    *sum += a * weights[k];
+                }
+            }
+        }
+    }
+}
 
 /// Half-scale `2^(exponent - 128)` for normal, overflow-free MXFP4 blocks
 /// (`exponent in 2..=252`, where `12 * 2^(exponent - 128) <= 1.5 * 2^127 < f32::MAX`).
@@ -73,6 +137,7 @@ pub(super) struct Bank<'a> {
     pub(super) width: usize,
     pub(super) block_bytes: usize,
     pub(super) format: Option<nxrt_ir::dequantize_packed::Format>,
+    rounding: Option<nxrt_ir::DataType>,
     decode: fn(&[u8], &mut [f32]),
 }
 impl<'a> Prepared<'a> {
@@ -116,11 +181,29 @@ impl<'a> Prepared<'a> {
             width,
             block_bytes,
             format: Some(self.metadata.format()),
+            rounding: None,
             decode: super::dequantize_packed::decoder(self.metadata.format()),
         }
     }
 }
 impl Bank<'_> {
+    /// Dense projections may combine adjacent one-byte FP8 blocks because
+    /// their scales are independent. Preserve the exact row extent.
+    pub(super) fn for_projection(mut self, rounding: Option<nxrt_ir::DataType>) -> Self {
+        if self.format == Some(nxrt_ir::dequantize_packed::Format::F8E4M3) {
+            self.width = (1usize << self.depth.trailing_zeros().min(8)).min(self.depth);
+            self.block_bytes = self.width;
+            self.decode = super::dequantize_packed::decode_fp8;
+        }
+        if rounding.is_some() {
+            // Direct packed dot shortcuts bypass decode_block and cannot
+            // observe the intermediate store. Use the tiled SIMD decoder.
+            self.format = None;
+            self.rounding = rounding;
+        }
+        self
+    }
+
     pub(super) fn block_width(&self) -> usize {
         self.width
     }
@@ -152,7 +235,69 @@ impl Bank<'_> {
         scratch: &'scratch mut [f32; 256],
     ) -> &'scratch [f32] {
         (self.decode)(self.encoded_block(row, block), &mut scratch[..self.width]);
+        if let Some(dtype) = self.rounding {
+            let values = &mut scratch[..self.width];
+            let mut bits = [0u16; 256];
+            let bits = &mut bits[..self.width];
+            if dtype == nxrt_ir::DataType::Float16 {
+                crate::dtype::narrow_f16_slice_into(values, bits);
+                crate::dtype::widen_f16_slice_into(bits, values);
+            } else {
+                crate::dtype::narrow_bf16_slice_into(values, bits);
+                crate::dtype::widen_bf16_slice_into(bits, values);
+            }
+        }
         &scratch[..self.width]
+    }
+
+    /// Reuse each activation vector across independent column accumulators.
+    /// Keep sequential K order, including block boundaries.
+    #[inline]
+    fn project_tile<const N: usize>(
+        &self,
+        first: usize,
+        input: &[[f32; 4]],
+        scratch: &mut [[f32; 256]; N],
+    ) -> [[f32; 4]; N] {
+        let mut sums = [[0.; 4]; N];
+        for (block, x) in input.chunks_exact(self.width).enumerate() {
+            for (i, w) in scratch.iter_mut().enumerate() {
+                self.decode_block(first + i, block, w);
+            }
+            accumulate_four(&mut sums, x, scratch);
+        }
+        sums
+    }
+
+    pub(super) fn project_four(&self, input: &[[f32; 4]], output: &mut [f32]) -> Result<()> {
+        let columns = output.len() / 4;
+        super::packed_projection::dispatch_row_major_columns(
+            output,
+            4,
+            columns,
+            &|first, count, dst| {
+                let store = |col: usize, sums: [f32; 4]| {
+                    for (r, sum) in sums.into_iter().enumerate() {
+                        // SAFETY: the dispatcher assigns this shard exclusive
+                        // columns of all four complete rows and joins before return.
+                        unsafe { dst.add(r * columns + col).write(sum) };
+                    }
+                };
+                let mut scratch = [[0.; 256]; 4];
+                let full = first + count / 4 * 4;
+                for col in (first..full).step_by(4) {
+                    let sums = self.project_tile(col, input, &mut scratch);
+                    for (i, v) in sums.into_iter().enumerate() {
+                        store(col + i, v);
+                    }
+                }
+                for col in full..first + count {
+                    let [v] = self.project_tile(col, input, std::array::from_mut(&mut scratch[0]));
+                    store(col, v);
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Independent output rows share immutable encoded weights and activation.
@@ -213,6 +358,18 @@ impl Bank<'_> {
             unsafe { neon::project(self, first, input, output) };
             return;
         }
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        ))]
+        if output.len() >= 4 {
+            assert_eq!(input.len(), self.depth);
+            // SAFETY: SSE2 is enabled and bank dimensions and input length are validated.
+            unsafe {
+                avx2::project_sse(self, first, input, output, &mut [[0.; 256]; 8]);
+            }
+            return;
+        }
         let mut scratch = [0.; 256];
         for (column, value) in output.iter_mut().enumerate() {
             *value = self.dot(first + column, input, &mut scratch);
@@ -225,10 +382,10 @@ impl Bank<'_> {
     }
 
     #[cfg(target_arch = "aarch64")]
-    pub(super) fn project_q4_k_sdot21_serial(
+    pub(super) fn project_q4_k_exact_sdot_serial(
         &self,
         first: usize,
-        batch: &Split21Q4kBatch,
+        batch: &ExactSplitQ4kBatch,
         batch_row: usize,
         input: &[f32],
         output: &mut [f32],
@@ -239,9 +396,9 @@ impl Bank<'_> {
             self.depth,
             "packed bank dot depth must match validated activation row"
         );
-        // SAFETY: `Split21Q4kBatch::prepare_into` verified NEON+FP16+dotprod and
+        // SAFETY: `ExactSplitQ4kBatch::prepare_into` verified NEON+FP16+dotprod and
         // `self.is_q4_k()` guarantees width=256 and block_bytes=144.
-        unsafe { neon::project_q4_k_sdot21_fp16(self, first, batch, batch_row, input, output) };
+        unsafe { neon::project_q4_k_exact_sdot_fp16(self, first, batch, batch_row, input, output) };
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -313,6 +470,7 @@ mod tests {
                 width,
                 block_bytes,
                 format: Some(format),
+                rounding: None,
                 decode: super::super::dequantize_packed::decoder(format),
             };
             let input: Vec<_> = (0..depth).map(|i| (i as f32 - 257.) / 512.).collect();
@@ -374,6 +532,7 @@ mod tests {
                     width: 4,
                     block_bytes: 16,
                     format: None,
+                    rounding: None,
                     decode: decode_test_f32_block,
                 };
                 for threads in [1, 4] {
@@ -382,6 +541,11 @@ mod tests {
                         .build()
                         .unwrap();
                     let mut output = vec![f32::NAN; row_count];
+                    let mut four = vec![f32::NAN; 4 * row_count];
+                    let tile = input.map(|x| [x; 4]);
+                    pool.install(|| bank.project_four(&tile, &mut four))
+                        .unwrap();
+                    assert!(four.iter().all(|&x| x == want));
                     pool.install(|| bank.project(0, &input, &mut output));
                     assert!(
                         output.iter().all(|v| v.to_bits() == f32::to_bits(want)),
@@ -427,6 +591,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Q2K),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Q2K),
         };
         let input: Vec<f32> = (0..depth)
@@ -493,6 +658,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         let input: Vec<f32> = (0..depth)
@@ -538,6 +704,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         for (label, lane0) in [("pos", 0.25f32), ("zero", 0.0f32)] {
@@ -572,6 +739,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         let huge_input = {
@@ -632,6 +800,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         let mut cancel_in = vec![0.0f32; depth];
@@ -663,6 +832,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         let mut rev_in = vec![0.0f32; depth];
@@ -701,6 +871,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Mxfp4),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
         };
         let mut cross_in = vec![0.0f32; depth];
@@ -739,6 +910,7 @@ mod tests {
                 width,
                 block_bytes,
                 format: Some(Format::Mxfp4),
+                rounding: None,
                 decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
             };
             // Finite lane 0 only when lane 32 has 0.0 produces NaN (0.0 * +Inf),
@@ -782,6 +954,7 @@ mod tests {
                 width,
                 block_bytes,
                 format: Some(Format::Mxfp4),
+                rounding: None,
                 decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
             };
             let mut fin_in = vec![0.0f32; depth];
@@ -822,6 +995,7 @@ mod tests {
             width,
             block_bytes,
             format: Some(Format::Q4K),
+            rounding: None,
             decode: super::super::dequantize_packed::decoder(Format::Q4K),
         };
         let input: Vec<f32> = (0..depth).map(|i| (i as f32 - 257.0) / 128.0).collect();
@@ -841,20 +1015,23 @@ mod tests {
                 );
             }
         }
-        let mut sdot_batch = Split21Q4kBatch::new();
-        if sdot_batch.prepare_into(&[&input]) {
+        let mut sdot_batch = ExactSplitQ4kBatch::new();
+        if crate::isa::neon_fp16_dotprod() {
+            assert!(sdot_batch.prepare_into(&[&input]));
             let mut actual = vec![f32::NAN; columns];
-            bank.project_q4_k_sdot21_serial(first, &sdot_batch, 0, &input, &mut actual);
+            bank.project_q4_k_exact_sdot_serial(first, &sdot_batch, 0, &input, &mut actual);
             for (i, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
                 let err = (got - want).abs();
                 let tol = 1e-4 + 1e-4 * want.abs();
                 assert!(
                     err <= tol,
-                    "sdot21 row {i}: got={got}, want={want}, err={err}, tol={tol}"
+                    "exact_sdot row {i}: got={got}, want={want}, err={err}, tol={tol}"
                 );
             }
         }
         let mut bad = input;
+        bad[37] = 1. / 3.;
+        assert!(!sdot_batch.prepare_into(&[&bad]));
         bad[37] = f32::NAN;
         assert!(FactoredQ4kBatch::prepare(&[&bad]).is_none());
         assert!(!sdot_batch.prepare_into(&[&bad]));
@@ -889,6 +1066,7 @@ mod tests {
                 width,
                 block_bytes,
                 format: Some(format),
+                rounding: None,
                 decode: super::super::dequantize_packed::decoder(format),
             };
             let values = [0., -0., f32::from_bits(1), -f32::from_bits(1), 1., -1.];

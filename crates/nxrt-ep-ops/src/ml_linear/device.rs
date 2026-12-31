@@ -318,9 +318,7 @@ impl LinearGeometry {
         let ([shape], [layout]) = (shapes, layouts) else {
             return Err(invalid(op, "bind one input with tensor layout metadata"));
         };
-        if layout.strides.is_some()
-            && !nxrt_ir::as_static_shape(shape).is_some_and(|shape| layout.is_contiguous(&shape))
-        {
+        if !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape) {
             return Err(invalid(op, "materialize strided input before binding"));
         }
         Ok(())

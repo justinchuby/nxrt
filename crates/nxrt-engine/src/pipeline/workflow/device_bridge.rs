@@ -44,6 +44,7 @@ pub struct WorkflowExecutionPlan<'a> {
     pub(super) engine: &'a WorkflowRuntime,
     pub(super) generation_control: Option<GenerationControl>,
     pub(super) output_visibility: OutputVisibility,
+    pub(super) receiver: Option<Box<PublicationReceiver>>,
     pub(super) private_host_workspace: bool,
     pub(super) generation_output: Option<GenerationTokenOutput>,
     pub(super) values: PipelineTensors,

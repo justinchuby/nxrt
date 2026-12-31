@@ -745,8 +745,8 @@ mod tests {
     use crate::kernels::testutil::Owned;
     use nxrt_memory_api::{MemoryRole, Tier};
     use nxrt_memory_governor::{
-        HolderId, LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryAuthorityId, MemoryGovernor,
-        MemoryLease,
+        HolderId, LeaseAccounting, LeaseLedger, MemoryAuthority, MemoryAuthorityId, MemoryLease,
+        MemoryLedger,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Barrier, Weak};
@@ -766,8 +766,8 @@ mod tests {
             build_peak_bytes: 16,
         }
     }
-    fn memory(limit: u64) -> (LedgerGovernor, DerivedWeightMemory) {
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, limit, 0));
+    fn memory(limit: u64) -> (MemoryLedger, DerivedWeightMemory) {
+        let governor = MemoryLedger::new(LeaseLedger::new(0, limit, 0));
         let source = DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap();
         (governor, source)
     }
@@ -1567,7 +1567,7 @@ mod tests {
 
     #[derive(Debug)]
     struct ObservingBooks {
-        governor: LedgerGovernor,
+        governor: MemoryLedger,
         cache: Mutex<Weak<WeightCache<DenseWeightCacheKey>>>,
         blocked: AtomicBool,
         observations: AtomicUsize,
@@ -1601,7 +1601,7 @@ mod tests {
         }
     }
     struct ObservingGovernor(Arc<ObservingBooks>);
-    impl MemoryGovernor for ObservingGovernor {
+    impl MemoryAuthority for ObservingGovernor {
         fn pressure_registry(&self, tier: Tier) -> Option<nxrt_memory_governor::PressureRegistry> {
             self.0.governor.pressure_registry(tier)
         }
@@ -1628,7 +1628,7 @@ mod tests {
     #[test]
     fn accountant_can_observe_cache_during_claim_and_inactive_reclamation() {
         let books = Arc::new(ObservingBooks {
-            governor: LedgerGovernor::new(LeaseLedger::new(0, 16, 0)),
+            governor: MemoryLedger::new(LeaseLedger::new(0, 16, 0)),
             cache: Mutex::new(Weak::new()),
             blocked: AtomicBool::new(false),
             observations: AtomicUsize::new(0),

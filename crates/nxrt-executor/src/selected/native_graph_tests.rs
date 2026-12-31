@@ -1366,7 +1366,7 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
             );
             for child in executor.subgraph_execs.values() {
                 for plan in &child.compiled {
-                    cleared(&plan.exec);
+                    cleared(plan.direct());
                 }
             }
         }
@@ -1828,7 +1828,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
         assert_eq!(executor.subgraph_execs.len(), 2);
         for ((_, branch), child) in &executor.subgraph_execs {
             assert_eq!(child.compiled.len(), 1);
-            let plan = &child.compiled[0].exec;
+            let plan = child.compiled[0].direct();
             let fused = plan
                 .graph
                 .nodes()
@@ -2882,9 +2882,9 @@ fn check_whole_packed_moe(
     }
     use nxrt_ep_api::resources::{ExecutionResources, ResourceClass};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         256 << 20,

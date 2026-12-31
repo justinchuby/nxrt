@@ -94,6 +94,15 @@ impl HostTransferFootprint {
             })?;
         Ok(self)
     }
+
+    fn check_limit(self, limit: Self) -> Result<()> {
+        if self.retained_bytes > limit.retained_bytes || self.scratch_bytes > limit.scratch_bytes {
+            return Err(rejected(format!(
+                "KV import needs {self:?}, exceeding {limit:?}, replan the transfer"
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub trait KvRowStore: Send + Sync {
@@ -757,15 +766,26 @@ impl KvOwner {
         route: KvTransfer,
         source: &StateValue,
         allocator: &crate::HostTensorAllocator,
+        bound: Option<HostTransferFootprint>,
     ) -> Result<StateValue> {
         // Never widen a checked transfer to more staging at installation.
-        if self.plan_migration(source)?.0 != route {
+        let (current, staging) = self.plan_migration(source)?;
+        if current != route {
             return Err(rejected(
                 "KV migration capability changed, replan the transfer before staging".into(),
             ));
         }
         let kv = source.kv()?;
         let h = kv.history;
+        let check_cost = || -> Result<()> {
+            if let Some(limit) = bound {
+                self.import_footprint(h)?
+                    .with_staging(staging)?
+                    .check_limit(limit)?;
+            }
+            Ok(())
+        };
+        check_cost()?;
         let Some(store) = &self.0.store else {
             // The export already owns the destination's final dense allocation.
             return self.create(h, source.export_in(allocator)?);
@@ -789,6 +809,10 @@ impl KvOwner {
                 })?,
                 KvTransfer::Import(KvImport::Pair) => {
                     let pair = KvExport::read(value.as_ref(), h, allocator)?;
+                    // Export ran foreign code. Ordinary pair import can be
+                    // lossy and the full pair is still live at this point.
+                    self.check_exact_import(h)?;
+                    check_cost()?;
                     store.import(h, &pair)?
                 }
             },

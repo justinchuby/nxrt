@@ -1218,7 +1218,7 @@ mod tests {
         runtime.set_execution_admission_for_test(WorkflowExecutionAdmission::DFlashUnavailable {
             version: "1".to_string(),
         });
-        let governor = crate::engine::EngineResourceGovernor::new(
+        let governor = crate::engine::EngineResources::new(
             ResourceLimits::default(),
             false,
             ModelKvConfig::known(1, 1),

@@ -3,7 +3,7 @@
 This is the dated Mobius producer evidence that accompanied the canonical
 metadata migration. The current runtime-wide methodology and acceptance gate
 are defined in
-[`WORKFLOW_PERFORMANCE_CONFORMANCE.md`](../WORKFLOW_PERFORMANCE_CONFORMANCE.md).
+[`WORKFLOW_PERFORMANCE_CONFORMANCE.md`](../testing/WORKFLOW_PERFORMANCE_CONFORMANCE.md).
 
 Functional workflow conformance is necessary but not sufficient for release. A metadata-driven
 workflow passes only when it matches or improves on the equivalent native implementation under

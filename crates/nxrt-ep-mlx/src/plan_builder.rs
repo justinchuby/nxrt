@@ -41,6 +41,7 @@ pub(crate) struct CompiledPlanBundle {
 /// # Safety
 /// `graph` and `fused_node` are live ORT objects for the duration of this call.
 pub(crate) unsafe fn build_plan(
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
     api: &ort::OrtApi,
     graph: *const ort::OrtGraph,
     fused_node: *const ort::OrtNode,
@@ -58,8 +59,16 @@ pub(crate) unsafe fn build_plan(
     let sidecars = unsafe { GraphSidecars::capture(api, graph, &snapshot, &context_initializers)? };
     let ctx_input_names = boundary_names(&ctx_inputs, &snapshot);
     let ctx_output_names = boundary_names(&ctx_outputs, &snapshot);
-    let lower = |api: &ort::OrtApi, graph: &OrtGraphSnapshot, bindings: &GraphSidecars| {
+    // Optimizing a partition may fail even after a successful rewrite.
+    // Retry from the original representation with a fresh report.
+    let lower = |#[cfg(feature = "fusion-ablation")]
+                 policy: &nxrt_optimizer::ablation::Ablation,
+                 api: &ort::OrtApi,
+                 graph: &OrtGraphSnapshot,
+                 bindings: &GraphSidecars| {
         build_graph(
+            #[cfg(feature = "fusion-ablation")]
+            policy,
             api,
             graph,
             bindings,
@@ -71,24 +80,49 @@ pub(crate) unsafe fn build_plan(
             immutable_sources,
         )
     };
+    let select = |api: &ort::OrtApi, graph: &OrtGraphSnapshot, bindings: &GraphSidecars| {
+        #[cfg(feature = "fusion-ablation")]
+        let candidate = ablation.staged();
+        if let Some(nodes) = optimize::partition(
+            #[cfg(feature = "fusion-ablation")]
+            &candidate,
+            api,
+            graph,
+            bindings,
+            |api, graph, bindings| {
+                lower(
+                    #[cfg(feature = "fusion-ablation")]
+                    &candidate,
+                    api,
+                    graph,
+                    bindings,
+                )
+            },
+        ) {
+            #[cfg(feature = "fusion-ablation")]
+            ablation.publish(candidate);
+            Ok(nodes)
+        } else {
+            lower(
+                #[cfg(feature = "fusion-ablation")]
+                ablation,
+                api,
+                graph,
+                bindings,
+            )
+        }
+    };
     let legacy = snapshot
         .nodes
         .keys()
         .any(|&id| below_current_opset(&snapshot, id));
     let nodes = if legacy {
         optimize::current(api, &snapshot, &sidecars, |api, graph, bindings, _| {
-            match optimize::partition(api, graph, bindings, lower) {
-                Some(nodes) => Ok(nodes),
-                None => lower(api, graph, bindings),
-            }
+            select(api, graph, bindings)
         })?
     } else {
-        match optimize::partition(api, &snapshot, &sidecars, lower) {
-            Some(nodes) => nodes,
-            None => lower(api, &snapshot, &sidecars)?,
-        }
+        select(api, &snapshot, &sidecars)?
     };
-
     let has_control_flow = any_control_flow(&nodes);
     let has_compile_barrier = has_compile_barrier(&nodes);
     let mut plan = Plan::new(nodes);
@@ -452,6 +486,7 @@ fn initializer_scope(
     reason = "explicit graph snapshot and root/enclosing binding scopes"
 )]
 fn build_graph(
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
     api: &ort::OrtApi,
     snapshot: &OrtGraphSnapshot,
     sidecars: &GraphSidecars,
@@ -610,6 +645,8 @@ fn build_graph(
         for ((_, attr_name), child) in subgraphs {
             let child_sidecars = &sidecars.subgraphs[&(id, attr_name.clone())];
             let child_nodes = build_graph(
+                #[cfg(feature = "fusion-ablation")]
+                ablation,
                 api,
                 child,
                 child_sidecars,
@@ -660,16 +697,61 @@ fn build_graph(
                 .map(|dtype| (value.name.clone(), dtype.to_onnx() as u32))
         })
         .collect();
-    crate::ops::qdq::recognize(&mut nodes, &dtypes);
+    crate::ops::qdq::recognize(
+        #[cfg(feature = "fusion-ablation")]
+        ablation,
+        &mut nodes,
+        &dtypes,
+    );
     let graph_outputs = snapshot
         .graph_output_slots
         .iter()
         .flatten()
         .map(|value| snapshot.values[value].name.clone())
         .collect();
-    crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
-    crate::ops::packed::recognize(&mut nodes, &graph_outputs)?;
+    crate::ops::lut4::recognize(
+        #[cfg(feature = "fusion-ablation")]
+        ablation,
+        &mut nodes,
+        &graph_outputs,
+    );
+    crate::ops::packed::recognize(
+        #[cfg(feature = "fusion-ablation")]
+        ablation,
+        &mut nodes,
+        &graph_outputs,
+    )?;
+    for node in &mut nodes {
+        let weight = crate::ops::weight_call::prepare(node)?;
+        node.binding = Some(crate::registry::Binding::resolve(node, weight)?);
+    }
     Ok(nodes)
+}
+
+/// Rebuild a standalone operator with ordinary initializer ownership.
+/// No source matcher, compiled partition or dynamic library survives this call.
+#[cfg(all(test, feature = "fusion-ablation"))]
+pub(crate) fn replay_fixture(graph: &nxrt_ir::Graph, input: &str, output: &str) -> Vec<NodeDesc> {
+    nxrt_ep_api::abi::with_ort_graph(graph, |api, raw| {
+        // SAFETY: both captures use the same live projection. build_graph
+        // copies initializer bytes before leaving the callback.
+        let snapshot = unsafe { OrtGraphSnapshot::from_ort(api, raw) }?;
+        let sidecars = unsafe { GraphSidecars::capture(api, raw, &snapshot, &HashMap::new()) }?;
+        build_graph(
+            &Default::default(),
+            api,
+            &snapshot,
+            &sidecars,
+            &HashMap::from([(input.into(), 0)]),
+            &HashMap::from([(output.into(), 0)]),
+            &HashSet::new(),
+            &HashMap::new(),
+            true,
+            false,
+        )
+    })
+    .expect("project reloaded graph")
+    .expect("build reloaded call")
 }
 
 fn tensor_ref(name: String, source: Src, ctx_index: usize, init: Option<InitData>) -> TensorRef {

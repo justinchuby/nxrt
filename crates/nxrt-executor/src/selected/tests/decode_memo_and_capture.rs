@@ -1428,7 +1428,7 @@ fn an_external_output_binding_for_a_producer_less_value_is_seeded_every_run() {
             let region = lanes.activate(regions, 0).unwrap();
             // SAFETY: the live binding owns the only write loan until completion.
             RegionOutputs::routed(1, &[], |outputs| unsafe {
-                region.run(&[("x", RegionFeed::Tensor(&x_val))], &[], ports, &mut [], &mut [], outputs)
+                region.run(&[("x", RegionFeed::Tensor(&x_val))], &[], &[], ports, &mut [], &mut [], outputs)
             })
             .unwrap();
         }
@@ -1745,7 +1745,7 @@ fn growing_kv_paths_are_not_pinned_and_stay_vetoed() {
 #[test]
 fn executor_pin_fixed_capacity_kv_admits_gqa() {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     graph.set_opset_import("com.microsoft", 1);
 
     let sym = Dim::Symbolic;
@@ -1844,7 +1844,7 @@ fn executor_pin_fixed_capacity_kv_admits_gqa() {
                 &[DataType::Float32],
                 &[false],
                 &[None],
-                17,
+                29,
                 exec.kernel_shape_facts[pi],
                 &mut exec.provider_artifacts,
                 exec.ep.as_ref(),
@@ -1899,16 +1899,16 @@ fn executor_pin_fixed_capacity_kv_admits_gqa() {
 fn einsum_lowered_weight_owner_is_shared_by_shapes_and_isolated_by_sessions() {
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-        ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, MemoryAuthority,
+        AllocationRegistry,
     };
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
         nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
@@ -2059,24 +2059,24 @@ mod einsum_workspace_tests {
     use super::*;
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-        ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, MemoryAuthority,
+        AllocationRegistry,
     };
     struct Fixture {
-        books: Arc<LedgerGovernor>,
-        manager: ProcessMemoryManager,
+        books: Arc<MemoryLedger>,
+        manager: AllocationRegistry,
         pool: HostWorkspacePool,
         provider: Arc<dyn ExecutionProvider>,
     }
     impl Fixture {
         fn new(capacity: u64) -> Self {
-            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 capacity,
                 0,
             )));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
             let resources = nxrt_ep_cpu::CpuMemoryResources::new(
                 nxrt_ep_cpu::DerivedWeightMemory::governed(
@@ -2269,16 +2269,16 @@ fn plugin_cpu_fallback_accumulators_share_the_prepared_graph_peak() {
 fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-        ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, MemoryAuthority,
+        AllocationRegistry,
     };
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         80,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
         nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
@@ -2524,9 +2524,9 @@ fn nested_gemm_borrows_and_grows_the_real_parent_peak() {
                 .values()
                 .flat_map(|child| &child.compiled)
             {
-                assert!(child.exec.workspaces.active().unwrap().step.is_none());
-                assert!(child.exec.workspaces.active().unwrap().persistent.is_none());
-                assert!(child.exec.parent_workspace_policy.is_none());
+                assert!(child.direct().workspaces.active().unwrap().step.is_none());
+                assert!(child.direct().workspaces.active().unwrap().persistent.is_none());
+                assert!(child.direct().parent_workspace_policy.is_none());
             }
         }
     }
@@ -2536,17 +2536,17 @@ fn nested_gemm_borrows_and_grows_the_real_parent_peak() {
 fn nested_gemm_uses_step_peak_without_clobbering_persistent_workspace() {
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-        ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, MemoryAuthority,
+        AllocationRegistry,
     };
     for persistent_bytes in [16, 32] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             persistent_bytes + 40,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
@@ -2634,16 +2634,16 @@ fn nested_gemm_uses_step_peak_without_clobbering_persistent_workspace() {
 fn sequential_gemm_layouts_share_managed_peak_and_reuse_on_next_run() {
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-        ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, MemoryAuthority,
+        AllocationRegistry,
     };
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         80,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
         nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
@@ -2805,11 +2805,11 @@ fn sequential_nbits_half_activations_share_one_funded_peak() {
 fn check_sequential_nbits_funded_peak() {
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-        ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, MemoryAuthority,
+        AllocationRegistry,
     };
     let mut graph = Graph::new();
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let a = graph.create_named_value("a", DataType::Float16, static_shape([2, 16]));
     let b = graph.create_named_value("b", DataType::Uint8, static_shape([8, 1, 8]));
     let c = graph.create_named_value("c", DataType::Uint8, static_shape([2, 1, 8]));
@@ -2830,7 +2830,7 @@ fn check_sequential_nbits_funded_peak() {
             vec![Some(lhs), Some(rhs), Some(scales)],
             vec![out],
         );
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (name, value) in [("K", k), ("N", n), ("bits", 4), ("block_size", 16)] {
             node.attributes
                 .insert(name.into(), nxrt_ir::Attribute::Int(value));
@@ -2874,13 +2874,13 @@ fn check_sequential_nbits_funded_peak() {
         super::bindings::merge_workspace_peak(&mut peak, requirement);
     }
     assert!(peak.capacity.minimum() > 0);
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         peak.capacity.minimum(),
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
         nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))

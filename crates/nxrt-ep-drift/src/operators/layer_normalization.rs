@@ -123,7 +123,7 @@ pub(super) struct Spec {
     outputs: Vec<bool>,
 }
 
-const GROUP_SWISH: &str = "GroupNormSwish";
+pub(crate) const GROUP_SWISH: &str = "GroupNormSwish";
 
 pub(super) struct FuseSwish {
     pub tensor_ops: bool,
@@ -136,9 +136,9 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
     fn run(
         &self,
         g: &mut Graph,
-        ctx: &nxrt_ir::graph_rewrite::PassContext,
+        _: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        if ctx.requires_serializable_graph() || !g.captured_inputs_by_node().is_empty() {
+        if !g.captured_inputs_by_node().is_empty() {
             return Ok(());
         }
         let groups: Vec<_> = g
@@ -161,7 +161,8 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
                     return None;
                 }
                 crate::elementary_contrib::Spec::claim(gate, g, version)?;
-                let mut spec = Spec::claim_channel(norm, g, g.effective_opset(norm)?)?;
+                let version = g.effective_opset(norm)?;
+                let spec = Spec::claim_channel(norm, g, version)?;
                 let mut ids = vec![norm.id(), gate.id()];
                 let mut inputs = norm.inputs().to_vec();
                 let add = if matches!(
@@ -178,20 +179,32 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
                 } else {
                     None
                 };
-                spec.swish = Some(Swish {
-                    alpha: alpha.to_bits(),
-                    add,
-                });
                 let mut fused = Node::new(gate.id(), GROUP_SWISH, inputs, vec![gate.outputs()[0]?]);
                 fused.set_domain(crate::drift::DRIFT_DOMAIN);
                 fused.version = Some(1);
-                fused.set_required_runtime_artifact(Arc::new(spec));
+                // Preserve the affine convention of the original GroupNormalization.
+                fused.attributes.clone_from(&norm.attributes);
+                fused.attributes.insert(
+                    "norm_opset".into(),
+                    Attribute::Int(version.try_into().ok()?),
+                );
+                fused
+                    .attributes
+                    .insert("alpha".into(), Attribute::Float(alpha));
+                fused.attributes.insert(
+                    "residual".into(),
+                    Attribute::Int(match add {
+                        None => 0,
+                        Some(Residual::Dense) => 1,
+                        Some(Residual::Channel) => 2,
+                    }),
+                );
+                Spec::claim_channel(&fused, g, 1)?;
                 Some((ids, fused))
             })
             .collect();
         if !groups.is_empty() {
-            g.ensure_opset_import(crate::drift::DRIFT_DOMAIN, 1);
-            g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
+            crate::drift::rewrite::install(g, groups)?;
         }
         Ok(())
     }
@@ -233,6 +246,23 @@ impl Spec {
     }
 
     fn new(node: &Node, opset: u64, rank: usize) -> Result<Self> {
+        if !(1..=4).contains(&rank) {
+            return Err(failure("bind X with rank 1 through 4"));
+        }
+        let (axis, epsilon) = Self::layer_parameters(node, opset, rank)?;
+        Ok(Self {
+            kind: Kind::Layer,
+            axis,
+            epsilon,
+            bias: node.inputs().get(2).is_some_and(Option::is_some),
+            swish: None,
+            outputs: node.outputs().iter().map(Option::is_some).collect(),
+        })
+    }
+
+    /// Graph lowering can compact singleton dimensions before emission.
+    /// Keep logical-axis validation independent of the physical rank limit.
+    pub(crate) fn layer_parameters(node: &Node, opset: u64, rank: usize) -> Result<(usize, f32)> {
         if opset < 17
             || !matches!(node.inputs(), [Some(_), Some(_)] | [Some(_), Some(_), _])
             || !matches!(node.outputs(), [Some(_)] | [Some(_), _] | [Some(_), _, _])
@@ -250,9 +280,6 @@ impl Spec {
         {
             return Err(failure("stash_type must be FLOAT (1) on Drift"));
         }
-        if !(1..=4).contains(&rank) {
-            return Err(failure("bind X with rank 1 through 4"));
-        }
         let axis = match node.attr("axis") {
             None => -1,
             Some(axis) => axis.as_int().ok_or_else(|| failure("axis must be INT"))?,
@@ -261,14 +288,7 @@ impl Spec {
             .map_err(|_| failure(format_args!("axis {axis} is invalid for rank {rank}")))?[0];
         let epsilon = Self::epsilon(node)
             .ok_or_else(|| failure("epsilon must be a finite nonnegative FLOAT"))?;
-        Ok(Self {
-            kind: Kind::Layer,
-            axis,
-            epsilon,
-            bias: node.inputs().get(2).is_some_and(Option::is_some),
-            swish: None,
-            outputs: node.outputs().iter().map(Option::is_some).collect(),
-        })
+        Ok((axis, epsilon))
     }
 
     fn epsilon(node: &Node) -> Option<f32> {
@@ -337,6 +357,24 @@ impl Spec {
             bias: false,
             swish: None,
             outputs: node.outputs().iter().map(Option::is_some).collect(),
+        })
+    }
+
+    /// Fixed last-axis FP32 calls carry their validated epsilon directly.
+    pub(crate) fn last_axis_fp32_rms(rank: usize, epsilon: f32) -> Option<Self> {
+        if !epsilon.is_finite() || epsilon < 0. {
+            return None;
+        }
+        Some(Self {
+            kind: Kind::Rms {
+                simplified: false,
+                stash: 0,
+            },
+            axis: rank.checked_sub(1)?,
+            epsilon,
+            bias: false,
+            swish: None,
+            outputs: vec![true],
         })
     }
 
@@ -907,34 +945,61 @@ MAIN_FUNCTION($0) {{
     }
 
     pub(super) fn claim_channel(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
-        if node.op_type == GROUP_SWISH
-            && node.domain() == crate::drift::DRIFT_DOMAIN
-            && graph.owns_required_runtime_artifact(node)
-        {
-            let spec = node.runtime_artifact::<Self>()?;
-            let add = spec.swish?.add;
+        if node.op_type == GROUP_SWISH {
+            if opset != 1 || !crate::drift::rewrite::dense_call(graph, node, GROUP_SWISH) {
+                return None;
+            }
+            let mut norm = node.clone();
+            let version = u64::try_from(norm.attributes.remove("norm_opset")?.as_int()?).ok()?;
+            let alpha = norm.attributes.remove("alpha")?.as_float()?;
+            if !(18..=29).contains(&version) || !alpha.is_finite() {
+                return None;
+            }
+            let add = match norm.attributes.remove("residual")?.as_int()? {
+                0 => None,
+                1 if version >= 21 => Some(Residual::Dense),
+                2 if version >= 21 => Some(Residual::Channel),
+                _ => return None,
+            };
             let [Some(x), rest @ ..] = node.inputs() else {
                 return None;
             };
-            if rest.len() != 2 + usize::from(add.is_some()) || rest.iter().any(Option::is_none) {
-                return None;
-            }
-            let x = *x;
-            let [Some(y)] = *node.outputs() else {
+            let [Some(y)] = node.outputs() else {
                 return None;
             };
-            let dtype = graph.value(x).dtype();
-            if !matches!(dtype, DataType::Float16 | DataType::BFloat16)
-                || rest
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .chain([y])
-                    .any(|id| graph.value(id).dtype() != dtype)
+            let lhs = graph.try_value(*x)?;
+            let out = graph.try_value(*y)?;
+            if !matches!(lhs.dtype(), DataType::Float16 | DataType::BFloat16)
+                || lhs.tensor_shape()? != out.tensor_shape()?
+                || rest.len() != 2 + usize::from(add.is_some())
             {
                 return None;
             }
-            return Some(spec.clone());
+            if let Some(mode) = add {
+                let rhs = graph.try_value(rest[0]?)?;
+                if rhs.dtype() != lhs.dtype()
+                    || !mode.matches(
+                        lhs.tensor_shape()?,
+                        rhs.tensor_shape()?,
+                        nxrt_ir::Dim::Static(1),
+                    )
+                {
+                    return None;
+                }
+            }
+            norm.set_domain("");
+            norm.op_type = "GroupNormalization".into();
+            norm.version = None;
+            norm.set_inputs(vec![Some(*x), rest[rest.len() - 2], rest[rest.len() - 1]]);
+            let mut spec = Self::channel(&norm, graph, version)?;
+            if !channel_storage_supported(&spec.kind, storage(lhs.dtype())?) {
+                return None;
+            }
+            spec.swish = Some(Swish {
+                alpha: alpha.to_bits(),
+                add,
+            });
+            return Some(spec);
         }
         let spec = Self::channel(node, graph, opset)?;
         let dtype = graph.value(node.inputs()[0]?).dtype();
@@ -2208,12 +2273,22 @@ fn group_swish_only_replaces_private_supported_edges() {
         for tensor_ops in [false, true] {
             let pass = FuseSwish { tensor_ops };
             let mut candidate = g.clone();
-            pass.run(&mut candidate, &PassContext::new()).unwrap();
             let fused = dtype == DataType::Float16 || tensor_ops && dtype == DataType::BFloat16;
+            if fused {
+                crate::drift::rewrite::controlled(&pass, &mut candidate);
+            } else {
+                pass.run(&mut candidate, &PassContext::new()).unwrap();
+            }
             assert_eq!(candidate.nodes().len(), if fused { 1 } else { 2 });
             if fused {
+                let candidate = crate::drift::rewrite::reload(candidate);
                 let n = candidate.nodes().values().next().unwrap();
-                assert_eq!(n.inputs(), &[Some(x), Some(gamma), Some(beta)]);
+                assert!(n.input_values().eq(candidate.inputs().iter().copied()));
+                let mut invalid = n.clone();
+                invalid
+                    .attributes
+                    .insert("residual".into(), Attribute::Int(1));
+                assert!(Spec::claim_channel(&invalid, &candidate, 1).is_none());
                 assert_eq!(
                     Spec::claim_channel(n, &candidate, 1)
                         .unwrap()

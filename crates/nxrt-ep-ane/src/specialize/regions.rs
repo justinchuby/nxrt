@@ -60,7 +60,7 @@ pub(super) enum Region {
         parts: Vec<Band>,
     },
     Stack(Vec<ValueId>),
-    UnitVector(ValueId),
+    UnitVector(ValueId, i64),
     Normalize(ValueId, f32),
     MagnitudePower(ValueId, f32),
     Sigmoid(ValueId),
@@ -130,7 +130,7 @@ impl Region {
             | Self::PermuteView { source, .. }
             | Self::Sigmoid(source)
             | Self::Mean(source, _)
-            | Self::UnitVector(source)
+            | Self::UnitVector(source, _)
             | Self::Normalize(source, _)
             | Self::MagnitudePower(source, _) => source,
         })
@@ -428,7 +428,7 @@ impl Region {
                     )
                     && [scores, id]
                         .iter()
-                        .all(|&v| !g.outputs().contains(&v) && g.consumers(v).len() == 1)
+                        .all(|&v| nxrt_optimizer::selection::private_reader(g, v).is_some())
                     && let [q, k, v] = [input(mm, 0)?, input(mm, 1)?, input(n, 1)?]
                     && let [batch, heads, rows, width] = dims(g, q)?[..]
                     && let [kb, kh, kw, keys] = dims(g, k)?[..]
@@ -552,6 +552,30 @@ impl Region {
                 Ok(Some(Self::Stack(values)))
             }
             "Div"
+                if let Ok(max) = prev(input(n, 1)?, "Max")
+                    && let Ok(norm) = prev(input(max, 0)?, "ReduceL2")
+                    && input(norm, 0)? == id =>
+            {
+                let shape = dims(g, id)?;
+                if !matches!(shape.len(), 4 | 5)
+                    || [n, max]
+                        .iter()
+                        .any(|p| p.inputs().len() != 2 || !p.attributes.is_empty())
+                    || !volume::channel_norm(g, norm, shape.len())?
+                    || !scalar_float(g, input(max, 1)?)
+                        .is_ok_and(|f| f > 0. && f <= f16::from_bits(1).to_f32())
+                    || dims(g, n.output_values().next().ok_or("missing Div output")?)? != shape
+                {
+                    return Ok(None);
+                }
+                let mut reduced = shape;
+                reduced[1] = 1;
+                if dims(g, input(max, 0)?)? != reduced || dims(g, input(n, 1)?)? != reduced {
+                    return Ok(None);
+                }
+                Ok(Some(Self::UnitVector(id, 1)))
+            }
+            "Div"
                 if let Ok(expand) = prev(input(n, 1)?, "Expand")
                     && let Ok(clip) = prev(input(expand, 0)?, "Clip")
                     && let Ok(root) = prev(input(clip, 0)?, "Pow") =>
@@ -590,7 +614,7 @@ impl Region {
                 {
                     return Ok(None);
                 }
-                Ok(Some(Self::UnitVector(id)))
+                Ok(Some(Self::UnitVector(id, -1)))
             }
             "Reshape"
                 if let Some(src) = video_feed(g, id)
@@ -944,7 +968,7 @@ impl Region {
     }
 }
 impl Compiler<'_> {
-    pub(super) fn region(&mut self, r: Region, out: ValueId) -> Result<Tensor> {
+    pub(super) fn region(&mut self, r: Region, out: ValueId, physical: &[usize]) -> Result<Tensor> {
         let (&first, rest) = r
             .sources()
             .split_first()
@@ -1095,27 +1119,26 @@ impl Compiler<'_> {
                 let joined = b.concat(&columns.iter().collect::<Vec<_>>(), 1, false)?;
                 reshape(b, &joined, &shape)
             }
-            Region::UnitVector(_) => {
+            Region::UnitVector(_, axis) => {
                 // The declared floor is below every nonzero FP16 magnitude.
                 // Scale first to avoid squaring large or tiny activations. The
                 // smallest nonzero scaled norm is 2^-24 / 2^-14 = 2^-10.
-                if x.shape() != shape {
+                if x.shape() != shape
+                    && !(axis == 1
+                        && shape.len() == 5
+                        && dense_video_shape(&shape).is_some_and(|s| x.shape() == s))
+                {
                     return Err("unit-vector reduction requires untiled input".into());
                 }
-                let peak = b.reduction_maximum(&b.absolute(&x)?, &[-1])?;
+                let peak = b.reduction_maximum(&b.absolute(&x)?, &[axis])?;
                 let scale = b.maximum(&peak, &scalar(b, f16::MIN_POSITIVE.to_f32())?)?;
                 let scaled = b.division(&x, &scale)?;
-                let norm = b.reduction_l2_norm(&scaled, &[-1])?;
+                let norm = b.reduction_l2_norm(&scaled, &[axis])?;
                 Ok(b.division(&scaled, &b.maximum(&norm, &scalar(b, 1. / 1024.)?)?)?)
             }
-            Region::PermuteView { extents, order, .. } => movement::permute_view(
-                b,
-                x,
-                &extents,
-                &order,
-                &surface_shape(g, out, shape),
-                terminal(g, out),
-            ),
+            Region::PermuteView { extents, order, .. } => {
+                movement::permute_view(b, x, &extents, &order, physical, terminal(g, out))
+            }
             Region::ProjectionSlice {
                 index,
                 heads,

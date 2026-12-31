@@ -99,7 +99,7 @@
     "src/json/compiler.rs": "47e38472292a6da2e2c26053a5f8dfb3b3c06b8acbc5c000da0bdae808262f4a",
     "src/json/context_ref.rs": "df3be3a641460c0368f4b6aea11452ddee32da15c889eab66635f86710ac9e89",
     "src/json/shared_context.rs": "eeb516d239fac0e3ed0912b5b43d1d427f0e0c8c447dcb7dff5a21dc4c3a602e",
-    "src/lib.rs": "6f8e8f8fbcd1104bb047fd878fc88877ba3df58dca2e5b0a960c08f69696c662",
+    "src/lib.rs": "42e6219d201d4d16a984322e81b728ee0feaa49caaa805fc7900894864d11e0e",
     "src/tokenparser.rs": "0c2bc551fdca0e32e395f0e4cd626025cb951203504a65ee98f24eaf86119b94"
   },
   "omitted_files": {
@@ -116,7 +116,7 @@
     "edition": "2021"
   },
   "maintained_file_sha256": {
-    "Cargo.toml": "a7b85585c3aa6c20e64505166b03d76ecd8bd28150c64f2e6ed7d3fc772e209b",
+    "Cargo.toml": "14a9aaaf0cffe20aa29b4fc36d56bfbf2ff2cffb279b55453456ee1477657a2a",
     "tests/registry_surface.rs": "75714f0563839fc4ee7b7d90a073af0f08ad6e797ad2846d11bb2d075e8b60d8"
   }
 }

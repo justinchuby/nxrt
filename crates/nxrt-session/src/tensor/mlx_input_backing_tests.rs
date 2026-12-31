@@ -8,8 +8,8 @@ use nxrt_ir::{Dim, Graph, Node, NodeId};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::{AllocationIdentity, DeviceKey, MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, LeaseLedger, LedgerGovernor, MemoryAuthorityId, MemoryGovernor, MemoryLease,
-    ProcessMemoryManager,
+    AllocationRegistry, HolderId, LeaseLedger, MemoryAuthority, MemoryAuthorityId, MemoryLease,
+    MemoryLedger,
 };
 use std::sync::{
     Arc,
@@ -21,11 +21,11 @@ use std::sync::{
 mod staged_kv_tail;
 
 struct Books {
-    inner: LedgerGovernor,
+    inner: MemoryLedger,
     requests: AtomicUsize,
 }
 
-impl MemoryGovernor for Books {
+impl MemoryAuthority for Books {
     fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
         self.inner.authority_id(tier)
     }
@@ -127,7 +127,7 @@ fn run(session: &mut crate::InferenceSession, binding: &mut DeviceIoBinding, val
         "native output must not donate or overwrite the mutable caller input"
     );
 }
-fn contains(manager: &ProcessMemoryManager, identity: AllocationIdentity) -> bool {
+fn contains(manager: &AllocationRegistry, identity: AllocationIdentity) -> bool {
     manager
         .snapshot()
         .unwrap()
@@ -135,11 +135,7 @@ fn contains(manager: &ProcessMemoryManager, identity: AllocationIdentity) -> boo
         .iter()
         .any(|allocation| allocation.identity == identity)
 }
-fn released(
-    manager: &ProcessMemoryManager,
-    memory: &CpuBufferMemory,
-    identity: AllocationIdentity,
-) {
+fn released(manager: &AllocationRegistry, memory: &CpuBufferMemory, identity: AllocationIdentity) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         memory.trim_idle(u64::MAX).unwrap();
@@ -186,9 +182,9 @@ fn check(compiled: bool) {
     }
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
     assert!(page > 0);
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let books = Arc::new(Books {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 64 << 20, 0)),
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 64 << 20, 0)),
         requests: AtomicUsize::new(0),
     });
     let memory = CpuBufferMemory::governed(&manager, books.clone()).unwrap();
@@ -385,9 +381,9 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
     );
     scatter.attributes.insert("axis".into(), Attribute::Int(2));
     g.insert_node(scatter);
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let books = Arc::new(Books {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 64 << 20, 0)),
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 64 << 20, 0)),
         requests: AtomicUsize::new(0),
     });
     let memory = CpuBufferMemory::governed(&manager, books).unwrap();
@@ -599,9 +595,9 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
     use nxrt_ir::{Attribute, static_shape};
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
     let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let books = Arc::new(Books {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 64 << 20, 0)),
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 64 << 20, 0)),
         requests: AtomicUsize::new(0),
     });
     let memory = CpuBufferMemory::governed(&manager, books).unwrap();
@@ -1412,14 +1408,9 @@ fn completion_gate(mode: u32, scoped: bool) {
     let (returned_tx, returned_rx) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let books = Arc::new(Books {
-            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
-                DeviceKey::HOST,
-                0,
-                64 << 20,
-                0,
-            )),
+            inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 64 << 20, 0)),
             requests: AtomicUsize::new(0),
         });
         let memory = CpuBufferMemory::governed(&manager, books.clone()).unwrap();
@@ -1689,8 +1680,8 @@ struct MixedFixture {
     session: crate::InferenceSession,
     shape: [usize; 1],
     memory: CpuBufferMemory,
-    manager: ProcessMemoryManager,
-    books: Arc<LedgerGovernor>,
+    manager: AllocationRegistry,
+    books: Arc<MemoryLedger>,
 }
 
 enum MixedGraph {
@@ -1702,8 +1693,8 @@ enum MixedGraph {
 fn mixed_fixture(graph: MixedGraph, scoped: bool) -> MixedFixture {
     use nxrt_ir::{Attribute, static_shape};
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 << 20,

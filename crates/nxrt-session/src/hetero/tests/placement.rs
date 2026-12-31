@@ -251,7 +251,7 @@ fn ordered_executor_keeps_automatic_cuda_string_split_but_not_in_strict_mode() {
 
 fn if_with_captured_inputs(cond_name: &str, then_branch: Graph, else_branch: Graph) -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     let cond = graph.create_named_value(cond_name, DataType::Bool, vec![]);
     let output = graph.create_named_value("y", DataType::Float32, static_shape([4]));
@@ -1317,9 +1317,9 @@ fn automatic_whole_host_offer_binds_once_without_ordinary_preparation() {
 fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-    let manager = ProcessMemoryManager::new().unwrap();
-    let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
+    let manager = AllocationRegistry::new().unwrap();
+    let ledger = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,
@@ -1437,15 +1437,15 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
                 ep: EpId(u32::from(ordered)),
                 provider: provider.clone(),
             };
-            let error = execute(
-                &routes.program.plan,
-                &graph,
-                &Arc::new(WeightStore::new()),
-                &[slot],
-                &[("x", &input)],
-                &limits,
-            )
-            .expect_err("ordinary placement must retain the initializer store used for discovery");
+            let error = routes
+                .program
+                .plan
+                .clone()
+                .into_session(&graph, &Arc::new(WeightStore::new()), &[slot], &limits)
+                .and_then(|mut session| session.run(&[("x", &input)]))
+                .expect_err(
+                    "ordinary placement must retain the initializer store used for discovery",
+                );
             assert!(
                 error
                     .to_string()
@@ -1505,9 +1505,9 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
 fn ordered_host_resources_allow_compiled_offers_without_funding_an_unused_fallback() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,

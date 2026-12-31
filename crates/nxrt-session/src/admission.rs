@@ -4,27 +4,30 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Point-in-time counts. Zero active calls does not imply zero resident resources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AdmissionSnapshot {
+pub struct ConcurrencySnapshot {
     pub limit: u32,
     pub active: u32,
 }
 
-/// Shared by explicit opt-in only. Admission never queues work or waits for a
+/// Shared by explicit opt-in only. ConcurrencyLimiter never queues work or waits for a
 /// running model. Hosts can close admission before observing the drain count.
 #[derive(Clone, Debug)]
-pub struct Admission(Arc<Mutex<AdmissionSnapshot>>);
+pub struct ConcurrencyLimiter(Arc<Mutex<ConcurrencySnapshot>>);
 
-impl Admission {
+impl ConcurrencyLimiter {
     pub fn new(limit: u32) -> Self {
-        Self(Arc::new(Mutex::new(AdmissionSnapshot { limit, active: 0 })))
+        Self(Arc::new(Mutex::new(ConcurrencySnapshot {
+            limit,
+            active: 0,
+        })))
     }
 
-    fn counts(&self) -> MutexGuard<'_, AdmissionSnapshot> {
+    fn counts(&self) -> MutexGuard<'_, ConcurrencySnapshot> {
         // No external code or fallible work executes under this lock.
         self.0.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
-    pub fn snapshot(&self) -> AdmissionSnapshot {
+    pub fn snapshot(&self) -> ConcurrencySnapshot {
         *self.counts()
     }
 
@@ -34,7 +37,7 @@ impl Admission {
     }
 
     /// Hold the permit until synchronous completion, including error paths.
-    pub fn try_enter(&self) -> Result<CallPermit<'_>, AdmissionSnapshot> {
+    pub fn try_enter(&self) -> Result<CallPermit<'_>, ConcurrencySnapshot> {
         let mut counts = self.counts();
         if counts.active >= counts.limit {
             return Err(*counts);
@@ -45,7 +48,7 @@ impl Admission {
 }
 
 #[must_use = "retain the permit through completion"]
-pub struct CallPermit<'a>(&'a Admission);
+pub struct CallPermit<'a>(&'a ConcurrencyLimiter);
 
 impl Drop for CallPermit<'_> {
     fn drop(&mut self) {
@@ -59,7 +62,7 @@ mod tests {
 
     #[test]
     fn reducing_shared_grants_does_not_invalidate_admitted_calls() {
-        let host = Admission::new(2);
+        let host = ConcurrencyLimiter::new(2);
         let sibling = host.clone();
         let first = host.try_enter().unwrap();
         let second = sibling.try_enter().unwrap();
@@ -70,7 +73,7 @@ mod tests {
                     sibling.set_limit(0);
                     assert_eq!(
                         sibling.snapshot(),
-                        AdmissionSnapshot {
+                        ConcurrencySnapshot {
                             limit: 0,
                             active: 2
                         }

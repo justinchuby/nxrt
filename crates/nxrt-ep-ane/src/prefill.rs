@@ -20,6 +20,8 @@ mod parallel;
 pub use parallel::ProjectionBudget;
 mod pipeline;
 pub use pipeline::PipelineTiming;
+#[cfg(all(test, feature = "fusion-ablation"))]
+mod replay;
 mod residual;
 mod rotary;
 mod tiles;
@@ -125,31 +127,11 @@ impl Profile {
         }
     }
     fn candidate(self, g: &Graph, n: &Node) -> bool {
-        if n.runtime_artifact::<chain::Pair>().is_some() {
-            return g.owns_required_runtime_artifact(n);
+        if chain::matches(n) {
+            return chain::select(g, n, self).is_some();
         }
-        if n.attr(norm::POST).is_some()
-            && !matches!(n.inputs().last(),Some(Some(id)) if g.is_constant_initializer(*id) && g.value(*id).dtype()==DataType::Float32)
-        {
-            return false;
-        }
-        if matches!(n.op_type.as_str(), norm::MULTI | norm::LINEAR) {
-            return self.linear_prefill
-                && residual::projection_inputs(n).is_some_and(|slot| {
-                    n.inputs()[slot + rotary::cache_inputs(n)].is_some_and(|id| {
-                        g.is_constant_initializer(id) && g.value(id).dtype() == DataType::Float32
-                    }) && if n.op_type == norm::LINEAR {
-                        packed::candidate(g, &residual::plain(n))
-                    } else {
-                        multi::candidate(g, &residual::plain(n))
-                    }
-                });
-        }
-        if n.op_type == residual::LINEAR {
-            return self.linear_prefill
-                && residual::projection_inputs(n) == Some(2)
-                && n.inputs()[2].is_some_and(|id| g.value(id).dtype() == DataType::Float32)
-                && packed::candidate(g, &residual::plain(n));
+        if residual::is_boundary(n) {
+            return residual::select(g, n, self);
         }
         // MatMul with an invariant rank-two RHS preserves every leading
         // activation axis. Batched RHS and overridable weights stay on Host.
@@ -469,6 +451,8 @@ impl Counters {
     }
 }
 pub struct MixedPrecisionProvider {
+    #[cfg(feature = "fusion-ablation")]
+    ablation: nxrt_optimizer::ablation::Ablation,
     host: Arc<dyn ExecutionProvider>,
     profile: Profile,
     packed: Option<PackedTarget>,
@@ -484,6 +468,12 @@ pub struct MixedPrecisionProvider {
     counters: Arc<Counters>,
 }
 impl MixedPrecisionProvider {
+    #[cfg(feature = "fusion-ablation")]
+    pub fn with_ablation(mut self, policy: nxrt_optimizer::ablation::Ablation) -> Self {
+        self.ablation = policy.with_registry(crate::fusion::Rules::RULES);
+        self
+    }
+
     /// Opt in to FP16 internal arithmetic with F32 graph boundaries.
     pub fn new(host: Arc<dyn ExecutionProvider>, profile: Profile) -> Result<Self> {
         profile.validate()?;
@@ -502,6 +492,8 @@ impl MixedPrecisionProvider {
     fn from_host(host: Arc<dyn ExecutionProvider>, profile: Profile, parallel: bool) -> Self {
         Self {
             parallel,
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             projection_budget: ProjectionBudget::Extra(0),
             host,
             profile,
@@ -582,6 +574,9 @@ impl MixedPrecisionProvider {
         Ok(self)
     }
     fn projection_candidate(&self, g: &Graph, n: &Node) -> bool {
+        if chain::matches(n) && self.admission.is_some() {
+            return false;
+        }
         self.profile.candidate(g, n)
             || (self.peer_prefill.is_some()
                 && (packed::prefill_candidate(g, n) || multi::candidate(g, n)))
@@ -722,8 +717,8 @@ impl Region {
     }
 
     fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
-        if let Some(pair) = node.runtime_artifact::<chain::Pair>() {
-            return pair.region(shapes);
+        if chain::matches(node) {
+            return chain::parse(node, shapes);
         }
         if let Some(bias) = dense_projection(node) {
             let [x, w, rest @ ..] = shapes else {
@@ -2476,7 +2471,10 @@ impl ExecutionProvider for MixedPrecisionProvider {
         d: &[DataType],
         l: &[TensorLayout],
     ) -> KernelMatch {
-        if n.runtime_artifact::<chain::Pair>().is_some() {
+        if chain::matches(n) {
+            if v != 1 || self.admission.is_some() || !chain::supports(n, self.profile, s, d, l) {
+                return KernelMatch::unsupported("invalid ANE projection pair");
+            }
             return KernelMatch::Supported {
                 cost: ep::Cost::ZERO,
                 workspace_planning: ep::WorkspacePlanning::None,
@@ -2492,6 +2490,25 @@ impl ExecutionProvider for MixedPrecisionProvider {
             KernelMatch::unsupported,
         ) {
             return matched;
+        }
+        if residual::is_boundary(n)
+            && (v != 1
+                || n.version.is_some_and(|rev| rev != 1)
+                || !n.overload.is_empty()
+                || n.has_runtime_artifact()
+                || residual::projection_inputs(n).is_none()
+                || n.inputs().iter().enumerate().any(|(i, slot)| {
+                    slot.is_some()
+                        && l.get(i).is_some_and(|layout| {
+                            s.get(i).is_none_or(|dims| {
+                                !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, dims)
+                            })
+                        })
+                }))
+        {
+            return KernelMatch::unsupported(
+                "invalid ANE projection boundary or noncontiguous port",
+            );
         }
         if let Some(count) = residual::projection_inputs(n) {
             if d.get(count..n.inputs().len()).is_none_or(|suffix| {
@@ -2541,6 +2558,8 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 pass.set_fusion_boundary(boundary.clone());
             }
         }
+        #[cfg(feature = "fusion-ablation")]
+        let host_count = passes.len();
         passes.push(Box::new(residual::Fuse {
             profile: self.profile,
             packed: self.packed.clone(),
@@ -2551,6 +2570,12 @@ impl ExecutionProvider for MixedPrecisionProvider {
             && self.profile.min_rows.get() > 1
         {
             passes.push(Box::new(chain::Fuse(self.profile)));
+        }
+        #[cfg(feature = "fusion-ablation")]
+        {
+            let mut own = passes.split_off(host_count);
+            self.ablation.register(&mut own);
+            passes.extend(own);
         }
         passes
     }
@@ -2595,6 +2620,34 @@ impl ExecutionProvider for MixedPrecisionProvider {
         shapes: &[Vec<usize>],
         v: u64,
     ) -> Result<Box<dyn Kernel>> {
+        let boundary = residual::is_boundary(req.node);
+        if boundary
+            && (v != 1
+                || req.inputs != req.node.inputs()
+                || !residual::select(req.graph, req.node, self.profile)
+                || shapes.len() != req.inputs.len()
+                || req.inputs.iter().zip(shapes).any(|(&id, shape)| {
+                    id.is_some_and(|id| {
+                        let dims = req.graph.value(id).shape();
+                        dims.len() != shape.len()
+                            || dims
+                                .iter()
+                                .zip(shape)
+                                .any(|(d, &n)| d.as_static().is_some_and(|k| k != n))
+                    })
+                }))
+        {
+            return Err(error("invalid ANE projection boundary bindings"));
+        }
+        if chain::matches(req.node)
+            && (v != 1
+                || self.admission.is_some()
+                || req.inputs != req.node.inputs()
+                || chain::select(req.graph, req.node, self.profile)
+                    .is_none_or(|pair| pair.shapes != shapes))
+        {
+            return Err(error("invalid ANE projection pair bindings"));
+        }
         if self.profile.linear_prefill
             && self.admission.is_none()
             && req.inputs == req.node.inputs()
@@ -2633,7 +2686,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 return self.host.get_kernel(req.node, shapes, v);
             }
         }
-        if self.projection_candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
+        if boundary
+            || (self.projection_candidate(req.graph, req.node) && req.inputs == req.node.inputs())
+        {
             let residual = residual::projection_inputs(req.node);
             let heads = heads::Heads::compile(req.node, shapes)?;
             let attention = || context::Attention::compile(self.host.as_ref(), req.node, shapes);
@@ -2865,12 +2920,6 @@ impl ExecutionProvider for MixedPrecisionProvider {
     }
 }
 fn candidate(g: &Graph, n: &Node) -> bool {
-    if matches!(n.op_type.as_str(), residual::OP | norm::OP | norm::SWIGLU)
-        && residual::projection_inputs(n) == Some(4)
-    {
-        return matches!(n.inputs(),[_,_,_,_,Some(skip),..] if g.value(*skip).dtype()==DataType::Float32)
-            && candidate(g, &residual::plain(n));
-    }
     let [Some(x), Some(gate), Some(up), Some(down), biases @ ..] = n.inputs() else {
         return false;
     };
@@ -3988,11 +4037,11 @@ mod tests {
 
         use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
         use nxrt_memory_api::DeviceKey;
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
         const K: usize = 128;
-        let manager = ProcessMemoryManager::new().unwrap();
-        let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let ledger = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             16 << 20,

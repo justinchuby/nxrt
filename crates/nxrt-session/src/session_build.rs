@@ -76,7 +76,7 @@ impl BuildPlacement {
             RegionBoundary::KernelOwned {
                 admission,
                 ordered_probe: matches!(self.selection, Selection::Ordered(_)),
-                child_compiler: &|| child_compiler(self.runtime_policy()),
+                child_compiler: &|| child_compiler(self.runtime_policy(), self.hetero_enabled),
             },
         )
     }
@@ -95,8 +95,30 @@ struct SessionBuildEnvironment {
     selected: BuildEnvironment,
 }
 
-pub(crate) fn child_compiler(policy: crate::SessionRuntimePolicy) -> ChildCompiler {
-    ChildCompiler::new(move |request| mixed::compile_child(request, policy).map_err(policy_error))
+pub(crate) fn child_compiler(
+    policy: crate::SessionRuntimePolicy,
+    hetero_enabled: bool,
+) -> ChildCompiler {
+    ChildCompiler::new(move |request| {
+        mixed::build_child(request, policy, hetero_enabled)
+            .and_then(SessionPlan::into_control_flow_child)
+            .map_err(policy_error)
+    })
+}
+
+impl nxrt_executor::selected::RoutedChild for SessionPlan {
+    fn run(
+        &mut self,
+        inputs: crate::RegionInputs<'_>,
+    ) -> nxrt_executor::RuntimeResult<Vec<crate::Tensor>> {
+        self.run_inputs(inputs, None).map_err(policy_error)
+    }
+    fn set_trace_context(&mut self, trace: nxrt_tracer::TraceContext) {
+        SessionPlan::set_trace_context(self, trace);
+    }
+    fn set_release_dead_values(&mut self, enabled: bool) {
+        SessionPlan::set_release_dead_values(self, enabled);
+    }
 }
 
 fn policy_error(error: SessionError) -> nxrt_executor::RuntimeError {
@@ -847,6 +869,7 @@ pub(super) fn build_region(
     preparation: crate::PreparationOptions,
     log_growing_symbols: bool,
     environment: BuildEnvironment,
+    boundary: RegionBoundary<'_>,
 ) -> nxrt_executor::RuntimeResult<Executor> {
     prepare_for_placement(&mut graph, environment.fallback_ep.as_ref())?;
     let options = selected_options(
@@ -856,14 +879,7 @@ pub(super) fn build_region(
         &weights,
         &environment,
     );
-    Executor::build_selected(
-        graph,
-        weights,
-        ep,
-        environment,
-        options,
-        RegionBoundary::CallerProvided,
-    )
+    Executor::build_selected(graph, weights, ep, environment, options, boundary)
 }
 
 fn selected_options(

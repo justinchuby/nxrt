@@ -4,7 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Build the provider and its plugin registration, device configuration and extension callbacks together through `nxrt-ep-plugin`. Production hosts load the dynamic library. Keep direct Rust dependencies confined to tests.
-- Run `nxrt_ep_ops::optimize::standard` on private native candidates. Select weight evaluation for the private candidate. Keep ORT partition claims scoped to the supplied source graph.
+- Use `nxrt_ep_ops::optimize::fold_and_fuse` or its rule-selecting variant on private native candidates. Select weight evaluation for the private candidate. Keep ORT partition claims scoped to the supplied source graph.
 - Native CUDA Execution Provider: dynamically loaded CUDA/cuBLAS/cuDNN/cuFFT, NVRTC kernels, CUDA graph capture, and CUDA claim/fusion passes.
 - The EP may select graph regions and rewrite, fuse, lower, or compile them in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep provider-specific optimizations out of the generic runtime.
 - Where applicable, the EP chooses physical KV layout and storage and schedules updates internally. Preserve observable ONNX semantics and declared state, device, and ABI contracts: physical capacity must not change logical KV extents or token visibility under masking.
@@ -20,3 +20,69 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Concrete EP; depends downward on `ep-api`, `ep-ops`, `ir`, `optimizer`, `quantization`, `cuda-memory`/`memory*`, and `nxrt-tracer` for profiling settings. Must not depend in production on `nxrt-session`, another EP, or `onnx-genai-*`. CPU EP comparisons are test-only.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Declare private rules locally and expose them only in diagnostic builds. Share
+activation recognition. Preserve the observable intermediate rounding of
+decomposed FP16 and BF16 Sigmoid and Mul. Check both standalone and plugin
+lowering and downstream SwiGLU matches before retiring a private rule.
+
+Use optimizer selection's visibility snapshot when rewriting only ordinary
+edges. Recheck live uses before pruning producers. Rebuild the snapshot if
+a pass changes graph outputs or nested captures.
+
+Extend the source ablation matrix for every new graph pass. Assert that
+exact disable changes only the requested optional registration. Required
+and cleanup passes stay present. Check original boundary names and slots
+after reload. Preserve lexical captures when transferring output producers.
+
+## Typed lowering
+
+Use optimizer selection for private intermediates. Keep revision lookup
+separate from ordered launch selection and preserve rejection diagnostics
+when falling back to the general implementation.
+
+Use the shared projection-bias rewrite for imported MatMulNBits. Keep
+capture eligibility, group index support and post-round launch selection
+local. Test overridable initializers separately from persistent banks.
+
+Keep native arithmetic in revisioned private ONNX signatures. Check the
+same input contract on registry and graph paths. Revalidate output metadata,
+layout and live bindings during graph selection. Keep ORT plugin checkpoints
+separate. A tagged standard or contrib node whose arithmetic differs from
+its public schema must stay runtime-only until it has its own wire operator.
+
+Use SiluMul and GateUpQ4 for native SwiGLU. Preserve round_sigmoid across
+both rewrites. Keep gamma at slot 5 and the paired zero points at 6 and 7.
+Check layout and immutable backing before selection. Test dynamic sizing,
+ordinary and narrow rounding, exact disable and downstream RMS folding.
+
+Use the shared storage-attention and NBits bias selectors. Keep physical
+extent, capture safety, group-index and dtype restrictions inside CUDA
+admission. A host rewrite test cannot certify GPU execution.
+
+Emit RoundedRsqrt and RoundedL2 only in the native CUDA partition. Keep
+the intermediate square rounding and the presence of an epsilon Add
+explicit. Check the 256-element tree limit both on reload and at launch.
+Keep portable export unfused. ORT compilation uses transient arithmetic
+artifacts on its advertised shapes. Never read fusion markers from
+attributes on a standard Reciprocal or LpNormalization.
+
+Use FixedPairRecordedAttention v1 for the configured Native recording
+profiles. Derive geometry from the ports on every claim. Keep the CUDA
+profile, resource ownership and launch handles out of the serialized call.
+Exercise the strict Device adapter with the source pass removed. Require
+the owned INT64 zero check before upload on both paths.
+
+Declare row-major ports in `KernelSpec::PORT_LAYOUT` for recorded
+profiles and standalone rewrites. Check immutable bank ownership and
+profile geometry in the provider. Validate eliminated intermediate views separately
+during source recognition. Keep live device strides checked at submission.
+
+Use `lookup_node` after GGUF specialization for execution, claims and
+weight metadata. Keep the exact shared packed call revision and positional
+contract from nxrt-ep-ops when adding CUDA-specific device checks.
+
+Check declared FFT layouts with `LayoutConstraint::Contiguous` even for
+symbolic batches. Keep bounded output geometry checks for NMS and Unique.

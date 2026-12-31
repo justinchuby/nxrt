@@ -1,6 +1,8 @@
+import PlaygroundKit
 import CoreTransferable
 import ImageIO
 import NXRT
+import NXRTWorkflow
 import NXRTHub
 import PhotosUI
 import SwiftUI
@@ -23,7 +25,7 @@ struct Photo: Transferable {
     FileRepresentation(importedContentType: .image) { file in try Photo(file.file) }
   }
 
-  init(_ url: URL, segment: Bool = false) throws {
+  init(_ url: URL) throws {
     guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
           size <= 32 << 20,
           let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -36,22 +38,22 @@ struct Photo: Transferable {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 1536
           ] as CFDictionary) else { throw PhotoError.image }
-    try self.init(image, segment: segment)
+    try self.init(image)
   }
 
-  init(_ image: CGImage, segment: Bool = false) throws {
-    let edge = segment ? 320 : 224
-    let count = edge * edge
+  init(_ image: CGImage, lab: Bool = false) throws {
+    let w = lab ? 224 : image.width, h = lab ? 224 : image.height
+    let count = w * h
     guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-          let ctx = CGContext(data: nil, width: edge, height: edge, bitsPerComponent: 8,
-                              bytesPerRow: edge * 4, space: space,
+          let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                              bytesPerRow: w * 4, space: space,
                               bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
           let data = ctx.data else { throw PhotoError.image }
-    let scale = CGFloat(edge) / CGFloat(segment ? max(image.width, image.height) : min(image.width, image.height))
+    let scale = lab ? CGFloat(w) / CGFloat(min(image.width, image.height)) : 1
     let width = CGFloat(image.width) * scale, height = CGFloat(image.height) * scale
     ctx.setFillColor(gray: 0, alpha: 1)
-    ctx.fill(CGRect(x: 0, y: 0, width: edge, height: edge))
-    ctx.draw(image, in: CGRect(x: (CGFloat(edge) - width)/2, y: (CGFloat(edge) - height)/2, width: width, height: height))
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.draw(image, in: CGRect(x: (CGFloat(w) - width)/2, y: (CGFloat(h) - height)/2, width: width, height: height))
     guard let crop = ctx.makeImage() else { throw PhotoError.image }
     preview = crop
     let bytes = data.assumingMemoryBound(to: UInt8.self)
@@ -61,10 +63,15 @@ struct Photo: Transferable {
         for c in 0..<3 { out[i * 3 + c] = bytes[i * 4 + c] }
       }
     }
-    rgb = Tensor(dataType: 2, shape: [1, Int64(edge), Int64(edge), 3], bytes: pixels)
+    rgb = Tensor(dataType: 2, shape: [1, Int64(h), Int64(w), 3], bytes: pixels)
   }
 
   static func load(_ item: PhotosPickerItem?) async throws -> Photo {
+    let original = try await source(item)
+    return try Photo(original.preview, lab: true)
+  }
+
+  static func source(_ item: PhotosPickerItem?) async throws -> Photo {
     let photo: Photo
     if let item {
       guard let imported = try await item.loadTransferable(type: Photo.self) else { throw PhotoError.image }
@@ -77,14 +84,14 @@ struct Photo: Transferable {
     return photo
   }
 
-  static func normalizer(_ admission: HostAdmission) async throws -> Session {
-    guard let graph = Bundle.main.url(forResource: "mobilenet_input.onnx", withExtension: "textproto") else {
+  static func normalizer(_ admission: ConcurrencyLimiter) async throws -> Stage {
+    guard let graph = Bundle.main.url(forResource: "mobilenet_input.onnx.textproto", withExtension: nil) else {
       throw LabError("Missing MobileNet preprocessing graph. Reinstall Playground.")
     }
-    return try await Session.load(graph, admission: admission)
+    return try await Stage.load("normalize", graph, admission: admission)
   }
 
-  func normalized(admission: HostAdmission) async throws -> Tensor {
+  func normalized(admission: ConcurrencyLimiter) async throws -> Tensor {
     let prepare = try await Self.normalizer(admission)
     let inputs: [String: Tensor]
     do {
@@ -101,49 +108,50 @@ struct Photo: Transferable {
 
   typealias Prediction = (preview: CGImage, labels: String, subject: String)
 
-  static func withClassifier(pin: HubArtifact, root: URL, admission: HostAdmission,
+  static func withClassifier(pin: HubArtifact, root: URL, admission: ConcurrencyLimiter,
                              run: @MainActor @Sendable (Classifier) async throws -> Void) async throws {
-    guard let url = Bundle.main.url(forResource: "synset", withExtension: "txt") else { throw PhotoError.scores }
-    let labels = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
-    let prepare = try await normalizer(admission)
+    try await withImageModel(pin.open(in: root), admission: admission, run: run)
+  }
+
+  static func withImageModel(_ graph: URL, admission: ConcurrencyLimiter,
+                             run: @MainActor @Sendable (Classifier) async throws -> Void) async throws {
+    let directory = try Stage.assemble(Speech.resource("workflows").appendingPathComponent("mobilenet/rgb.json"),
+      files: [(graph, "model.onnx"), (Speech.resource("synset.txt"), "synset.txt"),
+              (Speech.resource("mobilenet_input.onnx.textproto"), "input.onnx.textproto")])
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let owner = try await Model.inspect(directory, maxLoadBytes: 16_000_000, admission: admission)
     do {
-      let model = try await Session.load(pin.open(in: root), maxLoadBytes: 16_000_000, admission: admission)
-      do {
-        try await run(Classifier(prepare: prepare, model: model, labels: labels))
-      } catch {
-        await model.close()
-        throw error
-      }
-      await model.close()
+      try await run(Classifier(model: owner.prepareClassifier()))
     } catch {
-      await prepare.close()
+      await owner.close()
       throw error
     }
-    await prepare.close()
+    await owner.close()
+  }
+
+  static func image(_ rgb: Tensor) throws -> CGImage {
+    let w = Int(rgb.shape[2]), h = Int(rgb.shape[1])
+    guard let data = CGDataProvider(data: rgb.bytes as CFData),
+          let space = CGColorSpace(name: CGColorSpace.sRGB),
+          let result = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 24,
+                               bytesPerRow: w * 3, space: space, bitmapInfo: [], provider: data,
+                               decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    else { throw PhotoError.image }
+    return result
   }
 }
 
 struct Classifier: Sendable {
-  let prepare: Session
-  let model: Session
-  let labels: [Substring]
+  let model: ClassificationModel
 
   func classify(_ photo: Photo) async throws -> Photo.Prediction {
     try Task.checkCancellation()
-    let inputs = try await prepare.run(["rgb": photo.rgb], outputs: ["input"])
-    try Task.checkCancellation()
-    let output = try await model.run(inputs, outputs: ["output"])
-    guard let scores = try output["output"]?.floats(), scores.count == 1000, labels.count == scores.count,
-          scores.allSatisfy(\.isFinite), let best = scores.max() else { throw PhotoError.scores }
-    let weights = scores.map { exp(Double($0) - Double(best)) }
-    let total = weights.reduce(0, +)
-    let top = weights.indices.sorted { weights[$0] > weights[$1] }.prefix(3)
-    func name(_ i: Int) -> String { String(labels[i].dropFirst(10).prefix { $0 != "," }) }
-    guard let first = top.first else { throw PhotoError.scores }
-    return (photo.preview, top.map { i in
-      let label = name(i)
-      return "\(label) · " + String(format: "%.1f%%", 100 * weights[i] / total)
-    }.joined(separator: "\n"), name(first))
+    let result = try await model.classifyImage(photo.rgb)
+    guard let first = result.labels.first else { throw PhotoError.scores }
+    let summary = zip(result.labels, result.ranking.probabilities).prefix(3).map { name, probability in
+      "\(name) · " + String(format: "%.1f%%", 100 * probability)
+    }.joined(separator: "\n")
+    return (try Photo.image(result.canvas), summary, first)
   }
 }
 
@@ -169,7 +177,7 @@ struct PhotoLab: View {
   }()
   let pin: HubArtifact
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let openStory: ((String) -> Void)?
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var item: PhotosPickerItem?
@@ -210,7 +218,7 @@ struct PhotoLab: View {
     result = nil
     cameraError = nil
     start {
-      let photo = try await Photo.load(selected)
+      let photo = try await Photo.source(selected)
       try await Photo.withClassifier(pin: pin, root: root, admission: admission) { classifier in
         let prediction = try await classifier.classify(photo)
         try Task.checkCancellation()
@@ -255,57 +263,24 @@ struct PhotoLab: View {
   }
 }
 
-private struct SegmentPhoto: Transferable {
-  let photo: Photo
-
-  static var transferRepresentation: some TransferRepresentation {
-    FileRepresentation(importedContentType: .image) { file in
-      try SegmentPhoto(photo: Photo(file.file, segment: true))
-    }
-  }
-
+private enum SegmentPhoto {
   struct Result {
     let images: [CGImage]
     let percent: Int
   }
 
   static func predict(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL,
-                      admission: HostAdmission) async throws -> Result {
-    let photo: Photo
-    if let item {
-      guard let image = try await item.loadTransferable(type: Self.self) else { throw PhotoError.image }
-      photo = image.photo
-    } else {
-      guard let url = Bundle.main.url(forResource: "chelsea", withExtension: "png") else { throw PhotoError.image }
-      photo = try Photo(url, segment: true)
+                      admission: ConcurrencyLimiter) async throws -> Result {
+    let photo = try await Photo.source(item)
+    let rgb = photo.rgb
+    let output = try await Stage.withModel("u2netp", pin.open(in: root), maxLoadBytes: 5_000_000, admission: admission) { owner in
+      let model = try await owner.prepareForeground()
+      return try await model.segmentAligned(rgb)
     }
     try Task.checkCancellation()
-    let count = 320 * 320
-    var pixels = [UInt8](photo.rgb.bytes)
-    let peak = Float(max(1, pixels.max() ?? 0))
-    let mean: [Float] = [0.485, 0.456, 0.406]
-    let std: [Float] = [0.229, 0.224, 0.225]
-    var input = [Float](repeating: 0, count: count * 3)
-    for c in 0..<3 {
-      for i in 0..<count {
-        input[c * count + i] = (Float(pixels[3 * i + c]) / peak - mean[c]) / std[c]
-      }
-    }
-    let model = try await Session.load(pin.open(in: root), maxLoadBytes: 5_000_000, admission: admission)
-    let outputs: [String: Tensor]
-    do {
-      outputs = try await model.run(["input.1": Tensor(input, shape: [1, 3, 320, 320])], outputs: ["1959"])
-    } catch {
-      await model.close()
-      throw error
-    }
-    await model.close()
-    try Task.checkCancellation()
-    guard let output = outputs["1959"], output.shape == [1, 1, 320, 320],
-          let scores = try? output.floats(), scores.count == count,
-          scores.allSatisfy({ (0...1).contains($0) }) else {
-      throw LabError("Expected a finite 320 × 320 foreground mask.")
-    }
+    let scores = try output.mask.floats()
+    let count = scores.count
+    var pixels = [UInt8](output.canvas.bytes)
     var selected = 0
     var mask = [UInt8](repeating: 0, count: count * 3)
     for (i, score) in scores.enumerated() {
@@ -318,15 +293,9 @@ private struct SegmentPhoto: Transferable {
       }
     }
     func image(_ bytes: [UInt8]) throws -> CGImage {
-      guard let data = CGDataProvider(data: Data(bytes) as CFData),
-            let space = CGColorSpace(name: CGColorSpace.sRGB),
-            let result = CGImage(width: 320, height: 320, bitsPerComponent: 8, bitsPerPixel: 24,
-                                 bytesPerRow: 960, space: space, bitmapInfo: [], provider: data,
-                                 decode: nil, shouldInterpolate: true, intent: .defaultIntent)
-      else { throw PhotoError.image }
-      return result
+      try Photo.image(Tensor(dataType: 2, shape: output.canvas.shape, bytes: Data(bytes)))
     }
-    return try Result(images: [image(pixels), image(mask), photo.preview], percent: selected * 100 / count)
+    return try Result(images: [image(pixels), image(mask), Photo.image(output.canvas)], percent: selected * 100 / count)
   }
 }
 
@@ -337,7 +306,7 @@ struct SegmentLab: View {
   }()
   let pin: HubArtifact
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var item: PhotosPickerItem?
   @State private var result: SegmentPhoto.Result?
@@ -380,7 +349,7 @@ struct KolamLab: View {
   }()
   let pin: HubArtifact
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var seed = 0
   @State private var result: (CGImage, Int)?
@@ -405,7 +374,7 @@ struct KolamLab: View {
   }
 
   private static func generate(_ seed: Int, pin: HubArtifact, root: URL,
-                               admission: HostAdmission) async throws -> (CGImage, Int) {
+                               admission: ConcurrencyLimiter) async throws -> (CGImage, Int) {
     // Park–Miller followed by Box–Muller, shared with the Compose demo.
     var state = Int64(seed)
     func uniform() -> Double {
@@ -413,10 +382,10 @@ struct KolamLab: View {
       return Double(state) / 2147483647
     }
     let z = (0..<100).map { _ in Float(sqrt(-2 * log(uniform())) * cos(2 * Double.pi * uniform())) }
-    let model = try await Session.load(pin.open(in: root), maxLoadBytes: 3_000_000, admission: admission)
+    let model = try await Stage.load("kolam", pin.open(in: root), maxLoadBytes: 3_000_000, admission: admission)
     let outputs: [String: Tensor]
     do {
-      outputs = try await model.run(["z": Tensor(z, shape: [1, 100])], outputs: ["picture"])
+      outputs = try await model.run(["noise": Tensor(z, shape: [1, 100])], outputs: ["picture"])
     } catch {
       await model.close()
       throw error

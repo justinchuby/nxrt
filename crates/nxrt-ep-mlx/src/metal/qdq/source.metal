@@ -45,9 +45,9 @@
             isum += a * b;
         } else {
             // Separate, precise FP32 DQ rounding occurs before the dot, never outside it.
-            float ax = X_QUANT ? precise::fma(float(a), xscale[xp], 0.0f)
+            float ax = X_QUANT ? precise::fma(mlx_x_code(aq) - mlx_x_code(az), xscale[xp], 0.0f)
                                : float(x[xi]);
-            float bw = precise::fma(float(b), wscale[wp], 0.0f);
+            float bw = precise::fma(mlx_w_code(bq) - mlx_w_code(bz), wscale[wp], 0.0f);
             sum = precise::fma(ax, bw, sum);
             if ((X_PACKED || W_PACKED) && compensated) {
                 float product = precise::fma(ax, bw, 0.0f);

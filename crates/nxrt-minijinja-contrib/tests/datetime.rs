@@ -92,7 +92,7 @@ fn test_datetimeformat_jiff() {
 }
 
 #[test]
-fn test_datetimeformat_chrono() {
+fn test_datetimeformat_rfc3339_timestamp() {
     let mut env = minijinja::Environment::new();
     env.add_global("TIMEZONE", "Europe/Vienna");
     env.add_global("DATETIME_FORMAT", "%H:%M");
@@ -102,7 +102,7 @@ fn test_datetimeformat_chrono() {
         .compile_expression("d|datetimeformat(format=format)")
         .unwrap();
 
-    let d = Serde(chrono::DateTime::parse_from_rfc3339("2023-06-24T16:37:00Z").unwrap());
+    let d = Serde("2023-06-24T16:37:00Z".parse::<jiff::Timestamp>().unwrap());
     assert_eq!(
         expr.eval(context!(d, format => "short"))
             .unwrap()
@@ -166,7 +166,7 @@ fn test_dateformat_jiff() {
 }
 
 #[test]
-fn test_dateformat_chrono_rs() {
+fn test_dateformat_optional_civil_date() {
     let mut env = minijinja::Environment::new();
     env.add_global("TIMEZONE", "Europe/Vienna");
     env.add_global("DATE_FORMAT", "%Y-%m");
@@ -176,7 +176,7 @@ fn test_dateformat_chrono_rs() {
         .compile_expression("d|dateformat(format=format)")
         .unwrap();
 
-    let d = Serde(chrono::NaiveDate::from_num_days_from_ce_opt(739073));
+    let d = Serde(Some(jiff::civil::date(2024, 7, 6)));
     assert_eq!(
         expr.eval(context!(d, format => "short"))
             .unwrap()

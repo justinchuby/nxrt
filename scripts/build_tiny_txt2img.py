@@ -1,26 +1,8 @@
 #!/usr/bin/env python3
-"""Build the tiny deterministic text-to-image (txt2img) pipeline fixture.
+"""Build one text-conditioned denoising pass and a separate VAE entrypoint.
 
-This hand-constructs the smallest package that exercises the *full* declarative
-diffusion contract the `nxrt generate --output-image` renderer drives:
-
-    text_encoder (prompt_only) -> denoiser (iterative) -> vae (final_only)
-
-  * ``text_encoder.onnx.textproto`` — ``input_ids [1, 77]`` int64 ->
-    ``last_hidden_state [1, 77, 8]``, computed as ``float(input_ids) @ W`` so the
-    fixture needs no large embedding table.
-  * ``denoiser.onnx.textproto`` — one denoise step:
-    ``noise_pred = sample * 0.5 + project(encoder_hidden_states)``. ``sample`` is
-    loop-carried through a ``denoiser.noise_pred -> denoiser.sample`` self-edge,
-    and ``encoder_hidden_states`` is the classifier-free-guidance conditioning
-    port, so cond/uncond passes produce different predictions.
-  * ``vae.onnx.textproto`` — a ``final_only`` decoder mapping the final
-    ``latent [1, 4, 1, 1]`` to ``image [1, 3, 8, 8]``.
-
-The latent is 1x1 so the rendered image is 8x8 (the VAE's 8x spatial factor),
-keeping the fixture tiny while still going through the real renderer.
-
-Everything is affine and deterministic, so the output is reproducible.
+The application supplies token IDs and a sample, drives the iteration and
+sends the final latent to the VAE to obtain a [1, 3, 8, 8] image.
 """
 
 from __future__ import annotations
@@ -28,6 +10,11 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 import onnx_ir as ir
@@ -204,41 +191,6 @@ def write_tokenizer(path: Path) -> None:
     path.write_text(json.dumps(tokenizer, indent=2))
 
 
-METADATA = f"""pipeline:
-  models:
-    text_encoder:
-      filename: text_encoder.onnx.textproto
-      type: encoder
-    denoiser:
-      filename: denoiser.onnx.textproto
-      type: denoiser
-    vae:
-      filename: vae.onnx.textproto
-      type: vae
-  dataflow:
-    - from: text_encoder.last_hidden_state
-      to: denoiser.encoder_hidden_states
-      dtype: fp32
-    - from: denoiser.noise_pred
-      to: denoiser.sample
-      dtype: fp32
-    - from: denoiser.noise_pred
-      to: vae.latent
-      dtype: fp32
-  strategy:
-    kind: iterative
-    denoiser: denoiser
-    num_steps: 3
-    guidance_scale: 7.5
-    cfg_conditioning_input: encoder_hidden_states
-  phases:
-    text_encoder:
-      run_on: prompt_only
-    vae:
-      run_on: final_only
-"""
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -255,7 +207,12 @@ def main() -> None:
     build_denoiser(output / "denoiser.onnx.textproto")
     build_vae(output / "vae.onnx.textproto")
     write_tokenizer(output / "tokenizer.json")
-    (output / "inference_metadata.yaml").write_text(METADATA)
+    write_stages(
+        output, "text_encoder", "denoiser", "vae",
+        links=[
+            ("denoiser", {"encoder_hidden_states": "last_hidden_state"}),
+        ],
+    )
     (output / "run.json").write_text(json.dumps({"latent_channels": LATENT_CHANNELS}))
 
     total = sum(path.stat().st_size for path in output.iterdir())

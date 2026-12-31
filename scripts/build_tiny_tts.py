@@ -1,32 +1,20 @@
 #!/usr/bin/env python3
-"""Build the tiny deterministic **text-to-speech (TTS)** pipeline fixture.
+"""Build decoder and vocoder component tests with deterministic outputs.
 
-This exercises the one composite shape the engine could not previously express:
-an autoregressive decoder that emits audio *code* tokens, followed by a
-**post-decode `final_only` single_pass vocoder stage** that turns the collected
-code sequence into a waveform (DESIGN.md §20).
-
-Two tiny onnx-ir models with a Whisper-style KV/logits layout (mirroring
-`build_tiny_whisper.py`), chosen so both the generated code ids and the waveform
-are exact closed forms:
-
-  * `decoder` (autoregressive): a KV-cached decoder whose logits are
-    `-(vocab_index - position)^2`, so `argmax == position`. Starting from a
-    1-token prompt (position 0), the greedy code sequence is `[0, 1, 2, ...]`.
-  * `vocoder` (`final_only` single_pass): `codes[1, T] (int64) -> audio[1, T*K]`
-    with `audio[i*K + j] = codes[i] * 2`, `K = 2`. For codes `[0, 1, 2, 3]` this
-    is `[0, 0, 2, 2, 4, 4, 6, 6]`.
-
-The generated code sequence is routed into the vocoder by the pipeline
-`dataflow` edge `decoder.output_ids -> vocoder.codes`: the engine publishes the
-AR decoder's generated tokens into the shared pool as the synthetic tensor
-`decoder.output_ids` of shape `[1, num_generated]` (int64).
+Greedy decoding yields successive positions as codes. For codes [0, 1, 2, 3],
+the vocoder returns [0, 0, 2, 2, 4, 4, 6, 6]. The caller collects codes between
+the two invocations. See tests/fixtures/onnx_genai_workflows/tts for a loop.
 """
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 from onnxscript import ir
@@ -266,46 +254,6 @@ def build_vocoder(path: Path) -> None:
     )
 
 
-def write_metadata(path: Path) -> None:
-    path.write_text(
-        """# Tiny text-to-speech (TTS) composite pipeline fixture.
-# Built by scripts/build_tiny_tts.py; exercises the post-decode single_pass
-# stage contract (DESIGN.md §20): an autoregressive decoder that emits audio
-# code tokens, then a `final_only` vocoder stage that turns the collected codes
-# (published as `decoder.output_ids`) into a waveform.
-pipeline:
-  models:
-    decoder:
-      filename: decoder.onnx.textproto
-      type: decoder
-      tokenizer: tokenizer.json
-    vocoder:
-      filename: vocoder.onnx.textproto
-      type: vocoder
-  dataflow:
-    - from: decoder.output_ids
-      to: vocoder.codes
-      dtype: int64
-      device_transfer: false
-  strategy:
-    kind: composite
-    stages:
-      - name: decode_codes
-        strategy:
-          kind: autoregressive
-          decoder: decoder
-          max_tokens: 4
-      - name: synthesize_waveform
-        strategy:
-          kind: single_pass
-          model: vocoder
-  audio:
-    sample_rate: 16000
-    output: vocoder.audio
-"""
-    )
-
-
 def validate_with_ort(output_dir: Path) -> None:
     import onnxruntime as ort
 
@@ -361,7 +309,7 @@ def main() -> None:
     build_decoder(args.output / "decoder.onnx.textproto")
     build_vocoder(args.output / "vocoder.onnx.textproto")
     write_tokenizer(args.output / "tokenizer.json", VOCAB)
-    write_metadata(args.output / "inference_metadata.yaml")
+    write_stages(args.output, "decoder", "vocoder")
     if not args.no_validate:
         validate_with_ort(args.output)
     total_size = sum(path.stat().st_size for path in args.output.iterdir())

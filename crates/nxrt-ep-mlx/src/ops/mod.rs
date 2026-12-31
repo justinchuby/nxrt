@@ -27,6 +27,7 @@ pub mod quant;
 pub mod reduction;
 pub mod shape;
 mod shapeless;
+pub(crate) mod weight_call;
 // signal/random/recurrent/ssm/misc/controlflow
 pub mod controlflow;
 pub mod gated_delta_scan;

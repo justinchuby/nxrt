@@ -69,6 +69,36 @@ impl Plan {
         }
         Ok(())
     }
+    // The dispatch owner chose the AVX2/FMA plan before binding scratch.
+    // Optional panel storage changes reuse, never the reduction recipe.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    pub(crate) fn run_unpacked(&self, a: &[f32], b: &[f32], c: &mut [f32]) -> Result<()> {
+        self.validate(a, b, c)?;
+        let p = &self.packing;
+        if p.m == 0 || p.n == 0 {
+            return Ok(());
+        }
+        if p.k == 0 {
+            c.fill(0.);
+            return Ok(());
+        }
+        if !crate::backend::has_simd_x86() {
+            return Err(EpError::KernelFailed("unpacked x86 GEMM needs AVX2/FMA. Resolve the CPU backend before selecting a dense plan".into()));
+        }
+        let block = p.m.min(MR) * p.n;
+        let run = |(index, dst): (usize, &mut [f32])| {
+            let start = index * MR * p.k;
+            // SAFETY: AVX2/FMA checked above, each worker owns disjoint rows.
+            unsafe { fma_rows(&a[start..], b, dst, p.k, p.n) };
+        };
+        if p.is_parallel() && p.m > MR {
+            c.par_chunks_mut(block).enumerate().for_each(run);
+        } else {
+            c.chunks_mut(block).enumerate().for_each(run);
+        }
+        Ok(())
+    }
+
     /// # Safety
     /// Caller exclusively lends complete live Host backing disjoint from all
     /// inputs and output until every blocking callback and bound value retire.
@@ -231,6 +261,47 @@ impl NnStrip<'_> {
                     }
                 }
                 pc += KC;
+            }
+        }
+    }
+}
+
+// With no panel loan, accumulate one register tile directly from the
+// original rows. Match micro_6x16's FMA order, including a fresh sum at
+// each KC boundary and a separate addition of the finished panel.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+fn fma_rows(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize) {
+    unpacked_rows(a, b, c, k, n);
+}
+
+#[inline(always)]
+fn unpacked_rows(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize) {
+    use super::{KC, MR, NR};
+    let rows = c.len() / n;
+    for base in (0..k).step_by(KC) {
+        let end = base + KC.min(k - base);
+        for col in (0..n).step_by(NR) {
+            let width = NR.min(n - col);
+            let mut tile = [[0.0f32; NR]; MR];
+            for p in base..end {
+                let right = &b[p * n + col..p * n + col + width];
+                for (row, acc) in tile[..rows].iter_mut().enumerate() {
+                    let left = a[row * k + p];
+                    for (v, &r) in acc.iter_mut().zip(right) {
+                        *v = left.mul_add(r, *v);
+                    }
+                }
+            }
+            for (dst, sum) in c.chunks_exact_mut(n).zip(tile) {
+                let dst = &mut dst[col..col + width];
+                if base == 0 {
+                    dst.copy_from_slice(&sum[..width]);
+                } else {
+                    for (v, x) in dst.iter_mut().zip(sum) {
+                        *v += x;
+                    }
+                }
             }
         }
     }

@@ -18,7 +18,7 @@ These durable rules bind every human contributor and every AI coding agent worki
 - **No hardcoded model architecture, anywhere.** Kernels, loaders, attention, GEMV, metadata, and KV-cache allocation are shape-driven and dtype-parameterized—never bake in layer counts, hidden/intermediate sizes, head counts, exact tensor shapes, or fixed head sizes (head size is a per-attention-op runtime parameter supporting arbitrary distinct sizes).
 - Architectural assumptions (KV layout, RoPE variant, block-quant size, attention scheme, sliding window) live in explicit, inspectable metadata; missing metadata fails clearly.
 - Generic loader, IR, session, optimizer, and dispatch code must not special-case model families, vendors, or EPs; EP selection and fusion match declared capabilities and structural op/topology patterns across every model exhibiting the pattern.
-- Fusion lives inside each EP's claim/compile pass; reusable pattern matching and rewriting belongs in the IR crate, not ad-hoc per-EP checks.
+- Each EP selects fusions during claim and compilation and owns its private registrations. Keep generic graph representation and matching primitives in `nxrt-ir`. Share ONNX expression proofs, rewrites and registration tools in `nxrt-optimizer`.
 - **One portable symbolic model across all EPs; static-shape specialization is EP-owned.** Do not enforce static shapes globally across EPs. Dynamic EPs (CPU, CUDA, Metal) execute symbolic graphs directly for continuous batching and paged KV; static-only EPs (NPUs, ANE, DSPs) own compile-time shape bucketing, static dimension specialization, and static-KV lowering inside their own compile path (see [`docs/architecture/EP_PLUGIN_ABI.md`](docs/architecture/EP_PLUGIN_ABI.md#2-shape-specialization--one-model-for-all-eps-rule)).
 - **`com.microsoft` is ingress-only:** Never add or extend `com.microsoft` ops or emit them from importers or device-independent optimizers (only `com.microsoft::EPContext` remains as ORT interchange). Lower eligible `com.microsoft` ops to standard ONNX (or `pkg.torch.aten` / `ai.ggml` with a portable model-local `FunctionProto` fallback when no standard op exists) before EP handoff, fuse standard ONNX inside EPs for zero regression, and retire legacy EP kernels once parity is verified (see [`docs/architecture/MICROSOFT_DOMAIN_LOWERING.md`](docs/architecture/MICROSOFT_DOMAIN_LOWERING.md)).
 
@@ -28,7 +28,7 @@ These durable rules bind every human contributor and every AI coding agent worki
 
 - Rename, remove, or reshape an API completely; update all callers, docs, fixtures, and tests in the same change.
 - Do not retain duplicate old symbols “just in case.”
-- This does not waive product compatibility requirements such as supported ONNX opsets or the documented ORT/plugin ABI surface.
+- Preserve supported ONNX input models through graph conversion. Native CPU direct dispatch accepts only the current standard ONNX opset after conversion. Nonstandard domains retain their own versions. Preserve the documented external ORT/plugin ABI.
 
 See [`docs/architecture/CRATE_RESERVATION.md`](docs/architecture/CRATE_RESERVATION.md).
 
@@ -91,7 +91,7 @@ See [`.github/skills/test-discipline`](.github/skills/test-discipline/SKILL.md) 
 
 **The runtime must run correctly on whatever CPU, GPU, and memory tier it lands on—detecting capabilities at runtime and degrading gracefully, never demanding a specific fast ISA, arch, or footprint.**
 
-- Detect CPU ISAs at runtime (AVX-512/AVX2/NEON/SVE) with a correct portable fallback; a missing fast ISA slows execution, never fails to run.
+- Use baseline SIMD for CPU compute and detect faster instruction sets at runtime. Keep whole-kernel non-SIMD fallbacks behind the opt-in `nxrt-ep-cpu/scalar-fallback` feature, outside `default` and `full`. Build with that feature for portable targets without baseline SIMD. Ordinary tests must use production dispatch. Scalar test oracles, short tails, validation and exact exceptional-value handling may remain available independently.
 - Compile/JIT GPU kernels for the device actually present and tune from queried device properties—no hard runtime dependency on a specific vendor toolkit, driver, or datacenter arch beyond the declared minimum.
 - Degrade gracefully or fail clearly (per Rule 4) when VRAM or memory bandwidth cannot satisfy a feature—never silently OOM.
 - Scope every performance claim to the exact device, EP, and tier measured.

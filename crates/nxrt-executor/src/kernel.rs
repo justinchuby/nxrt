@@ -550,7 +550,7 @@ mod tests {
         let shapes = vec![vec![1, 4]];
         let mut leaves = AdmittedLeaves::new(scope);
         let add = |leaves: &mut AdmittedLeaves| {
-            let kernel = provider.get_kernel(&node, &shapes, 17).unwrap();
+            let kernel = provider.get_kernel(&node, &shapes, 29).unwrap();
             leaves.insert(node.id(), shapes.clone(), 17, kernel);
         };
         add(&mut leaves);

@@ -123,12 +123,21 @@ pub(crate) const NORMALIZATION_WORKGROUP: u32 = 128;
 
 impl Spec {
     pub(super) fn parse(node: &Node, opset: u64) -> Result<Self> {
+        Self::parse_ports(node, opset, false)
+    }
+
+    /// A contracted call can omit an unobserved state. The ONNX importer
+    /// still requires both results from the standard source operator.
+    pub(crate) fn parse_lowered(node: &Node, opset: u64) -> Result<Self> {
+        Self::parse_ports(node, opset, true)
+    }
+    fn parse_ports(node: &Node, opset: u64, allow_dead_state: bool) -> Result<Self> {
         let standard = node.is_default_domain();
         let present = node.outputs().get(1).is_some_and(Option::is_some);
         if !matches(node, opset)
             || !matches!(node.inputs(), [Some(_), Some(_), optional @ ..] if optional.len() <= 2)
             || !matches!(node.outputs(), [Some(_), optional @ ..] if optional.len() <= 1)
-            || (standard && !present)
+            || (standard && !present && !allow_dead_state)
         {
             return Err(error(
                 "bind x and depthwise weight, optional bias and past_state, and y plus present_state for standard ONNX",

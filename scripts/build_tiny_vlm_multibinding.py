@@ -43,6 +43,9 @@ Closed form (H = 8 hidden, V = 8 vocab, E = identity):
 The decoder additionally emits a contract-only growing KV cache built from
 ``combined`` (mirrors the tiny-gemma4 decoder), so the autoregressive loop
 exercises real prefill + KV-append decode.
+
+The v2 graph fixture exposes tensor calls. The caller implements any
+iteration, selection and media processing described above.
 """
 
 from __future__ import annotations
@@ -50,6 +53,11 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+
+if __package__:
+    from .tiny_graph_workflows import write_stages
+else:
+    from tiny_graph_workflows import write_stages
 
 import numpy as np
 from onnxscript import ir
@@ -251,54 +259,6 @@ def write_tokenizer(path: Path) -> None:
     path.write_text(json.dumps(tokenizer, indent=2) + "\n")
 
 
-METADATA = """\
-# Tiny VLM multi-binding pipeline fixture (VLM WP3).
-# Built by scripts/build_tiny_vlm_multibinding.py. The every_step `embedding`
-# component emits TWO sequence-dependent tensors (inputs_embeds AND aux), both
-# routed into a decoder that ALSO consumes the raw input_ids token stream. The
-# generic executor refreshes every declared output each step; the running-token
-# port is declared explicitly via io.token_input (no tensor-name heuristics).
-pipeline:
-  models:
-    embedding:
-      filename: embedding.onnx.textproto
-      type: encoder
-      io:
-        token_input: input_ids
-    decoder:
-      filename: decoder.onnx.textproto
-      type: decoder
-      tokenizer: tokenizer.json
-      io:
-        sequence_source: token_ids
-        token_input: input_ids
-        inputs_embeds_input: inputs_embeds
-        logits_output: logits
-        kv_inputs:
-          - past_key_values.0.key
-          - past_key_values.0.value
-        kv_outputs:
-          - present.0.key
-          - present.0.value
-  dataflow:
-    - from: embedding.inputs_embeds
-      to: decoder.inputs_embeds
-      dtype: fp32
-      device_transfer: false
-    - from: embedding.aux
-      to: decoder.aux
-      dtype: fp32
-      device_transfer: false
-  strategy:
-    kind: autoregressive
-    decoder: decoder
-    max_tokens: 4
-  phases:
-    embedding:
-      run_on: every_step
-"""
-
-
 def _embed(ids: list[int]) -> tuple[np.ndarray, np.ndarray]:
     return EMBEDDING_TABLE[ids], AUX_TABLE[ids]
 
@@ -410,7 +370,12 @@ def main() -> None:
     build_embedding(out_dir / "embedding.onnx.textproto")
     build_decoder(out_dir / "decoder.onnx.textproto")
     write_tokenizer(out_dir / "tokenizer.json")
-    (out_dir / "inference_metadata.yaml").write_text(METADATA)
+    write_stages(
+        out_dir, "embedding", "decoder",
+        links=[
+            ("decoder", {"inputs_embeds": "inputs_embeds", "aux": "aux"}),
+        ],
+    )
 
     prompt = [1, 4]
     max_new_tokens = 4

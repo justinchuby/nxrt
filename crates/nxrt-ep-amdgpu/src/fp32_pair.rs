@@ -1,13 +1,16 @@
-use std::{ffi::c_void, sync::Arc};
-
+#[cfg(target_os = "linux")]
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
+use nxrt_ep_api::{EpError, Result};
+#[cfg(target_os = "linux")]
 use nxrt_ep_api::{
-    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    Kernel, TensorMetadata, TensorMut, TensorView,
     device_recording::{DeviceRecording, DeviceRecordingKernel},
 };
-use nxrt_ir::{DataType, DeviceId, Shape, TensorLayout, Value};
-
-use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
-
+#[cfg(target_os = "linux")]
+use nxrt_ir::DeviceId;
+use nxrt_ir::{DataType, Shape, TensorLayout, Value};
+#[cfg(target_os = "linux")]
+use std::{ffi::c_void, sync::Arc};
 const THREADS: u32 = 256;
 
 pub(crate) fn unsupported(op: &str, reason: impl std::fmt::Display) -> EpError {
@@ -41,12 +44,10 @@ pub(crate) fn check_inputs(
         ));
     }
     let concrete = nxrt_ir::as_static_shape(lhs);
-    if [lhs_layout, rhs_layout].iter().any(|layout| {
-        layout.strides.is_some()
-            && !concrete
-                .as_ref()
-                .is_some_and(|shape| layout.is_contiguous(shape))
-    }) {
+    if [lhs_layout, rhs_layout]
+        .iter()
+        .any(|layout| !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, lhs))
+    {
         return Err(unsupported(
             op,
             "materialize noncontiguous inputs before binding",
@@ -86,6 +87,7 @@ fn geometry(op: &str, shape: &[usize]) -> Result<(u64, u32)> {
     Ok((elements as u64, blocks as u32))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct Fp32Pair {
     pub(crate) op: &'static str,
     pub(crate) kernel: Arc<HipKernel>,
@@ -93,6 +95,7 @@ pub(crate) struct Fp32Pair {
     pub(crate) retained: Option<(GraphApi, usize)>,
 }
 
+#[cfg(target_os = "linux")]
 impl Fp32Pair {
     pub(crate) fn replay_width(&self) -> Option<usize> {
         self.retained
@@ -115,6 +118,7 @@ impl Fp32Pair {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Kernel for Fp32Pair {
     fn supports_metadata_output_shapes(&self) -> bool {
         true
@@ -159,6 +163,7 @@ impl Kernel for Fp32Pair {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DeviceRecordingKernel for Fp32Pair {
     fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
         let (api, _) = self
@@ -184,6 +189,7 @@ impl DeviceRecordingKernel for Fp32Pair {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Fp32Pair {
     fn execute_bound(
         &self,
@@ -274,6 +280,20 @@ impl Fp32Pair {
 mod tests {
     use super::*;
     use nxrt_ir::{Dim, SymbolId};
+
+    #[test]
+    fn dense_batch_strides_are_checked_on_both_residual_inputs() {
+        let shape = vec![Dim::Symbolic(SymbolId(0)), 19.into()];
+        let inputs = [shape.clone(), shape];
+        let dense = TensorLayout::strided(vec![19, 1]);
+        let check = |layouts: &[TensorLayout]| {
+            check_inputs("Add", &inputs, &[DataType::Float32; 2], layouts)
+        };
+        assert!(check(&[dense.clone(), dense.clone()]).is_ok());
+        let padded = TensorLayout::strided(vec![20, 1]);
+        assert!(check(&[padded.clone(), dense.clone()]).is_err());
+        assert!(check(&[dense, padded]).is_err());
+    }
 
     #[test]
     fn residual_add_requires_proven_equal_fp32_shapes() {

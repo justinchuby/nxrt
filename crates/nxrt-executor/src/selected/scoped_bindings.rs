@@ -343,7 +343,10 @@ pub fn bind_kv_tails<'a, 'call>(
 /// attached to each projected binding, never to the feed list.
 pub(super) enum ScopedFeeds<'a> {
     Host(Option<&'a KvTails>),
-    Region(&'a [(&'a str, RegionFeed<'a>)]),
+    Region(
+        &'a [(&'a str, RegionFeed<'a>)],
+        &'a [(&'a str, &'a nxrt_tensor::map_sequence::MapValue)],
+    ),
 }
 
 /// Owns the executor's one port table until the last use of its borrowed
@@ -905,17 +908,19 @@ impl Executor {
     ) -> Result<()> {
         // A Host invocation still requires Host access with zero supplied
         // inputs. A private executor can receive resident buffers alone.
-        let (feeds, direct_tails) = match source {
-            ScopedFeeds::Host(tails) => (&[][..], tails),
-            ScopedFeeds::Region(feeds) => (feeds, None),
+        let (feeds, maps, direct_tails) = match source {
+            ScopedFeeds::Host(tails) => (&[][..], &[][..], tails),
+            ScopedFeeds::Region(feeds, maps) => (feeds, maps, None),
         };
-        if (!inputs.is_empty() || matches!(source, ScopedFeeds::Host(_)))
+        if (!maps.is_empty() || !inputs.is_empty() || matches!(source, ScopedFeeds::Host(_)))
             && !self.ep.device_id().is_host_accessible()
         {
             return Err(scoped_device_binding_error());
         }
+        let maps = self.input_ports.bind_maps(&self.graph, maps)?;
         let (mut scope, owners) =
             BindingScope::eager(self, bindings, regional, PortMode::Scoped(direct_tails))?;
+        scope.bindings.map_inputs = &maps;
         scope
             .executor
             .bind_region_buffers(&mut scope.bindings, buffers)?;

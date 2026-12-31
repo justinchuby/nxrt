@@ -36,7 +36,7 @@ fn mixed_fixture(
     Executor,
     Arc<DeferredValidationEp>,
     Arc<WorkspaceCountingAuthority>,
-    nxrt_memory_governor::ProcessMemoryManager,
+    nxrt_memory_governor::AllocationRegistry,
 ) {
     let (base, ep, books, manager) = completed_workspace_fixture(expose_registry);
     let executor = crate::session_build::build(
@@ -293,10 +293,8 @@ fn nested_control_flow_borrows_both_lifetimes_without_child_idle_registration() 
     graph.add_input(cond);
     graph.add_output(output);
     graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![output]));
-    graph
-        .set_subgraph(NodeId(0), "then_branch", body.clone());
-    graph
-        .set_subgraph(NodeId(0), "else_branch", body);
+    graph.set_subgraph(NodeId(0), "then_branch", body.clone());
+    graph.set_subgraph(NodeId(0), "else_branch", body);
     let mut executor = crate::session_build::build(
         graph,
         Arc::clone(base.weights()),
@@ -320,9 +318,9 @@ fn nested_control_flow_borrows_both_lifetimes_without_child_idle_registration() 
             .values()
             .flat_map(|child| &child.compiled)
         {
-            assert!(child.exec.workspaces.active().unwrap().is_empty());
+            assert!(child.direct().workspaces.active().unwrap().is_empty());
             assert!(matches!(
-                child.exec.workspaces.reuse,
+                child.direct().workspaces.reuse,
                 WorkspaceReuse::Uninitialized
             ));
         }

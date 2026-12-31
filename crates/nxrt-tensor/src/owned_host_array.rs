@@ -204,18 +204,18 @@ mod tests {
     use super::*;
     use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     use std::sync::Arc;
     fn fixture(
         limit: u64,
     ) -> (
         HostTensorAllocator,
-        ProcessMemoryManager,
-        Arc<LedgerGovernor>,
+        AllocationRegistry,
+        Arc<MemoryLedger>,
         CpuBufferMemory,
     ) {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             limit,

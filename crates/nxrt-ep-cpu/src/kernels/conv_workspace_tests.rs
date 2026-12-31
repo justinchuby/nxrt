@@ -148,7 +148,7 @@ fn grouped_workspace_pool_reuses_one_owner_without_warm_issuer_callbacks() {
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     use std::sync::Arc;
     let (kernel, g) = grouped();
     let request = kernel
@@ -158,7 +158,7 @@ fn grouped_workspace_pool_reuses_one_owner_without_warm_issuer_callbacks() {
         .unwrap();
     let minimum = request.capacity.minimum();
     let books = Arc::new(RecordingGovernor::new_host(minimum));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources =
         crate::CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())

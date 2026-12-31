@@ -851,20 +851,15 @@ unsafe fn project_q8_0(bank: &Bank<'_>, first: usize, input: &[f32], output: &mu
     }
 }
 
-const Q4K_SDOT21_STACK_SUBBLOCKS: usize = 128;
+const Q4K_EXACT_SDOT_STACK_SUBBLOCKS: usize = 128;
 
-/// Pre-quantized 21-bit radix-128 3-byte split activations for Q4_K `SDOT`:
-/// `x_i ≈ scale * ((q2 << 14) + (q1 << 7) + q0)` (`~2.4e-7` relative error,
-/// matching `f32` mantissa precision with zero router-tie drift). Keeps all
-/// Qwen4 decode batches (`<= 128` subblocks) stack-allocated with zero heap
-/// traffic. Uses 2-byte signed-digit radix-256 (`[-32639, +32639]`, 16-bit
-/// signed precision per 32-element subblock) so each 32-weight Q4_K subblock
-/// needs only 4 `vdotq_s32` instructions and one shift-add.
-pub(crate) struct Split21Q4kBatch {
-    stack_scales: [f32; Q4K_SDOT21_STACK_SUBBLOCKS],
-    stack_neg_sums: [f32; Q4K_SDOT21_STACK_SUBBLOCKS],
-    stack_q1: [i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32],
-    stack_q0: [i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32],
+/// Lossless split-byte SDOT operands. Use the factored FP32 kernel
+/// for rows that cannot be represented exactly on the shared grid.
+pub(crate) struct ExactSplitQ4kBatch {
+    stack_scales: [f32; Q4K_EXACT_SDOT_STACK_SUBBLOCKS],
+    stack_neg_sums: [f32; Q4K_EXACT_SDOT_STACK_SUBBLOCKS],
+    stack_q1: [i8; Q4K_EXACT_SDOT_STACK_SUBBLOCKS * 32],
+    stack_q0: [i8; Q4K_EXACT_SDOT_STACK_SUBBLOCKS * 32],
     heap_scales: Vec<f32>,
     heap_neg_sums: Vec<f32>,
     heap_q1: Vec<i8>,
@@ -873,14 +868,14 @@ pub(crate) struct Split21Q4kBatch {
     use_stack: bool,
 }
 
-impl Split21Q4kBatch {
+impl ExactSplitQ4kBatch {
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
-            stack_scales: [0.0; Q4K_SDOT21_STACK_SUBBLOCKS],
-            stack_neg_sums: [0.0; Q4K_SDOT21_STACK_SUBBLOCKS],
-            stack_q1: [0; Q4K_SDOT21_STACK_SUBBLOCKS * 32],
-            stack_q0: [0; Q4K_SDOT21_STACK_SUBBLOCKS * 32],
+            stack_scales: [0.0; Q4K_EXACT_SDOT_STACK_SUBBLOCKS],
+            stack_neg_sums: [0.0; Q4K_EXACT_SDOT_STACK_SUBBLOCKS],
+            stack_q1: [0; Q4K_EXACT_SDOT_STACK_SUBBLOCKS * 32],
+            stack_q0: [0; Q4K_EXACT_SDOT_STACK_SUBBLOCKS * 32],
             heap_scales: Vec::new(),
             heap_neg_sums: Vec::new(),
             heap_q1: Vec::new(),
@@ -904,7 +899,7 @@ impl Split21Q4kBatch {
         let Some(total_elems) = total.checked_mul(32) else {
             return false;
         };
-        let use_stack = total <= Q4K_SDOT21_STACK_SUBBLOCKS;
+        let use_stack = total <= Q4K_EXACT_SDOT_STACK_SUBBLOCKS;
         let (scales_dst, neg_dst, q1_dst, q0_dst) = if use_stack {
             (
                 &mut self.stack_scales[..total],
@@ -928,16 +923,17 @@ impl Split21Q4kBatch {
             debug_assert_eq!(act.len(), first.len());
             let sb0 = idx * subblocks;
             let e0 = sb0 * 32;
-            // SAFETY: NEON detected; slice lengths match `subblocks` and `subblocks * 32`.
+            if !crate::kernels::exact_split::pack(
+                act,
+                &mut scales_dst[sb0..sb0 + subblocks],
+                &mut q1_dst[e0..e0 + subblocks * 32],
+                &mut q0_dst[e0..e0 + subblocks * 32],
+            ) {
+                return false;
+            }
+            // SAFETY: prepare_into checked NEON and pack validated the full row.
             if !unsafe {
-                quantize_activation_split16_q4k_neon(
-                    act,
-                    subblocks,
-                    &mut scales_dst[sb0..sb0 + subblocks],
-                    &mut neg_dst[sb0..sb0 + subblocks],
-                    &mut q1_dst[e0..e0 + subblocks * 32],
-                    &mut q0_dst[e0..e0 + subblocks * 32],
-                )
+                prepare_q4k_neg_sums_neon(act, subblocks, &mut neg_dst[sb0..sb0 + subblocks])
             } {
                 return false;
             }
@@ -971,125 +967,6 @@ impl Split21Q4kBatch {
             }
         }
     }
-}
-
-#[target_feature(enable = "neon")]
-unsafe fn quantize_activation_split16_q4k_neon(
-    x: &[f32],
-    subblocks: usize,
-    x_scales: &mut [f32],
-    x_neg_sums: &mut [f32],
-    x_q1: &mut [i8],
-    x_q0: &mut [i8],
-) -> bool {
-    // 127 * 256 + 127 = 32639: exact signed-digit radix-256 decomposition
-    // q16 = 256 * b1 + b0 with b1 in [-127, 127] and b0 in [-128, 127].
-    const MAX_Q16: f32 = 32_639.0;
-    let v_exp_mask = vdupq_n_u32(0x7f80_0000);
-    let v_clamp_hi = vdupq_n_f32(MAX_Q16);
-    let v_clamp_lo = vdupq_n_f32(-MAX_Q16);
-    let v_128 = vdupq_n_s32(128);
-    let xp = x.as_ptr();
-    let p1 = x_q1.as_mut_ptr();
-    let p0 = x_q0.as_mut_ptr();
-    unsafe {
-        for s in 0..subblocks {
-            let base = xp.add(s * 32);
-            let v0 = vld1q_f32(base);
-            let v1 = vld1q_f32(base.add(4));
-            let v2 = vld1q_f32(base.add(8));
-            let v3 = vld1q_f32(base.add(12));
-            let v4 = vld1q_f32(base.add(16));
-            let v5 = vld1q_f32(base.add(20));
-            let v6 = vld1q_f32(base.add(24));
-            let v7 = vld1q_f32(base.add(28));
-            let nf0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), v_exp_mask), v_exp_mask);
-            let nf1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), v_exp_mask), v_exp_mask);
-            let nf2 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v2), v_exp_mask), v_exp_mask);
-            let nf3 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v3), v_exp_mask), v_exp_mask);
-            let nf4 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v4), v_exp_mask), v_exp_mask);
-            let nf5 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v5), v_exp_mask), v_exp_mask);
-            let nf6 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v6), v_exp_mask), v_exp_mask);
-            let nf7 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v7), v_exp_mask), v_exp_mask);
-            let any_nf = vorrq_u32(
-                vorrq_u32(vorrq_u32(nf0, nf1), vorrq_u32(nf2, nf3)),
-                vorrq_u32(vorrq_u32(nf4, nf5), vorrq_u32(nf6, nf7)),
-            );
-            if vmaxvq_u32(any_nf) != 0 {
-                return false;
-            }
-            let sum_v = vaddq_f32(
-                vaddq_f32(vaddq_f32(v0, v1), vaddq_f32(v2, v3)),
-                vaddq_f32(vaddq_f32(v4, v5), vaddq_f32(v6, v7)),
-            );
-            *x_neg_sums.get_unchecked_mut(s) = -vaddvq_f32(sum_v);
-            let m01 = vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1));
-            let m23 = vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3));
-            let m45 = vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5));
-            let m67 = vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7));
-            let amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m01, m23), vmaxq_f32(m45, m67)));
-            let d1 = p1.add(s * 32);
-            let d0 = p0.add(s * 32);
-            if amax == 0.0 {
-                *x_scales.get_unchecked_mut(s) = 0.0;
-                let z = vdupq_n_s8(0);
-                vst1q_s8(d1, z);
-                vst1q_s8(d1.add(16), z);
-                vst1q_s8(d0, z);
-                vst1q_s8(d0.add(16), z);
-            } else {
-                *x_scales.get_unchecked_mut(s) = amax / MAX_Q16;
-                let inv_scale = vdupq_n_f32(MAX_Q16 / amax);
-                macro_rules! q4 {
-                    ($v:expr) => {{
-                        let clamped =
-                            vmaxq_f32(vminq_f32(vmulq_f32($v, inv_scale), v_clamp_hi), v_clamp_lo);
-                        let q16 = vcvtnq_s32_f32(clamped);
-                        let b1 = vshrq_n_s32::<8>(vaddq_s32(q16, v_128));
-                        let b0 = vsubq_s32(q16, vshlq_n_s32::<8>(b1));
-                        (vmovn_s32(b1), vmovn_s32(b0))
-                    }};
-                }
-                let (b0, c0) = q4!(v0);
-                let (b1, c1) = q4!(v1);
-                let (b2, c2) = q4!(v2);
-                let (b3, c3) = q4!(v3);
-                let (b4, c4) = q4!(v4);
-                let (b5, c5) = q4!(v5);
-                let (b6, c6) = q4!(v6);
-                let (b7, c7) = q4!(v7);
-                vst1q_s8(
-                    d1,
-                    vcombine_s8(
-                        vmovn_s16(vcombine_s16(b0, b1)),
-                        vmovn_s16(vcombine_s16(b2, b3)),
-                    ),
-                );
-                vst1q_s8(
-                    d1.add(16),
-                    vcombine_s8(
-                        vmovn_s16(vcombine_s16(b4, b5)),
-                        vmovn_s16(vcombine_s16(b6, b7)),
-                    ),
-                );
-                vst1q_s8(
-                    d0,
-                    vcombine_s8(
-                        vmovn_s16(vcombine_s16(c0, c1)),
-                        vmovn_s16(vcombine_s16(c2, c3)),
-                    ),
-                );
-                vst1q_s8(
-                    d0.add(16),
-                    vcombine_s8(
-                        vmovn_s16(vcombine_s16(c4, c5)),
-                        vmovn_s16(vcombine_s16(c6, c7)),
-                    ),
-                );
-            }
-        }
-    }
-    true
 }
 
 #[inline]
@@ -1184,14 +1061,14 @@ unsafe fn decode_sm_block_4rows(
 }
 
 /// High-throughput zero-spill 4-row Q4_K projection using ARM64 `SDOT` on
-/// 16-bit signed-digit radix-256 split activations (`[-32639, +32639]`,
+/// losslessly split radix-256 activations (two signed bytes per lane,
 /// single `qs` load per pair, pure-NEON block-level scale decode, block-factored
 /// `d`/`dmin`, and 128-byte Apple Silicon prefetch).
 #[target_feature(enable = "neon,fp16,dotprod")]
-pub(super) unsafe fn project_q4_k_sdot21_fp16(
+pub(super) unsafe fn project_q4_k_exact_sdot_fp16(
     bank: &Bank<'_>,
     first: usize,
-    batch: &Split21Q4kBatch,
+    batch: &ExactSplitQ4kBatch,
     batch_row: usize,
     input: &[f32],
     output: &mut [f32],

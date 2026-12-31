@@ -95,8 +95,8 @@ impl AxesProof {
                 .tensor_dtype()
                 .is_none_or(|dtype| dtype.byte_size() == 0 || dtype.is_sub_byte())
             || data.tensor_dtype() != output.tensor_dtype()
-            || data.layout.strides.is_some()
-            || output.layout.strides.is_some()
+            || !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(data)
+            || !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(output)
         {
             return Err(invalid(
                 "bind dense input and output with the proven shape and equal fixed-width dtypes",

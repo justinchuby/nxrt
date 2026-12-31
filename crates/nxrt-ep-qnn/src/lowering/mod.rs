@@ -863,7 +863,43 @@ pub fn lower_graph_candidates(
     let topo = graph
         .topological_order_with_captured_inputs(&captures)
         .unwrap_or_else(|_| graph.nodes().keys().collect());
-    lower_graph_candidates_in_order(runtime, graph, resolver, &topo, &captures)
+    lower_graph_candidates_in_order(runtime, graph, resolver, &topo, &captures).units
+}
+
+/// The source match determines the control, even when multiple matches
+/// lower to the same vendor operation or a packed alternative wins.
+#[derive(Clone, Copy, Debug)]
+enum QdqPath {
+    MatMul,
+    Split,
+    ActivationMatMul,
+    Binary,
+    Bias,
+    Concat,
+    Reshape,
+    Unary,
+}
+
+#[cfg(feature = "fusion-ablation")]
+impl QdqPath {
+    fn rule(self) -> nxrt_optimizer::ablation::Fusion {
+        match self {
+            Self::MatMul => crate::fusion::Rules::QnnQdqMatMul,
+            Self::Split => crate::fusion::Rules::QnnQdqSplit,
+            Self::ActivationMatMul => crate::fusion::Rules::QnnQdqActivationMatMul,
+            Self::Binary => crate::fusion::Rules::QnnQdqBinary,
+            Self::Bias => crate::fusion::Rules::QnnQdqBias,
+            Self::Concat => crate::fusion::Rules::QnnQdqConcat,
+            Self::Reshape => crate::fusion::Rules::QnnQdqReshape,
+            Self::Unary => crate::fusion::Rules::QnnQdqUnary,
+        }
+    }
+}
+
+pub(crate) struct Candidates {
+    pub units: HashMap<NodeId, Result<LoweredUnit>>,
+    #[cfg(feature = "fusion-ablation")]
+    pub selected: HashMap<NodeId, nxrt_optimizer::ablation::Fusion>,
 }
 
 pub(crate) fn lower_graph_candidates_in_order(
@@ -872,16 +908,145 @@ pub(crate) fn lower_graph_candidates_in_order(
     resolver: Option<&dyn InitializerResolver>,
     topo: &[NodeId],
     captures: &HashMap<NodeId, Vec<ValueId>>,
-) -> HashMap<NodeId, Result<LoweredUnit>> {
+) -> Candidates {
+    collect_candidates(runtime, graph, resolver, topo, captures, None)
+}
+
+/// Freeze validated QDQ operations without compiling a vendor graph.
+/// Keep unsupported regions in their source form. Replaying an already
+/// selected call does not propose or count its original source rewrite.
+pub fn rewrite_qdq(
+    runtime: &QnnRuntime,
+    graph: &mut Graph,
+    resolver: Option<&dyn InitializerResolver>,
+) -> nxrt_ir::Result<usize> {
+    let captures = graph.captured_inputs_by_node();
+    let topo = graph
+        .topological_order_with_captured_inputs(&captures)
+        .map_err(|e| vec![e])?;
+    let mut replacements = Vec::new();
+    collect_candidates(
+        runtime,
+        graph,
+        resolver,
+        &topo,
+        &captures,
+        Some(&mut replacements),
+    );
+    // A shared DQ may feed several winners. Remove it exactly once, only
+    // when this transaction bypasses every reader (including lexical uses).
+    let owner: HashMap<_, _> = replacements
+        .iter()
+        .enumerate()
+        .flat_map(|(index, (ids, _))| ids.iter().map(move |&id| (id, index)))
+        .collect();
+    let retained: HashSet<_> = replacements
+        .iter()
+        .flat_map(|(_, node)| node.input_values())
+        .chain(captures.values().flatten().copied())
+        .collect();
+    for &id in &topo {
+        let dq = graph.node(id);
+        if owner.contains_key(&id)
+            || !dq.is_default_domain()
+            || dq.op_type != "DequantizeLinear"
+            || dq.has_runtime_artifact()
+            || !dq.overload.is_empty()
+        {
+            continue;
+        }
+        let [Some(v)] = dq.outputs() else { continue };
+        if graph.value(*v).is_graph_output() || retained.contains(v) {
+            continue;
+        }
+        let users = graph.consumers(*v);
+        if let Some(&first) = users.first()
+            && users.iter().all(|u| owner.contains_key(u))
+        {
+            replacements[owner[&first]].0.insert(0, id);
+        }
+    }
+    let count = replacements.len();
+    graph.try_replace_node_groups(replacements, Some((qdq_fusion::wire::DOMAIN, 1)))?;
+    Ok(count)
+}
+
+fn collect_candidates(
+    runtime: &QnnRuntime,
+    graph: &Graph,
+    resolver: Option<&dyn InitializerResolver>,
+    topo: &[NodeId],
+    captures: &HashMap<NodeId, Vec<ValueId>>,
+    mut replacements: Option<&mut Vec<(Vec<NodeId>, Node)>>,
+) -> Candidates {
+    #[cfg(feature = "fusion-ablation")]
+    let mut selected = HashMap::new();
     let mut results: HashMap<NodeId, Result<LoweredUnit>> = HashMap::new();
     let mut claimed_by_fusion: HashSet<NodeId> = HashSet::new();
 
     // Build ONE shared `MatchSession` for this immutable graph revision
     // (`.github/skills/onnx-ir-rewriter/SKILL.md` §2).
-    if let Ok(session) = nxrt_ir::pattern::MatchSession::new(graph) {
+    if graph
+        .nodes()
+        .values()
+        .any(|n| n.is_default_domain() && n.op_type == "DequantizeLinear")
+        && let Ok(session) = nxrt_ir::pattern::MatchSession::new(graph)
+    {
         let qdq_map = qdq_fusion::analyze_qdq_value_encodings(graph, &session, resolver);
         let captured: HashSet<ValueId> = captures.values().flatten().copied().collect();
 
+        // A QNN unit can publish a later quantizer (MatMul) or several
+        // independent results (Split). Never infer its boundary from the
+        // anchor alone. Reserve only after SDK validation and legality.
+        let mut selection = None;
+        let mut admit = |_path: QdqPath, unit: &LoweredUnit, claimed: &mut HashSet<NodeId>| {
+            if unit.consumed_nodes.iter().any(|&id| {
+                let node = graph.node(id);
+                node.has_runtime_artifact() || !node.overload.is_empty()
+            }) {
+                return false;
+            }
+            // partition_graph emits each unit at its LAST consumed node.
+            // In particular a reader of Split's first quantized output
+            // can run before its sibling quantizer. Decline that schedule.
+            let selection = selection
+                .get_or_insert_with(|| nxrt_optimizer::selection::Selection::new(graph, topo));
+            let order = selection.schedule();
+            let Some(&dispatch) = unit.consumed_nodes.iter().max_by_key(|id| order.get(id)) else {
+                return false;
+            };
+            let published = unit
+                .ops
+                .iter()
+                .flat_map(|op| &op.outputs)
+                .filter_map(|output| match output {
+                    LoweredTensor::OnnxValue { value_id, .. } => Some(*value_id),
+                    _ => None,
+                });
+            let region = nxrt_optimizer::selection::Candidate::new(
+                dispatch,
+                unit.consumed_nodes.iter().copied(),
+            )
+            .publish(published);
+            if !selection.commit(region, claimed, || {
+                #[cfg(feature = "fusion-ablation")]
+                {
+                    runtime.config().ablation.propose(_path.rule())
+                }
+                #[cfg(not(feature = "fusion-ablation"))]
+                {
+                    true
+                }
+            }) {
+                return false;
+            }
+            // Selection skips producers, while partitioning also tracks
+            // anchors for the shared-DQ pruning pass.
+            claimed.insert(dispatch);
+            #[cfg(feature = "fusion-ablation")]
+            selected.insert(dispatch, _path.rule());
+            true
+        };
         // Pass 1A: EP-internal standard ONNX opset 21 QDQ MatMul fusion (`AffineMatMul` +
         // declarative `WEIGHT_QDQ_MATMUL_PATTERN` / `WEIGHT_QDQ_TRANSPOSE_MATMUL_PATTERN`).
         for &node_id in topo {
@@ -901,10 +1066,26 @@ pub(crate) fn lower_graph_candidates_in_order(
             {
                 match fused {
                     Ok(unit) => {
-                        for &cid in &unit.consumed_nodes {
-                            claimed_by_fusion.insert(cid);
+                        let Some(call) = qdq_fusion::wire::weight::freeze(graph, node, &unit)
+                        else {
+                            continue;
+                        };
+                        if !qdq_fusion::wire::admitted(graph, &call)
+                            || !admit(QdqPath::MatMul, &unit, &mut claimed_by_fusion)
+                        {
+                            continue;
                         }
-                        results.insert(node_id, Ok(unit));
+                        if let Some(groups) = replacements.as_mut() {
+                            // Bound peak memory to one projection during export.
+                            // Release the source packing before re-probing the wire.
+                            let members = unit.consumed_nodes;
+                            drop(unit.ops);
+                            if qdq_fusion::wire::lower(runtime, graph, &call, resolver).is_some() {
+                                groups.push((members, call));
+                            }
+                        } else {
+                            results.insert(node_id, Ok(unit));
+                        }
                     }
                     Err(err) => {
                         results.insert(node_id, Err(err));
@@ -933,12 +1114,23 @@ pub(crate) fn lower_graph_candidates_in_order(
                     &claimed_by_fusion,
                 )
             };
-            if let Some(Ok(unit)) = fused_unit {
-                for &cid in &unit.consumed_nodes {
-                    claimed_by_fusion.insert(cid);
+            if let Some(candidate) = fused_unit
+                && admit(candidate.path, &candidate.unit, &mut claimed_by_fusion)
+            {
+                if let Some(groups) = replacements.as_mut() {
+                    groups.push((candidate.unit.consumed_nodes, candidate.call));
+                } else {
+                    results.insert(node_id, Ok(candidate.unit));
                 }
-                results.insert(node_id, Ok(unit));
             }
+        }
+
+        if replacements.is_some() {
+            return Candidates {
+                units: results,
+                #[cfg(feature = "fusion-ablation")]
+                selected,
+            };
         }
 
         // Pass 1C: Prune multi-consumer `DequantizeLinear` nodes (e.g. `RmsNorm -> Q -> DQ`
@@ -986,7 +1178,17 @@ pub(crate) fn lower_graph_candidates_in_order(
             continue;
         }
         let node = graph.node(node_id);
-        let lowered = if node.is_default_domain() && node.op_type == "GroupNormalization" {
+        let lowered = if node.domain() == qdq_fusion::wire::DOMAIN {
+            qdq_fusion::wire::lower(runtime, graph, node, resolver).ok_or_else(|| {
+                QnnError::UnsupportedOp {
+                    backend: runtime.backend(),
+                    node: node.name.clone(),
+                    domain: node.domain().into(),
+                    op_type: node.op_type.clone(),
+                    reason: "invalid quantized signature, storage or geometry".into(),
+                }
+            })
+        } else if node.is_default_domain() && node.op_type == "GroupNormalization" {
             group_normalization::lower(runtime, graph, node)
         } else if ml_tree_ensemble::matches(node) {
             ml_tree_ensemble::lower(runtime, graph, node)
@@ -1017,7 +1219,11 @@ pub(crate) fn lower_graph_candidates_in_order(
         results.insert(node_id, validated);
     }
 
-    results
+    Candidates {
+        units: results,
+        #[cfg(feature = "fusion-ablation")]
+        selected,
+    }
 }
 
 /// Lower one standalone standard ONNX opset 21/23 node to `qti.aisw` QNN operation(s).

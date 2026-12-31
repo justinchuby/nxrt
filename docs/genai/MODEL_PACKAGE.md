@@ -353,7 +353,7 @@ then lists `seed` as **optional** because the package supplies its value
 when omitted. Pass a tensor with the declared dtype and shape under the
 workflow input key. See the [Python example](../../crates/nxrt-python/README.md#replace-a-packaged-tensor-for-one-call).
 
-An `ApplicationSession::run` replacement lasts one call. In Rust,
+An `ApplicationModel::run` replacement lasts one call. In Rust,
 `WorkflowExecutionPlan::set_input` replaces the input on that prepared
 plan until the next update or plan drop. A rejected update leaves the
 previous value usable. The [prepared plan test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
@@ -445,7 +445,7 @@ All choices are optional. Use the [component policy](#managed-workflow-component
 for an invoked ONNX component. Bind a store once per logical KV slot.
 Prefill and decode sessions using that slot receive the same owner. Two
 calls to `bind_kv_store` for different slots create distinct authorities
-even with the same pool. For [direct session moves](../NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines),
+even with the same pool. For [direct session moves](../state/NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines),
 clone `bindings.kv_owners[slot_id]` after the first binding and insert
 that owner into the second engine's `kv_owners` for the same slot.
 Only do this within a trusted sharing domain. The owner's capacity must
@@ -479,6 +479,41 @@ If you supply `bindings.weights`, `factory.weight_stats()` covers the
 entire group, including other factories. Every worker still has private
 sessions. See [reuse KV across a worker reload](WORKFLOW_CHECKPOINTS.md#reuse-kv-across-a-worker-reload)
 for a Rust example with two slots and a bounded restore.
+
+#### Writing a single-file workflow
+
+Choose one of these paths. Direct import streams external files into the archive
+without staging a second copy of the workflow directory.
+
+```sh
+nxrt import ./checkpoint --package assistant.nxrtpackage
+nxrt import ./checkpoint --package-dir ./expanded
+nxrt pack ./expanded -o repacked.nxrtpackage
+```
+
+Use a dedicated input directory. `pack` includes **every regular file** under
+the workflow root in sorted order, including nested assets. Remove unrelated
+files and secrets first. Links and special files are rejected. For the
+single portable model wrapper from `--package-dir`, the workflow root is
+`portable/`. Its contents go at the ZIP root alongside inference metadata.
+For multiple variants select one self-contained workflow directory explicitly.
+Packing checks storage structure. It does not execute graphs or resolve missing
+external dependencies. Both commands require a fresh destination and publish
+only after checking the finished archive index.
+
+The writer uses ZIP STORE, ZIP64 when needed, and the local Data Stream
+Alignment extra field (`0xA11E`). Each member's **payload** starts at a
+multiple of 4096 bytes. Individual tensors inside a member retain their own
+offsets. A copy renamed to `.zip` can be extracted with standard ZIP tools.
+Use `nxrt pack` to rebuild it so compression or lost alignment cannot break
+direct access.
+
+The loader can borrow external weight bytes from a read-only file mapping.
+On a 16 KiB host a member at 12 KiB maps from offset zero with a 12 KiB
+view offset. The mapping stays alive with the weights. Keep the underlying
+file immutable while in use. CRC verification can still read the entire
+member. Graph decoding, provider-specific packing and device uploads can
+allocate or copy separately.
 
 #### Inspecting, running and serving the root workflow
 
@@ -521,7 +556,7 @@ retaining the full set of source graphs.
 
 For an idle session on a live owner, a serving host can use
 `EngineDriver::migrate_session` to move the session and its routing
-entry to another worker. Enable [managed workflow files](../NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots)
+entry to another worker. Enable [managed workflow files](../state/NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots)
 in the deployment and authorize every slot group in the package. Migration
 uses a bounded Host buffer by default. Explicit Disk storage requires
 a spill budget. Select `SessionTransferStorage::SharedSlots` to retain the
@@ -530,7 +565,7 @@ immutable slot frame across sibling workers without copying KV payloads.
 an in-process reload under the same memory authority. The pin keeps the
 original allocations live even while parked.
 Save a
-[workflow recovery point](../NATIVE_SESSION_STATE.md#serving-worker-recovery)
+[workflow recovery point](../state/NATIVE_SESSION_STATE.md#serving-worker-recovery)
 after each committed turn you need to protect. With a current point,
 `migrate_checkpoint` skips the export and keeps the destination protected.
 To keep the parent and start a child on a peer, Rust hosts can call
@@ -541,13 +576,13 @@ a healthy peer in the same process. For a planned unload, use
 `park_checkpoint` with a Host or Disk point. Shared slots cannot cross
 a model reload in `SharedSlots` mode. Use `MigratableSlots` to keep
 a pin across a compatible reload. After loading the package under the same
-key and server budgets, use [`resume_checkpoint`](../NATIVE_SESSION_STATE.md#unload-and-reload-between-turns)
+key and server budgets, use [`resume_checkpoint`](../state/NATIVE_SESSION_STATE.md#unload-and-reload-between-turns)
 on the new handle. An incompatible workflow leaves the point parked.
 
 Send `X-Session-Id` to reuse a committed history. For plain workflow chat
 with prompt continuation, send the additional content in the last message.
 For a Native decoder, send the full message list on every turn, including
-system instructions and earlier replies. See the [session input guide](../RUST_SERVING.md#open-and-resume-a-named-session).
+system instructions and earlier replies. See the [session input guide](../server/RUST_SERVING.md#open-and-resume-a-named-session).
 The response reports
 `session_token_count`, the logical position used for branching. This
 can differ from the number of rows in the underlying KV store.
@@ -1706,5 +1741,5 @@ not publisher authenticity.
   [PR #2255](https://github.com/microsoft/onnxruntime-genai/pull/2255),
   merged 2026-07-13; files and diff reviewed 2026-07-16.
 - Repository-local context:
-  [ONNX_RS.md](../architecture/ONNX_RS.md), [ORT2.md](../architecture/ORT2.md),
+  [ONNX_RS.md](../architecture/ONNX_RS.md), [ORT2.md](../archive/architecture/ORT2.md),
   [DESIGN.md](../architecture/DESIGN.md), and [MINIMAL_BUILD.md](../architecture/MINIMAL_BUILD.md).

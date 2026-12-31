@@ -48,6 +48,8 @@ use crate::{
 
 /// Linux AMD GPU provider using the HIP and MIGraphX C libraries.
 pub struct AmdGpuExecutionProvider {
+    #[cfg(feature = "fusion-ablation")]
+    ablation: nxrt_optimizer::ablation::Ablation,
     device: DeviceId,
     hip: Arc<HipDevice>,
     governed: Option<crate::memory::GovernedMemory>,
@@ -97,6 +99,12 @@ pub struct AmdGpuExecutionProvider {
 }
 
 impl AmdGpuExecutionProvider {
+    #[cfg(feature = "fusion-ablation")]
+    pub fn with_ablation(mut self, policy: nxrt_optimizer::ablation::Ablation) -> Self {
+        self.ablation = policy.with_registry(crate::fusion::Rules::RULES);
+        self
+    }
+
     pub(crate) fn with_governed_memory(
         mut self,
         governor: nxrt_ep_api::abi::ForeignDeviceGovernor,
@@ -167,6 +175,8 @@ impl AmdGpuExecutionProvider {
             masked_flash_module: OnceLock::new(),
             flash_mask_conversion_module: OnceLock::new(),
             masked_flash_graph: false,
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             masked_flash_aggregate: false,
             cache_attention_wave64_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
@@ -461,6 +471,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         _: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
         _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        return nxrt_ep_ops::optimize::fold_and_fuse_with_rules(graph, ctx, |r| {
+            r.with_ablation(self.ablation.clone())
+        });
+        #[cfg(not(feature = "fusion-ablation"))]
         nxrt_ep_ops::optimize::fold_and_fuse(graph, ctx)
     }
 
@@ -506,29 +521,17 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
-        if self.governed.is_some() {
-            Vec::new()
-        } else if self.masked_flash_aggregate {
-            vec![
-                Box::new(rotary_phase::Fuse),
-                Box::new(cache_attention::MaskedFuse),
-                Box::new(residual_rms::Fuse),
-                Box::new(swiglu::Fuse),
-                Box::new(crate::recurrent_region::paired_q8::Fuse),
-                Box::new(crate::recurrent_region::Fuse),
-            ]
-        } else if self.masked_flash_graph {
-            vec![Box::new(cache_attention::MaskedFuse)]
-        } else if self.hiprtc.is_ok() {
-            vec![
-                Box::new(rotary_phase::Fuse),
-                Box::new(swiglu::Fuse),
-                Box::new(residual_rms::Fuse),
-                Box::new(cache_attention::Fuse),
-            ]
-        } else {
-            Vec::new()
-        }
+        let profile = crate::closed::Profile::select(
+            self.governed.is_some(),
+            self.masked_flash_aggregate,
+            self.masked_flash_graph,
+            self.hiprtc.is_ok(),
+        );
+        #[cfg(feature = "fusion-ablation")]
+        let passes = profile.controlled(&self.ablation);
+        #[cfg(not(feature = "fusion-ablation"))]
+        let passes = profile.passes();
+        passes
     }
 
     fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
@@ -843,7 +846,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         {
             let width = if self.masked_flash_aggregate {
                 Some(
-                    swiglu::replay_width(request.graph, request.node, opset)
+                    swiglu::bind_replay(request.graph, request.node, opset, request.inputs)
                         .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?,
                 )
             } else {
@@ -1163,8 +1166,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 ));
             }
             if let ([shape], [layout]) = (shapes, layouts)
-                && layout.strides.is_some()
-                && !nxrt_ir::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
+                && !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape)
             {
                 return KernelMatch::unsupported(
                     "AMD GPU TreeEnsemble requires dense row-major inputs; materialize noncontiguous input before binding",

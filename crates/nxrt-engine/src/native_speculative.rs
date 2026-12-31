@@ -2508,7 +2508,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             self.session.clear_verify_traces();
         } else {
             match snapshot.as_ref() {
-                Some(snap) => self.session.commit_recurrent_state_to_accepted(
+                Some(snap) => self.session.commit_verified_prefix(
                     snap,
                     base,
                     &verify_batch[..1 + accepted],
@@ -2946,7 +2946,7 @@ fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> 
     };
     use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
     use nxrt_metadata::{
         BatchLayout, DecoderAbi, DecoderStateGroup, DecoderStateInitializer,
         DecoderStateInitializerOrigin, DecoderStatePort, KvOwnership, LiteralValue, LoopStatePair,
@@ -2978,9 +2978,9 @@ fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> 
             )
         }
     };
-    let manager = ProcessMemoryManager::new()?;
+    let manager = AllocationRegistry::new()?;
     let resources = || -> anyhow::Result<CpuMemoryResources> {
-        let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let ledger = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64 << 20,

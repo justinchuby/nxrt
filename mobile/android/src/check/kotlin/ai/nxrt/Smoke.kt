@@ -96,13 +96,13 @@ fun smoke(path: String) {
     val input = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f))
     val feeds = mapOf("X" to input)
     val fetches = listOf("Y")
-    HostAdmission(0).use { host ->
+    ConcurrencyLimiter(0).use { host ->
         failure<NxrtException>("admission denied") { Session.open(path, admission = host) }
         host.setLimit(1)
         Session.open(path, admission = host).use { bound ->
             Thread { host.setLimit(0) }.apply { start(); join() }
             failure<NxrtException>("admission denied") { bound.run(feeds, fetches) }
-            check(host.snapshot() == HostAdmission.Snapshot(0, 0))
+            check(host.snapshot() == ConcurrencyLimiter.Snapshot(0, 0))
             host.setLimit(1)
             host.close()
             failure<IllegalStateException>("closed") { host.snapshot() }
@@ -239,7 +239,7 @@ fun historySmoke(path: String, destination: String = path): List<ByteArray> {
                 session.invoke(x, history, listOf("y")).use { record(it, 2f, 4f) }
             }
             // Evict the denied session, then retry from the same committed prefix.
-            HostAdmission(1).use { host ->
+            ConcurrencyLimiter(1).use { host ->
                 repeat(8) { cycle ->
                     val input = if (cycle % 2 == 0) zero else x
                     val reference = if (cycle % 2 == 0) trace[1] else trace[3]
@@ -247,7 +247,7 @@ fun historySmoke(path: String, destination: String = path): List<ByteArray> {
                         host.setLimit(0)
                         failure<NxrtException>("admission denied") { session.invoke(input, history, listOf("y")).close() }
                     }
-                    check(host.snapshot() == HostAdmission.Snapshot(0, 0))
+                    check(host.snapshot() == ConcurrencyLimiter.Snapshot(0, 0))
                     host.setLimit(1)
                     InvocationSession.open(destination, binding, admission = host).use { replacement ->
                         replacement.invoke(input, history, listOf("y")).use { resumed ->
@@ -255,7 +255,7 @@ fun historySmoke(path: String, destination: String = path): List<ByteArray> {
                             resumed.takeState("next").close()
                         }
                     }
-                    check(host.snapshot() == HostAdmission.Snapshot(1, 0))
+                    check(host.snapshot() == ConcurrencyLimiter.Snapshot(1, 0))
                 }
             }
             InvocationSession.open(destination, binding).use { session ->
@@ -271,7 +271,7 @@ fun accumulatorSmoke(path: String) {
     val seed = Tensor.floats(longArrayOf(1), floatArrayOf(3f))
     val delta = mapOf("delta" to Tensor.floats(longArrayOf(1), floatArrayOf(2f)))
     StateOwner.tensorBundle().use { owner ->
-        val host = HostAdmission(1)
+        val host = ConcurrencyLimiter(1)
         InvocationSession.open(path, mapOf("prior" to owner), admission = host).use { session ->
             failure<NxrtException>("") { session.initial("prior", mapOf("wrong" to seed)).close() }
             session.initial("prior", mapOf("total" to seed)).use { base ->

@@ -19,3 +19,43 @@ The caller owns version selection, publication and cross-plan transfers.
 
 - Within its admission scope, the EP may select, rewrite, fuse, lower, or compile graph regions in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep ANE-specific optimizations out of the generic runtime.
 - Where applicable, the EP chooses physical KV layout and storage and schedules updates internally. Preserve observable ONNX semantics and declared state, device, and ABI contracts: physical capacity must not change logical KV extents or token visibility under masking.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Declare private rules locally and expose them only in diagnostic builds.
+Register ANE projection and boundary rules independently of host passes.
+Preserve static admission, shape specialization and the host fallback when an
+ANE proposal is declined.
+
+## Typed lowering
+
+Check private chain edges through optimizer selection before contracting
+prefill regions. Keep mask probe precedence local and preserve a normal
+decline when no implementation matches.
+
+Encode activated projection pairs as revision 1 calls in
+`pkg.nxrt._private.ane`. Preserve the packed attributes and explicit
+FP16 down bank. Check immutable banks, layout, profile and shapes again
+after reload. Keep program handles and device placement outside the graph.
+Test registration and round trips without hardware. Verify execution on
+an ANE separately before making numerical or performance claims.
+
+Use `selection::rewrite_batch` for both projection passes. For packed
+boundaries, use `offer_at` with the original projection slot, because the
+bank budget is keyed by that slot. Include pre-RMS, residual and post-RMS
+ports in the same proposal. Recheck the committed graph with
+`can_materialize` before allocating shape constants or attaching rotary
+caches. A gate precedes the trailing post scale.
+
+Check dense ports at proposal and reload. Validate concrete shapes at
+binding. Extend `prefill/replay.rs` when adding a projection signature.
+Use a fresh provider with both passes disabled for replay. Keep Host
+measurements separate from actual device dispatch.
+
+Route reconstructed standard nodes through the shared single-node converter
+before calling a current-only Host kernel. Test masked Attention on Host
+independently of device availability.
+
+Declare shared layout requirements on prefill families through
+`KernelSpec::PORT_LAYOUT`. Recheck placement, immutable bank geometry
+and the ANE profile on the chosen boundary.

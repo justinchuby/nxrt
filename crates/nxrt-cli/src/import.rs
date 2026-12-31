@@ -23,15 +23,18 @@ pub struct ImportArgs {
     #[arg(
         short,
         long,
-        required_unless_present = "package_dir",
+        required_unless_present_any = ["package_dir", "package"],
         conflicts_with = "package_dir"
     )]
     output: Option<PathBuf>,
     /// Create a new package with manifest, graph(s) and inference metadata.
     #[arg(long, conflicts_with = "metadata_out")]
     package_dir: Option<PathBuf>,
+    /// Write an aligned .nxrtpackage archive directly, without staging a directory.
+    #[arg(long, conflicts_with_all = ["output", "package_dir", "metadata_out"])]
+    package: Option<PathBuf>,
     /// Package graph representation (binary by default, textproto or json).
-    #[arg(long, requires = "package_dir", conflicts_with = "output", value_parser = model_format)]
+    #[arg(long, conflicts_with = "output", value_parser = model_format)]
     model_format: Option<ModelFormat>,
     /// Omit GGUF or SafeTensors weights. Keep inline constants and supply weights by name at load time.
     #[arg(long)]
@@ -61,12 +64,18 @@ struct DiffusionArgs {
     /// Raise the audio sample limit per channel, including the denoiser alignment.
     #[arg(long, conflicts_with = "motion_dir")]
     max_audio_samples: Option<std::num::NonZeroUsize>,
+    /// Original ControlNetModel directory paired with an SD base.
+    #[arg(long,conflicts_with_all=["motion_dir","frames","max_audio_samples","edit_strength","t5_tokens"])]
+    controlnet_dir: Option<PathBuf>,
     /// Diffusers MotionAdapter or complete UNetMotionModel directory for an SD or SDXL base.
     #[arg(long, requires="frames", conflicts_with_all=["t5_tokens","batch"])]
     motion_dir: Option<PathBuf>,
     /// Default frames in the generated clip, within the motion checkpoint's capacity.
     #[arg(long, conflicts_with_all=["batch","max_audio_samples","t5_tokens"], value_parser=clap::value_parser!(u16).range(2..=4096))]
     frames: Option<u16>,
+    /// Fixed frame count before temporal VAE decoding for a single text-to-video clip.
+    #[arg(long, conflicts_with_all=["frames","batch","motion_dir","controlnet_dir","edit_strength","max_audio_samples"])]
+    latent_frames: Option<std::num::NonZeroUsize>,
     /// Height of the latent grid, before VAE decoding. Dynamic defaults use UNet sample_size or 128 for FLUX.
     #[arg(long)]
     latent_height: Option<std::num::NonZeroUsize>,
@@ -82,7 +91,7 @@ struct DiffusionArgs {
     /// Enable guidance and set the default for the request input guidance_scale.
     #[arg(long, allow_negative_numbers = true)]
     guidance_scale: Option<f32>,
-    /// Default padded T5 length for dynamic FLUX (up to 512). Required for fixed FLUX.
+    /// Padded text length for Wan or dynamic FLUX (up to 512). Required for fixed FLUX.
     #[arg(long)]
     t5_tokens: Option<std::num::NonZeroUsize>,
 }
@@ -100,6 +109,7 @@ impl ImportArgs {
             archive,
             output,
             package_dir,
+            package,
             model_format,
             exclude_weights,
             diffusion,
@@ -108,6 +118,16 @@ impl ImportArgs {
             no_optimize,
             always_metadata,
         } = self;
+        if package
+            .as_deref()
+            .is_some_and(|p| !nxrt_model_io::PipelineAssets::is_archive_path(p))
+            || package_dir
+                .as_deref()
+                .is_some_and(nxrt_model_io::PipelineAssets::is_archive_path)
+        {
+            return Err("use --package FILE.nxrtpackage for an archive or --package-dir DIR for a directory".into());
+        }
+        let package_dir = package.or(package_dir);
         let mode = if exclude_weights {
             WeightExport::ByName
         } else {
@@ -124,7 +144,7 @@ impl ImportArgs {
                 .try_exists()
                 .map_err(|e| format!("check model_index.json under {}: {e}", archive.display()))?;
         if is_pipeline {
-            let dir = package_dir.ok_or("Diffusers pipelines contain multiple graphs, use --package-dir instead of --output")?;
+            let dir = package_dir.ok_or("Diffusers pipelines contain multiple graphs, use --package or --package-dir instead of --output")?;
             diffusion
                 .export(
                     &archive,
@@ -211,7 +231,7 @@ impl ImportArgs {
             println!("Wrote ONNX package to {}", dir.display());
             return Ok(());
         }
-        let output = output.ok_or("specify --output or --package-dir")?;
+        let output = output.ok_or("specify --output, --package or --package-dir")?;
         imported.write_onnx(&output).map_err(|e| e.to_string())?;
         println!("Wrote ONNX model to {}", output.display());
         if let Some(meta_path) = metadata_out
@@ -278,7 +298,23 @@ fn checkpoint(
         };
         let imported = onnx_transformers_importer::import_for_export(source, budget, target)
             .with_context(|| format!("import Transformers checkpoint {}", source.display()))?;
-        (imported.graph, imported.weights, imported.metadata)
+        match imported {
+            onnx_transformers_importer::CheckpointExport::Single(single) => {
+                (single.graph, single.weights, single.metadata)
+            }
+            onnx_transformers_importer::CheckpointExport::Assembly(model) => {
+                let dir = package.context(
+                    "multi-component Transformers models require --package or --package-dir",
+                )?;
+                nxrt_model_io::WorkflowPackage::from_assembly(&model)?.write(
+                    &dir,
+                    ModelFormat::for_path(std::path::Path::new(name)),
+                    mode,
+                )?;
+                println!("Wrote ONNX package to {}", dir.display());
+                return Ok(());
+            }
+        }
     } else {
         let imported =
             nxrt_engine::engine::import_gguf_decoder(source, budget, workflow.then_some(name))
@@ -296,7 +332,7 @@ fn checkpoint(
         write_model_package(&dir, &model, mode)?;
         println!("Wrote ONNX package to {}", dir.display());
     } else {
-        let path = output.context("choose --output or --package-dir")?;
+        let path = output.context("choose --output, --package or --package-dir")?;
         nxrt_model_io::write_external_graph(&path, &model, mode)?;
         println!("Wrote ONNX model to {}", path.display());
         if let Some(sidecar) = sidecar {
@@ -356,7 +392,19 @@ impl DiffusionArgs {
             t5_tokens: self.t5_tokens,
             guidance_scale: self.guidance_scale,
         };
-        let model = if let Some(motion) = self.motion_dir {
+        let model = if let Some(frames) = self.latent_frames {
+            // The serialized fast UMT5 tokenizer exceeds the CLIP JSON budget.
+            let mut options = options;
+            options.config_limits.max_config_bytes = 32 << 20;
+            onnx_diffusers_importer::import_text_video(
+                source,
+                frames.get(),
+                mapping_budget(),
+                options,
+            )?
+        } else if let Some(control) = self.controlnet_dir {
+            onnx_diffusers_importer::import_controlnet(source, &control, mapping_budget(), options)?
+        } else if let Some(motion) = self.motion_dir {
             onnx_diffusers_importer::import_animatediff(
                 source,
                 &motion,

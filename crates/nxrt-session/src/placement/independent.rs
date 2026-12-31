@@ -145,7 +145,11 @@ impl PlacementPlanner {
                         _ => "excluded by PlacementControl".into(),
                     });
                 }
-                crate::hetero::standalone_policy(node, self.candidates.len() == 1)
+                crate::hetero::standalone_policy(
+                    node,
+                    self.candidates.len() == 1,
+                    self.candidates[index].provider.device_id(),
+                )
             },
         );
         regions.map(move |row| {

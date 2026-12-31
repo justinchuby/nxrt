@@ -322,7 +322,9 @@ pub(super) fn dynamic_output_shapes(
             .ok()?;
             Some(vec![vec![selected.len(), 3]])
         }
-        "GroupQueryAttention" if node.domain() == "com.microsoft" => {
+        "GroupQueryAttention"
+            if matches!(node.domain(), "com.microsoft" | nxrt_ir::RUNTIME_DOMAIN) =>
+        {
             let query = input_shapes.first()?;
             let past_key = input_shapes.get(3)?;
             if query.len() != 3 || past_key.len() != 4 {

@@ -100,7 +100,7 @@ impl Activation {
             Self::Celu { alpha, .. } => crate::kernels::simd_activations::celu_scalar(x, alpha),
             // Mish(x) = x * tanh(softplus(x)), with softplus in its stable
             // form so large `x` neither overflows nor loses the identity.
-            Self::HardSwish => hard_swish(x),
+            Self::HardSwish => super::simd_activations::hard_swish_scalar(x),
             Self::Mish => x * (x.max(0.0) + (-x.abs()).exp().ln_1p()).tanh(),
         }
     }
@@ -204,7 +204,11 @@ fn silu_f64(x: f64) -> f64 {
 /// Both SIMD approximations are validated on this finite input band. Outside
 /// it, use the stable scalar formula: MLAS clamps its logistic input and the
 /// native exp(-x) reconstruction would otherwise distort negative tails.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 const SILU_APPROX_SAFE_BOUND: f32 = 18.0;
 
 pub struct ActivationKernel {
@@ -217,10 +221,7 @@ pub struct HardSigmoidFactory;
 pub struct SeluFactory;
 pub struct ThresholdedReluFactory;
 pub struct SwishFactory;
-pub struct SiluFactory;
-pub struct CeluFactory {
-    pub require_same_dtype: bool,
-}
+pub struct CeluFactory;
 pub struct Celu28Factory;
 pub struct MishFactory;
 pub struct HardSwishFactory;
@@ -310,7 +311,7 @@ impl KernelFactory for CeluFactory {
         Ok(Box::new(ActivationKernel {
             activation: Activation::Celu {
                 alpha,
-                require_same_dtype: self.require_same_dtype,
+                require_same_dtype: false,
             },
         }))
     }
@@ -400,18 +401,6 @@ impl Kernel for Celu28Kernel {
     }
 }
 
-// Preserve the ONNX function's FP32 alpha and final multiplication,
-// including signed zero and negative infinity times zero.
-fn hard_swish(x: f32) -> f32 {
-    x * crate::kernels::simd_activations::hard_sigmoid_scalar(x, 1. / 6., 0.5)
-}
-
-fn hard_swish_slice(input: &[f32], output: &mut [f32]) {
-    for (v, y) in input.iter().zip(output) {
-        *y = hard_swish(*v);
-    }
-}
-
 impl KernelFactory for HardSwishFactory {
     fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(ActivationKernel {
@@ -424,14 +413,6 @@ impl KernelFactory for MishFactory {
     fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(ActivationKernel {
             activation: Activation::Mish,
-        }))
-    }
-}
-
-impl KernelFactory for SiluFactory {
-    fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(ActivationKernel {
-            activation: Activation::Silu,
         }))
     }
 }
@@ -468,7 +449,11 @@ impl Kernel for ActivationKernel {
                     crate::kernels::simd_activations::celu_f32_slice(i, o, alpha);
                 })
             }
-            Activation::HardSwish => contiguous_f32(&inputs[0], &mut outputs[0], hard_swish_slice),
+            Activation::HardSwish => contiguous_f32(
+                &inputs[0],
+                &mut outputs[0],
+                super::simd_activations::hard_swish_f32_slice,
+            ),
             Activation::Mish => contiguous_f32(
                 &inputs[0],
                 &mut outputs[0],
@@ -540,7 +525,7 @@ impl Kernel for ActivationKernel {
                 &mut outputs[0],
                 &input,
                 &[],
-                hard_swish_slice,
+                super::simd_activations::hard_swish_f32_slice,
             )?,
             Activation::Mish => crate::kernels::simd_activations::prepare_mapped_reading(
                 op,
@@ -804,13 +789,110 @@ fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
             }
             return;
         }
-        for (output, &input) in output.iter_mut().zip(input) {
-            *output = silu(input);
-        }
     }
-    #[cfg(not(any(all(target_arch = "aarch64", not(miri)), target_arch = "x86_64")))]
+    #[cfg(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "x86", target_feature = "sse2")
+        )
+    ))]
+    // SAFETY: the target guarantees SSE2.
+    unsafe {
+        silu_f32_sse2(input, output)
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "x86", target_feature = "sse2")
+        ))
+    ))]
     for (output, &input) in output.iter_mut().zip(input) {
         *output = silu(input);
+    }
+}
+
+/// Baseline SSE2 SiLU. Reduce two doubles at a time so rounding to f32
+/// precedes the numerator multiply, as in the wider SiLU kernels.
+#[cfg(all(
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    )
+))]
+#[target_feature(enable = "sse2")]
+unsafe fn silu_f32_sse2(input: &[f32], output: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    assert_eq!(input.len(), output.len());
+    let exp_pair = |v| {
+        let y = _mm_cvtps_pd(v);
+        let n = _mm_cvtpd_epi32(_mm_mul_pd(y, _mm_set1_pd(std::f64::consts::LOG2_E)));
+        let r = _mm_sub_pd(
+            y,
+            _mm_mul_pd(_mm_cvtepi32_pd(n), _mm_set1_pd(std::f64::consts::LN_2)),
+        );
+        let mut p = _mm_set1_pd(1.0 / 479001600.0);
+        // Degree 12 on |r| <= ln(2)/2 keeps truncation below 3e-16.
+        for c in [
+            1. / 39916800.,
+            1. / 3628800.,
+            1. / 362880.,
+            1. / 40320.,
+            1. / 5040.,
+            1. / 720.,
+            1. / 120.,
+            1. / 24.,
+            1. / 6.,
+            0.5,
+            1.,
+            1.,
+        ] {
+            p = _mm_add_pd(_mm_mul_pd(r, p), _mm_set1_pd(c));
+        }
+        let biased = _mm_add_epi32(n, _mm_set1_epi32(1023));
+        let scale = _mm_slli_epi64::<52>(_mm_unpacklo_epi32(biased, _mm_setzero_si128()));
+        _mm_cvtpd_ps(_mm_mul_pd(p, _mm_castsi128_pd(scale)))
+    };
+    for (xs, ys) in input.chunks(4).zip(output.chunks_mut(4)) {
+        let mut lanes = [0.0; 4];
+        let src = if xs.len() == 4 {
+            xs.as_ptr()
+        } else {
+            lanes[..xs.len()].copy_from_slice(xs);
+            lanes.as_ptr()
+        };
+        // SAFETY: both the full input chunk and padded tail span four floats.
+        let x = unsafe { _mm_loadu_ps(src) };
+        let y = _mm_or_ps(_mm_set1_ps(-0.0), x);
+        let valid = _mm_cmpge_ps(y, _mm_set1_ps(-SILU_APPROX_SAFE_BOUND));
+        let v = _mm_and_ps(valid, y);
+        let e = _mm_movelh_ps(exp_pair(v), exp_pair(_mm_movehl_ps(v, v)));
+        let positive = _mm_cmpge_ps(x, _mm_setzero_ps());
+        let numerator = _mm_or_ps(
+            _mm_and_ps(positive, x),
+            _mm_andnot_ps(positive, _mm_mul_ps(x, e)),
+        );
+        let result = _mm_div_ps(numerator, _mm_add_ps(_mm_set1_ps(1.0), e));
+        if ys.len() == 4 {
+            // SAFETY: the entire output chunk is writable.
+            unsafe { _mm_storeu_ps(ys.as_mut_ptr(), result) };
+        } else {
+            // SAFETY: lanes has room for all four results.
+            unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), result) };
+            ys.copy_from_slice(&lanes[..ys.len()]);
+        }
+        let mut repair = !(_mm_movemask_ps(valid) as u32) & ((1 << xs.len()) - 1);
+        while repair != 0 {
+            let i = repair.trailing_zeros() as usize;
+            ys[i] = silu(xs[i]);
+            repair &= repair - 1;
+        }
     }
 }
 
@@ -1219,6 +1301,19 @@ mod tests {
         if !(crate::isa::avx2_fma()) {
             return;
         }
+        // SAFETY: runtime verified AVX2 + FMA above.
+        check_silu_x86(|x, y| unsafe { silu_f32_avx2(x, y) });
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn silu_sse2_matches_scalar_across_band_tails_and_specials() {
+        // SAFETY: SSE2 is guaranteed by x86-64.
+        check_silu_x86(|x, y| unsafe { silu_f32_sse2(x, y) });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn check_silu_x86(kernel: fn(&[f32], &mut [f32])) {
         let mut x = vec![
             0.0,
             -0.0,
@@ -1246,8 +1341,7 @@ mod tests {
         for len in [0, 1, 3, 7, 8, 9, 15, 16, 17, x.len()] {
             let slice = &x[..len];
             let mut got = vec![f32::NAN; len];
-            // SAFETY: runtime verified avx2 + fma above.
-            unsafe { silu_f32_avx2(slice, &mut got) };
+            kernel(slice, &mut got);
             for (idx, (&v, &y)) in slice.iter().zip(&got).enumerate() {
                 let want = silu(v);
                 if want.is_nan() {
@@ -1351,7 +1445,7 @@ mod tests {
                 [0, 0xbc26, 0xbed5, 0x42c8, 0x8000, 0xbfa6],
             ),
         ] {
-            let y = run(&node, 28, x);
+            let y = run(&node, 29, x);
             assert_eq!(
                 y.bytes,
                 expected
@@ -1363,7 +1457,7 @@ mod tests {
             );
         }
         let x = [-0.001, -0.01, -0.5, 100.125, -0.0, f64::INFINITY, f64::NAN];
-        let y = run(&node, 28, Owned::f64(&[7], &x)).to_f64();
+        let y = run(&node, 29, Owned::f64(&[7], &x)).to_f64();
         for (got, expected) in y.iter().zip([
             -0.000999615483201602,
             -0.009961636890103128,
@@ -1379,15 +1473,16 @@ mod tests {
         assert_eq!(y[5], f64::INFINITY);
         assert!(y[6].is_nan());
         node.attributes.clear();
-        for opset in [12, 27, 28, 29] {
+        {
+            let opset = 29;
             let y = run(&node, opset, Owned::f32(&[2], &[-2.0, -0.0])).to_f32();
             assert!((y[0] - (-0.864_664_73)).abs() < 2e-7);
-            assert_eq!(y[1].is_sign_negative(), opset >= 28);
+            assert!(y[1].is_sign_negative());
         }
         for (alpha, expected) in [(-2.0, 1.264_241_2), (0.0, f32::NAN)] {
             node.attributes
                 .insert("alpha".into(), Attribute::Float(alpha));
-            let y = run(&node, 28, Owned::f32(&[1], &[2.0])).to_f32()[0];
+            let y = run(&node, 29, Owned::f32(&[1], &[2.0])).to_f32()[0];
             assert!(if expected.is_nan() {
                 y.is_nan()
             } else {
@@ -1396,56 +1491,26 @@ mod tests {
         }
         node.attributes
             .insert("alpha".into(), Attribute::Float(1e-10));
-        let y = run(&node, 28, Owned::f16(&[1], &[2.0]));
+        let y = run(&node, 29, Owned::f16(&[1], &[2.0]));
         assert!(half::f16::from_le_bytes(y.bytes.try_into().unwrap()).is_nan());
 
         node.attributes.insert("alpha".into(), Attribute::Int(1));
         let err = ep
-            .get_kernel(&node, &[vec![1]], 28)
+            .get_kernel(&node, &[vec![1]], 29)
             .err()
             .expect("integer alpha must be rejected");
         assert!(err.to_string().contains("'alpha' must be an ONNX FLOAT"));
     }
 
     #[test]
-    fn celu12_native_cpu_preserves_legacy_float_dtypes() {
+    fn celu_direct_dispatch_requires_conversion() {
         let ep = crate::CpuExecutionProvider::new().unwrap();
-        let mut node = Node::new(NodeId(0), "Celu", vec![Some(ValueId(0))], vec![ValueId(1)]);
-        node.attributes
-            .insert("alpha".into(), Attribute::Float(-2.0));
-        for opset in [12, 27] {
-            for (x, expected) in [
-                (
-                    Owned::f16(&[3], &[2.0, -2.0, -0.0]),
-                    Owned::f16(&[3], &[2.0, -3.436_563_7, 0.0]),
-                ),
-                (
-                    Owned::bf16(&[3], &[2.0, -2.0, -0.0]),
-                    Owned::bf16(&[3], &[2.0, -3.436_563_7, 0.0]),
-                ),
-                (
-                    Owned::f64(&[3], &[16_777_217.0, -2.0, -0.0]),
-                    Owned::f64(&[3], &[16_777_217.0, -3.436_563_656_918_09, 0.0]),
-                ),
-            ] {
-                let claim = ep.supports_op(&node, opset, &[static_shape([3])], &[x.dtype], &[]);
-                assert!(claim.is_supported(), "{:?}: {:?}", x.dtype, claim.reason());
-                let kernel = ep.get_kernel(&node, &[vec![3]], opset).unwrap();
-                let mut y = Owned::zeros(x.dtype, &[3]);
-                kernel.execute(&[x.view()], &mut [y.view_mut()]).unwrap();
-                if x.dtype == DataType::Float64 {
-                    let y = y.to_f64();
-                    assert_eq!(y[0], 16_777_217.0);
-                    assert!((y[1] - expected.to_f64()[1]).abs() < 2e-15);
-                    assert_eq!(y[2].to_bits(), 0);
-                } else {
-                    assert_eq!(y.bytes, expected.bytes, "{:?}", x.dtype);
-                }
-                let mut wrong_dtype = Owned::zeros(DataType::Float32, &[3]);
-                let err = kernel
-                    .execute(&[x.view()], &mut [wrong_dtype.view_mut()])
-                    .unwrap_err();
-                assert!(err.to_string().contains("must match X dtype"));
+        let node = Node::new(NodeId(0), "Celu", vec![Some(ValueId(0))], vec![ValueId(1)]);
+        for opset in [12, 27, 28] {
+            for dtype in [DataType::Float16, DataType::BFloat16, DataType::Float64] {
+                let claim = ep.supports_op(&node, opset, &[static_shape([3])], &[dtype], &[]);
+                assert!(claim.reason().unwrap().contains("graph preparation"));
+                assert!(ep.get_kernel(&node, &[vec![3]], opset).is_err());
             }
         }
     }
@@ -1511,6 +1576,45 @@ mod tests {
             Activation::Mish.apply_f64(f64::NAN).is_nan(),
             "f64 Mish(NaN)"
         );
+    }
+
+    #[cfg(all(
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_feature = "neon")
+        )
+    ))]
+    #[test]
+    fn hard_swish_kernel_uses_baseline_vectors_for_dense_and_widened_inputs() {
+        use crate::kernels::simd_activations::{BASELINE_LANES, FORCE_BASELINE};
+        std::thread::spawn(|| {
+            FORCE_BASELINE.set(true);
+            let mut values: Vec<f32> = (-33..=33).map(|i| i as f32 * 0.125).collect();
+            values[2] = -0.;
+            let expected: Vec<f32> = values
+                .iter()
+                .map(|&v| v * ((1.0 / 6.0) * v + 0.5).clamp(0., 1.))
+                .collect();
+            for make in [
+                Owned::f32 as fn(&[usize], &[f32]) -> Owned,
+                Owned::f16,
+                Owned::bf16,
+            ] {
+                let input = make(&[67], &values);
+                let mut output = Owned::zeros(input.dtype, &input.shape);
+                BASELINE_LANES.set(0);
+                ActivationKernel {
+                    activation: Activation::HardSwish,
+                }
+                .execute(&[input.view()], &mut [output.view_mut()])
+                .unwrap();
+                assert_eq!(BASELINE_LANES.get(), 64, "{:?}", input.dtype);
+                assert_eq!(output.bytes, make(&[67], &expected).bytes);
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

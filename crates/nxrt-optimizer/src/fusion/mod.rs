@@ -8,8 +8,8 @@
 //! signatures remain explicit predicates. No structural match alone authorizes
 //! fusion.
 //!
-//! Fused operators use the private [`CONTRIB_DOMAIN`], not the standard ONNX
-//! namespace. Final output identities are preserved. A [`PatternMatch`] is
+//! Providers supply their private output domain for fused kernels.
+//! Standard Gelu and LayerNormalization keep their ONNX identities. Final output identities are preserved. A [`PatternMatch`] is
 //! invalidated by graph mutation. Internally the pass retains proven-disjoint
 //! regions, invalidates every overlap before node IDs can be reused, and refreshes
 //! affected roots while retaining restart-equivalent candidate ordering.
@@ -24,9 +24,6 @@ use nxrt_ir::graph_rewrite::Result;
 use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 
 mod matching;
-
-/// Private contrib domain used for optimizer-created fused operations.
-pub const CONTRIB_DOMAIN: &str = "com.microsoft";
 
 const SQRT_2: f32 = std::f32::consts::SQRT_2;
 const FRAC_1_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -67,7 +64,6 @@ pub struct FusionPattern {
     name: String,
     ops: Vec<String>,
     replacement: String,
-    #[cfg(test)]
     replacement_domain: String,
     kind: RewriteKind,
     recognizer: RecognitionRule,
@@ -79,15 +75,14 @@ impl FusionPattern {
     /// Intermediate nodes can have multiple/absent outputs, and the next step
     /// can consume any present output at any input position. The terminal must
     /// have one present output. Other ports/attributes are unconstrained.
-    pub fn new(name: &str, ops: &[&str], replacement: &str) -> Result<Self> {
+    pub fn new(domain: &str, name: &str, ops: &[&str], replacement: &str) -> Result<Self> {
         let operators: Vec<_> = ops.iter().map(|op| ("", *op)).collect();
         let pattern = Pattern::operator_chain(&operators)?;
         Ok(Self {
             name: name.into(),
             ops: ops.iter().map(|s| (*s).into()).collect(),
             replacement: replacement.into(),
-            #[cfg(test)]
-            replacement_domain: CONTRIB_DOMAIN.into(),
+            replacement_domain: domain.into(),
             kind: RewriteKind::Structural,
             recognizer: RecognitionRule::from_pattern(name, pattern, "step_0")?,
         })
@@ -104,8 +99,7 @@ impl FusionPattern {
             name: name.into(),
             ops: ops.iter().map(|s| (*s).into()).collect(),
             replacement: replacement.into(),
-            #[cfg(test)]
-            replacement_domain: CONTRIB_DOMAIN.into(),
+            replacement_domain: String::new(),
             kind,
             recognizer: recognizer.clone(),
         }
@@ -123,7 +117,7 @@ impl FusionPattern {
     }
 
     /// Scaled dot-product attention, optionally masked and with absorbed Kᵀ.
-    pub fn attention() -> Self {
+    pub fn attention(domain: &str) -> Self {
         Self::dag(
             "Attention",
             &["Softmax"],
@@ -131,6 +125,7 @@ impl FusionPattern {
             RewriteKind::Attention,
             &matching::ATTENTION,
         )
+        .with_replacement_domain(domain)
     }
 
     /// Exact Erf-based GELU, including equivalent scalar encodings.
@@ -146,7 +141,6 @@ impl FusionPattern {
         &self.name
     }
 
-    #[cfg(test)]
     fn with_replacement_domain(mut self, domain: &str) -> Self {
         self.replacement_domain = domain.into();
         self
@@ -295,14 +289,7 @@ impl FusionPattern {
         }
         let mut fused = Node::new(NodeId(0), self.replacement.clone(), inputs, vec![output]);
         fused.attributes = attributes;
-        #[cfg(not(test))]
-        {
-            fused.set_domain(CONTRIB_DOMAIN);
-        }
-        #[cfg(test)]
-        {
-            fused.set_domain(self.replacement_domain.clone());
-        }
+        fused.set_domain(self.replacement_domain.clone());
         if !fused.domain().is_empty() {
             graph.ensure_opset_import(fused.domain(), 1);
         }
@@ -556,14 +543,19 @@ fn is_last2_swap_perm(perm: &[i64]) -> bool {
 }
 
 /// Built-in patterns, most specific first.
-pub fn default_fusion_patterns() -> Vec<FusionPattern> {
+pub fn default_fusion_patterns(domain: &str) -> Vec<FusionPattern> {
     vec![
-        FusionPattern::attention(),
-        FusionPattern::new("MatMul+Bias+Relu", &["MatMul", "Add", "Relu"], "FusedGemm")
-            .expect("built-in MatMul+Bias+Relu chain must compile"),
+        FusionPattern::attention(domain),
+        FusionPattern::new(
+            domain,
+            "MatMul+Bias+Relu",
+            &["MatMul", "Add", "Relu"],
+            "FusedGemm",
+        )
+        .expect("built-in MatMul+Bias+Relu chain must compile"),
         FusionPattern::layernorm(),
         FusionPattern::gelu(),
-        FusionPattern::new("MatMul+Bias", &["MatMul", "Add"], "FusedMatMulBias")
+        FusionPattern::new(domain, "MatMul+Bias", &["MatMul", "Add"], "FusedMatMulBias")
             .expect("built-in MatMul+Bias chain must compile"),
     ]
 }
@@ -580,16 +572,10 @@ enum ScanCandidateSource {
     Revisit,
 }
 
-impl Default for OpFusion {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl OpFusion {
-    pub fn new() -> Self {
+    pub fn new(domain: &str) -> Self {
         Self {
-            patterns: default_fusion_patterns(),
+            patterns: default_fusion_patterns(domain),
         }
     }
 
@@ -604,6 +590,13 @@ impl OpFusion {
         mut observe_fusion: impl FnMut(&str, ScanCandidateSource, NodeId, &[NodeId], &[NodeId], NodeId),
     ) -> Result<()> {
         for pattern in &self.patterns {
+            if !pattern.replacement_domain.is_empty()
+                && graph
+                    .opset_import(&pattern.replacement_domain)
+                    .is_some_and(|v| v != 1)
+            {
+                continue;
+            }
             let candidates: Vec<u32> = graph.nodes().keys().map(|id| id.0).collect();
             let mut cursor = 0;
             let mut revisits = BTreeSet::new();

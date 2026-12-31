@@ -4,7 +4,7 @@ use super::*;
 use nxrt_ep_api::{CapacityRange, WorkspaceAllocation};
 use nxrt_memory_api::DeviceKey;
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger,
 };
 
 struct OptionalEp {
@@ -33,9 +33,7 @@ impl Kernel for OptionalKernel {
         _: &[TensorMetadata],
         _: &[OutputMetadata],
     ) -> nxrt_ep_api::Result<nxrt_ep_api::WorkspacePreparation> {
-        Ok(nxrt_ep_api::WorkspacePreparation::Ready(
-            self.requirement(),
-        ))
+        Ok(nxrt_ep_api::WorkspacePreparation::Ready(self.requirement()))
     }
     fn workspace_requirement_for_execution(
         &self,
@@ -145,12 +143,7 @@ impl ExecutionProvider for OptionalEp {
     fn deallocate_workspace(&self, b: WorkspaceAllocation) -> nxrt_ep_api::Result<()> {
         self.cpu.deallocate_workspace(b)
     }
-    fn copy(
-        &self,
-        a: &DeviceBuffer,
-        b: &mut DeviceBuffer,
-        n: usize,
-    ) -> nxrt_ep_api::Result<()> {
+    fn copy(&self, a: &DeviceBuffer, b: &mut DeviceBuffer, n: usize) -> nxrt_ep_api::Result<()> {
         self.cpu.copy(a, b, n)
     }
     fn copy_async(
@@ -170,19 +163,18 @@ fn resources(
 ) -> (
     nxrt_ep_cpu::CpuMemoryResources,
     Arc<WorkspaceCountingAuthority>,
-    ProcessMemoryManager,
+    AllocationRegistry,
     HostWorkspacePool,
 ) {
     let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, budget, 0)),
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, budget, 0)),
         claims: AtomicUsize::new(0),
         returns: AtomicUsize::new(0),
     })));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
-        nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
-            .unwrap(),
+        nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
         Default::default(),
     )
     .unwrap()
@@ -193,7 +185,7 @@ fn resources(
 }
 fn graph() -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import(String::new(), 29);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
     graph.insert_node(Node::new(NodeId(0), "OptionalWorkspace", vec![], vec![y]));
     graph.add_output(y);
@@ -311,14 +303,14 @@ fn empty_session_demand_still_has_no_admission_or_owner() {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[test]
-fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls() {
+fn real_dense_session_keeps_simd_across_workspace_tiers_without_warm_issuer_calls() {
     if !nxrt_ep_cpu::backend::has_simd_x86() {
         return;
     }
     if std::env::var_os("NXRT_SESSION_DENSE_OPTIONAL_CHILD").is_none() {
         let (_, module) = module_path!().split_once("::").unwrap();
         let name = format!(
-            "{module}::real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls"
+            "{module}::real_dense_session_keeps_simd_across_workspace_tiers_without_warm_issuer_calls"
         );
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
@@ -348,7 +340,7 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
             for op in ["Gemm", "MatMul"] {
                 let make_graph = || {
                     let mut graph = Graph::new();
-                    graph.set_opset_import("", 17);
+                    graph.set_opset_import("", 29);
                     let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 16]));
                     let b = graph.create_named_value("b", DataType::Float32, static_shape([16, 3]));
                     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
@@ -448,14 +440,14 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
                             .filter(|o| o.family == KernelFamily::MatMulF32)
                             .collect();
                         assert_eq!(observed.len(), 1);
-                        assert_eq!(
-                            observed[0].isa,
-                            if budget == preferred {
-                                Isa::Avx2Fma
-                            } else {
-                                Isa::Scalar
-                            }
-                        );
+                        // Funding controls packing. Both the unpacked and packed
+                        // drivers use the explicitly selected SIMD arithmetic.
+                        assert_eq!(observed[0].isa, Isa::Avx2Fma, "{op}, budget {budget}");
+                        let charged = books.used(Tier::Host);
+                        assert!((minimum..=budget).contains(&charged), "{op}: {charged}/{budget}");
+                        if budget == preferred {
+                            assert_eq!(charged, preferred, "{op} must fund the full preference");
+                        }
                     }
                     drop(executor);
                     pool.trim_idle(u64::MAX).unwrap();
@@ -484,7 +476,7 @@ fn native_conv_session_funds_one_matrix_lane_and_reuses_it_without_warm_issuer_c
     };
     let make_graph = || {
         let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(String::new(), 29);
         let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 4, 5, 7]));
         let b = graph.create_named_value("b", DataType::Float32, static_shape([6, 2, 2, 3]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 6, 4, 6]));
@@ -498,7 +490,7 @@ fn native_conv_session_funds_one_matrix_lane_and_reuses_it_without_warm_issuer_c
     let node = graph.nodes().values().next().unwrap();
     let probe = CpuExecutionProvider::new()
         .unwrap()
-        .get_kernel(node, &[vec![2, 4, 5, 7], vec![6, 2, 2, 3]], 17)
+        .get_kernel(node, &[vec![2, 4, 5, 7], vec![6, 2, 2, 3]], 29)
         .unwrap();
     let req = probe
         .workspace_requirement(
@@ -596,7 +588,7 @@ fn deform_conv_session_reuses_one_whole_operation_without_warm_issuer_calls() {
     };
     let make_graph = || {
         let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 22);
+        graph.set_opset_import(String::new(), 29);
         let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 6, 1, 131]));
         let b = graph.create_named_value("b", DataType::Float32, static_shape([4, 3, 1, 1]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 4, 1, 131]));
@@ -616,7 +608,7 @@ fn deform_conv_session_reuses_one_whole_operation_without_warm_issuer_calls() {
         .get_kernel(
             node,
             &[vec![2, 6, 1, 131], vec![4, 3, 1, 1], vec![2, 6, 1, 131]],
-            22,
+            29,
         )
         .unwrap();
     let req = probe

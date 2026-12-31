@@ -5,6 +5,9 @@ use std::collections::HashSet;
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, as_static_shape};
 
 pub const OP: &str = "PackedMatMul";
+/// Unlike PackedMatMul, the decode output dtype is an observable weight
+/// rounding boundary, even when a widening cast precedes the projection.
+pub const ROUNDED_OP: &str = "RoundedPackedMatMul";
 pub const HALF_OP: &str = "TransposedHalfMatMul";
 pub const PARALLEL_OP: &str = "ParallelPackedMatMul";
 
@@ -310,7 +313,7 @@ impl PackedMatMul {
         captured: &HashSet<ValueId>,
         block_layout: impl Fn(&str) -> Option<(usize, usize)>,
     ) -> Result<Self, &'static str> {
-        Self::recognize_impl(graph, matmul, captured, block_layout, true)
+        Self::recognize_impl(graph, matmul, captured, block_layout, true, false)
     }
 
     /// Recognize the same closed region when the packed weight is a runtime input.
@@ -320,7 +323,7 @@ impl PackedMatMul {
         captured: &HashSet<ValueId>,
         block_layout: impl Fn(&str) -> Option<(usize, usize)>,
     ) -> Result<Self, &'static str> {
-        Self::recognize_impl(graph, matmul, captured, block_layout, false)
+        Self::recognize_impl(graph, matmul, captured, block_layout, false, false)
     }
 
     /// Recognize a verified `pkg.gguf::MulMat` model-local function call backed
@@ -336,12 +339,30 @@ impl PackedMatMul {
         Self::recognize_verified_gguf_call(graph, matmul, block_layout, true)
     }
 
+    /// For providers that can reproduce a narrow decoded weight before
+    /// multiplication. Existing recognizers only authorize FP32 weights.
+    pub fn recognize_rounded(
+        graph: &Graph,
+        matmul: &Node,
+        captured: &HashSet<ValueId>,
+    ) -> Result<Self, &'static str> {
+        Self::recognize_impl(
+            graph,
+            matmul,
+            captured,
+            |name| crate::dequantize_packed::Format::parse(name).map(|f| f.block()),
+            false,
+            true,
+        )
+    }
+
     fn recognize_impl(
         graph: &Graph,
         matmul: &Node,
         captured: &HashSet<ValueId>,
         block_layout: impl Fn(&str) -> Option<(usize, usize)>,
         require_initializer: bool,
+        rounded: bool,
     ) -> Result<Self, &'static str> {
         let [Some(activation), Some(rhs)] = matmul.inputs.as_slice() else {
             return Err("MatMul requires two inputs");
@@ -349,10 +370,20 @@ impl PackedMatMul {
         let [Some(output)] = matmul.outputs.as_slice() else {
             return Err("MatMul requires one output");
         };
-        let private =
-            |value, consumer, input| private_fp32_producer(graph, value, consumer, input, captured);
+        let dtype = graph
+            .value(*activation)
+            .tensor_dtype()
+            .ok_or("unknown activation type")?;
+        if dtype != DataType::Float32
+            && !(rounded && matches!(dtype, DataType::Float16 | DataType::BFloat16))
+        {
+            return Err("unsupported packed projection arithmetic");
+        }
+        let private = |value, consumer, input| {
+            private_producer(graph, value, consumer, input, captured, dtype)
+        };
         let strip_cast = |producer: &Node, removed: &mut Vec<NodeId>| {
-            if producer.op_type != "Cast" {
+            if rounded || producer.op_type != "Cast" {
                 return Ok(producer.id);
             }
             let [Some(input)] = producer.inputs.as_slice() else {
@@ -367,18 +398,45 @@ impl PackedMatMul {
             Ok(private(*input, producer.id, 0)?.id)
         };
         let mut removed = Vec::new();
-        let (decoded, consumer, slot) =
-            projection_rhs(graph, matmul, *rhs, captured, &mut removed, strip_cast)?;
-        let dq = graph.node(strip_cast(private(decoded, consumer, slot)?, &mut removed)?);
+        let (decoded, consumer, slot) = projection_rhs(
+            graph,
+            matmul,
+            *rhs,
+            captured,
+            &mut removed,
+            dtype,
+            strip_cast,
+        )?;
+        let producer = private(decoded, consumer, slot)?;
+        let (dq, weight_dtype) = if rounded && dtype == DataType::Float32 {
+            let [Some(w)] = producer.inputs.as_slice() else {
+                return Err("expected one cast input");
+            };
+            if producer.op_type != "Cast"
+                || producer.attributes.len() != 1
+                || producer.attr("to").and_then(Attribute::as_int) != Some(1)
+                || graph.value(*w).tensor_shape() != graph.value(decoded).tensor_shape()
+            {
+                return Err("expected shape-preserving widening to FLOAT");
+            }
+            let narrow = graph.value(*w).dtype();
+            removed.push(producer.id);
+            (
+                private_producer(graph, *w, producer.id, 0, captured, narrow)?,
+                narrow,
+            )
+        } else {
+            (graph.node(strip_cast(producer, &mut removed)?), dtype)
+        };
         if dq.op_type != "DequantizePacked"
             || graph.effective_opset(dq).unwrap_or(0) < 29
             || !dq.attributes.keys().all(|s| {
                 matches!(s.as_str(), "format" | "shape" | "output_dtype")
                     || crate::packed_arithmetic::is_attribute(s)
             })
-            || !matches!(dq.attr("output_dtype"), None | Some(Attribute::Int(1)))
+            || rounded && !matches!(weight_dtype, DataType::Float16 | DataType::BFloat16)
         {
-            return Err("expected standard DequantizePacked with Float32 output");
+            return Err("expected standard DequantizePacked with supported weight dtype");
         }
         let declared_arithmetic = crate::packed_arithmetic::ActivationArithmetic::declared(dq)
             .map_err(|_| "invalid declared packed activation arithmetic")?;
@@ -390,8 +448,8 @@ impl PackedMatMul {
         let [n, k] = *metadata.shape() else {
             return Err("packed GGUF weights must declare [N,K]");
         };
-        if n == 0 || k == 0 || metadata.dtype() != DataType::Float32 {
-            return Err("packed GGUF fuse requires nonempty Float32 [N,K]");
+        if n == 0 || k == 0 || metadata.dtype() != weight_dtype {
+            return Err("packed projection requires matching decode type and nonempty [N,K]");
         }
         let rhs_shape = if is_transposed_gemm(graph, matmul) {
             [n, k]
@@ -421,10 +479,9 @@ impl PackedMatMul {
         let y = graph.value(*output);
         if !graph.value_type_is_known(*activation)
             || !graph.value_type_is_known(*output)
-            || a.dtype() != DataType::Float32
-            || y.dtype() != DataType::Float32
+            || y.dtype() != dtype
         {
-            return Err("packed GGUF MatMul requires Float32 activation and result");
+            return Err("packed MatMul requires matching activation and result types");
         }
         let Some((Dim::Static(depth), leading)) = a.shape().split_last() else {
             return Err("activation must have known nonzero rank and K");
@@ -533,12 +590,13 @@ impl PackedMatMul {
     }
 }
 
-fn private_fp32_producer<'a>(
+fn private_producer<'a>(
     graph: &'a Graph,
     value: ValueId,
     consumer: NodeId,
     input: u32,
     captured: &HashSet<ValueId>,
+    dtype: DataType,
 ) -> Result<&'a Node, &'static str> {
     let value_info = graph.value(value);
     if value_info.is_graph_output
@@ -547,8 +605,8 @@ fn private_fp32_producer<'a>(
     {
         return Err("decoded weight escapes the MatMul chain");
     }
-    if !graph.value_type_is_known(value) || value_info.dtype() != DataType::Float32 {
-        return Err("fused MatMul requires a Float32 intermediate weight path");
+    if !graph.value_type_is_known(value) || value_info.dtype() != dtype {
+        return Err("fused MatMul requires a consistent intermediate weight type");
     }
     let producer = value_info
         .producer
@@ -574,6 +632,7 @@ fn projection_rhs(
     rhs: ValueId,
     captured: &HashSet<ValueId>,
     removed: &mut Vec<NodeId>,
+    dtype: DataType,
     strip_cast: impl FnOnce(&Node, &mut Vec<NodeId>) -> Result<NodeId, &'static str>,
 ) -> Result<(ValueId, NodeId, u32), &'static str> {
     if is_transposed_gemm(graph, node) {
@@ -587,7 +646,7 @@ fn projection_rhs(
         return Err("expected standard MatMul or bias-free Gemm with transB=1");
     }
     let transpose = graph.node(strip_cast(
-        private_fp32_producer(graph, rhs, node.id, 1, captured)?,
+        private_producer(graph, rhs, node.id, 1, captured, dtype)?,
         removed,
     )?);
     if transpose.op_type != "Transpose"
@@ -618,11 +677,23 @@ pub fn recognize_half(
         return Err("MatMul requires one output");
     };
     let mut removed = Vec::new();
-    let (cast_output, consumer, slot) =
-        projection_rhs(graph, matmul, *rhs, captured, &mut removed, |node, _| {
-            Ok(node.id)
-        })?;
-    let cast = private_fp32_producer(graph, cast_output, consumer, slot, captured)?;
+    let (cast_output, consumer, slot) = projection_rhs(
+        graph,
+        matmul,
+        *rhs,
+        captured,
+        &mut removed,
+        DataType::Float32,
+        |node, _| Ok(node.id),
+    )?;
+    let cast = private_producer(
+        graph,
+        cast_output,
+        consumer,
+        slot,
+        captured,
+        DataType::Float32,
+    )?;
     if cast.op_type != "Cast"
         || cast.attributes.len() != 1
         || cast.attr("to").and_then(Attribute::as_int) != Some(1)

@@ -223,7 +223,7 @@ is also supported; supply exactly one prompt, not both forms.
 Run `nxrt serve ./model` and open **http://127.0.0.1:8080/**.
 The server embeds the official Llama Chat frontend; the terminal `run` command
 and its REPL have been removed. No frontend build or Node.js is needed at runtime.
-See [protocol compatibility](../../docs/LLAMA_CPP_COMPATIBILITY.md).
+See [protocol compatibility](../../docs/server/LLAMA_CPP_COMPATIBILITY.md).
 One-shot `generate` still supports Ctrl-C cancellation, `--stream`, compact
 terminal stats, and profiling.
 
@@ -284,7 +284,7 @@ cargo run --release -p nxrt-cli --features native-cuda --bin nxrt -- `
   generate .\path\to\model --prompt "Hello" --max-new-tokens 64 --profile
 ```
 
-See the [build guide](../../docs/build-features.md) for provider builds and separate reference tests.
+See the [build guide](../../docs/architecture/build-features.md) for provider builds and separate reference tests.
 
 ## Running from source
 
@@ -316,21 +316,13 @@ cargo run -p nxrt-cli --bin nxrt -- \
   generate tests/fixtures/tiny-llm --prompt "hello" --max-new-tokens 5 --raw
 cargo run -p nxrt-cli --bin nxrt -- serve tests/fixtures/tiny-llm
 
-# Image input (the prompt needs one <image> placeholder per image)
-cargo run -p nxrt-cli --bin nxrt -- \
-  generate tests/fixtures/tiny-vlm-image-input \
-  --image path/to/any.png --prompt "describe <image>" --max-new-tokens 3 --raw
+# Inspect tensor workflows. The caller supplies prepared inputs.
+nxrt show tests/fixtures/onnx_genai_workflows/vlm
+nxrt show tests/fixtures/onnx_genai_workflows/diffusion
+nxrt show tests/fixtures/onnx_genai_workflows/speech_wav
 
-# Image generation. This fixture's VAE is 8x8, hence the explicit size
-cargo run -p nxrt-cli --bin nxrt -- \
-  generate tests/fixtures/tiny-txt2img \
-  --prompt "a cat" --output-image out.png --steps 2 --width 8 --height 8
-
-# Speech synthesis, then transcription of what it produced
-cargo run -p nxrt-cli --bin nxrt -- \
-  generate tests/fixtures/tiny-tts --prompt "hello" --output-audio out.wav
-cargo run -p nxrt-cli --bin nxrt -- \
-  transcribe tests/fixtures/tiny-whisper out.wav
+# Exercise native transcription with a deterministic test head
+nxrt transcribe tests/fixtures/onnx_genai_workflows/transcription_ctc mobile/catalog/brother.wav
 
 # The OpenAI-compatible server
 cargo run -p nxrt-cli --bin nxrt -- \
@@ -338,10 +330,16 @@ cargo run -p nxrt-cli --bin nxrt -- \
 curl localhost:8123/v1/models
 ```
 
-Model loading logs and default text-generation stats go to stderr; append
-`2>/dev/null` when you only want the generated text. `generate --output-image`,
-`generate --output-audio`, and `transcribe` do not print the compact token stats
-line by default; use `--profile` for their timing and throughput diagnostics.
+Model loading logs and default text-generation stats go to stderr. Append
+`2>/dev/null` when you only want the generated text. Use `--profile` for
+timing and throughput diagnostics.
+
+The synthetic graph builders under `scripts/build_tiny_*.py` can expose
+individual tensor stages through `--workflow`. For example, run
+`nxrt show ./fixture --workflow vocoder` on a nested TTS fixture. The
+application supplies tensors and controls iteration. Use the authored
+[workflow fixtures](../../tests/fixtures/onnx_genai_workflows) for tests
+that need a complete scheduler or generation loop.
 
 ### Tests
 

@@ -419,8 +419,7 @@ fn rounded_packed_decoding_and_observable_routes_keep_the_original_graph() {
 fn packed_and_mixed_fusions_use_one_exact_governed_lane_and_trim_it() {
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-        ProcessMemoryManager,
+        AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
     };
     use std::sync::Arc;
     let peak = (100 * 4usize).next_multiple_of(align_of::<usize>()) as u64
@@ -431,13 +430,13 @@ fn packed_and_mixed_fusions_use_one_exact_governed_lane_and_trim_it() {
         [None, Some(Format::Q8_0)],
     ] {
         for budget in [peak - 1, peak] {
-            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 budget,
                 0,
             )));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
             let resources = nxrt_ep_cpu::CpuMemoryResources::new(
                 nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
@@ -782,8 +781,8 @@ mod softmax_first {
         use nxrt_ep_api::{EpConfig, ExecutionProvider};
         use nxrt_memory_api::{DeviceKey, Tier};
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-            ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority,
+            MemoryLedger,
         };
         use std::sync::{Arc, atomic::Ordering};
         for formats in [
@@ -824,13 +823,13 @@ mod softmax_first {
                         expected_fused: pre_fused,
                         ..Default::default()
                     });
-                    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                         DeviceKey::HOST,
                         0,
                         128 * 1024 * 1024,
                         0,
                     )));
-                    let manager = ProcessMemoryManager::new().unwrap();
+                    let manager = AllocationRegistry::new().unwrap();
                     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
                     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
                         nxrt_ep_cpu::DerivedWeightMemory::governed(

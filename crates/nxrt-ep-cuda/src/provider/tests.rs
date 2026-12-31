@@ -6,7 +6,7 @@ use nxrt_ep_api::{
     WeightHandleError,
 };
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
 use crate::error::driver_err;
 use crate::test_support::EnvVarGuard;
@@ -103,7 +103,7 @@ fn sealed_upload_failure_keeps_typed_upload_and_retirement_causes() {
 #[test]
 fn sealed_weights_share_native_admission_and_refuse_capture_before_allocation() {
     use nxrt_memory_api::Tier;
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new(64 << 20, 0, 0)));
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new(64 << 20, 0, 0)));
     let provider = CudaExecutionProvider::new_with_offload_policy_and_governor(
         0,
         DeviceOffloadPolicy {
@@ -115,7 +115,7 @@ fn sealed_weights_share_native_admission_and_refuse_capture_before_allocation() 
     )
     .expect("sealed native admission regression requires CUDA");
     let runtime = provider.runtime();
-    let manager = provider.process_memory_manager();
+    let manager = provider.allocation_registry();
     let bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
     let before = manager.snapshot().unwrap().allocations.len();
     let counts = provider.device_allocation_counts().unwrap();
@@ -446,7 +446,7 @@ fn governed_provider_lazy_weight_page_in_refuses_silent_alloc_raw_fallback_witho
         "0",
     );
 
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0)));
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0)));
     let provider = match CudaExecutionProvider::initialized_with_offload_policy_and_governor(
         0,
         DeviceOffloadPolicy {
@@ -515,8 +515,8 @@ fn governed_provider_lazy_weight_paging_uses_vmm_without_raw_alloc_even_without_
         "0",
     );
 
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0)));
-    let provider_governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync> =
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0)));
+    let provider_governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync> =
         governor.clone();
     let provider = match CudaExecutionProvider::initialized_with_offload_policy_and_governor(
         0,
@@ -610,20 +610,20 @@ fn managed_host_workspace_with_funding(
     bytes: usize,
 ) -> (
     WorkspaceAllocation,
-    nxrt_memory_governor::ProcessMemoryManager,
-    Arc<nxrt_memory_governor::LedgerGovernor>,
+    nxrt_memory_governor::AllocationRegistry,
+    Arc<nxrt_memory_governor::MemoryLedger>,
 ) {
     use nxrt_memory_api::{DeviceKey, HostAllocator, MemoryRole, Tier};
     use nxrt_memory_governor::{
-        AllocationPublication, AllocationRequest, LeaseLedger, LedgerGovernor, MemoryGovernor,
-        ProcessMemoryManager,
+        AllocationPublication, AllocationRegistry, AllocationRequest, LeaseLedger, MemoryAuthority,
+        MemoryLedger,
     };
 
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let context = manager
         .register_provider_context(DeviceKey::HOST, "test context", Arc::new(WorkspaceTestPin))
         .unwrap();
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         4096,
@@ -634,7 +634,7 @@ fn managed_host_workspace_with_funding(
             DeviceKey::HOST,
             "test authority",
             Arc::new(WorkspaceTestPin),
-            governor.clone() as Arc<dyn MemoryGovernor + Send + Sync>,
+            governor.clone() as Arc<dyn MemoryAuthority + Send + Sync>,
         )
         .unwrap();
     let holder = manager
@@ -680,7 +680,7 @@ fn managed_host_workspace(bytes: usize) -> WorkspaceAllocation {
 #[test]
 fn unsupported_nonretaining_retirement_preserves_host_fixture_funding_in_quarantine() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{ManagedAllocationState, MemoryGovernor};
+    use nxrt_memory_governor::{ManagedAllocationState, MemoryAuthority};
     let (workspace, manager, books) = managed_host_workspace_with_funding(64);
     let buffer = workspace.into_buffer();
     let owner = buffer.into_bound_ownership().unwrap();
@@ -858,13 +858,13 @@ impl DeviceAllocator for HostArtifactAllocator {
 
 fn host_artifact_domain(queue: Arc<CudaDeferredReleaseQueue>) -> Arc<CudaAllocationDomain> {
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryAuthority, MemoryLedger};
     let key = DeviceKey::device(0);
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let context = manager
         .register_provider_context(key, "artifact test context", Arc::new(WorkspaceTestPin))
         .unwrap();
-    let governor: Arc<dyn MemoryGovernor + Send + Sync> = Arc::new(LedgerGovernor::new(
+    let governor: Arc<dyn MemoryAuthority + Send + Sync> = Arc::new(MemoryLedger::new(
         LeaseLedger::new_for_device(key, 4096, 0, 0),
     ));
     let authority = manager
@@ -1793,12 +1793,12 @@ fn plugin_construction_path_routes_device_memory_through_pooled_vmm_arena() {
 #[test]
 fn governed_plugin_allocator_charges_before_committing_device_backing() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
     let ledger = LeaseLedger::new(0, 0, 0);
     let provider = CudaExecutionProvider::new_for_governed_plugin(
         0,
-        Arc::new(LedgerGovernor::new(ledger.clone())),
+        Arc::new(MemoryLedger::new(ledger.clone())),
     )
     .expect("governed CUDA plugin provider");
     assert_eq!(provider.runtime().allocation_counts().allocations, 0);
@@ -1820,15 +1820,15 @@ fn governed_plugin_allocator_charges_before_committing_device_backing() {
 #[test]
 fn general_deallocation_refunds_the_canonical_arena_zone() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
-    let governor_impl = Arc::new(LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0)));
+    let governor_impl = Arc::new(MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0)));
     let zone_role =
         mapped_attribution_role(nxrt_memory_api::MemoryRole::Workspace { step_scoped: true });
     let zone_allowance = governor_impl
         .reserve_mapped_allowance(Tier::Device, 4 << 20, zone_role, HolderId::new(736))
         .expect("canonical arena allowance");
-    let governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync> = governor_impl;
+    let governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync> = governor_impl;
     let provider = CudaExecutionProvider::new_with_offload_policy_and_governor(
         0,
         DeviceOffloadPolicy {
@@ -1984,15 +1984,15 @@ fn general_deallocation_refunds_the_canonical_arena_zone() {
 #[test]
 fn provider_drop_defers_handle_release_until_in_flight_work_completes() {
     use cudarc::driver::{LaunchConfig, PushKernelArg};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
     let mut env = EnvVarGuard::acquire();
     env.set(
         crate::vmm_allocator::CUDA_PHYSICAL_HANDLE_POOL_BYTES_ENV,
         &(64usize << 20).to_string(),
     );
-    let governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync> =
-        Arc::new(LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0)));
+    let governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync> =
+        Arc::new(MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0)));
     let first = CudaExecutionProvider::new_with_offload_policy_and_governor(
         0,
         DeviceOffloadPolicy::default(),

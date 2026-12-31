@@ -1,12 +1,12 @@
 use super::*;
 use nxrt_memory_api::{DeviceKey, MemoryError};
 use nxrt_memory_governor::{
-    CapacityRange, HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryAuthorityId,
-    MemoryLease, ProcessMemoryManager,
+    AllocationRegistry, CapacityRange, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthorityId,
+    MemoryLease, MemoryLedger,
 };
 
-struct FixedBooks(LedgerGovernor);
-impl MemoryGovernor for FixedBooks {
+struct FixedBooks(MemoryLedger);
+impl MemoryAuthority for FixedBooks {
     fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
         self.0.authority_id(tier)
     }
@@ -84,16 +84,17 @@ fn block_weight_state_is_node_scoped_across_shapes_eviction_and_sessions() {
             if !constant {
                 graph.add_input(packed);
             }
-            let books = Arc::new(FixedBooks(LedgerGovernor::new(
-                LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1 << 20, 0),
-            )));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let books = Arc::new(FixedBooks(MemoryLedger::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                1 << 20,
+                0,
+            ))));
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
-            let memory = nxrt_ep_cpu::DerivedWeightMemory::governed(
-                books.as_ref(),
-                HolderId::new(13),
-            )
-            .unwrap();
+            let memory =
+                nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
+                    .unwrap();
             let resources = nxrt_ep_cpu::CpuMemoryResources::new(
                 memory,
                 nxrt_ep_cpu::CpuWeightCacheLimits {

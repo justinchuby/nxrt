@@ -1,13 +1,12 @@
 //! Shape-specialized Rust lowering for Drift elementwise operations.
 
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
 use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 use nxrt_ir::pattern::MatchSession;
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node};
-use nxrt_optimizer::RecognitionRule;
+use nxrt_optimizer::recognition::SIGMOID_MUL_RULE;
 use nxrt_optimizer::recognition::{capture_node, capture_value};
 
 use super::region::builder::{Builder, WordFormat};
@@ -249,19 +248,10 @@ pub(super) fn prepare_softmax(backend: Arc<Backend>) -> Box<dyn Kernel> {
 }
 
 pub(super) fn swish_alpha(node: &Node, opset: u64) -> Option<f32> {
-    if !node.is_default_domain()
-        || node.op_type != "Swish"
-        || opset < 24
-        || !matches!(node.inputs(), [Some(_)])
-        || !matches!(node.outputs(), [Some(_)])
-    {
+    if opset < 24 {
         return None;
     }
-    match node.attributes.len() {
-        0 => Some(1.),
-        1 => node.attr("alpha")?.as_float(),
-        _ => None,
-    }
+    nxrt_optimizer::expression::swish_alpha(node)
 }
 
 pub(super) fn prepare_swish(backend: Arc<Backend>, alpha: f32) -> Box<dyn Kernel> {
@@ -305,19 +295,6 @@ pub(super) fn prepare_sigmoid_mul(backend: Arc<Backend>, slot: usize) -> Box<dyn
     )
 }
 
-static SIGMOID_MUL_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
-    RecognitionRule::parse(
-        "ML Drift SigmoidMul",
-        "(a, b) => {
-            sig = Sigmoid(a)
-            out = Mul(sig, b) | Mul(b, sig)
-            return out
-        }",
-        "out",
-    )
-    .expect("built-in SigmoidMul pattern must compile; fix its textual definition")
-});
-
 pub(super) struct FuseSigmoidMul;
 
 impl OptimizationPass for FuseSigmoidMul {
@@ -337,14 +314,11 @@ impl OptimizationPass for FuseSigmoidMul {
                     .is_some_and(|opset| opset >= since)
         };
         let session = MatchSession::new(graph)?;
-        let mut claimed = HashSet::new();
+
         let mut groups = Vec::new();
         for (_, matched) in SIGMOID_MUL_RULE.candidates(&session)? {
             let sig_id = capture_node(&matched, "sig")?;
             let mul_id = capture_node(&matched, "out")?;
-            if claimed.contains(&sig_id) || claimed.contains(&mul_id) {
-                continue;
-            }
             let sigmoid = graph.node(sig_id);
             let mul = graph.node(mul_id);
             if !standard(mul, "Mul", 7) || !standard(sigmoid, "Sigmoid", 6) {
@@ -390,15 +364,9 @@ impl OptimizationPass for FuseSigmoidMul {
             fused
                 .attributes
                 .insert("sigmoid_slot".into(), Attribute::Int(slot as i64));
-            claimed.insert(sig_id);
-            claimed.insert(mul_id);
             groups.push((vec![sig_id, mul_id], fused));
         }
-        if !groups.is_empty() {
-            graph.ensure_opset_import(DOMAIN, 1);
-        }
-        let outputs = graph.outputs().iter().copied().collect();
-        graph.replace_node_groups(groups, &outputs);
+        crate::drift::rewrite::install(graph, groups)?;
         Ok(())
     }
 }

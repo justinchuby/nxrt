@@ -1,22 +1,53 @@
 //! Group private projections and metadata-sized regions around runtime views.
 use super::*;
-use std::{collections::HashSet, sync::Arc};
+use std::{borrow::Cow, collections::HashSet};
 
 pub(crate) struct Fuse;
-struct Body(Graph);
-const OP: &str = "ComputePrefix";
+pub(crate) const OP: &str = "ComputePrefix";
 
-pub(crate) fn body<'a>(g: &Graph, n: &'a Node) -> Option<&'a Graph> {
-    if n.op_type != OP
-        || n.domain() != crate::drift::DRIFT_DOMAIN
-        || !g.owns_required_runtime_artifact(n)
+// Prefix is a physical partition with a portable graph body. A reloaded
+// GraphProto has a fresh value namespace and inherits the model's imports.
+// Formal ports are positional. Never join the two arenas by numeric ID.
+pub(crate) fn body<'a>(g: &'a Graph, n: &'a Node) -> Option<Cow<'a, Graph>> {
+    if !crate::drift::rewrite::dense_call(g, n, OP) || n.attributes.len() != 1 {
+        return None;
+    }
+    let nxrt_ir::Attribute::Graph(raw) = n.attr("body")? else {
+        return None;
+    };
+    let mut inner = Cow::Borrowed(g.subgraph(n.id(), &"body".into()).unwrap_or(raw));
+    if inner.opset_imports().is_empty() {
+        inner.to_mut().set_opset_imports(g.opset_imports().clone());
+    }
+    let compatible = |outer: &[Option<ValueId>], formal: &[ValueId]| {
+        outer.len() == formal.len()
+            && outer.iter().zip(formal).all(|(&x, &y)| {
+                let Some(lhs) = x.and_then(|id| g.try_value(id)) else {
+                    return false;
+                };
+                let Some(rhs) = inner.try_value(y) else {
+                    return false;
+                };
+                lhs.tensor_dtype().is_some()
+                    && lhs.tensor_dtype() == rhs.tensor_dtype()
+                    && lhs.tensor_shape() == rhs.tensor_shape()
+            })
+    };
+    if !compatible(n.inputs(), inner.inputs())
+        || !compatible(n.outputs(), inner.outputs())
+        || inner.inputs().iter().any(|&id| inner.is_initializer(id))
+        || !inner.subgraphs().is_empty()
+        || inner.nodes().values().any(|op| {
+            op.has_runtime_artifact()
+                || !op.overload.is_empty()
+                || op.domain() == crate::drift::DRIFT_DOMAIN && op.op_type == OP
+        })
+        || !admits_source_on_backend(&inner, || true)
+        || !allows_graph_grouping(&inner)
     {
         return None;
     }
-    let Body(inner) = n.runtime_artifact::<Body>()?;
-    (n.input_values().eq(inner.inputs().iter().copied())
-        && n.output_values().eq(inner.outputs().iter().copied()))
-    .then_some(inner)
+    Some(inner)
 }
 
 impl OptimizationPass for Fuse {
@@ -36,7 +67,7 @@ impl OptimizationPass for Fuse {
         if !views
             && (!g.nodes().values().any(|n| {
                 n.is_default_domain()
-                    && (n.op_type == "TopK"
+                    && (matches!(n.op_type.as_str(), "TopK" | "NonZero")
                         || packed_convolution(g, n)
                         || half_projection::is_product(g, n))
             }) || admits_source_on_backend(g, || true))
@@ -57,6 +88,13 @@ impl OptimizationPass for Fuse {
         } else {
             Vec::new()
         };
+        if groups.is_empty()
+            && g.nodes()
+                .values()
+                .any(|n| n.is_default_domain() && n.op_type == "NonZero")
+        {
+            groups = static_segments(g, &order);
+        }
         let mut claimed = groups
             .iter()
             .flat_map(|(ids, _)| ids.iter().copied())
@@ -74,11 +112,61 @@ impl OptimizationPass for Fuse {
             groups = projection_regions(g, &order, &positions);
         }
         if !groups.is_empty() {
-            g.ensure_opset_import(crate::drift::DRIFT_DOMAIN, 1);
-            g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
+            crate::drift::rewrite::install(g, groups)?;
         }
         Ok(())
     }
+}
+
+// A data-dependent row count interrupts a static Metal plan. Group static
+// computations by their last dynamic dependency so that contracting any
+// group cannot create a cycle through the intervening dynamic kernels.
+fn static_segments(g: &Graph, order: &[NodeId]) -> Vec<(Vec<NodeId>, Node)> {
+    let mut depth = HashMap::new();
+    let mut segments = std::collections::BTreeMap::<usize, Vec<NodeId>>::new();
+    for &id in order {
+        let n = g.node(id);
+        let level = n
+            .input_values()
+            .filter_map(|v| g.value(v).producer())
+            .filter_map(|p| depth.get(&p).copied())
+            .max()
+            .unwrap_or(0);
+        // Keep shape-driven fills and predicates feeding NonZero outside.
+        // A graph boundary cannot export Drift's internal BOOL words.
+        let fixed = n.input_values().chain(n.output_values()).all(|v| {
+            g.value(v)
+                .tensor_shape()
+                .is_some_and(|s| s.iter().all(|d| d.is_static()))
+        });
+        if fixed
+            && !matches!(n.op_type.as_str(), "NonZero" | "ConstantOfShape")
+            && !n.output_values().any(|v| {
+                g.value(v).dtype() == DataType::Bool
+                    && g.consumers(v)
+                        .iter()
+                        .any(|&c| g.node(c).op_type == "NonZero")
+            })
+        {
+            segments.entry(level).or_default().push(id);
+            depth.insert(id, level);
+        } else {
+            depth.insert(id, level + 1);
+        }
+    }
+    segments
+        .into_values()
+        .filter(|ids| {
+            ids.len() > 1
+                && ids.iter().any(|&id| {
+                    matches!(g.node(id).op_type.as_str(), "Gemm" | "MatMul" | "Attention")
+                })
+        })
+        .filter_map(|ids| {
+            let members = ids.iter().copied().collect();
+            extract(g, ids, &members)
+        })
+        .collect()
 }
 
 // A private Shape is resolved when the region specializes on concrete
@@ -548,8 +636,9 @@ fn extract(
     );
     n.set_domain(crate::drift::DRIFT_DOMAIN);
     n.version = Some(1);
-    n.set_required_runtime_artifact(Arc::new(Body(inner)));
-    Some((nodes, n))
+    n.attributes
+        .insert("body".into(), nxrt_ir::Attribute::Graph(Box::new(inner)));
+    crate::drift::rewrite::dense_call(g, &n, OP).then_some((nodes, n))
 }
 
 #[cfg(test)]
@@ -796,6 +885,50 @@ mod tests {
     }
 
     #[test]
+    fn static_segments_keep_row_selection_and_its_boolean_mask_outside() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, w, y, z] =
+            std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([2, 2])));
+        let mask = g.create_value(DataType::Bool, static_shape([2, 2]));
+        let symbol = g.create_symbol(None);
+        let rows = g.create_value(
+            DataType::Int64,
+            vec![nxrt_ir::Dim::Static(2), nxrt_ir::Dim::Symbolic(symbol)],
+        );
+        // A runtime-sized view after compaction must not block the prefix.
+        let dims = g.create_value(DataType::Int64, static_shape([1]));
+        let flat_symbol = g.create_symbol(None);
+        let flat = g.create_value(DataType::Int64, vec![nxrt_ir::Dim::Symbolic(flat_symbol)]);
+        g.set_inputs(vec![x, w, dims]);
+        g.set_outputs(vec![flat, z]);
+        for (i, (op, inputs, out)) in [
+            ("MatMul", vec![x, w], y),
+            ("Relu", vec![y], z),
+            ("Equal", vec![z, x], mask),
+            ("NonZero", vec![mask], rows),
+            ("Reshape", vec![rows, dims], flat),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            g.insert_node(Node::new(
+                NodeId(i as u32),
+                op,
+                inputs.into_iter().map(Some).collect(),
+                vec![out],
+            ));
+        }
+        Fuse.run(&mut g, &PassContext::new()).unwrap();
+        g.validate().unwrap();
+        let region = g.nodes().values().find_map(|n| body(&g, n)).unwrap();
+        assert_eq!(region.num_nodes(), 2);
+        assert_eq!(region.outputs(), &[z]);
+        assert!(g.nodes().values().any(|n| n.op_type == "NonZero"));
+        assert!(g.nodes().values().any(|n| n.op_type == "Equal"));
+    }
+
+    #[test]
     fn selection_normalizes_rows_beside_a_control_output() {
         for control in [false, true] {
             let mut g = Graph::new();
@@ -992,31 +1125,62 @@ mod tests {
         }
     }
 
+    fn slice_chain(chained: bool, visible: bool) -> (Graph, ValueId) {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, w, p, q, r, y] =
+            std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([4, 4])));
+        let [a, b] = std::array::from_fn(|_| g.create_value(DataType::Int64, static_shape([1])));
+        g.set_inputs(vec![x, w, a, b]);
+        g.set_outputs(if visible { vec![p, y] } else { vec![y] });
+        for (id, op, inputs, out) in [
+            (0, "MatMul", vec![x, w], p),
+            (1, "MatMul", vec![if chained { p } else { x }, w], q),
+            (2, "Slice", vec![q, a, b], r),
+            (3, "MatMul", vec![r, w], y),
+        ] {
+            g.insert_node(Node::new(
+                NodeId(id),
+                op,
+                inputs.into_iter().map(Some).collect(),
+                vec![out],
+            ));
+        }
+        (g, q)
+    }
+
+    #[test]
+    #[ignore = "requires the native Drift Metal backend"]
+    fn metal_reloaded_prefix_binds_formal_inputs_by_position() -> anyhow::Result<()> {
+        let (mut g, _) = slice_chain(true, false);
+        crate::drift::rewrite::controlled(&Fuse, &mut g);
+        let g = crate::drift::rewrite::reload(g);
+        let n = g.nodes().values().find(|n| n.op_type == OP).unwrap();
+        let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+        let backend = crate::Backend::load(std::path::Path::new(&path))?;
+        let Some(crate::registry::GraphOp::Prefix(inner)) =
+            crate::registry::GraphOp::resolve(&g, n, 1, || &backend)
+        else {
+            anyhow::bail!("ComputePrefix lost graph kernel admission after reload");
+        };
+        let x = std::array::from_fn::<_, 16, _>(|i| i as f32 - 8.);
+        let w = std::array::from_fn::<_, 16, _>(|i| if i % 5 == 0 { 2. } else { 0. });
+        let y = super::super::tests::run_static_metal(&inner, &[&x, &w])?;
+        assert_eq!(y, x.map(|v| v * 4.));
+        Ok(())
+    }
+
     #[test]
     fn only_chain_before_value_sized_slice_is_hoisted() {
         for chained in [false, true] {
-            let mut g = Graph::new();
-            g.set_opset_import("", 29);
-            let [x, w, p, q, r, y] =
-                std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([4, 4])));
-            let [a, b] =
-                std::array::from_fn(|_| g.create_value(DataType::Int64, static_shape([1])));
-            g.set_inputs(vec![x, w, a, b]);
-            g.set_outputs(vec![p, y]);
-            for (id, op, inputs, out) in [
-                (0, "MatMul", vec![x, w], p),
-                (1, "MatMul", vec![if chained { p } else { x }, w], q),
-                (2, "Slice", vec![q, a, b], r),
-                (3, "MatMul", vec![r, w], y),
-            ] {
-                g.insert_node(Node::new(
-                    NodeId(id),
-                    op,
-                    inputs.into_iter().map(Some).collect(),
-                    vec![out],
-                ));
+            let (mut g, q) = slice_chain(chained, true);
+            let [x, w, _, _] = *g.inputs() else { panic!() };
+            let [p, y] = *g.outputs() else { panic!() };
+            if chained {
+                crate::drift::rewrite::controlled(&Fuse, &mut g);
+            } else {
+                Fuse.run(&mut g, &PassContext::new()).unwrap();
             }
-            Fuse.run(&mut g, &PassContext::new()).unwrap();
             g.validate().unwrap();
             assert_eq!(g.outputs(), &[p, y]);
             assert_eq!(g.num_nodes(), if chained { 3 } else { 4 });
@@ -1030,6 +1194,14 @@ mod tests {
                 let mut fake = Node::new(NodeId(1), OP, vec![Some(x), Some(w)], vec![p, q]);
                 fake.set_domain(crate::drift::DRIFT_DOMAIN);
                 assert!(body(&g, &fake).is_none());
+                let loaded = crate::drift::rewrite::reload(g);
+                let call = loaded.nodes().values().find(|n| n.op_type == OP).unwrap();
+                let decoded = body(&loaded, call).unwrap();
+                assert_eq!(decoded.num_nodes(), 2);
+                assert_eq!(decoded.outputs().len(), 2);
+                let mut missing = call.clone();
+                missing.set_inputs(vec![]);
+                assert!(body(&loaded, &missing).is_none());
             }
         }
     }

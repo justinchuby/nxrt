@@ -320,6 +320,18 @@ unsafe fn create_ep_impl(
                 c"MLXExecutionProvider expects exactly one device".as_ptr(),
             );
         }
+        #[cfg(feature = "fusion-ablation")]
+        let diagnostic = {
+            let key = c"nxrt.fusion.v1";
+            match crate::config::value(&*f.ort_api, session_options, key) {
+                Ok(Some(opts)) => match crate::fusion::DIAGNOSTICS.register(&opts) {
+                    Ok(reg) => Some(reg),
+                    Err(msg) => return crate::config::invalid(&*f.ort_api, key, msg),
+                },
+                Ok(None) => None,
+                Err(status) => return status,
+            }
+        };
         let enable_compile =
             match crate::config::boolean(&*f.ort_api, session_options, c"ep.mlx.enable_compile") {
                 Ok(value) => value.unwrap_or(true),
@@ -363,6 +375,11 @@ unsafe fn create_ep_impl(
             execution_mode,
             memory,
         );
+        #[cfg(feature = "fusion-ablation")]
+        if let Some((guard, policy)) = diagnostic {
+            mlx_ep.ablation = policy;
+            mlx_ep.diagnostic = Some(guard);
+        }
         if f.stream_aware {
             mlx_ep.enable_invocation_stream();
         }

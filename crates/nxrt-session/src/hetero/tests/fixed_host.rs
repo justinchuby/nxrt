@@ -556,13 +556,13 @@ fn fixed_host_placement_does_not_retry_a_selected_compile_failure() {
 #[test]
 pub(super) fn default_explicit_placement_keeps_single_owner_closed_regions() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let cpu = linked_compile_only_cpu(&weights, limits);
     let mut graph = Graph::new();
-    graph.set_opset_import("", 17);
+    graph.set_opset_import("", 29);
     let [x, positive, negated] = ["x", "positive", "negated"]
         .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
     graph.set_inputs(vec![x]);
@@ -662,8 +662,8 @@ pub(super) fn default_explicit_placement_keeps_single_owner_closed_regions() {
             .is_compiled_host_cover()
     );
 
-    let manager = ProcessMemoryManager::new().unwrap();
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         nxrt_memory_api::DeviceKey::HOST,
         0,
         1 << 20,
@@ -710,7 +710,7 @@ pub(super) fn default_explicit_placement_prefers_closed_regions_for_standard_onn
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let mut graph = Graph::new();
-    graph.set_opset_import("", 17);
+    graph.set_opset_import("", 29);
     graph.set_opset_import("ai.onnx.ml", 1);
     let [x, scaled, y] = ["x", "scaled", "y"]
         .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1, 4])));
@@ -804,7 +804,7 @@ pub(super) fn partially_pinned_device_cover_allows_a_standard_onnx_ml_host_regio
             .unwrap(),
     );
     let mut graph = Graph::new();
-    graph.set_opset_import("", 17);
+    graph.set_opset_import("", 29);
     graph.set_opset_import("ai.onnx.ml", 1);
     let [x, negated, y] = ["x", "negated", "y"]
         .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
@@ -863,7 +863,7 @@ fn legacy_placement_keeps_executor_owned_ops_for_a_sole_compile_only_provider() 
         provider: linked_compile_only_cpu(&weights, limits),
     }];
     let mut structural = Graph::new();
-    structural.set_opset_import("", 17);
+    structural.set_opset_import("", 29);
     let sequence = structural.create_named_value("sequence", DataType::Undefined, vec![]);
     let length = structural.create_named_value("length", DataType::Int64, static_shape([]));
     structural.insert_node(Node::new(

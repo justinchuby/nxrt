@@ -47,6 +47,7 @@ pub(super) struct NativeStateBinding {
     pub update: StateUpdate,
     pub sequence_axis: Option<usize>,
     pub exact_cpu_update: Option<ExactCpuUpdate>,
+    pub(super) indexed_attention: bool,
     pub(super) single_slot_alias: bool,
     pub(super) multi_slot_alias: Option<MultiSlotAlias>,
     pub(super) verify_state: VerifyState,
@@ -935,6 +936,11 @@ impl NativeStateBindings {
                 update,
                 sequence_axis,
                 exact_cpu_update,
+                indexed_attention: fixed_kv.is_some()
+                    && declared.is_some_and(|(group, _)| {
+                        nxrt_metadata::named_state_kv_layout(&group.layout)
+                            == Some(nxrt_metadata::KvCacheLayout::head_major_bnsh())
+                    }),
                 single_slot_alias,
                 multi_slot_alias,
                 verify_state,
@@ -970,6 +976,15 @@ impl NativeStateBindings {
     pub fn get(&self, name: &str) -> Option<&NativeStateBinding> {
         self.ports.get(name)
     }
+    pub(super) fn only_fixed_attention(&self, capacity: usize) -> bool {
+        !self.ports.is_empty()
+            && self.ports.values().all(|binding| {
+                binding.indexed_attention
+                    && binding.is_zero_seed()
+                    && matches!(binding.seed_shape.as_slice(), [1, _, rows, _] if *rows == capacity)
+            })
+    }
+
     pub fn replacements(&self) -> impl Iterator<Item = &String> {
         self.ports
             .iter()
@@ -2004,10 +2019,10 @@ pub(super) mod fixed_slot_tests {
     fn retained_fixture_resources() -> anyhow::Result<nxrt_ep_cpu::CpuMemoryResources> {
         use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
         use nxrt_memory_api::DeviceKey;
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
-        let manager = ProcessMemoryManager::new()?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new()?;
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64 << 20,
@@ -2613,7 +2628,7 @@ pub(super) mod fixed_slot_tests {
             kv.multi_slot_alias = Some(MultiSlotAlias::FixedRows(2));
             decoder.kv_dirty_rows = decoder.current_len();
         }
-        let governor = nxrt_memory_governor::LedgerGovernor::new(
+        let governor = nxrt_memory_governor::MemoryLedger::new(
             nxrt_memory_governor::LeaseLedger::new(0, 1 << 20, 0),
         );
         let (block, _lease) = peer.export_tiered_prefix_block(None, Some("hybrid"), &governor)?;

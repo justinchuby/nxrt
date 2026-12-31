@@ -24,7 +24,7 @@ pub fn classify_placement(
     limits: &OnnxLoadLimits,
 ) -> Result<PlacementDecision> {
     let source = placement_source(graph, providers, limits, executor_owns_node)?;
-    match place_regions(source, providers)? {
+    match place_regions(source, providers, None)? {
         ControlFlow::Continue(decision) => Ok(decision),
         ControlFlow::Break(placement_summary) => {
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
@@ -37,6 +37,7 @@ pub fn classify_placement(
 pub(crate) fn place_regions(
     (graph, legalized): (Cow<'_, Graph>, bool),
     providers: &[ProviderPlacement],
+    checked: Option<geometry::ValidatedSource<'_>>,
 ) -> Result<ControlFlow<String, PlacementDecision>> {
     let (selection, cache) = standalone_regions(&graph, providers)?;
     let direct = match &selection {
@@ -54,7 +55,9 @@ pub(crate) fn place_regions(
     if let Some(ep) = direct {
         return Ok(ControlFlow::Continue(PlacementDecision::SingleProvider(ep)));
     }
-    validate_execution_subset(&graph)?;
+    if !checked.is_some_and(|source| std::ptr::eq(source.0, graph.as_ref())) {
+        validate_execution_subset(&graph)?;
+    }
     let regions = selection.into_cover(&graph, &cache);
     let plan = select_placement_regions(&graph, regions, providers)?;
     Box::new(plan).admit_ordered_split(graph, legalized, providers)

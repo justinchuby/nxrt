@@ -11,48 +11,39 @@ impl OptimizationPass for Fusion {
     }
 
     fn run(&self, g: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        let groups = replacements(g);
-        if !groups.is_empty() {
-            g.ensure_opset_import(RUNTIME_DOMAIN, 1);
-            g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
-            g.validate().map_err(OptimizerError::from)?;
-        }
-        Ok(())
+        rewrite(g).map(|_| ())
     }
 }
 
-fn replacements(g: &Graph) -> Vec<(Vec<NodeId>, Node)> {
-    let mut groups = Vec::new();
-    let captures = LazyLock::new(|| {
-        g.captured_inputs_by_node()
-            .into_values()
-            .flatten()
-            .collect::<std::collections::HashSet<_>>()
-    });
-    for (id, node) in g.nodes().iter() {
-        if !node.is_default_domain()
-            || node.op_type != "Attention"
-            || !matches!(g.effective_opset(node), Some(25..=29))
-            || nxrt_ir::storage_attention::validate_f32_softmax(node).is_err()
-            || node
-                .attr("qk_matmul_output_mode")
-                .and_then(Attribute::as_int)
-                != Some(KvScoreMode::Masked as i64)
-        {
-            continue;
-        }
-        let [Some(y), key, value, Some(scores)] = node.outputs() else {
-            continue;
-        };
-        let Some((z, _)) = KvScoreMode::Masked.log_normalizer(g, *scores) else {
-            continue;
-        };
-        let Some(reduce) = g.value(z).producer() else {
-            continue;
-        };
-        if !matches!(g.effective_opset(g.node(reduce)), Some(18..=29))
-            || !matches!(node.inputs(), [Some(_), Some(_), Some(_), ..])
-            || crate::kernels::input_dtype_constraints_for_op(WITH_LOG_NORMALIZER, RUNTIME_DOMAIN)
+fn rewrite(g: &mut Graph) -> OptimizerResult<usize> {
+    nxrt_optimizer::selection::rewrite_batch(g, RUNTIME_DOMAIN, 1, |g, batch| {
+        for (id, node) in g.nodes().iter() {
+            if !node.is_default_domain()
+                || node.op_type != "Attention"
+                || !matches!(g.effective_opset(node), Some(25..=29))
+                || nxrt_ir::storage_attention::validate_f32_softmax(node).is_err()
+                || node
+                    .attr("qk_matmul_output_mode")
+                    .and_then(Attribute::as_int)
+                    != Some(KvScoreMode::Masked as i64)
+            {
+                continue;
+            }
+            let [Some(y), key, value, Some(scores)] = node.outputs() else {
+                continue;
+            };
+            let Some((z, _)) = KvScoreMode::Masked.log_normalizer(g, *scores) else {
+                continue;
+            };
+            let Some(reduce) = g.value(z).producer() else {
+                continue;
+            };
+            if !matches!(g.effective_opset(g.node(reduce)), Some(18..=29))
+                || !matches!(node.inputs(), [Some(_), Some(_), Some(_), ..])
+                || crate::kernels::input_dtype_constraints_for_op(
+                    WITH_LOG_NORMALIZER,
+                    RUNTIME_DOMAIN,
+                )
                 .iter()
                 .any(|&(i, types)| {
                     node.inputs().get(i).copied().flatten().is_some_and(|v| {
@@ -61,26 +52,25 @@ fn replacements(g: &Graph) -> Vec<(Vec<NodeId>, Node)> {
                             .is_none_or(|ty| !types.contains(&ty))
                     })
                 })
-            || [*y, *scores, z]
-                .iter()
-                .any(|&v| g.value(v).tensor_dtype() != Some(DataType::Float32))
-            || captures.contains(scores)
-            || [*key, *value]
-                .into_iter()
-                .flatten()
-                .any(|v| g.has_uses(v) || g.value(v).is_graph_output() || captures.contains(&v))
-        {
-            continue;
+                || [*y, *scores, z]
+                    .iter()
+                    .any(|&v| g.value(v).tensor_dtype() != Some(DataType::Float32))
+                || [*key, *value].into_iter().flatten().any(|v| g.has_uses(v))
+            {
+                continue;
+            }
+            // The replacement publishes Y and Z. The batch verifies that the
+            // dropped present ports and score matrix have no external readers.
+            let mut fused = node.clone();
+            fused.op_type = WITH_LOG_NORMALIZER.into();
+            fused.set_domain(RUNTIME_DOMAIN);
+            fused.version = Some(1);
+            fused.attributes.remove("qk_matmul_output_mode");
+            fused.set_outputs(vec![Some(*y), Some(z)]);
+            batch.offer(vec![reduce, id], fused)?;
         }
-        let mut fused = node.clone();
-        fused.op_type = WITH_LOG_NORMALIZER.into();
-        fused.set_domain(RUNTIME_DOMAIN);
-        fused.version = Some(1);
-        fused.attributes.remove("qk_matmul_output_mode");
-        fused.set_outputs(vec![Some(*y), Some(z)]);
-        groups.push((vec![reduce, id], fused));
-    }
-    groups
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -122,7 +112,7 @@ mod tests {
         for visible in [pk, pv, scores] {
             let mut observed = g.clone();
             observed.add_output(visible);
-            assert!(replacements(&observed).is_empty());
+            assert!(rewrite(&mut observed.clone()).unwrap() == 0);
         }
         let mut exact = g.clone();
         Fusion.run(&mut exact, &PassContext::new()).unwrap();
@@ -134,13 +124,13 @@ mod tests {
         assert!(exact.try_value(scores).is_none());
         let mut other = g.clone();
         other.set_initializer(axis, axes(2));
-        assert!(replacements(&other).is_empty());
+        assert!(rewrite(&mut other.clone()).unwrap() == 0);
         for stage in [0, 1, 3] {
             let mut other = g.clone();
             let mut node = other.node(attention).clone();
             node.attributes.insert(mode.into(), Attribute::Int(stage));
             other.replace_node(attention, node);
-            assert!(replacements(&other).is_empty());
+            assert!(rewrite(&mut other.clone()).unwrap() == 0);
         }
         for precision in [1, 10] {
             let mut explicit = g.clone();
@@ -148,11 +138,11 @@ mod tests {
                 .node_mut(attention)
                 .attributes_mut()
                 .insert("softmax_precision".into(), Attribute::Int(precision));
-            assert_eq!(replacements(&explicit).len(), usize::from(precision == 1));
+            assert_eq!(rewrite(&mut explicit).unwrap(), usize::from(precision == 1));
         }
         let mut narrow = g.clone();
         narrow.value_mut(v).set_dtype(DataType::Float16);
-        assert!(replacements(&narrow).is_empty());
+        assert!(rewrite(&mut narrow.clone()).unwrap() == 0);
 
         // A nested use does not appear among the direct consumers.
         let condition = g.create_named_value("choose", DataType::Bool, vec![]);
@@ -174,6 +164,6 @@ mod tests {
             body.add_output(out);
             g.set_subgraph(owner, name, body);
         }
-        assert!(replacements(&g).is_empty());
+        assert!(rewrite(&mut g.clone()).unwrap() == 0);
     }
 }

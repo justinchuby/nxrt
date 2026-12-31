@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Construct paired encoder and decoder graphs from typed layers. Keep state reads and projected row publication separate when eager rounding prevents a direct append.
 - Audit graphs before optimization using `nxrt_optimizer::expression` as a test-only dependency. Keep source-specific parameter naming and comparison-output scope here. Never rewrite a graph to make the audit pass.
 - Build conditioned grid and mesh transfers and block-local attention from typed geometry bindings.
 - Finalize named single-decoder export workflows using the supplied token facts and actual graph ports.
@@ -53,3 +54,9 @@ BERT and Llama helpers, and GGUF fixtures call the shared checker before Native
 execution. For a new operator idiom, add a failing example and a nearby case
 that must stay legal in `tests/native_layers/main.rs`. Dynamic shape identities
 require the same source value or a proof covering all runtime extents.
+
+## [Fusion target](../../docs/architecture/FUSION.md)
+
+Prefer the highest-level standard ONNX spelling that preserves source
+semantics. Test that authored and decomposed graphs reach the intended compound
+EP fusion. Keep provider-specific patterns out of builders.

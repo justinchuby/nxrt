@@ -3,8 +3,8 @@
 use anyhow::Context as _;
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    ExternalCapacityReservation, LeaseLedger, LedgerGovernor, MemoryGovernor, MemoryLease,
-    ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryHolder,
+    AllocationRegistry, ExternalCapacityReservation, LeaseLedger, MemoryAuthority, MemoryLease,
+    MemoryLedger, RegisteredMemoryAuthority, RegisteredMemoryHolder,
 };
 use std::sync::{Arc, Mutex};
 
@@ -61,9 +61,9 @@ pub struct ProcessorAllocationScope {
     inner: Arc<ScopeInner>,
 }
 struct ScopeInner {
-    memory: Arc<dyn MemoryGovernor + Send + Sync>,
+    memory: Arc<dyn MemoryAuthority + Send + Sync>,
     storage: ScopeStorage,
-    manager: Option<ProcessMemoryManager>,
+    manager: Option<AllocationRegistry>,
     // Last: the canonical process domain outlives every allocation and grant.
     // Managed Native arrays need no extra grant; opaque backing still does.
     external: Mutex<Option<Arc<ProcessFallbackDomain>>>,
@@ -72,14 +72,14 @@ struct ScopeInner {
 /// the exact Engine Host authority AND its shared process policy. This owns
 /// conservative payload capacity, without claiming allocator/RSS facts.
 struct ProcessFallbackDomain {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     authority: RegisteredMemoryAuthority,
     holder: RegisteredMemoryHolder,
 }
 impl ProcessFallbackDomain {
     fn new(
-        memory: Arc<dyn MemoryGovernor + Send + Sync>,
-        manager: &ProcessMemoryManager,
+        memory: Arc<dyn MemoryAuthority + Send + Sync>,
+        manager: &AllocationRegistry,
     ) -> anyhow::Result<Self> {
         let authority=manager.register_authority(DeviceKey::HOST,"processor fallback Host",Arc::new(()),memory)
             .context("register processor fallback against the owning Host authority; use the Engine's Host governor and process manager")?;
@@ -131,6 +131,15 @@ enum ScopeStorage {
     },
 }
 impl ProcessorAllocationScope {
+    pub(crate) fn tensor_allocator(&self) -> anyhow::Result<nxrt_session::HostTensorAllocator> {
+        match &self.inner.storage {
+            ScopeStorage::Host { allocator, .. } => Ok(allocator.clone()),
+            ScopeStorage::ExternalHost => {
+                anyhow::bail!("host tensor calls require a Native component")
+            }
+        }
+    }
+
     pub(crate) fn funds_host_tensor(&self, tensor: &nxrt_session::Tensor) -> anyhow::Result<bool> {
         let Some(manager) = self.inner.manager.as_ref() else {
             return Ok(false);
@@ -174,7 +183,7 @@ impl ProcessorAllocationScope {
     pub(crate) fn host_authority_id(&self) -> nxrt_memory_governor::MemoryAuthorityId {
         self.inner.memory.authority_id(Tier::Host)
     }
-    pub(crate) fn memory_governor(&self) -> &(dyn MemoryGovernor + Send + Sync) {
+    pub(crate) fn memory_governor(&self) -> &(dyn MemoryAuthority + Send + Sync) {
         self.inner.memory.as_ref()
     }
     /// A low-level caller must select a finite explicit payload budget. Engine
@@ -182,7 +191,7 @@ impl ProcessorAllocationScope {
     pub fn standalone(max_bytes: u64) -> Self {
         Self {
             inner: Arc::new(ScopeInner {
-                memory: Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                memory: Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                     DeviceKey::HOST,
                     0,
                     max_bytes,
@@ -195,8 +204,8 @@ impl ProcessorAllocationScope {
         }
     }
     pub(crate) fn external_host(
-        memory: Arc<dyn MemoryGovernor + Send + Sync>,
-        manager: &ProcessMemoryManager,
+        memory: Arc<dyn MemoryAuthority + Send + Sync>,
+        manager: &AllocationRegistry,
     ) -> anyhow::Result<Self> {
         let fallback = ProcessFallbackDomain::new(Arc::clone(&memory), manager)?;
         Ok(Self {
@@ -209,8 +218,8 @@ impl ProcessorAllocationScope {
         })
     }
     pub(crate) fn host(
-        memory: Arc<dyn MemoryGovernor + Send + Sync>,
-        manager: &nxrt_memory_governor::ProcessMemoryManager,
+        memory: Arc<dyn MemoryAuthority + Send + Sync>,
+        manager: &nxrt_memory_governor::AllocationRegistry,
         mut allocator: nxrt_session::HostTensorAllocator,
     ) -> anyhow::Result<Self> {
         let funding = allocator.host_payload_funding();
@@ -289,7 +298,7 @@ impl ProcessorAllocationScope {
     }
     fn process_fallback_domain(
         &self,
-        manager: &ProcessMemoryManager,
+        manager: &AllocationRegistry,
     ) -> anyhow::Result<Arc<ProcessFallbackDomain>> {
         let existing = self
             .inner
@@ -430,11 +439,11 @@ impl ProcessorExternalAdmission {
     pub fn is_funded_by(&self, engine: &crate::Engine) -> bool {
         self.matches_domain(
             engine.governor.memory(),
-            &engine.governor.process_memory_manager(),
+            &engine.governor.allocation_registry(),
         )
     }
 
-    fn matches_domain(&self, memory: &dyn MemoryGovernor, manager: &ProcessMemoryManager) -> bool {
+    fn matches_domain(&self, memory: &dyn MemoryAuthority, manager: &AllocationRegistry) -> bool {
         let scope = &self._scope.inner;
         scope
             .manager
@@ -622,13 +631,13 @@ impl crate::Engine {
     pub fn external_host_allocation_scope(&self) -> anyhow::Result<ProcessorAllocationScope> {
         ProcessorAllocationScope::external_host(
             Arc::new(self.governor.memory().clone()),
-            &self.governor.process_memory_manager(),
+            &self.governor.allocation_registry(),
         )
     }
 
     /// Construct a processor scope from this Engine's actual immutable Host allocation domain.
     pub fn processor_allocation_scope(&self) -> anyhow::Result<ProcessorAllocationScope> {
-        let memory: Arc<dyn MemoryGovernor + Send + Sync> =
+        let memory: Arc<dyn MemoryAuthority + Send + Sync> =
             Arc::new(self.governor.memory().clone());
         if self.decode_backend == crate::EngineDecodeBackend::Native {
             let allocator = if let Some(decoder) = self.native_session.as_ref() {
@@ -638,7 +647,7 @@ impl crate::Engine {
             } else {
                 self.workflow.processor_host_tensor_allocator(
                     memory.authority_id(Tier::Host),
-                    &self.governor.process_memory_manager(),
+                    &self.governor.allocation_registry(),
                 )?
             };
             // A primitive-only workflow has no provider allocator at all. Its
@@ -647,16 +656,16 @@ impl crate::Engine {
             let Some(allocator) = allocator else {
                 return ProcessorAllocationScope::external_host(
                     memory,
-                    &self.governor.process_memory_manager(),
+                    &self.governor.allocation_registry(),
                 );
             };
             return ProcessorAllocationScope::host(
                 memory,
-                &self.governor.process_memory_manager(),
+                &self.governor.allocation_registry(),
                 allocator,
             );
         }
-        ProcessorAllocationScope::external_host(memory, &self.governor.process_memory_manager())
+        ProcessorAllocationScope::external_host(memory, &self.governor.allocation_registry())
     }
 }
 
@@ -689,10 +698,10 @@ impl<T: ProcessorElement> AsRef<[T]> for ProcessorArray<T> {
 pub(crate) mod tests {
     #[test]
     fn external_admission_requires_original_ledgers_and_process() -> anyhow::Result<()> {
-        let manager = ProcessMemoryManager::new()?;
-        let other = ProcessMemoryManager::new()?;
+        let manager = AllocationRegistry::new()?;
+        let other = AllocationRegistry::new()?;
         let ledger = || {
-            Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 16,
@@ -740,8 +749,8 @@ pub(crate) mod tests {
             .err()
             .expect("standalone has no process authority");
         assert!(format!("{error:#}").contains("owning Host/process manager"));
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             16,
@@ -775,7 +784,7 @@ pub(crate) mod tests {
     fn assert_engine_scope_process_quota_and_last_owner(
         engine: crate::Engine,
     ) -> anyhow::Result<()> {
-        let manager = engine.governor.process_memory_manager();
+        let manager = engine.governor.allocation_registry();
         let scope = engine.processor_allocation_scope()?;
         let before = manager.process_used(Tier::Host);
         manager.set_process_limit(Tier::Host, before.checked_add(8).unwrap())?;
@@ -916,13 +925,12 @@ pipeline:
 
     #[test]
     fn external_allocator_null_preserves_typed_cause_and_refunds_only_failed_admission() {
-        let manager =
-            ProcessMemoryManager::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
-                host_bytes: 64,
-                ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
-            })
-            .unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
+            host_bytes: 64,
+            ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
+        })
+        .unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
@@ -977,13 +985,12 @@ pipeline:
 
     #[test]
     fn reference_scope_enforces_real_process_peak_and_keeps_last_owner_funded() {
-        let manager =
-            ProcessMemoryManager::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
-                host_bytes: 36,
-                ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
-            })
-            .unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
+            host_bytes: 36,
+            ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
+        })
+        .unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
@@ -1076,13 +1083,12 @@ pipeline:
             data: String,
             _admission: ProcessorExternalAdmission,
         }
-        let manager =
-            ProcessMemoryManager::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
-                host_bytes: 8,
-                ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
-            })
-            .unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
+            host_bytes: 8,
+            ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
+        })
+        .unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             32,
@@ -1149,13 +1155,12 @@ pipeline:
 
     #[test]
     fn concurrent_opaque_admission_uses_one_canonical_scope_domain() {
-        let manager =
-            ProcessMemoryManager::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
-                host_bytes: 8,
-                ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
-            })
-            .unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
+            host_bytes: 8,
+            ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
+        })
+        .unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             16,
@@ -1214,8 +1219,8 @@ pipeline:
     }
 
     fn allocator(
-        manager: &nxrt_memory_governor::ProcessMemoryManager,
-        books: Arc<LedgerGovernor>,
+        manager: &nxrt_memory_governor::AllocationRegistry,
+        books: Arc<MemoryLedger>,
     ) -> nxrt_session::HostTensorAllocator {
         allocator_in_memory(nxrt_ep_cpu::CpuBufferMemory::governed(manager, books).unwrap())
     }
@@ -1252,8 +1257,8 @@ pipeline:
     }
     #[test]
     fn matching_domain_charges_once_and_retains_actual_funding_until_last_array_owner() {
-        let manager = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = nxrt_memory_governor::AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             36,
@@ -1279,9 +1284,9 @@ pipeline:
     }
     #[test]
     fn host_funding_matches_both_books_and_process_across_scopes() -> anyhow::Result<()> {
-        let manager = ProcessMemoryManager::new()?;
+        let manager = AllocationRegistry::new()?;
         let books = || {
-            Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 4096,
@@ -1295,7 +1300,7 @@ pipeline:
         let b = ProcessorAllocationScope::external_host(local.clone(), &manager)?;
         let other_books = ProcessorAllocationScope::external_host(books(), &manager)?;
         let other_manager =
-            ProcessorAllocationScope::external_host(local, &ProcessMemoryManager::new()?)?;
+            ProcessorAllocationScope::external_host(local, &AllocationRegistry::new()?)?;
         assert!(!a.same_scope(&b));
         assert!(a.shares_host_funding(&b));
         assert!(!a.shares_host_funding(&other_books));
@@ -1316,15 +1321,15 @@ pipeline:
     #[test]
     fn foreign_manager_or_authority_uses_scope_grant_without_foreign_allocations() {
         for foreign_authority in [false, true] {
-            let local = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
-            let foreign = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
-            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let local = nxrt_memory_governor::AllocationRegistry::new().unwrap();
+            let foreign = nxrt_memory_governor::AllocationRegistry::new().unwrap();
+            let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 36,
                 0,
             )));
-            let other = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let other = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 36,

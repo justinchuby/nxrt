@@ -24,7 +24,7 @@ pub struct EventEnvelope<P = PressurePayload> {
     pub payload: P,
 }
 
-/// Foundational HostGovernor event families.
+/// Foundational HostLedger event families.
 ///
 /// Concrete protocol invariants intentionally live outside this crate and plug
 /// into the generic replay harness.
@@ -90,7 +90,7 @@ pub struct MailboxSend {
     pub message: MailboxMessage,
 }
 
-/// Message kinds used by HostGovernor pressure coordination.
+/// Message kinds used by HostLedger pressure coordination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]

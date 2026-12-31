@@ -216,3 +216,68 @@ fn diffusion_options_require_a_pipeline_package() {
         "Diffusers pipeline",
     );
 }
+
+#[test]
+fn direct_and_directory_workflow_archives_match() {
+    use std::io::Read;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    checkpoint(root);
+    let run = |args: &[&str]| {
+        Command::new(std::path::absolute(env!("CARGO_BIN_EXE_nxrt")).unwrap())
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["import", ".", "--package", "direct.nxrtpackage"][..],
+        &["import", ".", "--package-dir", "wrapper"],
+        &["pack", "wrapper", "-o", "packed.nxrtpackage"],
+        &["pack", "wrapper/portable", "-o", "flat.nxrtpackage"],
+    ] {
+        let result = run(args);
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let bytes = fs::read(root.join("direct.nxrtpackage")).unwrap();
+    for name in ["packed.nxrtpackage", "flat.nxrtpackage"] {
+        assert!(bytes == fs::read(root.join(name)).unwrap());
+    }
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    assert_eq!(zip.len(), 3);
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Stored);
+        assert_eq!(entry.data_start().unwrap() % 4096, 0);
+        let mut data = vec![];
+        entry.read_to_end(&mut data).unwrap();
+        assert_eq!(
+            data,
+            fs::read(
+                root.join("wrapper/portable")
+                    .join(entry.name().unwrap().as_ref())
+            )
+            .unwrap()
+        );
+    }
+    for args in [
+        &["pack", "wrapper", "-o", "direct.nxrtpackage"][..],
+        &["import", ".", "--package", "direct.nxrtpackage"],
+        &["import", ".", "--package", "bad.zip"],
+        &[
+            "import",
+            ".",
+            "--package",
+            "bad.nxrtpackage",
+            "--package-dir",
+            "bad",
+        ],
+    ] {
+        assert!(!run(args).status.success(), "{args:?}");
+    }
+    assert!(bytes == fs::read(root.join("direct.nxrtpackage")).unwrap());
+}

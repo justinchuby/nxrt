@@ -60,14 +60,7 @@ impl KvOwner {
         bound: Option<HostTransferFootprint>,
     ) -> Result<()> {
         if let Some(limit) = bound {
-            let cost = self.row_import_cost(h, offer)?;
-            if cost.retained_bytes > limit.retained_bytes
-                || cost.scratch_bytes > limit.scratch_bytes
-            {
-                return Err(rejected(format!(
-                    "KV row import needs {cost:?}, exceeding {limit:?}, replan the restore"
-                )));
-            }
+            self.row_import_cost(h, offer)?.check_limit(limit)?;
         }
         Ok(())
     }

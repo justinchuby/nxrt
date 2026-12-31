@@ -428,10 +428,6 @@ pub struct RotaryEmbeddingKernel {
     interleaved: bool,
     num_heads: usize,
     rotary_embedding_dim: usize,
-    /// `com.microsoft::RotaryEmbedding` orders inputs as
-    /// `(X, position_ids, cos_cache, sin_cache)`; the standard `ai.onnx` op uses
-    /// `(X, cos_cache, sin_cache, position_ids?)`. The rotation math is identical.
-    contrib: bool,
 }
 
 /// Factory reading `interleaved` (0), `num_heads` (0), `rotary_embedding_dim` (0).
@@ -439,21 +435,11 @@ pub struct RotaryEmbeddingFactory;
 
 impl KernelFactory for RotaryEmbeddingFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        rotary_kernel_from_node(node, false)
+        rotary_kernel_from_node(node)
     }
 }
 
-/// Factory for the `com.microsoft::RotaryEmbedding` contrib op, which orders its
-/// inputs as `(X, position_ids, cos_cache, sin_cache)`.
-pub struct RotaryEmbeddingContribFactory;
-
-impl KernelFactory for RotaryEmbeddingContribFactory {
-    fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        rotary_kernel_from_node(node, true)
-    }
-}
-
-fn rotary_kernel_from_node(node: &Node, contrib: bool) -> Result<Box<dyn Kernel>> {
+fn rotary_kernel_from_node(node: &Node) -> Result<Box<dyn Kernel>> {
     let interleaved = node
         .attr("interleaved")
         .and_then(|a| a.as_int())
@@ -473,7 +459,6 @@ fn rotary_kernel_from_node(node: &Node, contrib: bool) -> Result<Box<dyn Kernel>
         interleaved,
         num_heads,
         rotary_embedding_dim,
-        contrib,
     }))
 }
 
@@ -513,21 +498,7 @@ impl Kernel for RotaryEmbeddingKernel {
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("RotaryEmbedding", inputs, outputs, 3, 4, 1)?;
-        // Input order differs between the standard and contrib ops.
-        let (cos_i, sin_i, pos_i) = if self.contrib {
-            // com.microsoft: (X, position_ids, cos_cache, sin_cache).
-            if inputs.len() < 4 {
-                return Err(EpError::KernelFailed(
-                    "RotaryEmbedding (com.microsoft): expected 4 inputs \
-                     (X, position_ids, cos_cache, sin_cache)"
-                        .into(),
-                ));
-            }
-            (2, 3, Some(1))
-        } else {
-            // ai.onnx: (X, cos_cache, sin_cache, position_ids?).
-            (1, 2, if inputs.len() == 4 { Some(3) } else { None })
-        };
+        let (cos_i, sin_i, pos_i) = (1, 2, (inputs.len() == 4).then_some(3));
         let x = to_dense_f32_widen("RotaryEmbedding", &inputs[0])?;
         let cos_cache = to_dense_f32_widen("RotaryEmbedding", &inputs[cos_i])?;
         let sin_cache = to_dense_f32_widen("RotaryEmbedding", &inputs[sin_i])?;
@@ -863,7 +834,6 @@ mod tests {
             interleaved: false,
             num_heads: 0,
             rotary_embedding_dim: 0,
-            contrib: false,
         }
         .execute(&[x.view(), cos.view(), sin.view()], &mut [out.view_mut()])
         .unwrap();
@@ -892,7 +862,6 @@ mod tests {
             interleaved: false,
             num_heads: 0,
             rotary_embedding_dim: 0,
-            contrib: false,
         };
         kernel
             .execute(
@@ -922,7 +891,6 @@ mod tests {
             interleaved: false,
             num_heads: 0,
             rotary_embedding_dim: 0,
-            contrib: false,
         };
         for (batch, sequence) in [(1, 1), (2, 4)] {
             let heads = 2;
@@ -1002,7 +970,6 @@ mod tests {
             interleaved: true,
             num_heads: 0,
             rotary_embedding_dim: 0,
-            contrib: false,
         }
         .execute(&[x.view(), cos.view(), sin.view()], &mut [out.view_mut()])
         .unwrap();
@@ -1029,7 +996,6 @@ mod tests {
             interleaved: false,
             num_heads: 0,
             rotary_embedding_dim: 0,
-            contrib: false,
         }
         .execute(&[x.view(), cos.view(), sin.view()], &mut [out.view_mut()])
         .unwrap();
@@ -1049,7 +1015,6 @@ mod tests {
             interleaved: false,
             num_heads: 2,
             rotary_embedding_dim: 0,
-            contrib: false,
         }
         .execute(
             &[x.view(), cos.view(), sin.view(), pos.view()],
@@ -1077,7 +1042,6 @@ mod tests {
             interleaved: false,
             num_heads: 0,
             rotary_embedding_dim: 2,
-            contrib: false,
         }
         .execute(&[x.view(), cos.view(), sin.view()], &mut [out.view_mut()])
         .unwrap();
@@ -1112,7 +1076,6 @@ mod tests {
             interleaved: false,
             num_heads: 0,
             rotary_embedding_dim: rotary_dim,
-            contrib: false,
         }
         .execute(
             &[input.view(), cos_cache.view(), sin_cache.view()],
@@ -1149,7 +1112,6 @@ mod tests {
             interleaved: false,
             num_heads: 0,
             rotary_embedding_dim: 0,
-            contrib: false,
         }
         .execute(&[x.view(), cos.view(), sin.view()], &mut [out.view_mut()])
         .unwrap();
@@ -1169,7 +1131,6 @@ mod tests {
             interleaved: false,
             num_heads: 2,
             rotary_embedding_dim: 0,
-            contrib: false,
         }
         .execute(
             &[x.view(), cos.view(), sin.view(), pos.view()],
@@ -1191,7 +1152,6 @@ mod tests {
             interleaved: false,
             num_heads: 2,
             rotary_embedding_dim: 0,
-            contrib: false,
         }
         .execute(
             &[x.view(), cos.view(), sin.view(), pos.view()],
@@ -1211,7 +1171,6 @@ mod tests {
             interleaved: false,
             num_heads: 2,
             rotary_embedding_dim: 0,
-            contrib: false,
         }
         .execute(
             &[x.view(), cos.view(), sin.view(), pos.view()],
@@ -1232,55 +1191,12 @@ mod tests {
             interleaved: false,
             num_heads: 2,
             rotary_embedding_dim: 0,
-            contrib: false,
         }
         .execute(
             &[x.view(), cos.view(), sin.view(), pos.view()],
             &mut [out.view_mut()],
         );
         assert!(err.is_err(), "malformed position_ids must return an error");
-    }
-
-    #[test]
-    fn contrib_input_order_matches_standard() {
-        // The com.microsoft op orders inputs (X, position_ids, cos, sin); the
-        // standard op uses (X, cos, sin, position_ids). Both must produce the
-        // same rotation. Use position_ids to gather from a 2D cache.
-        let x = Owned::f32(&[1, 1, 2, 4], &[1., 2., 3., 4., 5., 6., 7., 8.]);
-        // cache [max_pos=2, half=2].
-        let cos = Owned::f32(&[2, 2], &[0.5, 0.8, 0.6, 0.9]);
-        let sin = Owned::f32(&[2, 2], &[0.6, 0.5, 0.7, 0.4]);
-        let pos = Owned::i64(&[1, 2], &[0, 1]);
-
-        let mut out_std = Owned::zeros_f32(&[1, 1, 2, 4]);
-        RotaryEmbeddingKernel {
-            interleaved: false,
-            num_heads: 0,
-            rotary_embedding_dim: 0,
-            contrib: false,
-        }
-        .execute(
-            &[x.view(), cos.view(), sin.view(), pos.view()],
-            &mut [out_std.view_mut()],
-        )
-        .unwrap();
-
-        let mut out_contrib = Owned::zeros_f32(&[1, 1, 2, 4]);
-        RotaryEmbeddingKernel {
-            interleaved: false,
-            num_heads: 0,
-            rotary_embedding_dim: 0,
-            contrib: true,
-        }
-        .execute(
-            &[x.view(), pos.view(), cos.view(), sin.view()],
-            &mut [out_contrib.view_mut()],
-        )
-        .unwrap();
-
-        for (a, b) in out_std.to_f32().iter().zip(out_contrib.to_f32().iter()) {
-            assert!((a - b).abs() < 1e-6, "contrib {b} != standard {a}");
-        }
     }
 
     #[test]
@@ -1475,11 +1391,10 @@ mod parallel_tests {
                         } else {
                             rotary_dim
                         },
-                        contrib: true,
                     };
                     kernel
                         .execute(
-                            &[xt.view(), post.view(), cost.view(), sint.view()],
+                            &[xt.view(), cost.view(), sint.view(), post.view()],
                             &mut [out.view_mut()],
                         )
                         .unwrap();
@@ -1550,7 +1465,6 @@ mod parallel_tests {
                 } else {
                     rotary_dim
                 },
-                contrib: true,
             };
 
             assert!(kernel.can_run_in_place(0));
@@ -1560,7 +1474,7 @@ mod parallel_tests {
                 let mut out = Owned::zeros_f32(shape);
                 kernel
                     .execute(
-                        &[xt.view(), post.view(), cost.view(), sint.view()],
+                        &[xt.view(), cost.view(), sint.view(), post.view()],
                         &mut [out.view_mut()],
                     )
                     .unwrap();
@@ -1572,7 +1486,7 @@ mod parallel_tests {
             let xv = TensorView::new(DevicePtr(out_ptr.cast_const()), f32c, shape, &strides, cpu);
             let outv = TensorMut::new(DevicePtrMut(out_ptr), f32c, shape, &strides, cpu);
             kernel
-                .execute(&[xv, post.view(), cost.view(), sint.view()], &mut [outv])
+                .execute(&[xv, cost.view(), sint.view(), post.view()], &mut [outv])
                 .unwrap();
 
             assert_eq!(shared, disjoint, "rotary_dim={rotary_dim}");
@@ -1600,7 +1514,6 @@ mod parallel_tests {
             interleaved: false,
             num_heads: 2,
             rotary_embedding_dim: 0,
-            contrib: false,
         }
         .execute(&[x, cos, sin.view()], &mut [out])
         .unwrap();
@@ -1645,7 +1558,6 @@ mod parallel_tests {
                     interleaved,
                     num_heads: if is_4d { 0 } else { heads },
                     rotary_embedding_dim: rotary_dim,
-                    contrib: false,
                 }
                 .execute(&[xt.view(), cost.view(), sint.view()], &mut [out_view])
                 .unwrap();

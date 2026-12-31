@@ -2,14 +2,14 @@
 use super::*;
 use crate::thread_owned::{CallError, SpawnError, ThreadOwned};
 use nxrt_engine::application::{
-    ApplicationIo, ApplicationSession, Argument, Input, Inputs, ScalarKind,
+    ApplicationIo, ApplicationModel, Argument, Input, Inputs, ScalarKind,
 };
 use pyo3::types::PyBool;
 
 /// A model package loaded with nxrt.load(path).
 #[pyclass(module = "nxrt", frozen)]
 pub(super) struct ModelPackage {
-    inner: ThreadOwned<ApplicationSession>,
+    inner: ThreadOwned<ApplicationModel>,
     io: ApplicationIo,
     description: String,
 }
@@ -46,7 +46,7 @@ impl ModelPackage {
             .transpose()?;
         py.detach(|| {
             let inner = ThreadOwned::new("nxrt-application", move || {
-                ApplicationSession::open(
+                ApplicationModel::open(
                     &path,
                     nxrt_engine::EngineConfig {
                         context_limit,
@@ -79,7 +79,7 @@ fn argument(
 ) -> PyResult<Argument> {
     let err = |expected: &str| {
         PyValueError::new_err(format!(
-            "input {name:?} expects {expected}, inspect session.inputs"
+            "input {name:?} expects {expected}, inspect model.inputs"
         ))
     };
     Ok(match spec {
@@ -164,12 +164,12 @@ impl ModelPackage {
         for (k, v) in inputs.iter() {
             let name = k.extract::<String>()?;
             let spec = self.io.inputs.get(&name).ok_or_else(|| {
-                PyValueError::new_err(format!("unknown input {name:?}, inspect session.inputs"))
+                PyValueError::new_err(format!("unknown input {name:?}, inspect model.inputs"))
             })?;
             args.insert(name.clone(), argument(py, &np, &name, spec, &v)?);
         }
         let results = py
-            .detach(|| self.inner.with(move |session| session.run(args)))
+            .detach(|| self.inner.with(move |model| model.run(args)))
             .map_err(worker_error)?
             .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         let output = PyDict::new(py);

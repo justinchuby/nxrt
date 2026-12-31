@@ -5,16 +5,17 @@ CPU `MatMul`, `Gemm`, `com.microsoft::FusedMatMulBias` and
 F64. They read original tensor storage through its actual shape, strides and
 byte offset, accumulate in F64, and convert only when storing the declared
 output. Ordinary F32 and half-precision backend dispatch remains unchanged.
-The F64 implementation is portable scalar code; this is a correctness contract,
-not a claim of optimized F64 throughput.
+The CPU kernel resolves batch broadcasting once per matrix. It accumulates
+eight adjacent columns together, or eight rows for single-column output.
+It reads contiguous F64 panels directly.
+Strided, mixed-type and partial panels retain the same K accumulation order.
 
 The shape and attribute contracts remain those of
 [ONNX MatMul](https://onnx.ai/onnx/operators/onnx__MatMul.html) and
 [ONNX Gemm](https://onnx.ai/onnx/operators/onnx__Gemm.html): vector promotion,
 leading-dimension broadcasting, transposition, alpha/beta and compatible bias.
 Gemm still enforces the actual revision's rank/type relationships, including its
-opset-29 ND contract. Existing standalone mixed-floating extensions before
-opset 29 do not change ONNX schema conformance or the shipped ORT ABI surface.
+opset-29 ND contract. Native direct Gemm calls require a shared operand and output dtype. The external ORT bridge retains its advertised legacy revisions.
 
 F64 constants do not enter the F32 conversion/transpose/panel caches. The graph
 predictor excludes nodes with a declared F64 participant from retained F32

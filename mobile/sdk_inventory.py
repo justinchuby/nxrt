@@ -18,7 +18,8 @@ VARIANTS = {
     "hub": ["core", "hub"],
     "text": ["core", "text"],
     "hub-text": ["core", "hub", "text"],
-    "genai": ["core", "hub", "text", "genai"],
+    "workflow": ["core", "workflow"],
+    "genai": ["core", "hub", "text", "workflow", "genai"],
 }
 
 
@@ -104,14 +105,21 @@ def android(root, version):
                 }
                 if "hub" in features:
                     wrappers.add("HubSelection")
+                if "workflow" in features:
+                    wrappers.update(
+                        {"Workflow", "Model", "Utterances", "ClassificationModel", "ForegroundModel", "Synthesizer", "PublicationModel"}
+                    )
                 with zipfile.ZipFile(root / (base + "-sources.jar")) as sources:
                     for wrapper in wrappers:
                         jar.getinfo(f"ai/nxrt/{wrapper}.class")
-                        source = (
-                            "ModelSource"
-                            if wrapper in {"LocalFileSource", "StagingPolicy"}
-                            else wrapper
-                        )
+                        source = {
+                            "ClassificationModel": "Model",
+                            "ForegroundModel": "Model",
+                            "Synthesizer": "Model",
+                            "PublicationModel": "Model",
+                            "LocalFileSource": "ModelSource",
+                            "StagingPolicy": "ModelSource",
+                        }.get(wrapper, wrapper)
                         sources.getinfo(f"ai/nxrt/{source}.kt")
                 require(
                     ("ai/nxrt/HubSelection.class" in jar.namelist())
@@ -121,11 +129,15 @@ def android(root, version):
                 bindings = sorted(
                     p for p in jar.namelist() if p.endswith("Native.class")
                 )
-            expected = ["Native", "AdmissionNative", "StateNative"]
+            expected = ["Native", "ConcurrencyLimiterNative", "StateNative"]
             for feature, binding in (
                 ("hub", "HubNative"),
                 ("text", "TextNative"),
                 ("genai", "GenerationNative"),
+                ("workflow", "WorkflowNative"),
+                ("workflow", "ModelNative"),
+                ("workflow", "StreamNative"),
+                ("workflow", "UtteranceNative"),
             ):
                 if feature in features:
                     expected.append(binding)
@@ -200,12 +212,15 @@ def verify_pairs(expected, actual):
         print(f"{coordinate} Build ID {saved['buildId']} {pair['path']}")
 
 
-def apple(root, version, genai):
-    suffix = "-genai" if genai else ""
+def apple(root, version, suffix):
+    genai = suffix == "-genai"
+    workflow = suffix in ("-workflow", "-genai")
     names = [f"{name}{suffix}-{version}.zip" for name in ("CNXRT", "nxrt-swift")]
     prefix = "CNXRT.xcframework/"
     embedded = "sdk/apple/Artifacts/"
     headers = {"nxrt.h", "nxrt_hub.h", "nxrt_text.h", "module.modulemap"}
+    if workflow:
+        headers.add("nxrt_workflow.h")
     if genai:
         headers.add("onnx_genai.h")
     slices = {}
@@ -216,7 +231,12 @@ def apple(root, version, genai):
     ):
         swift.getinfo("sdk/LICENSE")
         swift.getinfo("sdk/native/external.pin.json")
+        if workflow:
+            swift.getinfo("sdk/native/tests/classifier.json")
+            for module in ("Model", "Speech", "Utterances"):
+                swift.getinfo(f"sdk/apple/Sources/NXRTWorkflow/{module}.swift")
         if genai:
+            swift.getinfo("sdk/apple/Sources/NXRTGenAI/Generation.swift")
             project = "sdk/apple/Playground/Playground.xcodeproj/"
             swift.getinfo(project + "project.pbxproj")
             script = swift.getinfo("sdk/apple/embed-metal.sh")
@@ -298,7 +318,7 @@ def apple(root, version, genai):
             f"Unexpected XCFramework slices {sorted(slices)}",
         )
     return {
-        "features": VARIANTS["genai" if genai else "hub-text"],
+        "features": VARIANTS["genai"] if genai else VARIANTS["hub-text"] + (["workflow"] if workflow else []),
         "sliceSha256": slices,
         "files": {name: file_info(root / name) for name in names},
     }
@@ -306,7 +326,7 @@ def apple(root, version, genai):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("android", "apple", "apple-genai"))
+    parser.add_argument("kind", choices=("android", "apple", "apple-workflow", "apple-genai"))
     parser.add_argument("root", type=Path)
     parser.add_argument("version")
     parser.add_argument(
@@ -336,7 +356,7 @@ def main():
     data = (
         android(root, version)
         if args.kind == "android"
-        else apple(root, version, args.kind == "apple-genai")
+        else apple(root, version, args.kind.removeprefix("apple"))
     )
     data.update(schemaVersion=1, version=version, distribution=args.kind)
     output = root / f"nxrt-{args.kind}-{version}.json"

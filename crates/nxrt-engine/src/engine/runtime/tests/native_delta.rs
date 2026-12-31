@@ -207,7 +207,7 @@ struct ToolTrace {
 
 fn trace(dir: &Path, route: Route) -> anyhow::Result<ToolTrace> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     use std::time::Instant;
 
     let mut history: Vec<TokenId> = (0..INITIAL).map(|i| (i % 2) as TokenId).collect();
@@ -706,7 +706,7 @@ fn eight_forks_share_one_32k_active_cut_until_the_last_owner_drops() -> anyhow::
     let base = engine.native_session_version(source)?;
     let position = engine.session_position(source)?;
     let memory = engine.governor.memory().clone();
-    let used = || nxrt_memory_governor::MemoryGovernor::used(&memory, nxrt_memory_api::Tier::Host);
+    let used = || nxrt_memory_governor::MemoryAuthority::used(&memory, nxrt_memory_api::Tier::Host);
     let baseline = used();
     let copies = (0..BRANCHES)
         .map(|_| engine.capture_native_session(source))
@@ -1073,7 +1073,10 @@ fn dormant_export_preserves_the_live_peer_and_resumes_only_the_pending_delta() -
                 assert_causal_state(&engine, peer, &delta, sample);
                 let memory = engine.governor.memory().clone();
                 let used = || {
-                    nxrt_memory_governor::MemoryGovernor::used(&memory, nxrt_memory_api::Tier::Host)
+                    nxrt_memory_governor::MemoryAuthority::used(
+                        &memory,
+                        nxrt_memory_api::Tier::Host,
+                    )
                 };
                 let before = used();
                 engine.close_session(waiting)?;
@@ -1128,7 +1131,7 @@ fn dormant_export_preserves_the_live_peer_and_resumes_only_the_pending_delta() -
 #[test]
 fn pinned_replacement_reuses_undo_under_pressure_and_refuses_a_stale_pin() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let dir = long_fixture(causal_graph)?;
     let mut engine = cpu_engine(dir.path())?;
     let id = engine.create_session()?;
@@ -1760,7 +1763,7 @@ fn tiered_prefix_respects_group_denial_even_with_a_recurrent_sidecar() -> anyhow
 #[test]
 fn tiered_export_admits_the_complete_hybrid_checkpoint_or_nothing() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     let directory = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(directory.path(), true)?;
     let id = engine.create_session()?;
@@ -1770,7 +1773,7 @@ fn tiered_export_admits_the_complete_hybrid_checkpoint_or_nothing() -> anyhow::R
     let len = native.current_len();
     let export = |session: &mut crate::native_decode::NativeDecodeSession, bytes| {
         let ledger = LeaseLedger::new(0, bytes, 0);
-        let memory = LedgerGovernor::new(ledger.clone());
+        let memory = MemoryLedger::new(ledger.clone());
         let result = session.export_tiered_prefix_block(None, Some("hybrid"), &memory);
         (ledger, result)
     };
@@ -2107,7 +2110,7 @@ fn recurrent_batch_prefers_longer_blocks_and_caps_hinted_recovery() -> anyhow::R
 #[test]
 fn recurrent_batch_slot_keeps_funding_through_eviction_and_rollback() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
 
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine_with_batch(dir.path(), true, Some(2))?;
@@ -2269,7 +2272,7 @@ fn recurrent_auto_reuse_restores_the_original_turn_on_cancel() -> anyhow::Result
 #[test]
 fn recurrent_joint_prefix_retries_blocks_when_radix_undo_is_refused() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let dir = tempfile::tempdir()?;
     let mut engine = cpu_prefix_engine()?;
     let memory = engine.governor.memory().clone();
@@ -2675,7 +2678,7 @@ fn tiered_prefix_waits_for_commit_before_ram_or_ssd_publication() -> anyhow::Res
     assert_eq!(store.stats().ssd_blocks, 1);
     // Committing must carry the provisional Host grant into the store.
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let memory = engine.governor.memory();
     let held = store.stats().ram_bytes;
     assert!(held > 0);
@@ -2697,7 +2700,7 @@ fn tiered_prefix_waits_for_commit_before_ram_or_ssd_publication() -> anyhow::Res
 #[test]
 fn recurrent_radix_eviction_leaves_live_host_tensors_funded() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let directory = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(directory.path(), true)?;
     let memory = engine.governor.memory().clone();
@@ -2750,7 +2753,7 @@ fn recurrent_radix_eviction_leaves_live_host_tensors_funded() -> anyhow::Result<
 fn recurrent_radix_releases_multiple_idle_cuts_for_a_host_claim_but_keeps_pins()
 -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let directory = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(directory.path(), true)?;
     let memory = engine.governor.memory().clone();

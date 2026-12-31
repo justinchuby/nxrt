@@ -1,7 +1,6 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
-import ai.nxrt.Session
 import ai.nxrt.Tensor
 import android.content.Context
 import android.media.AudioFormat
@@ -66,12 +65,12 @@ internal suspend fun Context.waveform(uri: Uri?, sample: File? = null): Tensor {
 internal class SpeechTiming(
     frames: Long,
     val inputNs: Long,
-    val featuresNs: Long,
+    val preparationNs: Long,
     val recognitionNs: Long,
-    val decodingNs: Long
+    val cleanupNs: Long
 ) {
     val audioSeconds = frames / 16_000.0
-    val elapsedNs = inputNs + featuresNs + recognitionNs + decodingNs
+    val elapsedNs = inputNs + preparationNs + recognitionNs + cleanupNs
     val realTimeFactor = elapsedNs / 1e9 / audioSeconds
 
     fun summary(): String {
@@ -79,65 +78,42 @@ internal class SpeechTiming(
         val ratio = "%.3f".format(realTimeFactor)
         return """
             Audio ${(audioSeconds * 1000).roundToInt()} ms · total ${ms(elapsedNs)} ms · RTF $ratio
-            Input and verification ${ms(inputNs)} ms · features ${ms(featuresNs)} ms
-            Recognition ${ms(recognitionNs)} ms · decoding ${ms(decodingNs)} ms
+            Input and verification ${ms(inputNs)} ms · preparation ${ms(preparationNs)} ms
+            Recognition ${ms(recognitionNs)} ms · cleanup ${ms(cleanupNs)} ms
         """.trimIndent()
     }
 }
 
 private class Transcript(val text: String, val timing: SpeechTiming? = null, val samples: Int = 0)
 
-private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, host: ai.nxrt.HostAdmission): Transcript {
+private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, host: ai.nxrt.ConcurrencyLimiter): Transcript {
     val start = elapsedRealtimeNanos()
     val signal = waveform(uri)
     val model = pin.open(root)
     val ready = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
-    val features = withFeatures(host) { it.run(mapOf("pcm" to signal), listOf("audio_signal", "length")) }
-    val prepared = elapsedRealtimeNanos()
-    currentCoroutineContext().ensureActive()
-    val logits = Session.open(model.absolutePath, maxLoadBytes = 30_000_000, admission = host).use {
-        it.run(features, listOf("logprobs")).getValue("logprobs")
+    val (text, prepared, recognized) = withCTC(model, host) { recognizer ->
+        val prepared = elapsedRealtimeNanos()
+        currentCoroutineContext().ensureActive()
+        val text = recognizer.transcribe(signal, 16000)
+        Triple(text, prepared, elapsedRealtimeNanos())
     }
-    val recognized = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
-    val decoded = decodeSpeech(logits, speechTokens())
-    val end = elapsedRealtimeNanos()
-    return Transcript(decoded, SpeechTiming(signal.shape[1], ready - start, prepared - ready,
-        recognized - prepared, end - recognized))
+    return Transcript(text, SpeechTiming(signal.shape[1], ready - start, prepared - ready,
+        recognized - prepared, elapsedRealtimeNanos() - recognized))
 }
 
-internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, asset: String = "nemo_features.onnx.textproto", block: (Session) -> T): T {
-    val graph = File.createTempFile("features", ".onnx.textproto", cacheDir)
-    return try {
-        assets.open(asset).use { input ->
-            graph.outputStream().use { input.copyTo(it) }
+internal inline fun <T> Context.withCTC(graph: File, host: ai.nxrt.ConcurrencyLimiter, block: (ai.nxrt.CTCModel) -> T): T {
+    val folder = Stage.assemble("nemo/ctc.json", listOf(graph to "model.onnx"))
+    try {
+        for ((asset, name) in listOf("nemo_features.onnx.textproto" to "features.onnx.textproto",
+                                     "nemo_tokens.txt" to "tokens.txt")) {
+            assets.open(asset).use { java.nio.file.Files.copy(it, folder.resolve(name).toPath()) }
         }
-        Session.open(graph.absolutePath, maxLoadBytes = 30_000_000, admission = host).use(block)
+        return ai.nxrt.Model.inspect(folder.absolutePath, 30_000_000, host).use { block(it.prepareCTC()) }
     } finally {
-        graph.delete()
+        folder.deleteRecursively()
     }
-}
-
-internal fun Context.speechTokens() = assets.open("nemo_tokens.txt").bufferedReader().use { reader ->
-    reader.readLines().map { it.substringBeforeLast(' ') }
-}
-
-internal fun decodeSpeech(logits: Tensor, tokens: List<String>): String {
-    require(tokens.size == 1025 && tokens.last() == "<blk>" &&
-        logits.shape.size == 3 && logits.shape[0] == 1L && logits.shape[2] == tokens.size.toLong()) {
-        "Expected NeMo English CTC scores and matching token list."
-    }
-    val values = logits.toFloatArray()
-    require(values.size % tokens.size == 0 && values.all { it.isFinite() }) { "Invalid CTC scores." }
-    var previous = tokens.lastIndex
-    return buildString {
-        for (offset in values.indices step tokens.size) {
-            val best = tokens.indices.maxBy { values[offset + it] }
-            if (best != previous && best != tokens.lastIndex) append(tokens[best])
-            previous = best
-        }
-    }.replace('▁', ' ').trim()
 }
 
 @Composable
@@ -242,4 +218,45 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
     if (credits) {
         Text(remember { context.assets.open("Speech-Credits.txt").bufferedReader().use { it.readText() } })
     }
+}
+
+// The WAV reader accepts 16 kHz. Limit the model context to one minute.
+internal const val packageWindowLimit = 60 * 16_000
+
+internal suspend fun Context.transcribePackage(
+    file: File, uri: Uri?, host: ai.nxrt.ConcurrencyLimiter, limit: Long
+): String = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
+    withContext(worker) {
+        val samples = waveform(uri).toFloatArray()
+        ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
+            val speech = model.prepareSpeech()
+            val lines = mutableListOf<String>()
+            val options = ai.nxrt.SpeechOptions(16000, packageWindowLimit)
+            speech.captions(kotlinx.coroutines.flow.flowOf(samples), options).collect { window ->
+                val suffix = if (window.stop == ai.nxrt.CaptionWindow.Stop.LENGTH) " [length limit]" else ""
+                lines.add(window.transcript + suffix)
+            }
+            lines.filter { it.isNotEmpty() }.joinToString("\n").ifEmpty { "No speech detected" }
+        }
+    }
+}
+
+@Composable
+internal fun PackageSpeech(open: () -> File, limit: Long, idle: Boolean, start: (suspend () -> Unit) -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val host = LocalAdmission.current
+    var captions by remember { mutableStateOf<String?>(null) }
+    fun run(uri: Uri?) = start {
+        captions = null
+        val file = withContext(Dispatchers.IO) { open() }
+        captions = context.transcribePackage(file, uri, host, limit)
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) run(uri)
+    }
+    Text("Package transcription", style = MaterialTheme.typography.titleMedium)
+    Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.")
+    Button({ run(null) }, enabled = idle) { Text("Transcribe bundled WAV") }
+    OutlinedButton({ picker.launch(arrayOf("audio/wav", "audio/x-wav")) }, enabled = idle) { Text("Choose WAV") }
+    captions?.let { Text(it) }
 }

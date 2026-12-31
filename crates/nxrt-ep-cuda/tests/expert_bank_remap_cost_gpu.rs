@@ -75,7 +75,7 @@ use cudarc::driver::sys as cu;
 use nxrt_cuda_memory::capability::{CapabilityGateFailure, host_numa_capability};
 use nxrt_cuda_memory::virtual_memory::{CudaVirtualBacking, PhysicalHandlePool, PhysicalLocation};
 use nxrt_memory_api::{DeviceKey, MemoryRole};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 use nxrt_virtual_memory::ReservationBacking;
 
 // ---------------------------------------------------------------------------
@@ -140,14 +140,14 @@ fn print_platform() {
 // Governor helper
 // ---------------------------------------------------------------------------
 
-fn make_governor(device: i32, device_bytes: u64, host_bytes: u64) -> &'static LedgerGovernor {
+fn make_governor(device: i32, device_bytes: u64, host_bytes: u64) -> &'static MemoryLedger {
     let ledger = LeaseLedger::new_for_device(
         DeviceKey::device(device as u32),
         device_bytes,
         host_bytes,
         0,
     );
-    Box::leak(Box::new(LedgerGovernor::new(ledger)))
+    Box::leak(Box::new(MemoryLedger::new(ledger)))
 }
 
 // ---------------------------------------------------------------------------
@@ -412,7 +412,7 @@ fn run_remap_benchmark(
     n_steps: usize,
     granularity: usize,
     host_numa_id: i32,
-    governor: &'static LedgerGovernor,
+    governor: &'static MemoryLedger,
     holder_base: u32,
 ) -> (RemapComponentTimes, Vec<f64>, Vec<f64>, BenchAccounting) {
     assert!(n_steps <= trace.len(), "trace shorter than n_steps");
@@ -637,7 +637,7 @@ fn run_correctness_cycles(
     context: &Arc<CudaContext>,
     granularity: usize,
     host_numa_id: i32,
-    governor: &'static LedgerGovernor,
+    governor: &'static MemoryLedger,
     n_experts: usize,
     granules_per_expert: usize,
     n_cycles: usize,
@@ -842,7 +842,7 @@ fn run_accounting_oscillation(
     context: &Arc<CudaContext>,
     granularity: usize,
     host_numa_id: i32,
-    governor: &'static LedgerGovernor,
+    governor: &'static MemoryLedger,
     n_steps: usize,
     holder_base: u32,
 ) {
@@ -1010,7 +1010,7 @@ fn run_capture_gate_check(
     context: &Arc<CudaContext>,
     granularity: usize,
     host_numa_id: i32,
-    governor: &'static LedgerGovernor,
+    governor: &'static MemoryLedger,
     holder_base: u32,
 ) {
     use nxrt_cuda_memory::capture_gate::CaptureExclusion;

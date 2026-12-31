@@ -1,4 +1,5 @@
 import CryptoKit
+import NXRTWorkflow
 import NXRTGenAI
 import Foundation
 import NXRT
@@ -392,7 +393,7 @@ private enum DeviceChoice: String, CaseIterable {
 }
 
 struct Models: View {
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   @State private var choice = DeviceChoice.automatic
   @State private var modelLimit = Downloads.limit
   private var graphLimit: Int { Int(min(modelLimit, Downloads.graphCeiling)) }
@@ -426,7 +427,7 @@ struct Models: View {
   @State private var message: String?
   @State private var weights: HubGroup?
   @State private var dimensions: [Int64: String] = [:]
-  @State private var packageCheck: (canGenerate: Bool, details: String)?
+  @State private var packageCheck: (canGenerate: Bool, speech: SpeechCapability?, details: String)?
   @State private var declaration: ModelDeclaration?
   @State private var media: MediaFeed?
   @State private var edits: [String: String] = [:]
@@ -804,8 +805,20 @@ struct Models: View {
         }
       }
     }
-    if let starling = StarlingLab.pins {
+    if let nano = CaptionLab.nano {
       Section("Continuous multilingual captions") {
+        Text("Cohere Transcribe 2 Nano · Q4 · 548 MB · 14 languages · Apache 2.0")
+        Link("Review Nano model", destination: URL(string: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX")!)
+        if modelLimit < nano.bytes {
+          Text("Choose 1024 MiB or higher under Model limit.").font(.footnote)
+        }
+        Button("Download Nano") {
+          start { try await download(nano.files[0], companions: Array(nano.files.dropFirst())) }
+        }.disabled(modelLimit < nano.bytes)
+      }
+    }
+    if let starling = CaptionLab.pins {
+      Section("Streaming with encoder cache") {
         Text("PengChengStarling · 340 MB · 8 languages · License unspecified")
         Link("Review Starling model and samples", destination: URL(string: "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10")!)
         if modelLimit < starling.bytes {
@@ -980,11 +993,11 @@ struct Models: View {
   }
 
   @ViewBuilder private func library(_ entry: Entry) -> some View {
-    if let starling = StarlingLab.pins, entry.source == starling.files[0].url {
-      if modelLimit < starling.bytes {
-        Text("Choose 1024 MiB or higher to run Starling.")
+    if let captions = [CaptionLab.nano, CaptionLab.pins].compactMap({ $0 }).first(where: { entry.source == $0.files[0].url }) {
+      if modelLimit < captions.bytes {
+        Text("Choose 1024 MiB or higher to run captions.")
       } else {
-        StarlingLab(selection: starling, root: entry.id, admission: admission,
+        CaptionLab(selection: captions, root: entry.id, admission: admission,
                     start: { useModel(entry, $0) }, control: $speechControl).id(entry.id)
       }
     }
@@ -1001,10 +1014,8 @@ struct Models: View {
         .id(entry.id)
     }
     if let stories = Stories.pins, entry.source == stories.model.url {
-      if let declaration {
-        Text(Stories.cacheEstimate(declaration.signature, from: 0, to: Stories.maxRows))
-          .font(.footnote).accessibilityIdentifier("storyCapacity")
-      }
+      Text("Story limit · \(Stories.maxRows) rows")
+        .font(.footnote).accessibilityIdentifier("storyCapacity")
       StoryLab(stories: stories, root: entry.id, admission: admission, start: { useModel(entry, $0) }, prompt: $storyPrompt)
     }
     Section("On this device") {
@@ -1022,6 +1033,14 @@ struct Models: View {
     if entry.packaged, let check = packageCheck {
       DisclosureGroup(check.canGenerate ? "Text workflow declared · execution untested" : "Text workflow unavailable") {
         Text(check.details).font(.caption).textSelection(.enabled)
+      }
+      if let speech = check.speech {
+        if speech.sampleRate == 16000 && speech.windowSamples <= PackageSpeech.windowLimit {
+          PackageSpeech(open: entry.open, admission: admission, limit: Int(modelLimit),
+                        start: { useModel(entry, $0) }).id(entry.id)
+        } else {
+          Text("Package needs \(speech.sampleRate) Hz and \(speech.windowSamples) samples per window. The WAV reader supports 16 kHz and up to one minute per model window.")
+        }
       }
       if check.canGenerate {
         PackageGeneration(entry: entry, admission: admission, start: { useModel(entry, $0) })
@@ -1158,7 +1177,20 @@ struct Models: View {
           details.append(error.localizedDescription)
         }
         try Task.checkCancellation()
-        packageCheck = (available, details.joined(separator: "\n"))
+        var speech: SpeechCapability?
+        do {
+          let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
+          speech = inspected.speech
+          for item in inspected.descriptors {
+            let status = item.availability.reason ?? "Ready to prepare"
+            details.append("\(item.entry ?? "Default") · \(item.contract) v\(item.version) · \(status)")
+          }
+          await inspected.close()
+        } catch {
+          details.append("Workflow inspection failed. " + error.localizedDescription)
+        }
+        try Task.checkCancellation()
+        packageCheck = (available, speech, details.joined(separator: "\n"))
       }
       media = nil
       declaration = graph
@@ -1279,7 +1311,7 @@ struct Models: View {
 
 private struct MediaPicker: View {
   let format: MediaFormat
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   let attach: (Tensor) throws -> Void
   @State private var item: PhotosPickerItem?
@@ -1324,7 +1356,7 @@ private struct MediaPicker: View {
 
 private struct PackageGeneration: View {
   let entry: Entry
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var expanded = false
   @State private var chat = false

@@ -7,10 +7,30 @@ pub(super) fn aligned([_, _, _, width]: [i32; 4], [_, _, _, size]: [i32; 4]) -> 
     width % 4 == 0 && size >= 1024
 }
 
+// A single reduction group otherwise walks the entire long row serially
+// per lane. Equal tiles let the second mean weight every element equally.
+fn reduction_tile([_, _, groups, size]: [i32; 4]) -> Option<[i32; 4]> {
+    const WIDTH: i32 = 4096;
+    (groups == 1 && size >= 16 * WIDTH && size % WIDTH == 0).then_some([1, 1, size / WIDTH, WIDTH])
+}
+
+fn tiled_statistics(builder: &mut Builder, rows: &Value, tile: [i32; 4]) -> Result<(Value, Value)> {
+    use crate::drift::builder::Reduction;
+    let mean = |builder: &mut Builder, input: &Value| {
+        let blocks = builder.reshape(input, tile)?;
+        let partial = builder.reduce(Reduction::Mean, &blocks, 0b1000)?;
+        builder.reduce(Reduction::Mean, &partial, 0b0100)
+    };
+    let avg = mean(builder, rows)?;
+    let centered = builder.binary(Binary::Sub, rows, &avg)?;
+    let squares = builder.unary(Unary::Square, &centered)?;
+    Ok((avg, mean(builder, &squares)?))
+}
+
 pub(super) struct Activation {
     pub(super) id: NodeId,
     pub(super) output: ValueId,
-    alpha: f32,
+    pub(super) alpha: f32,
 }
 
 fn swish(graph: &Graph, mid: ValueId) -> Option<Activation> {
@@ -33,13 +53,55 @@ fn swish(graph: &Graph, mid: ValueId) -> Option<Activation> {
     .then_some(Activation { id, output, alpha })
 }
 
+// Only a private, aligned spatial affine epilogue warrants starting a
+// whole partition for a normalization without another compute anchor.
+pub(super) fn spatial_candidate(graph: &Graph, node: &Node) -> Option<Activation> {
+    if node.op_type != "GroupNormalization"
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+    {
+        return None;
+    }
+    let version = graph.effective_opset(node)?;
+    graph_channel_norm(graph, node, version)?;
+    let ([Some(input), Some(gain), Some(bias)], [Some(output)]) = (node.inputs(), node.outputs())
+    else {
+        return None;
+    };
+    let activation = swish(graph, *output)?;
+    let shape = logical_shape(graph, *input).ok()?;
+    if shape.len() != 4 || shape != logical_shape(graph, *output).ok()? {
+        return None;
+    }
+    let shapes = [
+        shape,
+        logical_shape(graph, *gain).ok()?,
+        logical_shape(graph, *bias).ok()?,
+    ];
+    let matrix = crate::region::Normalization::new(node, version, &shapes)?.group_matrix()?;
+    aligned(tensor(graph, *input).ok()?.shape(), matrix).then_some(activation)
+}
+
+// Only spatial dimensions participate in this fold. Keep the final
+// width so an aligned row can still use the spatial statistics shader.
+pub(super) fn spatial_shape(shape: &[usize]) -> Option<Vec<usize>> {
+    let result = match shape {
+        &[n, c, t, h, w] => vec![n, c, t.checked_mul(h)?, w],
+        [_, _, _] | [_, _, _, _] => shape.to_vec(),
+        _ => return None,
+    };
+    crate::bhwc(&result)?;
+    Some(result)
+}
+
 pub(super) fn lower(
     graph: &Graph,
     node: &Node,
     builder: &mut Builder,
     [x, scale, bias]: [&Value; 3],
-    eps: f32,
+    (eps, replay): (f32, Option<f32>),
     subgroup: bool,
+    admit: impl FnMut(&Activation) -> bool,
 ) -> Result<(Value, Option<Activation>)> {
     let ([Some(input), Some(gain), Some(offset)], [Some(output)]) = (node.inputs(), node.outputs())
     else {
@@ -50,7 +112,7 @@ pub(super) fn lower(
     };
     let version = graph.effective_opset(node).unwrap_or(0);
     let first = logical_shape(graph, *input)?;
-    let rank = first.len();
+
     let channels = first[1];
     if logical_shape(graph, *output)? != first
         || logical_shape(graph, *gain)? != [channels]
@@ -61,6 +123,15 @@ pub(super) fn lower(
             "channel normalization requires matching output and per-channel scale and bias",
         ));
     }
+    let first = spatial_shape(&first)
+        .ok_or_else(|| unsupported(node, "spatial normalization extent exceeds GPU limits"))?;
+    let original = x.shape();
+    let view = builder.reshape(
+        x,
+        crate::bhwc(&first).ok_or_else(|| unsupported(node, "invalid normalization layout"))?,
+    )?;
+    let x = &view;
+    let rank = first.len();
     // The wire format right-aligns logical axes. Keep N and C,
     // reducing every axis after C (including the last lane).
     let channel_axis = 4 - rank + 1;
@@ -75,28 +146,43 @@ pub(super) fn lower(
             .and_then(|spec| spec.group_matrix())
             .ok_or_else(|| unsupported(node, "invalid grouped normalization geometry"))?;
         let rows = builder.reshape(x, matrix)?;
-        if subgroup && rank == 4 && aligned(x.shape(), matrix) {
-            let (std, mean) =
-                if builder.supports_x_workgroup(256)? && builder.max_workgroup_bytes()? >= 4096 {
-                    let (mean, var) = spatial_statistics(builder, &rows)?;
-                    (standard_deviation(builder, &var, eps)?, mean)
-                } else {
-                    let (_, std, mean) =
-                        centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
-                    (std, mean)
-                };
+        if subgroup && aligned(x.shape(), matrix) {
+            let shape = if rank == 3 {
+                let [_, n, c, w] = x.shape();
+                [n, c, 1, w]
+            } else {
+                x.shape()
+            };
+            let (std, mean) = if let Some(tile) = reduction_tile(matrix) {
+                let (mean, var) = tiled_statistics(builder, &rows, tile)?;
+                (standard_deviation(builder, &var, eps)?, mean)
+            } else if rank == 4
+                && builder.supports_x_workgroup(256)?
+                && builder.max_workgroup_bytes()? >= 4096
+            {
+                let (mean, var) = spatial_statistics(builder, &rows)?;
+                (standard_deviation(builder, &var, eps)?, mean)
+            } else {
+                let (_, std, mean) =
+                    centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
+                (std, mean)
+            };
             let inverse = reciprocal(builder, &std)?;
-            let fused = swish(graph, *output);
+            let fused = replay
+                .is_none()
+                .then(|| swish(graph, *output))
+                .flatten()
+                .filter(admit);
             let value = emit(
                 builder,
-                x.shape(),
+                shape,
                 [&rows, &mean],
                 &inverse,
                 scale,
                 bias,
-                fused.as_ref().map(|a| a.alpha),
+                replay.or_else(|| fused.as_ref().map(|a| a.alpha)),
             )?;
-            return Ok((value, fused));
+            return Ok((builder.reshape(&value, original)?, fused));
         }
         let (centered, std, _) =
             centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
@@ -106,10 +192,17 @@ pub(super) fn lower(
     } else {
         normalize_centered(builder, x, mask, eps, CenteredNorm::Instance)?
     };
+    if replay.is_some() {
+        return Err(unsupported(
+            node,
+            "GroupSwish needs aligned subgroup normalization",
+        ));
+    }
     let scale = builder.reshape(scale, affine)?;
     let bias = builder.reshape(bias, affine)?;
     let scaled = builder.binary(Binary::Mul, &normed, &scale)?;
-    Ok((builder.binary(Binary::Add, &scaled, &bias)?, None))
+    let affine = builder.binary(Binary::Add, &scaled, &bias)?;
+    Ok((builder.reshape(&affine, original)?, None))
 }
 
 // Match RegionProgram::normalize_rows, including rounding the inverse
@@ -251,7 +344,7 @@ MAIN_FUNCTION($0) {{
 }
 
 #[cfg(test)]
-fn activated(shape: &[usize], alpha: f32) -> (Graph, ValueId) {
+pub(super) fn activated(shape: &[usize], alpha: f32) -> (Graph, ValueId) {
     let mut graph = group_graph(DataType::Float32, shape, 1e-5);
     let mid = graph.outputs()[0];
     let out = graph.create_value(
@@ -269,15 +362,54 @@ fn activated(shape: &[usize], alpha: f32) -> (Graph, ValueId) {
 #[test]
 fn spatial_swish_requires_a_private_single_consumer() {
     let (mut graph, mid) = activated(&[2, 4, 16, 32], 0.75);
+    assert!(admits_default_whole_partition(&graph, true));
+    assert!(!admits_default_whole_partition(&graph, false));
+    for shape in [[2, 4, 8, 8], [2, 4, 128, 9]] {
+        assert!(!admits_default_whole_partition(
+            &activated(&shape, 1.).0,
+            true
+        ));
+    }
     let matched = swish(&graph, mid).unwrap();
     assert_eq!(matched.alpha, 0.75);
     assert_eq!(matched.output, graph.outputs()[0]);
     graph.add_output(mid);
+    assert!(!admits_default_whole_partition(&graph, true));
     assert!(swish(&graph, mid).is_none());
     graph.set_outputs(vec![matched.output]);
     let other = graph.create_value(DataType::Float32, nxrt_ir::static_shape([2, 4, 16, 32]));
     graph.insert_node(Node::new(NodeId(2), "Relu", vec![Some(mid)], vec![other]));
     assert!(swish(&graph, mid).is_none());
+}
+
+#[test]
+fn long_group_reduction_uses_only_equal_weight_tiles() {
+    for size in [65_536, 128 * 65_536, 17 * 4096] {
+        let [_, _, tiles, width] = reduction_tile([1, 1, 1, size]).unwrap();
+        assert!(tiles >= 16);
+        assert_eq!(tiles * width, size);
+    }
+    for matrix in [[1, 1, 2, 65536], [1, 1, 1, 65540], [1, 1, 1, 32768]] {
+        assert_eq!(reduction_tile(matrix), None);
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_long_group_uses_global_center_across_tiles() -> anyhow::Result<()> {
+    let mut g = group_graph(DataType::Float32, &[1, 4, 16384], 1e-5);
+    g.node_mut(NodeId(0))
+        .attributes_mut()
+        .insert("num_groups".into(), nxrt_ir::Attribute::Int(1));
+    let data = (0..65536)
+        .map(|i| if i < 32768 { 8191.0 } else { 8193.0 })
+        .collect::<Vec<f32>>();
+    let out = run_static_metal(&g, &[&data, &[1., 2., 3., 4.], &[1.; 4]])?;
+    for (i, v) in out.iter().enumerate() {
+        let expected = 1. + (data[i] - 8192.) * ((i / 16384 + 1) as f32) / 1.00001_f32.sqrt();
+        assert!((v - expected).abs() < 2e-6, "{i}: {v} vs {expected}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -290,7 +422,7 @@ fn spatial_affine_requires_complete_channel_vectors() {
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_spatial_group_matches_unfused_rounding() -> anyhow::Result<()> {
-    // The same logical rows in rank three take the unfused path.
+    // Equivalent NCW and NCHW layouts must agree on reduction order.
     let gain = [1.3003, -0.701, 2.5011, 0.103];
     let bias = [-0.20013, 0.5007, 1.5001, 0.803];
     for (batch, h, w, groups) in [
@@ -319,10 +451,20 @@ fn metal_spatial_group_matches_unfused_rounding() -> anyhow::Result<()> {
                 g.node_mut(NodeId(0))
                     .attributes_mut()
                     .insert("num_groups".into(), nxrt_ir::Attribute::Int(groups));
+                #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+                let g = if alpha == Some(1.) && shape.len() == 4 {
+                    crate::drift::graph::replay::bound(g, "GroupSwish")?
+                } else {
+                    g
+                };
                 run_static_metal(&g, &[&data, &gain, &bias])
             };
             let reference = run(&[batch, 4, h * w])?;
             let y = run(&[batch, 4, h, w])?;
+            if h % 2 == 0 {
+                assert_eq!(run(&[batch, 4, 2, h / 2, w])?, y);
+            }
+            assert_eq!(run(&[batch, 4, 1, h, w])?, y);
             for (i, (actual, expected)) in y.iter().zip(reference).enumerate() {
                 assert!(actual.is_finite());
                 assert_eq!(

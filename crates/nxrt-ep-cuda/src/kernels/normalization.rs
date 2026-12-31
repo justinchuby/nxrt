@@ -1583,13 +1583,26 @@ fn select_skip_rmsnorm_variant(
     // gamma is only a final multiplicand (never part of the fp32 variance
     // accumulation), so the vectorized warp path serves an fp32 gamma at full
     // precision too.
-    if is_half
-        && dense_skip
-        && norm_size.is_multiple_of(SKIP_RMSNORM_WARP_HALF4_MULTIPLE)
-        && !has_bias
-    {
-        SkipRmsnormSelection {
-            variant: SkipRmsnormVariant::F16WarpHalf4,
+    use SkipRmsnormVariant::*;
+    let variant =
+        *nxrt_ep_api::registry::select_kernel(&[F16WarpHalf4, F16Generic, F32Dense, F32], |v| {
+            match v {
+                F16WarpHalf4 => {
+                    is_half
+                        && dense_skip
+                        && norm_size.is_multiple_of(SKIP_RMSNORM_WARP_HALF4_MULTIPLE)
+                        && !has_bias
+                }
+                F16Generic => is_half,
+                F32Dense => dense_skip,
+                F32 => true,
+            }
+        })
+        .expect("register a generic skip RMSNorm implementation")
+        .implementation;
+    match variant {
+        F16WarpHalf4 => SkipRmsnormSelection {
+            variant,
             entry: "skip_rmsnorm_f16_warp_half4",
             reason: if gamma_is_half {
                 "variant=warp_half4;dtype=fp16;dense_skip;bias=none;gamma=fp16;\
@@ -1598,26 +1611,23 @@ fn select_skip_rmsnorm_variant(
                 "variant=warp_half4;dtype=fp16;dense_skip;bias=none;gamma=fp32;\
                  hidden%128==0;one_warp"
             },
-        }
-    } else if is_half {
-        SkipRmsnormSelection {
-            variant: SkipRmsnormVariant::F16Generic,
+        },
+        F16Generic => SkipRmsnormSelection {
+            variant,
             entry: "skip_rmsnorm_f16",
             reason: "variant=generic;dtype=fp16;not(dense_skip & bias=none & \
                      hidden%128==0)",
-        }
-    } else if dense_skip {
-        SkipRmsnormSelection {
-            variant: SkipRmsnormVariant::F32Dense,
+        },
+        F32Dense => SkipRmsnormSelection {
+            variant,
             entry: "skip_rmsnorm_f32_dense",
             reason: "variant=parallel_block_tree;dtype=fp32;dense_skip;fixed_reduction_order",
-        }
-    } else {
-        SkipRmsnormSelection {
-            variant: SkipRmsnormVariant::F32,
+        },
+        F32 => SkipRmsnormSelection {
+            variant,
             entry: "skip_rmsnorm_f32",
             reason: "variant=generic;dtype=fp32",
-        }
+        },
     }
 }
 

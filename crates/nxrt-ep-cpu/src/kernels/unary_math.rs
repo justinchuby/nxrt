@@ -686,7 +686,8 @@ mod tests {
             ("Sinh", 100.0, f64::sinh),
             ("Tan", 1e-100, f64::tan),
         ];
-        for opset in [21, 29] {
+        {
+            let opset = 29;
             for (op, value, reference) in cases {
                 let node = Node::new(nxrt_ir::NodeId(0), op, vec![], vec![]);
                 let claim = ep.supports_op(

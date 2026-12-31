@@ -1,7 +1,7 @@
 use super::*;
 use nxrt_ep_api::resources::ResourceDomain;
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
 // Logical bytes at completed Host copies, independent of the session plan.
 // The fixed EP copies on the caller thread, including async submit and finish.
@@ -35,21 +35,21 @@ pub(crate) fn take_traffic() -> Traffic {
 }
 
 pub(crate) struct Books {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     ledger: Arc<LeaseLedger>,
     pub funding: ResourceFunding,
 }
 
 impl Books {
     pub fn new(device: DeviceKey) -> Self {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let ledger = LeaseLedger::new_for_device(device, 1 << 20, 1 << 20, 0);
         let authority = manager
             .register_authority(
                 device,
                 "feedback test",
                 Arc::new(()),
-                Arc::new(LedgerGovernor::new(ledger.clone())),
+                Arc::new(MemoryLedger::new(ledger.clone())),
             )
             .unwrap();
         let funding = ResourceDomain::new(&manager)
@@ -65,7 +65,7 @@ impl Books {
     pub fn checkpoint_memory(&self) -> Result<nxrt_ep_cpu::CpuBufferMemory> {
         nxrt_ep_cpu::CpuBufferMemory::governed(
             &self.manager,
-            Arc::new(LedgerGovernor::new(self.ledger.clone())),
+            Arc::new(MemoryLedger::new(self.ledger.clone())),
         )
     }
 

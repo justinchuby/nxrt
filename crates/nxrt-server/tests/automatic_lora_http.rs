@@ -1706,10 +1706,16 @@ async fn native_automatic_lora_contextual_regex_json_masks_and_restores_same_own
         {"type":"Replace","pattern":{"Regex":"^@negative@$"},"content":"8"}
     ]});
     std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-    let oracle = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
-    let seven = oracle.decode(&[tokens.positive], true).unwrap();
-    let eight = oracle.decode(&[tokens.negative], true).unwrap();
-    let wrong = oracle.decode(&[invalid], true).unwrap();
+    let oracle = tokenizers::from_file(&path).unwrap();
+    let seven = oracle
+        .decode(&[tokens.positive], &tokenizers::DecodeOptions::default())
+        .unwrap();
+    let eight = oracle
+        .decode(&[tokens.negative], &tokenizers::DecodeOptions::default())
+        .unwrap();
+    let wrong = oracle
+        .decode(&[invalid], &tokenizers::DecodeOptions::default())
+        .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&seven).unwrap(), json!(7));
     assert_eq!(serde_json::from_str::<Value>(&eight).unwrap(), json!(8));
     assert_ne!(seven, eight);

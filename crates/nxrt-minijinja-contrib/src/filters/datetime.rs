@@ -3,14 +3,14 @@ use std::convert::TryFrom;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::fmt::{strtime, temporal::Pieces};
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use minijinja::value::{Kwargs, Value};
 use minijinja::{Error, ErrorKind, State};
 
 enum ParsedDateTime {
     Date(Date),
     Civil(DateTime),
-    Zoned(Zoned),
+    Zoned(ZonedDateTime),
 }
 
 fn invalid_datetime(err: jiff::Error) -> Error {
@@ -39,10 +39,12 @@ fn parse_string(value: &str) -> Result<ParsedDateTime, Error> {
     if let Some(offset) = pieces.to_numeric_offset() {
         let timestamp = offset.to_timestamp(datetime).map_err(date_out_of_range)?;
         let timezone = annotated_timezone.unwrap_or_else(|| TimeZone::fixed(offset));
-        Ok(ParsedDateTime::Zoned(timestamp.to_zoned(timezone)))
+        Ok(ParsedDateTime::Zoned(timestamp.to_zoned_datetime(timezone)))
     } else if let Some(timezone) = annotated_timezone {
         Ok(ParsedDateTime::Zoned(
-            datetime.to_zoned(timezone).map_err(date_out_of_range)?,
+            datetime
+                .to_zoned_datetime(timezone)
+                .map_err(date_out_of_range)?,
         ))
     } else {
         Ok(ParsedDateTime::Civil(datetime))
@@ -54,13 +56,13 @@ fn value_to_datetime(
     state: &State,
     kwargs: &Kwargs,
     allow_date: bool,
-) -> Result<Zoned, Error> {
+) -> Result<ZonedDateTime, Error> {
     let parsed = if let Some(value) = value.as_str() {
         parse_string(value)?
     } else if let Ok(value) = f64::try_from(value.clone()) {
         let timestamp =
             Timestamp::from_nanosecond((value * 1e9) as i128).map_err(date_out_of_range)?;
-        ParsedDateTime::Zoned(timestamp.to_zoned(TimeZone::UTC))
+        ParsedDateTime::Zoned(timestamp.to_zoned_datetime(TimeZone::UTC))
     } else {
         return Err(Error::new(
             ErrorKind::InvalidOperation,
@@ -77,7 +79,7 @@ fn value_to_datetime(
                 ));
             }
             date.to_datetime(Time::midnight())
-                .to_zoned(TimeZone::UTC)
+                .to_zoned_datetime(TimeZone::UTC)
                 .map_err(date_out_of_range)?
         }
         ParsedDateTime::Civil(datetime) => {
@@ -88,7 +90,9 @@ fn value_to_datetime(
                 let _ = (state, kwargs);
                 TimeZone::UTC
             };
-            datetime.to_zoned(timezone).map_err(date_out_of_range)?
+            datetime
+                .to_zoned_datetime(timezone)
+                .map_err(date_out_of_range)?
         }
         ParsedDateTime::Zoned(datetime) => {
             #[cfg(feature = "timezone")]
@@ -165,7 +169,7 @@ mod tests {
     }
 }
 
-fn format_datetime(datetime: &Zoned, format: &str) -> Result<String, Error> {
+fn format_datetime(datetime: &ZonedDateTime, format: &str) -> Result<String, Error> {
     strtime::format(format, datetime).map_err(|err| {
         Error::new(ErrorKind::InvalidOperation, "invalid format string").with_source(err)
     })

@@ -6,7 +6,9 @@ use anyhow::Context as _;
 use nxrt_engine::Engine;
 use nxrt_engine::PipelineGenerateRequest;
 use nxrt_engine::multimodal;
+use nxrt_engine::transcription::paired::{SpeechModel, TimedUnit};
 use nxrt_engine::{GenerateOptions, GeneratePrompt, GenerateRequest, GenerateToken};
+use nxrt_metadata::transcription::paired;
 use nxrt_model_io::Tokenizer;
 use nxrt_preprocess::audio::{AudioSegment, SegmentConfig, StreamSegmenter, decode_audio};
 
@@ -28,6 +30,7 @@ struct Transcript {
 /// Emitting per segment rather than at the end is what makes a live stream
 /// usable: output appears while the speaker is still talking.
 struct TranscriptWriter {
+    timing: bool,
     format: TranscriptFormat,
 }
 
@@ -40,6 +43,7 @@ impl TranscriptWriter {
             text,
         } = transcript;
         match self.format {
+            TranscriptFormat::Text if self.timing => println!("[{start:.3}–{end:.3}] {text}"),
             TranscriptFormat::Text => println!("{text}"),
             TranscriptFormat::Json => println!(
                 "{{\"index\":{index},\"start\":{start:.3},\"end\":{end:.3},\"text\":{}}}",
@@ -93,17 +97,25 @@ fn srt_timestamp(seconds: f32) -> String {
 
 /// A loaded speech package plus everything needed to transcribe segments.
 enum SpeechExecution {
+    Paired {
+        model: Box<SpeechModel>,
+        governor: Box<nxrt_engine::EngineResources>,
+        mode: Option<String>,
+        timing: bool,
+    },
     Frames {
+        engine: Box<Engine>,
         contract: std::sync::Arc<nxrt_metadata::transcription::TranscriptionContract>,
         program: Option<nxrt_preprocess::audio::AudioProgram>,
     },
     Generative {
+        engine: Box<Engine>,
         tokenizer: Box<Tokenizer>,
         spec: multimodal::AudioInputSpec,
     },
 }
 struct Transcriber {
-    engine: Engine,
+    times: Vec<TimedUnit>,
     audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits,
     execution: SpeechExecution,
     language: Option<String>,
@@ -121,48 +133,106 @@ impl Transcriber {
         };
         let audio_decode_limits = config.audio_decode_limits;
         let onnx_load_limits = config.onnx_load_limits;
-        let engine = Engine::from_dir(model_dir, config)?;
-        let execution = if let Some(contract) =
-            nxrt_metadata::transcription::transcription_contract(engine.metadata())
-                .map_err(anyhow::Error::msg)?
-        {
+        let speech = if nxrt_model_io::PipelineAssets::is_archive_path(model_dir) {
+            nxrt_engine::managed::PreparedWorkflowPackage::discover(model_dir, None, &config)?
+                .and_then(|p| {
+                    p.assets()
+                        .directory
+                        .metadata
+                        .as_ref()?
+                        .extensions
+                        .get(paired::ID)
+                        .cloned()
+                })
+        } else {
+            nxrt_metadata::parser::load_metadata_from_dir(model_dir)?
+                .and_then(|mut m| m.extensions.remove(paired::ID))
+        };
+        let execution = if let Some(ext) = speech {
             anyhow::ensure!(
-                args.language.as_ref().is_none_or(|value| value.is_empty())
-                    && args.prompt.as_ref().is_none_or(|value| value.is_empty()),
-                "--language/--prompt conditioning is not declared by this frame-transcription profile; omit it or select a conditioned speech package"
+                ext.version == paired::VERSION,
+                "unsupported speech contract version"
             );
-            let program = engine
-                .metadata()
-                .preprocessing
-                .as_ref()
-                .and_then(|p| p.audio.as_ref())
-                .map(nxrt_preprocess::audio::AudioProgram::from_program)
-                .transpose()?;
-            SpeechExecution::Frames {
-                contract: std::sync::Arc::new(contract),
-                program,
+            anyhow::ensure!(
+                args.prompt.is_none(),
+                "paired speech does not accept a free-form --prompt"
+            );
+            let p: paired::Profile = serde_json::from_value(serde_json::to_value(ext.config)?)?;
+            anyhow::ensure!(
+                p.prompt_prefix.len() + 2 <= args.max_input_tokens.get(),
+                "speech prompt exceeds --max-input-tokens"
+            );
+            anyhow::ensure!(
+                args.language
+                    .as_ref()
+                    .is_none_or(|l| p.languages.contains_key(l))
+                    && args
+                        .transcript_mode
+                        .as_ref()
+                        .is_none_or(|m| p.modes.contains_key(m)),
+                "unknown --language or --transcript-mode for this speech package"
+            );
+            let (options, governor) = nxrt_engine::managed::ManagedLoadOptions::for_host(
+                &config,
+                p.required_capacity().try_into()?,
+            )?;
+            let model = SpeechModel::open(model_dir, options)?;
+            SpeechExecution::Paired {
+                model: Box::new(model),
+                governor: Box::new(governor),
+                mode: args.transcript_mode.clone(),
+                timing: args.word_timestamps,
             }
         } else {
-            let setup=multimodal::load(model_dir, &onnx_load_limits)?.with_context(||format!("{} declares no composed speech workflow; select a frame-transcription profile or a generative package with an explicit audio input",model_dir.display()))?;
-            let spec=setup.multimodal.audio.with_context(||format!("{} declares neither a frame-transcription profile nor an admitted audio workflow input; select a speech-to-text package",model_dir.display()))?;
             anyhow::ensure!(
-                spec.transcription().is_some(),
-                "{} has no transcription_config.json; declare its decoder prompt and response boundaries",
-                model_dir.display()
+                args.transcript_mode.is_none() && !args.word_timestamps,
+                "--transcript-mode and --word-timestamps require paired speech metadata"
             );
-            let tokenizer = setup.tokenizer_asset.load().with_context(|| {
-                format!(
-                    "load speech tokenizer {}; verify the package's tokenizer artifact",
-                    setup.tokenizer_asset.path.display()
-                )
-            })?;
-            SpeechExecution::Generative {
-                tokenizer: Box::new(tokenizer),
-                spec,
+            let engine = Engine::from_dir(model_dir, config)?;
+            if let Some(contract) =
+                nxrt_metadata::transcription::transcription_contract(engine.metadata())
+                    .map_err(anyhow::Error::msg)?
+            {
+                anyhow::ensure!(
+                    args.language.as_ref().is_none_or(|value| value.is_empty())
+                        && args.prompt.as_ref().is_none_or(|value| value.is_empty()),
+                    "--language/--prompt conditioning is not declared by this frame-transcription profile; omit it or select a conditioned speech package"
+                );
+                let program = engine
+                    .metadata()
+                    .preprocessing
+                    .as_ref()
+                    .and_then(|p| p.audio.as_ref())
+                    .map(nxrt_preprocess::audio::AudioProgram::from_program)
+                    .transpose()?;
+                SpeechExecution::Frames {
+                    engine: Box::new(engine),
+                    contract: std::sync::Arc::new(contract),
+                    program,
+                }
+            } else {
+                let setup=multimodal::load(model_dir, &onnx_load_limits)?.with_context(||format!("{} declares no composed speech workflow; select a frame-transcription profile or a generative package with an explicit audio input",model_dir.display()))?;
+                let spec=setup.multimodal.audio.with_context(||format!("{} declares neither a frame-transcription profile nor an admitted audio workflow input; select a speech-to-text package",model_dir.display()))?;
+                anyhow::ensure!(
+                    spec.transcription().is_some(),
+                    "{} has no transcription_config.json; declare its decoder prompt and response boundaries",
+                    model_dir.display()
+                );
+                let tokenizer = setup.tokenizer_asset.load().with_context(|| {
+                    format!(
+                        "load speech tokenizer {}; verify the package's tokenizer artifact",
+                        setup.tokenizer_asset.path.display()
+                    )
+                })?;
+                SpeechExecution::Generative {
+                    engine: Box::new(engine),
+                    tokenizer: Box::new(tokenizer),
+                    spec,
+                }
             }
         };
         Ok(Self {
-            engine,
+            times: vec![],
             audio_decode_limits,
             execution,
             language: args.language.clone(),
@@ -178,11 +248,28 @@ impl Transcriber {
             max_new_tokens,
         })
     }
+    fn headroom(&self) -> u64 {
+        match &self.execution {
+            SpeechExecution::Paired { governor, .. } => governor.snapshot().host_ram.headroom,
+            SpeechExecution::Frames { engine, .. } | SpeechExecution::Generative { engine, .. } => {
+                engine.resource_snapshot().host_ram.headroom
+            }
+        }
+    }
     fn maximum_input_samples(
         &self,
         source_rate: u32,
     ) -> anyhow::Result<Option<std::num::NonZeroUsize>> {
         match &self.execution {
+            SpeechExecution::Paired { model, .. } => Ok(Some(
+                model
+                    .profile()
+                    .frontend
+                    .max_audio_clip_s
+                    .checked_mul(source_rate as usize)
+                    .and_then(std::num::NonZeroUsize::new)
+                    .context("invalid speech window")?,
+            )),
             SpeechExecution::Frames {
                 program: Some(program),
                 ..
@@ -197,9 +284,50 @@ impl Transcriber {
         INTERRUPT_REQUESTED.store(false, Ordering::SeqCst);
         GENERATING.store(true, Ordering::SeqCst);
         let result = (|| -> anyhow::Result<String> {
-            let audio_limits = self.audio_decode_limits.within_host(self.engine.resource_snapshot().host_ram.headroom).context("admit transcription segment under configured PCM policy and current host headroom")?;
-            match &self.execution {
-                SpeechExecution::Frames { contract, .. } => {
+            let audio_limits = self.audio_decode_limits.within_host(self.headroom()).context("admit transcription segment under configured PCM policy and current host headroom")?;
+            self.times.clear();
+            match &mut self.execution {
+                SpeechExecution::Paired {
+                    model,
+                    mode,
+                    timing,
+                    ..
+                } => {
+                    anyhow::ensure!(
+                        std::mem::size_of_val(samples) <= audio_limits.max_decoded_bytes.get(),
+                        "speech clip exceeds PCM admission"
+                    );
+                    let audio = model.encode(samples, sample_rate)?;
+                    let c = model.transcribe_with_control(
+                        &audio,
+                        self.language.as_deref(),
+                        mode.as_deref(),
+                        self.max_new_tokens,
+                        || {
+                            if INTERRUPT_REQUESTED.load(Ordering::SeqCst) {
+                                return Err(anyhow::Error::new(Interrupted));
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    let text = model.text(&c)?;
+                    anyhow::ensure!(
+                        text.len() <= self.prompt_limits.max_text_bytes.get(),
+                        "transcript exceeds --max-text-bytes"
+                    );
+                    if *timing {
+                        match model.timestamps(&c) {
+                            Ok(times) => self.times = times,
+                            Err(error) => eprintln!(
+                                "Word alignment unavailable ({error}), emitting the complete segment."
+                            ),
+                        }
+                    }
+                    Ok(text)
+                }
+                SpeechExecution::Frames {
+                    engine, contract, ..
+                } => {
                     use nxrt_engine::transcription::{PreparedTranscription, TranscriptionLimits};
                     let bytes = nxrt_preprocess::audio::encode_wav_f32(samples, sample_rate, 1)?;
                     let mut limits = TranscriptionLimits {
@@ -215,13 +343,17 @@ impl Transcriber {
                         limits,
                     )?
                     .with_output_limit(limits.max_tokens)?;
-                    let result = self.engine.transcribe(request)?;
+                    let result = engine.transcribe(request)?;
                     if INTERRUPT_REQUESTED.load(Ordering::SeqCst) {
                         return Err(anyhow::Error::new(Interrupted));
                     }
                     Ok(result.text)
                 }
-                SpeechExecution::Generative { tokenizer, spec } => {
+                SpeechExecution::Generative {
+                    engine,
+                    tokenizer,
+                    spec,
+                } => {
                     let input = multimodal::MultimodalInput::from_samples(
                         spec,
                         samples,
@@ -250,7 +382,7 @@ impl Transcriber {
                         output.push(&token.text)?;
                         Ok(())
                     };
-                    let result = self.engine.generate_with_pipeline_callbacks(
+                    let result = engine.generate_with_pipeline_callbacks(
                         request,
                         None,
                         Some(&mut callback),
@@ -272,12 +404,20 @@ pub(super) fn transcribe(args: TranscribeArgs, profiling: &ProfileArgs) -> anyho
     let mut profile = RunProfile::new(model_dir.display().to_string());
     let load_started = std::time::Instant::now();
     let mut transcriber = Transcriber::load(&model_dir, &args)?;
-    profile.execution_provider = transcriber.engine.execution_provider_status();
-    profile.decode_backend =
-        Some(decode_backend_name(transcriber.engine.decode_backend()).to_string());
+    match &transcriber.execution {
+        SpeechExecution::Paired { .. } => {
+            profile.execution_provider = "CPU".into();
+            profile.decode_backend = Some("native".into());
+        }
+        SpeechExecution::Frames { engine, .. } | SpeechExecution::Generative { engine, .. } => {
+            profile.execution_provider = engine.execution_provider_status();
+            profile.decode_backend = Some(decode_backend_name(engine.decode_backend()).to_string());
+        }
+    }
     profile.phase("model load", load_started.elapsed());
 
     let writer = TranscriptWriter {
+        timing: args.word_timestamps,
         format: args.format,
     };
 
@@ -411,6 +551,18 @@ fn drain(
         if text.is_empty() {
             continue;
         }
+        if !transcriber.times.is_empty() {
+            for unit in transcriber.times.drain(..) {
+                writer.emit(&Transcript {
+                    index: *index,
+                    start: start + unit.milliseconds.start as f32 / 1000.,
+                    end: start + unit.milliseconds.end as f32 / 1000.,
+                    text: unit.text,
+                })?;
+                *index += 1;
+            }
+            continue;
+        }
         writer.emit(&Transcript {
             index: *index,
             start,
@@ -444,7 +596,7 @@ fn transcribe_file(
             mp4_packet_staging: nxrt_preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
             max_decoded_bytes: args.max_decoded_audio_bytes,
         }
-        .within_host(transcriber.engine.resource_snapshot().host_ram.headroom)?,
+        .within_host(transcriber.headroom())?,
     )
     .map_err(|error| {
         anyhow::anyhow!(
@@ -831,6 +983,20 @@ mod native_transcription_tests {
             panic!("transcribe command")
         };
         *args
+    }
+    #[test]
+    fn paired_options_require_declared_speech_capabilities() {
+        for flags in [
+            &["--word-timestamps"][..],
+            &["--transcript-mode", "clean"][..],
+        ] {
+            let args = args("transcription_ctc", flags);
+            let error = Transcriber::load(&args.model, &args).err().unwrap();
+            assert!(
+                error.to_string().contains("require paired speech metadata"),
+                "{error:#}"
+            );
+        }
     }
     #[test]
     fn native_transcription_cli_runs_ctc_and_enforces_output_and_conditioning_budgets() {

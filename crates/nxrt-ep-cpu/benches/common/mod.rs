@@ -7,6 +7,19 @@ use nxrt_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider, Kernel, TensorMut,
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{Attribute, DataType, DeviceId, Node, NodeId, compute_contiguous_strides};
 
+/// Detached single-output call with all inputs present. The CPU registry
+/// checks the wire slots even when the caller already owns the tensor views.
+/// Write optional holes and multi-output IDs explicitly at their call sites.
+pub fn test_call(op: &str, inputs: usize) -> Node {
+    let count = u32::try_from(inputs).unwrap();
+    Node::new(
+        NodeId(0),
+        op,
+        (0..count).map(|i| Some(nxrt_ir::ValueId(i))).collect(),
+        vec![nxrt_ir::ValueId(count)],
+    )
+}
+
 /// Fixed-geometry benchmark workspace. Metadata preparation is cached, but each
 /// launch must refine a fresh execution plan using the current storage origins.
 /// Tensor facts and scratch are allocated once, outside the timed loop.
@@ -358,7 +371,6 @@ pub fn make_kernel(
     op_type: &str,
     attributes: impl IntoIterator<Item = (&'static str, Attribute)>,
     input_shapes: &[Vec<usize>],
-    opset: u64,
 ) -> Box<dyn Kernel> {
     let mut node = Node::new(NodeId(0), op_type, vec![], vec![]);
     for (name, value) in attributes {
@@ -366,7 +378,7 @@ pub fn make_kernel(
     }
     CpuExecutionProvider::new()
         .unwrap()
-        .get_kernel(&node, input_shapes, opset)
+        .get_kernel(&node, input_shapes, 29)
         .unwrap()
 }
 

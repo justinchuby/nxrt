@@ -71,7 +71,7 @@ fn weighted_spatial_reductions_ignore_outside_class_range() {
     let mut losses = [f32::NAN; 4];
     run(
         &node(Some("none"), Some(-99)),
-        19,
+        29,
         &inputs,
         DataType::Float32,
         &[2, 1, 2],
@@ -83,7 +83,7 @@ fn weighted_spatial_reductions_ignore_outside_class_range() {
         let mut output = [0_f32];
         run(
             &node(reduction, Some(-99)),
-            21,
+            29,
             &inputs,
             DataType::Float32,
             &[],
@@ -111,7 +111,7 @@ fn rank_two_i64_with_optional_weight_omitted_and_wide_ignore() {
     let mut output = [0_f64];
     run(
         &node(None, Some(ignore)),
-        12,
+        29,
         &inputs,
         DataType::Float64,
         &[],
@@ -160,7 +160,7 @@ fn half_accumulation_and_bf16_admission() {
         KernelMatch::Unsupported { .. }
     ));
     assert!(matches!(
-        ep.supports_op(&node, 22, &shapes, &dtypes, &[]),
+        ep.supports_op(&node, 29, &shapes, &dtypes, &[]),
         KernelMatch::Supported { .. }
     ));
     assert!(ep.get_kernel(&node, &[], 11).is_err());
@@ -172,8 +172,6 @@ fn half_accumulation_and_bf16_admission() {
     ];
     let mut output = [bf16::ZERO];
     assert!(run(&node, 21, &inputs, DataType::BFloat16, &[], &mut output).is_err());
-    run(&node, 22, &inputs, DataType::BFloat16, &[], &mut output).unwrap();
-    assert_eq!(output, [bf16::from_f32(2.)]);
     run(&node, 29, &inputs, DataType::BFloat16, &[], &mut output).unwrap();
     assert_eq!(output, [bf16::from_f32(2.)]);
 
@@ -187,7 +185,7 @@ fn half_accumulation_and_bf16_admission() {
         view(&targets, DataType::Int32, &target_shape, &[1]),
     ];
     let mut output = [f16::ZERO];
-    run(&node, 20, &inputs, DataType::Float16, &[], &mut output).unwrap();
+    run(&node, 29, &inputs, DataType::Float16, &[], &mut output).unwrap();
     assert_eq!(output, [f16::from_f32(2.)]);
 }
 

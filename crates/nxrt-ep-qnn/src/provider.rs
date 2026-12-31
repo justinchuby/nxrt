@@ -5,7 +5,7 @@ mod context;
 use context::validate_context_target;
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -367,11 +367,21 @@ impl ExecutionProvider for QnnExecutionProvider {
         &self,
         graph: &mut Graph,
         ctx: &nxrt_ir::graph_rewrite::PassContext,
-        _: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
-        _: nxrt_ep_api::GraphPreparationScope,
+        resources: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        scope: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        // Mixed candidates must keep the fallback's authored arithmetic.
-        if self.host_fallback.is_none() && !ctx.required_only() {
+        // Mixed graphs share one dispatch graph. Forward the terminal EP's
+        // mandatory version conversion even when optional rewrites are off.
+        // Optional folding or fusion here could hide the source QDQ boundary.
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.optimize_graph(
+                graph,
+                &ctx.clone().with_required_only(),
+                resources,
+                scope,
+            );
+        }
+        if !ctx.required_only() {
             nxrt_ep_ops::optimize::upgrade(graph, ctx, self);
         }
         Ok(())
@@ -1004,9 +1014,7 @@ impl OptimizationPass for QnnCompilePass {
             groups.push((partition.node_ids.clone(), fused));
         }
 
-        let graph_outputs: HashSet<_> = graph.outputs().iter().copied().collect();
-        graph.ensure_opset_import(QNN_FUSED_DOMAIN, 1);
-        graph.replace_node_groups(groups, &graph_outputs);
+        graph.try_replace_node_groups(groups, Some((QNN_FUSED_DOMAIN, 1)))?;
         Ok(())
     }
 }

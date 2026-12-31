@@ -2,9 +2,13 @@
 
 use super::*;
 
-pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
+/// Valid only for the exact graph borrowed during source admission.
+pub(crate) struct ValidatedSource<'a>(pub(super) &'a Graph);
+
+pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<ValidatedSource<'_>> {
     validate_mixed_tensor_graph(graph)?;
-    validate_static_values(graph, graph.values().keys())
+    validate_static_values(graph, graph.values().keys())?;
+    Ok(ValidatedSource(graph))
 }
 
 /// Detect a dynamic edge that cannot be represented by independent Host
@@ -54,6 +58,13 @@ pub(super) fn validate_device_geometry(
     graph: &Graph,
     plugin: &crate::PluginExecutionProvider,
 ) -> Result<DeviceSourceGeometry> {
+    if graph.inputs().iter().any(|&id| is_map_input(graph, id)) {
+        return Err(SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary:
+                "Device programs accept only tensor ports. Select a Host region for map inputs"
+                    .into(),
+        });
+    }
     if plugin.spec().contract().uses_symbolic_geometry() {
         // Explicit extents are currently certified only for whole programs.
         return Ok(DeviceSourceGeometry::ExplicitExtents);
@@ -101,12 +112,31 @@ pub(super) fn validate_immutable_initializer_inputs(graph: &Graph) -> Result<()>
     Ok(())
 }
 
+pub(super) fn is_map_reader(node: &nxrt_ir::Node) -> bool {
+    nxrt_ep_api::capability::is_dict_vectorizer(&node.op_type, node.domain())
+        || nxrt_ep_api::capability::is_cast_map(&node.op_type, node.domain())
+}
+
+pub(super) fn is_map_input(graph: &Graph, id: ValueId) -> bool {
+    matches!(
+        graph
+            .value(id)
+            .declared_type
+            .as_ref()
+            .and_then(|ty| ty.value.as_ref()),
+        Some(nxrt_ir::onnx::type_proto::Value::MapType(_))
+    ) && graph.inputs().contains(&id)
+}
+
 pub(super) fn validate_static_values(
     graph: &Graph,
     ids: impl IntoIterator<Item = ValueId>,
 ) -> Result<()> {
     for value_id in ids {
-        static_region_value_shape(graph, value_id)?;
+        // A map supplied by the caller has no byte-addressable boundary.
+        if !is_map_input(graph, value_id) {
+            static_region_value_shape(graph, value_id)?;
+        }
     }
     Ok(())
 }
@@ -266,7 +296,7 @@ pub(super) fn validate_tensor_program_boundary(
             placement_summary: format!(
                 "the graph contains {} control-flow subgraph body/bodies; the first execution \
                  slice supports only tensor-only acyclic graphs without If/Loop/Scan. Keep \
-                 the graph on a single provider until child heterogeneous executors are implemented",
+                 the control-flow owner intact and select regions inside its body",
                 graph.subgraphs().len()
             ),
         });
@@ -287,7 +317,14 @@ pub(super) fn validate_tensor_program_boundary(
                 ),
             });
         }
-        if crate::executor::is_container_op(&node.op_type, node.domain()) {
+        if crate::executor::is_container_op(&node.op_type, node.domain())
+            && !(program == TensorProgram::Region
+                && is_map_reader(node)
+                && node
+                    .input_values()
+                    .next()
+                    .is_some_and(|id| is_map_input(graph, id)))
+        {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "node {} ({domain}::{}@{opset}) uses a structural container operator; the first \

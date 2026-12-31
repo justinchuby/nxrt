@@ -17,6 +17,476 @@ history explicitly. The [native guide](native/README.md#explicit-state)
 covers shared owners, immutable versions and retries. The Playground
 tensor editor still handles ordinary tensor graphs only.
 
+See the [universal SDK design](../docs/architecture/SDK_DESIGN.md) and [streaming workflow design](../docs/architecture/STREAMING_WORKFLOW.md) for planned interfaces and acceptance criteria.
+
+## Inspect a local model and run independent calls
+
+In the workflow or GenAI distribution, inspect the package before loading its graphs.
+A descriptor with status `needs_preparation` still needs graph, placement
+and memory checks. Inspect the full UTF-8 descriptor document through Swift
+`descriptorData` or Kotlin `descriptorJson` for input and output contracts.
+The following examples use a package with logical ports `pixels` and `scores`.
+
+```swift
+import NXRTWorkflow
+let model = try await Model.inspect(directory)
+do {
+  let prepared = try await model.prepareTensors()
+  let scores = try await prepared.run(["pixels": image], outputs: ["scores"])
+  await model.close()
+  return scores["scores"]
+} catch {
+  await model.close()
+  throw error
+}
+```
+
+```kotlin
+import ai.nxrt.Model
+val scores = Model.inspect(directory.absolutePath).use { model ->
+    val prepared = model.prepareTensors()
+    prepared.run(mapOf("pixels" to image), listOf("scores")).getValue("scores")
+}
+```
+
+Use `prepareTensors(entry:)` in Swift or `prepareTensors(entry)` in Kotlin
+to select a named program. Omit the key for a compatible default or sole
+compatible choice. The default contract is `nxrt.tensor` version 1
+with materialized results. Prepare once per inspection. Each run starts fresh.
+Keep files immutable until close. Reinspect after changing the installation
+or after failed preparation. Keep Kotlin calls on the owning worker thread.
+
+Pass a placement policy to `Model.inspect` to check feasibility before
+loading graphs. The managed workflow owner uses Native CPU. A strict request
+for another device or exclusive provider returns an unavailable descriptor
+with field `execution.device`. A preference permits CPU and records the reason
+in `execution.fallback`. For example, use `placement: .prefer(.webGPU)` in
+Swift or `placement = PlacementPolicy.Prefer(ExecutionDevice.WEBGPU)` in Kotlin.
+Per-graph sessions have their own provider selection and placement report.
+
+Each descriptor exposes the candidate provider and device, the binary graph
+load limit, and optional `execution.workflowIOBytes`. The estimate counts one
+copy of each declared workflow input and output using tensor shapes and storage
+types. It is absent for symbolic sizes or overflow. It excludes adapter payloads,
+weights, caches, queues and scratch. Preparation still checks the graphs and
+memory policy. The estimate reserves no memory.
+
+Playground selects execution explicitly. Independent stages use the prepared
+tensor model. The synthesis driver opens the directory interpreter when the
+contract declares private node state such as random sampling. Stages carrying declared outputs to the
+next call opt into feedback. A preparation error always reaches the caller.
+
+To exercise the six real catalog graphs on simulators, verify each file
+against the byte count and SHA-256 in `catalog/<name>.json` and copy it as
+`catalog/<name>.onnx` under the Playground app cache (`Library/Caches` on iOS,
+`cache` on Android). Use `mnist`, `mobilenet`, `u2netp`, `kolam`, `mnli` and
+`mms`. Verify the additional [character vocabulary](catalog/mms_vocab.json)
+and copy it as `catalog/vocab.json`. Run `DownloadTests/testCatalogTensors` on the iOS simulator and
+`-e catalog true -e class ai.nxrt.playground.PlaygroundTest#catalogTensors`
+on the Android emulator. The tests validate waveform samples without playback.
+
+## Read one committed journal
+
+The [example workflow](native/tests/publications.json) emits scores, an event
+and a revision from the same activation. Inspect the `nxrt.publications` v1
+descriptor for input ports and output families. Prepare once on the model worker.
+
+```swift
+let journal = try await model.preparePublications()
+let records = try await journal.run(["pixels": pixels], maxItems: 5, maxBytes: 48)
+```
+
+```kotlin
+val journal = model.preparePublications()
+val records = journal.run(mapOf("pixels" to pixels), maxItems = 5, maxBytes = 48)
+```
+
+This finite API admits direct tensor inputs without external effects.
+In [revision mode](native/tests/revisions.json), records retain their original
+provisional flags followed by a commit for the same transaction. That commit
+uses a separate control slot. No previews escape during execution.
+Each call returns copies in authored order after the transaction commits.
+The limits bound record count and cumulative logical tensor bytes, including
+replacements. Allow space for finalization even when it has no payload.
+The reduced view has a separate budget of the same size. Plan additional
+memory for graph execution, the aggregate outputs and binding copies.
+The example needs three 16-byte tensors and four records. At 47 bytes the
+engine rejects the turn before committing. After success the records survive
+model close. Apply revisions by output, stream, base and lineage in order.
+A finalize operation closes a stream. It is not a new tensor.
+
+## Preview a revision transaction
+
+When the `nxrt.publications` descriptor has `preview: true`, a fresh inspection
+can prepare live delivery. The [revision fixture](native/tests/revisions.json)
+emits one draft and a finalize. Both are provisional. The callback holds
+one queue slot until it returns. Return false to request cancellation.
+
+```swift
+let live = try await model.preparePreview()
+let decision = try await live.preview(["pixels": pixels], maxItems: 2, maxBytes: 16,
+                                      queueBytes: 16) { row in
+  print(row.transaction, row.operation)
+  return true
+}
+await live.close()
+```
+
+```kotlin
+val live = model.preparePreview()
+val decision = live.preview(mapOf("pixels" to pixels), maxItems = 2, maxBytes = 16,
+                            queueBytes = 16) { row ->
+    println(row.operation)
+    true
+}
+```
+
+Swift dispatches the callback to a background queue. Kotlin executes the
+call on the owning worker. Always reconcile `decision.outcome` before making
+a preview permanent. A commit can win a cancellation race. On abort restore
+the saved content of each named stream at its baseline head, sequence,
+lineage and closed flag. If no decision was available, discard the local
+preview and reopen the model. Journal limits cover the complete transaction
+even when a consumer releases every queue slot immediately.
+
+## Classify one example
+
+[Handwriting](catalog/workflows/mnist/inference_metadata.json) and
+[photos](catalog/workflows/mobilenet/inference_metadata.json) both declare
+`pkg.nxrt.classification` version 1. Its `input` selects one required
+application tensor and `logits` selects a materialized float32 row of shape
+`[1, classes]`. Inspection reports the accepted input type and shape and the
+number of classes. Pass an already normalized example in the declared layout.
+
+```swift
+let classifier = try await model.prepareClassifier()
+let ranking = try await classifier.classify(input)
+let best = ranking.indices.first
+```
+
+```kotlin
+val classifier = model.prepareClassifier()
+val ranking = classifier.classify(input)
+val best = ranking.indices.first()
+```
+
+Rust ranks finite logits in descending order with the lower class index
+first on ties. Each probability is the softmax weight for the class at
+the same position. Keep labels in original class order and index them with
+the returned IDs. The dynamic equivalent uses
+`prepareTensors(contract: "pkg.nxrt.classification")` in Swift or
+`prepareTensors(contract = "pkg.nxrt.classification")` in Kotlin.
+Supply `input` and request either or both vectors, `indices` (int64) and
+`probabilities` (float32). To access raw logits, open a fresh inspection
+and select `nxrt.tensor`. Close the model when done.
+
+For [oriented RGB images](catalog/workflows/mobilenet/rgb.json), call
+`classifyImage(rgb)` on the classifier. Supply packed sRGB8 with shape
+`[1, height, width, 3]`. Rust returns the actual crop and display names in
+rank order. Dynamic callers can also request `canvas` and `labels` when
+declared. See the [label and geometry rules](catalog/README.md#two-stage-image-inference).
+
+## Segment a foreground
+
+The [foreground workflow](catalog/workflows/u2netp/inference_metadata.json)
+bundles an [input graph](catalog/workflows/u2netp/input.onnx.textproto)
+alongside the downloaded model. Rust fits the image to the declared
+RGB8 canvas, including black borders. The workflow scales by the brightest
+channel value with a minimum divisor of one, normalizes and transposes.
+Use `try await model.prepareForeground()` in Swift or
+`model.prepareForeground()` in Kotlin, then call `segment(rgb)` on the
+prepared model. The result contains one float32 probability per canvas
+pixel. Use `segmentAligned(rgb)` for the matching canvas and mask.
+Choose the threshold and overlay in the app.
+
+The dynamic contract `pkg.nxrt.foreground` version 1 takes `rgb` of shape
+`[1, height, width, 3]` and returns `mask` of shape
+`[1, 1, canvasHeight, canvasWidth]` with optional `canvas`. Rust checks the declared dimensions during inspection
+and validates alignment and the probability range on every call.
+
+## Synthesize a sentence
+
+The [character synthesis contract](catalog/workflows/mms/inference_metadata.json)
+binds a UTF-8 phrase to a JSON vocabulary, interleaved blanks, a validity
+mask and a mono waveform. Include `vocab.json` and the pinned ONNX model
+in the directory. Inspect the declared alphabet, separators, byte limit
+and sample rate before offering the voice.
+
+```swift
+let voice = try await model.prepareSynthesis()
+let audio = try await voice.synthesize("Hello, world!")
+let samples = try audio.samples.floats()
+```
+
+```kotlin
+val voice = model.prepareSynthesis()
+val audio = voice.synthesize("Hello, world!")
+val samples = audio.samples.toFloatArray()
+```
+
+Use `audio.sampleRate` for playback. The dynamic contract
+`pkg.nxrt.synthesis.characters` version 1 accepts `text` as a rank-one uint8
+UTF-8 vector and returns `samples` as a complete float32 row plus an optional
+`sample_rate` int64 vector of length one. A failed call returns no playable
+audio. The host chooses duration, audibility and output device policies.
+This is sentence-level generation. Keep the returned samples for exact replay
+when the graph samples randomly. The private-node executor needs a directory.
+Use the ordinary package executor for graphs without private node state.
+
+## Upload a single tensor in chunks
+
+For a fixed non-scalar input, prepare an upload and provide rank-one chunks
+in row-major order. `TensorChunk.offset` is a zero-based element count.
+Provide the other arguments in `fixed`. The selected outputs arrive together
+after the source finishes. For the [activation fixture](native/tests/classifier.json)
+send two float32 elements at offset 0 and another two at offset 2.
+
+```swift
+let upload = try await model.prepareUpload()
+let result = try await upload.upload(chunks, input: "pixels", outputs: ["scores"],
+                                     stagingBytes: 16, inputBytes: 8, outputBytes: 16)
+await upload.close()
+```
+
+```kotlin
+val upload = model.prepareUpload()
+val result = upload.upload(chunks, "pixels", listOf("scores"),
+                           stagingBytes = 16, inputBytes = 8, outputBytes = 16)
+```
+
+The staging limit covers one complete input. The input queue and output
+bundle have separate byte bounds. Gaps, overlaps and incomplete input fail
+the run. Start a fresh upload from offset zero to retry.
+
+## Stream independent tensor calls
+
+Choose a single-input tensor workflow and one declared output. Every packet
+is a complete invocation with fresh state. Outputs arrive in order while
+the source is still open. For example, the [activation fixture](native/tests/classifier.json)
+takes four float32 values per packet. Use a demand-driven source or bound
+its own queue separately.
+
+```swift
+let stream = try await model.prepareTensorStream()
+try await stream.withOutputs(packets, input: "pixels", output: "scores",
+                             inputBytes: 16, outputBytes: 16, queueItems: 1) { events in
+  for try await tensor in events { print(try tensor.floats()) }
+}
+await stream.close()
+```
+
+```kotlin
+val stream = model.prepareTensorStream()
+stream.map(packets, "pixels", "scores", inputBytes = 16, outputBytes = 16,
+           queueItems = 1).collect { println(it.toFloatArray().contentToString()) }
+```
+
+Collect Kotlin flows on the model owner. Ending collection early or returning
+from the Swift closure cancels outstanding work. Each new collection or
+closure starts a fresh run. Use `onMetrics` to inspect queue peaks and
+cancellation latency. Both tensor and speech streams share the generated
+`NxrtStreamRun` and `NxrtStreamWait` handles. Tensor results transfer to
+the caller at dequeue. Account separately for results retained by the app.
+
+## Stream paired speech
+
+The workflow and GenAI distributions expose `pkg.nxrt.speech.encoder_decoder` version 1.
+Inspect `model.speech` for its sample rate, window and overlap sizes,
+languages and modes. Use a new inspection for a different prepared interface.
+Feed contiguous normalized mono float samples at that rate. Set the window
+limit to at least the advertised window size. Split packets to fit the input
+byte budget and bound the capture source separately. To convert continuous
+mono PCM, set `sampleRate` to the source rate and enable `resample`. Both
+rates must be 8–192 kHz with at most 16:1 downsampling. Window limits count
+frontend samples. Output offsets and aligned units stay in source samples.
+
+```swift
+let speech = try await model.prepareSpeech()
+var options = SpeechModel.Options(sampleRate: rate, maxWindowSamples: windowSamples)
+options.timing = true
+try await speech.withCaptions(packets, options: options) { captions in
+  for try await window in captions { print(window.coverage, window.transcript) }
+}
+```
+
+```kotlin
+val speech = model.prepareSpeech()
+val options = SpeechOptions(rate, windowSamples, timing = true)
+speech.captions(packets, options).collect { window ->
+    println("${window.coverageStart}..${window.endExclusive} ${window.transcript}")
+}
+```
+
+Collect the Kotlin flow on the model worker. Use one run at a time. Ending
+the source flushes the tail. Leaving the Swift scope or cancelling collection
+cancels unfinished work. Use a cancellation-aware source. Each transcript
+covers all context, including overlap. Display windows independently.
+Only coverage intervals partition the stream. Timing uses absolute, half-open
+sample ranges starting from the configured origin.
+
+Supply the optional `onMetrics` closure to `withCaptions` or `captions`
+to observe each run after shutdown, including cancellation. Keep it brief
+and nonthrowing. Both platforms read Rust's queue counters. Peak items and
+payload bytes include leased packets. Blocked attempts count retries, so a
+nonzero value indicates backpressure and does not imply lost audio.
+`firstPublicationNs` measures from opening the stream to enqueueing its
+first committed window, including source delays. `cancellationToOutcomeNs`
+measures from accepted cancellation to worker resolution. Missing intervals
+are nil or null. Neither interval measures display latency.
+
+In Playground, install an imported paired speech package under **Models**
+and choose **Inspect model**. **Transcribe bundled WAV** runs the local
+sample. **Choose WAV** accepts mono PCM16 at 16 kHz for 0.1–10 seconds.
+The app caps model context at one minute. Choose an adequate model limit
+before installing. The catalog Q4 download stages the pinned files with a
+[paired contract](catalog/workflows/nanoFeatures/paired.json). Both paths use
+`prepareSpeech`. Rust manages the Q4 decoder feedback tensors.
+
+For opt-in simulator tests, stage the paired Nano test package as
+`speech.nxrtpackage` beside `en.pcm`, `zh.pcm` and `ja.pcm` from the importer
+speech run fixtures (16 kHz mono signed 16-bit samples divided by 32768,
+stored as little-endian float32). Set `NXRT_SPEECH_FIXTURES` to this directory
+for Swift's `speechWindows`. For Android use the instrumentation target's
+`cache/speech` directory and pass `-e speech true -e class ai.nxrt.SpeechTest`.
+For the Playground tests, stage the
+package directly in the app cache as `speech.nxrtpackage` and run
+`DownloadTests/testPackageSpeech` or `PlaygroundTest#packageSpeech` with
+`-e speech true` on Android. Both use the bundled WAV.
+The Android test passed with an 8 GiB emulator. The default host admission
+limit on a 3 GiB emulator rejected the encoder activation allocation.
+
+### Compare distributed speech consumers to Rust
+
+Use the same local paired package and three WAV files as the opt-in
+`cohere_asr_v2_speech_run` importer test. Set `NXRT_SPEECH` to the absolute
+package path and `NXRT_SAMPLE` to the directory containing `en.wav`, `zh.wav`
+and `ja.wav`. The log includes the complete transcript and alignments.
+Use only test recordings intended for local logging.
+
+```bash
+set -o pipefail
+work=$(mktemp -d)
+bazelisk test -c opt //:onnx-transformers-importer-test-llama_native \
+    --test_env=NXRT_SPEECH --test_env=NXRT_SAMPLE --test_env=NXRT_SPEECH_TRACE=1 \
+    --test_arg=--ignored --test_arg=cohere_asr_v2_speech_run --test_arg=--nocapture \
+    --test_output=all --test_timeout=600 2>&1 | tee "$work/trace.log"
+python3 mobile/stage_speech.py "$work/trace.log" "$NXRT_SAMPLE" "$NXRT_SPEECH" "$work/speech"
+```
+
+With the local SwiftPM distribution staged by `mobile/apple/stage-swift.sh --workflow`,
+run the standalone consumer on the iOS simulator.
+
+```bash
+NXRT_SWIFT_DISTRIBUTION="$PWD/mobile/apple/Artifacts/release-workflow" \
+NXRT_SPEECH_FIXTURES="$work/speech" mobile/apple/check-ios.sh --simulator
+```
+
+For Android, stage Maven artifacts and run `mobile/android/check-maven.sh`
+once with `ANDROID_SERIAL` set to the emulator. Use an emulator with an
+empty fixture directory. The shell must allow the app to traverse the newly
+created directory. Keep the large model outside the measured APK.
+
+```bash
+(
+    set -eu
+    [[ "$ANDROID_SERIAL" == emulator-* ]]
+    test "$(adb -s "$ANDROID_SERIAL" shell getprop ro.kernel.qemu)" = 1
+    files=/sdcard/Android/data/ai.nxrt.consumer/files
+    adb -s "$ANDROID_SERIAL" shell "mkdir -p $files && mkdir $files/speech && chmod 755 $files/speech"
+    adb -s "$ANDROID_SERIAL" push "$work/speech/"{expected.json,en.pcm,zh.pcm,ja.pcm,speech.nxrtpackage} "$files/speech/"
+    NXRT_CHECK_SPEECH=1 mobile/android/check-maven.sh
+)
+```
+
+Both consumers check the complete speech descriptor and compare the UTF-8
+transcript, stop reason, coverage and every aligned unit against Rust at
+1, 17 and 100 ms, irregular packet sizes and a single buffer. They also
+exercise rejection, reuse and two independent source clocks. The streaming
+tests use capacity one in both directions.
+
+### Segment audio for a clip recognizer
+
+For a recognizer that re-encodes a growing clip, both apps use `Utterances`
+with a shared [JSON policy](catalog/workflows/nanoFeatures/utterances.json).
+Open with the PCM sample rate and a host maximum in samples. Feed ordered
+nonempty mono float packets of at most `packetLimit` samples. Rust reblocks
+short packets, skips leading silence, and retains at most one utterance
+and one frame. Call `finish()` once at EOF. Close the Kotlin stream with
+`use`. Dropping a stream discards any pending audio.
+
+Each optional event owns a copy of the clip to recognize. Replace the draft
+for the same `start` on each update. A final closes the utterance. Use
+`start` for alignment and `endExclusive` for elapsed source time. The latter
+includes trimmed silence. These positions refer to the PCM supplied to the
+segmenter. A final audio boundary alone does not commit a transcript.
+
+### Check the six-file caption adapter offline
+
+Use `DownloadTests/testCatalogCaptions` on the iOS simulator or
+`-e q4 true -e class ai.nxrt.playground.PlaygroundTest#catalogCaptions` on
+the Android emulator. Use release native libraries for the real-time
+sample feed. Under the Playground cache, install all six
+[Q4 pins](catalog/cohere.json) in `q4` and the three WAV pins from
+[Starling](catalog/starling.json) in `nxrt-caption-samples`. Use the
+`HubArtifact.file` locations (SHA-256 followed by the lowercase extension,
+or `.bin` for the external weight files). The tests open and verify local
+files before starting. They run the same samples and caption pipeline
+as **Stream three languages** without opening a microphone.
+
+The tests reload and replay in one process (three times on iOS, twice on Android),
+checking the full transcript and timeline digests on each pass. They report
+`readyToDraftMs` and `readyToFinalMs` from source readiness to the first
+nonempty draft and finalized caption at the UI callback. These durations
+include sample pacing and endpoint detection but exclude model preparation.
+The draft is a replaceable display hypothesis. The final is an utterance
+boundary, distinct from each underlying inference commit. Compare the three
+`finalRSSBytes` checkpoints with `beforeLoadRSSBytes` and
+`afterCloseRSSBytes`. They cover the entire process. An unavailable reading
+is reported as `unknown`. Use these samples to spot growth during a run.
+The iOS test also records the Mach physical footprint and allocator live
+and reserved bytes after each close. RSS can include clean mappings and
+reusable pages. Compare the footprint with the pre-load value to check for
+retained storage across closes. The simulator test allows 128 MiB of process
+growth, below a full Q4 model and above observed startup costs. This is a
+regression check for the fixture, not a limit imposed on SDK users.
+Simulator timings and resident memory do not establish device performance.
+
+## Run a workflow
+
+The optional workflow and GenAI distributions expose `Workflow` in Swift and Kotlin.
+The Rust engine loads a directory containing inference metadata and local
+artifacts, or a managed `.nxrtpackage`. Application code uses logical input
+and output names. The same API works after graph ports are renamed in metadata.
+
+```swift
+import NXRTWorkflow
+let model = try await Workflow.load(directory)
+do {
+  let outputs = try await model.run(["image": image], outputs: ["scores"])
+  await model.close()
+  return outputs["scores"]
+} catch {
+  await model.close()
+  throw error
+}
+```
+
+```kotlin
+import ai.nxrt.Workflow
+val scores = Workflow.open(directory.absolutePath).use { model ->
+    model.run(mapOf("image" to image), listOf("scores")).getValue("scores")
+}
+```
+
+Keep the directory immutable until close. Kotlin calls must stay on one
+worker thread. Swift serializes calls on a private worker. Ordinary directories
+use the native interpreter, including graphs with private random operators.
+Selecting an entrypoint or supplying a positive slot capacity requests managed
+execution. Archives use the managed loader too. Use `reset()` between independent
+sequences and after an execution error. The optional `feedback` setting for
+[explicit tensor caches](catalog/README.md#what-controls-execution) defaults
+to off. Use the generation API for packaged text generation.
+
 ## Platform coverage
 
 Use the [Swift](apple/README.md) or [Kotlin](android/README.md) guide to
@@ -35,7 +505,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | Workstream | Reproduce locally | Merged changes | Remaining checks |
 | --- | --- | --- | --- |
 | [Packaging #6382](https://github.com/justinchuby/nxrt/issues/6382) | SwiftPM XCFramework and Maven AAR. Check [module inventories](#offline-sdk-inventory) and [independent consumers](#standalone-sdk-startup). | [#6574](https://github.com/justinchuby/nxrt/pull/6574) · [#6576](https://github.com/justinchuby/nxrt/pull/6576) · [#6652](https://github.com/justinchuby/nxrt/pull/6652) | Verify published artifacts from clean apps and measure release builds on physical devices. |
-| [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Run [cross-format KV handoff](#cross-format-kv-handoff) and [generation cancellation](#playground-resource-policy) with independent consumers. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend declared workflows beyond packaged text and default graphs. Verify long-running cancellation and close under device pressure. |
+| [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Run [cross-format KV handoff](#cross-format-kv-handoff) and [generation cancellation](#playground-resource-policy) with independent consumers. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Qualify [named tensor workflows](#run-a-workflow) across target devices. Verify long-running cancellation and close under device pressure. |
 | [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Check [Hub pins and sidecars](#search-and-browse), [interrupted transfers](#test-interruption-during-a-live-download), offline reopen and failed updates. | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6666](https://github.com/justinchuby/nxrt/pull/6666) · [#6669](https://github.com/justinchuby/nxrt/pull/6669) | Verify [HubAccess](#authenticated-hub-access) with real gated accounts and server-side revocation. On phones test process loss and space reclamation after the last lease. |
 | [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Extend [dense KV growth](#compare-context-lengths) to provider-reported opaque state, shared backing and transfer overlap. Extend [local comparison history](#local-comparison-history) to accelerators with reliable driver and option identities. Calibrate peak estimates on devices. |
 | [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) for generic inputs, TinyStories, live camera and [streaming speech](#streaming-speech-checks). | [#6634](https://github.com/justinchuby/nxrt/pull/6634) · [#6671](https://github.com/justinchuby/nxrt/pull/6671) · [#6675](https://github.com/justinchuby/nxrt/pull/6675) · [#6676](https://github.com/justinchuby/nxrt/pull/6676) · [#6679](https://github.com/justinchuby/nxrt/pull/6679) | Verify VoiceOver and TalkBack navigation across all screens after [automated checks](#device-ui-checks). Qualify real camera and microphone capture and permission flows on hardware. |
@@ -54,7 +524,7 @@ the example controls on the selected model, above its raw tensor details.
 | [Image generation](catalog/README.md#image-generation) | Download Kolam Kala. Generate a pattern, step forward, then return to the same seed. |
 | [Foreground segmentation](catalog/README.md#foreground-segmentation) | Download U²-Net. Segment the sample or choose a photo. Switch among overlay, mask and original. |
 | [Text to speech](catalog/README.md#english-text-to-speech) | Choose a 256 MiB model limit. Download the noncommercial MMS voice, synthesize a short English sentence, then play or replay it. |
-| [Continuous multilingual captions](catalog/README.md#continuous-multilingual-captions) | Set the model limit to 1024 MiB. Download Starling, then stream the three-language sample or speak into the microphone. |
+| [Continuous multilingual captions](catalog/README.md#continuous-multilingual-captions) | Set the model limit to 1024 MiB. Download Nano (14 languages) or Starling (8 languages), then stream the three-language sample or speak into the microphone. |
 | [Speech recognition](catalog/README.md#english-speech) | Download NeMo. Transcribe the English sample, then try an audio file. |
 | [Photo classification](catalog/README.md#two-stage-image-inference) | Download MobileNetV2. Classify the sample or choose a photo. |
 | Text generation | Download TinyStories and its tokenizer. Continue a story from a prompt, a photo label or a transcript. |
@@ -184,7 +654,7 @@ interaction designs and acceptance tests.
    clears the transcript and timing when backgrounded. The real-time factor
    (RTF) divides elapsed time by decoded frames / 16,000. A value below 1
    means the pipeline finished faster than the recording plays. Timing starts
-   when reading the WAV and ends after text decoding. It includes local model
+   when reading the WAV and ends after SDK cleanup. It includes local model
    verification, feature extraction and recognition with fresh sessions,
    and CTC decoding. It excludes selection, download and display. The timing
    stays on screen only and is independent of the Models diagnostics export.
@@ -202,7 +672,7 @@ interaction designs and acceptance tests.
    This runs locally. No ticket is submitted. Switching models or putting
    the app in the background resets the ticket to the sample.
 
-   NeMo exposes no streaming state here. The app reuses the two sessions and
+   NeMo exposes no streaming state here. The app reuses one prepared CTC workflow and
    reprocesses the utterance so far each second, replacing the draft. Under
    load it skips stale drafts and keeps the full audio for the final pass.
    The 10-second cap bounds memory and repeated work. Reported duration for
@@ -590,8 +1060,8 @@ commit and run attempt when matching the Android binaries and symbols.
 
 | Artifact prefix | Contents |
 | --- | --- |
-| `nxrt-apple-` | `release/` and `release-genai/` with SwiftPM and XCFramework ZIPs, inventories, SHA-256 sums and a GenAI Playground project |
-| `nxrt-maven-` | Local repository with all five Android coordinates, sources, Playground ZIP, inventory and symbol index |
+| `nxrt-apple-` | `release/`, `release-workflow/` and `release-genai/` with SwiftPM and XCFramework ZIPs, inventories, SHA-256 sums and a GenAI Playground project |
+| `nxrt-maven-` | Local repository with all six Android coordinates, sources, Playground ZIP, inventory and symbol index |
 | `nxrt-android-symbols-` | Matching unstripped JNI libraries by variant and ABI, with SHA-256 sums |
 
 Extract each Actions download into a separate empty directory. Check the
@@ -867,6 +1337,8 @@ JNI status, tensor ownership and thread safety separately from Compose.
 
 ### Streaming speech checks
 
+For Cohere Transcribe 2 Nano, select `PlaygroundUITests/PlaygroundUITests/testCohereCaptions`
+or Android `PlaygroundTest#cohereCaptions` with the same live Hub settings as Starling.
 For Starling, select `PlaygroundUITests/PlaygroundUITests/testMultilingualCaptions`
 or Android `PlaygroundTest#multilingualCaptions` with `liveHub=true` on an empty
 Playground install. Allow about 340 MB for the download. Both tests check for
@@ -1106,7 +1578,8 @@ The report's `memory` object samples app process RSS at `beforeLoad`,
 `afterLoad` and `afterRuns` (one entry per run with outputs still live). Each
 checkpoint omits unavailable counters. `residentBytes` measures current RSS
 and `lifetimePeakResidentBytes` includes earlier work in this process. iOS
-reads Mach task info and Android reads VmRSS and VmHWM from /proc/self/status.
+reads Mach task info, including the separate `physicalFootprintBytes` charge,
+and Android reads VmRSS and VmHWM from /proc/self/status.
 The largest post-run sample can miss temporary allocations. These values
 cannot isolate model memory or determine GPU use. Sampling happens outside
 native timings and may affect subsequent runs. Normal runs skip sampling.
@@ -1476,15 +1949,10 @@ A decrease gives a negative delta. If either total is unknown, the delta
 is unavailable. The SDK makes no assumptions about axis order, layer count,
 weight precision or the physical layout of opaque state.
 
-In Playground, **Inspect model** on [TinyStories](catalog/tiny.json) shows
-the largest logical KV payload for the demo. The first forward consumes up
-to 64 prompt tokens and predicts one token. Up to 31 more forwards yield
-95 cached rows. The pinned graph uses 16 Float32 feeds with 16 heads and
-four values per head, or 4,096 bytes per row at batch one. Its quantized
-weights do not determine cache precision. After generation compare the
-estimated payload at the final processed length with the bytes of the
-returned KV tensors. Neither includes logits, workspace or overlapping
-old and new buffers. The report cannot certify that a device has enough RAM.
+Playground shows the [TinyStories](catalog/tiny.json) limit of 95 cached
+rows from the prompt and generation budgets. After generation, Rust reports
+the actual retained feedback payload. This excludes logits, workspace and
+overlapping old and new buffers.
 
 ## Choose execution placement
 

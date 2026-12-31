@@ -22,13 +22,14 @@ use std::{
     num::NonZeroUsize,
     sync::Arc,
 };
-pub(crate) use workflow::{ManagedBackend, ManagedFork};
+pub(crate) use workflow::ProgramState;
 pub use workflow::{
-    ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
+    HostWorkflow, ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     ManagedWorkerFactory, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,
     ProvisionalTensor, SlotScope, WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff,
     WorkflowMoveError, WorkflowPlacement, WorkflowSlotPin,
 };
+pub(crate) use workflow::{ManagedBackend, ManagedFork};
 
 /// Logical payloads for one source group of opaque slots. Each slot counts
 /// once even if two values alias storage. No tensor carries or retained outputs.
@@ -433,6 +434,18 @@ pub struct ManagedAppendChunk<C = ()> {
 impl<C> ManagedAppendChunk<C> {
     pub fn rows(&self) -> NonZeroUsize {
         self.staged.rows()
+    }
+
+    /// Maximum publishable prefix, which can be shorter than the physical width.
+    pub fn valid_rows(&self) -> usize {
+        self.staged.valid_rows()
+    }
+
+    /// Exclude trailing padding from every publication path. The same valid
+    /// prefix must apply to all slots and lanes. Inspection still sees all rows.
+    pub fn limit_valid_rows(mut self, valid: usize) -> Result<Self> {
+        self.staged = self.staged.limit_valid_rows(valid)?;
+        Ok(self)
     }
 
     pub fn cancellation(&self) -> WriteCancellation {

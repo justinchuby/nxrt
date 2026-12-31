@@ -365,7 +365,7 @@ fn expression(op: Math, carry: &str, up: &str) -> String {
         ),
         Math::GeGlu { tanh } => {
             let gate = if tanh {
-                "float gate = tanh(0.7978845608f * (v + 0.044715f * v * v * v));"
+                "float gate = tanh(clamp(0.7978845608f * (v + 0.044715f * v * v * v), -10.0f, 10.0f));"
             } else {
                 r#"float z = fabs(v) * 0.7071067812f;
       float t = 1.0f / (1.0f + 0.3275911f * z);
@@ -620,6 +620,43 @@ mod tests {
                     stages.push(&b);
                 }
                 let expected = run_typed_metal(&gate, &stages, dt, 0)?;
+                #[cfg(all(target_os = "macos", feature = "fusion-ablation"))]
+                if dims == [128, 128, 64] {
+                    use crate::drift::tests::decoder_block::host_run;
+                    for (source, op, data) in [
+                        (g.clone(), "ProjectedGLU", &args),
+                        (gate.clone(), "SplitGLU", &stages),
+                    ] {
+                        crate::drift::graph::check_replay(
+                            source,
+                            crate::fusion::Rules::DriftSplitGate,
+                            op,
+                            |exe| {
+                                let pack = |v: &[u16]| {
+                                    v.chunks_exact(2)
+                                        .map(|w| {
+                                            f32::from_bits(
+                                                u32::from(w[0]) | (u32::from(w[1]) << 16),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                };
+                                let mut buffers = data.iter().map(|v| pack(v)).collect::<Vec<_>>();
+                                let n = buffers.len();
+                                buffers.push(vec![f32::NAN; expected.len() / 2]);
+                                host_run(exe, &mut buffers, &[0, 1, 2][..n], &[n])?;
+                                assert!(
+                                    buffers[n]
+                                        .iter()
+                                        .zip(pack(&expected))
+                                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                                    "{op} {name} {dt:?}"
+                                );
+                                Ok(())
+                            },
+                        )?;
+                    }
+                }
                 let actual = run_typed_metal(&g, &args, dt, 0)?;
                 assert_eq!(
                     actual.iter().zip(&expected).position(|(a, b)| a != b),
@@ -768,7 +805,7 @@ mod tests {
             for dt in [DataType::Float16, DataType::BFloat16, DataType::Float32] {
                 let mut g = graph(op, dt, None);
                 assert!(
-                    admits_source(&g) && admits_default_whole_partition(&g),
+                    admits_source(&g) && admits_default_whole_partition(&g, true),
                     "{op} {dt:?}"
                 );
                 assert_eq!(
@@ -873,7 +910,6 @@ mod tests {
                     half::bf16::from_bits(v).to_f32()
                 }
             };
-            let data = [-0.5, -0.25, 0., 0.25, 1.].map(bits).repeat(9);
             let up = [2., -1., 1.5, 0.5, -2.].map(bits).repeat(9);
             for name in [
                 "Softplus",
@@ -886,6 +922,10 @@ mod tests {
                 "tanh",
             ] {
                 let mut g = graph(if name == "tanh" { "GeGLU" } else { name }, dt, None);
+                let mut data = [-0.5, -0.25, 0., 0.25, 1.].map(bits).repeat(9);
+                if name == "tanh" {
+                    data[..4].copy_from_slice(&[-100., -14., 14., 100.].map(bits));
+                }
                 let mut inputs = vec![data.as_slice()];
                 if g.inputs().len() == 2 {
                     inputs.push(&up);

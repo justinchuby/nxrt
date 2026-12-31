@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, LeaseAccounting, MemoryAuthorityId, MemoryGovernor, MemoryLease,
+    HolderId, LeaseAccounting, MemoryAuthority, MemoryAuthorityId, MemoryLease,
 };
 
 /// A memory manager written entirely against the public API, sharing no code
-/// with `LedgerGovernor`.
+/// with `MemoryLedger`.
 ///
 /// It deliberately behaves differently from the reference implementation: one
 /// pool spanning host and disk, and no device memory at all. If a test passes
@@ -85,7 +85,7 @@ struct MyOwnGovernor {
     authority_id: MemoryAuthorityId,
 }
 
-impl MemoryGovernor for MyOwnGovernor {
+impl MemoryAuthority for MyOwnGovernor {
     fn authority_id(&self, _tier: Tier) -> MemoryAuthorityId {
         self.authority_id
     }
@@ -227,14 +227,14 @@ fn the_implementors_policy_decides_what_is_refused() {
     assert_eq!(governor.available(Tier::Device), 0);
 }
 
-/// Governed components take `Arc<dyn MemoryGovernor>`, so a third-party
+/// Governed components take `Arc<dyn MemoryAuthority>`, so a third-party
 /// implementation has to be usable wherever the built-in one is. An
 /// implementation that only worked as a concrete type would be substitutable in
 /// name only.
 #[test]
 fn a_third_party_governor_is_usable_as_a_trait_object() {
     let (concrete, _) = governor(64);
-    let governor: Arc<dyn MemoryGovernor + Send + Sync> = Arc::new(concrete);
+    let governor: Arc<dyn MemoryAuthority + Send + Sync> = Arc::new(concrete);
 
     let lease = governor
         .reserve(Tier::Host, 32, MemoryRole::Activation, HOLDER)

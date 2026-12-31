@@ -25,7 +25,7 @@ use nxrt_session::{DevicePreference, InferenceSession, KeyedWeightFile, Tensor};
 use onnx_gguf_importer as gguf;
 
 use crate::TokenId;
-use crate::engine::{EngineResourceGovernor, GgufImportPolicy};
+use crate::engine::{EngineResources, GgufImportPolicy};
 
 const MASK_NEG_INF: f32 = -1.0e9;
 const MAX_INJECT_CHUNK: usize = 512;
@@ -190,13 +190,13 @@ fn build_sidecar_session(
     keyed_files: &[KeyedWeightFile],
     device: &crate::NativeDecodeDevice,
     mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
-    governor: &Arc<EngineResourceGovernor>,
+    governor: &Arc<EngineResources>,
     onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<InferenceSession> {
     let cpu_resources = governor.cpu_memory_resources(Default::default());
     let state_scope = crate::ProcessorAllocationScope::external_host(
         Arc::new(governor.memory().clone()),
-        &governor.process_memory_manager(),
+        &governor.allocation_registry(),
     )?;
     let preference = match device {
         crate::NativeDecodeDevice::Cpu => DevicePreference::Cpu,
@@ -324,7 +324,7 @@ impl DFlash2Runner {
         device: crate::NativeDecodeDevice,
         policy: &GgufImportPolicy,
         onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
-        governor: &Arc<EngineResourceGovernor>,
+        governor: &Arc<EngineResources>,
     ) -> anyhow::Result<Self> {
         let mapping = governor.mapping_admission();
         let control = crate::ModelLoadControl::uncancelled();
@@ -618,7 +618,7 @@ impl DFlash2Runner {
             if let Err(err) = self.inject(&dummy, 0, width) {
                 tracing::warn!(
                     width,
-                    error = %err,
+                    error = %format_args!("{err:#}"),
                     "startup plugin warmup DFlash2 inject width failed"
                 );
             }
@@ -643,7 +643,7 @@ impl DFlash2Runner {
                     tracing::warn!(
                         target_pos,
                         k,
-                        error = %err,
+                        error = %format_args!("{err:#}"),
                         "startup plugin warmup DFlash2 draft failed"
                     );
                 }

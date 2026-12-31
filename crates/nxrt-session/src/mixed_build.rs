@@ -582,14 +582,6 @@ impl SplitSearch {
     }
 }
 
-pub(super) fn compile_child(
-    request: ChildBuildRequest,
-    policy: crate::SessionRuntimePolicy,
-) -> Result<Executor> {
-    build_child(request, policy, hetero_placement_env_enabled(false))
-        .and_then(SessionPlan::into_control_flow_child)
-}
-
 pub(super) fn build_child(
     ChildBuildRequest {
         mut graph,
@@ -808,12 +800,7 @@ pub(super) fn build_prepared(
             host_fallback,
             no_declared_fallback,
         )? {
-            ControlFlow::Break(exec) => {
-                if let Some(scope) = &environment.selected.node_state_scope {
-                    scope.mark_mixed_placement()?;
-                }
-                return Ok(exec);
-            }
+            ControlFlow::Break(exec) => return Ok(exec),
             ControlFlow::Continue(split) => split,
         }
     };
@@ -1289,17 +1276,21 @@ fn try_build(
     if !(hetero_enabled || managed_strings) {
         return Ok(Continue(Pending));
     }
-    let legacy_source_is_eligible = || {
+    let mut checked = None;
+    let mut admit_split = || {
         if managed_strings {
             return Ok(true);
         }
         match crate::hetero::validate_execution_subset(graph) {
-            Ok(()) => Ok(true),
+            Ok(source) => {
+                checked = Some(source);
+                Ok(true)
+            }
             Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => Ok(false),
             Err(error) => Err(error),
         }
     };
-    if !discover_host && !legacy_source_is_eligible()? {
+    if !discover_host && !admit_split()? {
         return Ok(Continue(Settled(None)));
     }
     let sole_closed_host = !discover_host
@@ -1384,7 +1375,7 @@ fn try_build(
                 if ep.device_type() == DeviceType::Cpu {
                     return Ok(Continue(Pending));
                 }
-                if !legacy_source_is_eligible()? {
+                if !admit_split()? {
                     return Ok(Continue(Settled(None)));
                 }
                 if let Err(error) = decline {
@@ -1429,7 +1420,7 @@ fn try_build(
             .as_ref()
             .is_some_and(|configured| Arc::ptr_eq(configured, &providers[1].provider));
     let settled = || Settled(same_cpu.then(|| cpu.clone()));
-    let plan = match crate::hetero::place_regions((source, legalized), &providers) {
+    let plan = match crate::hetero::place_regions((source, legalized), &providers, checked) {
         Ok(Continue(PlacementDecision::Heterogeneous(plan))) => *plan,
         Ok(Continue(PlacementDecision::SingleProvider(_))) => {
             return Ok(Continue(if same_cpu { settled() } else { Pending }));
@@ -1457,6 +1448,10 @@ fn try_build(
         limits,
         shared_weights: environment.selected.shared_weights.clone(),
     };
+    if let Some(scope) = &environment.selected.node_state_scope {
+        let session = builder.bind_child(plan, graph, scope, !managed_strings)?;
+        return Ok(session.map_or_else(|| Continue(settled()), Break));
+    }
     if managed_strings {
         return builder.build(plan, graph).map(Break);
     }

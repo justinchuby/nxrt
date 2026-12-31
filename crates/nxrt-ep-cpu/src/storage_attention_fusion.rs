@@ -2,8 +2,7 @@
 
 use nxrt_ir::Graph;
 use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext, Result};
-use nxrt_ir::pattern::MatchSession;
-use nxrt_ir::storage_attention::{KvComputePrecision, Recognition, recognize};
+use nxrt_ir::storage_attention::KvComputePrecision;
 
 const COMPUTE_ENV: &str = "NXRT_ATTENTION_KV_COMPUTE_DTYPE";
 
@@ -58,35 +57,7 @@ impl OptimizationPass for StorageAttentionFusion {
             .precision
             .as_ref()
             .map_err(|reason| OptimizerError::Fusion(format!("{}: {reason}", self.name())))?;
-        let regions = {
-            let session = MatchSession::new(graph).map_err(|error| {
-                OptimizerError::Fusion(format!(
-                    "{}: cannot prepare storage-boundary recognition: {error}",
-                    self.name()
-                ))
-            })?;
-            let mut regions = Vec::new();
-            for (id, _) in graph.nodes().iter() {
-                match recognize(graph, &session, id, precision).map_err(|error| {
-                    OptimizerError::Fusion(format!(
-                        "{}: storage-boundary recognition failed at node {id:?}: {error}",
-                        self.name()
-                    ))
-                })? {
-                    Recognition::Matched(region) => regions.push(region),
-                    Recognition::NotAttention | Recognition::Declined(_) => {}
-                }
-            }
-            regions
-        };
-        for region in regions {
-            region.apply(graph).map_err(|error| {
-                OptimizerError::Fusion(format!(
-                    "{}: cannot apply checked storage boundary: {error}; rebuild recognition on the unchanged graph",
-                    self.name()
-                ))
-            })?;
-        }
+        nxrt_optimizer::recognition::rewrite_storage_attention(graph, precision, |_, _| true)?;
         fold_sliding_window_masks(graph);
         Ok(())
     }

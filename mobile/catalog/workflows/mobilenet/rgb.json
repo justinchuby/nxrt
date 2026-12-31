@@ -1,0 +1,36 @@
+{
+  "schema_version": "v2",
+  "extensions": {
+    "pkg.nxrt.classification": {
+      "version": "1",
+      "requirement": "ignorable",
+      "config": {"input": "rgb", "logits": "output", "canvas": {"mode": "center_crop"}, "labels": {"format": "wordnet", "path": "synset.txt"}}
+    }
+  },
+  "pipeline": {
+    "workflow": {
+      "publication_mode": "commit_only",
+      "inputs": {
+        "rgb": {"contract": {"dtype": "uint8", "shape": [1, 224, 224, 3]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "rgb"}}
+      },
+      "outputs": {
+        "output": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 1000]}, "role": "tensor", "stage": "pre_adapter"}
+      },
+      "components": {"normalize": {"implementation": {"kind": "onnx", "artifact": "input.onnx.textproto"}}, "mobilenet": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
+      "steps": [
+        {"kind": "invoke", "component": "normalize", "inputs": {"rgb": "rgb"}, "outputs": {"input": "image"}},
+        {
+          "kind": "invoke",
+          "component": "mobilenet",
+          "inputs": {
+            "input": "image"
+          },
+          "outputs": {
+            "output": "r.output"
+          }
+        },
+        {"kind": "emit", "value": "r.output", "output": "output", "mode": "replace"}
+      ]
+    }
+  }
+}

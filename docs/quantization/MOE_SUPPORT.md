@@ -170,8 +170,8 @@ Relevant existing seams are:
   The in-tree CUDA EP does not yet register grouped `MoE`/`QMoE` kernels; this
   document makes no CUDA completion claim.
 - The engine owns generation, KV integration, and the Resource Governor
-  ([`engine.rs` lines 24-34](../../crates/nxrt-engine/src/engine.rs#L24-L34),
-  [`engine.rs` lines 56-117](../../crates/nxrt-engine/src/engine.rs#L56-L117)).
+  ([`engine.rs` lines 24-34](https://github.com/justinchuby/nxrt/blob/2c5aca0b699a0cb5122a1854f5b2577bae11e389/crates/onnx-genai-engine/src/engine.rs#L24-L34),
+  [`engine.rs` lines 56-117](https://github.com/justinchuby/nxrt/blob/2c5aca0b699a0cb5122a1854f5b2577bae11e389/crates/onnx-genai-engine/src/engine.rs#L56-L117)).
 - Continuous batching already maintains stable physical rows and a FIFO admission
   queue ([`batched.rs` lines 91-140](../../crates/nxrt-engine/src/batched.rs#L91-L140)).
 - The scheduler owns admission, preemption, priorities, and batch formation
@@ -184,7 +184,7 @@ Relevant existing seams are:
   This accounting is **provisional**: the engine currently passes zero bytes for
   model weights, activations, and ORT overhead, and KV disk spill is configuration
   and health reporting only, not an implemented storage tier
-  ([`engine.rs` lines 78-88](../../crates/nxrt-engine/src/engine.rs#L78-L88),
+  ([`engine.rs` lines 78-88](https://github.com/justinchuby/nxrt/blob/2c5aca0b699a0cb5122a1854f5b2577bae11e389/crates/onnx-genai-engine/src/engine.rs#L78-L88),
   [`local_tiered.rs` lines 53-59](../../crates/nxrt-kv/src/local_tiered.rs#L53-L59)).
 - `nxrt-kv` already has page tables, hot/cold promotion, LRU offload, and
   GPU/CPU/Disk tier concepts

@@ -235,7 +235,7 @@ fn benchmark_adapter_repeats_real_float32_and_q8_packed_kernels_with_complete_ou
             let x = Tensor::floats(FloatDType::F32, &[rows, 32], &vec![127.; rows * 32]);
             let w = Tensor::u8(&[2, 1, width], &packed);
             for arithmetic in ["float32", "q8_0"] {
-                let mut node = Node::new(NodeId(0), "BlockQuantizedMatMul", vec![], vec![]);
+                let mut node = common::test_call("BlockQuantizedMatMul", 2);
                 node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 for (name, value) in [
                     ("K", Attribute::Int(32)),
@@ -300,7 +300,7 @@ fn benchmark_adapter_scopes_cached_preparation_to_the_provider_pool_context() {
     }
     let w = Tensor::u8(&[2, 1, 34], &packed);
     for arithmetic in ["float32", "q8_0"] {
-        let mut node = Node::new(NodeId(0), "BlockQuantizedMatMul", vec![], vec![]);
+        let mut node = common::test_call("BlockQuantizedMatMul", 2);
         node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (name, value) in [
             ("K", Attribute::Int(32)),
@@ -358,7 +358,7 @@ fn benchmark_adapter_runs_deferred_half_matmul_in_its_prepared_pool() {
             let cpu = CpuExecutionProvider::new().unwrap();
             let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
             let kernel = cpu
-                .get_kernel(&node, &[vec![8, 9], vec![9, 7]], 13)
+                .get_kernel(&node, &[vec![8, 9], vec![9, 7]], 29)
                 .unwrap();
             let a = Tensor::floats(FloatDType::F16, &[8, 9], &[1.; 72]);
             let b = Tensor::floats(FloatDType::F16, &[9, 7], &[1.; 63]);

@@ -16,6 +16,7 @@
 //!    With scalar A16/W8 QDQ, an explicit rank-two RHS transpose can be folded
 //!    into `MatMul` while keeping the signed INT8 weights as a runtime graph input.
 
+pub(super) mod wire;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -294,6 +295,39 @@ pub fn extract_qdq_encoding(
     quantized_vid: ValueId,
     resolver: Option<&dyn InitializerResolver>,
 ) -> Result<(Qnn_DataType_t, QuantEncoding)> {
+    decode_encoding(
+        backend,
+        graph,
+        node,
+        quantized_vid,
+        resolver,
+        EncodingInputs {
+            scale: node.inputs().get(1).copied().flatten(),
+            zero: node.inputs().get(2).copied().flatten(),
+            axis: node.attr("axis").and_then(Attribute::as_int).unwrap_or(1),
+            block: node
+                .attr("block_size")
+                .and_then(Attribute::as_int)
+                .unwrap_or(0),
+        },
+    )
+}
+
+struct EncodingInputs {
+    scale: Option<ValueId>,
+    zero: Option<ValueId>,
+    axis: i64,
+    block: i64,
+}
+
+fn decode_encoding(
+    backend: QnnBackendKind,
+    graph: &Graph,
+    node: &Node,
+    quantized_vid: ValueId,
+    resolver: Option<&dyn InitializerResolver>,
+    spec: EncodingInputs,
+) -> Result<(Qnn_DataType_t, QuantEncoding)> {
     let node_name = if node.name.is_empty() {
         format!("{}_{}", node.op_type, node.id().0)
     } else {
@@ -309,18 +343,13 @@ pub fn extract_qdq_encoding(
             reason: format!("unsupported quantized dtype {q_onnx_dtype:?} for QNN fixed-point"),
         })?;
 
-    let scale_vid =
-        node.inputs()
-            .get(1)
-            .copied()
-            .flatten()
-            .ok_or_else(|| QnnError::UnsupportedOp {
-                backend,
-                node: node_name.clone(),
-                domain: node.domain().to_string(),
-                op_type: node.op_type.clone(),
-                reason: "missing quantization scale input".into(),
-            })?;
+    let scale_vid = spec.scale.ok_or_else(|| QnnError::UnsupportedOp {
+        backend,
+        node: node_name.clone(),
+        domain: node.domain().to_string(),
+        op_type: node.op_type.clone(),
+        reason: "missing quantization scale input".into(),
+    })?;
     let scales =
         read_const_f32_vec(graph, scale_vid, resolver).ok_or_else(|| QnnError::UnsupportedOp {
             backend,
@@ -329,17 +358,17 @@ pub fn extract_qdq_encoding(
             op_type: node.op_type.clone(),
             reason: "quantization scale must be a constant FP32/FP16 initializer".into(),
         })?;
-    if scales.is_empty() {
+    if scales.is_empty() || scales.iter().any(|s| !s.is_normal() || *s <= 0.) {
         return Err(QnnError::UnsupportedOp {
             backend,
             node: node_name,
             domain: node.domain().to_string(),
             op_type: node.op_type.clone(),
-            reason: "quantization scale tensor is empty".into(),
+            reason: "quantization requires positive normal scales".into(),
         });
     }
 
-    let zps: Vec<i32> = if let Some(zp_vid) = node.inputs().get(2).copied().flatten() {
+    let zps: Vec<i32> = if let Some(zp_vid) = spec.zero {
         read_const_zp_i32_vec(graph, zp_vid, resolver).ok_or_else(|| QnnError::UnsupportedOp {
             backend,
             node: node_name.clone(),
@@ -350,6 +379,12 @@ pub fn extract_qdq_encoding(
     } else {
         vec![0i32; scales.len()]
     };
+    if zps.contains(&i32::MIN) {
+        return Err(QnnError::InvalidConfig {
+            field: "zero_point",
+            reason: "negated zero point must fit the QNN offset".into(),
+        });
+    }
     if zps.len() != scales.len() {
         return Err(QnnError::InvalidConfig {
             field: "zero_point",
@@ -362,24 +397,27 @@ pub fn extract_qdq_encoding(
     }
 
     let dims = require_static_dims(backend, graph, quantized_vid)?;
-    let block_size_attr = node
-        .attr("block_size")
-        .and_then(Attribute::as_int)
-        .unwrap_or(0);
-
+    let block_size_attr = u32::try_from(spec.block).map_err(|_| QnnError::InvalidConfig {
+        field: "block_size",
+        reason: "QNN block sizes must fit an unsigned 32-bit dimension".into(),
+    })?;
     // Block-wise quantization (ONNX opset 21 `block_size > 0`).
     if block_size_attr > 0 {
         let rank = dims.len();
-        let axis_attr = node.attr("axis").and_then(Attribute::as_int).unwrap_or(1);
+        let axis_attr = spec.axis;
         let norm_axis = normalize_axis(axis_attr, rank, &node_name)? as usize;
         let mut block_size = vec![1u32; rank];
-        block_size[norm_axis] = block_size_attr as u32;
+        block_size[norm_axis] = block_size_attr;
 
         let expected_blocks: usize = dims
             .iter()
             .zip(block_size.iter())
             .map(|(&d, &b)| (d as usize).div_ceil(b as usize))
-            .product();
+            .try_fold(1usize, usize::checked_mul)
+            .ok_or_else(|| QnnError::InvalidConfig {
+                field: "block_size",
+                reason: "block count overflows host dimensions".into(),
+            })?;
         if scales.len() != expected_blocks {
             return Err(QnnError::InvalidConfig {
                 field: "block_size",
@@ -393,7 +431,7 @@ pub fn extract_qdq_encoding(
         let scale_offsets: Vec<(f32, i32)> = scales
             .into_iter()
             .zip(zps)
-            .map(|(s, zp)| (s.max(f32::MIN_POSITIVE), -zp))
+            .map(|(s, zp)| (s, -zp))
             .collect();
         return Ok((
             qnn_dtype,
@@ -412,7 +450,7 @@ pub fn extract_qdq_encoding(
         return Ok((
             qnn_dtype,
             QuantEncoding::ScaleOffset {
-                scale: scales[0].max(f32::MIN_POSITIVE),
+                scale: scales[0],
                 offset: -zps[0],
             },
         ));
@@ -421,7 +459,7 @@ pub fn extract_qdq_encoding(
         return Ok((
             qnn_dtype,
             QuantEncoding::ScaleOffset {
-                scale: scales[0].max(f32::MIN_POSITIVE),
+                scale: scales[0],
                 offset: -zps[0],
             },
         ));
@@ -429,7 +467,7 @@ pub fn extract_qdq_encoding(
 
     // Per-axis quantization (`QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET` or
     // `QNN_QUANTIZATION_ENCODING_BW_AXIS_SCALE_OFFSET` for 4-bit).
-    let axis_attr = node.attr("axis").and_then(Attribute::as_int).unwrap_or(1);
+    let axis_attr = spec.axis;
     let norm_axis = normalize_axis(axis_attr, dims.len(), &node_name)? as i32;
     if matches!(q_onnx_dtype, DataType::Int4 | DataType::Uint4) {
         let offsets: Vec<i32> = zps.into_iter().map(|zp| -zp).collect();
@@ -439,10 +477,7 @@ pub fn extract_qdq_encoding(
             QuantEncoding::BwAxisScaleOffset {
                 bitwidth: 4,
                 axis: norm_axis,
-                scales: scales
-                    .into_iter()
-                    .map(|s| s.max(f32::MIN_POSITIVE))
-                    .collect(),
+                scales,
                 offsets: if all_zero { None } else { Some(offsets) },
             },
         ));
@@ -450,7 +485,7 @@ pub fn extract_qdq_encoding(
     let scale_offsets: Vec<(f32, i32)> = scales
         .into_iter()
         .zip(zps)
-        .map(|(s, zp)| (s.max(f32::MIN_POSITIVE), -zp))
+        .map(|(s, zp)| (s, -zp))
         .collect();
     Ok((
         qnn_dtype,
@@ -767,156 +802,201 @@ fn build_bw_float_block_matmul(
         );
     }
 
-    let [leading @ .., m, k] = act_tensor.dims() else {
-        return Err("BW_FLOAT_BLOCK activation must have rank at least two");
-    };
-    let [out_leading @ .., out_m, n] = out_tensor.dims() else {
-        return Err("BW_FLOAT_BLOCK output must have rank at least two");
-    };
-    if leading != out_leading
-        || m != out_m
-        || *k as usize != affine.k
-        || *n as usize != affine.n
-        || act_tensor.dims().contains(&0)
-        || !affine.k.is_multiple_of(affine.block)
-    {
-        return Err("BW_FLOAT_BLOCK needs matching, nonempty MatMul shapes and complete K blocks");
+    BlockProjection {
+        weight: affine.weight,
+        scale: affine.scale,
+        zero_point: affine.zero_point,
+        transposed: affine.transposed,
+        k: affine.k,
+        n: affine.n,
+        block: affine.block,
     }
-    let batch = leading
-        .iter()
-        .try_fold(1u32, |acc, &dim| acc.checked_mul(dim))
-        .ok_or("BW_FLOAT_BLOCK batch extent exceeds u32")?;
-    if [*k, *n].into_iter().any(|width| {
-        batch
-            .checked_mul(*m)
-            .and_then(|rows| rows.checked_mul(width))
-            .and_then(|elements| elements.checked_mul(2))
-            .is_none()
-    }) {
-        return Err("BW_FLOAT_BLOCK A16 buffers must fit in the QNN V1 byte count");
-    }
-
-    let numel = k
-        .checked_mul(*n)
-        .ok_or("BW_FLOAT_BLOCK weights exceed the QNN V1 byte count")? as usize;
-    let packed = immutable_bytes(graph, affine.weight, resolver)
-        .filter(|bytes| bytes.len() == codes.packed_len(numel))
-        .ok_or(
-            "BW_FLOAT_BLOCK needs an immutable initializer with all signed weight coefficients",
-        )?;
-    let weight = match codes {
-        BwFloatBlockCodes::Int4(unpacked) if unpacked.len() == numel => unpacked,
-        BwFloatBlockCodes::Int4(_) => {
-            return Err("BW_FLOAT_BLOCK needs one sign-extended byte per INT4 coefficient");
-        }
-        BwFloatBlockCodes::Int8 => packed,
-    };
-    let blocks = affine.k / affine.block;
-    let entries = affine.n * blocks;
-    let (scales, remainder) = immutable_bytes(graph, affine.scale, resolver)
-        .ok_or("BW_FLOAT_BLOCK needs immutable block scales")?
-        .as_chunks::<2>();
-    if scales.len() != entries || !remainder.is_empty() {
-        return Err("BW_FLOAT_BLOCK needs one FP16 scale per declared weight block");
-    }
-    let zero_points = affine
-        .zero_point
-        .map(|id| {
-            let packed = immutable_bytes(graph, id, resolver)
-                .filter(|bytes| bytes.len() == codes.packed_len(entries))
-                .ok_or("BW_FLOAT_BLOCK needs one immutable, weight-typed zero point per block")?;
-            match codes {
-                BwFloatBlockCodes::Int4(_) => {
-                    unpack_4bit_weight_to_8bit_container(DataType::Int4, packed, entries)
-                        .map(|(_, unpacked)| Cow::Owned(unpacked))
-                        .ok_or("BW_FLOAT_BLOCK could not unpack the signed INT4 zero points")
-                }
-                BwFloatBlockCodes::Int8 => Ok(Cow::Borrowed(packed)),
-            }
-        })
-        .transpose()?;
-    let bitwidth = codes.bitwidth();
-    let (min_code, max_code) = bitwidth.code_bounds();
-    // The QNN weight is row-major [K, N], but its scale/offset table is [N, K / block].
-    let mut scale_offsets = Vec::with_capacity(entries);
-    for channel in 0..affine.n {
-        for block in 0..blocks {
-            let i = if affine.transposed {
-                channel * blocks + block
-            } else {
-                block * affine.n + channel
-            };
-            let scale = f16_le_to_f32(scales[i]);
-            let zp = zero_points
-                .as_deref()
-                .map_or(0, |bytes| i32::from(bytes[i] as i8));
-            if !finite_fp16_affine_range(scale, zp, min_code, max_code) {
-                return Err(
-                    "BW_FLOAT_BLOCK weight scales must be positive with a finite FP16 range",
-                );
-            }
-            scale_offsets.push((scale, (-zp) as f32));
-        }
-    }
-    let weight = LoweredTensor::StaticConstant {
-        name: format!("qnn_{}_signed_block_weight", matmul.0),
-        data_type: QNN_DATATYPE_SFIXED_POINT_8,
-        dims: vec![1, 1, *k, *n],
-        quant: QuantEncoding::BwFloatBlock {
-            bitwidth,
-            block_size: [1, 1, affine.block as u32, 1],
-            scale_offsets,
-        },
-        bytes: if affine.transposed {
-            transpose_2d_u8(weight, affine.n, affine.k)
-        } else {
-            weight.to_vec()
-        },
-    };
-    let internal = |suffix, dims| LoweredTensor::Internal {
-        name: format!("qnn_{}_block_{suffix}", matmul.0),
-        data_type: QNN_DATATYPE_FLOAT_16,
-        dims,
-        quant: QuantEncoding::None,
-    };
-    let act_fp16 = internal("a_fp16", act_tensor.dims().to_vec());
-    let act_4d = internal("a_4d", vec![batch, 1, *m, *k]);
-    let out_4d = internal("y_4d", vec![batch, 1, *m, *n]);
-    let out_fp16 = internal("y_fp16", out_tensor.dims().to_vec());
-    let unary = |suffix, qnn_op_type, input, output| LoweredQnnOp {
-        name: format!("qnn_{}_block_{suffix}", matmul.0),
-        qnn_op_type,
-        params: vec![],
-        inputs: vec![input],
-        outputs: vec![output],
-    };
-    Ok(LoweredUnit {
+    .build(
+        graph,
+        matmul,
+        codes,
+        resolver,
         consumed_nodes,
-        ops: vec![
-            unary("Dequantize", "Dequantize", act_tensor, act_fp16.clone()),
-            unary("ReshapeInput", "Reshape", act_fp16, act_4d.clone()),
-            LoweredQnnOp {
-                name: format!("qnn_{}_QdqMatMulBwFloatBlock", matmul.0),
-                qnn_op_type: "MatMul",
-                params: vec![
-                    QnnParamSpec::ScalarBool {
-                        name: "transpose_in0",
-                        value: false,
-                    },
-                    QnnParamSpec::ScalarBool {
-                        name: "transpose_in1",
-                        value: false,
-                    },
-                ],
-                inputs: vec![act_4d, weight],
-                outputs: vec![out_4d.clone()],
-            },
-            unary("ReshapeOutput", "Reshape", out_4d, out_fp16.clone()),
-            unary("Quantize", "Quantize", out_fp16, out_tensor),
-        ],
-    })
+        (act_tensor, out_tensor),
+    )
 }
 
+/// Only geometry and live operands reach physical block selection.
+/// Source closure and node ownership are checked before forming this request.
+struct BlockProjection {
+    weight: ValueId,
+    scale: ValueId,
+    zero_point: Option<ValueId>,
+    transposed: bool,
+    k: usize,
+    n: usize,
+    block: usize,
+}
+impl BlockProjection {
+    fn build(
+        &self,
+        graph: &Graph,
+        matmul: NodeId,
+        codes: BwFloatBlockCodes<'_>,
+        resolver: Option<&dyn InitializerResolver>,
+        consumed_nodes: Vec<NodeId>,
+        (act_tensor, out_tensor): (LoweredTensor, LoweredTensor),
+    ) -> std::result::Result<LoweredUnit, &'static str> {
+        let affine = self;
+        let [leading @ .., m, k] = act_tensor.dims() else {
+            return Err("BW_FLOAT_BLOCK activation must have rank at least two");
+        };
+        let [out_leading @ .., out_m, n] = out_tensor.dims() else {
+            return Err("BW_FLOAT_BLOCK output must have rank at least two");
+        };
+        if leading != out_leading
+            || m != out_m
+            || *k as usize != affine.k
+            || *n as usize != affine.n
+            || act_tensor.dims().contains(&0)
+            || !affine.k.is_multiple_of(affine.block)
+        {
+            return Err(
+                "BW_FLOAT_BLOCK needs matching, nonempty MatMul shapes and complete K blocks",
+            );
+        }
+        let batch = leading
+            .iter()
+            .try_fold(1u32, |acc, &dim| acc.checked_mul(dim))
+            .ok_or("BW_FLOAT_BLOCK batch extent exceeds u32")?;
+        if [*k, *n].into_iter().any(|width| {
+            batch
+                .checked_mul(*m)
+                .and_then(|rows| rows.checked_mul(width))
+                .and_then(|elements| elements.checked_mul(2))
+                .is_none()
+        }) {
+            return Err("BW_FLOAT_BLOCK A16 buffers must fit in the QNN V1 byte count");
+        }
+
+        let numel =
+            k.checked_mul(*n)
+                .ok_or("BW_FLOAT_BLOCK weights exceed the QNN V1 byte count")? as usize;
+        let packed = immutable_bytes(graph, affine.weight, resolver)
+            .filter(|bytes| bytes.len() == codes.packed_len(numel))
+            .ok_or(
+                "BW_FLOAT_BLOCK needs an immutable initializer with all signed weight coefficients",
+            )?;
+        let weight = match codes {
+            BwFloatBlockCodes::Int4(unpacked) if unpacked.len() == numel => unpacked,
+            BwFloatBlockCodes::Int4(_) => {
+                return Err("BW_FLOAT_BLOCK needs one sign-extended byte per INT4 coefficient");
+            }
+            BwFloatBlockCodes::Int8 => packed,
+        };
+        let blocks = affine.k / affine.block;
+        let entries = affine.n * blocks;
+        let (scales, remainder) = immutable_bytes(graph, affine.scale, resolver)
+            .ok_or("BW_FLOAT_BLOCK needs immutable block scales")?
+            .as_chunks::<2>();
+        if scales.len() != entries || !remainder.is_empty() {
+            return Err("BW_FLOAT_BLOCK needs one FP16 scale per declared weight block");
+        }
+        let zero_points = affine
+            .zero_point
+            .map(|id| {
+                let packed = immutable_bytes(graph, id, resolver)
+                    .filter(|bytes| bytes.len() == codes.packed_len(entries))
+                    .ok_or(
+                        "BW_FLOAT_BLOCK needs one immutable, weight-typed zero point per block",
+                    )?;
+                match codes {
+                    BwFloatBlockCodes::Int4(_) => {
+                        unpack_4bit_weight_to_8bit_container(DataType::Int4, packed, entries)
+                            .map(|(_, unpacked)| Cow::Owned(unpacked))
+                            .ok_or("BW_FLOAT_BLOCK could not unpack the signed INT4 zero points")
+                    }
+                    BwFloatBlockCodes::Int8 => Ok(Cow::Borrowed(packed)),
+                }
+            })
+            .transpose()?;
+        let bitwidth = codes.bitwidth();
+        let (min_code, max_code) = bitwidth.code_bounds();
+        // The QNN weight is row-major [K, N], but its scale/offset table is [N, K / block].
+        let mut scale_offsets = Vec::with_capacity(entries);
+        for channel in 0..affine.n {
+            for block in 0..blocks {
+                let i = if affine.transposed {
+                    channel * blocks + block
+                } else {
+                    block * affine.n + channel
+                };
+                let scale = f16_le_to_f32(scales[i]);
+                let zp = zero_points
+                    .as_deref()
+                    .map_or(0, |bytes| i32::from(bytes[i] as i8));
+                if !finite_fp16_affine_range(scale, zp, min_code, max_code) {
+                    return Err(
+                        "BW_FLOAT_BLOCK weight scales must be positive with a finite FP16 range",
+                    );
+                }
+                scale_offsets.push((scale, (-zp) as f32));
+            }
+        }
+        let weight = LoweredTensor::StaticConstant {
+            name: format!("qnn_{}_signed_block_weight", matmul.0),
+            data_type: QNN_DATATYPE_SFIXED_POINT_8,
+            dims: vec![1, 1, *k, *n],
+            quant: QuantEncoding::BwFloatBlock {
+                bitwidth,
+                block_size: [1, 1, affine.block as u32, 1],
+                scale_offsets,
+            },
+            bytes: if affine.transposed {
+                transpose_2d_u8(weight, affine.n, affine.k)
+            } else {
+                weight.to_vec()
+            },
+        };
+        let internal = |suffix, dims| LoweredTensor::Internal {
+            name: format!("qnn_{}_block_{suffix}", matmul.0),
+            data_type: QNN_DATATYPE_FLOAT_16,
+            dims,
+            quant: QuantEncoding::None,
+        };
+        let act_fp16 = internal("a_fp16", act_tensor.dims().to_vec());
+        let act_4d = internal("a_4d", vec![batch, 1, *m, *k]);
+        let out_4d = internal("y_4d", vec![batch, 1, *m, *n]);
+        let out_fp16 = internal("y_fp16", out_tensor.dims().to_vec());
+        let unary = |suffix, qnn_op_type, input, output| LoweredQnnOp {
+            name: format!("qnn_{}_block_{suffix}", matmul.0),
+            qnn_op_type,
+            params: vec![],
+            inputs: vec![input],
+            outputs: vec![output],
+        };
+        Ok(LoweredUnit {
+            consumed_nodes,
+            ops: vec![
+                unary("Dequantize", "Dequantize", act_tensor, act_fp16.clone()),
+                unary("ReshapeInput", "Reshape", act_fp16, act_4d.clone()),
+                LoweredQnnOp {
+                    name: format!("qnn_{}_QdqMatMulBwFloatBlock", matmul.0),
+                    qnn_op_type: "MatMul",
+                    params: vec![
+                        QnnParamSpec::ScalarBool {
+                            name: "transpose_in0",
+                            value: false,
+                        },
+                        QnnParamSpec::ScalarBool {
+                            name: "transpose_in1",
+                            value: false,
+                        },
+                    ],
+                    inputs: vec![act_4d, weight],
+                    outputs: vec![out_4d.clone()],
+                },
+                unary("ReshapeOutput", "Reshape", out_4d, out_fp16.clone()),
+                unary("Quantize", "Quantize", out_fp16, out_tensor),
+            ],
+        })
+    }
+}
 /// Transpose a 2-D `[d0, d1]` quantization encoding into `[d1, d0]`.
 fn transpose_2d_quant_encoding(quant: &QuantEncoding, d0: usize, d1: usize) -> QuantEncoding {
     match quant {
@@ -1230,7 +1310,7 @@ pub fn try_lower_qdq_matmul(
     let (act_tensor, act_is_qdq) = if let Some(pair) = qdq_map.get(act_vid)
         && !already_claimed.contains(&pair.dq_node)
     {
-        if graph.num_uses(*act_vid) == 1 && !graph.value(*act_vid).is_graph_output() {
+        if nxrt_optimizer::selection::private_use(graph, *act_vid).is_some() {
             consumed.push(pair.dq_node);
         }
         (
@@ -1271,9 +1351,7 @@ pub fn try_lower_qdq_matmul(
 
     // Check optional full-QDQ output wrapper: `MatMul -> QuantizeLinear`.
     let out_tensor = if act_is_qdq
-        && graph.num_uses(*out_vid) == 1
-        && !graph.value(*out_vid).is_graph_output()
-        && let Some(&consumer_id) = graph.consumers(*out_vid).first()
+        && let Some((consumer_id, _)) = nxrt_optimizer::selection::private_use(graph, *out_vid)
         && !already_claimed.contains(&consumer_id)
         && graph.node(consumer_id).is_default_domain()
         && graph.node(consumer_id).op_type == "QuantizeLinear"
@@ -1314,40 +1392,111 @@ pub fn try_lower_qdq_matmul(
         }
     };
 
-    let weight_name = graph
-        .value(weight_vid)
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("w_qdq_{}", weight_vid.0));
-    let weight_onnx_dt = graph.value(weight_vid).dtype();
-    let numel: usize = weight_dims.iter().map(|&d| d as usize).product();
-    // Qualcomm QNN backends (HTP/GPU) store 4-bit quantized static weights in 8-bit
-    // containers (`QNN_DATATYPE_SFIXED_POINT_8` / `UFIXED_POINT_8`) per `QnnTypes.h`.
-    let (final_weight_dt, final_weight_bytes) = if let Some((dt8, unpacked)) =
-        unpack_4bit_weight_to_8bit_container(weight_onnx_dt, weight_bytes, numel)
-    {
-        (dt8, unpacked)
-    } else {
-        (weight_qnn_dtype, weight_bytes.to_vec())
-    };
-    // Candidate 1 (preferred on HTP for arbitrary-rank activations with block-quantized
-    // weights): `qti.aisw::MatMul(act, w[LPBQ])` using HTP V73+ `BlockwiseExpansion`
-    // (HTP stores 4-bit LPBQ weights in `SFIXED_POINT_8` / `UFIXED_POINT_8` containers
-    // and expects `[K, N]` with `axis = 1, transpose_in1 = false`).
-    if backend == QnnBackendKind::Htp
-        && let QuantEncoding::Block { .. } = &weight_quant
-    {
-        let (lpbq_dims, lpbq_bytes, lpbq_src_quant, lpbq_trans_b) =
-            if transpose_rhs && weight_dims.len() == 2 {
-                let n = weight_dims[0] as usize;
-                let k = weight_dims[1] as usize;
-                if final_weight_bytes.len() == n * k {
-                    (
-                        vec![weight_dims[1], weight_dims[0]],
-                        transpose_2d_u8(&final_weight_bytes, n, k),
-                        transpose_2d_quant_encoding(&weight_quant, n, k),
-                        false,
-                    )
+    WeightRequest {
+        matmul,
+        weight_vid,
+        weight_dims,
+        weight_bytes,
+        weight_quant,
+        weight_qnn_dtype,
+        act_tensor,
+        out_tensor,
+        consumed,
+        compute: graph.value(*out_vid).dtype(),
+        transpose_rhs,
+    }
+    .select(
+        runtime,
+        graph,
+        resolver,
+        bw_float_block_affine.is_some_and(|a| a.bits == BwFloatBlockBitwidth::Int4 as u8),
+        try_bw_float_block,
+    )
+}
+
+struct WeightRequest<'a> {
+    matmul: &'a Node,
+    weight_vid: ValueId,
+    weight_dims: Vec<u32>,
+    weight_bytes: &'a [u8],
+    weight_quant: QuantEncoding,
+    weight_qnn_dtype: Qnn_DataType_t,
+    act_tensor: LoweredTensor,
+    out_tensor: LoweredTensor,
+    consumed: Vec<NodeId>,
+    compute: DataType,
+    transpose_rhs: bool,
+}
+impl WeightRequest<'_> {
+    fn select(
+        self,
+        runtime: &QnnRuntime,
+        graph: &Graph,
+        resolver: Option<&dyn InitializerResolver>,
+        probe_int4: bool,
+        try_bw_float_block: impl Fn(BwFloatBlockCodes<'_>) -> Option<LoweredUnit>,
+    ) -> Option<Result<LoweredUnit>> {
+        let Self {
+            matmul,
+            weight_vid,
+            weight_dims,
+            weight_bytes,
+            weight_quant,
+            weight_qnn_dtype,
+            act_tensor,
+            out_tensor,
+            consumed,
+            compute,
+            transpose_rhs,
+        } = self;
+        let backend = runtime.backend();
+        let weight_name = graph
+            .value(weight_vid)
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("w_qdq_{}", weight_vid.0));
+        let weight_onnx_dt = graph.value(weight_vid).dtype();
+        let numel = weight_dims
+            .iter()
+            .try_fold(1usize, |p, &d| p.checked_mul(d as usize))?;
+        if weight_onnx_dt.checked_storage_bytes(numel)? != weight_bytes.len() {
+            return None;
+        }
+        // Qualcomm QNN backends (HTP/GPU) store 4-bit quantized static weights in 8-bit
+        // containers (`QNN_DATATYPE_SFIXED_POINT_8` / `UFIXED_POINT_8`) per `QnnTypes.h`.
+        let (final_weight_dt, final_weight_bytes) = if let Some((dt8, unpacked)) =
+            unpack_4bit_weight_to_8bit_container(weight_onnx_dt, weight_bytes, numel)
+        {
+            (dt8, unpacked)
+        } else {
+            (weight_qnn_dtype, weight_bytes.to_vec())
+        };
+        // Candidate 1 (preferred on HTP for arbitrary-rank activations with block-quantized
+        // weights): `qti.aisw::MatMul(act, w[LPBQ])` using HTP V73+ `BlockwiseExpansion`
+        // (HTP stores 4-bit LPBQ weights in `SFIXED_POINT_8` / `UFIXED_POINT_8` containers
+        // and expects `[K, N]` with `axis = 1, transpose_in1 = false`).
+        if backend == QnnBackendKind::Htp
+            && let QuantEncoding::Block { .. } = &weight_quant
+        {
+            let (lpbq_dims, lpbq_bytes, lpbq_src_quant, lpbq_trans_b) =
+                if transpose_rhs && weight_dims.len() == 2 {
+                    let n = weight_dims[0] as usize;
+                    let k = weight_dims[1] as usize;
+                    if final_weight_bytes.len() == n * k {
+                        (
+                            vec![weight_dims[1], weight_dims[0]],
+                            transpose_2d_u8(&final_weight_bytes, n, k),
+                            transpose_2d_quant_encoding(&weight_quant, n, k),
+                            false,
+                        )
+                    } else {
+                        (
+                            weight_dims.clone(),
+                            final_weight_bytes.clone(),
+                            weight_quant.clone(),
+                            transpose_rhs,
+                        )
+                    }
                 } else {
                     (
                         weight_dims.clone(),
@@ -1355,32 +1504,77 @@ pub fn try_lower_qdq_matmul(
                         weight_quant.clone(),
                         transpose_rhs,
                     )
+                };
+            if let QuantEncoding::Block {
+                block_size,
+                scale_offsets,
+            } = &lpbq_src_quant
+                && let Some(lpbq_quant) = block_2d_to_lpbq(&lpbq_dims, block_size, scale_offsets)
+            {
+                let lpbq_weight = LoweredTensor::StaticConstant {
+                    name: format!("{weight_name}_lpbq"),
+                    data_type: final_weight_dt,
+                    dims: lpbq_dims,
+                    quant: lpbq_quant,
+                    bytes: lpbq_bytes,
+                };
+                let lpbq_unit = LoweredUnit {
+                    consumed_nodes: consumed.clone(),
+                    ops: vec![LoweredQnnOp {
+                        name: format!("qnn_{}_QdqMatMulLpbq", matmul.id().0),
+                        qnn_op_type: "MatMul",
+                        params: vec![
+                            QnnParamSpec::ScalarBool {
+                                name: "transpose_in0",
+                                value: false,
+                            },
+                            QnnParamSpec::ScalarBool {
+                                name: "transpose_in1",
+                                value: lpbq_trans_b,
+                            },
+                        ],
+                        inputs: vec![act_tensor.clone(), lpbq_weight],
+                        outputs: vec![out_tensor.clone()],
+                    }],
+                };
+                if validate_lowered_unit(runtime, graph, resolver, &lpbq_unit).is_ok() {
+                    return Some(Ok(lpbq_unit));
                 }
-            } else {
-                (
-                    weight_dims.clone(),
-                    final_weight_bytes.clone(),
-                    weight_quant.clone(),
-                    transpose_rhs,
-                )
-            };
-        if let QuantEncoding::Block {
-            block_size,
-            scale_offsets,
-        } = &lpbq_src_quant
-            && let Some(lpbq_quant) = block_2d_to_lpbq(&lpbq_dims, block_size, scale_offsets)
+            }
+        }
+
+        // Candidate 1B (preferred on HTP for per-channel 4-bit weights): use
+        // `BwAxisScaleOffset { bitwidth: 4 }` inside `SFIXED_POINT_8` container so HTP
+        // packs and executes true W4 weights on HMX.
+        if backend == QnnBackendKind::Htp
+            && matches!(weight_onnx_dt, DataType::Int4 | DataType::Uint4)
+            && let QuantEncoding::AxisScaleOffset {
+                axis,
+                scale_offsets,
+            } = &weight_quant
         {
-            let lpbq_weight = LoweredTensor::StaticConstant {
-                name: format!("{weight_name}_lpbq"),
-                data_type: final_weight_dt,
-                dims: lpbq_dims,
-                quant: lpbq_quant,
-                bytes: lpbq_bytes,
+            let symmetric = scale_offsets.iter().all(|&(_, off)| off == 0);
+            let bw4_quant = QuantEncoding::BwAxisScaleOffset {
+                bitwidth: 4,
+                axis: *axis,
+                scales: scale_offsets.iter().map(|&(s, _)| s).collect(),
+                offsets: if symmetric {
+                    None
+                } else {
+                    Some(scale_offsets.iter().map(|&(_, o)| o).collect())
+                },
             };
-            let lpbq_unit = LoweredUnit {
+            let w_tensor = LoweredTensor::StaticConstant {
+                name: format!("{weight_name}_i8_bw4"),
+                data_type: final_weight_dt,
+                dims: weight_dims.clone(),
+                quant: bw4_quant,
+                bytes: final_weight_bytes.clone(),
+            };
+            let w4_unit = LoweredUnit {
                 consumed_nodes: consumed.clone(),
                 ops: vec![LoweredQnnOp {
-                    name: format!("qnn_{}_QdqMatMulLpbq", matmul.id().0),
+                    name: format!("qnn_{}_QdqMatMulW4", matmul.id().0),
                     qnn_op_type: "MatMul",
                     params: vec![
                         QnnParamSpec::ScalarBool {
@@ -1389,51 +1583,81 @@ pub fn try_lower_qdq_matmul(
                         },
                         QnnParamSpec::ScalarBool {
                             name: "transpose_in1",
-                            value: lpbq_trans_b,
+                            value: transpose_rhs,
                         },
                     ],
-                    inputs: vec![act_tensor.clone(), lpbq_weight],
+                    inputs: vec![act_tensor.clone(), w_tensor],
                     outputs: vec![out_tensor.clone()],
                 }],
             };
-            if validate_lowered_unit(runtime, graph, resolver, &lpbq_unit).is_ok() {
-                return Some(Ok(lpbq_unit));
+            if validate_lowered_unit(runtime, graph, resolver, &w4_unit).is_ok() {
+                return Some(Ok(w4_unit));
             }
         }
-    }
 
-    // Candidate 1B (preferred on HTP for per-channel 4-bit weights): use
-    // `BwAxisScaleOffset { bitwidth: 4 }` inside `SFIXED_POINT_8` container so HTP
-    // packs and executes true W4 weights on HMX.
-    if backend == QnnBackendKind::Htp
-        && matches!(weight_onnx_dt, DataType::Int4 | DataType::Uint4)
-        && let QuantEncoding::AxisScaleOffset {
-            axis,
-            scale_offsets,
-        } = &weight_quant
-    {
-        let symmetric = scale_offsets.iter().all(|&(_, off)| off == 0);
-        let bw4_quant = QuantEncoding::BwAxisScaleOffset {
-            bitwidth: 4,
-            axis: *axis,
-            scales: scale_offsets.iter().map(|&(s, _)| s).collect(),
-            offsets: if symmetric {
-                None
-            } else {
-                Some(scale_offsets.iter().map(|&(_, o)| o).collect())
+        // Candidate 2 (HTP 2-D static block-quantized fallback):
+        // `qti.aisw::FullyConnected(act, w_nk[N, K], keep_dims=true)`.
+        let mut fallback_fc = None;
+        if backend == QnnBackendKind::Htp
+            && act_tensor.dims().len() == 2
+            && matches!(weight_quant, QuantEncoding::Block { .. })
+            && let Some(fc_unit) = try_build_fully_connected_qdq(
+                matmul.id(),
+                &act_tensor,
+                &weight_name,
+                final_weight_dt,
+                &weight_dims,
+                &weight_quant,
+                &final_weight_bytes,
+                transpose_rhs,
+                &out_tensor,
+                &consumed,
+            )
+        {
+            if probe_int4
+                && !matches!(
+                    fc_unit.ops[0].inputs[1].quant(),
+                    QuantEncoding::BlockwiseExpansion { .. }
+                )
+            {
+                fallback_fc = Some(fc_unit);
+            } else if validate_lowered_unit(runtime, graph, resolver, &fc_unit).is_ok() {
+                return Some(Ok(fc_unit));
+            }
+        }
+
+        // Signed INT4 retains exact LPBQ (MatMul or FullyConnected) ahead of the FP16 path.
+        enum Int4 {
+            BlockMatMul,
+            FullyConnected,
+        }
+        if let Some(unit) = nxrt_ep_api::registry::probe_kernel(
+            &[Int4::BlockMatMul, Int4::FullyConnected],
+            |kind| match kind {
+                Int4::BlockMatMul => {
+                    try_bw_float_block(BwFloatBlockCodes::Int4(&final_weight_bytes))
+                }
+                Int4::FullyConnected => fallback_fc
+                    .take()
+                    .filter(|unit| validate_lowered_unit(runtime, graph, resolver, unit).is_ok()),
             },
-        };
-        let w_tensor = LoweredTensor::StaticConstant {
-            name: format!("{weight_name}_i8_bw4"),
+        ) {
+            return Some(Ok(unit));
+        }
+
+        let weight_tensor = LoweredTensor::StaticConstant {
+            name: weight_name,
             data_type: final_weight_dt,
             dims: weight_dims.clone(),
-            quant: bw4_quant,
-            bytes: final_weight_bytes.clone(),
+            quant: weight_quant.clone(),
+            bytes: final_weight_bytes,
         };
-        let w4_unit = LoweredUnit {
+
+        // Candidate 2: Directly fused `qti.aisw::MatMul(act, quantized_weight)`.
+        let fused_unit = LoweredUnit {
             consumed_nodes: consumed.clone(),
             ops: vec![LoweredQnnOp {
-                name: format!("qnn_{}_QdqMatMulW4", matmul.id().0),
+                name: format!("qnn_{}_QdqMatMul", matmul.id().0),
                 qnn_op_type: "MatMul",
                 params: vec![
                     QnnParamSpec::ScalarBool {
@@ -1445,136 +1669,62 @@ pub fn try_lower_qdq_matmul(
                         value: transpose_rhs,
                     },
                 ],
-                inputs: vec![act_tensor.clone(), w_tensor],
+                inputs: vec![act_tensor.clone(), weight_tensor.clone()],
                 outputs: vec![out_tensor.clone()],
             }],
         };
-        if validate_lowered_unit(runtime, graph, resolver, &w4_unit).is_ok() {
-            return Some(Ok(w4_unit));
+        if validate_lowered_unit(runtime, graph, resolver, &fused_unit).is_ok() {
+            return Some(Ok(fused_unit));
         }
-    }
 
-    // Candidate 2 (HTP 2-D static block-quantized fallback):
-    // `qti.aisw::FullyConnected(act, w_nk[N, K], keep_dims=true)`.
-    let mut fallback_fc = None;
-    if backend == QnnBackendKind::Htp
-        && act_tensor.dims().len() == 2
-        && matches!(weight_quant, QuantEncoding::Block { .. })
-        && let Some(fc_unit) = try_build_fully_connected_qdq(
-            matmul.id(),
-            &act_tensor,
-            &weight_name,
-            final_weight_dt,
-            &weight_dims,
-            &weight_quant,
-            &final_weight_bytes,
-            transpose_rhs,
-            &out_tensor,
-            &consumed,
-        )
-    {
-        if bw_float_block_affine.is_some_and(|a| a.bits == BwFloatBlockBitwidth::Int4 as u8)
-            && !matches!(
-                fc_unit.ops[0].inputs[1].quant(),
-                QuantEncoding::BlockwiseExpansion { .. }
-            )
-        {
-            fallback_fc = Some(fc_unit);
-        } else if validate_lowered_unit(runtime, graph, resolver, &fc_unit).is_ok() {
-            return Some(Ok(fc_unit));
-        }
-    }
-
-    // Signed INT4 retains exact LPBQ (MatMul or FullyConnected) ahead of the FP16 path.
-    if let Some(unit) =
-        try_bw_float_block(BwFloatBlockCodes::Int4(&final_weight_bytes)).or_else(|| {
-            fallback_fc.filter(|unit| validate_lowered_unit(runtime, graph, resolver, unit).is_ok())
-        })
-    {
-        return Some(Ok(unit));
-    }
-
-    let weight_tensor = LoweredTensor::StaticConstant {
-        name: weight_name,
-        data_type: final_weight_dt,
-        dims: weight_dims.clone(),
-        quant: weight_quant.clone(),
-        bytes: final_weight_bytes,
-    };
-
-    // Candidate 2: Directly fused `qti.aisw::MatMul(act, quantized_weight)`.
-    let fused_unit = LoweredUnit {
-        consumed_nodes: consumed.clone(),
-        ops: vec![LoweredQnnOp {
-            name: format!("qnn_{}_QdqMatMul", matmul.id().0),
-            qnn_op_type: "MatMul",
-            params: vec![
-                QnnParamSpec::ScalarBool {
-                    name: "transpose_in0",
-                    value: false,
+        // Candidate 2 (dynamic fallback driven by `backendValidateOpConfig`, e.g., for Adreno
+        // `QnnGpu` when direct blocked-INT4 MatMul isn't supported natively): emit
+        // `qti.aisw::Dequantize(quant_weight) -> qti.aisw::MatMul(act, fp_weight)`.
+        let fp_dt = if act_tensor.quant().is_quantized() {
+            onnx_to_qnn_dtype(compute).unwrap_or(crate::ffi::QNN_DATATYPE_FLOAT_16)
+        } else {
+            act_tensor.data_type()
+        };
+        let dequant_w = LoweredTensor::Internal {
+            name: format!("qnn_{}_dq_w", matmul.id().0),
+            data_type: fp_dt,
+            dims: weight_dims,
+            quant: QuantEncoding::None,
+        };
+        let fallback_unit = LoweredUnit {
+            consumed_nodes: consumed,
+            ops: vec![
+                LoweredQnnOp {
+                    name: format!("qnn_{}_WeightDequantize", matmul.id().0),
+                    qnn_op_type: "Dequantize",
+                    params: Vec::new(),
+                    inputs: vec![weight_tensor],
+                    outputs: vec![dequant_w.clone()],
                 },
-                QnnParamSpec::ScalarBool {
-                    name: "transpose_in1",
-                    value: transpose_rhs,
+                LoweredQnnOp {
+                    name: format!("qnn_{}_MatMul", matmul.id().0),
+                    qnn_op_type: "MatMul",
+                    params: vec![
+                        QnnParamSpec::ScalarBool {
+                            name: "transpose_in0",
+                            value: false,
+                        },
+                        QnnParamSpec::ScalarBool {
+                            name: "transpose_in1",
+                            value: transpose_rhs,
+                        },
+                    ],
+                    inputs: vec![act_tensor, dequant_w],
+                    outputs: vec![out_tensor],
                 },
             ],
-            inputs: vec![act_tensor.clone(), weight_tensor.clone()],
-            outputs: vec![out_tensor.clone()],
-        }],
-    };
-    if validate_lowered_unit(runtime, graph, resolver, &fused_unit).is_ok() {
-        return Some(Ok(fused_unit));
-    }
-
-    // Candidate 2 (dynamic fallback driven by `backendValidateOpConfig`, e.g., for Adreno
-    // `QnnGpu` when direct blocked-INT4 MatMul isn't supported natively): emit
-    // `qti.aisw::Dequantize(quant_weight) -> qti.aisw::MatMul(act, fp_weight)`.
-    let fp_dt = if act_tensor.quant().is_quantized() {
-        onnx_to_qnn_dtype(graph.value(*out_vid).dtype())
-            .unwrap_or(crate::ffi::QNN_DATATYPE_FLOAT_16)
-    } else {
-        act_tensor.data_type()
-    };
-    let dequant_w = LoweredTensor::Internal {
-        name: format!("qnn_{}_dq_w", matmul.id().0),
-        data_type: fp_dt,
-        dims: weight_dims,
-        quant: QuantEncoding::None,
-    };
-    let fallback_unit = LoweredUnit {
-        consumed_nodes: consumed,
-        ops: vec![
-            LoweredQnnOp {
-                name: format!("qnn_{}_WeightDequantize", matmul.id().0),
-                qnn_op_type: "Dequantize",
-                params: Vec::new(),
-                inputs: vec![weight_tensor],
-                outputs: vec![dequant_w.clone()],
-            },
-            LoweredQnnOp {
-                name: format!("qnn_{}_MatMul", matmul.id().0),
-                qnn_op_type: "MatMul",
-                params: vec![
-                    QnnParamSpec::ScalarBool {
-                        name: "transpose_in0",
-                        value: false,
-                    },
-                    QnnParamSpec::ScalarBool {
-                        name: "transpose_in1",
-                        value: transpose_rhs,
-                    },
-                ],
-                inputs: vec![act_tensor, dequant_w],
-                outputs: vec![out_tensor],
-            },
-        ],
-    };
-    match validate_lowered_unit(runtime, graph, resolver, &fallback_unit) {
-        Ok(()) => Some(Ok(fallback_unit)),
-        Err(err) => Some(Err(err)),
+        };
+        match validate_lowered_unit(runtime, graph, resolver, &fallback_unit) {
+            Ok(()) => Some(Ok(fallback_unit)),
+            Err(err) => Some(Err(err)),
+        }
     }
 }
-
 fn has_immutable_scalar_qdq_params(
     graph: &Graph,
     node: &Node,
@@ -1611,34 +1761,19 @@ fn has_immutable_scalar_qdq_params(
 
 /// Collapse closed `DequantizeLinear -> Op -> QuantizeLinear` residual chains anchored at
 /// the trailing `QuantizeLinear` using a shared [`MatchSession`].
-pub fn try_lower_qdq_residual_at_quantize(
+pub(super) fn try_lower_qdq_residual_at_quantize(
     runtime: &QnnRuntime,
     graph: &Graph,
     session: &MatchSession<'_>,
     q_node: &Node,
     resolver: Option<&dyn InitializerResolver>,
     already_claimed: &HashSet<NodeId>,
-) -> Option<Result<LoweredUnit>> {
+) -> Option<wire::Proposal> {
+    use wire::{Kind, Source};
     if !q_node.is_default_domain() || q_node.op_type != "QuantizeLinear" {
         return None;
     }
-    let backend = runtime.backend();
     let opts = structural_match_options();
-
-    // Helper: check that `res` (inner op) has no escaping uses outside `q_node`.
-    let inner_op_is_private = |res_id: NodeId| -> bool {
-        let Some(res_out) = graph.node(res_id).outputs().first().copied().flatten() else {
-            return false;
-        };
-        !graph.value(res_out).is_graph_output() && graph.num_uses(res_out) == 1
-    };
-    let dq_is_private = |dq_id: NodeId| -> bool {
-        let Some(dq_out) = graph.node(dq_id).outputs().first().copied().flatten() else {
-            return false;
-        };
-        !graph.value(dq_out).is_graph_output() && graph.num_uses(dq_out) == 1
-    };
-
     if let Ok(Some(matched)) = session.match_at(&QDQ_ACTIVATION_MATMUL_PATTERN, q_node.id(), opts)
         && no_artifacts_or_overload(graph, &matched)
     {
@@ -1712,442 +1847,74 @@ pub fn try_lower_qdq_residual_at_quantize(
             return None;
         }
 
-        let (a_dt, a_enc) = extract_qdq_encoding(backend, graph, a_dq, a_q, resolver).ok()?;
-        let (b_dt, b_enc) = extract_qdq_encoding(backend, graph, b_dq, b_q, resolver).ok()?;
-        let (o_dt, o_enc) = extract_qdq_encoding(backend, graph, q_node, out_q, resolver).ok()?;
-        let a_dims = require_static_dims(backend, graph, a_q).ok()?;
-        let b_dims = require_static_dims(backend, graph, b_q).ok()?;
-        let o_dims = require_static_dims(backend, graph, out_q).ok()?;
-
-        if transpose_rhs && b_dims.len() != 2 {
-            tracing::trace!(
-                ?res_id,
-                ?b_dims,
-                "transposed QDQ MatMul needs physical [N, K] weights"
-            );
-            return None;
+        return Source {
+            op: graph.node(res_id),
+            kind: Kind::MatMul,
+            dq: &[a_dq, b_dq],
+            q: &[q_node],
+            transposed: transpose_rhs,
         }
-
-        let unit = LoweredUnit {
-            consumed_nodes: consumed,
-            ops: vec![LoweredQnnOp {
-                name: format!("qnn_{}_Qdq_ActMatMul", res_id.0),
-                qnn_op_type: "MatMul",
-                params: vec![
-                    QnnParamSpec::ScalarBool {
-                        name: "transpose_in0",
-                        value: false,
-                    },
-                    QnnParamSpec::ScalarBool {
-                        name: "transpose_in1",
-                        value: transpose_rhs,
-                    },
-                ],
-                inputs: vec![
-                    LoweredTensor::OnnxValue {
-                        value_id: a_q,
-                        data_type: a_dt,
-                        dims: a_dims,
-                        quant: a_enc,
-                    },
-                    LoweredTensor::OnnxValue {
-                        value_id: b_q,
-                        data_type: b_dt,
-                        dims: b_dims,
-                        quant: b_enc,
-                    },
-                ],
-                outputs: vec![LoweredTensor::OnnxValue {
-                    value_id: out_q,
-                    data_type: o_dt,
-                    dims: o_dims,
-                    quant: o_enc,
-                }],
-            }],
-        };
-        match validate_lowered_unit(runtime, graph, resolver, &unit) {
-            Ok(()) => return Some(Ok(unit)),
-            Err(error) => tracing::trace!(?res_id, %error, "backend rejected full QDQ MatMul"),
-        }
+        .propose(runtime, graph, resolver, consumed);
     }
 
-    if let Ok(Some(matched)) = session.match_at(&QDQ_BINARY_RESIDUAL_PATTERN, q_node.id(), opts)
-        && no_artifacts_or_overload(graph, &matched)
-    {
-        let res_id = capture_node(&matched, "res").ok()?;
-        let a_dq_id = capture_node(&matched, "a_fp").ok()?;
-        let b_dq_id = capture_node(&matched, "b_fp").ok()?;
-        if !inner_op_is_private(res_id)
-            || already_claimed.contains(&res_id)
-            || already_claimed.contains(&q_node.id())
+    for pattern in [
+        &*QDQ_BINARY_RESIDUAL_PATTERN,
+        &*QDQ_BIAS_ADD_PATTERN,
+        &*QDQ_CONCAT2_PATTERN,
+        &*QDQ_UNARY_RESIDUAL_PATTERN,
+        &*QDQ_RESHAPE_RESIDUAL_PATTERN,
+    ] {
+        let Ok(Some(matched)) = session.match_at(pattern, q_node.id(), opts) else {
+            continue;
+        };
+        if !no_artifacts_or_overload(graph, &matched) {
+            continue;
+        }
+        let op = graph.node(capture_node(&matched, "res").ok()?);
+        let kind = match op.op_type.as_str() {
+            "Add" if capture_value(&matched, "b_const").is_ok() => Kind::Bias,
+            "Add" => Kind::Add,
+            "Sub" => Kind::Sub,
+            "Mul" => Kind::Mul,
+            "Concat" => Kind::Concat,
+            "Relu" => Kind::Relu,
+            "Sigmoid" => Kind::Sigmoid,
+            "Gelu" => Kind::Gelu,
+            "Softmax" => Kind::Softmax,
+            "Transpose" => Kind::Transpose,
+            "Reshape" => Kind::Reshape,
+            _ => continue,
+        };
+        let out = q_node.outputs()[0]?;
+        let mut consumed = vec![op.id(), q_node.id()];
+        if consumed.iter().any(|id| already_claimed.contains(id))
+            || session.first_escaping_use(&consumed, &[out]).is_some()
         {
             return None;
         }
-        let qnn_op_type = match graph.node(res_id).op_type.as_str() {
-            "Add" => "ElementWiseAdd",
-            "Sub" => "ElementWiseSubtract",
-            "Mul" => "ElementWiseMultiply",
-            _ => return None,
-        };
-        let a_dq = graph.node(a_dq_id);
-        let b_dq = graph.node(b_dq_id);
-        let a_q = capture_value(&matched, "a_q").ok()?;
-        let b_q = capture_value(&matched, "b_q").ok()?;
-        let out_q = capture_value(&matched, "out").ok()?;
-
-        let (a_dt, a_enc) = extract_qdq_encoding(backend, graph, a_dq, a_q, resolver).ok()?;
-        let (b_dt, b_enc) = extract_qdq_encoding(backend, graph, b_dq, b_q, resolver).ok()?;
-        let (o_dt, o_enc) = extract_qdq_encoding(backend, graph, q_node, out_q, resolver).ok()?;
-        let a_dims = require_static_dims(backend, graph, a_q).ok()?;
-        let b_dims = require_static_dims(backend, graph, b_q).ok()?;
-        let o_dims = require_static_dims(backend, graph, out_q).ok()?;
-
-        let mut consumed = vec![res_id, q_node.id()];
-        if dq_is_private(a_dq_id) && !already_claimed.contains(&a_dq_id) {
-            consumed.push(a_dq_id);
-        }
-        if b_dq_id != a_dq_id && dq_is_private(b_dq_id) && !already_claimed.contains(&b_dq_id) {
-            consumed.push(b_dq_id);
-        }
-
-        let a_tensor = LoweredTensor::OnnxValue {
-            value_id: a_q,
-            data_type: a_dt,
-            dims: a_dims.clone(),
-            quant: a_enc.clone(),
-        };
-        let b_tensor = LoweredTensor::OnnxValue {
-            value_id: b_q,
-            data_type: b_dt,
-            dims: b_dims.clone(),
-            quant: b_enc.clone(),
-        };
-        let out_tensor = LoweredTensor::OnnxValue {
-            value_id: out_q,
-            data_type: o_dt,
-            dims: o_dims,
-            quant: o_enc,
-        };
-
-        // When one operand is `UFIXED_POINT_8` and the other + output are `UFIXED_POINT_16`
-        // (mixed-precision A8/A16 transformer residual path), insert a single native QNN
-        // `Convert` op (`u8 -> u16`, exact lossless widening) so HTP keeps the residual add
-        // completely inside fixed-point VTCM with zero FP16 round-trip!
-        let mut ops = Vec::with_capacity(2);
-        let (eff_a, eff_b) = if a_dt != b_dt
-            && o_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_16
-            && ((a_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_8
-                && b_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_16)
-                || (b_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_8
-                    && a_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_16))
-        {
-            let widen_u8_to_u16 = |enc: &QuantEncoding| -> QuantEncoding {
-                match *enc {
-                    QuantEncoding::ScaleOffset { scale, offset } => {
-                        // Exact power-of-two IEEE-754 exponent shift (`scale / 256.0`, `offset * 256`)
-                        // avoids mantissa rounding drift; fall back to original encoding if subnormal.
-                        let shifted = scale * (1.0f32 / 256.0);
-                        if shifted.is_normal() && offset.checked_mul(256).is_some() {
-                            QuantEncoding::ScaleOffset {
-                                scale: shifted,
-                                offset: offset * 256,
-                            }
-                        } else {
-                            QuantEncoding::ScaleOffset { scale, offset }
-                        }
-                    }
-                    _ => enc.clone(),
+        let mut dq = Vec::new();
+        for input in op.inputs().iter().take(kind.arity()) {
+            let id = graph.value((*input)?).producer()?;
+            dq.push(graph.node(id));
+            if !already_claimed.contains(&id) && !consumed.contains(&id) {
+                consumed.push(id);
+                if session.first_escaping_use(&consumed, &[out]).is_some() {
+                    consumed.pop();
                 }
-            };
-            if a_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_8 {
-                let wide = LoweredTensor::Internal {
-                    name: format!("qnn_{}_cvt_a_u16", res_id.0),
-                    data_type: crate::ffi::QNN_DATATYPE_UFIXED_POINT_16,
-                    dims: a_dims,
-                    quant: widen_u8_to_u16(&a_enc),
-                };
-                ops.push(LoweredQnnOp {
-                    name: format!("qnn_{}_Qdq_ConvertA", res_id.0),
-                    qnn_op_type: "Convert",
-                    params: Vec::new(),
-                    inputs: vec![a_tensor],
-                    outputs: vec![wide.clone()],
-                });
-                (wide, b_tensor)
-            } else {
-                let wide = LoweredTensor::Internal {
-                    name: format!("qnn_{}_cvt_b_u16", res_id.0),
-                    data_type: crate::ffi::QNN_DATATYPE_UFIXED_POINT_16,
-                    dims: b_dims,
-                    quant: widen_u8_to_u16(&b_enc),
-                };
-                ops.push(LoweredQnnOp {
-                    name: format!("qnn_{}_Qdq_ConvertB", res_id.0),
-                    qnn_op_type: "Convert",
-                    params: Vec::new(),
-                    inputs: vec![b_tensor],
-                    outputs: vec![wide.clone()],
-                });
-                (a_tensor, wide)
             }
-        } else {
-            (a_tensor, b_tensor)
-        };
-
-        ops.push(LoweredQnnOp {
-            name: format!("qnn_{}_Qdq_{qnn_op_type}", res_id.0),
-            qnn_op_type,
-            params: Vec::new(),
-            inputs: vec![eff_a, eff_b],
-            outputs: vec![out_tensor],
-        });
-        let unit = LoweredUnit {
-            consumed_nodes: consumed,
-            ops,
-        };
-        return Some(validate_lowered_unit(runtime, graph, resolver, &unit).map(|()| unit));
-    }
-
-    // Note: `RmsNorm` stays in native FP16/FP32 rather than `UFIXED_POINT_16` to preserve
-    // `epsilon = 1e-6` variance precision across deep transformer stacks (measured 0.00 ms
-    // overhead on Snapdragon X Elite HTP v73 vs quantized `RmsNorm`).
-
-    // Fuse `DQ(a) -> Add(a, static_bias) -> Q(out)` into native `UFIXED_POINT_16`
-    // `ElementWiseAdd` with exact `[min, max]` quantized static bias.
-    if let Ok(Some(matched)) = session.match_at(&QDQ_BIAS_ADD_PATTERN, q_node.id(), opts)
-        && no_artifacts_or_overload(graph, &matched)
-    {
-        let res_id = capture_node(&matched, "res").ok()?;
-        let a_dq_id = capture_node(&matched, "a_fp").ok()?;
-        let b_vid = capture_value(&matched, "b_const").ok()?;
-        if !inner_op_is_private(res_id)
-            || already_claimed.contains(&res_id)
-            || already_claimed.contains(&q_node.id())
-        {
-            return None;
         }
-        let a_dq = graph.node(a_dq_id);
-        let a_q = capture_value(&matched, "a_q").ok()?;
-        let out_q = capture_value(&matched, "out").ok()?;
-        if let Ok((a_dt, a_enc)) = extract_qdq_encoding(backend, graph, a_dq, a_q, resolver)
-            && let Ok((o_dt, o_enc)) = extract_qdq_encoding(backend, graph, q_node, out_q, resolver)
-            && let Ok(a_dims) = require_static_dims(backend, graph, a_q)
-            && let Ok(o_dims) = require_static_dims(backend, graph, out_q)
-            && let Ok(b_dims) = require_static_dims(backend, graph, b_vid)
-            && let Some(bias_f32) = read_const_f32_vec(graph, b_vid, resolver)
+        if let Some(candidate) = (Source {
+            op,
+            kind,
+            dq: &dq,
+            q: &[q_node],
+            transposed: false,
+        })
+        .propose(runtime, graph, resolver, consumed)
         {
-            let (b_bytes, b_enc) = quantize_static_f32_to_u16(&bias_f32);
-            let mut consumed = vec![res_id, q_node.id()];
-            if dq_is_private(a_dq_id) && !already_claimed.contains(&a_dq_id) {
-                consumed.push(a_dq_id);
-            }
-            let unit = LoweredUnit {
-                consumed_nodes: consumed,
-                ops: vec![LoweredQnnOp {
-                    name: format!("qnn_{}_Qdq_BiasAdd", res_id.0),
-                    qnn_op_type: "ElementWiseAdd",
-                    params: Vec::new(),
-                    inputs: vec![
-                        LoweredTensor::OnnxValue {
-                            value_id: a_q,
-                            data_type: a_dt,
-                            dims: a_dims,
-                            quant: a_enc,
-                        },
-                        LoweredTensor::StaticConstant {
-                            name: format!("qnn_{}_bias_u16", res_id.0),
-                            data_type: crate::ffi::QNN_DATATYPE_UFIXED_POINT_16,
-                            dims: b_dims,
-                            quant: b_enc,
-                            bytes: b_bytes,
-                        },
-                    ],
-                    outputs: vec![LoweredTensor::OnnxValue {
-                        value_id: out_q,
-                        data_type: o_dt,
-                        dims: o_dims,
-                        quant: o_enc,
-                    }],
-                }],
-            };
-            if validate_lowered_unit(runtime, graph, resolver, &unit).is_ok() {
-                return Some(Ok(unit));
-            }
+            return Some(candidate);
         }
     }
-
-    // Fuse `Concat(DQ(a), DQ(b)) -> Q(out)` into quantized QNN `Concat`.
-    if let Ok(Some(matched)) = session.match_at(&QDQ_CONCAT2_PATTERN, q_node.id(), opts)
-        && no_artifacts_or_overload(graph, &matched)
-    {
-        let res_id = capture_node(&matched, "res").ok()?;
-        let a_dq_id = capture_node(&matched, "a_fp").ok()?;
-        let b_dq_id = capture_node(&matched, "b_fp").ok()?;
-        if !inner_op_is_private(res_id)
-            || already_claimed.contains(&res_id)
-            || already_claimed.contains(&q_node.id())
-        {
-            return None;
-        }
-        let a_dq = graph.node(a_dq_id);
-        let b_dq = graph.node(b_dq_id);
-        let a_q = capture_value(&matched, "a_q").ok()?;
-        let b_q = capture_value(&matched, "b_q").ok()?;
-        let out_q = capture_value(&matched, "out").ok()?;
-        if let Ok((a_dt, a_enc)) = extract_qdq_encoding(backend, graph, a_dq, a_q, resolver)
-            && let Ok((b_dt, b_enc)) = extract_qdq_encoding(backend, graph, b_dq, b_q, resolver)
-            && let Ok((o_dt, o_enc)) = extract_qdq_encoding(backend, graph, q_node, out_q, resolver)
-            && let Ok(a_dims) = require_static_dims(backend, graph, a_q)
-            && let Ok(b_dims) = require_static_dims(backend, graph, b_q)
-            && let Ok(o_dims) = require_static_dims(backend, graph, out_q)
-        {
-            let res_node = graph.node(res_id);
-            let axis_attr = res_node
-                .attr("axis")
-                .and_then(Attribute::as_int)
-                .unwrap_or(0);
-            let norm_axis = normalize_axis(axis_attr, a_dims.len(), &res_node.name).ok()? as u32;
-            let mut consumed = vec![res_id, q_node.id()];
-            if dq_is_private(a_dq_id) && !already_claimed.contains(&a_dq_id) {
-                consumed.push(a_dq_id);
-            }
-            if b_dq_id != a_dq_id && dq_is_private(b_dq_id) && !already_claimed.contains(&b_dq_id) {
-                consumed.push(b_dq_id);
-            }
-            let unit = LoweredUnit {
-                consumed_nodes: consumed,
-                ops: vec![LoweredQnnOp {
-                    name: format!("qnn_{}_Qdq_Concat", res_id.0),
-                    qnn_op_type: "Concat",
-                    params: vec![QnnParamSpec::ScalarU32 {
-                        name: "axis",
-                        value: norm_axis,
-                    }],
-                    inputs: vec![
-                        LoweredTensor::OnnxValue {
-                            value_id: a_q,
-                            data_type: a_dt,
-                            dims: a_dims,
-                            quant: a_enc,
-                        },
-                        LoweredTensor::OnnxValue {
-                            value_id: b_q,
-                            data_type: b_dt,
-                            dims: b_dims,
-                            quant: b_enc,
-                        },
-                    ],
-                    outputs: vec![LoweredTensor::OnnxValue {
-                        value_id: out_q,
-                        data_type: o_dt,
-                        dims: o_dims,
-                        quant: o_enc,
-                    }],
-                }],
-            };
-            if validate_lowered_unit(runtime, graph, resolver, &unit).is_ok() {
-                return Some(Ok(unit));
-            }
-        }
-    }
-
-    let unary_match = session
-        .match_at(&QDQ_UNARY_RESIDUAL_PATTERN, q_node.id(), opts)
-        .ok()
-        .flatten()
-        .or_else(|| {
-            session
-                .match_at(&QDQ_RESHAPE_RESIDUAL_PATTERN, q_node.id(), opts)
-                .ok()
-                .flatten()
-        });
-    if let Some(matched) = unary_match
-        && no_artifacts_or_overload(graph, &matched)
-    {
-        let res_id = capture_node(&matched, "res").ok()?;
-        let x_dq_id = capture_node(&matched, "x_fp").ok()?;
-        if !inner_op_is_private(res_id)
-            || already_claimed.contains(&res_id)
-            || already_claimed.contains(&q_node.id())
-        {
-            return None;
-        }
-        let res_node = graph.node(res_id);
-        let qnn_op_type = match res_node.op_type.as_str() {
-            "Relu" => "Relu",
-            "Sigmoid" => "Sigmoid",
-            "Gelu" => "Gelu",
-            "Softmax" => "Softmax",
-            "Transpose" => "Transpose",
-            "Reshape" => "Reshape",
-            _ => return None,
-        };
-        let x_dq = graph.node(x_dq_id);
-        let x_q = capture_value(&matched, "x_q").ok()?;
-        let out_q = capture_value(&matched, "out").ok()?;
-
-        let (x_dt, x_enc) = extract_qdq_encoding(backend, graph, x_dq, x_q, resolver).ok()?;
-        let (o_dt, o_enc) = extract_qdq_encoding(backend, graph, q_node, out_q, resolver).ok()?;
-        let x_dims = require_static_dims(backend, graph, x_q).ok()?;
-        let o_dims = require_static_dims(backend, graph, out_q).ok()?;
-
-        let mut params = Vec::new();
-        if qnn_op_type == "Softmax" {
-            let axis_attr = res_node
-                .attr("axis")
-                .and_then(Attribute::as_int)
-                .unwrap_or(-1);
-            let norm_axis = normalize_axis(axis_attr, x_dims.len(), &res_node.name).ok()? as u32;
-            params.push(QnnParamSpec::ScalarU32 {
-                name: "axis",
-                value: norm_axis,
-            });
-            params.push(QnnParamSpec::ScalarF32 {
-                name: "beta",
-                value: 1.0,
-            });
-        } else if qnn_op_type == "Transpose" {
-            let perm: Vec<u32> = if let Some(p) = res_node.attr("perm").and_then(Attribute::as_ints)
-            {
-                p.iter().map(|&v| v as u32).collect()
-            } else {
-                (0..x_dims.len()).rev().map(|i| i as u32).collect()
-            };
-            params.push(QnnParamSpec::TensorU32 {
-                name: "perm",
-                dims: vec![perm.len() as u32],
-                values: perm,
-            });
-        }
-
-        let mut consumed = vec![res_id, q_node.id()];
-        if dq_is_private(x_dq_id) && !already_claimed.contains(&x_dq_id) {
-            consumed.push(x_dq_id);
-        }
-
-        let unit = LoweredUnit {
-            consumed_nodes: consumed,
-            ops: vec![LoweredQnnOp {
-                name: format!("qnn_{}_Qdq_{qnn_op_type}", res_id.0),
-                qnn_op_type,
-                params,
-                inputs: vec![LoweredTensor::OnnxValue {
-                    value_id: x_q,
-                    data_type: x_dt,
-                    dims: x_dims,
-                    quant: x_enc,
-                }],
-                outputs: vec![LoweredTensor::OnnxValue {
-                    value_id: out_q,
-                    data_type: o_dt,
-                    dims: o_dims,
-                    quant: o_enc,
-                }],
-            }],
-        };
-        return Some(validate_lowered_unit(runtime, graph, resolver, &unit).map(|()| unit));
-    }
-
     None
 }
 
@@ -2182,123 +1949,52 @@ pub(crate) fn quantize_static_f32_to_u16(vals: &[f32]) -> (Vec<u8>, QuantEncodin
 
 /// Fuse `DQ(x) -> Split(x) -> [Q(y_0), Q(y_1), ...]` when every `Split` output feeds a
 /// private `QuantizeLinear`, keeping `Split` natively quantized (`UFIXED_POINT_16`/`8`).
-pub fn try_lower_qdq_split(
+pub(super) fn try_lower_qdq_split(
     runtime: &QnnRuntime,
     graph: &Graph,
     split_node: &Node,
     resolver: Option<&dyn InitializerResolver>,
     already_claimed: &HashSet<NodeId>,
-) -> Option<Result<LoweredUnit>> {
+) -> Option<wire::Proposal> {
     if !split_node.is_default_domain()
         || split_node.op_type != "Split"
-        || !split_node.overload.is_empty()
-        || split_node.has_runtime_artifact()
         || already_claimed.contains(&split_node.id())
+        || split_node.outputs().is_empty()
     {
         return None;
     }
-    let backend = runtime.backend();
-    let x_fp = split_node.inputs().first().copied().flatten()?;
-    let x_dq_id = graph.value(x_fp).producer()?;
-    let x_dq = graph.node(x_dq_id);
-    if !x_dq.is_default_domain() || x_dq.op_type != "DequantizeLinear" {
+    let x = split_node.inputs().first().copied().flatten()?;
+    let dq = graph.node(graph.value(x).producer()?);
+    if dq.op_type != "DequantizeLinear" {
         return None;
     }
-    let x_q = x_dq.inputs().first().copied().flatten()?;
-    let (x_dt, x_enc) = extract_qdq_encoding(backend, graph, x_dq, x_q, resolver).ok()?;
-    let x_dims = require_static_dims(backend, graph, x_q).ok()?;
-
     let mut consumed = vec![split_node.id()];
-    if !graph.value(x_fp).is_graph_output()
-        && graph.num_uses(x_fp) == 1
-        && !already_claimed.contains(&x_dq_id)
+    if nxrt_optimizer::selection::private_use(graph, x).is_some()
+        && !already_claimed.contains(&dq.id())
     {
-        consumed.push(x_dq_id);
+        consumed.push(dq.id());
     }
-
-    let axis_attr = split_node
-        .attr("axis")
-        .and_then(Attribute::as_int)
-        .unwrap_or(0);
-    let norm_axis = normalize_axis(axis_attr, x_dims.len(), &split_node.name).ok()?;
-
-    // If optional ONNX `split` input (slot 1) is supplied, require it to be a static
-    // constant whose entries match the static output shapes along `norm_axis`.
-    let explicit_splits: Option<Vec<i64>> =
-        if let Some(split_vid) = split_node.inputs().get(1).copied().flatten() {
-            let vals = crate::lowering::read_const_i64_vec(graph, split_vid, resolver)?;
-            if vals.len() != split_node.outputs().len() || vals.iter().any(|&v| v < 0) {
-                return None;
-            }
-            Some(vals)
-        } else {
-            None
-        };
-
-    let mut q_outputs = Vec::with_capacity(split_node.outputs().len());
-    let mut split_indices = Vec::new();
-    let mut running = 0u32;
-    let num_outs = split_node.outputs().len();
-    for (i, out_slot) in split_node.outputs().iter().enumerate() {
-        let out_fp = (*out_slot)?;
-        if graph.value(out_fp).is_graph_output() || graph.num_uses(out_fp) != 1 {
-            return None;
-        }
-        let &q_id = graph.consumers(out_fp).first()?;
-        if already_claimed.contains(&q_id) {
-            return None;
-        }
-        let q_node = graph.node(q_id);
-        if !q_node.is_default_domain() || q_node.op_type != "QuantizeLinear" {
-            return None;
-        }
-        let out_q = q_node.outputs().first().copied().flatten()?;
-        let (o_dt, o_enc) = extract_qdq_encoding(backend, graph, q_node, out_q, resolver).ok()?;
-        let o_dims = require_static_dims(backend, graph, out_q).ok()?;
-        if let Some(ref splits) = explicit_splits
-            && splits[i] != o_dims[norm_axis as usize] as i64
+    let mut q = Vec::new();
+    for output in split_node.outputs() {
+        let (id, _) = nxrt_optimizer::selection::private_use(graph, (*output)?)?;
+        let n = graph.node(id);
+        if already_claimed.contains(&id)
+            || n.op_type != "QuantizeLinear"
+            || n.inputs().first() != Some(output)
         {
             return None;
         }
-        if i + 1 < num_outs {
-            running += o_dims[norm_axis as usize];
-            split_indices.push(running);
-        }
-        consumed.push(q_id);
-        q_outputs.push(LoweredTensor::OnnxValue {
-            value_id: out_q,
-            data_type: o_dt,
-            dims: o_dims,
-            quant: o_enc,
-        });
+        consumed.push(id);
+        q.push(n);
     }
-
-    let unit = LoweredUnit {
-        consumed_nodes: consumed,
-        ops: vec![LoweredQnnOp {
-            name: format!("qnn_{}_Qdq_Split", split_node.id().0),
-            qnn_op_type: "Split",
-            params: vec![
-                QnnParamSpec::ScalarU32 {
-                    name: "axis",
-                    value: norm_axis as u32,
-                },
-                QnnParamSpec::TensorU32 {
-                    name: "split_index",
-                    dims: vec![split_indices.len() as u32],
-                    values: split_indices,
-                },
-            ],
-            inputs: vec![LoweredTensor::OnnxValue {
-                value_id: x_q,
-                data_type: x_dt,
-                dims: x_dims,
-                quant: x_enc,
-            }],
-            outputs: q_outputs,
-        }],
-    };
-    Some(validate_lowered_unit(runtime, graph, resolver, &unit).map(|()| unit))
+    wire::Source {
+        op: split_node,
+        kind: wire::Kind::Split,
+        dq: &[dq],
+        q: &q,
+        transposed: false,
+    }
+    .propose(runtime, graph, resolver, consumed)
 }
 
 /// Helper to build `Qnn_ScaleOffset_t` from ONNX `(scale, zero_point)`.
@@ -2455,11 +2151,37 @@ mod tests {
             .is_some_and(|unit| matches!(unit.ops.as_slice(), [op] if op.qnn_op_type == "MatMul"))
     }
 
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn ablation_declines_qdq_without_claiming_its_producers() {
+        use crate::fusion::Rules as Fusion;
+        use nxrt_optimizer::ablation::Ablation;
+        let f = runtime_qdq_matmul_fixture(None);
+        let mut config = QnnConfig::htp();
+        let off = Ablation::default()
+            .without([Fusion::QnnQdqMatMul])
+            .observed();
+        config.ablation = off.clone();
+        let (control, _) = mock_runtime(config, false, false, false);
+        let (default, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        assert!(!is_fused_runtime_matmul(&control, &f.graph, f.quantize));
+        assert_eq!(off.snapshot()[&Fusion::QnnQdqActivationMatMul].skipped, 1);
+        assert!(is_fused_runtime_matmul(&default, &f.graph, f.quantize));
+    }
+
     #[test]
     fn runtime_qdq_matmul_preserves_physical_rhs_in_both_layouts() {
         for perm in [None, Some(&[1, 0][..])] {
             let f = runtime_qdq_matmul_fixture(perm);
-            let (runtime, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
+            let config = QnnConfig::htp();
+            #[cfg(feature = "fusion-ablation")]
+            let config = QnnConfig {
+                ablation: config.ablation.observed(),
+                ..config
+            };
+            #[cfg(feature = "fusion-ablation")]
+            let report = config.ablation.clone();
+            let (runtime, telemetry) = mock_runtime(config, false, false, false);
             let shared = QnnSharedContext::new(runtime).unwrap();
             let partitions = partition_graph(&shared, &f.graph, None, false).unwrap();
             let [partition] = partitions.as_slice() else {
@@ -2515,6 +2237,11 @@ mod tests {
             assert_eq!(telemetry.ops_validated, 1);
             assert_eq!(telemetry.ops_added, ["MatMul"]);
             assert_eq!(telemetry.context_tensors_created, 0);
+            #[cfg(feature = "fusion-ablation")]
+            assert_eq!(
+                report.snapshot()[&crate::fusion::Rules::QnnQdqActivationMatMul].changed,
+                1
+            );
         }
     }
 
@@ -2777,6 +2504,68 @@ mod tests {
             .iter()
             .flat_map(|op| &op.inputs)
             .find(|tensor| matches!(tensor.quant(), QuantEncoding::BwFloatBlock { .. }))
+    }
+
+    #[test]
+    fn replay_signed_blocks_and_live_rhs_without_source_matches() {
+        for transpose in [false, true] {
+            for dtype in [DataType::Int4, DataType::Int8] {
+                let (model, expected) = {
+                    let mut f = bq_fixture_with_weights(
+                        transpose,
+                        64,
+                        DataType::Float16,
+                        dtype,
+                        &[2, 3, 2],
+                    );
+                    let (rt, _) = mock_runtime(bq_config(), false, false, false);
+                    let units = lower_graph_candidates(&rt, &f.graph, None);
+                    let weight = bq_weight(units[&f.matmul].as_ref().unwrap())
+                        .unwrap()
+                        .clone();
+                    (freeze(&rt, &mut f.graph), weight)
+                };
+                let g = nxrt_loader::load_model_ir_bytes(&model, &Default::default()).unwrap();
+                let (rt, _) = mock_runtime(bq_config(), false, false, false);
+                let units = lower_graph_candidates(&rt, &g, None);
+                let unit = units.values().next().unwrap().as_ref().unwrap();
+                assert_eq!(unit.consumed_nodes.len(), 1);
+                let weight = bq_weight(unit).unwrap();
+                assert_eq!(weight.quant(), expected.quant());
+                assert_eq!(weight.dims(), expected.dims());
+                let (
+                    LoweredTensor::StaticConstant { bytes: a, .. },
+                    LoweredTensor::StaticConstant { bytes: b, .. },
+                ) = (weight, &expected)
+                else {
+                    panic!("missing block weights")
+                };
+                assert_eq!(a, b);
+            }
+            let model = {
+                let mut f = runtime_qdq_matmul_fixture(transpose.then_some(&[1, 0]));
+                let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+                freeze(&rt, &mut f.graph)
+            };
+            let g = nxrt_loader::load_model_ir_bytes(&model, &Default::default()).unwrap();
+            let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+            let units = lower_graph_candidates(&rt, &g, None);
+            let unit = units.values().next().unwrap().as_ref().unwrap();
+            assert_eq!(
+                unit.ops[0].params[1],
+                QnnParamSpec::ScalarBool {
+                    name: "transpose_in1",
+                    value: transpose
+                }
+            );
+        }
+    }
+
+    fn freeze(rt: &QnnRuntime, g: &mut Graph) -> Vec<u8> {
+        assert_eq!(crate::lowering::rewrite_qdq(rt, g, None).unwrap(), 1);
+        assert_eq!(g.nodes().len(), 1);
+        assert_eq!(crate::lowering::rewrite_qdq(rt, g, None).unwrap(), 0);
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(g)).unwrap()
     }
 
     #[test]

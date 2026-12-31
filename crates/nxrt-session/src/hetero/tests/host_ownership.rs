@@ -899,15 +899,12 @@ fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
         provider: chosen.clone(),
     }];
     let limits = OnnxLoadLimits::default();
-    let error = execute(
-        &saved.heterogeneous,
-        &graph,
-        &weights(),
-        &slots,
-        &[("x", &x)],
-        &limits,
-    )
-    .expect_err("the saved offer must keep its discovery initializer store");
+    let error = saved
+        .heterogeneous
+        .clone()
+        .into_session(&graph, &weights(), &slots, &limits)
+        .and_then(|mut session| session.run(&[("x", &x)]))
+        .expect_err("the saved offer must keep its discovery initializer store");
     assert!(
         error
             .to_string()
@@ -916,15 +913,10 @@ fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
     );
     let mut changed = saved.heterogeneous.clone();
     changed.legalized_graph = Some(Arc::new(graph.clone()));
-    let error = execute(
-        &changed,
-        &graph,
-        session.initializer_store(),
-        &slots,
-        &[("x", &x)],
-        &limits,
-    )
-    .expect_err("a cloned source is not the selected claim snapshot");
+    let error = changed
+        .into_session(&graph, session.initializer_store(), &slots, &limits)
+        .and_then(|mut session| session.run(&[("x", &x)]))
+        .expect_err("a cloned source is not the selected claim snapshot");
     assert!(error.to_string().contains("discovery source"), "{error}");
     assert_eq!(*chosen.compiled_host_claims.lock().unwrap(), offers);
     assert_eq!(
@@ -1242,7 +1234,7 @@ fn exclusive_host_budget_checks_closed_offers_before_compilation() {
 #[test]
 fn fixed_host_cover_ignores_only_the_excluded_cpu_modeled_ceiling() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
     let graph = build_chain(&["Neg", "Relu"]);
     let mut owner = AcceleratorEp::new(vec!["Neg", "Relu"]);
@@ -1289,8 +1281,8 @@ fn fixed_host_cover_ignores_only_the_excluded_cpu_modeled_ceiling() {
     );
     assert!(discovery.lock().unwrap().is_empty());
 
-    let manager = ProcessMemoryManager::new().unwrap();
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         nxrt_memory_api::DeviceKey::HOST,
         0,
         1 << 20,
@@ -1482,9 +1474,7 @@ fn exclusive_host_placement_checks_pins_before_trying_an_incomplete_cover() {
 
 #[test]
 fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy() {
-    use nxrt_memory_governor::{
-        HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
-    };
+    use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool, LeaseLedger, MemoryLedger};
 
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();
@@ -1559,14 +1549,14 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
             Arc::get_mut(&mut second).unwrap().host_retained_offers = Some(vec![relu.clone()]);
         }
         let owner: Arc<dyn ExecutionProvider> = if governed_owner {
-            let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
                 1 << 20,
                 0,
             )));
-            let pool = HostWorkspacePool::governed(&ProcessMemoryManager::new().unwrap(), governor)
-                .unwrap();
+            let pool =
+                HostWorkspacePool::governed(&AllocationRegistry::new().unwrap(), governor).unwrap();
             let memory = nxrt_ep_cpu::CpuMemoryResources::default()
                 .with_workspace_pool(pool)
                 .unwrap();
@@ -1595,7 +1585,7 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
                 matches!(
                     &error,
                     SessionError::RegionBuild { provider, region, source: nxrt_ep_api::EpError::KernelFailed(message) }
-                        if provider == "accel_ep" && region.contains("ai.onnx::Relu@17")
+                        if provider == "accel_ep" && region.contains("ai.onnx::Relu@29")
                             && message == "recorded model source path"
                 ),
                 "{error}"

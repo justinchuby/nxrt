@@ -1,4 +1,4 @@
-//! CPU GELU for standard ONNX and the exact-only ORT contrib entry point.
+//! CPU GELU for standard ONNX.
 
 use std::borrow::Cow;
 use std::mem::MaybeUninit;
@@ -59,16 +59,6 @@ pub struct GeluKernel {
     /// Output element count if statically known at build time; `None` otherwise
     /// (never fabricated).
     flops: Option<u64>,
-}
-
-/// Exact-only contrib contract (no attributes).
-pub struct GeluFactory;
-
-impl KernelFactory for GeluFactory {
-    fn create(&self, _node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let flops = input_shapes.first().map(|s| super::flops::numel(s));
-        Ok(Box::new(GeluKernel { tanh: false, flops }))
-    }
 }
 
 /// Standard ONNX contract, reading the `approximate` attribute.
@@ -415,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn std_gelu_opset20_preserves_float64_precision() {
+    fn std_gelu_current_preserves_float64_precision() {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::{Attribute, NodeId};
 
@@ -436,7 +426,7 @@ mod tests {
                     Attribute::String(mode.as_bytes().to_vec()),
                 );
             }
-            let kernel = ep.get_kernel(&node, &[shape.to_vec()], 20).unwrap();
+            let kernel = ep.get_kernel(&node, &[shape.to_vec()], 29).unwrap();
             let mut out = Owned::zeros(DataType::Float64, &shape);
             kernel
                 .execute(&[input.view()], &mut [out.view_mut()])

@@ -83,13 +83,17 @@ pub struct ManagedLoadOptions {
 }
 
 impl ManagedLoadOptions {
-    /// Resolve one governor for the deployment. Mapped sources, tensor
-    /// allocations and processor work share its memory authority.
-    fn host_governor(
+    /// Bind explicit multi-entrypoint programs to one governed Native CPU deployment.
+    pub fn for_host(
         config: &crate::EngineConfig,
-        provider: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
-    ) -> Result<crate::EngineResourceGovernor> {
-        use crate::{DeviceCompatibilityDomain, DevicePolicy, NativeDecodeDevice};
+        capacity: NonZeroUsize,
+    ) -> Result<(Self, crate::EngineResources)> {
+        let governor = Self::host_governor(config, None)?;
+        Ok((Self::native_owner(config, &governor, capacity)?, governor))
+    }
+    /// Check owner requirements before reserving resources or loading graphs.
+    pub(crate) fn validate_host_config(config: &crate::EngineConfig) -> Result<()> {
+        use crate::{DevicePolicy, NativeDecodeDevice};
         ensure!(
             config.decode_backend == crate::EngineDecodeBackend::Native
                 && matches!(config.native_device, None | Some(NativeDecodeDevice::Cpu))
@@ -108,6 +112,18 @@ impl ManagedLoadOptions {
                 && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null),
             "managed Host execution requires a self-contained default workflow without adapters, draft models or external KV, remove these deployment options"
         );
+        Ok(())
+    }
+
+    /// Resolve one governor for the deployment. Mapped sources, tensor
+    /// allocations and processor work share its memory authority.
+    fn host_governor(
+        config: &crate::EngineConfig,
+        provider: Option<Arc<crate::ResourceManager>>,
+    ) -> Result<crate::EngineResources> {
+        use crate::DeviceCompatibilityDomain;
+        Self::validate_host_config(config)?;
+        let provider = crate::resources::resolve(config, provider)?;
         let domain = DeviceCompatibilityDomain::Host;
         crate::engine::validate_shared_authority_limit(
             provider.as_ref(),
@@ -133,7 +149,7 @@ impl ManagedLoadOptions {
 
     fn native_owner(
         config: &crate::EngineConfig,
-        governor: &crate::EngineResourceGovernor,
+        governor: &crate::EngineResources,
         capacity: NonZeroUsize,
     ) -> Result<Self> {
         let cpu = Arc::new(
@@ -144,7 +160,7 @@ impl ManagedLoadOptions {
         let allocator = HostTensorAllocator::new(cpu.clone())?;
         let scope = crate::ProcessorAllocationScope::host(
             Arc::new(governor.memory().clone()),
-            &governor.process_memory_manager(),
+            &governor.allocation_registry(),
             allocator.clone(),
         )?;
         Ok(Self {
@@ -171,7 +187,7 @@ pub struct ManagedEngineBindings<'a> {
     /// External owners retain their grants. Unbound slots use `EngineConfig::managed_kv`.
     pub kv_owners: BTreeMap<&'a str, nxrt_session::state::KvOwner>,
     capacity: NonZeroUsize,
-    memory: crate::memory_authority::EngineMemoryGovernor,
+    memory: crate::memory_authority::DomainBindings,
 }
 
 impl<'a> ManagedEngineBindings<'a> {
@@ -187,7 +203,7 @@ impl<'a> ManagedEngineBindings<'a> {
         );
     }
 
-    fn new(capacity: NonZeroUsize, governor: &crate::EngineResourceGovernor) -> Self {
+    fn new(capacity: NonZeroUsize, governor: &crate::EngineResources) -> Self {
         Self {
             weights: None,
             prepared: BTreeMap::new(),
@@ -273,7 +289,7 @@ pub struct ManagedWorkerFactory {
     bindings: OwnerBindings,
     prepared: BTreeMap<String, Arc<PreparedCandidates>>,
     peer_domain: Arc<()>,
-    governor: Arc<crate::EngineResourceGovernor>,
+    governor: Arc<crate::EngineResources>,
     config: crate::EngineConfig,
     capacity: NonZeroUsize,
 }
@@ -284,7 +300,7 @@ impl PreparedWorkflowPackage {
     pub fn into_worker_factory(
         self,
         capacity: NonZeroUsize,
-        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        authority: Option<Arc<crate::ResourceManager>>,
     ) -> Result<ManagedWorkerFactory> {
         self.into_worker_factory_with(capacity, authority, |_| Ok(()))
     }
@@ -295,12 +311,12 @@ impl PreparedWorkflowPackage {
     pub fn into_worker_factory_with<'a>(
         mut self,
         capacity: NonZeroUsize,
-        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        authority: Option<Arc<crate::ResourceManager>>,
         configure: impl FnOnce(&mut ManagedEngineBindings<'a>) -> Result<()>,
     ) -> Result<ManagedWorkerFactory> {
         let (declaration, files) = ManagedWorkflow::prepare_package(
             &self.assets,
-            Driver::Engine(self.config.native_state_files),
+            Driver::Engine(self.config.native_state_files, Delivery::Direct),
         )?;
         let governor = ManagedLoadOptions::host_governor(&self.config, authority)?;
         let capacity = ManagedLoadOptions::effective_capacity(&self.config, capacity);
@@ -535,6 +551,19 @@ impl PackagePlan {
 }
 
 impl PreparedWorkflowPackage {
+    pub(crate) fn from_inspection(
+        package: nxrt_model_io::InspectedPackage,
+        entry: Option<&str>,
+        config: crate::EngineConfig,
+    ) -> Result<Self> {
+        let (assets, source) = package.select(entry)?;
+        Ok(Self {
+            assets,
+            source,
+            config,
+        })
+    }
+
     /// Resolve an exact additional workflow key or discover the default.
     /// Only implicit discovery can return None for a different source kind.
     pub fn discover(
@@ -575,7 +604,7 @@ impl PreparedWorkflowPackage {
     pub fn check_text_generation(&self) -> Result<()> {
         let (plan, _) = ManagedWorkflow::prepare_package(
             &self.assets,
-            Driver::Engine(self.config.native_state_files),
+            Driver::Engine(self.config.native_state_files, Delivery::Direct),
         )?;
         pipeline::generation_token_output(&plan.workflow, &plan.compiled)?;
         self.generation_capacity()?;
@@ -603,6 +632,14 @@ impl PreparedWorkflowPackage {
     /// Empty TensorBundles can grow along their own axes. Only KVCache
     /// owners use the logical row limit shared with serving.
     pub(crate) fn into_application_engine(self) -> Result<crate::Engine> {
+        self.application_engine(Delivery::Direct)
+    }
+
+    pub(crate) fn into_journal_engine(self) -> Result<crate::Engine> {
+        self.application_engine(Delivery::CommittedJournal)
+    }
+
+    fn application_engine(self, delivery: Delivery) -> Result<crate::Engine> {
         let slots = &self.assets.directory.spec.workflow.slot_groups;
         let history = slots
             .values()
@@ -622,14 +659,14 @@ impl PreparedWorkflowPackage {
             // rejected during admission before owners are created.
             NonZeroUsize::MIN
         };
-        self.into_engine(capacity, None)
+        self.bind_engine(capacity, None, |_| Ok(()), delivery)
     }
 
     /// Bind graph sessions on the execution thread without reopening the archive.
     pub fn into_engine(
         self,
         capacity: NonZeroUsize,
-        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        authority: Option<Arc<crate::ResourceManager>>,
     ) -> Result<crate::Engine> {
         self.into_engine_with(capacity, authority, |_| Ok(()))
     }
@@ -639,8 +676,18 @@ impl PreparedWorkflowPackage {
     pub fn into_engine_with<'a>(
         self,
         capacity: NonZeroUsize,
-        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        authority: Option<Arc<crate::ResourceManager>>,
         configure: impl FnOnce(&mut ManagedEngineBindings<'a>) -> Result<()>,
+    ) -> Result<crate::Engine> {
+        self.bind_engine(capacity, authority, configure, Delivery::Direct)
+    }
+
+    fn bind_engine<'a>(
+        self,
+        capacity: NonZeroUsize,
+        authority: Option<Arc<crate::ResourceManager>>,
+        configure: impl FnOnce(&mut ManagedEngineBindings<'a>) -> Result<()>,
+        delivery: Delivery,
     ) -> Result<crate::Engine> {
         let governor = ManagedLoadOptions::host_governor(&self.config, authority)?;
         let mut options = ManagedLoadOptions::native_owner(&self.config, &governor, capacity)?;
@@ -659,12 +706,15 @@ impl PreparedWorkflowPackage {
             [(self.assets, &entry)],
             self.source,
             options,
-            Some(EngineDefaults {
-                state_files: self.config.native_state_files,
-                placement: self.config.host_placement.as_deref(),
-                weights: bindings.weights,
-                kv,
-            }),
+            Driver::Engine(
+                EngineDefaults {
+                    state_files: self.config.native_state_files,
+                    placement: self.config.host_placement.as_deref(),
+                    weights: bindings.weights,
+                    kv,
+                },
+                delivery,
+            ),
         )?
         .pop()
         .expect("one bound workflow");
@@ -676,7 +726,7 @@ impl ManagedWorkflow {
     fn into_generation_engine(
         self,
         config: &crate::EngineConfig,
-        governor: Arc<crate::EngineResourceGovernor>,
+        governor: Arc<crate::EngineResources>,
         peer_domain: Arc<()>,
     ) -> Result<crate::Engine> {
         // KV storage enforces its own capacity for every graph invocation.
@@ -713,7 +763,7 @@ impl crate::Engine {
         entrypoint: Option<&str>,
         config: &crate::EngineConfig,
         capacity: NonZeroUsize,
-        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        authority: Option<Arc<crate::ResourceManager>>,
     ) -> Result<Self> {
         let (assets, source) =
             PipelineAssets::load_entrypoint(root, entrypoint, &config.onnx_load_limits)
@@ -765,7 +815,29 @@ impl ManagedWorkflow {
             .collect::<Vec<_>>();
         let (programs, source) = PipelineAssets::load_entrypoints(root, &names, &options.limits)
             .with_context(|| format!("load workflows {names:?} under '{}'", root.display()))?;
-        Self::bind_packages(programs.into_iter().zip(entrypoints), source, options, None)
+        Self::bind_packages(
+            programs.into_iter().zip(entrypoints),
+            source,
+            options,
+            Driver::Explicit,
+        )
+    }
+
+    pub(crate) fn bind_inspected_group(
+        inspected: nxrt_model_io::InspectedPackage,
+        entries: &[ManagedEntrypoint<'_>],
+        options: ManagedLoadOptions,
+    ) -> Result<Vec<Self>> {
+        let names = entries.iter().map(|e| e.name).collect::<Vec<_>>();
+        let (programs, source) = inspected
+            .select_group(&names)
+            .with_context(|| format!("prepare inspected programs {names:?}"))?;
+        Self::bind_packages(
+            programs.into_iter().zip(entries),
+            source,
+            options,
+            Driver::Inspected,
+        )
     }
 
     fn prepare_package(
@@ -781,7 +853,7 @@ impl ManagedWorkflow {
         // invocation. The interpreter receives ordinary tensor inputs.
         // No other preprocessing service is installed by this driver.
         let tensor_engine =
-            matches!(driver, Driver::Engine(_)) && directory.spec.workflow.slot_groups.is_empty();
+            matches!(driver, Driver::Engine(..)) && directory.spec.workflow.slot_groups.is_empty();
         let preprocessing = metadata.preprocessing.as_ref();
         ensure!(
             metadata.adapters.is_none()
@@ -798,10 +870,10 @@ impl ManagedWorkflow {
         let declaration = Self::prepare(directory.spec.root_workflow(), driver)?;
         let slots = declaration.compiled.state_plan().opaque_slots();
         ensure!(
-            tensor_engine || !slots.groups().is_empty(),
+            tensor_engine || matches!(driver, Driver::Inspected) || !slots.groups().is_empty(),
             "explicit managed execution requires slot_groups, use Engine::from_workflow_package for a tensor-only program"
         );
-        if matches!(driver, Driver::Engine(_)) {
+        if matches!(driver, Driver::Engine(..)) {
             for group in slots.groups().values() {
                 for (id, slot) in &group.binding.slots {
                     ensure!(
@@ -835,11 +907,16 @@ impl ManagedWorkflow {
         programs: impl IntoIterator<Item = (PipelineAssets, &'a ManagedEntrypoint<'a>)>,
         mut root_source: PackageSource,
         mut options: ManagedLoadOptions,
-        engine: Option<EngineDefaults<'_>>,
+        binding: Driver<EngineDefaults<'_>>,
     ) -> Result<Vec<Self>> {
-        let driver = engine.as_ref().map_or(Driver::Explicit, |binding| {
-            Driver::Engine(binding.state_files)
-        });
+        let (driver, engine) = match binding {
+            Driver::Engine(defaults, delivery) => (
+                Driver::Engine(defaults.state_files, delivery),
+                Some(defaults),
+            ),
+            Driver::Explicit => (Driver::Explicit, None),
+            Driver::Inspected => (Driver::Inspected, None),
+        };
         let plans = programs
             .into_iter()
             .map(|(assets, entry)| {

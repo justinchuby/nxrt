@@ -743,7 +743,17 @@ pub fn find_plugin_cdylib_with_features(package: &str, features: &[&str]) -> Opt
     if let Some(cached) = guard.get(&key) {
         return cached.clone();
     }
-    let resolved = resolve_plugin_cdylib(package, features);
+    // Bazel supplies paths relative to the test working directory. ORT
+    // resolves a relative plugin path from its own library directory instead.
+    // Anchor it before caching so both loaders open the same plugin image.
+    let resolved = resolve_plugin_cdylib(package, features).map(|path| {
+        std::path::absolute(&path).unwrap_or_else(|err| {
+            panic!(
+                "resolve plugin path {} from the test directory: {err}",
+                path.display()
+            )
+        })
+    });
     guard.insert(key, resolved.clone());
     resolved
 }

@@ -67,7 +67,7 @@
       ],
       "remaining": [
         "Fresh complete browser acceptance on the final revision; source-linked drivers are not current results.",
-        "CLI Cargo-built runtime fixtures and maintained [binding wheel smoke](../crates/nxrt-python/tests/python_wheel_smoke.py) / [installed console smoke](../crates/nxrt-cli/tests/python_wheel_smoke.py) cover synthetic Native CPU workflows without ORT. Remaining installed-artifact acceptance includes release/LTO builds, free-threaded wheels, Linux/Windows, other interpreter versions and broader model/device/format/config permutations; fresh final-revision runs remain required.",
+        "CLI Cargo-built runtime fixtures and maintained [binding wheel smoke](../../crates/nxrt-python/tests/python_wheel_smoke.py) / [installed console smoke](../../crates/nxrt-cli/tests/python_wheel_smoke.py) cover synthetic Native CPU workflows without ORT. Remaining installed-artifact acceptance includes release/LTO builds, free-threaded wheels, Linux/Windows, other interpreter versions and broader model/device/format/config permutations; fresh final-revision runs remain required.",
         "CORS transport evidence remains a blank-page fetch contract. The separately hosted official application has its own bounded driver definition; final exact source/binary/browser receipt is still required. Broader revision/browser/proxy/TLS/model/device combinations and WebSocket/media acceptance remain open.",
         "Focused Native CPU/ORT reasoning-default HTTP cases and Native audio inheritance/conditioning have revision-bound validation in [PR #2913](https://github.com/justinchuby/nxrt/pull/2913); the encoded-audio HTTP matrix and invalid-input retry have validation in [PR #2922](https://github.com/justinchuby/nxrt/pull/2922). Fresh final-source CLI/Native/ORT/transport/grammar/control cross-products and broader model/device acceptance remain open; those focused receipts do not establish general parity."
       ]
@@ -2444,7 +2444,7 @@
       "target": "test:literal_replace_http",
       "test": "native_literal_deferred_semantic_errors_precede_sse_and_valid_retry_remains_usable",
       "execution_contract": "Actual Native CPU fixture through in-process HTTP router; buffered/SSE as asserted",
-      "assertions": "Invalid JSON schema remains HTTP400 before SSE; supported Regex @source@+ uses independent upstream-tokenizers0.23.2 oracle for id22 JSON7 and higher-biased id23 invalid canonical text, buffered/SSE JSON7 with usage1 and same-owner healthy retry; unforced canonical publication remains supported.",
+      "assertions": "Invalid JSON schema remains HTTP400 before SSE; supported Regex @source@+ uses upstream tokenizers 1.x oracle for id22 JSON7 and higher-biased id23 invalid canonical text, buffered/SSE JSON7 with usage1 and same-owner healthy retry; unforced canonical publication remains supported.",
       "source_markers": [],
       "package": "nxrt-server",
       "package_manifest": "crates/nxrt-server/Cargo.toml"
@@ -3378,7 +3378,7 @@
       "source": "crates/nxrt-engine/src/byte_stream.rs",
       "target": "lib",
       "test": "byte_stream::tests::fused_empty_replace_matches_canonical_unicode_boundaries_at_every_split",
-      "execution_contract": "Pure bounded decoder state against canonical tokenizers0.23.2; no inference/device claim",
+      "execution_contract": "Pure bounded decoder state against the original decoder and Rust str::replace; no inference/device claim",
       "assertions": "Empty String replacement matches scalar-boundary canonical output across every byte split; empty inputs and repeated EOF add nothing.",
       "source_markers": []
     },
@@ -3543,7 +3543,7 @@
       "source": "crates/nxrt-engine/src/canonical_decode_bound.rs",
       "target": "lib",
       "test": "canonical_decode_bound::tests::probability_alternative_rejects_prefix_revision_without_mutating_source_decoder",
-      "execution_contract": "Actual BPEDecoder canonical nonmonotonicity independently evaluated by unmodified tokenizers 0.23.2; prepared Regex separately defers contextual terminal matches; no general nonregular VM/RSS claim",
+      "execution_contract": "Actual BPEDecoder canonical nonmonotonicity independently evaluated by unmodified tokenizers 1.x; prepared Regex separately defers contextual terminal matches; no general nonregular VM/RSS claim",
       "assertions": "Real canonical [a</w>c] = ac is not a prefix of [a</w>c,b] = a cb. Counterfactual preparation returns typed NonMonotonicText, leaves the live source decoder unchanged and refunds temporary grants.",
       "source_markers": []
     },
@@ -3742,7 +3742,7 @@
       "target": "test:audio_waveform",
       "test": "native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_head",
       "execution_contract": "Actual synthetic Native CPU authored waveform workflow, not production model/HTTP/browser proof",
-      "assertions": "Invalid media time preserves corrected retry; crops, media-clock conversion, rate2/dwell/reverse and backward physical chunks produce independent PCM, authored scaling and actual ONNX head values. The same actual ProcessMemoryManager and retained Host authority enforce zero-headroom refusal, exact failure/cancellation ledger rollback and final Engine-owner release to zero; this is not a claim that all temporary PCM is process-charged.",
+      "assertions": "Invalid media time preserves corrected retry; crops, media-clock conversion, rate2/dwell/reverse and backward physical chunks produce independent PCM, authored scaling and actual ONNX head values. The same actual AllocationRegistry and retained Host authority enforce zero-headroom refusal, exact failure/cancellation ledger rollback and final Engine-owner release to zero; this is not a claim that all temporary PCM is process-charged.",
       "source_markers": []
     },
     "gguf_files_quant": {
@@ -8128,7 +8128,7 @@
       "source": "crates/nxrt-server/tests/automatic_lora_http.rs",
       "target": "test:automatic_lora_http",
       "test": "native_automatic_lora_contextual_regex_json_masks_and_restores_same_owner",
-      "execution_contract": "Real Native CPU opaque-matrix model and actual declared red PEFT factors; independent registry tokenizers0.23.2 canonical oracle; actual provider counters gate any post-forward failure claim. One-token turns do not establish active cancellation or byte-exact KV restoration.",
+      "execution_contract": "Real Native CPU opaque-matrix model and actual declared red PEFT factors; registry tokenizers 1.x canonical oracle; actual provider counters gate any post-forward failure claim. One-token turns do not establish active cancellation or byte-exact KV restoration.",
       "assertions": "Unconstrained higher-biased invalid token must actually win; enum7/8 masks it while preserving factor-driven raw selected-ID 8-to-7 difference. Buffered/SSE agree with independent canonical text, one selected token and terminal. Invalid schema/bad adapter refuse; const9 requires actual forward increase with zero selected output and same-owner/fresh-owner base/red recovery.",
       "source_markers": [],
       "package": "nxrt-server",
@@ -9086,11 +9086,11 @@
       "kind": "rust",
       "package": "nxrt-session",
       "package_manifest": "crates/nxrt-session/Cargo.toml",
-      "source": "crates/nxrt-session/src/hetero/tests.rs",
+      "source": "crates/nxrt-session/src/hetero/tests/host_views.rs",
       "target": "lib",
-      "test": "hetero::tests::logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portability",
+      "test": "hetero::tests::host_views::logical_child_mixed_execution_requires_complete_inventory",
       "execution_contract": "Source definition requiring an exact revision-bound receipt; CPU-backed distinct logical providers exercise actual mixed placement/transfer; not real GPU or portable mixed-provider state support.",
-      "assertions": "A logical child executes mixed-provider stateless operations with reference-identical bytes, while the owning parent scope explicitly refuses portable capture after placement instead of serializing unused template state.",
+      "assertions": "The logical child rejects incomplete semantic-state inventory. With complete inventory it runs one node per logical provider, matches reference bytes and yields a routed child. Parent checkpoint portability is unverified by this case.",
       "source_markers": []
     },
     "workflow_component_abort": {
@@ -11245,9 +11245,9 @@
       "kind": "rust",
       "source": "crates/nxrt-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
-      "test": "engine::prepared_import::tests::bare_gguf_explicit_cuda_refuses_before_source_admission_without_cpu_fallback",
+      "test": "engine::prepared_import::tests::bare_gguf_explicit_cuda_rejects_unverified_storage_before_source_admission",
       "execution_contract": "Source-defined Native GGUF placement contract; fresh exact-revision execution is required. CPU-positive cases require Native CPU without native-cuda; accelerator refusal is a capability rejection, not accelerator execution.",
-      "assertions": "Explicit unsupported accelerator selection fails before source admission rather than silently selecting CPU.",
+      "assertions": "Explicit CUDA rejects the fixture without the required indexed text and FP16 K/V contract, leaving only the original source and avoiding silent CPU fallback.",
       "source_markers": [],
       "package": "nxrt-engine",
       "package_manifest": "crates/nxrt-engine/Cargo.toml"
@@ -11418,9 +11418,9 @@
       "kind": "rust",
       "source": "crates/nxrt-engine/src/byte_stream.rs",
       "target": "lib",
-      "test": "byte_stream::tests::plain_fused_sparse_utf8_literal_and_empty_replace_match_independent_tokenizer",
+      "test": "byte_stream::tests::plain_fused_sparse_utf8_literal_and_empty_replace_match_str_replace",
       "execution_contract": "Focused generic fused UTF8/tokenizer source definition; fresh execution required, not HTTP/frontend acceptance.",
-      "assertions": "Explicit Fuse without ByteLevel/ByteFallback admits sparse12/40 and empty4 through literal/empty Replace; Unicode and hex-looking ordinary token spellings stay text; incremental pieces plus EOF equal independent registry tokenizer output, and holes remain absent.",
+      "assertions": "Explicit Fuse without ByteLevel/ByteFallback admits sparse12/40 and empty4 through literal/empty Replace; Unicode and hex-looking ordinary token spellings stay text; incremental pieces plus EOF match Rust str::replace on the expected fused text, and holes remain absent.",
       "source_markers": [],
       "package": "nxrt-engine",
       "package_manifest": "crates/nxrt-engine/Cargo.toml"

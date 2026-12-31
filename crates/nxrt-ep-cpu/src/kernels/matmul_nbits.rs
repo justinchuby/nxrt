@@ -1,4 +1,4 @@
-//! Correctness-first `com.microsoft::MatMulNBits` for f32/f16/bf16 activations
+//! Correctness-first `MatMulNBits` for f32/f16/bf16 activations
 //! and block-quantized 2-bit, 4-bit, or 8-bit weights.
 //!
 //! ORT stores `B` as
@@ -323,6 +323,7 @@ pub struct MatMulNBitsKernel {
     bits: usize,
     block_size: usize,
     accuracy_level: i64,
+    post_store_bias: bool,
     round_affine_weights: bool,
     /// Structural FLOPs (`2*rows*N*K`) when the activation's leading dims were
     /// static at build time; `None` otherwise (issue #995 — never fabricated).
@@ -1030,6 +1031,10 @@ impl MatMulNBitsFactory {
     }
 }
 
+fn is_post_bias(node: &Node) -> bool {
+    node.domain() == crate::optimizer::CPU_DOMAIN && node.op_type == crate::optimizer::POST_BIAS
+}
+
 impl KernelFactory for MatMulNBitsFactory {
     fn weight_delivery(&self, node: &Node) -> nxrt_ep_api::NodeWeightDelivery {
         nxrt_ep_api::NodeWeightDelivery::Independent(
@@ -1048,6 +1053,17 @@ impl KernelFactory for MatMulNBitsFactory {
     }
 
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        if is_post_bias(node)
+            && (!matches!(node.inputs(), [Some(_), Some(_), Some(_), _, _, Some(_)])
+                || !matches!(node.outputs(), [Some(_)])
+                || node.version.is_some_and(|v| v != 1)
+                || !node.overload.is_empty()
+                || node.has_runtime_artifact())
+        {
+            return Err(error(
+                "invalid private MatMulNBitsBias signature; supply revision 1 with six slots, bias at input 5 and one result",
+            ));
+        }
         let k = required_positive_attr(node, "K")?;
         let n = required_positive_attr(node, "N")?;
         let bits = optional_int_attr(node, "bits")?.unwrap_or(4);
@@ -1092,6 +1108,7 @@ impl KernelFactory for MatMulNBitsFactory {
             bits: bits as usize,
             block_size,
             accuracy_level,
+            post_store_bias: is_post_bias(node),
             round_affine_weights: node
                 .attr(nxrt_optimizer::quantized_matmul::ROUND_AFFINE_WEIGHTS)
                 .and_then(|attr| attr.as_int())
@@ -1448,6 +1465,28 @@ impl MatMulNBitsKernel {
                 output_lane.initialized_prefix(prepared.output_elements)?,
             )
         };
+        // Reproduce the removed output store before a folded Add. Keep the
+        // bias out of borrowed GEMV/GEMM accumulators on that path. Reuse the
+        // existing FP32 staging lane, including for half and bfloat outputs.
+        let finish = |result: &mut [f32], pending: Option<&[f32]>, output: &mut TensorMut| {
+            if let Some(values) = pending {
+                for row in result.chunks_exact_mut(self.n) {
+                    for (v, b) in row.iter_mut().zip(values) {
+                        let stored = match (self.post_store_bias, output.dtype) {
+                            (true, DataType::Float16) => half::f16::from_f32(*v).to_f32(),
+                            (true, DataType::BFloat16) => half::bf16::from_f32(*v).to_f32(),
+                            _ => *v,
+                        };
+                        *v = stored + b;
+                    }
+                }
+            }
+            if direct_result {
+                Ok(())
+            } else {
+                write_compute_f32(output, result)
+            }
+        };
         if self.round_affine_weights {
             // A standalone DequantizeLinear rounds each weight before MatMul;
             // the factored block dot cannot replace that rounding boundary.
@@ -1458,19 +1497,7 @@ impl MatMulNBitsKernel {
                 activations,
                 &mut result_slot,
             )?;
-            let result = result_slot.initialized();
-            if let Some(bias) = bias {
-                for row in result.chunks_exact_mut(self.n) {
-                    for (value, bias) in row.iter_mut().zip(bias) {
-                        *value += bias;
-                    }
-                }
-            }
-            return if direct_result {
-                Ok(())
-            } else {
-                write_compute_f32(&mut outputs[0], result)
-            };
+            return finish(result_slot.initialized(), bias, &mut outputs[0]);
         }
         let dot_kernel = selected_dot_kernel();
         if let Some(BorrowedInt4 {
@@ -1479,6 +1506,11 @@ impl MatMulNBitsKernel {
             zero_points: borrowed_zero_points,
         }) = prepared.borrowed_int4
         {
+            let (bias, post) = if self.post_store_bias {
+                (None, bias)
+            } else {
+                (bias, None)
+            };
             // Gate on *symmetry* explicitly, not on "a zero_points input happens
             // to exist". Symmetric int4 (no zero_points) has the implicit
             // midpoint 8 and is mathematically simpler than the asymmetric case,
@@ -1507,11 +1539,7 @@ impl MatMulNBitsKernel {
                 plan.run(activations, bias, result, &mut decoded_lane)?;
                 #[cfg(test)]
                 INT4_PREFILL_GEBP_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
-                return if direct_result {
-                    Ok(())
-                } else {
-                    write_compute_f32(&mut outputs[0], result)
-                };
+                return finish(result, post, &mut outputs[0]);
             }
             let result = result_slot.initialized();
             // `m == 1` is what makes the deferral provable rather than hopeful.
@@ -1579,11 +1607,7 @@ impl MatMulNBitsKernel {
             } else {
                 with_decode_pool(run_borrowed_int4)
             }?;
-            return if direct_result {
-                Ok(())
-            } else {
-                write_compute_f32(&mut outputs[0], result)
-            };
+            return finish(result, post, &mut outputs[0]);
         }
 
         if self.bits == 2 && group_indices.is_none() {
@@ -1961,19 +1985,7 @@ impl MatMulNBitsKernel {
                 }
             }
         }
-        let result = result_slot.initialized();
-        if let Some(bias) = bias {
-            for row in result.chunks_exact_mut(self.n) {
-                for (value, bias) in row.iter_mut().zip(bias) {
-                    *value += bias;
-                }
-            }
-        }
-        if direct_result {
-            Ok(())
-        } else {
-            write_compute_f32(&mut outputs[0], result)
-        }
+        finish(result_slot.initialized(), bias, &mut outputs[0])
     }
 }
 
@@ -2838,7 +2850,9 @@ pub fn planned_nbits_node_retained_bytes(
 pub fn planned_nbits_retained_bytes(graph: &Graph) -> u64 {
     let mut total = 0_u64;
     for node in graph.nodes().values() {
-        if !LazyWeightBoundary::MatMulNBits.matches(node.domain(), &node.op_type) {
+        if !is_post_bias(node)
+            && !LazyWeightBoundary::MatMulNBits.matches(node.domain(), &node.op_type)
+        {
             continue;
         }
         // Only constant weights are cached; a non-constant B input rebuilds a
@@ -4352,35 +4366,38 @@ impl DotKernel {
 }
 
 fn selected_dot_kernel() -> DotKernel {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if crate::isa::avx512_vnni() {
-            return DotKernel::Avx512Vnni;
-        }
-        if crate::isa::avx_vnni() {
-            return DotKernel::AvxVnni;
-        }
-        // AVX2 without any VNNI: still far faster than scalar for the int8
-        // decode dot. Covers the large pre-VNNI installed base instead of
-        // silently falling back to `Scalar`.
-        if std::arch::is_x86_feature_detected!("avx2") {
-            return DotKernel::Avx2;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return DotKernel::NeonDot;
-        }
-        // NEON/AdvSIMD is baseline on aarch64, so the SIMD int8 dot is always
-        // available — never fall back to the slow scalar path on ARM. The
-        // kernel uses the widen-`vmlal` baseline, bit-exact vs scalar.
-        DotKernel::Neon
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        DotKernel::Scalar
-    }
+    use DotKernel::*;
+    // Keep the order explicit. AVX2 without VNNI consumes natural activation
+    // rows. AArch64 always has the baseline widening NEON implementation.
+    const KERNELS: &[DotKernel] = &[
+        #[cfg(target_arch = "x86_64")]
+        Avx512Vnni,
+        #[cfg(target_arch = "x86_64")]
+        AvxVnni,
+        #[cfg(target_arch = "x86_64")]
+        Avx2,
+        #[cfg(target_arch = "aarch64")]
+        NeonDot,
+        #[cfg(target_arch = "aarch64")]
+        Neon,
+        #[cfg(not(target_arch = "aarch64"))]
+        Scalar,
+    ];
+    *nxrt_ep_api::registry::select_kernel(KERNELS, |kind| match kind {
+        #[cfg(target_arch = "x86_64")]
+        Avx512Vnni => crate::isa::avx512_vnni(),
+        #[cfg(target_arch = "x86_64")]
+        AvxVnni => crate::isa::avx_vnni(),
+        #[cfg(target_arch = "x86_64")]
+        Avx2 => std::arch::is_x86_feature_detected!("avx2"),
+        #[cfg(target_arch = "aarch64")]
+        NeonDot => std::arch::is_aarch64_feature_detected!("dotprod"),
+        #[cfg(target_arch = "aarch64")]
+        Neon => true,
+        Scalar => true,
+    })
+    .expect("the target baseline dot implementation must be registered")
+    .implementation
 }
 
 /// Symmetric int8 activation quantization, per K-block, matching ORT/MLAS's
@@ -8041,7 +8058,14 @@ fn dot_u8_i8(activation: &[u8], weight: &[i8], _kernel: DotKernel) -> i32 {
             DotKernel::Scalar => {}
         }
     }
-    dot_u8_i8_scalar(activation, weight)
+    let mut sum = 0;
+    let mut i = 0;
+    while i + 16 <= activation.len() {
+        let signed: [i16; 16] = std::array::from_fn(|j| weight[i + j] as i16);
+        sum += super::integer_simd::dot_u8_i16(&activation[i..i + 16], &signed);
+        i += 16;
+    }
+    sum + dot_u8_i8_scalar(&activation[i..], &weight[i..])
 }
 
 fn dot_u8_i8_scalar(activation: &[u8], weight: &[i8]) -> i32 {
@@ -8494,10 +8518,10 @@ fn block_dot_u8_i16(weights: &[u8], activation: &[i16], group_scales: &[f32], gr
             return unsafe { block_dot_u8_i16_avx2(weights, activation, group_scales, group) };
         }
     }
-    block_dot_u8_i16_scalar(weights, activation, group_scales, group)
+    block_dot_u8_i16_baseline(weights, activation, group_scales, group)
 }
 
-fn block_dot_u8_i16_scalar(
+fn block_dot_u8_i16_baseline(
     weights: &[u8],
     activation: &[i16],
     group_scales: &[f32],
@@ -8506,11 +8530,7 @@ fn block_dot_u8_i16_scalar(
     let mut acc = 0.0f32;
     for (group_index, chunk) in weights.chunks(group).enumerate() {
         let start = group_index * group;
-        let dot: i32 = chunk
-            .iter()
-            .zip(&activation[start..start + chunk.len()])
-            .map(|(&w, &a)| w as i32 * a as i32)
-            .sum();
+        let dot = super::integer_simd::dot_u8_i16(chunk, &activation[start..start + chunk.len()]);
         acc += group_scales[group_index] * dot as f32;
     }
     acc
@@ -9104,7 +9124,7 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::{MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority,
         };
         let _probe = lock_dispatch_probe();
         let node = governed_dense_node(16, 2, 4, 16);
@@ -9145,7 +9165,7 @@ mod tests {
         assert!(budget > 0, "activation conversion must require a real lane");
         drop(probe);
         let books = Arc::new(RecordingGovernor::new_host(budget));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let providers = [true, false].map(|retention| {
             let resources =
@@ -9684,7 +9704,7 @@ mod tests {
         block_size: usize,
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let mut inputs = Vec::new();
         for (name, dtype, shape) in [
             ("A", DataType::Float32, a_shape),
@@ -9710,7 +9730,7 @@ mod tests {
             static_shape(output_shape.iter().copied()),
         );
         let mut node = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(n as i64));
         node.attributes.insert("bits".into(), Attribute::Int(4));
@@ -9725,11 +9745,11 @@ mod tests {
         bytes: usize,
         retention: usize,
     ) -> (
-        nxrt_memory_governor::LedgerGovernor,
+        nxrt_memory_governor::MemoryLedger,
         crate::CpuMemoryResources,
     ) {
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes as u64, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
+        let governor = MemoryLedger::new(LeaseLedger::new(0, bytes as u64, 0));
         let memory = crate::DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap();
         let resources = crate::CpuMemoryResources::new(
             memory,
@@ -9742,8 +9762,8 @@ mod tests {
         (governor, resources)
     }
     fn governed_dense_node(k: usize, n: usize, bits: usize, block: usize) -> Node {
-        let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        let mut node = crate::kernels::test_call(NodeId(0), "MatMulNBits", 3);
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (name, value) in [("K", k), ("N", n), ("bits", bits), ("block_size", block)] {
             node.attributes
                 .insert(name.into(), Attribute::Int(value as i64));
@@ -9755,7 +9775,7 @@ mod tests {
     fn dense_nbits_grants_compete_with_host_kv_and_live_arcs_outlast_the_kernel() {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let _probe = lock_dispatch_probe();
         let (k, n, block) = (67, 5, 16);
         let bytes = k * n * 4;
@@ -9830,7 +9850,7 @@ mod tests {
     #[test]
     fn dense_nbits_refusal_matches_the_grouped_affine_oracle_for_all_bit_widths() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let _probe = lock_dispatch_probe();
         let (k, n, block) = (67usize, 5usize, 16usize);
         let blocks = k.div_ceil(block);
@@ -9960,6 +9980,71 @@ mod tests {
     }
 
     #[test]
+    fn folded_bias_observes_the_narrow_projection_store() {
+        let _probe = lock_dispatch_probe();
+        let b = Owned::u8(&[1, 1, 16], &[0x99; 16]);
+        for (dtype, tiny) in [
+            (DataType::Float16, 0.00048828125),
+            (DataType::BFloat16, 0.00390625),
+        ] {
+            let make = |shape: &[usize], values: &[f32]| {
+                if dtype == DataType::Float16 {
+                    Owned::f16(shape, values)
+                } else {
+                    Owned::bf16(shape, values)
+                }
+            };
+            let mut data = [0.; 32];
+            data[0] = 1.;
+            data[1] = tiny;
+            let a = make(&[1, 32], &data);
+            let scales = make(&[1, 1], &[1.]);
+            let bias = make(&[1], &[-1.]);
+            for folded in [false, true] {
+                let (_, resources) = governed_dense_resources(128, 128);
+                let mut n = governed_dense_node(32, 1, 4, 32);
+                if folded {
+                    n.set_domain(crate::optimizer::CPU_DOMAIN);
+                    n.op_type = crate::optimizer::POST_BIAS.into();
+                    n.set_inputs(vec![
+                        Some(nxrt_ir::ValueId(0)),
+                        Some(nxrt_ir::ValueId(1)),
+                        Some(nxrt_ir::ValueId(2)),
+                        None,
+                        None,
+                        Some(nxrt_ir::ValueId(3)),
+                    ]);
+                    n.set_outputs(vec![Some(nxrt_ir::ValueId(4))]);
+                }
+                let kernel = MatMulNBitsFactory::new(
+                    resources,
+                    crate::backend::CpuBackend::from_env().unwrap(),
+                )
+                .create(&n, &[])
+                .unwrap();
+                let mut y = make(&[1, 1], &[7.]);
+                kernel
+                    .execute_prepared(
+                        &[
+                            a.view(),
+                            b.view(),
+                            scales.view(),
+                            TensorView::absent(DataType::Uint8),
+                            TensorView::absent(DataType::Int32),
+                            bias.view(),
+                        ],
+                        &mut [y.view_mut()],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    y.bytes,
+                    make(&[1, 1], &[if folded { 0. } else { tiny }]).bytes
+                );
+            }
+        }
+    }
+
+    #[test]
     fn dense_nbits_refusal_preserves_lower_precision_and_bias() {
         let _probe = lock_dispatch_probe();
         let (k, n, block) = (33usize, 3usize, 16usize);
@@ -10030,7 +10115,7 @@ mod tests {
         let scale = Owned::f32(&[n, blocks], &vec![0.0625; n * blocks]);
         let a = Owned::f32(&[1, k], &vec![0.25; k]);
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         for capacity in [k * n * 4, 0] {
             let (governor, resources) = governed_dense_resources(capacity, k * n * 4);
             let mut kernel =
@@ -10228,7 +10313,7 @@ mod tests {
         let _probe = lock_dispatch_probe();
 
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         use std::hint::black_box;
         use std::time::Instant;
         assert_eq!(
@@ -10424,7 +10509,7 @@ mod tests {
         let _probe = lock_dispatch_probe();
 
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         assert_eq!(
             crate::backend::CpuBackend::from_env().unwrap(),
             crate::backend::CpuBackend::Accelerate
@@ -10475,7 +10560,7 @@ mod tests {
         let _probe = lock_dispatch_probe();
 
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         assert_eq!(
             crate::backend::CpuBackend::from_env().unwrap(),
             crate::backend::CpuBackend::Accelerate
@@ -10524,7 +10609,7 @@ mod tests {
     #[test]
     fn dense_weight_shared_shapes_preserve_readers_reclaim_and_rebuild() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let (books, resources) = governed_dense_resources(396, 396);
         let factory =
             MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
@@ -10619,7 +10704,7 @@ mod tests {
     #[test]
     fn dense_weight_shared_shapes_serialize_distinct_cold_builders() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let (books, resources) = governed_dense_resources(64, 64);
         let factory =
             MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
@@ -10686,7 +10771,7 @@ mod tests {
     fn dense_weight_shared_shapes_preserve_dynamic_metadata_and_denied_retention() {
         let _probe = lock_dispatch_probe();
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         for constant_group in [false, true] {
             let (books, resources) =
                 governed_dense_resources(132, if constant_group { 0 } else { 132 });
@@ -10732,7 +10817,7 @@ mod tests {
     #[test]
     fn native_pack_shared_shapes_keep_all_layouts_alive_and_reclaimable() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         fn check<T: NativePackedWeight>(
             bits: usize,
             slot: impl Fn(&MatMulNBitsKernel) -> &NativeWeightCache<T>,
@@ -10821,7 +10906,7 @@ mod tests {
     #[test]
     fn native_pack_shared_shapes_serialize_distinct_cold_builders() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let (books, resources) = governed_dense_resources(12, 0);
         let factory =
             MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
@@ -10883,9 +10968,9 @@ mod tests {
 
     #[test]
     fn native_pack_shared_state_rejects_foreign_sources_and_parameters() {
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 1024, 0));
-        let foreign = LedgerGovernor::new(LeaseLedger::new(0, 1024, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 1024, 0));
+        let foreign = MemoryLedger::new(LeaseLedger::new(0, 1024, 0));
         let memory = DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
         let mut producer = test_kernel(16, 1, 16);
         producer.weight_memory = memory.clone();
@@ -10973,7 +11058,7 @@ mod tests {
     fn native_pack_shared_shapes_keep_dynamic_metadata_uncached() {
         let _probe = lock_dispatch_probe();
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let (books, resources) = governed_dense_resources(11, 0);
         let factory =
             MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
@@ -11010,7 +11095,7 @@ mod tests {
     #[test]
     fn native_pack_pressure_preserves_readers_reclaims_idle_and_rebuilds() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         fn check<T: NativePackedWeight>(
             bits: usize,
             slot: impl Fn(&MatMulNBitsKernel) -> &NativeWeightCache<T>,
@@ -11098,7 +11183,7 @@ mod tests {
     #[test]
     fn native_pack_grants_match_real_payloads_and_bound_transformation_peaks() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         fn check<T: NativePackedWeight>(
             kernel: &mut MatMulNBitsKernel,
             packed: &TensorView,
@@ -11260,7 +11345,7 @@ mod tests {
     fn native_pack_governed_u8_decode_charges_and_reuses_the_actual_selected_cache() {
         let _probe = lock_dispatch_probe();
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let (k, n, block) = (33usize, 3usize, 16usize);
         let b = Owned::u8(&[n, 3, block], &[0x39; 144]);
         let scales = Owned::f16(&[n, 3], &[0.125; 9]);
@@ -11341,7 +11426,7 @@ mod tests {
     #[test]
     fn native_pack_preparation_never_builds_before_grant_and_refunds_builder_failure() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         static BUILDS: AtomicUsize = AtomicUsize::new(0);
         struct Broken;
         impl NativePackedWeight for Broken {
@@ -11403,7 +11488,7 @@ mod tests {
     #[test]
     fn compact_nbits_preparation_grants_cover_owned_payloads_and_conversion_peak() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let (k, n, block) = (33usize, 3usize, 16usize);
         let blocks = k.div_ceil(block);
         let b = Owned::u8(&[n, blocks, block / 4], &vec![0x39; n * blocks * block / 4]);
@@ -11477,7 +11562,7 @@ mod tests {
     #[test]
     fn compact_nbits_preparation_serializes_cold_fills_under_one_payload_budget() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let b = Owned::u8(&[3, 3, 4], &[0x39; 36]);
         let scales = Owned::f16(&[3, 3], &[0.125; 9]);
         let (bytes, peak) =
@@ -11516,7 +11601,7 @@ mod tests {
     #[test]
     fn compact_nbits_preparation_sizes_placement_and_rejects_invalid_dtype_before_grants() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let b = Owned::u8(&[3, 3, 4], &[0x39; 36]);
         let scales = Owned::f16(&[3, 3], &[0.125; 9]);
         let (bytes, peak) = nbits_preparation_bytes(&b.view(), &scales.view(), None, true).unwrap();
@@ -11568,7 +11653,7 @@ mod tests {
     #[test]
     fn compact_nbits_preparation_refusals_keep_cache_empty_and_borrowing_unfunded() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let (k, n, block) = (33usize, 3usize, 16usize);
         let b = Owned::u8(&[n, 3, block / 4], &[0x39; 36]);
         let half = Owned::f16(&[n, 3], &[0.125; 9]);
@@ -11604,7 +11689,7 @@ mod tests {
     fn compact_nbits_governed_execution_funds_constant_and_dynamic_half_scale_weights() {
         let _probe = lock_dispatch_probe();
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let (k, n, block) = (33usize, 3usize, 16usize);
         let packed = vec![0x39; 36];
         let scale_values = vec![0.125; 9];
@@ -11704,7 +11789,7 @@ mod tests {
             zv.strides = &strides[2];
             zv.byte_offset = 1;
             use nxrt_memory_api::Tier;
-            use nxrt_memory_governor::MemoryGovernor;
+            use nxrt_memory_governor::MemoryAuthority;
             let bytes = values.len() + scales.len() * 4 + points.len();
             let (governor, resources) = governed_dense_resources(bytes, 0);
             let mut kernel = test_kernel(k, n, block);
@@ -11878,6 +11963,7 @@ mod tests {
             bits: 4,
             block_size,
             accuracy_level: 0,
+            post_store_bias: false,
             round_affine_weights: false,
             flops: None,
             constant_inputs: [false; 5],
@@ -11893,11 +11979,11 @@ mod tests {
     fn shared_nbits_pack_registry_shares_packs_across_ep_instances_and_releases_on_drop() {
         let _probe = lock_dispatch_probe();
         use nxrt_ep_api::{ExecutionProvider, ImmutableConstantOwner, KernelConstantInput};
-        use nxrt_ir::{Attribute, DataType, Node, NodeId};
+        use nxrt_ir::{Attribute, DataType, NodeId};
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 16 * 1024 * 1024, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 16 * 1024 * 1024, 0));
         let derived =
             DerivedWeightMemory::governed(&governor, HolderId::new(19)).expect("derived memory");
         let primary_resources = crate::CpuMemoryResources::new(
@@ -11941,8 +12027,8 @@ mod tests {
         let zp_t = Owned::u8(&[n, blocks.div_ceil(2)], zps.as_ref().unwrap());
         let a_t = Owned::f32(&[1, k], &a_vals);
 
-        let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        let mut node = crate::kernels::test_call(NodeId(0), "MatMulNBits", 3);
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(n as i64));
         node.attributes.insert("bits".into(), Attribute::Int(4));
@@ -12534,8 +12620,8 @@ mod tests {
                 .map(|depth| (depth / block_size) as i32)
                 .collect::<Vec<_>>(),
         );
-        let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        let mut node = crate::kernels::test_call(NodeId(0), "MatMulNBits", 3);
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (key, value) in [("K", k), ("N", n), ("bits", 4), ("block_size", block_size)] {
             node.attributes
                 .insert(key.into(), Attribute::Int(value as i64));
@@ -18375,9 +18461,10 @@ mod tests {
                 #[cfg(target_arch = "x86_64")]
                 assert_eq!(
                     took_gebp,
-                    m >= INT4_PREFILL_GEBP_MIN_ROWS_L2_RESIDENT,
+                    crate::backend::detected_simd_x86()
+                        && m >= INT4_PREFILL_GEBP_MIN_ROWS_L2_RESIDENT,
                     "asymmetric={asymmetric} m={m}: an L2-resident weight must take \
-                     the GEBP prefill exactly when m >= \
+                     the GEBP prefill exactly when AVX2+FMA is available and m >= \
                      INT4_PREFILL_GEBP_MIN_ROWS_L2_RESIDENT"
                 );
             }
@@ -18442,9 +18529,10 @@ mod tests {
                 // that it left decode where it was.
                 assert_eq!(
                     took_gebp,
-                    m >= INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED,
+                    crate::backend::detected_simd_x86()
+                        && m >= INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED,
                     "asymmetric={asymmetric} m={m}: block_size=16 must take the \
-                     GEBP prefill exactly when m >= \
+                     GEBP prefill exactly when AVX2+FMA is available and m >= \
                      INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED"
                 );
                 assert!(
@@ -18924,7 +19012,7 @@ mod tests {
         let _probe = lock_dispatch_probe();
         let k = 32;
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let a_value = graph.create_named_value("A", DataType::Float32, static_shape([1, k]));
         let b_value = graph.create_named_value("B", DataType::Uint8, static_shape([1, 2, 8]));
         let scales_value =
@@ -18946,7 +19034,7 @@ mod tests {
             ],
             vec![output],
         );
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(1));
         node.attributes.insert("bits".into(), Attribute::Int(4));

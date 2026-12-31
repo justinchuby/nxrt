@@ -242,7 +242,7 @@ destination session, even if the original worker has exited.
 | Managed generation file | `engine.estimate_workflow_slot_restore(&mut file, limits)?` | Rewind or reopen the file |
 | Explicit tensor workflow file | `program.estimate_checkpoint_restore(digest, &mut file, limits)?` | Rewind and reuse the same trusted deployment digest |
 | `SessionTransfer` on Host, Disk or pinned slots | `point.estimate_slot_restore(&peer)?` | The point handles its own reader |
-| Serving `SessionRecoveryPoint` | `driver.estimate_checkpoint_restore(&point, worker).await?` | [Choose a worker](../NATIVE_SESSION_STATE.md#estimate-restore-costs-on-serving-workers) and recheck placement on restore |
+| Serving `SessionRecoveryPoint` | `driver.estimate_checkpoint_restore(&point, worker).await?` | [Choose a worker](../state/NATIVE_SESSION_STATE.md#estimate-restore-costs-on-serving-workers) and recheck placement on restore |
 
 The file methods read the header and bounded manifest. They check the
 deployment identity and slot contracts without reading tensor data,
@@ -300,7 +300,7 @@ For a serving recovery point, set `SessionTransferLimits.workflow` to
 these limits **at capture**. The point keeps that policy across retries
 and reloads. A sibling sharing the original slots can use `Some(0)`.
 Allow room for new owners before parking a migratable point. See the
-[worker recovery example](../NATIVE_SESSION_STATE.md#serving-worker-recovery).
+[worker recovery example](../state/NATIVE_SESSION_STATE.md#serving-worker-recovery).
 
 The [generation fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
 has five 16-byte KV rows. Here is the minimum slot budget by destination.
@@ -321,6 +321,13 @@ I/O buffers and allocator overhead. Keep the process memory limits in
 place. `max_bytes` still limits the checkpoint size. The new limit defaults
 to `None` and leaves allocation decisions to the existing memory governor.
 
+With a cap, both file and pinned restores check the aggregate first and
+recheck each KV import against its part of the forecast. If a later slot
+needs more backing or scratch, the private copies are released. Retry
+from the original point. For a handoff or a fork of a saved workflow turn,
+use [`with_host_peak_limit`](../state/STATEFUL_INFERENCE.md#move-state-with-a-host-memory-limit)
+to include the copied tensor carries and outputs as well.
+
 Run the file, [mixed state](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
 and [worker reload](../../crates/nxrt-serving/src/driver/tests/admission_tests/reload.rs)
 tests. They check refusal one byte below the limit and success at the limit.
@@ -330,6 +337,7 @@ bazelisk test //:nxrt-engine-test-state_kv_pages //:nxrt-serving-test \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=managed_session_file_rebinds --test_arg=restore_budget_covers \
   --test_arg=shared_slot_transfer_binds --test_arg=pinned_history_survives \
+  --test_arg=pinned_restore_rechecks_receiver_after_source_exit \
   --test_output=all --nocache_test_results
 ```
 
@@ -346,8 +354,8 @@ bazelisk test //:nxrt-engine-test-state_kv_pages //:nxrt-serving-test \
 | Start independent branches after closing the original tensor session | [Fork a saved turn](#fork-a-saved-turn-without-the-source-worker) |
 | Compare storage choices before the next tensor turn | [Workflow placement](#compare-storage-before-moving-a-tensor-workflow) |
 | Run a tensor-driven workflow without generation | [ManagedWorkflow checkpoint files](../architecture/STATE_OPERATORS.md#managed-checkpoint-files) with a caller-supplied deployment digest |
-| Recover a named session on another serving worker | [Serving worker recovery](../NATIVE_SESSION_STATE.md#serving-worker-recovery) |
-| Save a Native decode-core session | [Native decoder files](../NATIVE_SESSION_STATE.md) |
+| Recover a named session on another serving worker | [Serving worker recovery](../state/NATIVE_SESSION_STATE.md#serving-worker-recovery) |
+| Save a Native decode-core session | [Native decoder files](../state/NATIVE_SESSION_STATE.md) |
 
 ### Reuse KV across a worker reload
 
@@ -363,6 +371,14 @@ For a reload, keep the same package and a shared
 [`MemoryAuthorityProvider`](../../crates/nxrt-engine/tests/common/host_authority.rs)
 that returns the same process memory manager and Host/Disk authorities.
 Matching numeric limits alone do not establish that relationship.
+
+If reload reports `another memory authority`, reconnect the original
+provider before retrying. If the destination's storage needs grew, keep
+the pin and choose a receiver within its limit. The
+[reload test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+closes the source, rejects a foreign authority, then refuses a cost
+increase on a funded peer. Retrying the same pin once capacity fits
+produces the same tokens as uninterrupted execution.
 
 Suppose the workflow has two KV slots, `left` and `right`, and a carried
 tensor. Keep `left` in place and let the new worker allocate `right`.
@@ -482,7 +498,7 @@ Fork first if you need to keep the source branch. On a stale version,
 check both sessions again before deciding which state to keep.
 A `SessionRetirementFailure` means the receiver has already committed.
 Continue on the receiver and resolve source cleanup separately.
-See [handoff and retirement errors](../NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines).
+See [handoff and retirement errors](../state/NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines).
 
 Use `report.host_copy_bytes` to see how much logical data moved and
 `report.kv_staging_bytes` for peak temporary KV tensor space. Independent
@@ -578,7 +594,7 @@ if retry.quote().eligible {
 
 Calling `offer.install` replaces the destination and closes the source **before**
 the next generation call. If that call fails, continue recovery on the
-destination. The same [retirement exception](../NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines)
+destination. The same [retirement exception](../state/NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines)
 as a direct handoff applies. To keep the original branch, fork it first.
 
 ```sh
@@ -1065,7 +1081,7 @@ checkpoint still shares 64 B with a running branch, it adds 32 B.
 Dropping it may free less. Other owners outside the query can still
 hold those pages, and a pool may keep them for reuse.
 
-- For serving, use [the worker query](../NATIVE_SESSION_STATE.md#measure-storage-held-by-local-pins)
+- For serving, use [the worker query](../state/NATIVE_SESSION_STATE.md#measure-storage-held-by-local-pins)
   with client IDs and `LocalSessionPin` handles from one owner.
 - For a pin from `checkpoint_workflow_session`, use
   `WorkflowSlotPin::Workflow(&saved)`. Pass a cloned session pin only
@@ -1481,5 +1497,5 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
 | Private group or files disabled | Check every group and the load policy on both engines. Choosing `--managed-kv` alone only changes storage. |
 | Unsupported format or identity mismatch | Reopen the same workflow with matching graph, weights and input assets. Regenerate older pre-release slot files such as `NXRTWS03` by replaying trusted inputs. The current slot file uses `NXRTWS04`. The package adapter stays at version `"1"`. |
 | Slot restore exceeds the limit | Check the [destination cost](#limit-host-memory-for-restoring-slots). Choose a smaller bank or a different store. For a file, rewind and retry with sufficient headroom. |
-| Capacity or allocation refused | Check KV row capacity, `context_limit`, file limits and Host headroom. A contiguous store can need a full capacity-sized bank. [Staging bounds](../NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots) depend on the store. |
+| Capacity or allocation refused | Check KV row capacity, `context_limit`, file limits and Host headroom. A contiguous store can need a full capacity-sized bank. [Staging bounds](../state/NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots) depend on the store. |
 | Truncated data, checksum mismatch or trailing bytes | Supply one intact file from its first byte. Discard partial output. Retry from the last successful checkpoint. |

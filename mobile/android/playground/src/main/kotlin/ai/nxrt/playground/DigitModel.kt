@@ -1,7 +1,6 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
-import ai.nxrt.Session
 import ai.nxrt.Tensor
 import java.io.File
 import kotlinx.coroutines.currentCoroutineContext
@@ -15,8 +14,6 @@ internal class DigitModel(entry: JSONObject, private val directory: File) {
     val license = entry.getString("license")
     val bytes = entry.getInt("bytes")
     val artifact = HubArtifact(entry.toString(), 1024 * 1024)
-    private val input = entry.getString("input")
-    private val output = entry.getString("output")
     val filename = entry.getString("filename")
     val file = artifact.file(directory)
 
@@ -29,14 +26,14 @@ internal class DigitModel(entry: JSONObject, private val directory: File) {
         artifact.download(directory) { context.ensureActive() }
     }
 
-    fun classify(pixels: FloatArray, host: ai.nxrt.HostAdmission? = null): Int {
+    fun classify(pixels: FloatArray, host: ai.nxrt.ConcurrencyLimiter? = null): Int {
         checkLocal()
-        return Session.open(file.absolutePath, admission = host).use { session ->
+        return Stage.open("mnist", file.absolutePath, admission = host).use { session ->
             val image = Tensor.floats(longArrayOf(1, 1, 28, 28), pixels)
-            val logits = session.run(mapOf(input to image), listOf(output)).getValue(output)
+            val logits = session.run(mapOf("image" to image), listOf("scores")).getValue("scores")
             val scores = logits.toFloatArray()
             check(logits.shape.contentEquals(longArrayOf(1, 10)) && scores.size == 10 && scores.all { it.isFinite() }) {
-                "Expected ten finite digit scores from $output. Check the installed model."
+                "Expected ten finite digit scores from the catalog classifier. Check the installed model."
             }
             scores.indices.maxBy { scores[it] }
         }

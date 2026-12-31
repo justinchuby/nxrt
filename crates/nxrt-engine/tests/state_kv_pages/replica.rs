@@ -507,11 +507,11 @@ fn hybrid_replica_projects_each_layer_and_ragged_suffix() -> anyhow::Result<()> 
 fn completed_replica_outlives_the_source_without_holding_its_grant() -> anyhow::Result<()> {
     use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
     let layers = vec![LayerTensorConfig::new(1, 2)];
     let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
     let bytes = PageTable::planned_pool_bytes(16, 1, &layers, Some(&quant));
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(0, bytes, 0));
     let store = PagedKvStore::new(PagedKvCache::new_leased(
         16,
         quant,

@@ -4,6 +4,8 @@ use super::decoded_projection::{DecodedProjectionPlan, ProjectionScratch};
 use nxrt_ep_api::{EpError, Result, WorkspaceLayout};
 use nxrt_ir::packed_arithmetic::ActivationArithmetic;
 
+use super::integer_simd as baseline;
+mod activation;
 const QK: usize = 32;
 const ACTIVATION_BYTES: usize = 34;
 fn error(message: impl Into<String>) -> EpError {
@@ -329,6 +331,7 @@ impl DotFormat {
             Self::Q5_0 => 22,
         }
     }
+    #[cfg(test)]
     fn dot(self, w: &[u8], a: &[u8]) -> i32 {
         match self {
             Self::Q8_0 => w[2..]
@@ -440,25 +443,36 @@ pub(super) fn quantize_activation_block(
     }
     let scale = maximum / 127.;
     let stored = half::f16::from_f32(scale);
-    if !stored.is_finite() || (maximum != 0. && stored == half::f16::ZERO) {
+    // ggml quantize_row_q8_0_ref uses the f32 scale for codes. Rounding
+    // the stored scale to zero simply removes this block from the dot.
+    if !stored.is_finite() {
         return Err(error(format!(
-            "q8_0 projection activation grouped row {row} block {block} scale {scale} cannot be stored as finite nonzero f16; select activation_arithmetic='float32' with block_layout_version=1"
+            "q8_0 projection activation grouped row {row} block {block} scale {scale} cannot be stored as finite f16; select activation_arithmetic='float32' with block_layout_version=1"
         )));
     }
     target[..2].copy_from_slice(&stored.to_le_bytes());
     target[2..].fill(0);
-    if maximum != 0. {
+    if scale != 0. {
         // ggml's reference quantizer rounds the FLOAT product with a
         // reciprocal computed once per block. A division per lane can
         // move values across a rounding boundary.
         let inverse = scale.recip();
+        // At the bottom of the f32 range even the reciprocal can overflow.
+        // The stored scale is already zero. Keep zero codes on every ISA.
+        if !inverse.is_finite() {
+            return Ok(());
+        }
         #[cfg(target_arch = "x86_64")]
         if values.len() == QK && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified above; `values.len() == 32` and `target[2..].len() == 32`.
             unsafe { quantize_activation_block_32_avx2(values, inverse, &mut target[2..]) };
             return Ok(());
         }
-        for (target, &value) in target[2..].iter_mut().zip(values) {
+        let (chunks, tail) = values.as_chunks::<16>();
+        for (src, dst) in chunks.iter().zip(target[2..].as_chunks_mut::<16>().0) {
+            activation::encode16::<false>(src, inverse, dst);
+        }
+        for (target, &value) in target[2 + 16 * chunks.len()..].iter_mut().zip(tail) {
             *target = ((value * inverse).round().clamp(-127., 127.) as i8) as u8;
         }
     }
@@ -511,7 +525,7 @@ fn q8_0_row_dot(
         // SAFETY: AVX2 support was detected at runtime.
         return unsafe { q8_0_avx2::row_dot(format, feature, weights, activations) };
     }
-    q8_0_row_dot_scalar(format, feature, weights, activations)
+    Ok(q8_baseline(format, feature, weights, [activations])?[0])
 }
 
 /// Activation rows per Q8_0/Q4_0 weight-row tile (tinyBLAS-style GEMM reuse).
@@ -530,12 +544,56 @@ fn q8_0_rows4_dot(
         // SAFETY: AVX2 support was detected at runtime.
         return unsafe { q8_0_avx2::rows4_dot(format, feature, weights, activations) };
     }
-    let mut sums = [0f32; TILE_ROWS];
-    for (sum, activation) in sums.iter_mut().zip(activations) {
-        *sum = q8_0_row_dot_scalar(format, feature, weights, activation)?;
+    q8_baseline(format, feature, weights, activations)
+}
+
+// Decode once per weight block, including when four tokens share it.
+fn q8_baseline<const M: usize>(
+    format: DotFormat,
+    feature: usize,
+    weights: &[u8],
+    activations: [&[u8]; M],
+) -> Result<[f32; M]> {
+    let mut sums = [0.; M];
+    for (block, w) in weights.chunks_exact(format.bytes()).enumerate() {
+        let scale = half::f16::from_le_bytes([w[0], w[1]]).to_f32();
+        if !scale.is_finite() {
+            return Err(error(format!(
+                "q8_0 projection weight output {feature} block {block} has non-finite scale; select activation_arithmetic='float32' with block_layout_version=1"
+            )));
+        }
+        let (lo, hi) = match format {
+            DotFormat::Q8_0 => (
+                std::array::from_fn(|i| w[2 + i] as i8),
+                std::array::from_fn(|i| w[18 + i] as i8),
+            ),
+            DotFormat::Q4_0 => (
+                std::array::from_fn(|i| (w[2 + i] & 15) as i8 - 8),
+                std::array::from_fn(|i| (w[2 + i] >> 4) as i8 - 8),
+            ),
+            DotFormat::Q5_0 => {
+                let bits = u32::from_le_bytes([w[2], w[3], w[4], w[5]]);
+                (
+                    std::array::from_fn(|i| {
+                        ((w[6 + i] & 15) | ((((bits >> i) & 1) as u8) << 4)) as i8 - 16
+                    }),
+                    std::array::from_fn(|i| {
+                        ((w[6 + i] >> 4) | ((((bits >> (16 + i)) & 1) as u8) << 4)) as i8 - 16
+                    }),
+                )
+            }
+        };
+        for (sum, act) in sums.iter_mut().zip(activations) {
+            let a = &act[block * ACTIVATION_BYTES..][..ACTIVATION_BYTES];
+            let codes = &std::array::from_fn::<_, 32, _>(|i| a[2 + i] as i8);
+            let dot = baseline::dot(lo, codes) + baseline::dot(hi, &codes[16..]);
+            *sum += dot as f32 * (scale * half::f16::from_le_bytes([a[0], a[1]]).to_f32());
+        }
     }
     Ok(sums)
 }
+
+#[cfg(test)]
 fn q8_0_row_dot_scalar(
     format: DotFormat,
     feature: usize,
@@ -1293,6 +1351,8 @@ mod q8_0_avx2;
 mod q8_0_rows8;
 mod q8_k;
 mod rows8_common;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod rows8_dotprod;
 
 #[cfg(test)]
 mod tests;

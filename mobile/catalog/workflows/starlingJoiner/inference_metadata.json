@@ -1,0 +1,30 @@
+{
+  "schema_version": "v2",
+  "pipeline": {
+    "workflow": {
+      "publication_mode": "commit_only",
+      "inputs": {
+        "encoder_out": {"contract": {"dtype": "float32", "shape": [1, 512]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "encoder_out"}},
+        "decoder_out": {"contract": {"dtype": "float32", "shape": [1, 512]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "decoder_out"}}
+      },
+      "outputs": {
+        "logit": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 16000]}, "role": "tensor", "stage": "pre_adapter"}
+      },
+      "components": {"starlingJoiner": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "starlingJoiner",
+          "inputs": {
+            "encoder_out": "encoder_out",
+            "decoder_out": "decoder_out"
+          },
+          "outputs": {
+            "logit": "r.logit"
+          }
+        },
+        {"kind": "emit", "value": "r.logit", "output": "logit", "mode": "replace"}
+      ]
+    }
+  }
+}

@@ -203,5 +203,11 @@ pub(crate) fn compare(case: &Case, output: &[u8]) {
     } else {
         decode_floats(output, case.output.0)
     };
-    assert_close("DeformConv", case.output.0, &actual, &case.expected, 2e-5);
+    assert_close(
+        &format!("DeformConv-{} fixture", case.opset),
+        case.output.0,
+        &actual,
+        &case.expected,
+        2e-5,
+    );
 }

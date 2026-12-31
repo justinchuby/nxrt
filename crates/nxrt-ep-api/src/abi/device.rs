@@ -2924,20 +2924,18 @@ mod tests {
             let mut sink = reader.begin_turn().unwrap();
             let keys = [7u16.to_ne_bytes(); 2].concat();
             let values = [70u16.to_ne_bytes(); 2].concat();
+            let feeds = [
+                None,
+                None,
+                Some(&keys[..2 * rows]),
+                Some(&values[..2 * rows]),
+                Some(&[0; 8][..4 * rows]),
+                None,
+            ];
+            let extents = HashMap::from([(query, rows)]);
+            let host = staging_provider();
             let (result, io) = PluginDeviceIo::measure(|| {
-                sink.run_in(
-                    &[
-                        None,
-                        None,
-                        Some(&keys[..2 * rows]),
-                        Some(&values[..2 * rows]),
-                        Some(&[0; 8][..4 * rows]),
-                        None,
-                    ],
-                    &HashMap::from([(query, rows)]),
-                    &staging_provider(),
-                    Some(&source),
-                )
+                sink.run_single_in(&feeds, &extents, &host, Some(&source))
             });
             if rows == 2 {
                 let error = result.err().unwrap().to_string();
@@ -2946,11 +2944,24 @@ mod tests {
                 assert!(sink.commit().is_err());
                 source.rollback().unwrap();
             } else {
-                assert_eq!(io.upload.calls, 3);
-                assert_eq!(
-                    result.unwrap()[2].as_deref(),
-                    Some(&78u32.to_ne_bytes()[..])
-                );
+                let (slot, bytes) = result.unwrap();
+                assert_eq!(slot, 2);
+                assert_eq!(&*bytes, &78u32.to_ne_bytes());
+                // Retry the same prefix using the full output list.
+                sink.rollback().unwrap();
+                let mut sink = reader.begin_turn().unwrap();
+                let (full, repeated) =
+                    PluginDeviceIo::measure(|| sink.run_in(&feeds, &extents, &host, Some(&source)));
+                for observed in [io, repeated] {
+                    let traffic = |calls: PluginCalls| (calls.calls, calls.bytes, calls.failures);
+                    assert_eq!(traffic(observed.upload), (3, 8, 0));
+                    assert_eq!(traffic(observed.readback), (1, 4, 0));
+                    assert_eq!(traffic(observed.local), (0, 0, 0));
+                    assert_eq!(traffic(observed.flush), (1, 0, 0));
+                }
+                let full = full.unwrap();
+                assert!(full[..slot].iter().all(Option::is_none));
+                assert_eq!(full[slot].as_deref(), Some(&*bytes));
                 PreparedDeviceReplayTurn::commit_fixed_appends(vec![source, sink]).unwrap();
             }
         }
@@ -6662,7 +6673,10 @@ mod tests {
                 for row in 0..second_rows {
                     provisional(&mut turns[1], row).unwrap();
                 }
-                let result = PreparedDeviceReplayTurn::commit_fixed_appends(turns);
+                let storage = turns.as_ptr();
+                let result = PreparedDeviceReplayTurn::commit_fixed_appends(&mut turns);
+                assert!(turns.is_empty());
+                assert_eq!(storage, turns.as_ptr());
                 assert_eq!(result.is_ok(), second_rows == 1, "{result:?}");
             }
             step(&mut group[0], &[1, 2], &[2, 3], &[20, 30], 0.).unwrap();

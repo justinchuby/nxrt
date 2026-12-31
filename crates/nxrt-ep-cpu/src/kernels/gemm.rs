@@ -94,11 +94,7 @@ impl GemmWorkspacePlan {
         geometry: GemmGeometry,
         phase: WorkspaceView,
     ) -> Result<()> {
-        if let Some(plan) = self
-            .dense
-            .as_ref()
-            .filter(|plan| plan.region().size() <= phase.bytes())
-        {
+        if let Some(plan) = &self.dense {
             // SAFETY: the caller's complete operation bind proved this region
             // disjoint from transposes, matrices and output until compute joins.
             let [mut scratch] = unsafe {
@@ -109,7 +105,7 @@ impl GemmWorkspacePlan {
                     Some(phase),
                 )
             }?;
-            plan.run(a, b, out, &mut scratch)
+            plan.run_available(a, b, out, &mut scratch)
         } else {
             // Explicit low-capacity tier: never redispatch to owning SIMD NN.
             matmul::gemm_with_backend(
@@ -1634,11 +1630,11 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::Tier;
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority,
         };
         use std::sync::Arc;
         let books = Arc::new(RecordingGovernor::new_host(104));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(
             books.weight_memory(HolderId::new(13)),
@@ -1734,7 +1730,7 @@ mod tests {
     fn constant_transposed_a_preserves_its_widening_memo() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let books = RecordingGovernor::new(24);
         let resources = crate::CpuMemoryResources::new(
             books.weight_memory(HolderId::new(13)),
@@ -2708,11 +2704,11 @@ mod tests {
     #[test]
     fn predicted_transpose_bytes_equal_actual_after_gemm_execution() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let (n, k) = (37usize, 91usize);
         let predicted = matmul::weight_transpose_cache_predicted_bytes(&trans_b_gemm_graph(n, k));
         assert_eq!(predicted, (n * k * 4) as u64);
-        let books = LedgerGovernor::new(LeaseLedger::new(0, predicted, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, predicted, 0));
         let resources = crate::CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -2762,13 +2758,13 @@ mod tests {
     #[test]
     fn declined_transpose_cache_retains_nothing_and_is_byte_identical() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let (n, k, m) = (29usize, 53usize, 3usize);
         let data: Vec<f32> = (0..n * k).map(|i| (i as f32 * 0.019).sin()).collect();
         let b = Owned::f32(&[n, k], &data);
         let a = Owned::f32(&[m, k], &vec![0.25; m * k]);
         let run = |retained| {
-            let books = LedgerGovernor::new(LeaseLedger::new(0, (n * k * 4) as u64, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, (n * k * 4) as u64, 0));
             let resources = crate::CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),
@@ -2829,7 +2825,7 @@ mod half_decode_route_tests {
         };
         let mut out = Owned::zeros_f32(&[1, n]);
         let mut kernel = GemmKernel {
-            backend: crate::backend::CpuBackend::from_env().unwrap(),
+            backend: crate::backend::CpuBackend::Generic,
             alpha: 1.0,
             beta: 1.0,
             trans_a: false,
@@ -2853,7 +2849,11 @@ mod half_decode_route_tests {
         let a_t = Owned::f16(&[1, k], a);
         let b_t = Owned::f16(&[k, n], b);
         let mut out = Owned::zeros_f32(&[1, n]);
-        let mut kernel = matmul::MatMulKernel::default();
+        let mut kernel = matmul::MatMulKernel::new(
+            Default::default(),
+            None,
+            crate::backend::CpuBackend::Generic,
+        );
         kernel.set_constant_inputs(&[false, true]);
         matmul::reset_half_decode_gemv_calls();
         kernel
@@ -2887,6 +2887,11 @@ mod half_decode_route_tests {
     }
 
     fn worst_rel(got: &[f32], want: &[f64]) -> f64 {
+        assert_eq!(got.len(), want.len());
+        assert!(
+            got.iter().all(|x| x.is_finite()),
+            "nonfinite result for finite decode fixture"
+        );
         got.iter()
             .zip(want)
             .map(|(&got, &want)| (f64::from(got) - want).abs() / (1.0 + want.abs()))
@@ -2933,17 +2938,29 @@ mod half_decode_route_tests {
             let (gemm_nk, gemm_nk_calls) = decode_gemm(true, k, n, &a, &b_nk, true);
             let (mm_kn, mm_calls) = decode_matmul(k, n, &a, &b_kn);
 
-            assert_eq!(
-                (gemm_kn_calls, gemm_nk_calls, mm_calls),
-                (1, 1, 1),
-                "{k}x{n}: every spelling must be served by the decode GEMV"
-            );
-            assert_eq!(
-                transposed_after_kn, 1,
-                "{k}x{n}: a constant [K, N] weight must reach the [N, K] kernel \
+            if !crate::isa::avx2_fma_f16c() {
+                // A baseline x86 host has no F16C decode kernel. Prove
+                // all three paths actually computed the narrow product.
+                assert_eq!(
+                    (gemm_kn_calls, gemm_nk_calls, mm_calls, transposed_after_kn),
+                    (0, 0, 0, 0)
+                );
+                let want = reference(k, n, &a, &b_kn);
+                for got in [&gemm_kn, &gemm_nk, &mm_kn] {
+                    assert!(worst_rel(got, &want) <= 2e-3);
+                }
+            } else {
+                assert_eq!(
+                    (gemm_kn_calls, gemm_nk_calls, mm_calls),
+                    (1, 1, 1),
+                    "{k}x{n}: every spelling must be served by the decode GEMV"
+                );
+                assert_eq!(
+                    transposed_after_kn, 1,
+                    "{k}x{n}: a constant [K, N] weight must reach the [N, K] kernel \
                  through the transpose cache, not be read in place"
-            );
-
+                );
+            }
             for (index, ((&kn, &nk), &mm)) in gemm_kn
                 .iter()
                 .zip(gemm_nk.iter())
@@ -2979,7 +2996,11 @@ mod half_decode_route_tests {
         matmul::reset_half_decode_transposed_calls();
         let (out, calls) = decode_gemm(false, k, n, &a, &b_kn, false);
 
-        assert_eq!(calls, 1, "the decode GEMV must still serve the call");
+        assert_eq!(
+            calls,
+            u64::from(crate::isa::avx2_fma_f16c()),
+            "cache refusal must preserve the ISA-selected route"
+        );
         assert_eq!(
             matmul::half_decode_transposed_calls(),
             0,

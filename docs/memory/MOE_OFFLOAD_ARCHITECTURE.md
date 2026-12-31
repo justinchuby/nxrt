@@ -5,7 +5,7 @@
 **Scope:** Residency and transfer of mixture-of-experts weights when the expert
 bank exceeds VRAM — the "what to do optimally when you cannot fit all the
 experts" problem. Composes three independent workstreams that converged this
-week. Register follows [`MEMORY_MANAGEMENT_MODEL_DESIGN.md`](MEMORY_MANAGEMENT_MODEL_DESIGN.md):
+week. Register follows [`MEMORY_MANAGEMENT_MODEL_DESIGN.md`](../archive/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md):
 state what was measured, on what hardware, with what model, and mark what
 remains inferred.
 

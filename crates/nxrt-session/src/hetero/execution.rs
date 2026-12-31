@@ -13,6 +13,7 @@ pub(super) enum ProducerlessSource<'input, 'weight> {
 
 pub(super) struct Publication<'a, 'ports> {
     pub(super) bindings: Option<&'a mut HostBindings<'ports>>,
+    pub(super) maps: &'a [(ValueId, &'a nxrt_tensor::map_sequence::MapValue)],
     pub(super) outputs: RegionOutputs<'a>,
 }
 
@@ -122,9 +123,45 @@ impl RegionRouting {
             DeviceSubmission::Ordinary(lane),
             Publication {
                 bindings: None,
+                maps: &[],
                 outputs,
             },
         )
+    }
+
+    pub(crate) fn run_with_maps(
+        &mut self,
+        native: &mut NativeRegions,
+        inputs: RegionInputs<'_>,
+        maps: &[(&str, &nxrt_tensor::map_sequence::MapValue)],
+    ) -> Result<Vec<crate::SessionOutput>> {
+        let maps = self.program.inputs.bind_maps(maps)?;
+        let supplied = |value| maps.iter().any(|(id, _)| *id == value);
+        self.bind_inputs(inputs, supplied)?;
+        for step in &self.program.steps {
+            if step.input_feeds.iter().any(|feed| supplied(feed.value))
+                && !matches!(step.runner, RegionTarget::Native(index) if native[index.0].device_id().is_host_accessible())
+            {
+                return Err(SessionError::UnsupportedModel {
+                    reason: format!(
+                        "map input on EpId({}) requires a Host reader. Place the map consumer on CPU",
+                        step.ep.0
+                    ),
+                });
+            }
+        }
+        RegionOutputs::values(self.program.outputs.len(), |outputs| {
+            self.dispatch(
+                native,
+                inputs,
+                DeviceSubmission::Ordinary(None),
+                Publication {
+                    bindings: None,
+                    maps: &maps,
+                    outputs,
+                },
+            )
+        })
     }
 
     pub(super) fn dispatch(
@@ -184,6 +221,9 @@ impl RegionRouting {
         residents: &mut RegionValues,
         mut workspace: Option<&mut DeviceWorkspace>,
     ) -> Result<()> {
+        if let Some(tracker) = &mut self.boundary_memory {
+            residents.sample(&self.program.layouts, batch, tracker);
+        }
         // Retire only after the entire submission has completed.
         for (index, part) in self
             .program
@@ -230,9 +270,17 @@ impl RegionRouting {
 
         // Return only empty storage to this context. On unwind the entire
         // invocation drops locally, leaving a fresh table for the next run.
+        if let Some(tracker) = &mut self.boundary_memory {
+            tracker.current = None;
+        }
         let mut residents = self.scratch_values.take(self.program.resident_count);
         let result =
             self.execute_regions(native, inputs, lane, publication, append, &mut residents);
+        if result.is_ok()
+            && let Some(tracker) = &mut self.boundary_memory
+        {
+            tracker.last = tracker.current.take();
+        }
         self.scratch_values.park(residents);
         result
     }
@@ -261,6 +309,7 @@ impl RegionRouting {
                 residents,
                 lane: Some(lane),
                 bindings: publication.bindings.as_deref_mut(),
+                maps: publication.maps,
                 append,
             },
         )?;
@@ -288,6 +337,12 @@ impl RegionRouting {
                     continue;
                 }
                 OutputSlot::Forward(value) => {
+                    if let Some((_, map)) = publication.maps.iter().find(|(id, _)| *id == value) {
+                        publication
+                            .outputs
+                            .push_value(crate::SessionOutput::Map((*map).clone()))?;
+                        continue;
+                    }
                     match Self::producerless_source(
                         &self.program.graph,
                         value,
@@ -389,26 +444,4 @@ impl RegionRouting {
         }
         Ok(())
     }
-}
-
-/// Build and execute one heterogeneous plan. Session integration stores the
-/// persistent `SessionPlan`; this wrapper remains for focused tests.
-pub fn execute(
-    plan: &HeterogeneousPlan,
-    graph: &Graph,
-    weights: &Arc<WeightStore>,
-    providers: &[ProviderPlacement],
-    inputs: &[(&str, &Tensor)],
-    limits: &OnnxLoadLimits,
-) -> Result<Vec<Tensor>> {
-    crate::session_build::build_selected_cover(
-        plan.clone(),
-        graph,
-        weights,
-        providers,
-        limits,
-        None,
-        None,
-    )?
-    .run(inputs)
 }

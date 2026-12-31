@@ -763,7 +763,7 @@ impl ExecutionProvider for HostDownloadCountingEp {
 
 fn unresolved_unsqueeze_model(axes_dtype: DataType, axes_shape: &[usize]) -> Vec<u8> {
     let mut g = Graph::new();
-    g.set_opset_import(String::new(), 17);
+    g.set_opset_import(String::new(), 29);
     let data = input(&mut g, "data", DataType::Float32, &[2]);
     let axes = input(&mut g, "axes", axes_dtype, axes_shape);
     let dynamic = g.intern_symbol("dynamic_unsqueeze_extent");
@@ -781,7 +781,7 @@ fn unresolved_unsqueeze_model(axes_dtype: DataType, axes_shape: &[usize]) -> Vec
 
 fn unresolved_unsqueeze_from_large_slice_model() -> Vec<u8> {
     let mut g = Graph::new();
-    g.set_opset_import(String::new(), 17);
+    g.set_opset_import(String::new(), 29);
     let len = MAX_SHAPE_DATA_ELEMS + 1;
     let source = input(&mut g, "source", DataType::Int64, &[len]);
     let starts = i64_init(&mut g, "starts", &[1], &[0]);
@@ -907,6 +907,13 @@ fn gqa_cache_graph(past_capacity: usize) -> Graph {
 fn run_gqa_decode(past_capacity: usize) -> Vec<Tensor> {
     let mut session =
         InferenceSession::from_graph(gqa_cache_graph(past_capacity)).expect("build GQA session");
+    assert!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .any(|p| p.domain() == nxrt_ir::RUNTIME_DOMAIN && p.op_type == "GroupQueryAttention")
+    );
     let query = Tensor::from_f32(&[1, 1, 8], &[1.0; 8]).unwrap();
     let key = Tensor::from_f32(&[1, 1, 4], &[0.5; 4]).unwrap();
     let value = Tensor::from_f32(&[1, 1, 4], &[2.0; 4]).unwrap();
@@ -1179,24 +1186,10 @@ fn check_cuda_dynamic_decomposed_silu(opset: u64, dtype: DataType) {
         "nxrt_cuda_decomposed_silu_{opset}_{dtype:?}_{}.onnx",
         std::process::id()
     ));
-    let already_rewritten = cuda()
-        .model_graph(
-            fused.graph().clone(),
-            std::sync::Arc::new(nxrt_loader::WeightStore::new()),
-        )
-        .option("ep.context_enable", "1")
-        .option("ep.context_file_path", path.to_str().unwrap())
-        .build()
-        .unwrap();
-    let error = already_rewritten
-        .export_ep_context(std::path::Path::new("source.onnx"), &[])
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("requires a runtime-only artifact")
-    );
-    assert!(!path.exists());
+    // Private ONNX can be reloaded on the same native EP. Portable export
+    // below must still preserve the two narrow stores in standard ONNX.
+    let private_bytes = encode_model(&Model::new(fused.graph())).unwrap();
+    let mut already_rewritten = cuda().model_bytes(private_bytes).build().unwrap();
 
     let mut portable = cuda()
         .model_bytes(bytes)
@@ -1252,6 +1245,8 @@ fn check_cuda_dynamic_decomposed_silu(opset: u64, dtype: DataType) {
     for len in [2, 4] {
         let end = Tensor::from_i64(&[1], &[len as i64]).unwrap();
         let inputs = [("data", &data), ("end", &end)];
+        let private = already_rewritten.run(&inputs).unwrap();
+        assert_eq!(private[0].shape, [len]);
         let output = fused.run(&inputs).unwrap();
         let expected = portable.run(&inputs).unwrap();
         let round_trip = reloaded.run(&inputs).unwrap();
@@ -1259,6 +1254,7 @@ fn check_cuda_dynamic_decomposed_silu(opset: u64, dtype: DataType) {
         assert_eq!(round_trip[0].shape, [len]);
         assert_eq!(expected[0].shape, [len]);
         assert_eq!(&expected[0].as_bytes()[..2], &distinguishing);
+        assert_eq!(private[0].as_bytes(), expected[0].as_bytes());
         assert_eq!(output[0].as_bytes(), expected[0].as_bytes());
         assert_eq!(round_trip[0].as_bytes(), expected[0].as_bytes());
     }
@@ -1762,8 +1758,8 @@ fn eye_like_22_native_cpu_matches_onnx_reference() {
 }
 
 #[test]
-fn eye_like_22_cpu_claim_gates_input_and_output_bf16_independently() {
-    let cpu = CpuExecutionProvider::new().unwrap();
+fn eye_like_22_plugin_claim_gates_input_and_output_bf16_independently() {
+    let cpu = CpuExecutionProvider::for_ort_plugin().unwrap();
     let mut node = Node::new(
         NodeId(0),
         "EyeLike",
@@ -1857,7 +1853,8 @@ fn too_new_kernel_is_declined_with_actionable_reason() {
     let dtypes = [DataType::Float32];
     let claim = |opset| cpu.supports_op(node, opset, &shapes, &dtypes, &[]);
     assert!(!claim(19).is_supported());
-    assert!(claim(20).is_supported());
+    assert!(!claim(20).is_supported());
+    assert!(claim(29).is_supported());
 }
 
 #[test]
@@ -2777,12 +2774,12 @@ fn from_graph_rejects_initializer_reused_as_node_output() {
 // ---------------------------------------------------------------------------
 
 fn static_gelu_model() -> Vec<u8> {
-    encode_model(&Model::new(&standard_gelu_graph(20))).expect("encode static Gelu model")
+    encode_model(&Model::new(&standard_gelu_graph(29))).expect("encode static Gelu model")
 }
 
 fn symbolic_gelu_model() -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 20);
+    graph.set_opset_import(String::new(), 29);
     let extent = graph.intern_symbol("dynamic_extent");
     let shape = vec![Dim::Symbolic(extent)];
     let x = input_shaped(&mut graph, "x", DataType::Float32, shape.clone());
@@ -2794,7 +2791,7 @@ fn symbolic_gelu_model() -> Vec<u8> {
 
 fn runtime_dispatch_specialization_model() -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 20);
+    graph.set_opset_import(String::new(), 29);
     let elements = graph.intern_symbol("elements");
     let data = input_shaped(
         &mut graph,

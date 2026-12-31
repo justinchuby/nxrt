@@ -596,6 +596,53 @@ fn prepared_plans_require_exact_targets_and_independent_host_approval() {
 // forced ZIP64 header on a tiny member this exercises both 64-bit sizes and
 // a second local header beyond 4 GiB.
 #[test]
+#[ignore = "requires the platform ZIP extractor"]
+fn system_zip_extracts_aligned_package() {
+    use onnx_model_package::archive::PackageWriter;
+    use std::process::Command;
+    let dir = scratch("system-zip");
+    let path = dir.join("model.nxrtpackage");
+    let weights = [42u8; 8193];
+    PackageWriter::new(fs::File::create_new(&path).unwrap())
+        .add_file("assets/weights.bin", weights.len() as u64, &weights[..])
+        .unwrap()
+        .add_file("inference_metadata.json", 2, &b"{}"[..])
+        .unwrap()
+        .finish()
+        .unwrap();
+    fs::rename(path, dir.join("model.zip")).unwrap();
+    let extract = |tool: &str, args: &[&str]| {
+        let result = Command::new(tool)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{tool}: {result:?}");
+        let out = dir.join("out");
+        assert_eq!(fs::read(out.join("assets/weights.bin")).unwrap(), weights);
+        assert_eq!(
+            fs::read(out.join("inference_metadata.json")).unwrap(),
+            b"{}"
+        );
+        fs::remove_dir_all(out).unwrap();
+    };
+    #[cfg(windows)]
+    extract(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Expand-Archive -LiteralPath model.zip -DestinationPath out -ErrorAction Stop",
+        ],
+    );
+    #[cfg(not(windows))]
+    extract("unzip", &["-q", "model.zip", "-d", "out"]);
+    #[cfg(target_os = "macos")]
+    extract("ditto", &["-x", "-k", "model.zip", "out"]);
+}
+
+#[test]
 #[ignore = "requires Python 3 and >4 GiB free scratch space"]
 fn zip64_large_payload_and_offset_interoperate() {
     use onnx_model_package::archive::{Limits, PackageArchive, PackageWriter};
@@ -613,6 +660,12 @@ fn zip64_large_payload_and_offset_interoperate() {
         .unwrap();
     drop(file);
     let mut pkg = PackageArchive::open(fs::File::open(&path).unwrap(), Limits::default()).unwrap();
+    for name in ["a.bin", "b.bin"] {
+        assert_eq!(
+            pkg.stored_range_unverified_full(name).unwrap().start % 4096,
+            0
+        );
+    }
     let mut end = [0; 3];
     pkg.read_range_unverified("a.bin", LEN - 3, &mut end)
         .unwrap();

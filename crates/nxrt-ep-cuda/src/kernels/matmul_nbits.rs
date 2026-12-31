@@ -6943,7 +6943,15 @@ pub struct MatMulNBitsFactory {
 impl KernelFactory for MatMulNBitsFactory {
     fn weight_delivery(&self, node: &Node) -> nxrt_ep_api::NodeWeightDelivery {
         nxrt_ep_api::NodeWeightDelivery::Independent(
-            (1..node.inputs().len().min(6))
+            (1..node
+                .inputs()
+                .len()
+                .min(if crate::optimizer::native_pair(node) {
+                    8
+                } else {
+                    6
+                }))
+                .filter(|&slot| node.inputs()[slot].is_some())
                 .map(|slot| {
                     (
                         slot,
@@ -7007,20 +7015,25 @@ impl KernelFactory for MatMulNBitsFactory {
                 .attr(crate::optimizer::MATMUL_NBITS_FOLDED_BIAS_ATTR)
                 .and_then(nxrt_ir::Attribute::as_int)
                 == Some(1),
-            gate_up_swiglu: node
-                .attr(crate::optimizer::GATE_UP_SWIGLU_FUSION_ATTR)
-                .and_then(nxrt_ir::Attribute::as_int)
-                == Some(1),
-            decomposed_silu: node
-                .attr(crate::optimizer::DECOMPOSED_SILU_ATTR)
-                .and_then(nxrt_ir::Attribute::as_int)
-                == Some(1),
-            rmsnorm_prologue: node
-                .attr(crate::optimizer::MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR)
-                .and_then(nxrt_ir::Attribute::as_int)
-                == Some(1),
+            gate_up_swiglu: crate::optimizer::native_pair(node)
+                || node
+                    .attr(crate::optimizer::GATE_UP_SWIGLU_FUSION_ATTR)
+                    .and_then(nxrt_ir::Attribute::as_int)
+                    == Some(1),
+            decomposed_silu: crate::optimizer::round_sigmoid(node),
+            rmsnorm_prologue: if crate::optimizer::native_pair(node) {
+                node.attr("epsilon").is_some()
+            } else {
+                node.attr(crate::optimizer::MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR)
+                    .and_then(nxrt_ir::Attribute::as_int)
+                    == Some(1)
+            },
             rmsnorm_epsilon: node
-                .attr(crate::optimizer::MATMUL_NBITS_RMSNORM_EPSILON_ATTR)
+                .attr(if crate::optimizer::native_pair(node) {
+                    "epsilon"
+                } else {
+                    crate::optimizer::MATMUL_NBITS_RMSNORM_EPSILON_ATTR
+                })
                 .and_then(nxrt_ir::Attribute::as_float)
                 .unwrap_or(1e-5),
             last_call_capture_safe: AtomicBool::new(false),
@@ -11711,6 +11724,27 @@ impl MatMulNBitsKernel {
 }
 
 impl Kernel for MatMulNBitsKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.gate_up_swiglu
+    }
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.gate_up_swiglu {
+            return Ok(None);
+        }
+        let x = inputs
+            .first()
+            .filter(|x| x.present && x.shape.last() == Some(&self.k))
+            .ok_or_else(|| {
+                error("CUDA GateUpQ4 requires an activation with trailing dimension K")
+            })?;
+        let mut shape = x.shape.to_vec();
+        *shape.last_mut().unwrap() = self.n;
+        Ok(Some(vec![shape]))
+    }
+
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
         self.interleaved_weight.store(None);
         for (index, is_constant) in self.constant_inputs.iter_mut().enumerate() {

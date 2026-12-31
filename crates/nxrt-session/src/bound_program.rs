@@ -90,15 +90,11 @@ impl BoundProgram<'_> {
     }
 
     pub fn captured_segment_count(&self) -> usize {
-        self.0
-            .single()
-            .map_or(0, |exec| exec.captured_segment_count())
+        self.0.captured_segment_count()
     }
 
     pub fn capture_segmentation(&self) -> &[CaptureDecline] {
-        self.0
-            .single()
-            .map_or(&[], |exec| exec.capture_segmentation())
+        self.0.capture_segmentation()
     }
 
     /// Poll only the selected recording owner before consuming its output.

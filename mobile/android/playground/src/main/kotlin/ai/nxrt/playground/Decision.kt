@@ -1,10 +1,7 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubArtifact
-import ai.nxrt.Session
-import ai.nxrt.Tensor
-import ai.nxrt.Tokenizer
 import android.content.Context
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -32,45 +29,29 @@ internal class Decision(context: Context) {
         return weights.map { it / sum }
     }
 
-    suspend fun analyze(root: File, host: HostAdmission, ticket: String, claim: String): List<String> =
+    suspend fun analyze(root: File, host: ConcurrencyLimiter, ticket: String, claim: String): List<String> =
         withContext(Dispatchers.IO) {
             require(listOf(ticket, claim).all { it.isNotBlank() && it.toByteArray().size <= 1024 }) {
                 "Enter a ticket and a claim, each up to 1024 bytes."
             }
-            Tokenizer(tokenizer.open(root).readBytes()).use { codec ->
-                val first = longArrayOf(101) + codec.encode(ticket) + 102L
-                val hypotheses = listOf("This is about a payment.", "This is about a software problem.",
-                    "This is about sales.", claim)
-                val pairs = hypotheses.map { text ->
-                    val second = codec.encode(text) + 102L
-                    val size = first.size + second.size
-                    require(size <= 128) { "Shorten the ticket or claim to fit 128 tokens including separators." }
-                    fun ids(values: LongArray) = Tensor.longs(longArrayOf(1, size.toLong()), values)
-                    mapOf("input_ids" to ids(first + second), "attention_mask" to ids(LongArray(size) { 1L }),
-                        "token_type_ids" to ids(LongArray(first.size) + LongArray(second.size) { 1L }))
-                }
-                ensureActive()
-                val rows = Session.open(model.open(root).absolutePath, maxLoadBytes = 32_000_000, admission = host).use { session ->
-                    pairs.map { inputs ->
-                        ensureActive()
-                        val output = session.run(inputs, listOf("logits")).getValue("logits")
-                        val row = output.toFloatArray()
-                        require(output.shape.contentEquals(longArrayOf(1, 3)) && row.size == 3 && row.all { it.isFinite() }) {
-                            "Expected three finite MobileBERT logits. Reinstall the catalog model."
-                        }
-                        row.map { it.toDouble() }
-                    }
+            val hypotheses = listOf("This is about a payment.", "This is about a software problem.",
+                "This is about sales.", claim)
+            Stage.withModel("mnli", model.open(root), 32_000_000, host, tokenizer.open(root) to "pair.json") { packageModel ->
+                val scorer = packageModel.prepareEntailment()
+                val rows = hypotheses.map { text ->
+                    ensureActive()
+                    scorer.compare(ticket, text)
                 }
                 ensureActive()
                 val names = listOf("Billing", "Technical", "Sales")
-                val routes = softmax(rows.take(3).map { it.first() })
-                val support = softmax(rows.last()) // Entailment, neutral, contradiction.
+                val routes = softmax(rows.take(3).map { it.entailmentLogit.toDouble() })
+                val support = rows.last()
                 fun pct(p: Double) = String.format(Locale.ROOT, "%.1f%%", p * 100)
-                val score = String.format(Locale.ROOT, "%+.2f", support[0] - support[2])
+                val score = String.format(Locale.ROOT, "%+.2f", support.entailment - support.contradiction)
                 listOf("Suggested team · " + names[routes.indices.maxBy { routes[it] }],
                     names.indices.joinToString(" · ") { names[it] + " " + pct(routes[it]) },
                     "Claim support · $score",
-                    "Supports ${pct(support[0])} · Neutral ${pct(support[1])} · Contradicts ${pct(support[2])}")
+                    "Supports ${pct(support.entailment.toDouble())} · Neutral ${pct(support.neutral.toDouble())} · Contradicts ${pct(support.contradiction.toDouble())}")
             }
         }
 }

@@ -29,6 +29,7 @@ pub(super) const OUTPUT_DTYPES: &[(usize, &[DataType])] = &[(0, FLOAT_COMPUTE)];
 pub(super) struct Factory;
 
 struct PackedMatMul {
+    rounding: Option<DataType>,
     weights: Metadata,
     width: usize,
     depth: usize,
@@ -52,7 +53,15 @@ impl KernelFactory for Factory {
                 "use positive weight dimensions and FLOAT/FLOAT16/BFLOAT16 projection",
             ));
         }
+        let rounding =
+            (node.op_type == nxrt_ir::packed_matmul::ROUNDED_OP).then_some(weights.dtype());
+        if rounding.is_some_and(|dtype| !matches!(dtype, DataType::Float16 | DataType::BFloat16)) {
+            return Err(invalid(
+                "RoundedPackedMatMul requires a FLOAT16 or BFLOAT16 decoded weight type",
+            ));
+        }
         Ok(Box::new(PackedMatMul {
+            rounding,
             weights,
             width,
             depth,
@@ -89,6 +98,14 @@ impl PackedMatMul {
                 )));
             }
         }
+        if let Some(dtype) = self.rounding
+            && ((x.dtype != dtype && x.dtype != DataType::Float32)
+                || outputs.first().is_some_and(|y| y.dtype != x.dtype))
+        {
+            return Err(invalid(
+                "RoundedPackedMatMul requires matching X/Y types equal to the weight type or FLOAT",
+            ));
+        }
         self.weights
             .validate_input(packed.dtype, packed.shape)
             .map_err(invalid)?;
@@ -105,7 +122,17 @@ impl PackedMatMul {
         } else {
             Rows::new(OP, "X", &inputs[0])?.scratch_len()
         };
-        TypedWorkspace::new(OP, [("Y staging", elements), ("activation row", scratch)])
+        // Gather one activation row at a time into a shared [K,4] tile.
+        // A dense borrowed FP32 row needs no additional gather scratch.
+        let scratch = if self.rounding.is_some() && rows >= 4 {
+            self.depth
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(scratch))
+                .ok_or_else(|| invalid("activation tile overflows; reduce input width"))?
+        } else {
+            scratch
+        };
+        TypedWorkspace::new(OP, [("Y staging", elements), ("activation tile", scratch)])
     }
 }
 
@@ -165,9 +192,28 @@ impl Kernel for PackedMatMul {
         // every tensor. Publish Y only after all input reads have finished.
         unsafe {
             plan.with_buffers(context.workspace(), |[staged, scratch]| {
-                let bank = packed.read();
-                for (row, out) in staged.chunks_exact_mut(self.width).enumerate() {
-                    bank.project(0, rows.get(row, scratch)?, out);
+                let bank = packed.read().for_projection(self.rounding);
+                let stride = rows.scratch_len();
+                let mut start = 0;
+                if self.rounding.is_some() && rows_count >= 4 {
+                    let (gather, storage) = scratch.split_at_mut(stride);
+                    let tile = storage.as_chunks_mut::<4>().0;
+                    for out in staged.chunks_exact_mut(4 * self.width) {
+                        for lane in 0..4 {
+                            let src = rows.get(start + lane, gather)?;
+                            for (dst, &value) in tile.iter_mut().zip(src) {
+                                dst[lane] = value;
+                            }
+                        }
+                        bank.project_four(tile, out)?;
+                        start += 4;
+                    }
+                }
+                for (row, out) in staged[start * self.width..]
+                    .chunks_exact_mut(self.width)
+                    .enumerate()
+                {
+                    bank.project(0, rows.get(start + row, &mut scratch[..stride])?, out);
                 }
                 crate::dtype::write_dense_f32_narrow(OP, y, staged)
                     .map_err(|error| invalid(format!("cannot publish Y: {error}")))
@@ -906,6 +952,262 @@ mod tests {
     use super::*;
     use crate::kernels::testutil::{Owned, PreparedTestKernel};
     use nxrt_ir::{Attribute, Graph, NodeId, graph_rewrite::PassContext, static_shape};
+
+    #[test]
+    #[ignore = "release comparison of materialized and fused narrow weight projections"]
+    fn rounded_projection_throughput() {
+        use nxrt_ir::dequantize_packed::Format;
+        let (k, n) = (1024usize, 512usize);
+        for format in [
+            Format::Q8_0,
+            Format::Q4K,
+            Format::Iq3S,
+            Format::Iq4Xs,
+            Format::F8E4M3,
+        ] {
+            let (width, bytes) = format.block();
+            let raw: Vec<_> = (0..n * k / width * bytes)
+                .map(|i| ((i * 13 + 11) % 60 + 1) as u8)
+                .collect();
+            let w = Owned::u8(&[raw.len()], &raw);
+            for dtype in [DataType::Float16, DataType::BFloat16] {
+                let mut node = Node::new(
+                    NodeId(0),
+                    nxrt_ir::packed_matmul::ROUNDED_OP,
+                    vec![],
+                    vec![],
+                );
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+                node.attributes
+                    .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
+                node.attributes.insert(
+                    "format".into(),
+                    Attribute::String(format.name().as_bytes().to_vec()),
+                );
+                node.attributes
+                    .insert("output_dtype".into(), Attribute::Int(dtype as i64));
+                let fused = Factory.create(&node, &[]).unwrap();
+                let dq = super::super::dequantize_packed::Factory
+                    .create(&node, &[])
+                    .unwrap();
+                let mut product = Node::new(NodeId(0), "Gemm", vec![], vec![]);
+                product.version = Some(29);
+                product
+                    .attributes
+                    .insert("transB".into(), Attribute::Int(1));
+                let gemm = super::super::gemm::GemmFactory::default()
+                    .create(&product, &[])
+                    .unwrap();
+                let mut decoded = Owned::zeros(dtype, &[n, k]);
+                for m in [1, 4] {
+                    let a: Vec<_> = (0..m * k).map(|i| (i % 11) as f32 / 128.).collect();
+                    let x = if dtype == DataType::Float16 {
+                        Owned::f16(&[m, k], &a)
+                    } else {
+                        Owned::bf16(&[m, k], &a)
+                    };
+                    let mut y = Owned::zeros(dtype, &[m, n]);
+                    let mut reference = Owned::zeros(dtype, &[m, n]);
+                    let mut runs = [Vec::new(), Vec::new()];
+                    for round in 0..10 {
+                        for j in 0..2 {
+                            let id = (j + round) % 2;
+                            let now = std::time::Instant::now();
+                            for _ in 0..4 {
+                                if id == 0 {
+                                    dq.execute_prepared(&[w.view()], &mut [decoded.view_mut()])
+                                        .unwrap();
+                                    gemm.execute_prepared(
+                                        &[x.view(), decoded.view()],
+                                        &mut [reference.view_mut()],
+                                    )
+                                    .unwrap();
+                                } else {
+                                    fused
+                                        .execute_prepared(
+                                            &[x.view(), w.view()],
+                                            &mut [y.view_mut()],
+                                        )
+                                        .unwrap();
+                                }
+                            }
+                            if round > 0 {
+                                runs[id].push(now.elapsed().as_nanos() / 4);
+                            }
+                        }
+                    }
+                    let diffs = y
+                        .to_u16_bits()
+                        .iter()
+                        .zip(reference.to_u16_bits())
+                        .filter(|(a, b)| **a != *b)
+                        .count();
+                    eprintln!(
+                        "projection {format:?} {dtype:?} {m} {:?} diffs={diffs}",
+                        runs.map(|mut x| {
+                            x.sort_unstable();
+                            x[4]
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    fn rounded_graph(dtype: DataType, widen: bool, gemm: bool, escape: bool) -> Graph {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let compute = if widen { DataType::Float32 } else { dtype };
+        let x = g.create_value(compute, static_shape([2, 32]));
+        let w = g.create_value(DataType::Uint8, static_shape([170]));
+        let decoded = g.create_value(dtype, static_shape([5, 32]));
+        g.add_input(x);
+        g.add_input(w);
+        if escape {
+            g.add_output(decoded);
+        }
+        let mut dq = Node::new(NodeId(0), "DequantizePacked", vec![Some(w)], vec![decoded]);
+        dq.attributes
+            .insert("shape".into(), Attribute::Ints(vec![5, 32]));
+        dq.attributes
+            .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
+        dq.attributes
+            .insert("output_dtype".into(), Attribute::Int(dtype as i64));
+        g.insert_node(dq);
+        let mut rhs = decoded;
+        if widen {
+            let cast = g.create_value(compute, static_shape([5, 32]));
+            let mut c = Node::new(NodeId(0), "Cast", vec![Some(rhs)], vec![cast]);
+            c.attributes.insert("to".into(), Attribute::Int(1));
+            g.insert_node(c);
+            rhs = cast;
+        }
+        if !gemm {
+            let t = g.create_value(compute, static_shape([32, 5]));
+            g.insert_node(Node::new(NodeId(0), "Transpose", vec![Some(rhs)], vec![t]));
+            rhs = t;
+        }
+        let y = g.create_value(compute, static_shape([2, 5]));
+        g.add_output(y);
+        let mut mm = Node::new(
+            NodeId(0),
+            if gemm { "Gemm" } else { "MatMul" },
+            vec![Some(x), Some(rhs)],
+            vec![y],
+        );
+        if gemm {
+            mm.attributes.insert("transB".into(), Attribute::Int(1));
+        }
+        g.insert_node(mm);
+        g
+    }
+
+    #[test]
+    fn rounded_packed_matmul_is_closed_and_requires_provider_opt_in() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            for widen in [false, true] {
+                for gemm in [false, true] {
+                    for (native, escape) in [(true, false), (true, true), (false, false)] {
+                        let mut g = rounded_graph(dtype, widen, gemm, escape);
+                        for pass in crate::optimizer::cpu_compute_optimization_passes(native) {
+                            pass.run(&mut g, &PassContext::default()).unwrap();
+                        }
+                        let fused = g
+                            .nodes()
+                            .values()
+                            .find(|n| n.op_type == nxrt_ir::packed_matmul::ROUNDED_OP);
+                        assert_eq!(
+                            fused.is_some(),
+                            native && !escape,
+                            "{dtype:?} {widen} {gemm} {escape} {native}"
+                        );
+                        if let Some(n) = fused {
+                            assert_eq!(g.num_nodes(), 1);
+                            assert_eq!(Metadata::from_node(n).unwrap().dtype(), dtype);
+                            Factory.create(n, &[]).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_packed_matmul_matches_materialized_weights_for_every_format() {
+        use nxrt_ir::dequantize_packed::Format;
+        for &format in Format::ALL {
+            let (block, bytes) = format.block();
+            let depth = if block == 1 { 256 } else { 2 * block };
+            let raw: Vec<u8> = (0..(7 * depth / block * bytes))
+                .map(|i| ((i * 13 + 17) % 60 + 1) as u8)
+                .collect();
+            let packed = Owned::u8(&[raw.len()], &raw);
+            for dtype in [DataType::Float16, DataType::BFloat16] {
+                let mut n = Node::new(
+                    NodeId(0),
+                    nxrt_ir::packed_matmul::ROUNDED_OP,
+                    vec![],
+                    vec![],
+                );
+                n.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+                n.attributes
+                    .insert("shape".into(), Attribute::Ints(vec![7, depth as i64]));
+                n.attributes.insert(
+                    "format".into(),
+                    Attribute::String(format.name().as_bytes().to_vec()),
+                );
+                assert!(Factory.create(&n, &[]).is_err());
+                n.attributes
+                    .insert("output_dtype".into(), Attribute::Int(dtype as i64));
+                let kernel = Factory.create(&n, &[]).unwrap();
+                let mut weights = Owned::zeros(dtype, &[7, depth]);
+                super::super::dequantize_packed::Factory
+                    .create(&n, &[])
+                    .unwrap()
+                    .execute_prepared(&[packed.view()], &mut [weights.view_mut()])
+                    .unwrap();
+                let unpack = |v: &Owned| {
+                    if dtype == DataType::Float16 {
+                        v.to_f16_as_f32()
+                    } else {
+                        v.to_bf16_as_f32()
+                    }
+                };
+                let w = unpack(&weights);
+                for widen in [true, false] {
+                    let compute = if widen { DataType::Float32 } else { dtype };
+                    // Two consecutive interleaved tiles plus a single-row tail.
+                    const M: usize = 9;
+                    let a: Vec<_> = (0..M * depth).map(|i| (i % 7 + 1) as f32 / 8.).collect();
+                    let x = match compute {
+                        DataType::Float16 => Owned::f16(&[M, depth], &a),
+                        DataType::BFloat16 => Owned::bf16(&[M, depth], &a),
+                        _ => Owned::f32(&[M, depth], &a),
+                    };
+                    let mut y = Owned::zeros(compute, &[M, 7]);
+                    kernel
+                        .execute_prepared(&[x.view(), packed.view()], &mut [y.view_mut()])
+                        .unwrap();
+                    let actual = if widen { y.to_f32() } else { unpack(&y) };
+                    for (i, &out) in actual.iter().enumerate() {
+                        let v = (0..depth).fold(0f32, |s, k| {
+                            s + a[(i / 7) * depth + k] * w[(i % 7) * depth + k]
+                        });
+                        let expected = match compute {
+                            DataType::Float16 => half::f16::from_f32(v).to_f32(),
+                            DataType::BFloat16 => half::bf16::from_f32(v).to_f32(),
+                            _ => v,
+                        };
+                        assert!(
+                            expected.to_bits() == out.to_bits()
+                                || expected.is_nan() && out.is_nan(),
+                            "{format:?} {compute:?} {dtype:?} {i}: {out} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn transposed_half_matmul_matches_scalar_reference_for_f16_and_bf16() {

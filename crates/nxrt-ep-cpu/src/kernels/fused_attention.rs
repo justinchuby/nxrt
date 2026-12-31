@@ -1,4 +1,4 @@
-//! `com.microsoft::FusedAttention`: the optimizer's fusion of the scaled
+//! `pkg.nxrt._private::FusedAttention`: the optimizer's fusion of the scaled
 //! dot-product-attention (SDPA) core into a single node.
 //!
 //! The fused node computes

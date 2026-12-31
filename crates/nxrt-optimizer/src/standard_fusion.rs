@@ -104,7 +104,8 @@ impl StandardOpFusionConfig {
 
 /// Fuses decomposed standard-ONNX subgraphs into portable standard `ai.onnx`
 /// opset 17–29 operators.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(not(feature = "fusion-ablation"), derive(Copy))]
 pub struct StandardOpFusion {
     #[cfg(feature = "fusion-ablation")]
     ablation: crate::ablation::Ablation,
@@ -137,6 +138,10 @@ impl StandardOpFusion {
         self
     }
 
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) fn policy(&self) -> &crate::ablation::Ablation {
+        &self.ablation
+    }
     pub fn config(&self) -> StandardOpFusionConfig {
         self.config
     }
@@ -152,86 +157,74 @@ impl OptimizationPass for StandardOpFusion {
         let mut highest_emitted: u64 = 0;
         let mut emitted = HashSet::new();
 
-        let mut run_if_allowed =
-            |required_opset: u64,
-             graph: &mut Graph,
-             f: fn(&mut Graph, &PassContext, &mut HashSet<NodeId>) -> Result<bool>|
-             -> Result<()> {
-                if !self.config.allows_opset(initial_opset, required_opset) {
-                    return Ok(());
-                }
-                if f(graph, ctx, &mut emitted)? {
-                    highest_emitted = highest_emitted.max(required_opset);
-                }
-                Ok(())
-            };
-
-        // Run compound operators first so their inner ops are not prematurely
-        // claimed by smaller elementwise rules.
-        // Compile out the test controls and their identifiers in production.
-        macro_rules! enabled {
-            ($rule:ident) => {{
+        // Each rule reports the highest opset it actually emitted. This
+        // also detects one-for-one replacements that keep the node count.
+        macro_rules! apply {
+            ($rule:ident, $body:expr) => {{
                 #[cfg(feature = "fusion-ablation")]
-                {
-                    self.ablation.allows(crate::ablation::Fusion::$rule)
-                }
+                let enabled = self.ablation.enter(crate::ablation::Fusion::$rule);
                 #[cfg(not(feature = "fusion-ablation"))]
-                {
-                    true
+                let enabled = true;
+                if enabled {
+                    let version = $body;
+                    if version > 0 {
+                        highest_emitted = highest_emitted.max(version);
+                        #[cfg(feature = "fusion-ablation")]
+                        self.ablation.changed(crate::ablation::Fusion::$rule);
+                    }
                 }
             }};
         }
-        if enabled!(LinearAttention) {
-            run_if_allowed(
+        macro_rules! emit {
+            ($version:expr, $rewrite:expr) => {
+                if self.config.allows_opset(initial_opset, $version)
+                    && $rewrite(graph, ctx, &mut emitted)?
+                {
+                    $version
+                } else {
+                    0
+                }
+            };
+        }
+
+        // Compound operators must see their internal edges before smaller rules.
+        apply!(
+            LinearAttention,
+            emit!(
                 OPSET_LINEAR_ATTENTION,
-                graph,
-                linear_attention::fuse_linear_attention,
-            )?;
-        }
-        if enabled!(Attention) {
-            run_if_allowed(OPSET_ATTENTION, graph, fuse_attention)?;
-        }
-        if enabled!(RotaryEmbedding) {
-            run_if_allowed(OPSET_ROTARY_EMBEDDING, graph, rotary::fuse_rotary_embedding)?;
-        }
-        if enabled!(LayerNormalization) {
-            run_if_allowed(OPSET_LAYER_NORM, graph, fuse_layer_norm)?;
-        }
-        if enabled!(RmsNormalization) {
-            run_if_allowed(OPSET_RMS_NORM, graph, fuse_rms_norm)?;
-        }
-        if enabled!(Gelu) {
-            run_if_allowed(OPSET_GELU, graph, fuse_gelu)?;
-        }
-        if enabled!(Activation) {
-            run_if_allowed(OPSET_SWISH, graph, fuse_scaled_swish)?;
-            highest_emitted =
-                highest_emitted.max(fuse_activations(graph, self.config, &mut emitted));
-        }
-
-        if enabled!(Gate)
-            && self.config.allows_opset(initial_opset, 28)
-            && fuse_gate::<28>(graph, ctx, &mut emitted)?
-        {
-            highest_emitted = highest_emitted.max(28);
-        }
-        if enabled!(Gate)
-            && self.config.allows_opset(initial_opset, 29)
-            && fuse_gate::<29>(graph, ctx, &mut emitted)?
-        {
-            highest_emitted = highest_emitted.max(29);
-        }
-
-        // Keep matrix projections on the existing import whenever possible.
-        if enabled!(Projection) && self.config.allows_opset(initial_opset, 13) {
-            highest_emitted = highest_emitted.max(projection::fuse(
-                graph,
-                self.defer_matmul_bias,
-                self.config
-                    .allows_opset(initial_opset, nxrt_ir::gemm::ND_GEMM_OPSET),
-                &mut emitted,
-            )?);
-        }
+                linear_attention::fuse_linear_attention
+            )
+        );
+        apply!(Attention, emit!(OPSET_ATTENTION, fuse_attention));
+        apply!(
+            RotaryEmbedding,
+            emit!(OPSET_ROTARY_EMBEDDING, rotary::fuse_rotary_embedding)
+        );
+        apply!(LayerNormalization, emit!(OPSET_LAYER_NORM, fuse_layer_norm));
+        apply!(RmsNormalization, emit!(OPSET_RMS_NORM, fuse_rms_norm));
+        apply!(Gelu, emit!(OPSET_GELU, fuse_gelu));
+        apply!(Activation, {
+            let swish = emit!(OPSET_SWISH, fuse_scaled_swish);
+            swish.max(fuse_activations(graph, Some(self.config), &mut emitted))
+        });
+        apply!(Gate, {
+            let first = emit!(28_u64, fuse_gate::<28>);
+            first.max(emit!(29_u64, fuse_gate::<29>))
+        });
+        apply!(
+            Projection,
+            if self.config.allows_opset(initial_opset, 13) {
+                projection::fuse(
+                    graph,
+                    self.defer_matmul_bias,
+                    self.config
+                        .allows_opset(initial_opset, nxrt_ir::gemm::ND_GEMM_OPSET),
+                    &mut emitted,
+                )?
+            } else {
+                0
+            }
+        );
 
         if highest_emitted > 0 {
             apply_default_opset_bump(graph, initial_opset, highest_emitted, &emitted);
@@ -973,11 +966,7 @@ pub(crate) fn insert_inline_initializer(
 static SWIGLU_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "StandardSwiGLU",
-        "(x, up) => {
-        gate = Swish(x)
-        out = Mul(gate, up) | Mul(up, gate)
-        return out
-    }",
+        crate::recognition::SWIGLU_EXPRESSION,
         "gate",
     )
     .expect("built-in SwiGLU rule must compile")
@@ -1062,11 +1051,56 @@ static SWISH_ALPHA_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in Swish(alpha) rule must compile")
 });
 
+/// An EP can request just Swish after compound matching. This private graph
+/// accepts a node-local schema version without raising the source import.
+/// The same recognizer and replacement serve the portable whole-graph pass.
+pub struct LocalSwish;
+
+impl LocalSwish {
+    /// Cheap preflight for compilers that borrow an already prepared graph.
+    pub fn applicable(graph: &Graph) -> bool {
+        graph.nodes().values().any(|node| {
+            let [Some(x)] = node.inputs() else {
+                return false;
+            };
+            let [Some(y)] = node.outputs() else {
+                return false;
+            };
+            node.op_type == "Sigmoid"
+                && node.is_default_domain()
+                && graph.uses(*y).iter().any(|&(user, _)| {
+                    let mul = graph.node(user);
+                    mul.op_type == "Mul" && mul.inputs().contains(&Some(*x))
+                })
+        })
+    }
+}
+impl OptimizationPass for LocalSwish {
+    fn name(&self) -> &str {
+        "LocalSwish"
+    }
+
+    fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
+        let mut emitted = HashSet::new();
+        if fuse_activations(graph, None, &mut emitted) != 0 {
+            // Converted graphs already select the current schema. Keep the
+            // local minimum only for providers working on older imports.
+            if graph.opset_import("") == Some(nxrt_ir::TARGET_ONNX_OPSET) {
+                for id in emitted {
+                    graph.node_mut(id).set_version(None);
+                }
+            }
+            graph.validate()?;
+        }
+        Ok(())
+    }
+}
+
 // Use the same private activation chain as the authored graph audit.
 // Narrow intermediates must retain their explicit rounding points.
 fn fuse_activations(
     graph: &mut Graph,
-    config: StandardOpFusionConfig,
+    config: Option<StandardOpFusionConfig>,
     emitted: &mut HashSet<NodeId>,
 ) -> u64 {
     if !graph
@@ -1088,9 +1122,15 @@ fn fuse_activations(
             continue;
         };
         let (op, version) = m.kind.schema();
-        if !config.allows_opset(import, version)
-            || !all_nodes_same_dtype(graph, &m.nodes, DataType::Float32)
-        {
+        let dtype = graph.value(m.input).dtype();
+        let eligible = match config {
+            Some(policy) => policy.allows_opset(import, version) && dtype == DataType::Float32,
+            None => {
+                matches!(m.kind, crate::expression::Activation::Swish)
+                    && matches!(dtype, DataType::Float32 | DataType::Float64)
+            }
+        };
+        if !eligible || !all_nodes_same_dtype(graph, &m.nodes, dtype) {
             continue;
         }
         let fused = make_standard_node(
@@ -1158,7 +1198,7 @@ fn fuse_scaled_swish(
 
 // ─── 2. Gelu (ai.onnx::Gelu, opset 20) ──────────────────────────────────────
 
-static GELU_ERF_HALF_FIRST: LazyLock<RecognitionRule> = LazyLock::new(|| {
+pub(crate) static GELU_ERF_HALF_FIRST: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "StandardGeluErfHalfFirst",
         "(x, inner_c, half_c, one_c) => {
@@ -1491,7 +1531,7 @@ fn fuse_gelu(graph: &mut Graph, ctx: &PassContext, emitted: &mut HashSet<NodeId>
 
 // ─── 3. LayerNormalization (ai.onnx::LayerNormalization, opset 17) ──────────
 
-static LAYERNORM_POW_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
+pub(crate) static LAYERNORM_POW_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "StandardLayerNormPowBias",
         "(x, power, eps, scale, bias, axes:slots[0:*], vaxes:slots[0:*]) => {

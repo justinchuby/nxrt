@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Route nxrt pack and nxrt import --package to shared workflow publication in nxrt-model-io.
 - Map --exclude-weights to name-based external initializers for GGUF and Transformers.
 - Route named GGUF sources to the same decoder admission as native generation.
 - Route local checkpoint directories to the Transformers frontend and use shared external-data export.

@@ -2264,8 +2264,13 @@ node { input: "starting" input: "operation""#);
             {"type":"Replace","pattern":{"Regex":"literal_never_matches"},"content":"unused"}
         ]});
         std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-        let oracle = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
-        assert_eq!(oracle.decode(&[16], true).unwrap(), "policy_resource_value");
+        let oracle = tokenizers::from_file(&path).unwrap();
+        assert_eq!(
+            oracle
+                .decode(&[16], &tokenizers::DecodeOptions::default())
+                .unwrap(),
+            "policy_resource_value"
+        );
         for program_bytes in [1, 4 * 1024 * 1024] {
             let mut config = native_constraint_config();
             config.realtime.text = nxrt_engine::TextResources {

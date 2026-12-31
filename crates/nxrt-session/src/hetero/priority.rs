@@ -391,7 +391,18 @@ pub(crate) fn check_whole_completion(
     Ok(())
 }
 
-pub(crate) fn standalone_policy(node: &nxrt_ir::Node, sole_provider: bool) -> NativeLeafNodePolicy {
+pub(crate) fn standalone_policy(
+    node: &nxrt_ir::Node,
+    sole_provider: bool,
+    device: DeviceId,
+) -> NativeLeafNodePolicy {
+    if geometry::is_map_reader(node) {
+        return if device.is_host_accessible() {
+            NativeLeafNodePolicy::ExecutorOwned
+        } else {
+            NativeLeafNodePolicy::Excluded("typed map inputs require a Host reader".into())
+        };
+    }
     if sole_provider && executor_owns_node(node) {
         NativeLeafNodePolicy::ExecutorOwned
     } else {
@@ -411,7 +422,7 @@ fn standalone_region_offers(
     Ok(view.offer_native_leaf_regions(
         slot.provider.as_ref(),
         retained.iter().map(|region| region.nodes.as_slice()),
-        |node| standalone_policy(node, sole_provider),
+        |node| standalone_policy(node, sole_provider, slot.provider.device_id()),
         decline,
     )?)
 }

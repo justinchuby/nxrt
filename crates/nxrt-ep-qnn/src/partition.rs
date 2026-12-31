@@ -25,6 +25,8 @@ pub(crate) fn is_executor_map(node: &Node) -> bool {
 /// One convex, acyclic partition of ONNX nodes validated against the QNN backend.
 #[derive(Clone, Debug)]
 pub struct QnnPartition {
+    #[cfg(feature = "fusion-ablation")]
+    selected: Vec<nxrt_optimizer::ablation::Fusion>,
     /// Topological order of ONNX `NodeId`s replaced by this partition.
     pub node_ids: Vec<NodeId>,
     /// Ordered lowered units inside this partition.
@@ -64,9 +66,11 @@ pub fn partition_graph(
             is_executor_map(node) || crate::compiled_qnn_backend(node) == Some(runtime.backend())
         })
         .collect();
-    let mut candidates =
-        lower_graph_candidates_in_order(runtime, graph, resolver, &topo, &captures);
+    let candidates = lower_graph_candidates_in_order(runtime, graph, resolver, &topo, &captures);
 
+    #[cfg(feature = "fusion-ablation")]
+    let selected = candidates.selected;
+    let mut candidates = candidates.units;
     // Map each consumed ONNX node -> its owning unit index.
     let mut accepted_units: Vec<LoweredUnit> = Vec::new();
     let mut node_to_unit: HashMap<NodeId, usize> = HashMap::new();
@@ -132,7 +136,12 @@ pub fn partition_graph(
         return Ok(Vec::new());
     }
 
-    let boundary = BoundaryIndex::new(graph, &captures);
+    let boundary = BoundaryIndex::new(
+        graph,
+        &captures,
+        #[cfg(feature = "fusion-ablation")]
+        selected,
+    );
     let mut remaining: Vec<usize> = accepted_units
         .iter()
         .map(|unit| unit.consumed_nodes.len())
@@ -235,13 +244,22 @@ pub fn partition_graph(
 }
 
 struct BoundaryIndex {
+    #[cfg(feature = "fusion-ablation")]
+    selected: HashMap<NodeId, nxrt_optimizer::ablation::Fusion>,
     input_order: HashMap<ValueId, usize>,
     output_order: HashMap<ValueId, usize>,
     capture_consumers: HashMap<ValueId, Vec<NodeId>>,
 }
 
 impl BoundaryIndex {
-    fn new(graph: &Graph, captures: &HashMap<NodeId, Vec<ValueId>>) -> Self {
+    fn new(
+        graph: &Graph,
+        captures: &HashMap<NodeId, Vec<ValueId>>,
+        #[cfg(feature = "fusion-ablation")] selected: HashMap<
+            NodeId,
+            nxrt_optimizer::ablation::Fusion,
+        >,
+    ) -> Self {
         let order = |values: &[ValueId]| {
             let mut ranks = HashMap::with_capacity(values.len());
             for (position, &value) in values.iter().enumerate() {
@@ -256,6 +274,8 @@ impl BoundaryIndex {
             }
         }
         Self {
+            #[cfg(feature = "fusion-ablation")]
+            selected,
             input_order: order(graph.inputs()),
             output_order: order(graph.outputs()),
             capture_consumers,
@@ -341,6 +361,11 @@ fn build_partition(
     });
 
     QnnPartition {
+        #[cfg(feature = "fusion-ablation")]
+        selected: node_ids
+            .iter()
+            .filter_map(|id| boundary.selected.get(id).cloned())
+            .collect(),
         node_ids,
         units,
         input_values,
@@ -897,7 +922,7 @@ pub fn compile_partition(
     }
 
     // SAFETY: `graph_handle` was created in `shared_context` and just finalized cleanly.
-    unsafe {
+    let kernel = unsafe {
         shared_context.record_finalized_graph(
             graph_name.clone(),
             graph_handle,
@@ -911,7 +936,22 @@ pub fn compile_partition(
             io_inputs,
             io_outputs,
         )
+    }?;
+    // An accepted candidate may never reach a runnable partition.
+    #[cfg(feature = "fusion-ablation")]
+    for rule in &partition.selected {
+        runtime.config().ablation.changed(rule.clone());
     }
+    // Only the ordered, finalized QNN operations are compiler evidence.
+    // Candidate lowering and graph names vary independently of execution.
+    #[cfg(feature = "fusion-ablation")]
+    runtime.config().ablation.compiled_partition(
+        partition
+            .units
+            .iter()
+            .flat_map(|unit| unit.ops.iter().map(|op| op.qnn_op_type.to_string())),
+    );
+    Ok(kernel)
 }
 
 #[cfg(test)]

@@ -98,7 +98,7 @@ public final class Session: Sendable {
   /// maxLoadBytes tightens loader limits on source, expanded protobuf and inline tensors.
   /// It does not limit external mappings or execution memory.
   public static func load(_ model: URL, diagnostics: Bool = false, maxLoadBytes: Int? = nil,
-                          placement: PlacementPolicy = .automatic, admission: HostAdmission? = nil) async throws -> Session {
+                          placement: PlacementPolicy = .automatic, admission: ConcurrencyLimiter? = nil) async throws -> Session {
     if let maxLoadBytes, maxLoadBytes <= 0 {
       throw NXRTError("Use a positive byte limit or omit maxLoadBytes for loader defaults.")
     }
@@ -116,7 +116,7 @@ public final class Session: Sendable {
         try check(nxrt_create_session_options(&options), "Creating session options")
         defer { nxrt_release_session_options(options) }
         if let admission {
-          try check(nxrt_set_session_admission(options, admission.handle), "Binding host admission")
+          try check(nxrt_set_session_concurrency_limiter(options, admission.handle), "Binding host admission")
         }
         try placement.apply(options)
         if diagnostics { try check(nxrt_enable_session_diagnostics(options), "Enabling diagnostics") }
@@ -234,7 +234,7 @@ package final class Worker: @unchecked Sendable {
     }
   }
 
-  func perform<T: Sendable>(_ operation: @escaping @Sendable (OpaquePointer) throws -> T) async throws -> T {
+  package func perform<T: Sendable>(_ operation: @escaping @Sendable (OpaquePointer) throws -> T) async throws -> T {
     try Task.checkCancellation()
     let result = try await withCheckedThrowingContinuation {
       (reply: CheckedContinuation<T, Error>) in

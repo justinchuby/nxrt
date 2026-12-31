@@ -503,66 +503,22 @@ fn bare_gguf_readonly_source_needs_no_source_directory_writes() {
     drop(engine);
 }
 
-struct SharedImportAuthority {
-    host: crate::HostMemoryAuthority,
-    device: crate::DeviceMemoryAuthority,
-    manager: nxrt_memory_governor::ProcessMemoryManager,
+fn shared_import_authority() -> Arc<crate::ResourceManager> {
+    let resources = crate::ResourceManager::new(ResourceLimit::Bytes(128 * 1024 * 1024));
+    resources.host_authority(256 * 1024 * 1024, 0).unwrap();
+    Arc::new(resources)
 }
-impl SharedImportAuthority {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            host: crate::HostMemoryAuthority::new(256 * 1024 * 1024, 0),
-            device: crate::DeviceMemoryAuthority::new(
-                crate::DeviceCompatibilityDomain::Host,
-                128 * 1024 * 1024,
-            ),
-            manager: nxrt_memory_governor::ProcessMemoryManager::new().unwrap(),
-        })
-    }
-}
-impl crate::MemoryAuthorityProvider for SharedImportAuthority {
-    fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
-        self.manager.clone()
-    }
-    fn host_authority(&self, host: u64, disk: u64) -> anyhow::Result<crate::HostMemoryAuthority> {
-        assert_eq!(
-            (host, disk),
-            (self.host.host_limit(), self.host.disk_limit())
-        );
-        Ok(self.host.clone())
-    }
-    fn validate_limit(
-        &self,
-        domain: &crate::DeviceCompatibilityDomain,
-        requested: ResourceLimit,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            domain == self.device.domain() && requested == ResourceLimit::Bytes(128 * 1024 * 1024),
-            "requested load limit differs from shared operator authority; retry with its original declared limit"
-        );
-        Ok(())
-    }
-    fn authority(
-        &self,
-        domain: &crate::DeviceCompatibilityDomain,
-        limit: u64,
-    ) -> anyhow::Result<crate::DeviceMemoryAuthority> {
-        assert_eq!(domain, self.device.domain());
-        assert_eq!(limit, self.device.limit_bytes());
-        Ok(self.device.clone())
-    }
-}
+
 #[test]
 fn bare_gguf_concurrent_in_memory_preparation_uses_no_disk_and_keeps_real_sources() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
     let source = tempfile::tempdir().unwrap();
     let path = source.path().join("model.gguf");
     let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
     let bytes = fixture.bare_container();
     std::fs::write(&path, &bytes).unwrap();
-    let authority = SharedImportAuthority::new();
-    let provider: Arc<dyn crate::MemoryAuthorityProvider> = authority.clone();
+    let authority = shared_import_authority();
+    let provider: Arc<crate::ResourceManager> = authority.clone();
     let policy = config();
     let mut threads = Vec::new();
     for _ in 0..2 {
@@ -591,14 +547,11 @@ fn bare_gguf_concurrent_in_memory_preparation_uses_no_disk_and_keeps_real_source
         models[0].import().unwrap().sources[0].digest(),
         models[1].import().unwrap().sources[0].digest()
     );
-    assert_eq!(authority.host.governor().used(Tier::Disk), 0);
+    assert_eq!(authority.host_ledger().unwrap().used(Tier::Disk), 0);
     for prepared in models {
-        let mut engine = Engine::from_prepared_with_memory_authority_provider(
-            prepared,
-            policy.clone(),
-            provider.clone(),
-        )
-        .unwrap();
+        let mut engine =
+            Engine::from_prepared_with_resources(prepared, policy.clone(), provider.clone())
+                .unwrap();
         let logits = engine
             .native_decode_session_mut()
             .unwrap()
@@ -612,7 +565,7 @@ fn bare_gguf_concurrent_in_memory_preparation_uses_no_disk_and_keeps_real_source
     }
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(std::fs::read_dir(source.path()).unwrap().count(), 1);
-    assert_eq!(authority.host.governor().used(Tier::Disk), 0);
+    assert_eq!(authority.host_ledger().unwrap().used(Tier::Disk), 0);
 }
 
 #[test]
@@ -621,9 +574,9 @@ fn bare_gguf_prepared_foreign_authority_refuses_then_original_authority_retries(
     let path = source.path().join("model.gguf");
     let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
     std::fs::write(&path, fixture.bare_container()).unwrap();
-    let authority = SharedImportAuthority::new();
-    let provider: Arc<dyn crate::MemoryAuthorityProvider> = authority;
-    let foreign: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let authority = shared_import_authority();
+    let provider: Arc<crate::ResourceManager> = authority;
+    let foreign: Arc<crate::ResourceManager> = shared_import_authority();
     let policy = config();
     let prepared = Engine::prepare_model_source(
         &path,
@@ -632,19 +585,14 @@ fn bare_gguf_prepared_foreign_authority_refuses_then_original_authority_retries(
         ModelLoadControl::uncancelled(),
     )
     .unwrap();
-    let error = Engine::from_prepared_with_memory_authority_provider(
-        prepared.clone(),
-        policy.clone(),
-        foreign,
-    )
-    .err()
-    .unwrap();
+    let error = Engine::from_prepared_with_resources(prepared.clone(), policy.clone(), foreign)
+        .err()
+        .unwrap();
     assert!(
         format!("{error:#}").contains("different Host/process authority"),
         "{error:#}"
     );
-    let mut engine =
-        Engine::from_prepared_with_memory_authority_provider(prepared, policy, provider).unwrap();
+    let mut engine = Engine::from_prepared_with_resources(prepared, policy, provider).unwrap();
     let logits = engine
         .native_decode_session_mut()
         .unwrap()
@@ -1585,7 +1533,7 @@ fn bare_gguf_primary_and_factory_worker_share_original_mapping_until_last_backin
     let path = source.path().join("model.gguf");
     let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
     std::fs::write(&path, fixture.bare_container()).unwrap();
-    let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let provider: Arc<crate::ResourceManager> = shared_import_authority();
     let policy = config();
     let prepared = Engine::prepare_model_source(
         &path,
@@ -1600,12 +1548,9 @@ fn bare_gguf_primary_and_factory_worker_share_original_mapping_until_last_backin
     let original_ptr = last_backing.bytes().as_ptr();
     let original_len = last_backing.bytes().len();
     let admission = Arc::downgrade(last_backing.admission().unwrap());
-    let mut primary = Engine::from_prepared_with_memory_authority_provider(
-        prepared.clone(),
-        policy.clone(),
-        provider.clone(),
-    )
-    .unwrap();
+    let mut primary =
+        Engine::from_prepared_with_resources(prepared.clone(), policy.clone(), provider.clone())
+            .unwrap();
     let factory = primary
         .native_cpu_worker_factory(path, policy, provider.clone())
         .unwrap();
@@ -1836,7 +1781,7 @@ fn paired_gguf_interpreted_worker_admits_without_portable_files() -> anyhow::Res
         &clip,
         include_bytes!("../../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"),
     )?;
-    let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let provider: Arc<crate::ResourceManager> = shared_import_authority();
     let mut policy = config();
     policy.mmproj = Some(GgufSourceSelection::Discover(clip));
     policy.native_state_files = crate::NativeStateFilePolicy::Disabled;
@@ -1934,11 +1879,8 @@ fn paired_gguf_interpreted_worker_admits_without_portable_files() -> anyhow::Res
         ..prepared.directory.clone()
     };
     Arc::get_mut(&mut prepared).unwrap().directory = directory;
-    let primary = Engine::from_prepared_with_memory_authority_provider(
-        prepared.clone(),
-        policy.clone(),
-        provider.clone(),
-    )?;
+    let primary =
+        Engine::from_prepared_with_resources(prepared.clone(), policy.clone(), provider.clone())?;
     assert!(!primary.holds_decode_core());
     assert!(primary.workflow.portable_identity().is_err());
     assert!(primary.workflow.native_component_run_count().is_some());
@@ -1967,11 +1909,10 @@ fn paired_gguf_interpreted_worker_admits_without_portable_files() -> anyhow::Res
 fn ordinary_native_workflow_worker_still_requires_portable_identity() -> anyhow::Result<()> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/onnx_genai_workflows/decoder");
-    let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let provider: Arc<crate::ResourceManager> = shared_import_authority();
     let mut policy = config();
     policy.native_state_files = crate::NativeStateFilePolicy::Disabled;
-    let engine =
-        Engine::from_dir_with_memory_authority_provider(&path, policy.clone(), provider.clone())?;
+    let engine = Engine::from_dir_with_resources(&path, policy.clone(), provider.clone())?;
     assert!(!engine.holds_decode_core());
     assert!(
         engine
@@ -1979,8 +1920,7 @@ fn ordinary_native_workflow_worker_still_requires_portable_identity() -> anyhow:
             .is_err()
     );
     policy.native_state_files = crate::NativeStateFilePolicy::Required;
-    let engine =
-        Engine::from_dir_with_memory_authority_provider(&path, policy.clone(), provider.clone())?;
+    let engine = Engine::from_dir_with_resources(&path, policy.clone(), provider.clone())?;
     let identity = engine.workflow.portable_identity()?;
     let worker = engine
         .native_cpu_worker_factory(path, policy, provider)?
@@ -2000,7 +1940,7 @@ fn paired_gguf_factory_components_retain_both_original_mappings_until_last_backi
         include_bytes!("../../../onnx-gguf-importer/tests/fixtures/clip_mlp_legacy_f32.gguf"),
     )
     .unwrap();
-    let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let provider: Arc<crate::ResourceManager> = shared_import_authority();
     let mut policy = config();
     policy.mmproj = Some(GgufSourceSelection::Discover(clip.clone()));
     let prepared = Engine::prepare_model_source(
@@ -2063,12 +2003,9 @@ fn paired_gguf_factory_components_retain_both_original_mappings_until_last_backi
         !clip.exists(),
         "workers must use the already admitted vision mapping"
     );
-    let mut primary = Engine::from_prepared_with_memory_authority_provider(
-        prepared.clone(),
-        policy.clone(),
-        provider.clone(),
-    )
-    .unwrap();
+    let mut primary =
+        Engine::from_prepared_with_resources(prepared.clone(), policy.clone(), provider.clone())
+            .unwrap();
     let factory = primary
         .native_cpu_worker_factory(path, policy, provider.clone())
         .unwrap();
@@ -2822,7 +2759,7 @@ fn prepared_single_window_cpu_audio_splices_mask_rows_and_retires_each_turn() ->
 fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow::Result<()> {
     use crate::multimodal::windowed_image::{WindowedImageInput, WindowedImageKvLimitExceeded};
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     use nxrt_scheduler::{ByteBudget, Scheduler, SchedulerConfig};
     use std::{
         num::NonZeroUsize,
@@ -3783,7 +3720,7 @@ fn qwen4_prepared_native_original_mapping_survives_front_doors_until_last_backin
         qwen4_fixture::SyntheticQwen4Fixture::new().single_file(),
     )
     .unwrap();
-    let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let provider: Arc<crate::ResourceManager> = shared_import_authority();
     let mut policy = config();
     policy.gguf_import = Default::default();
     policy.limits.disk_spill_limit = Some(ResourceLimit::Bytes(0));
@@ -3799,18 +3736,11 @@ fn qwen4_prepared_native_original_mapping_survives_front_doors_until_last_backin
     let pointer = backing.bytes().as_ptr();
     let length = backing.bytes().len();
     let admission = Arc::downgrade(backing.admission().unwrap());
-    let mut first = Engine::from_prepared_with_memory_authority_provider(
-        prepared.clone(),
-        policy.clone(),
-        provider.clone(),
-    )
-    .unwrap();
-    let mut second = Engine::from_prepared_with_memory_authority_provider(
-        prepared.clone(),
-        policy,
-        provider.clone(),
-    )
-    .unwrap();
+    let mut first =
+        Engine::from_prepared_with_resources(prepared.clone(), policy.clone(), provider.clone())
+            .unwrap();
+    let mut second =
+        Engine::from_prepared_with_resources(prepared.clone(), policy, provider.clone()).unwrap();
     for engine in [&mut first, &mut second] {
         let store = engine
             .native_decode_session_mut()
@@ -5279,6 +5209,71 @@ fn bare_gguf_mixed_kv_replays_native_and_connector_snapshots() {
         assert_eq!(session.connector_chunk(&model, 0, 2).unwrap(), payload);
         assert_eq!(next(session), expected);
     }
+}
+
+#[test]
+fn preferred_fixed_attention_resolves_against_the_decoder() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("causal.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )?;
+    let mut policy = config();
+    policy.context_limit = std::num::NonZeroUsize::new(16);
+    for prefer in [false, true] {
+        policy.gguf_import.prefer_fixed_attention = prefer;
+        let prepared =
+            Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+        assert_eq!(prepared.import().unwrap().fixed_attention, prefer);
+        let mut decoder = prepared.open_host_staged_decoder(&[], Ok)?;
+        assert_eq!(decoder.fixed_prefix_identity.is_some(), prefer);
+        if prefer {
+            decoder
+                .declare_target_verification(nxrt_metadata::TargetVerification::PrefixEquivalent)?;
+            for accepted in 0..=2 {
+                decoder.reset()?;
+                decoder.decode(&[0, 1], 0)?;
+                let snapshot = decoder.snapshot_recurrent_state()?;
+                let draft = [3, 4, 5];
+                assert_eq!(decoder.decode_verify(&draft, 2)?.len(), draft.len());
+                let names = prepared
+                    .inference_metadata()
+                    .unwrap()
+                    .decoder_io()
+                    .unwrap()
+                    .state_groups
+                    .iter()
+                    .flat_map(|group| &group.ports)
+                    .map(|port| port.input.clone())
+                    .collect::<Vec<_>>();
+                let original = names
+                    .iter()
+                    .map(|n| decoder.host_state_bytes_for_test(n).unwrap().to_vec())
+                    .collect::<Vec<_>>();
+                decoder.commit_verified_prefix(&snapshot, 2, &draft[..accepted])?;
+                let keep = 2 + accepted;
+                assert_eq!(decoder.current_len(), keep);
+                for (name, bytes) in names.iter().zip(&original) {
+                    let after = decoder.host_state_bytes_for_test(name)?;
+                    // Fixture has one KV head, with 16 physical rows.
+                    let cut = keep * bytes.len() / 16;
+                    assert_eq!(&after[..cut], &bytes[..cut]);
+                    assert!(after[cut..].iter().all(|b| *b == 0));
+                }
+                let mut oracle = prepared.open_host_staged_decoder(&[], Ok)?;
+                oracle.decode(&[0, 1, 3, 4][..keep], 0)?;
+                // The reference uses a different prefill width and reduction order.
+                let actual = decoder.decode(&[6], keep)?;
+                let expected = oracle.decode(&[6], keep)?;
+                assert_eq!(actual[0].len(), expected[0].len());
+                for (a, b) in actual[0].iter().zip(&expected[0]) {
+                    assert!((a - b).abs() < 1e-6, "accepted={accepted}: {a} vs {b}");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

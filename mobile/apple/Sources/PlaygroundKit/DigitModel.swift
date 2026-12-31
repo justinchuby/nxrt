@@ -5,7 +5,7 @@ import NXRT
 // This descriptor is part of the signed application. Never decode it from the network.
 public struct DigitModel: Decodable, Sendable {
   private struct Entry: Codable {
-    let repository, revision, filename, sha256, license, input, output: String
+    let repository, revision, filename, sha256, license: String
     let bytes: Int
   }
 
@@ -17,8 +17,6 @@ public struct DigitModel: Decodable, Sendable {
   public var license: String { entry.license }
   public var bytes: Int { entry.bytes }
   public var sha256: String { entry.sha256 }
-  public var input: String { entry.input }
-  public var output: String { entry.output }
   public var source: URL { artifact.url }
 
   public init(from decoder: Decoder) throws {
@@ -36,27 +34,19 @@ public struct DigitModel: Decodable, Sendable {
     _ = try artifact.open(in: directory)
   }
 
-  public func classify(_ pixels: [Float], in directory: URL, admission: HostAdmission? = nil) async throws -> Int {
+  #if NXRT_WORKFLOW
+  public func classify(_ pixels: [Float], in directory: URL, admission: ConcurrencyLimiter? = nil, metadataRoot: URL? = nil) async throws -> Int {
     try checkLocal(in: directory)
-    let session = try await Session.load(file(in: directory), admission: admission)
-    let result: [String: Tensor]
-    do {
-      result = try await session.run([input: Tensor(pixels, shape: [1, 1, 28, 28])], outputs: [output])
-    } catch {
-      await session.close()
-      throw error
+    return try await Stage.withModel("mnist", file(in: directory), admission: admission, metadataRoot: metadataRoot) { model in
+      let classifier = try await model.prepareClassifier()
+      let result = try await classifier.classify(Tensor(pixels, shape: [1, 1, 28, 28]))
+      guard result.indices.count == 10, let best = result.indices.first else {
+        throw Failure("Expected ten digit classes. Check the installed model.")
+      }
+      return Int(best)
     }
-    await session.close()
-    guard let logits = result[output], logits.shape == [1, 10] else {
-      throw Failure("Expected \(output) with shape [1, 10]. Check the installed model.")
-    }
-    let scores = try logits.floats()
-    guard scores.count == 10, scores.allSatisfy(\.isFinite),
-          let best = scores.indices.max(by: { scores[$0] < scores[$1] }) else {
-      throw Failure("Invalid digit scores. Check the input and retry.")
-    }
-    return best
   }
+  #endif
 }
 
 private struct Failure: LocalizedError {

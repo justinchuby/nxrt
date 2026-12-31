@@ -1107,7 +1107,9 @@ pub(crate) fn attention_vjp(ctx: &mut InferenceContext) -> Result<(), ShapeInfer
 
 pub fn register(reg: &mut InferenceRegistry) {
     reg.register("com.microsoft", "MoE", 1, moe);
+    reg.register(nxrt_ir::RUNTIME_DOMAIN, "SelectedExperts", 1, moe);
     reg.register("com.microsoft", "QMoE", 1, moe);
+    reg.register(nxrt_ir::RUNTIME_DOMAIN, "SelectedQuantizedExperts", 1, moe);
     for operation in [
         nxrt_ir::packed_ssm::VARLEN_CONV,
         nxrt_ir::packed_ssm::GATED_DELTA,
@@ -1134,6 +1136,12 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(
         "com.microsoft",
         "GatherBlockQuantized",
+        1,
+        gather_block_quantized,
+    );
+    reg.register(
+        nxrt_ir::RUNTIME_DOMAIN,
+        "BlockwiseEmbedding",
         1,
         gather_block_quantized,
     );

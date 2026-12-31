@@ -63,7 +63,7 @@ public struct Tensor: Sendable {
   public func int32s() throws -> [Int32] { try copyValues(6, "int32") }
   public func int64s() throws -> [Int64] { try copyValues(7, "int64") }
 
-  func makeValue(_ name: String) throws -> OpaquePointer {
+  package func makeValue(_ name: String) throws -> OpaquePointer {
     var value: OpaquePointer?
     try bytes.withUnsafeBytes { data in
       try check(
@@ -90,7 +90,13 @@ public struct Tensor: Sendable {
   }
 }
 
-func invoke(_ session: OpaquePointer, _ inputs: [String: Tensor], _ outputs: [String]) throws
+package typealias TensorRun = @convention(c) (
+  OpaquePointer?, UnsafePointer<UnsafePointer<CChar>?>?, UnsafePointer<OpaquePointer?>?, Int,
+  UnsafePointer<UnsafePointer<CChar>?>?, Int, UnsafeMutablePointer<OpaquePointer?>?
+) -> OpaquePointer?
+
+package func invoke(_ session: OpaquePointer, _ inputs: [String: Tensor], _ outputs: [String],
+                    using run: TensorRun = nxrt_run) throws
   -> [String: Tensor]
 {
   guard !outputs.isEmpty, Set(outputs).count == outputs.count else {
@@ -120,7 +126,7 @@ func invoke(_ session: OpaquePointer, _ inputs: [String: Tensor], _ outputs: [St
     let pointers = offsets.map { buffer.baseAddress?.advanced(by: $0) }
     try pointers.withUnsafeBufferPointer { ports in
       try check(
-        nxrt_run(
+        run(
           session, ports.baseAddress, arguments, names.count,
           ports.baseAddress?.advanced(by: names.count), outputs.count, &results),
         "Running inference")

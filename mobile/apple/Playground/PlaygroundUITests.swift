@@ -525,7 +525,7 @@ extension PlaygroundUITests {
     app.buttons["Inspect model"].tap()
     let capacity = app.staticTexts["storyCapacity"]
     XCTAssertTrue(capacity.waitForExistence(timeout: 10))
-    XCTAssertTrue(capacity.label.contains("95 rows · 389120 B"), capacity.label)
+    XCTAssertTrue(capacity.label.contains("Story limit · 95 rows"), capacity.label)
     if !sample.isHittable { app.swipeUp() }
     sample.tap()
     let story = app.staticTexts["story"]
@@ -538,8 +538,7 @@ extension PlaygroundUITests {
     if !stats.exists { app.swipeUp() }
     XCTAssertTrue(stats.waitForExistence(timeout: 5))
     XCTAssertTrue(stats.label.contains("Prefill run"))
-    XCTAssertTrue(stats.label.contains("KV estimate · 35 rows · 143360 B"), stats.label)
-    XCTAssertTrue(stats.label.contains("Returned KV · 143360 B"), stats.label)
+    XCTAssertTrue(stats.label.contains("Retained KV · 35 rows · 143360 B"), stats.label)
     XCTAssertTrue(stats.label.contains("Token gap median"))
     if !app.buttons["Delete from Models"].isHittable { app.swipeUp() }
     app.buttons["Delete from Models"].tap()
@@ -818,8 +817,18 @@ extension PlaygroundUITests {
   }
 
   @MainActor
+  func testCohereCaptions() throws {
+    try checkCaptions("Download Nano", english: "lamps", finalMetric: "Final ·")
+  }
+
+  @MainActor
   func testMultilingualCaptions() throws {
-    try catalogExample("Download Starling", ready: "Stream three languages", deleteBelow: true, limit: 1024) { app, tap in
+    try checkCaptions("Download Starling", english: "LIGHT", finalMetric: "100 steps")
+  }
+
+  @MainActor
+  private func checkCaptions(_ download: String, english: String, finalMetric: String) throws {
+    try catalogExample(download, ready: "Stream three languages", deleteBelow: true, limit: 1024) { app, tap in
       try tap("Stream three languages", false)
       let captions = app.staticTexts["captions"]
       let partial = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "研究"), object: captions)
@@ -828,8 +837,16 @@ extension PlaygroundUITests {
       let timing = app.staticTexts["captionTiming"]
       XCTAssertTrue(timing.label.contains("Compute RTF"), timing.label)
       XCTAssertTrue(app.staticTexts["Captions complete"].waitForExistence(timeout: 150))
-      XCTAssertTrue(timing.label.contains("100 steps"), timing.label)
-      for phrase in ["研究", "LIGHT", "看板"] { XCTAssertTrue(captions.label.contains(phrase), captions.label) }
+      XCTAssertTrue(timing.label.contains(finalMetric), timing.label)
+      if download == "Download Nano" {
+        try tap("Word & token timestamps", true)
+        let timeline = app.staticTexts["nanoTimeline"]
+        XCTAssertTrue(timeline.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(timeline.label.contains("lamps") && timeline.label.contains("00:"), timeline.label)
+        try tap("Word & token timestamps", false)
+      }
+      if !captions.exists { app.swipeUp(velocity: .slow) }
+      for phrase in ["研究", english, "看板"] { XCTAssertTrue(captions.label.contains(phrase), captions.label) }
       try tap("Stream three languages", false)
       XCTAssertTrue(app.buttons["Finish captions"].waitForExistence(timeout: 90))
       app.buttons["Finish captions"].tap()
@@ -837,7 +854,7 @@ extension PlaygroundUITests {
       // An early finish can still decode the first few hundred milliseconds.
       XCTAssertTrue(app.buttons["Stream three languages"].waitForExistence(timeout: 30))
       XCTAssertFalse(captions.exists && captions.label.contains("看板"))
-      XCTAssertFalse(timing.exists && timing.label.contains("100 steps"))
+      if download == "Download Starling" { XCTAssertFalse(timing.exists && timing.label.contains(finalMetric)) }
       XCTAssertTrue(app.staticTexts["No speech detected"].exists || app.staticTexts["Captions complete"].exists)
     }
   }

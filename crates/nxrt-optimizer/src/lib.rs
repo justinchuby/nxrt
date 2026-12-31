@@ -39,7 +39,9 @@ mod dead_node;
 pub mod dequantize_packed_gather;
 pub mod expression;
 mod fusion;
+pub mod grouped_attention;
 pub mod grouped_matmul;
+pub mod layout;
 pub mod linear_attention_readout;
 pub mod microsoft_lowering;
 pub mod packed_matmul;
@@ -50,6 +52,7 @@ pub mod quantized_matmul;
 pub mod rank_histogram;
 pub mod recognition;
 pub mod routed_moe;
+pub mod selection;
 mod simplify;
 pub use simplify::{ShareExpressions, SimplifyViews};
 pub mod standard_fusion;
@@ -58,7 +61,7 @@ pub mod transpose_matmul;
 pub use compact_expand::CompactExpand;
 pub use constant_folding::{ConstantFolding, ConvFilterFolding};
 pub use dead_node::DeadNodeElimination;
-pub use fusion::{CONTRIB_DOMAIN, FusionPattern, OpFusion, PatternMatch, default_fusion_patterns};
+pub use fusion::{FusionPattern, OpFusion, PatternMatch, default_fusion_patterns};
 pub use grouped_matmul::GroupedMatMulTransposeFusion;
 pub use microsoft_lowering::{MicrosoftDomainLowering, MicrosoftDomainLoweringConfig};
 use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext, Result};
@@ -103,7 +106,9 @@ pub fn standard_fusion_passes_with_rules(
         allow_opset_bump: config.allow_opset_bump,
         max_opset: config.max_opset,
     };
-    vec![
+    #[cfg(feature = "fusion-ablation")]
+    let policy = rules.policy().clone();
+    let passes: Vec<Box<dyn OptimizationPass>> = vec![
         Box::new(GroupedMatMulTransposeFusion),
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
@@ -112,7 +117,14 @@ pub fn standard_fusion_passes_with_rules(
         Box::new(rules),
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
-    ]
+    ];
+    #[cfg(feature = "fusion-ablation")]
+    let passes = {
+        let mut list = passes;
+        policy.register(&mut list);
+        list
+    };
+    passes
 }
 
 /// Fold constants, then remove unreachable nodes. Providers can use this

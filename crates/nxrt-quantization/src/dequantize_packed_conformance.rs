@@ -224,3 +224,20 @@ pub fn check_conformance(run: impl Fn(&str, &[u8], &[usize], Option<DataType>) -
         .collect::<Vec<_>>();
     assert_eq!(run("nvfp4", &packed, &[64], None), expected);
 }
+
+// Debug tests count the actual SIMD stores on their calling thread. Release
+// benchmarks and ordinary dependency builds must not pay for instrumentation.
+#[cfg(debug_assertions)]
+thread_local! {
+    static VECTOR_LANES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+}
+
+#[cfg(debug_assertions)]
+pub fn record_vector_lanes(n: usize) {
+    VECTOR_LANES.with(|v| v.set(v.get() + n));
+}
+
+#[cfg(debug_assertions)]
+pub fn take_vector_lanes() -> usize {
+    VECTOR_LANES.with(|v| v.replace(0))
+}

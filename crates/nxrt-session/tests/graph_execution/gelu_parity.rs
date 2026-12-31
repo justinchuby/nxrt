@@ -1,5 +1,5 @@
 //! Synthetic end-to-end parity for the exact-GELU fusion
-//! (`0.5·x·(1 + Erf(x / √2)) → com.microsoft::Gelu`).
+//! (`0.5·x·(1 + Erf(x / √2)) → Gelu`).
 //!
 //! The `bert_toy` conformance model DOES exercise this fusion (its 6
 //! feed-forward blocks each use the `Erf` GELU decomposition — see
@@ -12,7 +12,7 @@
 //! * `CpuExecutionProvider::unfused()` — the reference (standalone `Mul`, `Div`,
 //!   `Erf`, `Add` kernels);
 //! * the default CPU pipeline, which fuses
-//!   the five ops into a single `com.microsoft::Gelu` node backed by the CPU
+//!   the five ops into a single `Gelu` node backed by the CPU
 //!   kernel.
 //!
 //! We assert the two outputs are numerically identical (both paths route

@@ -8,6 +8,8 @@ mod clip;
 mod cohere_asr_v2;
 mod cohere_compass_text;
 mod config;
+mod prompt_features;
+pub use prompt_features::{ImportedPromptFeatures, import_qwen3_prompt_features};
 mod dac;
 mod decision_transformer;
 mod encodec;
@@ -31,10 +33,10 @@ mod moonshine_streaming;
 pub use cohere_asr_v2::{
     ImportedCohereAsrV2Boundary, import_cohere_asr_v2_alignment_encoder_checkpoint,
     import_cohere_asr_v2_attention_checkpoint, import_cohere_asr_v2_boundary_checkpoint,
-    import_cohere_asr_v2_convolution_checkpoint, import_cohere_asr_v2_cross_attention_checkpoint,
-    import_cohere_asr_v2_decoder_checkpoint, import_cohere_asr_v2_encoder_checkpoint,
-    import_cohere_asr_v2_projected_encoder_checkpoint, import_cohere_asr_v2_subsampler_checkpoint,
-    import_cohere_asr_v2_timestamp_encoder_checkpoint,
+    import_cohere_asr_v2_checkpoint, import_cohere_asr_v2_convolution_checkpoint,
+    import_cohere_asr_v2_cross_attention_checkpoint, import_cohere_asr_v2_decoder_checkpoint,
+    import_cohere_asr_v2_encoder_checkpoint, import_cohere_asr_v2_projected_encoder_checkpoint,
+    import_cohere_asr_v2_subsampler_checkpoint, import_cohere_asr_v2_timestamp_encoder_checkpoint,
 };
 mod fun_asr_nano_encoder;
 mod mel_subsampling;
@@ -98,6 +100,7 @@ use nxrt_loader::{
     bind_graph_keyed_weights,
 };
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+pub use nxrt_mobius::models::dense::{DenseHistoryOptions, LogitsRows};
 use nxrt_mobius::{
     builder::{Limits, Parameter},
     component::{ComponentArtifact, LinearWeights, TensorBinding},
@@ -497,7 +500,12 @@ pub struct ImportedCheckpoint {
 }
 
 /// A source-bound graph and optional workflow, ready for the shared package writer.
-pub struct CheckpointExport {
+pub enum CheckpointExport {
+    Single(Box<SingleGraphExport>),
+    Assembly(Box<nxrt_mobius::assembly::ModelArtifact<WeightStore>>),
+}
+
+pub struct SingleGraphExport {
     pub graph: nxrt_ir::Graph,
     pub weights: Arc<WeightStore>,
     pub metadata: Option<nxrt_metadata::InferenceMetadata>,
@@ -538,11 +546,11 @@ pub fn import_for_export(
         .artifact()
         .map(|name| decoder_export_metadata(directory, &imported.model, name))
         .transpose()?;
-    Ok(CheckpointExport {
+    Ok(CheckpointExport::Single(Box::new(SingleGraphExport {
         graph: imported.model.graph,
         weights: imported.weights,
         metadata,
-    })
+    })))
 }
 
 /// Bind an imported decoder to an ONNX workflow using the checkpoint's actual
@@ -672,6 +680,7 @@ pub struct ImportedDenseHistory {
 }
 
 /// Import an append-order decoder with opaque past.i and present.i.
+/// Use [DenseHistoryOptions] to request logits rows and optional full hidden states.
 /// Name an optional INT64 [batch,total_tokens] padding feed to restrict
 /// visible keys across the entire history. Omit it for unpadded calls.
 /// The graph carries per-layer causal bounds, windows and chronological key bias. For other attention
@@ -681,14 +690,14 @@ pub fn import_dense_with_history_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
     resolvers: Option<&ArchitectureResolvers>,
-    attention_mask_input: Option<&str>,
+    ports: DenseHistoryOptions<'_>,
 ) -> Result<ImportedDenseHistory> {
     let (bytes, resolve, source, task) =
         open_decoder(directory, admission.clone(), options, resolvers)?;
     let module = dense_module(resolve.dense(&bytes, &source)?, options.graph_limits)?;
     let max_sequence_length = task.effective_context(module.source_context());
     let graph = dense::CausalLMTask { options: task }
-        .build_with_history(&module, options.graph_limits, attention_mask_input)
+        .build_with_history(&module, options.graph_limits, ports)
         .context("build the native dense decoder from config.json and SafeTensors")?;
     let (component, weights) = bind_component(
         "decoder",
@@ -793,6 +802,14 @@ fn open_checkpoint_weights(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
 ) -> Result<AdmittedSafeTensors> {
+    open_checkpoint_layout(directory, admission, None)
+}
+
+fn open_checkpoint_layout(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    fallback: Option<(&str, &str)>,
+) -> Result<AdmittedSafeTensors> {
     let present = |name| match directory.join(name).symlink_metadata() {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -803,23 +820,28 @@ fn open_checkpoint_weights(
             )
         }),
     };
-    let single = present(SINGLE)?;
-    let indexed = present(INDEX)?;
+    // A malformed default layout must never silently select a variant.
+    let (single_name, index_name) = match fallback {
+        Some(names) if !present(SINGLE)? && !present(INDEX)? => names,
+        _ => (SINGLE, INDEX),
+    };
+    let single = present(single_name)?;
+    let indexed = present(index_name)?;
     ensure!(
         single != indexed,
-        "checkpoint {} must contain exactly one of {SINGLE} or {INDEX}; select a single complete SafeTensors layout",
+        "checkpoint {} must contain exactly one of {single_name} or {index_name}; select a single complete SafeTensors layout",
         directory.display()
     );
     let index = if indexed {
         Some(
             serde_json::from_slice::<ShardIndex>(&read_checkpoint_metadata(
                 directory,
-                INDEX,
+                index_name,
                 64 * 1024 * 1024,
             )?)
             .with_context(|| {
                 format!(
-                    "read {INDEX} in {}; supply a unique, complete weight_map",
+                    "read {index_name} in {}; supply a unique, complete weight_map",
                     directory.display()
                 )
             })?,
@@ -829,7 +851,7 @@ fn open_checkpoint_weights(
     };
     let layout = match &index {
         Some(index) => SafeTensorsLayout::Indexed(&index.weight_map),
-        None => SafeTensorsLayout::Single(SINGLE),
+        None => SafeTensorsLayout::Single(single_name),
     };
     AdmittedSafeTensors::open(directory, layout, 1024, admission).with_context(|| {
         format!(

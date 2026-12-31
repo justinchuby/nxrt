@@ -44,7 +44,7 @@ host **passes one in**, explicitly, as part of the load contract:
 
 ```rust
 NativeDecodeLoadOptions {
-    cuda_memory_governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+    cuda_memory_governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
     ...
 }
 ```

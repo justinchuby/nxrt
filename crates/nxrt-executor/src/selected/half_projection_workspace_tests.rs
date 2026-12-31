@@ -3,16 +3,16 @@ use super::*;
 use nxrt_ep_api::CapacityRange;
 use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryAuthorityId, MemoryGovernor,
-    MemoryLease, PressureRegistry, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority,
+    MemoryAuthorityId, MemoryLease, MemoryLedger, PressureRegistry,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Books {
-    inner: LedgerGovernor,
+    inner: MemoryLedger,
     admissions: AtomicU64,
 }
-impl MemoryGovernor for Books {
+impl MemoryAuthority for Books {
     fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
         self.inner.authority_id(tier)
     }
@@ -64,7 +64,7 @@ fn half_bytes(count: usize, bits: u16) -> Vec<u8> {
 fn graph() -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let rows = graph.create_symbol(None);
     let row_shape = |width| vec![Dim::Symbolic(rows), Dim::Static(width)];
     let a = graph.create_named_value("a", DataType::Float16, row_shape(3));
@@ -80,12 +80,8 @@ fn graph() -> Graph {
         graph.set_initializer(
             value,
             nxrt_ir::WeightRef::Inline(
-                nxrt_ir::TensorData::from_raw(
-                    DataType::Float16,
-                    shape,
-                    half_bytes(count, bits),
-                )
-                .into(),
+                nxrt_ir::TensorData::from_raw(DataType::Float16, shape, half_bytes(count, bits))
+                    .into(),
             ),
         );
         value
@@ -111,7 +107,7 @@ fn graph() -> Graph {
             vec![Some(left), Some(right), Some(bias)],
             vec![result],
         );
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         graph.insert_node(node);
     }
     graph
@@ -124,23 +120,15 @@ fn input(rows: usize) -> Tensor {
     )
     .unwrap()
 }
-fn fixture(
-    limit: u64,
-) -> (
-    Executor,
-    Arc<Books>,
-    ProcessMemoryManager,
-    HostWorkspacePool,
-) {
+fn fixture(limit: u64) -> (Executor, Arc<Books>, AllocationRegistry, HostWorkspacePool) {
     let books = Arc::new(Books {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, limit, 0)),
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, limit, 0)),
         admissions: AtomicU64::new(0),
     });
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
-        nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))
-            .unwrap(),
+        nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
         Default::default(),
     )
     .unwrap()

@@ -786,7 +786,7 @@ fn fixed_host_child_compiler(tensor_only_children: bool) -> ChildCompiler {
             )
             .map_err(|reason| RuntimeError::UnsupportedModel { reason })?;
         }
-        Ok(child)
+        Ok(ChildProgram::Direct(child))
     })
 }
 
@@ -800,10 +800,13 @@ pub(super) fn fixed_host_boundary(graph: &Graph, provider: &dyn ExecutionProvide
     provider.device_id().is_host_accessible()
         && provider.synchronous_host_workspace().is_some()
         && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
-            graph
-                .value(id)
+            let value = graph.value(id);
+            value
                 .tensor_shape()
                 .is_some_and(|shape| nxrt_ir::is_fully_static(shape))
+                || (super::ml_maps::map_types(value).is_some()
+                    && graph.inputs().contains(&id)
+                    && !graph.outputs().contains(&id))
         })
 }
 
@@ -813,6 +816,12 @@ pub(super) fn fixed_host_boundary(graph: &Graph, provider: &dyn ExecutionProvide
 /// only during preparation so a flat program needs no child compiler.
 pub enum RegionBoundary<'a> {
     CallerProvided,
+    /// Caller-bound ports with an existing logical child state owner.
+    ChildRegion {
+        scope: &'a NodeStateScope,
+        members: &'a [NodeId],
+        source: &'a dyn Fn(NodeId, &Graph) -> Result<NodeId>,
+    },
     KernelOwned {
         admission: RegionAdmission,
         ordered_probe: bool,
@@ -1032,7 +1041,7 @@ impl Executor {
             .map_err(SelectedBuildFailure::Build)?;
         Self::build_transaction(
             ep,
-            matches!(&boundary, RegionBoundary::CallerProvided),
+            !matches!(&boundary, RegionBoundary::KernelOwned { .. }),
             |ep, artifacts| {
                 provider_graph::prepare(
                     graph,
@@ -1070,6 +1079,16 @@ impl Executor {
             model_path: None,
             shared_weights: self.graph.shared_weights().cloned(),
         };
+        // A new lane inherits the selected compiler and its placement policy.
+        let sibling_compiler = || {
+            if self.adopted_host_program {
+                fixed_host_child_compiler(false)
+            } else if let Some(context) = &self.child_context {
+                context.compiler.clone()
+            } else {
+                child_compiler()
+            }
+        };
         let mut sibling = Self::build_selected(
             graph,
             self.weights().clone(),
@@ -1081,16 +1100,14 @@ impl Executor {
                 preserve_single_opset: false,
                 default_host_provider: None,
             },
-            RegionBoundary::KernelOwned {
-                admission: RegionAdmission::Direct,
-                ordered_probe: false,
-                // A new mutable lane does not revoke the private compiler's
-                // ownership of the original Host root and its lexical scopes.
-                child_compiler: if self.adopted_host_program {
-                    &|| fixed_host_child_compiler(false)
-                } else {
-                    child_compiler
-                },
+            if self.cache.has_preallocated_outputs() {
+                RegionBoundary::CallerProvided
+            } else {
+                RegionBoundary::KernelOwned {
+                    admission: RegionAdmission::Direct,
+                    ordered_probe: false,
+                    child_compiler: &sibling_compiler,
+                }
             },
         )?;
         sibling.graph_role = role;

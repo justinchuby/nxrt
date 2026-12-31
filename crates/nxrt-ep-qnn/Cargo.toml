@@ -38,6 +38,7 @@ windows-sys = { version = "0.101", features = [
 memmap2 = { workspace = true }
 
 [dev-dependencies]
+libm = "0.2"
 nxrt-ep-cpu = { workspace = true }
 nxrt-session = { workspace = true }
 nxrt-loader = { workspace = true }
@@ -48,3 +49,6 @@ tempfile = "3"
 
 [lints]
 workspace = true
+
+[features]
+fusion-ablation = ["nxrt-optimizer/fusion-ablation"]

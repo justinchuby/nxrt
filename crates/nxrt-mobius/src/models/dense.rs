@@ -3136,7 +3136,84 @@ pub struct DenseOutputs<C = KvCache> {
     pub caches: Vec<C>,
     pub position_history: Option<PositionHistory>,
 }
+
+/// Vocabulary rows to project from the current segment. Indices follow ONNX
+/// indexing semantics. Selection never changes the history or hidden output.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum LogitsRows<'a> {
+    /// Project every token.
+    #[default]
+    All,
+    /// Name an INT64 [rows] input shared by all lanes.
+    Shared(&'a str),
+    /// Name an INT64 [batch, rows] input with independent indices per lane.
+    PerLane(&'a str),
+}
+
+impl LogitsRows<'_> {
+    fn input(self, graph: &mut GraphBuilder, batch: nxrt_ir::Dim) -> Result<Option<Value>> {
+        let (name, mut shape) = match self {
+            Self::All => return Ok(None),
+            Self::Shared(name) => (name, vec![]),
+            Self::PerLane(name) => (name, vec![batch]),
+        };
+        shape.push(graph.symbol("logits_rows")?);
+        graph.input(name, DataType::Int64, shape).map(Some)
+    }
+}
+
+/// Observable ports for one symbolic dense decoder with opaque history.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DenseHistoryOptions<'a> {
+    /// Optional INT64 [batch, total_tokens] key visibility across past and new keys.
+    pub attention_mask_input: Option<&'a str>,
+    /// Select hidden rows before projecting to the vocabulary.
+    pub logits_rows: LogitsRows<'a>,
+    /// Export the complete [batch, tokens, hidden] segment as last_hidden_state.
+    pub output_hidden_state: bool,
+}
+
+fn select_logits_hidden(
+    op: &mut OpBuilder<'_>,
+    hidden: &Value,
+    indices: Option<&Value>,
+) -> Result<Value> {
+    let Some(indices) = indices else {
+        return Ok(hidden.clone());
+    };
+    let info = op.type_info(indices)?.ok_or_else(|| {
+        invalid(
+            "logits indices",
+            "declare INT64 [rows] or [batch, rows] before projection",
+        )
+    })?;
+    match (info.dtype, info.rank()) {
+        (DataType::Int64, 1) => op.onnx(
+            "Gather",
+            &[hidden.into(), indices.into()],
+            &[("axis", Attribute::Int(1))],
+        ),
+        (DataType::Int64, 2) => {
+            let tuples = op.onnx("Unsqueeze", &[indices.into(), Input::Ints(&[-1])], &[])?;
+            op.onnx(
+                "GatherND",
+                &[hidden.into(), (&tuples).into()],
+                &[("batch_dims", Attribute::Int(1))],
+            )
+        }
+        _ => Err(invalid(
+            "logits indices",
+            format!(
+                "got {:?} {:?}, supply INT64 [rows] or [batch, rows]",
+                info.dtype, info.shape
+            ),
+        )),
+    }
+}
+
+mod prompt;
 enum Readout<'a> {
+    Hidden,
     Vocabulary(Option<&'a Value>),
     Marked(
         &'a super::decision::MarkedScalarDecision,
@@ -4399,19 +4476,23 @@ impl Module for DenseForward<'_> {
 }
 
 impl DenseDecoder {
+    /// Whether indexed causal reads can represent all cache layers.
+    pub fn supports_fixed_attention(&self) -> bool {
+        self.uses_append_order()
+            && self.cache_layers.iter().all(|&i| {
+                let AttentionModule::Causal(layer) = &self.blocks[i].attention else {
+                    return false;
+                };
+                layer.sinks.is_none()
+                    && matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. })
+            })
+    }
+
     fn validate_attention_inputs(&self, fixed: bool, masked: bool) -> Result<()> {
         if fixed {
-            let supported = self.uses_append_order()
-                && self.cache_layers.iter().all(|&i| {
-                    let AttentionModule::Causal(layer) = &self.blocks[i].attention else {
-                        return false;
-                    };
-                    layer.sinks.is_none()
-                        && matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. })
-                });
             require(
                 "fixed KV",
-                supported,
+                self.supports_fixed_attention(),
                 "requires contiguous append-order attention without learned sinks. Use the dynamic cache for this graph",
             )?;
         }
@@ -4552,11 +4633,14 @@ impl DenseForward<'_> {
     /// graph. Supply one state per causal block. A Boolean mask can further
     /// restrict the layer rules. Coordinate rules take Boolean key validity
     /// [B,1,1,L]. A plain append-order reader also accepts FP32 bias.
+    /// Optional INT64 logits indices select segment rows before projection.
+    /// Supply [rows] for a shared selection or [batch, rows] for independent lanes.
     pub fn forward_with_history(
         &self,
         op: &mut OpBuilder<'_>,
         input: DenseInputs<KvState>,
         mask: Option<Value>,
+        logits_indices: Option<&Value>,
     ) -> Result<DenseOutputs<KvState>> {
         require(
             "opaque KV history",
@@ -4577,7 +4661,7 @@ impl DenseForward<'_> {
         self.forward_stack(
             op,
             input,
-            Readout::Vocabulary(None),
+            Readout::Vocabulary(logits_indices),
             StackMask::Attention(mask),
             None,
             None,
@@ -4858,19 +4942,12 @@ impl DenseForward<'_> {
             }
         })?;
         let logits = match readout {
+            Readout::Hidden => hidden.clone(),
             Readout::Marked(head, positions, valid) => {
                 head.forward(op, &hidden, positions, valid)?
             }
             Readout::Vocabulary(logits_indices) => op.with_scope("lm_head", |op| {
-                let logits_hidden = if let Some(indices) = logits_indices {
-                    op.onnx(
-                        "Gather",
-                        &[(&hidden).into(), indices.into()],
-                        &[("axis", Attribute::Int(1))],
-                    )?
-                } else {
-                    hidden.clone()
-                };
+                let logits_hidden = select_logits_hidden(op, &hidden, logits_indices)?;
                 let logits = decoder.output.forward(op, logits_hidden)?;
                 let logits = apply_gain(op, logits, decoder.logits_gain)?;
                 match &decoder.final_softcap {
@@ -4911,8 +4988,9 @@ impl CausalLMTask {
         self,
         module: &DenseDecoder,
         limits: Limits,
-        attention_mask_input: Option<&str>,
+        ports: DenseHistoryOptions<'_>,
     ) -> Result<nxrt_ir::Graph> {
+        let attention_mask_input = ports.attention_mask_input;
         module.validate_attention_inputs(false, attention_mask_input.is_some())?;
         let capacity =
             std::num::NonZeroUsize::new(self.options.effective_context(module.max_sequence_length))
@@ -4951,6 +5029,7 @@ impl CausalLMTask {
             .iter()
             .map(|i| graph.kv_state_input(&format!("past.{i}")))
             .collect::<Result<Vec<_>>>()?;
+        let indices = ports.logits_rows.input(&mut graph, batch)?;
         let result = lowered.forward_with_history(
             &mut graph.ops(),
             DenseInputs {
@@ -4960,6 +5039,7 @@ impl CausalLMTask {
                 position_history,
             },
             padding,
+            indices.as_ref(),
         )?;
         if let Some(input) = coordinates {
             let next = result.position_history.ok_or_else(|| {
@@ -4971,7 +5051,9 @@ impl CausalLMTask {
             graph.bundle_append_output("present_position_history", &input, 1, next.value())?;
         }
         graph.output("logits", &result.logits)?;
-        graph.output("last_hidden_state", &result.hidden)?;
+        if ports.output_hidden_state {
+            graph.output("last_hidden_state", &result.hidden)?;
+        }
         require(
             "opaque KV history",
             result.caches.len() == module.cache_layers.len(),
@@ -5166,13 +5248,12 @@ impl CausalLMTask {
         if !tap_layers.is_empty() {
             require(
                 "hidden_tap_layers",
-                !fixed
-                    && module.speculative_trunk_layers().is_some()
+                module.speculative_trunk_layers().is_some()
                     && tap_layers
                         .iter()
                         .all(|&layer| layer > 0 && layer < module.blocks.len())
                     && tap_layers.windows(2).all(|pair| pair[0] < pair[1]),
-                "supply strictly increasing block-input indices after the embedding stage for a dynamic append-order causal decoder",
+                "supply strictly increasing block-input indices after the embedding stage for a causal decoder with block-input taps",
             )?;
         }
         module.validate_attention_inputs(fixed, attention_mask_input.is_some())?;
@@ -5214,12 +5295,9 @@ impl CausalLMTask {
         let tokens = graph.symbol("tokens")?;
         let past = graph.symbol("past_tokens")?;
         let (input, positions) = self.sequence_inputs(&mut graph, module, batch, tokens)?;
-        let logits_indices = if let Some(name) = logits_indices_input {
-            let rows = graph.symbol("logits_rows")?;
-            Some(graph.input(name, DataType::Int64, vec![rows])?)
-        } else {
-            None
-        };
+        let logits_indices = logits_indices_input
+            .map_or(LogitsRows::All, LogitsRows::Shared)
+            .input(&mut graph, batch)?;
         let attention_mask = Self::padding_input(&mut graph, batch, attention_mask_input)?;
         let visual = if visual_features == 0 {
             None
@@ -5712,7 +5790,7 @@ mod tests {
         }
     }
     #[test]
-    fn dynamic_taps_are_ordered_block_inputs_and_admit_prefix_verification() -> Result<()> {
+    fn causal_taps_are_ordered_block_inputs_and_admit_prefix_verification() -> Result<()> {
         let mut module = DenseDecoder::new(resolve(definition(), 4, 64)?, 4096)?;
         module.blocks.resize(3, module.blocks[0].clone());
         module.cache_layers = vec![0, 1, 2];
@@ -5721,37 +5799,40 @@ mod tests {
             max_inline_bytes: 4096,
         };
         let task = CausalLMTask::default();
-        let (built, _) =
-            task.build_profile_with_taps(&module, limits, None, None, false, &[1, 2])?;
-        assert_eq!(module.speculative_trunk_layers(), Some(3));
-        let graph = &built.graph;
-        let tap = graph
-            .outputs()
-            .iter()
-            .copied()
-            .find(|&id| graph.value(id).name.as_deref() == Some("hidden_tap_features"))
-            .unwrap();
-        let producer = graph.value(tap).producer().unwrap();
-        assert_eq!(graph.node(producer).op_type, "Concat");
-        let inputs = graph.node(producer).inputs();
-        assert_eq!(inputs.len(), 2);
-        for (layer, value) in inputs.iter().enumerate() {
-            let residual = graph.node(graph.value(value.unwrap()).producer().unwrap());
-            assert_eq!(residual.op_type, "Add");
+        for fixed in [false, true] {
+            let (built, edges) =
+                task.build_profile_with_taps(&module, limits, None, None, fixed, &[1, 2])?;
+            assert_eq!(edges.len(), if fixed { 3 } else { 0 });
+            assert_eq!(module.speculative_trunk_layers(), Some(3));
+            let graph = &built.graph;
+            let tap = graph
+                .outputs()
+                .iter()
+                .copied()
+                .find(|&id| graph.value(id).name.as_deref() == Some("hidden_tap_features"))
+                .unwrap();
+            let producer = graph.value(tap).producer().unwrap();
+            assert_eq!(graph.node(producer).op_type, "Concat");
+            let inputs = graph.node(producer).inputs();
+            assert_eq!(inputs.len(), 2);
+            for (layer, value) in inputs.iter().enumerate() {
+                let residual = graph.node(graph.value(value.unwrap()).producer().unwrap());
+                assert_eq!(residual.op_type, "Add");
+                assert!(
+                    residual.name.contains(&format!("layers.{layer}")),
+                    "{}",
+                    residual.name
+                );
+            }
             assert!(
-                residual.name.contains(&format!("layers.{layer}")),
-                "{}",
-                residual.name
+                task.build_profile_with_taps(&module, limits, None, None, fixed, &[0])
+                    .is_err()
+            );
+            assert!(
+                task.build_profile_with_taps(&module, limits, None, None, fixed, &[2, 1])
+                    .is_err()
             );
         }
-        assert!(
-            task.build_profile_with_taps(&module, limits, None, None, false, &[0])
-                .is_err()
-        );
-        assert!(
-            task.build_profile_with_taps(&module, limits, None, None, false, &[2, 1])
-                .is_err()
-        );
         Ok(())
     }
 
@@ -5817,7 +5898,14 @@ mod tests {
         };
         for keep in [None, Some("keep")] {
             let flat = CausalLMTask::default().build_with_inputs(&module, limits, None, keep)?;
-            let native = CausalLMTask::default().build_with_history(&module, limits, keep)?;
+            let native = CausalLMTask::default().build_with_history(
+                &module,
+                limits,
+                DenseHistoryOptions {
+                    attention_mask_input: keep,
+                    ..Default::default()
+                },
+            )?;
             for (g, kind, slot) in [(&flat.graph, "Attention", 3), (&native, "KVAttention", 2)] {
                 let reader = g.nodes().values().find(|n| n.op_type == kind).unwrap();
                 assert_eq!(
@@ -5862,7 +5950,14 @@ mod tests {
         };
         let flat =
             CausalLMTask::default().build_with_inputs(&module, limits, None, Some("keep"))?;
-        let native = CausalLMTask::default().build_with_history(&module, limits, Some("keep"))?;
+        let native = CausalLMTask::default().build_with_history(
+            &module,
+            limits,
+            DenseHistoryOptions {
+                attention_mask_input: Some("keep"),
+                ..Default::default()
+            },
+        )?;
         for (g, kind, slot) in [(&flat.graph, "Attention", 3), (&native, "KVAttention", 2)] {
             let attention = g.nodes().values().find(|n| n.op_type == kind).unwrap();
             let mask = g.value(attention.inputs()[slot].unwrap());
@@ -5894,7 +5989,10 @@ mod tests {
                 max_nodes: 1024,
                 max_inline_bytes: 4096,
             },
-            Some("valid"),
+            DenseHistoryOptions {
+                attention_mask_input: Some("valid"),
+                ..Default::default()
+            },
         )?;
         nxrt_ir::state::validate_native_schema(&g).unwrap();
         let reader = g
@@ -5937,7 +6035,8 @@ mod tests {
         };
         layer.mask = CausalMaskPolicy::AppendOrder { window: Some(4) };
         let module = DenseDecoder::new(resolve(windowed, 4, 64)?, 4096)?;
-        let graph = CausalLMTask::default().build_with_history(&module, limits, None)?;
+        let graph =
+            CausalLMTask::default().build_with_history(&module, limits, Default::default())?;
         assert!(graph.nodes().values().any(|n| n.op_type == "KVAttention"
             && n.attr("left_window_size").and_then(Attribute::as_int) == Some(3)));
         let (fixed, _) =
@@ -5957,7 +6056,8 @@ mod tests {
             (capped, "softcap", 3.),
         ] {
             let module = DenseDecoder::new(resolve(def, 4, 64)?, 4096)?;
-            let graph = CausalLMTask::default().build_with_history(&module, limits, None)?;
+            let graph =
+                CausalLMTask::default().build_with_history(&module, limits, Default::default())?;
             assert!(graph.nodes().values().any(|n| n.op_type == "KVAttention"
                 && n.attr(attr).and_then(Attribute::as_float) == Some(expected)));
             let (fixed, _) =
