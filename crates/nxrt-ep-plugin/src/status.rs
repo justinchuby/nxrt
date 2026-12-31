@@ -10,7 +10,22 @@ use nxrt_api as ort;
 ///
 /// Set once during `CreateEpFactories` and valid for the process lifetime.
 /// Uses `AtomicPtr` to avoid data races if ORT calls us from multiple threads.
-static HOST_ORT_API: AtomicPtr<ort::OrtApi> = AtomicPtr::new(ptr::null_mut());
+fn with_host_slot<T>(f: impl FnOnce(&AtomicPtr<ort::OrtApi>) -> T) -> T {
+    #[cfg(not(test))]
+    {
+        static HOST_ORT_API: AtomicPtr<ort::OrtApi> = AtomicPtr::new(ptr::null_mut());
+        f(&HOST_ORT_API)
+    }
+    #[cfg(test)]
+    {
+        // Parallel unit tests project different hosts, including pre-init
+        // and missing callbacks. Never clear a sibling's live callback table.
+        thread_local! {
+            static HOST_ORT_API: AtomicPtr<ort::OrtApi> = const { AtomicPtr::new(ptr::null_mut()) };
+        }
+        HOST_ORT_API.with(f)
+    }
+}
 
 /// Store the host-provided `OrtApi` for later use.
 ///
@@ -19,14 +34,14 @@ static HOST_ORT_API: AtomicPtr<ort::OrtApi> = AtomicPtr::new(ptr::null_mut());
 /// The pointer must remain valid for the process lifetime (ORT guarantees this
 /// for `GetApi` results).
 pub unsafe fn set_host_api(api: *const ort::OrtApi) {
-    HOST_ORT_API.store(api as *mut ort::OrtApi, Ordering::Release);
+    with_host_slot(|slot| slot.store(api.cast_mut(), Ordering::Release));
 }
 
 /// Get the host-provided `OrtApi`.
 ///
 /// Returns null if [`set_host_api`] has not been called yet.
 pub(crate) fn host_api() -> *const ort::OrtApi {
-    HOST_ORT_API.load(Ordering::Acquire)
+    with_host_slot(|slot| slot.load(Ordering::Acquire))
 }
 
 /// Create an `OrtStatus` with `ORT_FAIL` using the host's `CreateStatus`.
@@ -123,14 +138,14 @@ mod tests {
         // fail_status returns null_mut (fail-safe: ORT would interpret as success,
         // but we document this path is unreachable in production).
         // We zero the atomic so this test is deterministic.
-        HOST_ORT_API.store(ptr::null_mut(), Ordering::Release);
+        with_host_slot(|slot| slot.store(ptr::null_mut(), Ordering::Release));
         let status = fail_status("test error");
         assert!(status.is_null(), "expected null when no ORT API is set");
     }
 
     #[test]
     fn invalid_arg_status_returns_null_when_no_api() {
-        HOST_ORT_API.store(ptr::null_mut(), Ordering::Release);
+        with_host_slot(|slot| slot.store(ptr::null_mut(), Ordering::Release));
         let status = invalid_arg_status("null pointer");
         assert!(status.is_null());
     }
@@ -144,7 +159,7 @@ mod tests {
     fn catch_unwind_prevents_panic_from_escaping() {
         // Verify that std::panic::catch_unwind absorbs a panic — this is the
         // same pattern every extern "C" callback uses.
-        HOST_ORT_API.store(ptr::null_mut(), Ordering::Release);
+        with_host_slot(|slot| slot.store(ptr::null_mut(), Ordering::Release));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             panic!("test panic inside extern C");
         }));
@@ -155,11 +170,14 @@ mod tests {
     #[test]
     fn set_host_api_stores_and_loads() {
         // Verify the AtomicPtr round-trips a non-null value.
-        let dummy: u8 = 42;
-        let ptr = &dummy as *const u8 as *const ort::OrtApi;
+        static DUMMY: u8 = 42;
+        let ptr = &DUMMY as *const u8 as *const ort::OrtApi;
         unsafe { set_host_api(ptr) };
+        std::thread::spawn(|| assert!(host_api().is_null()))
+            .join()
+            .unwrap();
         assert_eq!(host_api(), ptr);
         // Restore to null so other tests are not affected.
-        HOST_ORT_API.store(std::ptr::null_mut(), Ordering::Release);
+        with_host_slot(|slot| slot.store(ptr::null_mut(), Ordering::Release));
     }
 }

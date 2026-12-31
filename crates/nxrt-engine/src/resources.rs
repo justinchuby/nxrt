@@ -266,6 +266,15 @@ impl ResourceManager {
         Ok(Arc::new(manager))
     }
 
+    /// Allocate physical CPU scratch against the same host/domain limits as
+    /// model loads. Idle buffers remain charged until trimmed or reclaimed.
+    pub fn host_workspace_pool(&self) -> anyhow::Result<nxrt_memory_governor::HostWorkspacePool> {
+        Ok(nxrt_memory_governor::HostWorkspacePool::governed(
+            &self.allocation_registry(),
+            Arc::new(self.host_ledger()?.ledger()),
+        )?)
+    }
+
     pub fn host_ledger(&self) -> anyhow::Result<crate::HostMemoryAuthority> {
         self.host_authority
             .lock()
@@ -439,6 +448,23 @@ fn common_pool_enforces_both_limits_without_aliasing_devices() -> anyhow::Result
         (pool.used(), pool.peak(), pool.returned()),
         (0, 400 * M, 800 * M)
     );
+    #[cfg(feature = "host-pressure")]
+    {
+        let weights = device.reserve(Tier::Device, 400 * M, role, holder)?;
+        let scratch = host.workspace_queue().request(400 * M, 1)?;
+        assert_eq!(host.used(Tier::Host), 0);
+        let live = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| scratch.acquire(Instant::now() + Duration::from_secs(5)));
+            drop(weights);
+            waiting.join().unwrap()
+        })?;
+        assert_eq!((pool.used(), host.used(Tier::Host)), (400 * M, 400 * M));
+        manager.set_host_limit(300 * M)?;
+        assert!(host.try_acquire(Tier::Host, 1, role, holder).is_err());
+        assert!(device.reserve(Tier::Device, 101 * M, role, holder).is_err());
+        drop(live);
+        assert_eq!((pool.used(), pool.returned()), (0, 1600 * M));
+    }
     Ok(())
 }
 

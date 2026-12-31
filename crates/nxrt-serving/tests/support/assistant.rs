@@ -24,7 +24,7 @@ use std::{
 struct Output {
     source: String,
 }
-struct Reader(TensorModel, Output);
+struct Reader(TensorModel, Output, [f32; 3]);
 impl TensorContract for Output {
     const ID: &'static str = "org.example.readout";
     const VERSION: u32 = 3;
@@ -38,14 +38,40 @@ impl TensorContract for Output {
         Ok(Self { source })
     }
     fn prepare(self, model: TensorModel) -> anyhow::Result<Box<dyn TensorExecutor>> {
-        Ok(Box::new(Reader(model, self)))
+        Ok(Box::new(Reader(model, self, [0.; 3])))
     }
 }
 impl TensorExecutor for Reader {
     fn run(&mut self, inputs: &[(&str, &Tensor)], outputs: &[&str]) -> anyhow::Result<Vec<Tensor>> {
         anyhow::ensure!(outputs == ["readout"], "select readout");
-        self.0.run(inputs, &[&self.1.source])
+        // Persist an application-defined recurrent input on this worker only.
+        let mut state = self.2;
+        ensure!(
+            inputs.len() == 1 && inputs[0].0 == "pixels",
+            "provide one history delta"
+        );
+        let delta = inputs[0].1.to_vec_f32();
+        ensure!(delta.len() == 3, "expected three history fields");
+        for (value, change) in state.iter_mut().zip(delta) {
+            *value += change;
+        }
+        let next = Tensor::from_f32(&[1, 3], &state)?;
+        let result = self.0.run(&[("pixels", &next)], &[&self.1.source])?;
+        self.2 = state;
+        Ok(result)
     }
+}
+
+use nxrt_serving::host::PreparedModel;
+async fn advance(history: &PreparedModel, delta: [f32; 3]) -> Result<Vec<f32>> {
+    let input = Tensor::from_f32(&[1, 3], &delta)?;
+    let values = history
+        .run(
+            vec![("pixels".into(), TensorPacket::copy(&input)?)],
+            vec!["readout".into()],
+        )
+        .await?;
+    Ok(values[0].tensor().to_vec_f32())
 }
 
 fn save(root: &Path, doc: &serde_json::Value) -> Result<()> {
@@ -225,7 +251,7 @@ async fn interrupt(
     host: &Runtime,
     registry: &TensorRegistry,
     samples: &Tensor,
-    reply: &str,
+    history: &PreparedModel,
     after_commit: bool,
 ) -> Result<()> {
     use nxrt_engine::{application::Preview, pipeline::TurnTransactionOutcome};
@@ -271,7 +297,8 @@ graph {{
         bytes: samples.as_bytes().len().try_into()?,
     };
     let mut sink = transport::open::<(), TensorPacket, usize>(limits, limits, 0);
-    let mut history = vec!["earlier turn"];
+    let prior = advance(history, [0.; 3]).await?;
+    ensure!(prior[1] > 0., "missing prior turn");
     let mut heard = Vec::new();
     let packet = || TensorPacket::copy(samples);
     let mut run = publication
@@ -311,7 +338,7 @@ graph {{
             matches!(outcome.resolution,Some(TurnTransactionOutcome::Committed{transaction,..}) if transaction==tx),
             "lost winning commit"
         );
-        history.push(reply);
+        advance(history, [0., 1., samples.as_bytes().len() as f32]).await?;
         staged.committed();
         let Delivery::Publication(chunk) = sink.reader.try_next() else {
             bail!("missing committed sound")
@@ -343,9 +370,15 @@ graph {{
         matches!(sink.worker.try_publish(packet()?), Err(Rejected::Closed(_))),
         "accepted audio after interruption"
     );
-    sink.worker.complete(history.len());
+    let retained = advance(history, [0.; 3]).await?;
+    let cut = prior[1] as usize + usize::from(after_commit);
     ensure!(
-        matches!(sink.reader.try_next(),Delivery::Terminal(cut) if *cut==1+usize::from(after_commit)),
+        retained == [prior[0], cut as f32, prior[2] + heard.len() as f32],
+        "wrong worker history after interruption"
+    );
+    sink.worker.complete(retained[1] as usize);
+    ensure!(
+        matches!(sink.reader.try_next(),Delivery::Terminal(actual) if *actual==cut),
         "wrong committed cut"
     );
     ensure!(
@@ -353,13 +386,12 @@ graph {{
         "audio replayed"
     );
     ensure!(
-        history[0] == "earlier turn"
-            && heard.as_slice()
-                == if after_commit {
-                    samples.as_bytes()
-                } else {
-                    &[]
-                },
+        heard.as_slice()
+            == if after_commit {
+                samples.as_bytes()
+            } else {
+                &[]
+            },
         "wrong playback history"
     );
     println!(
@@ -390,6 +422,8 @@ pub async fn exercise() -> Result<()> {
     let mut direct =
         StreamRunner::<Completion>::prepare(move || inspected.prepare_completion(), None)?;
     let reference = collect(direct.start(prompt(&transcript))?)?;
+    let long_prompt = "a ".repeat(100);
+    let long_reference = collect(direct.start(prompt(&long_prompt))?)?;
     direct.close();
     let reply = reference
         .last()
@@ -479,35 +513,63 @@ pub async fn exercise() -> Result<()> {
         started.elapsed()
     );
 
-    interrupt(&host, &registry, &wave.samples, reply, false).await?;
-    interrupt(&host, &registry, &wave.samples, reply, true).await?;
-    let custom = host
-        .inspect_package(speech.path(), &registry)?
-        .resolve(None, (Output::ID, 3))?
-        .finite()
-        .await?;
-    let values = custom
-        .run(
-            vec![("pixels".into(), TensorPacket::copy(&clip)?)],
-            vec!["readout".into()],
-        )
-        .await?;
+    let history_for = |rt: &Runtime| -> Result<_> {
+        rt.inspect_package(speech.path(), &registry)?
+            .resolve(None, (Output::ID, 3))
+    };
+    let alice = history_for(&host)?.finite().await?;
+    let bob = history_for(&host)?.finite().await?;
+    let shared = history_for(&peer)?.finite().await?;
+    let isolated = history_for(&separate)?.finite().await?;
+    for (owner, id) in [(&alice, 11.), (&bob, 22.), (&shared, 33.), (&isolated, 44.)] {
+        ensure!(
+            advance(owner, [id, 1., 0.]).await? == [id, 1., 0.],
+            "history leaked at prepare"
+        );
+    }
+    interrupt(&host, &registry, &wave.samples, &alice, false).await?;
+    interrupt(&host, &registry, &wave.samples, &alice, true).await?;
     ensure!(
-        values[0].tensor().to_vec_f32() == [0., 1., 0.],
-        "custom output mismatch"
+        advance(&alice, [0.; 3]).await? == [11., 2., wave.samples.as_bytes().len() as f32],
+        "wrong committed assistant state"
     );
-    custom.unload().await?;
+    ensure!(
+        advance(&bob, [0.; 3]).await? == [22., 1., 0.],
+        "other user inherited Alice's history"
+    );
+    alice.unload().await?;
+    let fresh = history_for(&host)?.finite().await?;
+    ensure!(
+        advance(&alice, [0., 1., 99.]).await.is_err(),
+        "late update accepted"
+    );
+    ensure!(
+        advance(&fresh, [0.; 3]).await? == [0.; 3],
+        "stale generation mutated fresh state"
+    );
+    fresh.unload().await?;
+    bob.unload().await?;
 
     let retained = ledger.used(Tier::Host);
-    let reserve = |id| {
-        ledger.try_acquire(
-            Tier::Host,
+    // Exercise the physical CPU scratch allocator, including idle retention.
+    let pool = resources.host_workspace_pool()?;
+    let second = peer.resources().host_workspace_pool()?;
+    let scratch = || {
+        nxrt_memory_governor::TightWorkspaceRequest::new(
             400 * MIB,
+            64,
             MemoryRole::Workspace { step_scoped: true },
-            HolderId::new(id),
         )
     };
-    let work = reserve(1)?;
+    let work = pool.checkout_tight(scratch()?)?;
+    ensure!(
+        work.len() as u64 == 400 * MIB && ledger.used(Tier::Host) >= retained + 400 * MIB,
+        "missing workspace charge"
+    );
+    ensure!(
+        second.checkout_tight(scratch()?).is_err(),
+        "competing physical workspace bypassed budget"
+    );
     let competitor = |rt: &Runtime| {
         rt.resources()
             .host_ledger()?
@@ -521,25 +583,39 @@ pub async fn exercise() -> Result<()> {
     };
     ensure!(competitor(&peer).is_err(), "peer bypassed budget");
     drop(competitor(&separate)?);
+    let background = peer.request_workspace(400 * MIB, 1)?;
+    let foreground = host.request_workspace(400 * MIB, 9)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let queued = tokio::task::spawn_blocking(move || background.acquire(deadline));
+    // Pressure from the failed checkout can evict other idle storage.
+    let active = ledger.used(Tier::Host);
+    ensure!(active >= 400 * MIB, "lost active workspace");
+    let baseline = active - 400 * MIB;
+    pool.recycle_completed(work)?;
     ensure!(
-        reserve(2).is_err(),
-        "second workspace bypassed shared budget"
+        ledger.used(Tier::Host) == active && !queued.is_finished(),
+        "idle charge changed from {active} to {}, queued finished={}",
+        ledger.used(Tier::Host),
+        queued.is_finished()
     );
     println!(
-        "host retained={retained}, admitted={}, second workspace refused",
-        ledger.used(Tier::Host)
+        "host retained={retained}, scratch refused, idle charge={}",
+        ledger.used(Tier::Host) - baseline
     );
-    // Background work sleeps outside the allocator until foreground
-    // releases its workspace. The deadline bounds an abandoned grant.
-    let ticket = peer.resources().host_ledger()?.request(
-        Tier::Host,
-        400 * MIB,
-        MemoryRole::Workspace { step_scoped: true },
-        HolderId::new(3),
+    ensure!(
+        pool.trim_idle(u64::MAX)? >= 400 * MIB,
+        "scratch not reclaimed"
     );
-    let queued = tokio::task::spawn_blocking(move || {
-        ticket.acquire(Instant::now() + Duration::from_secs(10))
-    });
+    println!(
+        "after trim used={} queued={}",
+        ledger.used(Tier::Host),
+        queued.is_finished()
+    );
+    let urgent = tokio::task::spawn_blocking(move || foreground.acquire(deadline)).await??;
+    ensure!(
+        competitor(&peer).is_err() && !queued.is_finished(),
+        "priority grant lost its charge"
+    );
     ensure!(
         asr.transcribe(TensorPacket::copy(&clip)?, 8000).await? == heard,
         "foreground failed under pressure"
@@ -548,7 +624,7 @@ pub async fn exercise() -> Result<()> {
         !queued.is_finished(),
         "forecast funded work without a release"
     );
-    drop(work);
+    drop(urgent);
     let resumed = queued.await??;
     ensure!(
         collect(lm.start(prompt(&heard)).await?)? == reference,
@@ -557,10 +633,15 @@ pub async fn exercise() -> Result<()> {
     drop(resumed);
     println!("background workspace queued, resumed and released");
     drop(competitor(&peer)?);
-    drop(reserve(2)?);
+    second.recycle_completed(second.checkout_tight(scratch()?)?)?;
     ensure!(
-        ledger.used(Tier::Host) == retained,
-        "failed to restore headroom"
+        second.trim_idle(u64::MAX)? >= 400 * MIB,
+        "recovered workspace leaked"
+    );
+    ensure!(
+        ledger.used(Tier::Host) <= retained && ledger.available(Tier::Host) >= 400 * MIB,
+        "failed to restore headroom: retained={retained}, current={}",
+        ledger.used(Tier::Host)
     );
     println!(
         "host peak={}, returned={}",
@@ -579,23 +660,49 @@ pub async fn exercise() -> Result<()> {
         outgoing: limits,
     };
     let mut pending = idle.start(request()).await?;
-    let mut stalled = lm.start(prompt(&"a ".repeat(100))).await?;
-    let Delivery::Publication(held) = next(&mut stalled) else {
-        bail!("no initial token")
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    pending
-        .input
-        .try_send(TensorPacket::copy(&clip)?)
-        .map_err(|_| anyhow::anyhow!("unexpected input refusal"))?;
-    let Delivery::Publication(frame) = next(&mut pending) else {
-        bail!("no foreground frame")
-    };
-    ensure!(
-        Instant::now() < deadline && frame.tensor().to_vec_f32() == [0., 1., 0.],
-        "foreground missed deadline"
-    );
-    drop(frame);
+    let mut stalled = lm.start(prompt(&long_prompt)).await?;
+    // Supply live input immediately, before reading any decoder output.
+    let mut missed = 0;
+    let mut held = None;
+    for boundary in 0..3 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        pending
+            .input
+            .try_send(TensorPacket::copy(&clip)?)
+            .map_err(|_| anyhow::anyhow!("unexpected input refusal"))?;
+        let Delivery::Publication(frame) = next(&mut pending) else {
+            bail!("no foreground frame")
+        };
+        ensure!(
+            frame.tensor().to_vec_f32() == [0., 1., 0.],
+            "foreground result mismatch"
+        );
+        drop(frame);
+        ensure!(
+            asr.transcribe(TensorPacket::copy(&clip)?, 8000).await? == heard,
+            "ASR stalled during decode"
+        );
+        missed += usize::from(Instant::now() > deadline);
+        if boundary != 1 {
+            drop(held.take());
+            let Delivery::Publication(token) = next(&mut stalled) else {
+                bail!("background starved")
+            };
+            ensure!(
+                token.rows == 100 + usize::from(boundary > 0)
+                    && Some(&token.text) == long_reference.get(usize::from(boundary > 0)),
+                "wrong decoder continuation"
+            );
+            held = Some(token);
+        }
+        let metrics = stalled.control.metrics().output;
+        ensure!(
+            metrics.peak_items == 1
+                && metrics.peak_bytes <= 1024
+                && metrics.accepted == 1 + u64::from(boundary == 2),
+            "held token lost credit"
+        );
+    }
     let cancel = Instant::now();
     stalled.control.cancel();
     drop(held);
@@ -604,13 +711,41 @@ pub async fn exercise() -> Result<()> {
         "cancellation failed"
     );
     println!(
-        "missed deadlines=0, cancellation {:?}, output {:?}",
+        "missed deadlines={missed}/3, cancellation {:?}, output {:?}",
         cancel.elapsed(),
         stalled.control.metrics().output
     );
+    ensure!(missed == 0, "foreground missed {missed} deadlines");
     ensure!(
         collect(lm.start(prompt(&heard)).await?)? == reference,
         "abandoned reader affected next run"
+    );
+    // Leave an old publication in the reader across unload and reload.
+    let old = choose(speech.path(), "nxrt.tensor")?.tensor_map().await?;
+    let mut late = old.start(request()).await?;
+    late.input
+        .try_send(TensorPacket::copy(&clip)?)
+        .map_err(|_| anyhow::anyhow!("late input refused"))?;
+    let Delivery::Publication(old_frame) = next(&mut late) else {
+        bail!("missing old generation")
+    };
+    old.unload().await?;
+    let replacement = choose(speech.path(), "nxrt.tensor")?.tensor_map().await?;
+    let mut fresh_run = replacement.start(request()).await?;
+    drop(old_frame);
+    ensure!(
+        matches!(next(&mut late), Delivery::Terminal(_))
+            && matches!(fresh_run.output.try_next(), Delivery::Pending),
+        "stale delivery crossed generations"
+    );
+    let distinct = Tensor::from_f32(&[1, 3], &[0., 0., 1.])?;
+    fresh_run
+        .input
+        .try_send(TensorPacket::copy(&distinct)?)
+        .map_err(|_| anyhow::anyhow!("fresh input refused"))?;
+    ensure!(
+        matches!(next(&mut fresh_run),Delivery::Publication(frame) if frame.tensor().to_vec_f32()==[0.,0.,1.]),
+        "wrong fresh generation output"
     );
     let stale = asr.clone();
     asr.unload().await?;
@@ -652,7 +787,11 @@ pub async fn exercise() -> Result<()> {
         collect(lm.start(prompt(&heard)).await?)? == reference,
         "abandoned reader starved the worker"
     );
-    for rt in [&peer, &separate] {
+    for (rt, owner, id) in [(&peer, &shared, 33.), (&separate, &isolated, 44.)] {
+        ensure!(
+            advance(owner, [0.; 3]).await? == [id, 1., 0.],
+            "cross-host state leak"
+        );
         let local_asr = rt
             .inspect_package(speech.path(), &registry)?
             .resolve(None, (acoustic::ID, 1))?
@@ -683,10 +822,21 @@ pub async fn exercise() -> Result<()> {
             speech.samples.as_bytes() == wave.samples.as_bytes(),
             "independent playback mismatch"
         );
-        interrupt(rt, &registry, &speech.samples, reply, false).await?;
-        interrupt(rt, &registry, &speech.samples, reply, true).await?;
+        interrupt(rt, &registry, &speech.samples, owner, false).await?;
+        interrupt(rt, &registry, &speech.samples, owner, true).await?;
     }
+    let unclaimed = host.request_workspace(400 * MIB, 1)?;
+    let survivor = peer.request_workspace(400 * MIB, 1)?;
     host.shutdown().await?;
+    ensure!(
+        host.request_workspace(1, 1).is_err() && !unclaimed.cancel(),
+        "shutdown retained ticket or allowed new admission"
+    );
+    let grant = tokio::task::spawn_blocking(move || {
+        survivor.acquire(Instant::now() + Duration::from_secs(5))
+    })
+    .await??;
+    drop(grant);
     for model in [other, independent] {
         ensure!(
             collect(model.start(prompt(&heard)).await?)? == reference,

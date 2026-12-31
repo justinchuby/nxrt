@@ -28,8 +28,12 @@ else:
     from tiny_graph_workflows import write_stages
 
 import numpy as np
-import onnx
 from onnxscript import ir
+
+if __package__:
+    from .tiny_onnx import save_model, textproto_bytes
+else:
+    from tiny_onnx import save_model, textproto_bytes
 
 
 def tensor_value(name: str, dtype: ir.DataType, shape: list[int | str]) -> ir.Value:
@@ -63,11 +67,6 @@ def constant(name: str, array: np.ndarray) -> ir.Node:
         name,
         attributes=[ir.AttrTensor("value", ir.Tensor(array, name=f"{name}_value"))],
     )
-
-
-def save_model(model: ir.Model, path: Path) -> None:
-    ir.save(model, path, format="textproto")
-    onnx.checker.check_model(ir.to_proto(model))
 
 
 def build_encoder(path: Path) -> None:
@@ -355,19 +354,14 @@ def write_wav(path: Path) -> None:
         wav.writeframes(samples.tobytes())
 
 
-def _textproto_bytes(path) -> bytes:
-    """Load a .onnx.textproto fixture and return serialized binary ModelProto bytes."""
-    return ir.to_proto(ir.load(str(path), format="textproto")).SerializeToString()
-
-
 def validate_with_ort(output_dir: Path) -> None:
     import onnxruntime as ort
 
     encoder = ort.InferenceSession(
-        _textproto_bytes(output_dir / "encoder.onnx.textproto"), providers=["CPUExecutionProvider"]
+        textproto_bytes(output_dir / "encoder.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
     decoder = ort.InferenceSession(
-        _textproto_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"]
+        textproto_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
     features = np.zeros((1, 80, 8), dtype=np.float32)
     hidden = encoder.run(None, {"input_features": features})[0]

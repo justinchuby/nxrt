@@ -14,7 +14,7 @@ use crate::pressure::{HostAllocation, HostLedger, HostPageRequest, HostPriority,
 /// Device and disk are refused rather than silently granted, because a caller
 /// who asked for device memory and got host memory would be told their device
 /// budget was charged when it was not.
-pub struct HostAccount {
+struct HostAccount {
     governor: Arc<HostLedger>,
     owner: LocalDeviceId,
     priority: HostPriority,
@@ -44,13 +44,21 @@ struct Outstanding {
     credit: u64,
 }
 
-impl HostAccount {
-    /// Charge `governor` on behalf of `owner` at `priority`.
-    pub fn new(
-        governor: Arc<HostLedger>,
+impl HostLedger {
+    /// A lease view of this ticket domain. Partial returns stay charged
+    /// until they cover at least one whole physical allocation.
+    pub fn account(
+        self: &Arc<Self>,
         owner: LocalDeviceId,
         priority: HostPriority,
-    ) -> Arc<Self> {
+    ) -> impl MemoryAuthority + Clone + use<> {
+        HostAccount::new(self.clone(), owner, priority)
+    }
+}
+
+impl HostAccount {
+    /// Charge `governor` on behalf of `owner` at `priority`.
+    fn new(governor: Arc<HostLedger>, owner: LocalDeviceId, priority: HostPriority) -> Arc<Self> {
         Arc::new(Self {
             governor,
             owner,
@@ -60,14 +68,14 @@ impl HostAccount {
     }
 
     /// Bytes currently charged to the host ledger through this account.
-    pub fn charged_bytes(&self) -> u64 {
+    fn charged_bytes(&self) -> u64 {
         let outstanding = self.lock();
         outstanding.allocations.iter().map(|a| a.bytes).sum()
     }
 
     /// Bytes released by holders but not yet handed back, because no
     /// outstanding allocation is small enough to cover them.
-    pub fn pending_credit(&self) -> u64 {
+    fn pending_credit(&self) -> u64 {
         self.lock().credit
     }
 
@@ -224,8 +232,8 @@ mod tests {
     #[test]
     fn accounts_over_one_host_governor_share_its_authority_identity() {
         let host = Arc::new(HostLedger::new(HostLedgerConfig::new(1000)).expect("governor"));
-        let first = HostAccount::new(Arc::clone(&host), DEVICE, 1);
-        let second = HostAccount::new(host, LocalDeviceId::new(1), 2);
+        let first = host.account(DEVICE, 1);
+        let second = host.account(LocalDeviceId::new(1), 2);
 
         assert_eq!(
             first.authority_id(Tier::Host),
