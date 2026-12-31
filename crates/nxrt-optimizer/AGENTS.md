@@ -67,3 +67,7 @@ Test reordered producers and reject missing, duplicated or foreign outputs.
 Keep `rewrite_mixed` strict. Use `rewrite_specialized` only to encode
 validated immutable operands in the fixed operator semantics. Check every
 omitted use within the region. Never specialize an overridable default.
+
+Use a registered diagnostics role for each shared rule. Keep the rule's
+subject in its name. An unknown role prevents discovery of the entire
+provider catalog. Exercise the shared catalog through nxrt-bench validation.

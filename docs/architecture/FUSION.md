@@ -1310,3 +1310,22 @@ default calls took 0.070–0.093 ms to lower and 2.034–2.460 ms in
 builder compilation. Separate products took 0.196–0.204 ms and
 2.303–2.440 ms respectively. These are individual partition timings.
 They do not measure session startup, cold-cache costs or model throughput.
+
+### Ablation evidence and startup costs (P5)
+
+The [CLI report](EP_GRAPH_PREPARATION.md#measuring-fusion-on-identical-graphs)
+separates provider creation, session construction, first use and warm
+execution. The registry workflow runs the bench tests and verifies
+untimed CPU controls. `scripts/check_fusion_registry.py --bench BIN
+--mlx-library LIB` also checks active and inactive dynamic plugin reports.
+A compiler control needs real emitted operations in both arms. Blank
+entries do not qualify. A grouped control fails if a disabled member
+reports a committed change.
+
+On Apple Silicon the CPU and MLX Swish controls and the four Drift
+dense SwiGLU controls passed with three warmups and eleven runs. All
+six timed arms reported the expected observed rule, all three startup
+intervals in both sessions and distinct plans. CPU exact Activation
+alone left Swish in both plans because LocalSwish took over. That arm
+returned unverified and omitted all timings. The CPU family control
+removed both alternatives. QNN coverage here is catalog discovery only.
