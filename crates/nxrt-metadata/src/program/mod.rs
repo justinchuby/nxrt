@@ -15,6 +15,7 @@ pub use check::contract as validate_contract;
 pub mod ctc;
 mod endpoints;
 pub mod feedback;
+pub mod generation;
 mod parse;
 pub mod resolve;
 mod scope;

@@ -234,8 +234,8 @@ fn import_gguf_retains_split_weights_and_decoder_logits() {
         ],
     ));
     let variant = root.join("keys/portable");
-    assert_eq!(std::fs::read_dir(&variant).unwrap().count(), 2);
-    let keyed = variant.join("model.onnx.json");
+    assert_eq!(std::fs::read_dir(&variant).unwrap().count(), 3);
+    let keyed = variant.join("graph-0.onnx.json");
     assert!(InferenceSession::load(&keyed).is_err());
     check(
         InferenceSession::builder()
@@ -254,21 +254,43 @@ fn import_gguf_retains_split_weights_and_decoder_logits() {
         check(InferenceSession::load(root.join(file)).unwrap());
         visible(run(&["--package-dir", format, "--model-format", format]));
         let package = root.join(format);
-        let (_, owner) = nxrt_model_io::open_package_graph(
+        let product = nxrt_model_io::program::open(
             &package,
-            None,
+            "decoder",
+            Default::default(),
             &Default::default(),
-            &Default::default(),
-            None,
         )
         .unwrap();
+        let owner = product.single().unwrap().weights();
         assert_eq!(
             owner.mapped_external_bytes(),
             (parts[1].len() + parts[2].len()) as u64
         );
         check(
-            InferenceSession::load(package.join("portable").join(format!("model.{suffix}")))
+            InferenceSession::load(package.join("portable").join(format!("graph-0.{suffix}")))
                 .unwrap(),
         );
     }
+}
+
+mod support;
+#[test]
+fn generation_import_and_moved_reload() -> anyhow::Result<()> {
+    use nxrt_engine::engine::{GgufExport, GgufTarget, import_gguf_decoder};
+    support::roundtrip(|root| {
+        let mut fixture = oracle::Fixture::new(32, vec![8, 8]);
+        fixture.pack_q4_0_weights();
+        for (i, part) in oracle::split(&fixture).iter().enumerate() {
+            std::fs::write(root.join(format!("model-{:05}-of-00003.gguf", i + 1)), part)?;
+        }
+        let GgufExport::Programs(product) = import_gguf_decoder(
+            &root.join("model-00002-of-00003.gguf"),
+            std::sync::Arc::new(support::BudgetOwner),
+            GgufTarget::Package("decoder.onnx"),
+        )?
+        else {
+            anyhow::bail!("expected program product")
+        };
+        Ok(*product)
+    })
 }

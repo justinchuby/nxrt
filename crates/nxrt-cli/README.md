@@ -26,9 +26,20 @@ or ProtoJSON (`.onnx.json`). Use a new directory with `--package-dir` for
 a manifest and matching workflow. Package formats are `binary` (default),
 `textproto` and `json`. A loose Transformers graph references its
 immutable SafeTensors by relative path. The package copies each shard into an
-independent file. Decoder workflows read EOS IDs from `config.json`.
-Tokenizer assets are separate. A GGUF decoder can be a single file or any member of a
-complete numbered split set. Its workflow uses embedded tokenizer facts.
+independent file unless you request `--exclude-weights`.
+
+Causal decoder packages expose a v3 `step` program and an optional
+`generate` interface over the same graph. For Transformers, include
+`tokenizer.json` and declare `eos_token_id` in `generation_config.json`
+or `config.json`. The generation settings file takes precedence for
+sampling. The importer handles greedy selection, repetition penalty,
+temperature, top-k and top-p. Beam search needs a separate driver.
+For GGUF, pass one file or any member of a complete numbered split set.
+The package includes its embedded tokenizer and stop IDs and declares
+greedy selection. The Rust `TextGenerator` accepts a request policy
+and seed. A loose decoder with `--metadata-out` exposes only the tensor
+program. A bare graph needs no tokenizer.
+
 A Diffusers directory with `model_index.json` exports multiple graphs and
 tokenizer assets. For SD and SDXL still images,
 `nxrt import ./pipeline --package-dir exported` reads default latent dimensions

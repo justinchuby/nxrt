@@ -50,6 +50,34 @@ pub fn write_loose(product: &Product, path: &Path, mode: WeightExport) -> Result
     Ok(json)
 }
 
+/// Resolve the actual vocabulary before publishing or preparing a decoder.
+/// Padded output columns are allowed. Every stop ID must be selectable.
+pub fn generation_tokenizer(
+    product: &Product,
+    binding: &generation::Generation,
+) -> Result<crate::Tokenizer> {
+    let path = &binding.tokenizer;
+    let source = product
+        .assets()
+        .get(path)
+        .with_context(|| format!("include tokenizer {path}"))?;
+    let tokenizer = crate::Tokenizer::from_json_bytes(source.as_slice(), path)?;
+    let ids = tokenizer.token_id_inventory();
+    ensure!(
+        ids.ids()
+            .first()
+            .is_some_and(|&id| (id as usize) < binding.vocab_size),
+        "tokenizer {path} has no defined output IDs within vocab_size"
+    );
+    for &id in &binding.stop_ids {
+        ensure!(
+            ids.contains(id) && (id as usize) < binding.vocab_size,
+            "stop_ids: token {id} is missing from tokenizer {path} or outside vocab_size"
+        );
+    }
+    Ok(tokenizer)
+}
+
 pub fn write(
     product: &Product,
     path: &Path,
@@ -60,6 +88,12 @@ pub fn write(
         .metadata()
         .context("publication needs an assembled program")?
         .declaration();
+    for (key, view) in &checked.document().interfaces {
+        if view.contract.as_deref() == Some(generation::CONTRACT) {
+            generation_tokenizer(product, &generation::Generation::decode(view)?)
+                .with_context(|| format!("interfaces.{key}: validate generation tokenizer"))?;
+        }
+    }
     let models = product
         .components()
         .map(|(k, c)| {

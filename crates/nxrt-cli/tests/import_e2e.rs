@@ -11,6 +11,7 @@ fn checkpoint(dir: &Path) {
         "tie_word_embeddings":false,"torch_dtype":"float32","eos_token_id":2
     });
     fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    fs::write(dir.join("tokenizer.json"),json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"a":0,"b":1,"eos":2,"c":3,"d":4,"e":5,"f":6},"unk_token":"a"}}).to_string()).unwrap();
     let mut header = json!({});
     let mut data = Vec::new();
     for (key, dims) in [
@@ -79,20 +80,22 @@ fn decoder_export_reuses_the_original_ranges() {
         let limits = Default::default();
         let (graph, weights) =
             nxrt_loader::load_model_ir_with_weights(root.join(&file), &limits).unwrap();
-        let (other, owner) = nxrt_model_io::open_package_graph(
+        let product = nxrt_model_io::program::open(
             &root.join(format),
-            None,
-            &Default::default(),
+            "decoder",
+            Default::default(),
             &limits,
-            None,
         )
         .unwrap();
+        let component = product.single().unwrap();
+        let other = component.component().graph();
+        let owner = component.weights();
         assert_eq!(graph.num_nodes(), other.num_nodes());
         assert_eq!(weights.mapped_external_bytes(), original.len() as u64);
         assert_eq!(owner.mapped_external_bytes(), original.len() as u64);
         let variant = root.join(format).join("portable");
         let meta = fs::read_to_string(variant.join("inference_metadata.json")).unwrap();
-        assert!(meta.contains(&format!("model.{suffix}")));
+        assert!(meta.contains(&format!("graph-0.{suffix}")));
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -104,7 +107,7 @@ fn decoder_export_reuses_the_original_ranges() {
             );
             assert_eq!(copy.metadata().unwrap().nlink(), 1);
         }
-        drop((other, owner));
+        drop(product);
         let copy = variant.join("weights-0.bin");
         assert_eq!(fs::read(&copy).unwrap(), original);
         fs::write(&copy, b"private change").unwrap();
@@ -124,8 +127,8 @@ fn decoder_export_reuses_the_original_ranges() {
             String::from_utf8_lossy(&result.stderr)
         );
         let dir = root.join(package).join("portable");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
-        let keyed = dir.join(format!("model.{suffix}"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        let keyed = dir.join(format!("graph-0.{suffix}"));
         let bytes = nxrt_loader::read_model_binary(&keyed, &limits).unwrap();
         let proto = nxrt_loader::proto::decode_model(&bytes, &limits).unwrap();
         let tensors = proto.graph.unwrap().initializer;
@@ -160,6 +163,22 @@ fn decoder_export_reuses_the_original_ranges() {
     }
     assert!(!import(&["-o", "decoder.onnx"]).status.success());
     assert_eq!(fs::read(source).unwrap(), original);
+    let tokenizer = root.join("tokenizer.json");
+    let original = fs::read(&tokenizer).unwrap();
+    let mut sparse: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    sparse["model"]["vocab"]
+        .as_object_mut()
+        .unwrap()
+        .remove("eos");
+    fs::write(&tokenizer, sparse.to_string()).unwrap();
+    let missing = import(&["--package-dir", "undefined-stop"]);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("stop_ids"),
+        "{missing:?}"
+    );
+    assert!(!root.join("undefined-stop").exists());
+    fs::write(&tokenizer, original).unwrap();
     let path = root.join("config.json");
     let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     config.as_object_mut().unwrap().remove("eos_token_id");
@@ -248,7 +267,7 @@ fn direct_and_directory_workflow_archives_match() {
         assert!(bytes == fs::read(root.join(name)).unwrap());
     }
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
-    assert_eq!(zip.len(), 3);
+    assert_eq!(zip.len(), 4);
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).unwrap();
         assert_eq!(entry.compression(), zip::CompressionMethod::Stored);
@@ -280,4 +299,35 @@ fn direct_and_directory_workflow_archives_match() {
         assert!(!run(args).status.success(), "{args:?}");
     }
     assert!(bytes == fs::read(root.join("direct.nxrtpackage")).unwrap());
+}
+
+mod support;
+#[test]
+fn generation_import_and_moved_reload() -> anyhow::Result<()> {
+    use onnx_transformers_importer::{CheckpointExport, ExportTarget, import_for_export};
+    support::roundtrip(|root| {
+        checkpoint(root);
+        fs::write(
+            root.join("generation_config.json"),
+            json!({"do_sample":true,"top_k":0,"top_p":0.95,"temperature":0.8}).to_string(),
+        )?;
+        let CheckpointExport::Programs(product) = import_for_export(
+            root,
+            std::sync::Arc::new(support::BudgetOwner),
+            ExportTarget::Package("decoder.onnx"),
+        )?
+        else {
+            anyhow::bail!("expected program product")
+        };
+        let view = &product
+            .metadata()
+            .unwrap()
+            .declaration()
+            .document()
+            .interfaces["generate"];
+        let params = view.parameters.as_ref().unwrap();
+        assert_eq!(params["sampling"]["stages"][1], json!({"top_k":0}));
+        assert_eq!(params["stop_ids"], json!([2]));
+        Ok(*product)
+    })
 }
