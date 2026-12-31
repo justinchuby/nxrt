@@ -56,8 +56,23 @@ pub(in crate::drift) fn check_replay(
     name: &str,
     execute: impl Fn(&Executable) -> anyhow::Result<()>,
 ) -> anyhow::Result<Graph> {
+    check_replay_with_aliases(source, rule, name, &[], execute)
+}
+
+pub(super) fn check_replay_with_aliases(
+    source: Graph,
+    rule: Fusion,
+    name: &str,
+    aliases: &[bool],
+    execute: impl Fn(&Executable) -> anyhow::Result<()>,
+) -> anyhow::Result<Graph> {
     use crate::fusion::Rules;
     match name {
+        "ScatterElementsPair" if aliases.is_empty() => {
+            check_provider(&source, Rules::DriftScatterElementsFusion, name, |ops| {
+                assert!(!ops.contains(&name))
+            })?
+        }
         "TensorScatterPair" => {
             check_provider(&source, Rules::DriftTensorScatterFusion, name, |ops| {
                 assert!(!ops.contains(&name))
@@ -112,7 +127,7 @@ pub(in crate::drift) fn check_replay(
 
     let bytes = {
         let prepared = prepare::prepare(base.api(), &base.info()?, true, &source)?;
-        let selected = plan::discover(prepared.as_ref(), &base.info()?, true, &[], base.api())?;
+        let selected = plan::discover(prepared.as_ref(), &base.info()?, true, aliases, base.api())?;
         let lowered = selected.program.graph();
         let mut calls = lowered
             .nodes()
@@ -132,7 +147,7 @@ pub(in crate::drift) fn check_replay(
         api.ablation = policy.observed();
         let device = Device::open_device(api, 0)?;
         let before = plan::DISCOVERIES.with(|v| v.get());
-        let exe = if name == "TensorScatterPair" {
+        let exe = if matches!(name, "TensorScatterPair" | "ScatterElementsPair") {
             let (exe, status, _, _) = compile_graph(
                 &|_| false,
                 &device,

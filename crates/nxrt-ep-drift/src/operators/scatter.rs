@@ -105,6 +105,19 @@ fn tuple_depth<T>(
     .then_some(depth)
 }
 
+// The standalone overwrite path links individual logical elements. Packed
+// storage requires complete words at both boundaries, even for odd row sizes.
+fn packed_lanes(name: &str, reduction: ScatterReduction, dtype: DataType) -> Option<i32> {
+    if name != "ScatterElements" || reduction != ScatterReduction::None {
+        return None;
+    }
+    match dtype {
+        DataType::Float16 | DataType::BFloat16 => Some(2),
+        DataType::Float8E4M3FN => Some(4),
+        _ => None,
+    }
+}
+
 pub(super) fn supports_indexed(
     node: &Node,
     opset: u64,
@@ -122,9 +135,21 @@ pub(super) fn supports_indexed(
     {
         return false;
     }
-    let width = ScatterReduction::parse(node, opset)
-        .ok()
-        .and_then(|reduction| scatter_word_width(reduction, *data));
+    let Ok(reduction) = ScatterReduction::parse(node, opset) else {
+        return false;
+    };
+    let width = if let Some(lanes) = packed_lanes(&node.op_type, reduction, *data) {
+        if ![source, updates].iter().all(|s| {
+            s.iter()
+                .try_fold(1usize, |n, d| n.checked_mul(d.as_static()?))
+                .is_some_and(|n| n.is_multiple_of(lanes as usize))
+        }) {
+            return false;
+        }
+        Some(1)
+    } else {
+        scatter_word_width(reduction, *data)
+    };
     let Some(width) = width else {
         return false;
     };
@@ -166,6 +191,39 @@ pub(super) fn supports_indexed(
         && source.iter().zip(indices).enumerate().all(|(dim, (s, i))| {
             dim == axis || s.as_static().zip(i.as_static()).is_none_or(|(s, i)| i <= s)
         })
+}
+
+// A serialized row update may replay without its original donated buffers.
+// In that case each output slice owns both the history read and the write.
+// Keep the common decode shader branch-free with respect to update length.
+fn row_lookup(length: i32, extent: i32, stride: i32) -> String {
+    if length == 1 {
+        return format!(
+            r#"
+  int4 index = args.indices.Read(0, 0, 0);
+  int selected = index.x;
+  bool valid = index.y == (selected < 0 ? -1 : 0)
+      && selected >= -{extent} && selected < {extent};
+  if (valid && selected < 0) selected += {extent};
+  bool hit = valid && (slice / {stride}) % {extent} == selected;
+  int source_row = 0;"#
+        );
+    }
+    format!(
+        r#"
+  bool valid = true;
+  int source_row = -1;
+  for (int u = 0; u < {length}; ++u) {{
+    int4 pair = args.indices.Read(0, 0, u / 2);
+    int selected = pair[2 * (u % 2)];
+    bool ok = pair[2 * (u % 2) + 1] == (selected < 0 ? -1 : 0)
+        && selected >= -{extent} && selected < {extent};
+    valid = valid && ok;
+    if (ok && selected < 0) selected += {extent};
+    if (ok && (slice / {stride}) % {extent} == selected) source_row = u;
+  }}
+  bool hit = source_row >= 0;"#
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -302,8 +360,8 @@ pub(crate) fn emit_checked(
     let flat = Tensor::new([1, 1, 1, output_count * word_width], scalar)?;
     let stride_words = source_shape[axis + 1..].iter().product::<i32>() * word_width;
     if (vector_update || single_vector_add)
-        && index_count == 1
-        && length == 1
+        && index_count == length
+        && (length == 1 || (narrow_updates && index_wire[axis] == length))
         && shape
             .iter()
             .zip(update_shape)
@@ -311,7 +369,7 @@ pub(crate) fn emit_checked(
             .all(|(dim, (extent, updates))| dim + 4 - shape.len() == axis || extent == updates)
     {
         let data = graph.reshape(data, flat.shape())?;
-        let indices = graph.reshape(indices, [1, 1, 1, 2])?;
+        let indices = graph.reshape(indices, [1, 1, 1, 2 * length])?;
         let update_width = if narrow_updates {
             let factor = if dtype == DataType::Float8E4M3FN {
                 4
@@ -385,6 +443,7 @@ pub(crate) fn emit_checked(
         } else {
             ""
         };
+        let lookup = row_lookup(length, extent, stride);
         let shader = format!(
             r#"
 MAIN_FUNCTION($0) {{
@@ -393,15 +452,11 @@ MAIN_FUNCTION($0) {{
   if (x >= {gx} || y >= {gy}) return;
   int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
   if (slice >= args.output.Slices()) return;
-  int4 index = args.indices.Read(0, 0, 0);
-  int selected = index.x;
-  bool valid = index.y == (selected < 0 ? -1 : 0)
-      && selected >= -{extent} && selected < {extent};
-  if (valid && selected < 0) selected += {extent};
+  {lookup}
   {ty} replacement;
-  if (valid && (slice / {stride}) % {extent} == selected) {{
+  if (hit) {{
     int row = slice / ({stride} * {extent});
-    int source_slice = row * {stride} + slice % {stride};
+    int source_slice = (row * {length} + source_row) * {stride} + slice % {stride};
     {read_replacement}
   }} else {{
     replacement = args.data.Read(0, 0, slice);
@@ -986,7 +1041,6 @@ pub(crate) fn emit_checked_pair(
     if reduction != ScatterReduction::None
         || length < 1
         || index_count != length
-        || (!in_place && length != 1)
         || !shape
             .iter()
             .zip(update_shape)
@@ -1147,6 +1201,7 @@ MAIN_FUNCTION($0) {{
         let data_b = graph.reshape(data_b.expect("data_b"), flat.shape())?;
         let grid = super::region::builder::word_grid(output_count as usize);
         let [gx, gy, _] = grid;
+        let lookup = row_lookup(length, extent, stride);
         let shader = format!(
             r#"
 MAIN_FUNCTION($0) {{
@@ -1155,17 +1210,12 @@ MAIN_FUNCTION($0) {{
   if (x >= {gx} || y >= {gy}) return;
   int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
   if (slice >= args.output_a.Slices()) return;
-  int4 index = args.indices.Read(0, 0, 0);
-  int selected = index.x;
-  bool valid = index.y == (selected < 0 ? -1 : 0)
-      && selected >= -{extent} && selected < {extent};
-  if (valid && selected < 0) selected += {extent};
-  bool hit = valid && (slice / {stride}) % {extent} == selected;
+  {lookup}
   {ty} rep_a;
   {ty} rep_b;
   if (hit) {{
     int row = slice / ({stride} * {extent});
-    int source_slice = row * {stride} + slice % {stride};
+    int source_slice = (row * {length} + source_row) * {stride} + slice % {stride};
     {{
       {ty} replacement;
       {read_a}
@@ -2277,7 +2327,14 @@ impl Scatter {
         })
     }
 
-    fn word_counts(&self, dtype: DataType) -> Option<[i32; 2]> {
+    fn link_counts(&self, dtype: DataType) -> Option<[i32; 2]> {
+        if let Some(lanes) = packed_lanes(self.name, self.reduction, dtype) {
+            return self
+                .counts
+                .iter()
+                .all(|n| n % lanes == 0)
+                .then_some(self.counts);
+        }
         let width = scatter_word_width(self.reduction, dtype)?;
         let [data, updates] = self.counts;
         let counts = [data.checked_mul(width)?, updates.checked_mul(width)?];
@@ -2290,7 +2347,7 @@ impl Scatter {
     pub(super) fn supports(&self, dtypes: &[DataType]) -> bool {
         if matches!(self.indexing, Indexing::Cache { .. }) {
             return matches!(dtypes, [data, update] | [data, update, DataType::Int64]
-                if data == update && self.word_counts(*data).is_some());
+                if data == update && self.link_counts(*data).is_some());
         }
         if let Indexing::Tuples { opset, .. } = self.indexing
             && dtypes
@@ -2300,7 +2357,7 @@ impl Scatter {
             return false;
         }
         matches!(dtypes, [data, DataType::Int32 | DataType::Int64, updates]
-            if data == updates && self.word_counts(*data).is_some())
+            if data == updates && self.link_counts(*data).is_some())
     }
 
     pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
@@ -2367,9 +2424,12 @@ impl Kernel for ScatterKernel {
         output.validate()?;
         let [count, update_count] = self
             .spec
-            .word_counts(data.dtype)
+            .link_counts(data.dtype)
             .ok_or_else(|| failure("tensor exceeds the backend word capacity"))?;
-        let width = words_per_element(data.dtype)
+        let packed = packed_lanes(self.spec.name, self.spec.reduction, data.dtype);
+        let width = packed
+            .map(|_| 1)
+            .or_else(|| words_per_element(data.dtype))
             .ok_or_else(|| failure("unsupported data width"))? as usize;
         let mut heads = vec![-1i32; count as usize];
         let mut next = vec![-1i32; update_count.max(1) as usize];
@@ -2491,16 +2551,21 @@ impl Kernel for ScatterKernel {
                 graph
             }
             _ => {
-                let shape = [1, 1, 1, count];
-                let updates = [1, 1, 1, update_count.max(1)];
-                let source = scatter_source(self.spec.reduction, data.dtype)?;
+                let lanes = packed.unwrap_or(1);
+                let shape = [1, 1, 1, count / lanes];
+                let updates = [1, 1, 1, (update_count / lanes).max(1)];
+                let source = if let Some(n) = packed {
+                    packed_overwrite(n)
+                } else {
+                    scatter_source(self.spec.reduction, data.dtype)?
+                };
                 let handle = word_shader(
                     &self.backend.builder_api,
                     [
                         (c"data", shape),
                         (c"values", updates),
-                        (c"heads", shape),
-                        (c"next", updates),
+                        (c"heads", [1, 1, 1, count]),
+                        (c"next", [1, 1, 1, update_count.max(1)]),
                     ],
                     shape,
                     &source,
@@ -2541,6 +2606,40 @@ impl Kernel for ScatterKernel {
         }
         Ok(())
     }
+}
+
+// One thread owns the entire destination word. Indices may differ even
+// between adjacent half values. Copy raw bits so NaNs and signed zeros survive.
+fn packed_overwrite(lanes: i32) -> String {
+    let bits = 32 / lanes;
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices()) return;
+  int4 result = args.data.Read(0, 0, slice);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int word = slice * 4 + lane;
+    if (word >= args.output.Channels()) break;
+    uint value = ucl::Reinterpret<int, uint>(result[lane]);
+    for (int part = 0; part < {lanes}; ++part) {{
+      int dst = word * {lanes} + part;
+      int index = args.heads.Read(0, 0, dst / 4)[dst % 4];
+      while (index >= 0) {{
+        int src = index / {lanes};
+        uint update = ucl::Reinterpret<int, uint>(args.values.Read(0, 0, src / 4)[src % 4]);
+        uint mask = (1u << {bits}) - 1u;
+        uint payload = (update >> ((index % {lanes}) * {bits})) & mask;
+        value = (value & ~(mask << (part * {bits}))) | (payload << (part * {bits}));
+        index = args.next.Read(0, 0, index / 4)[index % 4];
+      }}
+    }}
+    result[lane] = ucl::Reinterpret<uint, int>(value);
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#
+    )
 }
 
 fn scatter_word_width(reduction: ScatterReduction, dtype: DataType) -> Option<i32> {
@@ -2736,4 +2835,72 @@ fn symbolic_scatter_nd_checks_tuple_geometry_and_revision() {
     shapes[2][1] = Dim::Static(4);
     node.attributes.insert("axis".into(), Attribute::Int(0));
     assert!(!supports_indexed(&node, 29, &shapes, &types));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_scatter_packed_lanes_preserve_untouched_bits() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{DeviceId, NodeId, ValueId};
+    let (_, backend) = crate::selected_backend(None).map_err(anyhow::Error::msg)?;
+    let backend = Arc::new(backend);
+    let n = Node::new(
+        NodeId(0),
+        "ScatterElements",
+        vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
+        vec![ValueId(3)],
+    );
+    for dtype in [
+        DataType::Float16,
+        DataType::BFloat16,
+        DataType::Float8E4M3FN,
+    ] {
+        let spec = Scatter::parse(&n, 29, &[vec![8], vec![4], vec![4]]).unwrap();
+        let kernel = spec.kernel(backend.clone());
+        let past = [0x8000_7e01u32, 0x7fc0_ffff, 0x8000_0080, 0x7f01_1234];
+        let updates = [0x4321_8000u32, 0x7e01_ffff];
+        let mut out = [0u32; 4];
+        let indices = [-1i64, 0, 2, 5];
+        let view = |ptr, t, shape| TensorView::new(DevicePtr(ptr), t, shape, &[1], DeviceId::cpu());
+        kernel.execute(
+            &[
+                view(past.as_ptr().cast(), dtype, &[8]),
+                view(indices.as_ptr().cast(), DataType::Int64, &[4]),
+                view(updates.as_ptr().cast(), dtype, &[4]),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(out.as_mut_ptr().cast()),
+                dtype,
+                &[8],
+                &[1],
+                DeviceId::cpu(),
+            )],
+        )?;
+        let width = if dtype == DataType::Float8E4M3FN {
+            1
+        } else {
+            2
+        };
+        let mut expected = past
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let bytes = updates
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        for (i, pos) in indices.into_iter().enumerate() {
+            let dst = pos.rem_euclid(8) as usize * width;
+            expected[dst..dst + width].copy_from_slice(&bytes[i * width..i * width + width]);
+        }
+        assert_eq!(
+            out.into_iter()
+                .flat_map(u32::to_le_bytes)
+                .take(8 * width)
+                .collect::<Vec<_>>(),
+            expected[..8 * width]
+        );
+    }
+    Ok(())
 }

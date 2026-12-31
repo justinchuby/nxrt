@@ -6,7 +6,7 @@ pub(super) struct Candidates {
     pub(super) fused_residual_add_rms:
         HashMap<NodeId, crate::drift::prologue_fusion::FusedResidualAddRms>,
     pub(super) fused_ngram_hashes: HashMap<NodeId, fixed::NgramIndex>,
-    pub(super) scatter_pairs: HashMap<NodeId, (NodeId, NodeId)>,
+    pub(super) scatter_pairs: HashMap<NodeId, fixed::ElementsPair>,
     pub(super) tensor_scatter_pairs: HashMap<NodeId, fixed::TensorPair>,
     pub(super) sparse_attention_indices: HashMap<NodeId, (ValueId, usize)>,
     pub(super) flat_pairs: HashMap<NodeId, fixed::Dense>,
@@ -111,21 +111,20 @@ impl Discovery<'_> {
                 &self.layout.in_place_scatter_outputs,
             ) {
                 let (a, b) = (pair.first, pair.anchor);
-                let out_a = graph.node(a).outputs()[0].unwrap();
-                // Delaying a write to b is legal only if no earlier reader needs it.
                 match pair.kind {
-                    scatter_pairs::Kind::Elements
-                        if admit!(
-                            DriftScatterPair,
-                            api,
-                            self.layout.selection,
-                            self.layout.skipped_views,
+                    scatter_pairs::Kind::Elements => {
+                        if let Some((op, region)) = fixed::ElementsPair::candidate(
+                            graph,
+                            a,
                             b,
-                            [a],
-                            [out_a]
-                        ) =>
-                    {
-                        self.terminal.scatter_pairs.insert(b, (a, b));
+                            &self.layout.packed_update_casts,
+                        ) && self.layout.selection.commit(
+                            region,
+                            &mut self.layout.skipped_views,
+                            || enabled!(DriftScatterPair, api),
+                        ) {
+                            self.terminal.scatter_pairs.insert(b, op);
+                        }
                     }
                     scatter_pairs::Kind::Tensor => {
                         if let Some((op, region)) = fixed::TensorPair::candidate(
@@ -141,7 +140,6 @@ impl Discovery<'_> {
                             self.terminal.tensor_scatter_pairs.insert(b, op);
                         }
                     }
-                    _ => {}
                 }
             }
             if graph_timer().is_some() {

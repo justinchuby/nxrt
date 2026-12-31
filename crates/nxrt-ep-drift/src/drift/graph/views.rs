@@ -334,14 +334,21 @@ pub(super) fn packed_scatter_casts(
             let (index_source, _, _) =
                 scatter_index_expand(graph, expand, graph.effective_opset(expand)?)?;
             let index_shape = logical_shape(graph, index_source).ok()?;
-            let index_ok = index_shape.len() == update_shape.len()
-                && index_shape
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &n)| if i == axis { n == upd_rows } else { n == 1 });
+            let index_ok = shared_scatter_rows(&index_shape, &update_shape, axis);
             index_ok.then_some((updates, *source))
         })
         .collect()
+}
+
+// A compact position varies only along the update axis. Element count
+// alone cannot distinguish a row vector from per-head or per-batch indices.
+pub(super) fn shared_scatter_rows(indices: &[usize], updates: &[usize], axis: usize) -> bool {
+    axis < updates.len()
+        && indices.len() == updates.len()
+        && indices
+            .iter()
+            .enumerate()
+            .all(|(i, &n)| n == if i == axis { updates[axis] } else { 1 })
 }
 
 // Scatter can address an immutable broadcast index view directly. Skip
