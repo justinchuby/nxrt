@@ -225,3 +225,33 @@ For a worker sweep pass `--projection --workers=4` and set
 one thread. The harness sets the decode budget explicitly, defaulting
 to one. Check the reported pool bound before comparing samples.
 An environment-only override leaves the one-worker budget in place.
+
+### CPU projection fork/join control
+
+On Apple Silicon isolate the Rayon column loop for a retained FP32
+transpose at 1 × 512 × 1024. Build before reserving the shared queue.
+Use the executable printed by Cargo as `binary`. Check that exactly one
+test passes in each fresh process.
+
+```sh
+cargo test --release -p nxrt-ep-cpu --lib --no-run
+tq run sh -ec '
+  export VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+  for w in 2 4 4 2; do
+    RAYON_NUM_THREADS=$w "$1" --ignored --exact \
+      kernels::matmul::accelerate_gemm::tests::projection_fork_join \
+      --nocapture --test-threads=1
+  done
+' sh "$binary"
+```
+
+Each `fork-join` record gives workers, columns per chunk, sample, arm,
+calls and wall ns/call. Drop sample zero per process. The four arms
+reverse order on alternate windows. Compare parallel minus serial
+within each sample separately for marker and dot. Each marker touches
+one element per output chunk. Its difference includes task submission,
+scheduling, synchronization and cache ownership. Dot uses the production
+batch kernel with identical chunks and preallocated storage. Do not
+subtract the marker from the dot to infer compute time. Workers may
+overlap computation with scheduling. This control excludes Session,
+packing, the bias/Relu epilogue, SPMD and the untransposed fallback.

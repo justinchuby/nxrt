@@ -102,3 +102,8 @@ Keep explicit Q8 activation policies separate.
 ## [Prepared execution](../../docs/architecture/FUSION.md#execution-roadmap-after-lowering)
 
 For prepared dispatch comparisons hold the production kernel, precision, worker count and allocation policy fixed. Verify the winning rule and output bytes before timing. Measure worker coordination separately and exercise changed views and workspace grants.
+
+For worker attribution, hold output partitioning fixed between serial and
+parallel arms. Share the production loop with a minimal marker control.
+Report the paired difference separately from full kernel timings and
+identify the actual pool. See the [projection protocol](../nxrt-session/benches/README.md#cpu-projection-forkjoin-control).

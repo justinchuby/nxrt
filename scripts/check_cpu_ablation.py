@@ -1,4 +1,4 @@
-"""Check CPU private rewrites through nxrt-bench ablate."""
+"""Check CPU private and shared projection rewrites through nxrt-bench ablate."""
 
 import argparse
 import json
@@ -36,6 +36,12 @@ OTHER = {
     "MatMulNBitsBias": ["pkg.nxrt._private.cpu::MatMulNBitsBias"],
     "Projection": ["MatMulNBits", "::Split", "::SwiGLU"],
     "SiblingProjectionMerge": ["::MatMul", "::Split", "::Relu"] * 2 + ["::Relu"] * 2,
+}
+
+
+PORTABLE = {
+    "MatMul+Bias": ("FusedMatMulBias", ["::MatMul", "::Add"]),
+    "MatMul+Bias+Relu": ("FusedGemm", [f"{DOMAIN}::FusedMatMulBias", "::Relu"]),
 }
 
 
@@ -124,7 +130,15 @@ def case(kind, root, projection_pairs=2):
             block_layout_version=1,
         )
 
-    if kind == "ChannelGeluAndGuardedSwish":
+    if kind in PORTABLE:
+        feeds = {"x": [16, 64]}
+        shape = [16, width]
+        w = init("w", rng.uniform(-0.125, 0.125, (64, width)).astype("<f4"))
+        bias = init("bias", rng.uniform(-1, 1, width).astype("<f4"))
+        mm = emit("MatMul", ["x", w], "mm", shape)
+        y = emit("Add", [mm, bias], "biased", shape)
+        outputs = [emit("Relu", [y], "y", shape) if kind.endswith("+Relu") else y]
+    elif kind == "ChannelGeluAndGuardedSwish":
         emit("Add", ["x", init("b", np.ones(width, "<f4"))], "a", shape)
         outputs = [emit("Gelu", ["a"], "y", shape)]
     elif kind == "ResidualNormalization":
@@ -349,6 +363,8 @@ def case(kind, root, projection_pairs=2):
 
 
 def rule_key(kind):
+    if kind in PORTABLE:
+        return f"shared/OpFusion.{kind}"
     if kind in PACKED:
         return f"cpu/CpuBlockQuantized{kind}Fusion"
     return f"cpu/Cpu{kind}" + ("" if kind == "SiblingProjectionMerge" else "Fusion")
@@ -356,7 +372,10 @@ def rule_key(kind):
 
 def measure(args, inputs, kind, bench):
     key = rule_key(kind)
-    ops = [PACKED[kind]] if kind in PACKED else OTHER[kind]
+    if kind in PORTABLE:
+        ops = [PORTABLE[kind][0]]
+    else:
+        ops = [PACKED[kind]] if kind in PACKED else OTHER[kind]
     plan = [op if "::" in op else f"{DOMAIN}::{op}" for op in ops]
     if kind == "Projection":
         plan *= args.projection_pairs
@@ -405,6 +424,8 @@ def measure(args, inputs, kind, bench):
         or replay["bytes"] < 1
         or active["plan"] != plan
         or active["plan"] == control["plan"]
+        # Disabling the longer rule must leave the smaller fusion eligible.
+        or (kind in PORTABLE and control["plan"] != PORTABLE[kind][1])
         or counts != [(1, 0), (0, 1)]
     ):
         raise SystemExit(
@@ -493,7 +514,7 @@ if __name__ == "__main__":
         if not options.runs:
             reject_bad_references(options.bench, Path(directory))
         failures = []
-        for rule in (*PACKED, *OTHER):
+        for rule in (*PACKED, *OTHER, *PORTABLE):
             try:
                 check(options, Path(directory), rule)
             except (SystemExit, RuntimeError, KeyError, ValueError) as exc:

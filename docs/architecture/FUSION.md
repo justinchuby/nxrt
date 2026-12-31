@@ -4379,3 +4379,49 @@ reported one entry and one miss with no evictions. Keep one worker for
 this probe. The direct result locates a cost below Session but does not
 identify the cost of the scheduling primitive alone. Leave production
 thresholds unchanged pending data on physical CPUs.
+
+#### CPU projection control plans
+
+Run the existing CPU registry workflow command
+`python3 scripts/check_cpu_ablation.py --bench target/debug/nxrt-bench`.
+The private catalog still requires a one-to-one match. Two additional
+portable cases check the effective CPU plan at 16 × 64 × 256 with FP32
+inputs. The exact MatMul+Bias control restores MatMul and Add. Disabling
+only MatMul+Bias+Relu must leave FusedMatMulBias and Relu. The active
+FusedGemm and FusedMatMulBias plans must each survive serialization.
+
+On the virtual Apple host the debug run based on 326223777 passed 18
+controls with 27 reloaded outputs. Both shared rules had zero maximum
+absolute error against the ONNX reference in both arms. The largest
+difference between arms across the suite was 9.54e-7. These checks do
+not measure application latency.
+
+#### Projection fork/join isolation
+
+Follow the [CPU protocol](../../crates/nxrt-session/benches/README.md#cpu-projection-forkjoin-control)
+and repeat with 4/2/2/4. Base 326223777 with this probe, default features,
+Rust 1.100.1 release, virtual Apple M5 Ultra, macOS arm64. The retained
+FP32 transpose branch of `matmul_prepacked_into` can use
+[`neon_gemv_col_parallel`](../../crates/nxrt-ep-cpu/src/kernels/accelerate_gemm.rs).
+Its Rayon loop is shared with the marker and dot arms. The caller stays
+outside the pool and checks that the persistent decode scope is inactive.
+The 1 × 512 × 1024 product must equal 32 in every lane. Both marker arms
+must write just the first lane of each chunk. All eight processes passed.
+
+Wall µs per call, 20 measured windows per row and arm. Deltas are medians
+of paired Rayon minus serial samples with full ranges. Serial and Rayon
+dot columns show separate medians.
+
+| Order | Workers | Marker delta | Serial dot | Rayon dot | Dot delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2442 | 2 | 30.985 [10.757, 42.211] | 25.075 | 59.838 | 36.490 [9.883, 72.139] |
+| 2442 | 4 | 59.876 [15.296, 1190.634] | 25.291 | 105.152 | 79.536 [32.016, 133.468] |
+| 4224 | 2 | 10.833 [3.411, 2496.502] | 45.722 | 53.937 | 8.404 [-5.990, 2786.969] |
+| 4224 | 4 | 26.132 [7.937, 21672.932] | 30.130 | 138.051 | 111.936 [-7.417, 17303.061] |
+
+Dispatching even minimal work costs tens of microseconds at four workers
+here. Full parallel dot medians lost in both orders. The reverse run has
+millisecond stalls and some individual paired wins. These measurements
+cannot attribute a fixed fraction of Session time to scheduling or set a
+portable crossover. Keep the one-worker comparison and existing production
+policy. There is no evidence here to add a mandatory pool or change barriers.
