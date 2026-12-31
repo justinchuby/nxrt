@@ -12,6 +12,11 @@ final class DownloadTests: XCTestCase {
   #if targetEnvironment(simulator)
   @MainActor
   func testCatalogCaptions() async throws {
+    for _ in 0..<2 { try await checkCatalogCaptions() }
+  }
+
+  @MainActor
+  private func checkCatalogCaptions() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("q4")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the six verified caption assets.")
     func pins(_ name: String) throws -> HubSelection {
@@ -21,12 +26,24 @@ final class DownloadTests: XCTestCase {
     for pin in try pins("starling.json").files.dropFirst(4) { _ = try pin.open(in: samples) }
     var lines = ""
     var text = ""
+    func rssBytes() -> String { ProcessMemory.read().residentBytes.map(String.init) ?? "unknown" }
+    let before = rssBytes()
+    var start: ContinuousClock.Instant?
+    var firstDraft: Duration?
+    var firstFinal: Duration?
+    var residentBytes: [UInt64?] = []
     var drafts = 0
     var finals = 0
     try await Cohere.run(pins("cohere.json"), root: root, admission: HostAdmission(limit: 1),
-                         sample: true, timeline: { lines = $0 }, ready: { _ in }) { value, metric in
-      if metric.hasPrefix("Draft") { drafts += 1 }
+                         sample: true, timeline: { lines = $0 }, ready: { _ in start = .now }) { value, metric in
+      let elapsed = start?.duration(to: .now)
+      if metric.hasPrefix("Draft") {
+        drafts += 1
+        if firstDraft == nil && !value.isEmpty { firstDraft = elapsed }
+      }
       if metric.hasPrefix("Final") {
+        if firstFinal == nil && !value.isEmpty { firstFinal = elapsed }
+        residentBytes.append(ProcessMemory.read().residentBytes)
         finals += 1
         text = value
       }
@@ -34,6 +51,12 @@ final class DownloadTests: XCTestCase {
     func digest(_ value: String) -> String {
       SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
+    let after = rssBytes()
+    let draft = try XCTUnwrap(firstDraft)
+    let final = try XCTUnwrap(firstFinal)
+    XCTAssertLessThan(draft, final)
+    let rss = residentBytes.map { $0.map(String.init) ?? "unknown" }.joined(separator: ",")
+    print("NXRT captions readyToDraftMs=\(draft / .milliseconds(1)) readyToFinalMs=\(final / .milliseconds(1)) beforeLoadRSSBytes=\(before) finalRSSBytes=\(rss) afterCloseRSSBytes=\(after)")
     XCTAssertEqual(drafts, 7)
     XCTAssertEqual(finals, 3)
     // Full UTF-8 transcript and timeline from the pinned three-language run.

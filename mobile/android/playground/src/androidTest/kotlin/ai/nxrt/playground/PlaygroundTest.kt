@@ -45,6 +45,10 @@ class PlaygroundTest {
 
     @Test fun catalogCaptions() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("q4") == "true")
+        repeat(2) { checkCatalogCaptions() }
+    }
+
+    private fun checkCatalogCaptions() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         fun pins(name: String) = ai.nxrt.HubSelection.restore(
             context.assets.open(name).bufferedReader().use { it.readText() }, Downloads.ceiling)
@@ -52,14 +56,26 @@ class PlaygroundTest {
         pins("starling.json").files.drop(4).forEach { it.open(samples) }
         var lines = ""
         var text = ""
+        fun rssBytes() = ProcessMemory.read().residentBytes?.toString() ?: "unknown"
+        val before = rssBytes()
+        var readyAt: Long? = null
+        var firstDraft: Long? = null
+        var firstFinal: Long? = null
+        val residentBytes = mutableListOf<Long?>()
         var drafts = 0
         var finals = 0
         ai.nxrt.HostAdmission(1).use { host ->
             runBlocking {
                 context.cohereCaptions(pins("cohere.json"), File(context.cacheDir, "q4"), host, true,
-                    kotlinx.coroutines.CompletableDeferred(), { lines = it }, {}) { value, metric ->
-                    if (metric.startsWith("Draft")) drafts++
+                    kotlinx.coroutines.CompletableDeferred(), { lines = it }, { readyAt = System.nanoTime() }) { value, metric ->
+                    val elapsed = readyAt?.let { System.nanoTime() - it }
+                    if (metric.startsWith("Draft")) {
+                        drafts++
+                        if (firstDraft == null && value.isNotEmpty()) firstDraft = elapsed
+                    }
                     if (metric.startsWith("Final")) {
+                        if (firstFinal == null && value.isNotEmpty()) firstFinal = elapsed
+                        residentBytes.add(ProcessMemory.read().residentBytes)
                         finals++
                         text = value
                     }
@@ -68,6 +84,17 @@ class PlaygroundTest {
         }
         fun digest(value: String) = java.security.MessageDigest.getInstance("SHA-256")
             .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+        val after = rssBytes()
+        val draft = checkNotNull(firstDraft)
+        val final = checkNotNull(firstFinal)
+        check(draft < final)
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+            putDouble("readyToDraftMs", draft / 1e6)
+            putDouble("readyToFinalMs", final / 1e6)
+            putString("beforeLoadRSSBytes", before)
+            putString("afterCloseRSSBytes", after)
+            putString("finalRSSBytes", residentBytes.joinToString(",") { it?.toString() ?: "unknown" })
+        })
         assertEquals(7, drafts)
         assertEquals(3, finals)
         // Full UTF-8 transcript and timeline from the pinned three-language run.
