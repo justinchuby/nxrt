@@ -1,6 +1,6 @@
 # 1 · What are we optimizing?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:39:33-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:43:06-08:00`
 
 On Friday evening, you ask three agents to make the same model run faster
 on a laptop. By Monday, one has rewritten a matrix kernel,
@@ -105,7 +105,7 @@ the [trade-offs](03-evaluation.md) directly.
 
 ## Who is the optimizer?
 
-**A candidate can lose twice.** A contract violation excludes it immediately. A correct candidate can still lose on cost or on held-out workloads.
+**A candidate can lose twice.** A contract violation excludes it immediately. A correct candidate can still lose on cost or on workloads kept out of the search.
 
 ```mermaid
 flowchart TD
@@ -113,7 +113,7 @@ flowchart TD
   B --> C["Agent proposes an implementation"]
   C --> D{"Invariants and contracts hold?"}
   D -->|no| C
-  D -->|yes| E["Evaluate representative and held-out workloads"]
+  D -->|yes| E["Evaluate representative workloads"]
   E --> F{"Worth the complexity and regression risk?"}
   F -->|no| B
   F -->|yes| G["Review and promote"]
@@ -126,7 +126,7 @@ loss. Here an agent reads a trace, changes a program, observes the result
 and chooses the next experiment. Its tools include reasoning about a proof,
 replacing an algorithm and deleting code. No gradient is required.
 
-| In learning | In the development of NXRT |
+| In machine learning | In software development |
 | --- | --- |
 | Parameters | Kernel algorithms, memory representations and scheduling policies |
 | Training signal | Correctness failures, profiles and workload measurements |
@@ -134,7 +134,7 @@ replacing an algorithm and deleting code. No gradient is required.
 | Regularization | Pressure to keep specializations local and remove duplicate mechanisms |
 | Generalization | Behavior on unfamiliar models, devices and combinations of features |
 
-The equation describes what we would like to find. We never see the full
+The objective function describes what we would like to find. We never see the full
 workload distribution, we cannot enumerate all programs, and our checks
 give incomplete evidence of feasibility. With one GPU-hour left, the best
 next action might be to **try to break the current winner**. Finding a
@@ -151,5 +151,9 @@ Our hypothesis is that this work compounds. Once a contract and an
 independent evaluator exist, a more capable agent can revisit the same
 implementation years later. The original author need never have imagined
 the algorithm that wins.
+
+The first difficult decision comes before the search begins. If a faster
+implementation changes an intermediate result, how do we know whether
+anybody was entitled to observe it?
 
 [Contents](README.md) · [Next — Contracts](02-contracts.md)

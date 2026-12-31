@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 356" width="720" height="356" role="img" aria-labelledby="title desc">
+  <title id="title">The same change wins on the benchmark and loses in deployment</title>
+  <desc id="desc">With 1,000 calls per launch, B saves 1,800 milliseconds. With 99 short launches for each long one, B adds 160.2 milliseconds per launch on average. Both bars share the same scale.</desc>
+  <rect width="720" height="356" rx="14" fill="#f6f8fb"/>
+  <g font-family="system-ui, sans-serif" fill="#192d45">
+    <text x="28" y="39" font-size="22" font-weight="700">What does switching from A to B cost?</text>
+    <text x="28" y="68" font-size="17">Change in elapsed time per launch (ms) · lower is better</text>
+    <g stroke="#d5dee8" stroke-dasharray="4 4">
+      <path d="M48 94V290 M204 94V290 M360 94V290 M672 94V290"/>
+    </g>
+    <path d="M516 94V290" stroke="#677a90" stroke-width="2"/>
+    <g font-size="18" font-weight="600">
+      <text x="48" y="119">Benchmark · 1,000 calls every launch</text>
+      <text x="48" y="219">Deployment · 19.9 calls on average</text>
+    </g>
+    <!-- 0.26 pixels per millisecond. Zero is at x = 516. -->
+    <rect x="48" y="135" width="468" height="39" rx="4" fill="#08756d"/>
+    <text x="64" y="161" font-size="19" font-weight="700" fill="white">−1,800 ms</text>
+    <rect x="516" y="235" width="41.652" height="39" rx="4" fill="#b9471e"/>
+    <text x="568" y="261" font-size="18" font-weight="700" fill="#9e3514">+160.2 ms</text>
+    <path d="M48 290H672" stroke="#a4b4c6"/>
+    <g text-anchor="middle" font-size="16" fill="#425670">
+      <text x="48" y="318">−1,800</text>
+      <text x="204" y="318">−1,200</text>
+      <text x="360" y="318">−600</text>
+      <text x="516" y="318">0</text>
+      <text x="672" y="318">+600</text>
+    </g>
+  </g>
+</svg>
