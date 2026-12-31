@@ -177,7 +177,7 @@ pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
     (expected == shape(*out)?).then_some(())
 }
 
-// INT64 axes and reshape targets may be Constant nodes. The typed
+// INT64 axes, shape targets and gate scalars may be Constant nodes. The typed
 // consumer validates their payload. Omit a dispatch only for parameters
 // with no observable result and no other readers.
 pub(super) fn constant_parameter(g: &Graph, n: &Node) -> bool {
@@ -191,8 +191,10 @@ pub(super) fn constant_parameter(g: &Graph, n: &Node) -> bool {
         && !n.has_runtime_artifact()
         && g.effective_opset(n).is_some_and(|v| v >= 13)
         && n.attributes.len() == 1
-        && g.try_value(*id)
-            .is_some_and(|v| v.dtype() == DataType::Int64)
+        && g.try_value(*id).is_some_and(|v| {
+            v.dtype() == DataType::Int64
+                || (v.dtype() == DataType::Float32 && g.consumers(*id).is_empty())
+        })
         && !g.inputs().contains(id)
 }
 
@@ -611,7 +613,12 @@ impl<'g> Discovery<'g> {
         );
         schedule.place(&mut self.terminal.split_gates, Proof::SplitGate);
         schedule.place(&mut self.terminal.flat_pairs, Proof::FlatPair);
-        schedule.place(&mut self.terminal.fused_ngram_gates, Proof::NgramGate);
+        for (id, spec) in self.terminal.fused_ngram_gates.drain() {
+            let expose = spec
+                .raw_out
+                .is_some_and(|v| self.layout.selection.region(id).outputs.contains(&v));
+            schedule.fixed(&mut signatures, id, spec.call(expose));
+        }
         for (id, spec) in self.terminal.fused_residual_add_rms.drain() {
             let expose = self
                 .layout

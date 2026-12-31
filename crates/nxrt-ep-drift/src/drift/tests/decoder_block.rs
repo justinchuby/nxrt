@@ -10346,6 +10346,31 @@ fn check_ngram_gate_and_residual(device: Option<&Device>) -> anyhow::Result<()> 
         // the raw value and writes both the sum and its normalization.
         assert_eq!(prologue_ports(&gg)?, [(5, 2), (4, 2)]);
         use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        // The gate must keep its raw result available to the later
+        // residual, even though it is not a graph output.
+        let mut chain = gg.clone();
+        crate::drift::graph::FuseNgram.run(&mut chain, &PassContext::new())?;
+        crate::drift::graph::FuseStreamRms.run(&mut chain, &PassContext::new())?;
+        chain.validate().unwrap();
+        assert_eq!(chain.num_nodes(), 2);
+        let gate = chain.node(chain.value(raw).producer().unwrap());
+        assert_eq!(gate.op_type, "ConditionedNgramGate");
+        assert_eq!(gate.outputs(), [Some(norm_c), Some(raw)]);
+        assert_eq!(
+            chain.node(chain.value(norm_0).producer().unwrap()).op_type,
+            "ResidualAddRMS"
+        );
+        for parameter in [c_div, c_flr, ax_neg1, ax_neg2] {
+            let mut overridable = gg.clone();
+            overridable.add_input(parameter);
+            crate::drift::graph::FuseNgram.run(&mut overridable, &PassContext::new())?;
+            assert!(
+                overridable
+                    .nodes()
+                    .values()
+                    .all(|n| n.op_type != "ConditionedNgramGate")
+            );
+        }
         // Omitted axis and explicit default allowzero are equivalent. A
         // stale type annotation cannot override the actual shape operand.
         let mut defaults = gg.clone();
@@ -10472,6 +10497,89 @@ fn check_ngram_gate_and_residual(device: Option<&Device>) -> anyhow::Result<()> 
     );
     #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
     {
+        let gate_nodes: Vec<_> = (0..id - 5).map(NodeId).collect();
+        let mut gate = gg.isolate_region(
+            &gate_nodes,
+            &[
+                k_raw, q_norm, vals_in, sc_k, sc_c, sh_4d, sh_3d, ax_neg1, ax_neg2, c_div, c_flr,
+            ],
+            &[raw, norm_c],
+        )?;
+        gate.set_inputs(vec![k_raw, q_norm, vals_in, sc_k, sc_c]);
+        let normalize = |v: &[f32], scale: &[f32]| {
+            v.chunks_exact(width)
+                .zip(scale.chunks_exact(width))
+                .flat_map(|(row, scale)| {
+                    let d = (row.iter().map(|x| x * x).sum::<f32>() / width as f32 + eps).sqrt();
+                    row.iter().zip(scale).map(move |(x, s)| x / d * s)
+                })
+                .collect::<Vec<_>>()
+        };
+        let keys = normalize(&v_k, &v_sk);
+        for local in [false, true] {
+            let mut inputs = vec![
+                v_k.clone(),
+                v_q.clone(),
+                v_v.clone(),
+                v_sk.clone(),
+                v_sc.clone(),
+            ];
+            let q = if local {
+                let sq = gate.create_value(DataType::Float32, static_shape([streams, width]));
+                gate.add_input(sq);
+                let mut next = id;
+                let normalized = flat_rms(&mut gate, &mut next, q_norm, sq);
+                gate.replace_input(gate.value(q4).producer().unwrap(), 0, Some(normalized));
+                inputs.push(v_s0.clone());
+                normalize(&v_q, &v_s0)
+            } else {
+                v_q.clone()
+            };
+            let mut raw_ref = Vec::new();
+            for (a, b) in keys.chunks_exact(width).zip(q.chunks_exact(width)) {
+                let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() / (width as f32).sqrt();
+                let sign = if dot == 0. { 0. } else { dot.signum() };
+                let w = 1. / (1. + (-sign * dot.abs().max(1e-6).sqrt()).exp());
+                raw_ref.extend(v_v.iter().map(|v| v * w));
+            }
+            let expected = normalize(&raw_ref, &v_sc);
+            if local {
+                gate.set_outputs(vec![norm_c]);
+            }
+            let mut wire = crate::drift::graph::check_replay(
+                gate.clone(),
+                crate::fusion::Rules::DriftConditionedNgramGate,
+                "ConditionedNgramGate",
+                |exe| {
+                    let mut values = inputs.clone();
+                    let n = values.len();
+                    let ports: Vec<_> = (0..n).collect();
+                    values.extend([vec![f32::NAN; flat], vec![f32::NAN; flat]]);
+                    let outs = if local { vec![n + 1] } else { vec![n, n + 1] };
+                    host_run(exe, &mut values, &ports, &outs)?;
+                    if !local {
+                        assert!(
+                            values[n]
+                                .iter()
+                                .zip(&raw_ref)
+                                .all(|(a, b)| (a - b).abs() < 1e-5)
+                        );
+                    }
+                    assert!(
+                        values[n + 1]
+                            .iter()
+                            .zip(&expected)
+                            .all(|(a, b)| (a - b).abs() < 1e-5)
+                    );
+                    Ok(())
+                },
+            )?;
+            let root = wire.nodes().keys().next().unwrap();
+            wire.node_mut(root)
+                .attributes_mut()
+                .insert("divisor".into(), Attribute::Float(0.));
+            assert!(!crate::drift::graph::admits_source(&wire));
+        }
         let nodes: Vec<_> = (id - 5..id).map(NodeId).collect();
         let mut source = gg.isolate_region(
             &nodes,

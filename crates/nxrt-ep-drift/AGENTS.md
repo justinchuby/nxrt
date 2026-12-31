@@ -108,3 +108,8 @@ For stream RMS, validate both actual Reshape targets and the last
 normalization axis. Preserve Add association and expose the residual
 only when another reader needs it. Keep internal streams available to
 writeback and n-gram programs. Count a flat kernel only if emitted.
+
+For conditioned n-gram gates, distinguish raw and normalized queries by
+the optional scale operand. Keep the gated value available to subsequent
+residual readers. Check scale, divisor, floor and axis ownership before
+specialization. Verify that only fallback normalization dispatches count.

@@ -62,6 +62,14 @@ fn standard(node: &Node, op: &str) -> bool {
 }
 
 fn read_const_f32_scalar(graph: &Graph, id: ValueId) -> Option<f32> {
+    let shape = logical_shape(graph, id).ok()?;
+    if graph.value(id).dtype() != DataType::Float32
+        || shape.len() > 4
+        || nxrt_ir::checked_numel(&shape) != Some(1)
+    {
+        return None;
+    }
+
     if let Some(WeightRef::Inline(t)) = graph.initializers().get(&id)
         && t.dtype == DataType::Float32
         && nxrt_ir::checked_numel(&t.dims) == Some(1)
@@ -119,13 +127,6 @@ fn private_node(graph: &Graph, val: ValueId, expected_consumer: NodeId) -> Optio
     Some(graph.node(graph.value(val).producer()?))
 }
 
-fn rms_epsilon(graph: &Graph, norm_id: NodeId) -> Option<f32> {
-    let node = graph.node(norm_id);
-    let rank = logical_shape(graph, node.inputs()[0]?).ok()?.len();
-    let spec = crate::layer_normalization::Spec::rms(node, graph.effective_opset(node)?, rank)?;
-    Some(spec.epsilon_value())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn resolve_ready_scale(
     graph: &Graph,
@@ -169,23 +170,7 @@ fn resolve_ready_scale(
 // ---------------------------------------------------------------------------
 
 pub(super) struct FusedConditionedNgramGate {
-    pub keys_raw: ValueId,
-    pub scale_k: ValueId,
-    pub eps_k: f32,
-    /// When `scale_q` is `Some((scale, eps))`, `query_src` is raw `hyper` and
-    /// needs grouped RMSNorm; when `None`, `query_src` is already normalized
-    /// (e.g. produced by a preceding `DriftStreamWriteback + flat_grouped_rms`).
-    pub query_src: ValueId,
-    pub query_norm: Option<(ValueId, f32)>,
-    pub values: ValueId,
-    pub scale_c: ValueId,
-    pub eps_c: f32,
-    pub divisor: f32,
-    pub floor_eps: f32,
-    pub raw_out: ValueId,
-    pub norm_out: ValueId,
-    pub streams: i32,
-    pub width: i32,
+    pub op: super::graph::Ngram,
     pub skipped: Vec<NodeId>,
     pub consumed_flat_norms: Vec<NodeId>,
 }
@@ -222,7 +207,10 @@ pub(super) fn match_conditioned_ngram_gate(
         };
 
         let raw_val = conv_rms.input;
-        if graph.outputs().contains(&raw_val) {
+        if conv_rms.private_input_view.is_none()
+            || (!graph.outputs().contains(&conv_rms.output)
+                && graph.consumers(conv_rms.output).is_empty())
+        {
             continue;
         }
         let Some(raw_reshape_id) = graph.value(raw_val).producer() else {
@@ -242,11 +230,29 @@ pub(super) fn match_conditioned_ngram_gate(
                 {
                     return Ok(true);
                 }
-                let raw_reshape = graph.node(raw_reshape_id);
-                let reduce_node = graph.node(capture_node(&matched, "dot_sum")?);
-                let raw_shape_const = capture_value(&matched, "raw_shape")?;
-                let k_sh = capture_value(&matched, "k_sh")?;
-                let q_sh = capture_value(&matched, "q_sh")?;
+
+                if matched.nodes().iter().any(|&id| {
+                    let node = graph.node(id);
+                    if graph.effective_opset(node).unwrap_or(0) < 14
+                        || node
+                            .output_values()
+                            .any(|v| graph.value(v).dtype() != DataType::Float32)
+                    {
+                        return true;
+                    }
+                    match node.op_type.as_str() {
+                        "Reshape" => super::graph::replay_standard(graph, node).is_none(),
+                        "ReduceSum" => node.attributes.iter().any(|(k, v)| match k.as_str() {
+                            "keepdims" => v.as_int() != Some(1),
+                            "noop_with_empty_axes" => !matches!(v.as_int(), Some(0 | 1)),
+                            _ => true,
+                        }),
+                        _ => !node.attributes.is_empty(),
+                    }
+                }) {
+                    return Ok(true);
+                }
+
                 let unsq_axes = capture_value(&matched, "unsq_axes")?;
                 let reduce_axes = capture_value(&matched, "reduce_axes")?;
                 let values_val = capture_value(&matched, "values")?;
@@ -261,19 +267,40 @@ pub(super) fn match_conditioned_ngram_gate(
                 else {
                     return Ok(true);
                 };
-                if !raw_reshape.attributes.is_empty()
-                    || !graph.is_constant_initializer(raw_shape_const)
-                    || !graph.is_constant_initializer(k_sh)
-                    || !graph.is_constant_initializer(q_sh)
+                let immutable = |id: ValueId| {
+                    graph.is_constant_initializer(id)
+                        || (!graph.inputs().contains(&id)
+                            && graph.value(id).producer().is_some_and(|p| {
+                                let n = graph.node(p);
+                                standard(n, "Constant")
+                                    && n.attributes.len() == 1
+                                    && n.inputs().is_empty()
+                                    && n.outputs() == [Some(id)]
+                            }))
+                };
+                if [
+                    capture_value(&matched, "floor_eps")?,
+                    capture_value(&matched, "div_c")?,
+                    unsq_axes,
+                    reduce_axes,
+                ]
+                .into_iter()
+                .any(|v| !immutable(v))
+                    || [unsq_axes, reduce_axes].into_iter().any(|v| {
+                        graph.value(v).dtype() != DataType::Int64
+                            || logical_shape(graph, v).ok().as_deref() != Some(&[1])
+                    })
+                    || logical_shape(graph, values_val).ok().as_deref()
+                        != Some(&[1, 1, width as usize])
+                    || logical_shape(graph, k4_val).ok().as_deref()
+                        != Some(&[1, 1, 4, width as usize])
+                    || logical_shape(graph, q4_val).ok().as_deref()
+                        != Some(&[1, 1, 4, width as usize])
                     || (read_const_i64_values(graph, unsq_axes).as_deref() != Some(&[-2])
                         && read_const_i64_values(graph, unsq_axes).as_deref() != Some(&[2]))
                     || graph.value(values_val).dtype() != DataType::Float32
-                    || tensor(graph, values_val).ok().map(|t| t.shape()) != Some([1, 1, 1, width])
-                    || reduce_node.attr("keepdims").and_then(Attribute::as_int) != Some(1)
                     || (read_const_i64_values(graph, reduce_axes).as_deref() != Some(&[-1])
                         && read_const_i64_values(graph, reduce_axes).as_deref() != Some(&[3]))
-                    || tensor(graph, k4_val).ok().map(|t| t.shape()) != Some([1, 1, streams, width])
-                    || tensor(graph, q4_val).ok().map(|t| t.shape()) != Some([1, 1, streams, width])
                 {
                     return Ok(true);
                 }
@@ -324,16 +351,12 @@ pub(super) fn match_conditioned_ngram_gate(
             };
         let key_fid = flat_by_output[&key_norm_val];
         let key_rms = &flat_norms[&key_fid];
-        if key_rms.streams != streams || key_rms.width != width {
+        if key_rms.private_input_view.is_none()
+            || key_rms.streams != streams
+            || key_rms.width != width
+        {
             continue;
         }
-        let (Some(eps_k), Some(eps_c)) = (
-            rms_epsilon(graph, key_rms.norm),
-            rms_epsilon(graph, conv_rms.norm),
-        ) else {
-            continue;
-        };
-
         let ready = |vid: ValueId| match graph.value(vid).producer() {
             None => true,
             Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < anchor_pos),
@@ -349,12 +372,13 @@ pub(super) fn match_conditioned_ngram_gate(
             && graph.uses(query_norm_val).as_slice() == [(q_reshape_id, 0)]
         {
             let query_rms = &flat_norms[&query_fid];
-            if query_rms.streams != streams || query_rms.width != width || !ready(query_rms.input) {
+            if query_rms.private_input_view.is_none()
+                || query_rms.streams != streams
+                || query_rms.width != width
+                || !ready(query_rms.input)
+            {
                 continue;
             }
-            let Some(eps_q) = rms_epsilon(graph, query_rms.norm) else {
-                continue;
-            };
             let Some((scale_q, skip_sq)) = resolve_ready_scale(
                 graph,
                 query_rms.scale,
@@ -367,12 +391,15 @@ pub(super) fn match_conditioned_ngram_gate(
             ) else {
                 continue;
             };
+            if scale_q != query_rms.scale && skip_sq.is_none() {
+                continue;
+            }
             consumed_flat_norms.push(query_fid);
             extra_skips.push(query_fid);
             if let Some(s) = skip_sq {
                 extra_skips.push(s);
             }
-            (query_rms.input, Some((scale_q, eps_q)))
+            (query_rms.input, Some((scale_q, query_rms.epsilon)))
         } else {
             // Pre-normalized flat query tensor ([1, 1, 1, streams * width] FP32).
             if graph.value(query_norm_val).dtype() != DataType::Float32
@@ -435,26 +462,36 @@ pub(super) fn match_conditioned_ngram_gate(
             skipped.push(s);
         }
 
+        if (scale_k != key_rms.scale && skip_sk.is_none())
+            || (scale_c != conv_rms.scale && skip_sc.is_none())
+            || skipped.iter().any(|&id| {
+                let n = graph.node(id);
+                n.op_type == "Reshape" && super::graph::replay_standard(graph, n).is_none()
+            })
+        {
+            continue;
+        }
         for &fid in &consumed_flat_norms {
             claimed.insert(fid);
         }
         results.push((
             conv_fid,
             FusedConditionedNgramGate {
-                keys_raw: key_rms.input,
-                scale_k,
-                eps_k,
-                query_src,
-                query_norm,
-                values: values_val,
-                scale_c,
-                eps_c,
-                divisor,
-                floor_eps,
-                raw_out: raw_val,
-                norm_out: conv_rms.output,
-                streams,
-                width,
+                op: super::graph::Ngram {
+                    keys_raw: key_rms.input,
+                    scale_k,
+                    eps_k: key_rms.epsilon,
+                    query_src,
+                    scale_q: query_norm.map(|v| v.0),
+                    eps_q: query_norm.map_or(0., |v| v.1),
+                    values: values_val,
+                    scale_c,
+                    eps_c: conv_rms.epsilon,
+                    divisor,
+                    floor_eps,
+                    raw_out: Some(raw_val),
+                    norm_out: conv_rms.output,
+                },
                 skipped,
                 consumed_flat_norms,
             },
@@ -466,7 +503,8 @@ pub(super) fn match_conditioned_ngram_gate(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_conditioned_ngram_gate(
     builder: &mut Builder,
-    spec: &FusedConditionedNgramGate,
+    spec: &super::graph::Ngram,
+    width: i32,
     keys_raw: &Value,
     scale_k: &Value,
     query_src: &Value,
@@ -476,9 +514,8 @@ pub(super) fn emit_conditioned_ngram_gate(
     raw_out: Tensor,
     norm_out: Tensor,
 ) -> Result<(Value, Value)> {
-    let slices = spec.width / 4;
-    let streams = spec.streams;
-    let width = spec.width;
+    let slices = width / 4;
+    let streams = 4;
     let bind_scale = |val: &Value, name: &str| -> Result<(Value, [String; 4])> {
         let stored = val.storage_view()?;
         let flat = stored.shape() == [1, 1, 1, streams * width];
@@ -502,11 +539,10 @@ pub(super) fn emit_conditioned_ngram_gate(
     };
     let (sk_port, sk) = bind_scale(scale_k, "scale_k")?;
     let (sc_port, sc) = bind_scale(scale_c, "scale_c")?;
-    let sq_bound = match (scale_q, spec.query_norm) {
-        (Some(sq_val), Some((_, eps_q))) => Some((bind_scale(sq_val, "scale_q")?, eps_q)),
-        _ => None,
+    let sq_bound = match scale_q {
+        Some(v) => Some((bind_scale(v, "scale_q")?, spec.eps_q)),
+        None => None,
     };
-
     let eps_k_bits = spec.eps_k.to_bits();
     let eps_c_bits = spec.eps_c.to_bits();
     let div_bits = spec.divisor.to_bits();
@@ -845,9 +881,7 @@ pub(super) fn match_residual_add_rms(
         let Some((inner_id, inner_a, inner_b, outer_other, outer_other_first)) = selected else {
             continue;
         };
-        let Some(eps) = rms_epsilon(graph, fusion.norm) else {
-            continue;
-        };
+        let eps = fusion.epsilon;
         let Some((scale, skip_scale)) = resolve_ready_scale(
             graph,
             fusion.scale,

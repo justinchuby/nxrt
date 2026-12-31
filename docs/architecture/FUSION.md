@@ -1193,3 +1193,47 @@ corresponding skips and maximum absolute difference 3.58e-7. Both
 residual kernel comparisons matched exactly. Most of the observed
 difference comes from keeping the operations together in the runtime
 plan. These are synthetic subgraph results.
+
+### Drift conditioned n-gram gate (P3 checkpoint)
+
+The v1 private call
+`ConditionedNgramGate(keys, key_scale, query, values, output_scale, query_scale?)`
+publishes a normalized stream and optionally the gated values. A residual
+reader outside the region needs the second output even when the model
+does not export it. The optional final scale selects local query
+normalization. Omit it for an already normalized query. Epsilons, the
+dot divisor and magnitude floor survive on the wire. Width comes from
+the value vector. The four streams share that vector.
+
+Test with the Drift library's host prologue and ignored Metal
+`metal_v5_whole_graph_prologue_fusions` under fusion-ablation. Host
+coverage includes graph-input overrides of the floor, divisor and both
+axes, plus a two-call gate → residual chain. The Metal test reloads the
+compiler-selected call without the source, rejects a zero divisor and
+checks both policies against independent math for both query modes.
+Only the fallback emits two (pre-normalized) or three (local) flat RMS
+kernels. The fused shader still computes the raw value internally.
+
+For release Metal ablation use the preceding stream setup with T=1,
+four streams and width 512. Draw key, query, value, key scale, output
+scale and optional query scale in that order. Value shape is [1,1,512].
+Apply grouped RMS to the key and optionally the query. Multiply the
+grouped rows and sum on axis -1 with keepdims. Divide by sqrt(512).
+Multiply the sign by the square root of the absolute value floored at
+1e-6, then apply Sigmoid. Multiply by the value expanded at -2, flatten
+and apply grouped RMS again. Export raw then normalized, or only
+normalized for the private raw case.
+
+| Graph | Default / graph off µs | Default / kernel off µs |
+| --- | ---: | ---: |
+| Pre-normalized query | 290.96 / 1971.69 | 292.06 / 322.31 |
+| Local query normalization | 300.90 / 2631.15 | 293.02 / 325.46 |
+| Pre-normalized, private raw | 271.17 / 1896.10 | 274.98 / 301.96 |
+
+Disable DriftNgramGateFusion or DriftConditionedNgramGate independently.
+All six verify-only controls changed plans with corresponding skips and
+maximum absolute difference 2.39e-7. Each column reports medians from
+four processes with 15 warmups and 151 runs. Graph-off splits the
+operations across runtime nodes. Kernel-off retains a single compiled
+call. The graph comparison includes scheduling overhead. Neither
+comparison measures full-model throughput.

@@ -2,8 +2,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Candidates {
     pub(super) flat_norms: HashMap<NodeId, FlatStreamRms>,
-    pub(super) fused_ngram_gates:
-        HashMap<NodeId, crate::drift::prologue_fusion::FusedConditionedNgramGate>,
+    pub(super) fused_ngram_gates: HashMap<NodeId, fixed::Ngram>,
     pub(super) fused_residual_add_rms:
         HashMap<NodeId, crate::drift::prologue_fusion::FusedResidualAddRms>,
     pub(super) fused_ngram_hashes: HashMap<NodeId, crate::drift::prologue_fusion::FusedNgramHash>,
@@ -33,22 +32,22 @@ impl Discovery<'_> {
                     &order_pos,
                     &self.layout.skipped_views,
                 ) {
-                    if !upgrade!(
-                        DriftConditionedNgramGate,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        anchor,
-                        spec.skipped.iter().copied(),
-                        [spec.raw_out, spec.norm_out]
-                    ) {
+                    let Some(raw) = spec.op.raw_out else { continue };
+                    if spec.op.width(graph).is_none()
+                        || !self.layout.selection.upgrade(
+                            selection::Candidate::new(anchor, spec.skipped.iter().copied())
+                                .publish([raw, spec.op.norm_out]),
+                            &mut self.layout.skipped_views,
+                            || enabled!(DriftConditionedNgramGate, api),
+                        )
+                    {
                         continue;
                     }
                     for &fid in &spec.consumed_flat_norms {
                         self.terminal.flat_norms.remove(&fid);
                     }
 
-                    self.terminal.fused_ngram_gates.insert(anchor, spec);
+                    self.terminal.fused_ngram_gates.insert(anchor, spec.op);
                 }
                 for (anchor, spec) in crate::drift::prologue_fusion::match_residual_add_rms(
                     graph,
