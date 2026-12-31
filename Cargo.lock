@@ -2917,6 +2917,7 @@ version = "0.1.0-dev.9"
 dependencies = [
  "half",
  "libloading 0.9.1",
+ "libm",
  "memmap2",
  "nxrt-cost-model",
  "nxrt-ep-api",
