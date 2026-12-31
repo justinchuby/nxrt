@@ -8,6 +8,8 @@ use nxrt_ir::Shape;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StandaloneCudaRewrite {
     NarrowSilu,
+    SiluMul,
+    GateUpQ4,
     HalfWeight,
     MatMulBias,
     GemmRelu,
@@ -15,6 +17,78 @@ pub(crate) enum StandaloneCudaRewrite {
     ResidualRms,
     BiasGelu,
     FastGelu,
+}
+
+// Input metadata may omit the reserved gamma hole. The final two
+// zero-point ports are always both present or both absent.
+fn gate_shape(n: &Node) -> Option<(usize, usize)> {
+    let k = usize::try_from(n.attr("K")?.as_int()?).ok()?;
+    let width = usize::try_from(n.attr("N")?.as_int()?).ok()?;
+    if k == 0
+        || width == 0
+        || n.attr("bits")?.as_int()? != 4
+        || n.attr("block_size")?.as_int()? != 32
+    {
+        return None;
+    }
+    width.checked_mul(k.div_ceil(32))?.checked_mul(16)?;
+    Some((k, width))
+}
+
+fn scale_shape(s: &[Dim], rows: usize, cols: usize) -> bool {
+    s == [Dim::Static(rows), Dim::Static(cols)]
+        || rows
+            .checked_mul(cols)
+            .is_some_and(|size| s == [Dim::Static(size)])
+}
+
+pub(super) fn projection_shape(
+    k: usize,
+    width: usize,
+    w: &[Dim],
+    scales: &[Dim],
+    zp: Option<&[Dim]>,
+) -> bool {
+    let blocks = k.div_ceil(32);
+    k > 0
+        && width > 0
+        && width
+            .checked_mul(blocks)
+            .and_then(|x| x.checked_mul(16))
+            .is_some()
+        && w == [Dim::Static(width), Dim::Static(blocks), Dim::Static(16)]
+        && scale_shape(scales, width, blocks)
+        && zp.is_none_or(|shape| scale_shape(shape, width, blocks.div_ceil(2)))
+}
+
+fn gate_inputs(node: &Node, s: &[Shape], t: &[DataType]) -> bool {
+    let Some((k, width)) = gate_shape(node) else {
+        return false;
+    };
+    let gamma = node.inputs().get(5).is_some_and(Option::is_some);
+    let asymmetric = node.inputs().len() == 8;
+    if s.len() != t.len()
+        || (s.len() != node.input_values().count() && s.len() != node.inputs().len())
+        || !DECOMPOSED_SILU_DTYPES.contains(&t[0])
+        || s[0].last() != Some(&Dim::Static(k))
+        || (gamma
+            && (!matches!(t[5], DataType::Float16 | DataType::Float32)
+                || s[5] != [Dim::Static(k)]
+                || t[0] != DataType::Float16))
+    {
+        return false;
+    }
+    for (i, w) in [1, 3].into_iter().enumerate() {
+        let zp = asymmetric.then(|| s.len() - 2 + i);
+        if t[w] != DataType::Uint8
+            || t[w + 1] != t[0]
+            || zp.is_some_and(|z| t[z] != DataType::Uint8)
+            || !projection_shape(k, width, &s[w], &s[w + 1], zp.map(|z| s[z].as_slice()))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl StandaloneCudaRewrite {
@@ -45,6 +119,8 @@ impl StandaloneCudaRewrite {
             return None;
         }
         let (op, inputs, outputs) = match n.op_type.as_str() {
+            SILU_MUL_OP => (Self::SiluMul, 2, 1),
+            GATE_UP_OP => (Self::GateUpQ4, n.inputs().len(), 1),
             DECOMPOSED_SILU_OP => (Self::NarrowSilu, 1, 1),
             half_weight_matmul::OP => (Self::HalfWeight, 2, 1),
             "FusedMatMulBias" => (Self::MatMulBias, 3, 1),
@@ -57,7 +133,10 @@ impl StandaloneCudaRewrite {
         };
         if n.inputs().len() != inputs
             || n.outputs().len() != outputs
-            || n.inputs().contains(&None)
+            || n.inputs()
+                .iter()
+                .enumerate()
+                .any(|(i, v)| v.is_none() && !(op == Self::GateUpQ4 && inputs == 8 && i == 5))
             || n.outputs().contains(&None)
             || n.outputs()
                 .iter()
@@ -65,6 +144,23 @@ impl StandaloneCudaRewrite {
                 .any(|(i, v)| n.inputs().contains(v) || n.outputs()[..i].contains(v))
         {
             return None;
+        }
+        if matches!(op, Self::SiluMul | Self::GateUpQ4) {
+            if !matches!(n.attr(ROUND_SIGMOID)?.as_int()?, 0 | 1) {
+                return None;
+            }
+            if op == Self::SiluMul {
+                return (n.attributes.len() == 1).then_some(op);
+            }
+            if !matches!(inputs, 5 | 6 | 8) {
+                return None;
+            }
+            gate_shape(n)?;
+            let gamma = n.inputs().get(5).is_some_and(Option::is_some);
+            if gamma {
+                Self::epsilon(n)?;
+            }
+            return (n.attributes.len() == 5 + usize::from(gamma)).then_some(op);
         }
         if matches!(op, Self::SkipRms | Self::ResidualRms) {
             Self::epsilon(n)?;
@@ -104,10 +200,17 @@ impl StandaloneCudaRewrite {
 
     fn accepts_inputs(self, node: &Node, s: &[Shape], t: &[DataType]) -> bool {
         use DataType::{BFloat16, Float32};
-        if s.len() != node.inputs().len() || t.len() != s.len() {
+        if self != Self::GateUpQ4 && (s.len() != node.inputs().len() || t.len() != s.len()) {
             return false;
         }
         match self {
+            Self::GateUpQ4 => gate_inputs(node, s, t),
+            Self::SiluMul => {
+                s[0] == s[1]
+                    && t[0] == t[1]
+                    && (DECOMPOSED_SILU_DTYPES.contains(&t[0])
+                        || (!round_sigmoid(node) && t[0] == Float32))
+            }
             Self::NarrowSilu => DECOMPOSED_SILU_DTYPES.contains(&t[0]),
             Self::HalfWeight => {
                 t[0] == Float32
@@ -175,6 +278,7 @@ impl nxrt_ir::operator::Operator<'_> for StandaloneCudaRewrite {
         }
         let mut result = shapes[0].clone();
         match op {
+            Self::GateUpQ4 => *result.last_mut()? = Dim::Static(gate_shape(n)?.1),
             Self::HalfWeight => *result.last_mut()? = shapes[1][0],
             Self::MatMulBias | Self::GemmRelu => *result.last_mut()? = shapes[1][1],
             _ => {}
@@ -196,12 +300,34 @@ impl nxrt_ir::operator::Operator<'_> for StandaloneCudaRewrite {
     }
 }
 
+// Check both the value metadata and the current owner. Initializers exposed
+// as graph inputs are replaceable, including when they have inline defaults.
+pub(super) fn packed_owner(g: &Graph, id: ValueId) -> bool {
+    let Some(weight) = g.initializer(id) else {
+        return false;
+    };
+    let v = g.value(id);
+    g.is_constant_initializer(id)
+        && v.producer().is_none()
+        && v.tensor_dtype() == Some(weight.dtype())
+        && nxrt_ir::as_static_shape(v.shape()).is_some_and(|shape| shape == weight.dims())
+        && nxrt_ir::checked_expected_bytes(weight.dtype(), weight.dims())
+            .is_some_and(|bytes| !matches!(weight,WeightRef::Inline(t) if t.data.len()!=bytes))
+}
+
 struct NativeKernel(NodeId);
 impl KernelSpec for NativeKernel {
     type Op<'g> = StandaloneCudaRewrite;
     type Context = Graph;
-    fn admits(&self, _: &Self::Op<'_>, g: &Graph) -> bool {
+    fn admits(&self, op: &Self::Op<'_>, g: &Graph) -> bool {
         let n = g.node(self.0);
+        if *op == StandaloneCudaRewrite::GateUpQ4
+            && n.inputs().iter().enumerate().any(|(slot, v)| {
+                matches!(slot, 1..=4 | 6 | 7) && !v.is_some_and(|id| packed_owner(g, id))
+            })
+        {
+            return false;
+        }
         n.input_values().chain(n.output_values()).all(|id| {
             let v = g.value(id);
             v.layout.strides.is_none()
