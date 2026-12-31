@@ -698,7 +698,7 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
             nxrt_ir::standard_math::DTYPES,
 
         // Block-quantized GEMM / MoE: f16/f32 activation + Uint8 packed weight.
-        (crate::optimizer::GATE_UP_OP, crate::CUDA_DOMAIN)
+        (crate::optimizer::GATE_UP_OP | crate::optimizer::projection::OP, crate::CUDA_DOMAIN)
         | ("MatMulNBits", "com.microsoft" | nxrt_ir::RUNTIME_DOMAIN)
         | ("QMoE", "com.microsoft")
         | ("BlockQuantizedMatMul", _)
@@ -891,24 +891,28 @@ pub fn build_cuda_registry(runtime: Arc<CudaRuntime>) -> OpRegistry {
 }
 
 fn register_native_projection(reg: &mut OpRegistry, factory: Box<dyn nxrt_ep_api::KernelFactory>) {
-    // The Native expert producer emits private v1. A seventh input exists
-    // only on the in-memory RMS prologue, where slot 6 supplies gamma.
+    // Gamma and the post-round addition belong to the CUDA call only.
     reg.register_exact(
         OpKey::new("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN, 1),
-        nxrt_ep_api::registry::CallSignature::new(3..=7, 1..=1).checked(|n| {
-            if !crate::optimizer::native_projection_geometry(n)
-                || n.attr(crate::optimizer::GATE_UP_SWIGLU_FUSION_ATTR)
-                    .is_some()
-            {
-                return false;
-            }
-            match n.attr(crate::optimizer::MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR) {
-                None => n.inputs().len() <= 6,
-                Some(marker) => {
-                    marker.as_int() == Some(1) && matches!(n.inputs().get(6), Some(Some(_)))
-                }
-            }
+        nxrt_ep_api::registry::CallSignature::new(3..=6, 1..=1).checked(|n| {
+            crate::optimizer::native_projection_geometry(n) && !n.has_runtime_artifact()
         }),
+        nxrt_ep_api::registry::Exposure::Native,
+        nxrt_ep_api::WorkspacePlanning::Metadata,
+        factory,
+    );
+}
+
+fn register_fused_projection(
+    reg: &mut OpRegistry,
+    op: &'static str,
+    factory: Box<dyn nxrt_ep_api::KernelFactory>,
+) {
+    reg.register_exact(
+        OpKey::new(op, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::registry::CallSignature::new(3..=8, 1..=1)
+            .min_input_slots(5)
+            .checked(crate::optimizer::StandaloneCudaRewrite::matches),
         nxrt_ep_api::registry::Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         factory,
@@ -953,9 +957,16 @@ pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<Cud
             runtime: runtime.clone(),
         }),
     );
-    reg.register_native_only(
-        OpKey::new(crate::optimizer::GATE_UP_OP, crate::CUDA_DOMAIN, 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
+    register_fused_projection(
+        reg,
+        crate::optimizer::projection::OP,
+        Box::new(matmul_nbits::MatMulNBitsFactory {
+            runtime: runtime.clone(),
+        }),
+    );
+    register_fused_projection(
+        reg,
+        crate::optimizer::GATE_UP_OP,
         Box::new(matmul_nbits::MatMulNBitsFactory {
             runtime: runtime.clone(),
         }),
@@ -2962,6 +2973,11 @@ mod tests {
         }
         let mut registry = nxrt_ep_api::OpRegistry::new();
         super::register_native_projection(&mut registry, Box::new(Unreachable));
+        super::register_fused_projection(
+            &mut registry,
+            crate::optimizer::projection::OP,
+            Box::new(Unreachable),
+        );
         assert!(build_cuda_registry_descriptors(&registry).is_empty());
         let mut n = Node::new(
             NodeId(0),
@@ -2982,13 +2998,30 @@ mod tests {
         n.push_input(None);
         n.push_input(Some(ValueId(2)));
         assert!(registry.lookup_node(&n, 1).is_some());
+        let mut fused = n.clone();
+        fused.set_domain(crate::CUDA_DOMAIN);
+        fused.op_type = crate::optimizer::projection::OP.into();
+        for (key, val) in [
+            ("K", 128),
+            ("N", 128),
+            ("block_size", 32),
+            ("add_after_round", 1),
+        ] {
+            fused
+                .attributes
+                .insert(key.into(), nxrt_ir::Attribute::Int(val));
+        }
+        assert!(registry.lookup_node(&fused, 1).is_some());
+        assert!(registry.lookup_node(&fused, 2).is_none());
+        fused.set_input(4, Some(ValueId(3)));
+        assert!(registry.lookup_node(&fused, 1).is_none());
         n.push_input(Some(ValueId(3)));
         assert!(registry.lookup_node(&n, 1).is_none());
         n.attributes.insert(
-            crate::optimizer::MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR.into(),
+            "_cuda_matmul_nbits_rmsnorm_prologue".into(),
             nxrt_ir::Attribute::Int(1),
         );
-        assert!(registry.lookup_node(&n, 1).is_some());
+        assert!(registry.lookup_node(&n, 1).is_none());
         n.set_input(6, None);
         assert!(registry.lookup_node(&n, 1).is_none());
     }

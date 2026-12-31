@@ -6966,6 +6966,8 @@ impl KernelFactory for MatMulNBitsFactory {
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        crate::optimizer::StandaloneCudaRewrite::validate(node)?;
+        let arithmetic = crate::optimizer::projection::Arithmetic::read(node);
         let k = required_positive_attr(node, "K")?;
         let n = required_positive_attr(node, "N")?;
         let bits = optional_int_attr(node, "bits")?.unwrap_or(4);
@@ -7011,31 +7013,11 @@ impl KernelFactory for MatMulNBitsFactory {
             marlin_repack_cache: marlin_gemm::RepackCache::new(self.runtime.clone()),
             constant_inputs: [false; 8],
             interleaved_weight: arc_swap::ArcSwapOption::empty(),
-            fold_bias_post_round: node
-                .attr(crate::optimizer::MATMUL_NBITS_FOLDED_BIAS_ATTR)
-                .and_then(nxrt_ir::Attribute::as_int)
-                == Some(1),
-            gate_up_swiglu: crate::optimizer::native_pair(node)
-                || node
-                    .attr(crate::optimizer::GATE_UP_SWIGLU_FUSION_ATTR)
-                    .and_then(nxrt_ir::Attribute::as_int)
-                    == Some(1),
-            decomposed_silu: crate::optimizer::round_sigmoid(node),
-            rmsnorm_prologue: if crate::optimizer::native_pair(node) {
-                node.attr("epsilon").is_some()
-            } else {
-                node.attr(crate::optimizer::MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR)
-                    .and_then(nxrt_ir::Attribute::as_int)
-                    == Some(1)
-            },
-            rmsnorm_epsilon: node
-                .attr(if crate::optimizer::native_pair(node) {
-                    "epsilon"
-                } else {
-                    crate::optimizer::MATMUL_NBITS_RMSNORM_EPSILON_ATTR
-                })
-                .and_then(nxrt_ir::Attribute::as_float)
-                .unwrap_or(1e-5),
+            fold_bias_post_round: arithmetic.post,
+            gate_up_swiglu: arithmetic.pair,
+            decomposed_silu: arithmetic.round_sigmoid,
+            rmsnorm_prologue: arithmetic.epsilon.is_some(),
+            rmsnorm_epsilon: arithmetic.epsilon.unwrap_or(1e-5),
             last_call_capture_safe: AtomicBool::new(false),
             bf16_const_cache: Bf16ConstCache::default(),
         }))
@@ -7308,7 +7290,7 @@ pub struct MatMulNBitsKernel {
     /// Warm loads borrow the ArcSwap guard without cache locks or quota work.
     interleaved_weight: arc_swap::ArcSwapOption<crate::interleave_cache::InterleaveEntry>,
     /// Set when this node's bias input came from folding a standalone `Add`
-    /// (see [`crate::optimizer::MATMUL_NBITS_FOLDED_BIAS_ATTR`]). The fp16 GEMV
+    /// (see [`crate::optimizer::projection::Arithmetic`]). The fp16 GEMV
     /// then reproduces the two-op `fp16(fp16(acc) + bias)` rounding.
     fold_bias_post_round: bool,
     /// Set on a synthetic node produced by
@@ -9769,7 +9751,7 @@ impl MatMulNBitsKernel {
             //
             // GATED TO THE RMS-NORM-PROLOGUE (`gamma.is_some()`) PATH ONLY. The
             // production skip-rmsnorm fusion (`CudaGateUpSwiGluFusion` +
-            // `MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR`) folds the pre-MLP RMS norm
+            // `FusedProjectionNBits`) folds the pre-MLP RMS norm
             // into this node for every RMSNorm architecture (Qwen/Llama/Phi), so
             // the resident-model decode win lives entirely on this branch. A ULP
             // sweep (`fp16_gate_up_swiglu_rmsnorm_two_op_ulp_bound_sweep`) shows
@@ -11725,20 +11707,20 @@ impl MatMulNBitsKernel {
 
 impl Kernel for MatMulNBitsKernel {
     fn supports_metadata_output_shapes(&self) -> bool {
-        self.gate_up_swiglu
+        self.gate_up_swiglu || self.rmsnorm_prologue || self.fold_bias_post_round
     }
     fn resolve_output_shapes(
         &self,
         inputs: &[TensorMetadata<'_>],
     ) -> Result<Option<Vec<Vec<usize>>>> {
-        if !self.gate_up_swiglu {
+        if !self.supports_metadata_output_shapes() {
             return Ok(None);
         }
         let x = inputs
             .first()
             .filter(|x| x.present && x.shape.last() == Some(&self.k))
             .ok_or_else(|| {
-                error("CUDA GateUpQ4 requires an activation with trailing dimension K")
+                error("CUDA packed projection requires an activation with trailing dimension K")
             })?;
         let mut shape = x.shape.to_vec();
         *shape.last_mut().unwrap() = self.n;

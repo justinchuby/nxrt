@@ -1520,9 +1520,11 @@ its own admission and lowering. The pass runs only by provider request.
   folded bias until after the projection store conversion. An authored
   bias keeps its original arithmetic. The packed weight uses the existing
   NBits retention estimator.
-- [CUDA](../../crates/nxrt-ep-cuda/src/optimizer.rs) retains its existing
-  private launch annotation and downstream protection. Asymmetric zero
-  points survive. Group indices and overridable biases are declined.
+- [CUDA](../../crates/nxrt-ep-cuda/src/optimizer.rs) emits
+  `pkg.nxrt._private.cuda::FusedProjectionNBits` v1 in Native partitions.
+  Asymmetric zero points survive. Group indices and overridable biases
+  are declined. BF16 staging through FP16 cannot preserve the BF16
+  projection store before Add, so that Add stays separate.
 
 Run `cargo test --locked --lib -p nxrt-ep-cpu -p nxrt-ep-cuda --features fusion-ablation -- optimizer:: folded_bias_observes_the_narrow_projection_store dense_nbits_refusal_preserves_lower_precision_and_bias`.
 The 21 CPU and 115 CUDA host tests passed. The two post-bias ablations
@@ -3878,9 +3880,31 @@ registers the private projection at v1 only and leaves the upstream
 plugin descriptor list unchanged. The [CUDA passes](../../crates/nxrt-ep-cuda/src/optimizer.rs)
 use the same bias, gate/up, residual normalization and QKV recognition
 for both spellings. Gate/up and QKV require one source domain. QKV
-keeps that domain on the concatenated projection. The bias and RMS
-folds still carry runtime-only markers and skip portable graph export.
-Migrating those markers to independent wire calls remains open.
+keeps that domain on the concatenated projection. Native bias and RMS
+folds use a [revisioned projection call](../../crates/nxrt-ep-cuda/src/optimizer/projection.rs).
+The shared projection keeps its six-slot limit. The CUDA call takes X,
+packed weights, scales, optional zero points, an empty group-index slot,
+optional bias or residual and optional gamma. Gamma requires a finite
+nonnegative epsilon and the supported FP16 prologue geometry. With
+`add_after_round=1`, the addition observes the projection store. With
+zero, an authored bias is applied before the store. A call with neither
+a post-round addition nor a prologue is invalid.
+
+The RMS rewrite uses `Selection::commit_group` to reserve the residual
+and every normalized consumer together. The bias rewrite can run first.
+The combined call retains both the post-round addition and the epsilon.
+The graph and registry paths validate the same holes, packed extents and
+types. The kernel derives the dynamic output from X and N. Ordinary
+MatMulNBits attributes cannot turn on the CUDA epilogue, prologue or
+paired gate/up kernel. The ORT compile checkpoint uses a transient
+artifact. Portable graph export leaves these folds to the target EP.
+
+The source ablation matrix checks one bias call and two RMS calls after
+reload for both input domains, and zero with the respective rule off.
+`native_projection_reloads_ordered_stores_and_rechecks_slots` exercises
+both passes together, drops the original graph, checks the factory's
+arithmetic after reload and rejects invalid group, bias and gamma slots
+and NaN epsilon.
 
 Run `cargo test -p nxrt-ep-cuda --features fusion-ablation --lib`.
 The host checks exercise exact registration with an unreachable factory,
