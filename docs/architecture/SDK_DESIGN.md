@@ -179,17 +179,17 @@ inspected package (identity + descriptors)
 memory limit. Advanced callers can bind the same `ResourceManager` to
 multiple hosts and direct loads before preparation. Cloning the handle
 shares capacity accounting. Payload access and state sharing require
-separate permission. Rename the optional call gate to `ConcurrencyLimiter`
+separate permission. The optional `ConcurrencyLimiter` controls concurrent calls
 across bindings. It can coexist with a shared budget.
 
-**Current API before the breaking rename.** Pass the same optional `HostAdmission` to independent
+Pass the same optional `ConcurrencyLimiter` to independent
 [Swift inspections](../../mobile/apple/Sources/NXRTWorkflow/Model.swift)
 or [Kotlin inspections](../../mobile/android/src/workflow/kotlin/ai/nxrt/Model.kt).
 Use the same handle for supported direct sessions when appropriate.
 
 ```swift
 // Inside an async throwing function with two installed package URLs.
-let calls = try HostAdmission(limit: 2)
+let calls = try ConcurrencyLimiter(limit: 2)
 let recognizer = try await Model.inspect(speechURL, admission: calls)
 do {
     let classifier = try await Model.inspect(imageURL, admission: calls)

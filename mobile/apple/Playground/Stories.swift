@@ -22,7 +22,7 @@ struct Stories: Sendable {
     return try? Stories(model: pin("tiny"), tokenizer: pin("tiny_tokenizer"))
   }()
 
-  func generate(root: URL, admission: HostAdmission, prompt: String,
+  func generate(root: URL, admission: ConcurrencyLimiter, prompt: String,
                 update: @MainActor @Sendable @escaping (String) -> Void) async throws -> StreamTiming {
     let start = ContinuousClock.now
     guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, prompt.utf8.count <= 1024 else {
@@ -52,7 +52,7 @@ struct Stories: Sendable {
 struct StoryLab: View {
   let stories: Stories
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @Binding var prompt: String
   @State private var story = ""

@@ -16,7 +16,7 @@ pub struct NxrtStateOwner(StateOwner);
 pub struct NxrtState(StateValue);
 pub struct NxrtInvocation(
     InvocationSession,
-    Option<nxrt_session::admission::Admission>,
+    Option<nxrt_session::admission::ConcurrencyLimiter>,
 );
 pub struct NxrtResults {
     tensors: HashMap<String, SessionOutput>,
@@ -130,7 +130,7 @@ pub unsafe extern "C" fn nxrt_create_invocation(
     max_bytes: usize,
     owners: *const NxrtOwnerInput,
     count: usize,
-    host: *const super::admission::NxrtAdmission,
+    host: *const super::admission::NxrtConcurrencyLimiter,
     out: *mut *mut NxrtInvocation,
 ) -> *mut OrtStatus {
     // SAFETY: arguments are borrowed for this call only.

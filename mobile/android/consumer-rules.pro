@@ -21,7 +21,7 @@
 }
 -keep class ai.nxrt.StateNative { native <methods>; }
 -keep class ai.nxrt.TextNative { native <methods>; }
--keep class ai.nxrt.AdmissionNative { native <methods>; }
+-keep class ai.nxrt.ConcurrencyLimiterNative { native <methods>; }
 -keep class ai.nxrt.GenerationNative { native <methods>; }
 -keep class ai.nxrt.Turn { boolean receive(int, byte[]); }
 -keep class ai.nxrt.WorkflowNative { native <methods>; }

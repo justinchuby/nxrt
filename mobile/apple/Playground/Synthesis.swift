@@ -21,7 +21,7 @@ struct Synthesis: Sendable {
     return try? Synthesis(model: pin("mms"), vocab: pin("mms_vocab"))
   }()
 
-  func render(root: URL, admission: HostAdmission, text: String) async throws -> SpeechClip {
+  func render(root: URL, admission: ConcurrencyLimiter, text: String) async throws -> SpeechClip {
     try Task.checkCancellation()
     let waveform = try await Stage.withModel("mms", model.open(in: root), maxLoadBytes: 128_000_000,
                                              admission: admission, sidecar: (vocab.open(in: root), "vocab.json")) { owner in
@@ -95,7 +95,7 @@ struct SpeechClip: Sendable {
 struct SynthesisLab: View {
   let voice: Synthesis
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @Environment(\.scenePhase) private var phase
   @State private var text = sampleText

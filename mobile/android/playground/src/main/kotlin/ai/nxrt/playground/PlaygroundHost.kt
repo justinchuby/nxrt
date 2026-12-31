@@ -1,6 +1,6 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
 import android.content.Context
@@ -13,7 +13,7 @@ import android.os.PowerManager
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.core.content.ContextCompat
 
-internal val LocalAdmission = staticCompositionLocalOf<HostAdmission> {
+internal val LocalAdmission = staticCompositionLocalOf<ConcurrencyLimiter> {
     error("Provide the activity's host grant before starting Playground.")
 }
 
@@ -35,7 +35,7 @@ internal class PlaygroundHost(
     private val recover = Runnable {
         if (foreground && !constrained()) grant?.setLimit(2)
     }
-    var grant: HostAdmission? = if (paused) null else HostAdmission(0)
+    var grant: ConcurrencyLimiter? = if (paused) null else ConcurrencyLimiter(0)
         private set
 
     private fun constrained(): Boolean = power.isPowerSaveMode ||
@@ -94,7 +94,7 @@ internal class PlaygroundHost(
 
     fun restart() {
         check(grant == null)
-        grant = HostAdmission(0)
+        grant = ConcurrencyLimiter(0)
         refresh()
     }
 }

@@ -393,7 +393,7 @@ private enum DeviceChoice: String, CaseIterable {
 }
 
 struct Models: View {
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   @State private var choice = DeviceChoice.automatic
   @State private var modelLimit = Downloads.limit
   private var graphLimit: Int { Int(min(modelLimit, Downloads.graphCeiling)) }
@@ -1311,7 +1311,7 @@ struct Models: View {
 
 private struct MediaPicker: View {
   let format: MediaFormat
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   let attach: (Tensor) throws -> Void
   @State private var item: PhotosPickerItem?
@@ -1356,7 +1356,7 @@ private struct MediaPicker: View {
 
 private struct PackageGeneration: View {
   let entry: Entry
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var expanded = false
   @State private var chat = false

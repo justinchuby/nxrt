@@ -76,7 +76,7 @@ public final class Model: Sendable {
   }
 
   public static func inspect(_ root: URL, maxLoadBytes: Int? = nil,
-                             admission: HostAdmission? = nil, placement: PlacementPolicy = .automatic) async throws -> Model {
+                             admission: ConcurrencyLimiter? = nil, placement: PlacementPolicy = .automatic) async throws -> Model {
     try Task.checkCancellation()
     let path = root.path(percentEncoded: false)
     guard root.isFileURL, !path.isEmpty, !path.utf8.contains(0), (maxLoadBytes ?? 1) > 0 else {
@@ -89,7 +89,7 @@ public final class Model: Sendable {
       defer { nxrt_release_session_options(options) }
       try placement.apply(options)
       if let admission {
-        try check(nxrt_set_session_admission(options, admission.handle), "Binding model admission")
+        try check(nxrt_set_session_concurrency_limiter(options, admission.handle), "Binding model admission")
       }
       if let maxLoadBytes {
         try check(nxrt_limit_model_load_bytes(options, maxLoadBytes), "Limiting model load")

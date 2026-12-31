@@ -17,7 +17,7 @@ use std::{ffi::c_char, num::NonZeroUsize, path::Path, ptr};
 
 pub struct NxrtWorkflow {
     inner: HostWorkflow,
-    host: Option<nxrt_session::admission::Admission>,
+    host: Option<nxrt_session::admission::ConcurrencyLimiter>,
 }
 
 fn failed(e: impl std::fmt::Display) -> (OrtErrorCode, String) {
@@ -101,7 +101,7 @@ pub unsafe extern "C" fn nxrt_run_workflow(
 }
 
 type Error = (OrtErrorCode, String);
-type Grant = nxrt_session::admission::Admission;
+type Grant = nxrt_session::admission::ConcurrencyLimiter;
 type Tensor = nxrt_session::Tensor;
 
 trait NamedRun {

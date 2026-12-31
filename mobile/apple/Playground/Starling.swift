@@ -97,7 +97,7 @@ private struct CaptionSource: AsyncSequence, Sendable {
 enum Starling {
   typealias Update = @MainActor @Sendable (String, String) -> Void
 
-  static func run(_ selection: HubSelection, root: URL, admission: HostAdmission, sample: Bool,
+  static func run(_ selection: HubSelection, root: URL, admission: ConcurrencyLimiter, sample: Bool,
                   ready: SpeechStream.Ready, update: @escaping Update) async throws {
     let files = try selection.open(in: root)
     let audio: [Float]? = sample ? try files.dropFirst(4).flatMap {
@@ -145,7 +145,7 @@ struct CaptionLab: View {
   static let pins = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: Downloads.ceiling)
   let selection: HubSelection
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @Binding var control: SpeechControl?
   @Environment(\.scenePhase) private var phase

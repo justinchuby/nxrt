@@ -5,10 +5,10 @@ import java.io.Closeable
 /** Optional host grant shared across explicitly bound sessions. Safe to update
  * from any thread. Closing drops this reference without revoking live sessions.
  */
-class HostAdmission(limit: Int) : Closeable {
+class ConcurrencyLimiter(limit: Int) : Closeable {
     data class Snapshot(val limit: Int, val active: Int)
 
-    private var handle = admissionNative.create(checkedLimit(limit))
+    private var handle = limiterNative.create(checkedLimit(limit))
     private var borrowers = 0
     private var closed = false
 
@@ -23,12 +23,12 @@ class HostAdmission(limit: Int) : Closeable {
 
     /** Zero suspends new loads, state initialization and runs. No implicit queue. */
     @Synchronized
-    fun setLimit(limit: Int) = admissionNative.update(live(), checkedLimit(limit))
+    fun setLimit(limit: Int) = limiterNative.update(live(), checkedLimit(limit))
 
     /** Synchronous native calls only. Queued work and idle sessions are excluded. */
     @Synchronized
     fun snapshot(): Snapshot {
-        val counts = admissionNative.snapshot(live())
+        val counts = limiterNative.snapshot(live())
         return Snapshot(counts[0], counts[1])
     }
 
@@ -40,7 +40,7 @@ class HostAdmission(limit: Int) : Closeable {
         } finally {
             synchronized(this) {
                 borrowers--
-                if (closed && borrowers == 0) admissionNative.release(handle)
+                if (closed && borrowers == 0) limiterNative.release(handle)
             }
         }
     }
@@ -49,15 +49,15 @@ class HostAdmission(limit: Int) : Closeable {
     override fun close() {
         if (closed) return
         closed = true
-        if (borrowers == 0) admissionNative.release(handle)
+        if (borrowers == 0) limiterNative.release(handle)
     }
 }
 
-internal fun HostAdmission?.withGrant(open: (Long) -> Long) = this?.borrow(open) ?: open(0L)
+internal fun ConcurrencyLimiter?.withGrant(open: (Long) -> Long) = this?.borrow(open) ?: open(0L)
 
-private val admissionNative get() = nativeBinding(AdmissionNative)
+private val limiterNative get() = nativeBinding(ConcurrencyLimiterNative)
 
-private object AdmissionNative {
+private object ConcurrencyLimiterNative {
     external fun create(limit: Int): Long
     external fun update(handle: Long, limit: Int)
     external fun snapshot(handle: Long): IntArray

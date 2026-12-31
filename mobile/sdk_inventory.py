@@ -129,7 +129,7 @@ def android(root, version):
                 bindings = sorted(
                     p for p in jar.namelist() if p.endswith("Native.class")
                 )
-            expected = ["Native", "AdmissionNative", "StateNative"]
+            expected = ["Native", "ConcurrencyLimiterNative", "StateNative"]
             for feature, binding in (
                 ("hub", "HubNative"),
                 ("text", "TextNative"),

@@ -9,7 +9,7 @@ class Workflow private constructor(private var handle: Long) : Closeable {
     companion object {
         /** Feedback starts matching logical application inputs at zero with empty symbolic axes. */
         fun open(path: String, entry: String? = null, capacity: Int? = null, feedback: Boolean = false,
-                 maxLoadBytes: Long? = null, admission: HostAdmission? = null): Workflow {
+                 maxLoadBytes: Long? = null, admission: ConcurrencyLimiter? = null): Workflow {
             require((capacity == null || capacity > 0) && (maxLoadBytes == null || maxLoadBytes > 0))
             return Workflow(admission.withGrant { host ->
                 nativeBinding(WorkflowNative).open(path.utf8("Workflow path"), entry?.utf8("Entrypoint"),

@@ -1,6 +1,6 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubSelection
 import ai.nxrt.Model
 import kotlin.time.Duration.Companion.nanoseconds
@@ -75,7 +75,7 @@ internal fun Flow<FloatArray>.captionQueue(capacity: Int = 20) = channelFlow {
     }
 }.buffer(capacity).flowOn(Dispatchers.IO)
 
-internal inline fun <T> Context.withTransducer(files: List<File>, host: HostAdmission, body: (Model) -> T): T {
+internal inline fun <T> Context.withTransducer(files: List<File>, host: ConcurrencyLimiter, body: (Model) -> T): T {
     val names = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt")
     require(files.size >= names.size) { "Install the complete caption package." }
     val folder = Stage.assemble("starlingEncoder/transducer.json", files.zip(names))
@@ -89,7 +89,7 @@ internal inline fun <T> Context.withTransducer(files: List<File>, host: HostAdmi
     }
 }
 
-private suspend fun Context.captions(selection: HubSelection, root: File, host: HostAdmission, sample: Boolean,
+private suspend fun Context.captions(selection: HubSelection, root: File, host: ConcurrencyLimiter, sample: Boolean,
                                      stop: Deferred<Unit>, ready: () -> Unit, update: (String, String) -> Unit) {
     Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
         withContext(worker) {

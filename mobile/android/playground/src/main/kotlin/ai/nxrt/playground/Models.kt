@@ -238,7 +238,7 @@ private fun preview(outputs: Map<String, Tensor>): String = outputs.entries.join
     EditorType.from(tensor.dtype)?.let { info + "\n" + it.preview(tensor.data) } ?: info
 }
 
-private fun conditions(context: Context, host: ai.nxrt.HostAdmission): HostConditions {
+private fun conditions(context: Context, host: ai.nxrt.ConcurrencyLimiter): HostConditions {
     val power = context.getSystemService(android.os.PowerManager::class.java)
     val thermal = if (Build.VERSION.SDK_INT < 29) "unavailable" else when (power.currentThermalStatus) {
         android.os.PowerManager.THERMAL_STATUS_NONE -> "none"

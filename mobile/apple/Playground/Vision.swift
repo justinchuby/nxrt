@@ -84,14 +84,14 @@ struct Photo: Transferable {
     return photo
   }
 
-  static func normalizer(_ admission: HostAdmission) async throws -> Stage {
+  static func normalizer(_ admission: ConcurrencyLimiter) async throws -> Stage {
     guard let graph = Bundle.main.url(forResource: "mobilenet_input.onnx.textproto", withExtension: nil) else {
       throw LabError("Missing MobileNet preprocessing graph. Reinstall Playground.")
     }
     return try await Stage.load("normalize", graph, admission: admission)
   }
 
-  func normalized(admission: HostAdmission) async throws -> Tensor {
+  func normalized(admission: ConcurrencyLimiter) async throws -> Tensor {
     let prepare = try await Self.normalizer(admission)
     let inputs: [String: Tensor]
     do {
@@ -108,12 +108,12 @@ struct Photo: Transferable {
 
   typealias Prediction = (preview: CGImage, labels: String, subject: String)
 
-  static func withClassifier(pin: HubArtifact, root: URL, admission: HostAdmission,
+  static func withClassifier(pin: HubArtifact, root: URL, admission: ConcurrencyLimiter,
                              run: @MainActor @Sendable (Classifier) async throws -> Void) async throws {
     try await withImageModel(pin.open(in: root), admission: admission, run: run)
   }
 
-  static func withImageModel(_ graph: URL, admission: HostAdmission,
+  static func withImageModel(_ graph: URL, admission: ConcurrencyLimiter,
                              run: @MainActor @Sendable (Classifier) async throws -> Void) async throws {
     let directory = try Stage.assemble(Speech.resource("workflows").appendingPathComponent("mobilenet/rgb.json"),
       files: [(graph, "model.onnx"), (Speech.resource("synset.txt"), "synset.txt"),
@@ -177,7 +177,7 @@ struct PhotoLab: View {
   }()
   let pin: HubArtifact
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let openStory: ((String) -> Void)?
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var item: PhotosPickerItem?
@@ -270,7 +270,7 @@ private enum SegmentPhoto {
   }
 
   static func predict(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL,
-                      admission: HostAdmission) async throws -> Result {
+                      admission: ConcurrencyLimiter) async throws -> Result {
     let photo = try await Photo.source(item)
     let rgb = photo.rgb
     let output = try await Stage.withModel("u2netp", pin.open(in: root), maxLoadBytes: 5_000_000, admission: admission) { owner in
@@ -306,7 +306,7 @@ struct SegmentLab: View {
   }()
   let pin: HubArtifact
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var item: PhotosPickerItem?
   @State private var result: SegmentPhoto.Result?
@@ -349,7 +349,7 @@ struct KolamLab: View {
   }()
   let pin: HubArtifact
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var seed = 0
   @State private var result: (CGImage, Int)?
@@ -374,7 +374,7 @@ struct KolamLab: View {
   }
 
   private static func generate(_ seed: Int, pin: HubArtifact, root: URL,
-                               admission: HostAdmission) async throws -> (CGImage, Int) {
+                               admission: ConcurrencyLimiter) async throws -> (CGImage, Int) {
     // Park–Miller followed by Box–Muller, shared with the Compose demo.
     var state = Int64(seed)
     func uniform() -> Double {

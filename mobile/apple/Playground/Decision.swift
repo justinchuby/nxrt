@@ -30,7 +30,7 @@ struct Decision: Sendable {
     return weights.map { $0 / sum }
   }
 
-  func analyze(root: URL, admission: HostAdmission, ticket: String, claim: String) async throws -> [String] {
+  func analyze(root: URL, admission: ConcurrencyLimiter, ticket: String, claim: String) async throws -> [String] {
     guard [ticket, claim].allSatisfy({ $0.utf8.count <= 1024 && !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
     else { throw LabError("Enter a ticket and a claim, each up to 1024 bytes.") }
     let hypotheses = ["This is about a payment.", "This is about a software problem.", "This is about sales.", claim]
@@ -62,7 +62,7 @@ struct Decision: Sendable {
 struct DecisionLab: View {
   let decision: Decision
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @Environment(\.scenePhase) private var phase
   @Binding var ticket: String
