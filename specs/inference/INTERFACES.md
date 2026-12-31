@@ -46,6 +46,11 @@ bindings. Program keys, ports and roles in qualified mappings cannot contain
 the separator. A driver may supply defaults, combine ports or transform
 values only as authorized by its contract.
 
+A required interface gates all entries, including direct invocation.
+A missing driver, required asset or unavailable role blocks admission.
+Transient resource pressure is checked when preparing the selected work.
+An optional interface cannot weaken a package-wide requirement.
+
 A contract defines role signatures, semantic units, parameter schema,
 required assets, driver effects, delivery, cancellation and error behavior.
 Validate these before admitting the interface. A known malformed contract

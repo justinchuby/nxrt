@@ -30,7 +30,7 @@ and a selector to the same reusable loop.
 
 - `inputs` maps formal values to enclosing values or typed literals.
   `outputs` maps publication ports to enclosing output ports with identical
-  types and publication families. Forward operations in order. A call does
+  types, publication families and revision protocol identities. Forward operations in order. A call does
   not buffer a stream into a tensor. Use an empty map for no publications.
 - `returns` exports ordinary values for further computation. Each definition
   entry specifies a source visible on every successful exit and its type.
@@ -44,7 +44,11 @@ and a selector to the same reusable loop.
   Its optional `slots` declare qualified types and a Boolean `successor`
   obligation. A call maps every formal slot to an actual slot on the bound
   component. The short string form denotes a component without slots.
-  Validate the actual graph's ports and lineage. No implicit state capture.
+  Validate the actual graph's ports and lineage. Reject extra slots.
+  Two formals may intentionally access the same logical slot through
+  separate invocations in program order. A substitution must preserve
+  that dependency. Never bind two slots of one invocation to the same
+  live writable resource.
 - A formal may require a versioned host `contract` for effectful behavior.
   Absent such a requirement, only declared slot access and pure computation
   are permitted. The binding cannot introduce undeclared effects or aliases.
@@ -130,5 +134,5 @@ execution, including the committed state observed by a later reader.
 | Missing body, cyclic reference or hidden effect | Reject before execution |
 
 A decoder is one instance. The same call mechanism can bind a solver and
-denoiser or compose nested forecast programs. No function identifier is
+denoiser or call a [forecast function](examples/forecast.yaml). No function identifier is
 mandatory for a core reader to optimize.

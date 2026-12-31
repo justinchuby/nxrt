@@ -1,6 +1,6 @@
 # Inference metadata and workflow design
 
-Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T08:47:48-08:00`
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T08:51:25-08:00`
 
 **Target architecture · v3** · [Specification](../../specs/INFERENCE_METADATA.md) · [Workflow Functions](../../specs/inference/FUNCTIONS.md) · [Application Interface Contract](../../specs/inference/INTERFACES.md)
 
@@ -143,6 +143,11 @@ flowchart TD
   Q -->|no| D["Decode latent_state"]
   D --> E["Emit image and final latent"]
 ```
+
+The [v3 forecast example](../../specs/inference/examples/forecast.yaml)
+uses the same idea. Its function forwards frame events and returns a final
+frame privately to a summary graph. The caller sees the series and score.
+Expanding the function must preserve both paths, including when paused.
 
 A zero-trip loop keeps the initial carried value. A component implements
 the solver equation. The interpreter needs no diffusion-specific step.
