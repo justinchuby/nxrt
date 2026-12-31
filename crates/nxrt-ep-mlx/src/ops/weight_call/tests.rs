@@ -10,7 +10,14 @@ use nxrt_loader::{Model, encode_model, load_model_ir_bytes};
 fn selected_model(op: &str, bank: weight_cases::Bank) -> anyhow::Result<Vec<u8>> {
     let source = weight_cases::graph(op, false, bank);
     let plan = replay_fixture(&source, "x", "y");
-    let call = lower(plan.last().unwrap()).unwrap_or_else(|| panic!("{op} was not selected"));
+    let node = plan.last().unwrap();
+    let spec = node.binding.unwrap().weight(node).unwrap();
+    assert_eq!(spec.name, op);
+    let mut changed = node.clone();
+    changed.qdq = None;
+    changed.packed_weight = None;
+    assert!(!changed.binding.unwrap().current(&changed));
+    let call = lower(node, spec).unwrap_or_else(|| panic!("{op} was not selected"));
     assert_eq!(call.op_type, op);
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -74,6 +81,7 @@ fn all_weight_selections_run_after_source_destruction() -> anyhow::Result<()> {
         assert_eq!(call.op_type, op);
         assert_eq!(call.domain, DOMAIN);
         assert_eq!(selected_name(&call), None);
+        assert_eq!(call.binding.unwrap().weight(&call).unwrap().name, op);
         let stream = Stream::new_default_gpu();
         let mut plan = Plan::new(vec![]);
         let mut ctx = TranslationContext::new(

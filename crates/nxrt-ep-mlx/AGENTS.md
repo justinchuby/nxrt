@@ -77,3 +77,10 @@ Extend the shared weight cases with a source graph, an independently
 authored private call and a numerical oracle. Exercise the selected call
 after ONNX serialization and source destruction on Metal. Reject malformed
 private attributes via the exclusive Native plugin.
+
+Bind versioned handlers after all descriptor rewrites in each graph body.
+Preserve the source registration for semantic state and valid live
+fallbacks. Never serialize a binding. Rebind a retargeted descriptor and
+keep live shape, routing and device checks in the implementation.
+For dispatch changes, compare both plugin builds with the same bench
+using the MLX ablation script's `--baseline-library` and `--runs`.

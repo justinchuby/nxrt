@@ -1,6 +1,8 @@
 """Exercise MLX weight dispatch through nxrt-bench and a fusion-ablation dylib."""
 import argparse
 import json
+import math
+import statistics
 import os
 import subprocess
 import tempfile
@@ -159,14 +161,9 @@ def source_cases(args, root):
             yield kind, rule, kernel, path
 
 
-def check(args, root, kind, rule, kernel, source=None):
-    label = source.stem if source else kind
-    if source:
-        path, feeds = source, ["--input", f"x={source.with_suffix('.bin')}"]
-    else:
-        path, feeds = fixture(kind, root)
+def measure(args, kind, rule, kernel, library, label, path, feeds):
     key = "mlx/" + rule
-    cmd = [args.bench, "ablate", "--ep", "mlx", "--library", args.library,
+    cmd = [args.bench, "ablate", "--ep", "mlx", "--library", library,
            "--model", path, "--fusion", key, "--exact", "--atol", "0", "--rtol", "0", *feeds]
     cmd += ["--warmup", "5", "--runs", str(args.runs)] if args.runs else ["--verify-only"]
     env = os.environ.copy()
@@ -178,13 +175,13 @@ def check(args, root, kind, rule, kernel, source=None):
         active, off = map(json.loads, run.stdout.splitlines())
     except ValueError as exc:
         raise RuntimeError(run.stdout + run.stderr) from exc
+    evidence = [(row.get("plan"), row.get("stats", {}).get(key)) for row in (active, off)]
     if kind.startswith("empty_"):
         stat = active["stats"][key]
         if (run.returncode != 1 or off["status"] != "unverified" or off["rules"] != [key]
                 or stat["proposals"] != 1 or stat["changed"] or rule + "/" in str(active["plan"])):
             raise RuntimeError(run.stdout + run.stderr)
-        print(json.dumps({"case": label, "rule": key, "dispatch": False}))
-        return
+        return {"case": label, "rule": key, "dispatch": False}, evidence
     marker = kernel if kind == "regional" else rule + "/" + kernel
     if marker not in str(active["plan"]) or active["stats"][key]["changed"] != 1:
         raise RuntimeError(run.stdout + run.stderr)
@@ -194,8 +191,7 @@ def check(args, root, kind, rule, kernel, source=None):
                 or "did not claim node #0" not in off["reason"]
                 or "(DequantizePacked)" not in off["reason"]):
             raise RuntimeError(run.stdout + run.stderr)
-        print(json.dumps({"case": label, "rule": key, "kernel": kernel, "disabled": "unsupported"}))
-        return
+        return {"case": label, "rule": key, "kernel": kernel, "disabled": "unsupported"}, evidence
     if run.returncode:
         raise RuntimeError(run.stdout + run.stderr)
     if (off["status"] != ("ok" if args.runs else "verified")
@@ -205,8 +201,41 @@ def check(args, root, kind, rule, kernel, source=None):
             or [(s["proposals"], s["changed"], s["skipped"])
                 for s in (active["stats"][key], off["stats"][key])] != [(1, 1, 0), (1, 0, 1)]):
         raise RuntimeError(run.stdout)
-    print(json.dumps({"case": label, "rule": key, "kernel": kernel,
-                      **{k: off[k] for k in ("max_abs", "default_ms", "disabled_ms") if k in off}}))
+    row = {"case": label, "rule": key, "kernel": kernel, "max_abs": off["max_abs"]}
+    if args.runs:
+        for metric in ("default_ms", "disabled_ms"):
+            value = off[metric]
+            if not math.isfinite(value) or value <= 0:
+                raise RuntimeError(f"{label}: invalid {metric} {value}")
+            row[metric] = value
+    return row, evidence
+
+
+def check(args, root, kind, rule, kernel, source=None):
+    label = source.stem if source else kind
+    if source:
+        path, feeds = source, ["--input", f"x={source.with_suffix('.bin')}"]
+    else:
+        path, feeds = fixture(kind, root)
+    if not args.baseline_library:
+        result, _ = measure(args, kind, rule, kernel, args.library, label, path, feeds)
+    else:
+        # Only the plugin changes. Keep the bench, model and input bytes fixed.
+        order = "ABBA"
+        trials = [measure(args, kind, rule, kernel, args.baseline_library if arm == "A" else args.library,
+                          label, path, feeds) for arm in order]
+        result, reference = trials[0]
+        if any(trace != reference for _, trace in trials[1:]):
+            raise RuntimeError(f"{result['case']}: plugin changed plans or rule counts")
+        # No timing for empty dispatch or a refused control.
+        if "default_ms" in result:
+            result = dict(result, order=order)
+            for metric in ("default_ms", "disabled_ms"):
+                samples = [row[metric] for row, _ in trials]
+                a = statistics.median((samples[0], samples[3]))
+                b = statistics.median(samples[1:3])
+                result[metric] = {"samples": samples, "baseline": a, "candidate": b, "ratio": b / a}
+    print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":
@@ -215,7 +244,10 @@ if __name__ == "__main__":
     parser.add_argument("--library", required=True)
     parser.add_argument("--runs", type=int, default=0)
     parser.add_argument("--strict-session", help="MLX strict_session test executable for all weight banks")
+    parser.add_argument("--baseline-library", help="compare plugin A to --library B in ABBA order")
     args = parser.parse_args()
+    if args.baseline_library and args.runs <= 0:
+        parser.error("paired plugin timings require positive --runs")
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
         cases = {**CASES, **{"empty_" + k: CASES[k] for k in ("gather", "conv", "lut4")}}

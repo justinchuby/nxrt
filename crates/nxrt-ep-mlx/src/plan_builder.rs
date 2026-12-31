@@ -722,7 +722,8 @@ fn build_graph(
         &graph_outputs,
     )?;
     for node in &mut nodes {
-        crate::ops::weight_call::prepare(node)?;
+        let weight = crate::ops::weight_call::prepare(node)?;
+        node.binding = Some(crate::registry::Binding::resolve(node, weight)?);
     }
     Ok(nodes)
 }

@@ -1906,6 +1906,7 @@ mod tests {
                 }],
                 subgraphs: Vec::new(),
                 qdq: None,
+                binding: None,
                 gdn_updates_cols: None,
                 #[cfg(feature = "fusion-ablation")]
                 lookup_rewrite: false,
