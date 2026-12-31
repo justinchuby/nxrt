@@ -15,6 +15,12 @@ accepts prepared tensor sessions keyed by graph path and a host allocator.
 Use `ProgramRuntime::run` with a program name or `project` with a direct
 interface. Supply a per-turn budget and cancellation probe. Host tensor
 results and ordered events become visible together on successful return.
+For opaque graphs use `ProgramRuntime::bind_with_state` with invocation
+sessions keyed by component and shared state owners for shared slots.
+The runtime keeps each turn private until its last cancellation check.
+Local checkpoints retain immutable slot values for the outgoing recovery
+closure. Use `fork` and `run_branch` for an independently writable cut.
+A checkpoint or branch stays with its issuing runtime.
 The package entry points, [published schema](../schema/README.md) and
 importers still target [v2](INFERENCE_METADATA_V2.md) during cutover.
 The YAML examples supply metadata only. Supply matching graphs for execution.

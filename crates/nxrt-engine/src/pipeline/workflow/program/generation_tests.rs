@@ -1,0 +1,191 @@
+use super::*;
+use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ir::{Attribute, TensorData};
+use nxrt_mobius::builder::{GraphBuilder, Limits as GraphLimits};
+use nxrt_session::{ExecutionProviderOrder, state::KvOwner};
+const SOURCE: &str = include_str!("../../../../../../specs/inference/examples/generate.yaml");
+const BUDGET: Budget = Budget {
+    instructions: 128,
+    events: 16,
+    bytes: 1024,
+};
+fn builder() -> GraphBuilder {
+    GraphBuilder::new(GraphLimits {
+        max_nodes: 24,
+        max_inline_bytes: 512,
+    })
+}
+fn decoder(owner: KvOwner) -> Result<InvocationSession> {
+    let mut g = builder();
+    let a = g.kv_state_input("past")?;
+    let x = g.input("token", DataType::Int64, vec![])?;
+    let mut lookup = |data: Vec<u8>| -> Result<_> {
+        let w = g.ops().constant(&TensorData::from_raw(
+            DataType::Float32,
+            vec![16, 1, 1, 1, 2],
+            data,
+        ))?;
+        Ok(g.ops().onnx("Gather", &[(&w).into(), (&x).into()], &[])?)
+    };
+    let row = lookup(
+        (0..16)
+            .flat_map(|i| [i as f32; 2])
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+    )?;
+    let zero = lookup(vec![0; 128])?;
+    let next = a.append(&mut g.ops(), &row, &row)?;
+    let mean = next.attention(&mut g.ops(), &zero, None)?;
+    let logits = g.ops().reshape_to(&mean, &[2])?;
+    g.kv_state_output("present", &next)?;
+    g.output("logits", &logits)?;
+    Ok(InvocationSession::new(
+        g.finish()?,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new()?)),
+        &[("past", owner)],
+    )?)
+}
+fn selector() -> Result<InferenceSession> {
+    let mut g = builder();
+    let x = g.input("logits", DataType::Float32, vec![2.into()])?;
+    let total = g.ops().onnx(
+        "ReduceSum",
+        &[(&x).into()],
+        &[("keepdims", Attribute::Int(0))],
+    )?;
+    let sum = g.ops().cast(&total, DataType::Int64)?;
+    let six = g.ops().constant(&TensorData::from_raw(
+        DataType::Int64,
+        vec![],
+        6i64.to_le_bytes().to_vec(),
+    ))?;
+    let nine = g.ops().constant(&TensorData::from_raw(
+        DataType::Int64,
+        vec![],
+        9i64.to_le_bytes().to_vec(),
+    ))?;
+    let token = g.ops().sub(&sum, &six)?;
+    let more = g
+        .ops()
+        .onnx("Less", &[(&token).into(), (&nine).into()], &[])?;
+    g.output("token", &token)?;
+    g.output("more", &more)?;
+    Ok(InferenceSession::from_graph(g.finish()?)?)
+}
+fn generate(source: &str) -> Result<ProgramRuntime> {
+    with_owner(source, KvOwner::dense(16.try_into()?))
+}
+fn with_owner(source: &str, owner: KvOwner) -> Result<ProgramRuntime> {
+    let greedy = selector()?;
+    let allocator = greedy.host_tensor_allocator()?;
+    ProgramRuntime::bind_with_state(
+        parse(source, Limits::default())?,
+        Names::from([("graphs/greedy.onnx".into(), greedy)]),
+        Names::from([("decoder".into(), decoder(owner)?)]),
+        Names::new(),
+        allocator,
+    )
+}
+fn turn(
+    rt: &mut ProgramRuntime,
+    start: i64,
+    n: i64,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<i64>> {
+    let result = rt.project(
+        "generate_ids",
+        Names::from([
+            ("start".into(), Tensor::from_i64(&[], &[start])?),
+            ("limit".into(), Tensor::from_i64(&[], &[n])?),
+        ]),
+        BUDGET,
+        cancel,
+    )?;
+    Ok(result
+        .events
+        .iter()
+        .map(|(_, t)| t.to_vec_i64()[0])
+        .collect())
+}
+fn history(rt: &ProgramRuntime) -> Result<Vec<f32>> {
+    let [key, value] = rt.state("history")?.export()?;
+    assert_eq!(key.to_vec_f32(), value.to_vec_f32());
+    Ok(key.to_vec_f32().into_iter().step_by(2).collect())
+}
+#[test]
+fn generate_publishes_consumed_history_only() -> Result<()> {
+    for (n, tokens, past) in [
+        (0, vec![], vec![]),
+        (1, vec![8], vec![7.]),
+        (3, vec![8, 9], vec![7., 8.]),
+    ] {
+        let mut rt = generate(SOURCE)?;
+        assert_eq!(turn(&mut rt, 7, n, &|| false)?, tokens);
+        assert_eq!(history(&rt)?, past);
+    }
+    Ok(())
+}
+#[test]
+fn abort_after_second_candidate_and_retry() -> Result<()> {
+    let mut rt = generate(SOURCE)?;
+    let polls = std::cell::Cell::new(0);
+    let error = turn(&mut rt, 7, 3, &|| {
+        polls.set(polls.get() + 1);
+        polls.get() == 9
+    })
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("cancelled"));
+    assert!(history(&rt)?.is_empty());
+    assert_eq!(turn(&mut rt, 7, 3, &|| false)?, [8, 9]);
+    assert_eq!(turn(&mut rt, 9, 1, &|| false)?, [10]);
+    assert_eq!(history(&rt)?, [7., 8., 9.]);
+    Ok(())
+}
+
+#[test]
+fn same_program_accepts_paged_storage_and_checks_the_graph_lineage() -> Result<()> {
+    use crate::native_decode::PagedKvStore;
+    use nxrt_kv::{KvDType, LayerTensorConfig, PagedKvCache};
+    let store = PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(
+        2,
+        KvDType::F32,
+        vec![LayerTensorConfig::with_widths(1, 2, 2)],
+        16,
+    ))?;
+    let mut rt = with_owner(SOURCE, KvOwner::with_store(16.try_into()?, Arc::new(store)))?;
+    assert_eq!(turn(&mut rt, 7, 3, &|| false)?, [8, 9]);
+    assert_eq!(history(&rt)?, [7., 8.]);
+    let bad = generate(&SOURCE.replace("successor: present", "successor: wrong"))
+        .err()
+        .unwrap();
+    assert!(format!("{bad:#}").contains("successor"));
+    Ok(())
+}
+
+#[test]
+fn branch_isolation_and_owner_checked_restore() -> Result<()> {
+    let mut rt = generate(SOURCE)?;
+    turn(&mut rt, 7, 1, &|| false)?;
+    let pin = rt.checkpoint("history")?;
+    let mut fork = rt.fork("history")?;
+    let request = Names::from([
+        ("start".into(), Tensor::from_i64(&[], &[8])?),
+        ("limit".into(), Tensor::from_i64(&[], &[1])?),
+    ]);
+    rt.run_branch(&mut fork, "generate", request, BUDGET, &|| false)?;
+    assert_eq!(
+        fork.state("history")?.export()?[0].to_vec_f32(),
+        [7., 7., 8., 8.]
+    );
+    assert_eq!(history(&rt)?, [7.]);
+    turn(&mut rt, 9, 1, &|| false)?;
+    let other = generate(SOURCE)?;
+    assert!(rt.restore(&other.checkpoint("history")?).is_err());
+    assert_eq!(history(&rt)?, [7., 9.]);
+    rt.restore(&pin)?;
+    assert_eq!(history(&rt)?, [7.]);
+    let no_fork = generate(&SOURCE.replace("fork: true", "fork: false"))?;
+    assert!(no_fork.fork("history").is_err());
+    Ok(())
+}
