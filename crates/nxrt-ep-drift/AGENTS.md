@@ -210,5 +210,8 @@ arithmetic producers that could still fuse with a reduction.
 When adding a post-binding fixture, declare each expected source control
 and count in graph/replay/controls.rs. Keep required decoders invariant.
 Use the provider registry for source passes and compare committed plans.
-Include the exact fixture in the Metal CI replay list. Document which
-ports have active versus disabled numerical evidence.
+Include the exact fixture in the Metal CI replay list. Compare every
+optional call across enabled, individually disabled and reloaded plans.
+Pass mixed inputs via bound_with_inputs in logical port order. Rebuild
+physical spans for each plan and validate any private status output
+before comparing public ports. Keep independent numerical references.

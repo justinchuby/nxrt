@@ -2234,8 +2234,20 @@ in the internal test policy.
 | --- | --- |
 | ConvChannelParts, ConvInputPrefix, Filter, GroupSwish, LinearAttention, ResizeConv, StreamProjectionSlices, TokenMajorConv, Writeback | Compare every FP32 output in both plans with deterministic input data, using absolute and relative tolerance 1e-5. |
 | NormalizedRouter | Compare weights with the same tolerance and INT64 routing indices bit for bit. |
-| PackedRhsScores, RoutedExpert, SharedDown, SparseAttention, StreamTail | Plan and counter checks only for disablement. The original replay fixtures use specialized inputs. |
+| PackedRhsScores | FP16 keys and INT64 mask. Require identical negative infinity for masked entries and absolute error below 1e-4 for finite entries. |
+| RoutedExpert, SharedDown | Execute the actual packed expert banks. Require bitwise FP32 equality for routed output and absolute error below 1e-4 for shared down projection. |
+| SparseAttention | Feed FP8 keys and values with duplicate, invalid and padded indices for one and six queries. Compare each control separately with absolute and relative tolerance 1e-5. |
+| StreamTail | Check BF16, FP16 and Q8 projections with absolute error below 1e-5. |
 | AffineEmbedding, AffineProjection | Required decoder invariance, no disabled kernel comparison. |
+
+For all 15 optional calls compare every source output both with exact
+disablement and with a fresh compile after ONNX reload. Rebuild physical
+input spans from each executable's own slot and byte range. For mixed
+ports use the [decoder fixtures](../../crates/nxrt-ep-drift/src/drift/tests/decoder_block.rs)
+directly. The host adapter transports raw words without converting packed
+values to floating point. For checked indexing, validate the backend status
+word before reading the public results. Caller-specific references remain
+independent of these cross-plan checks.
 
 Run the exact `replay_tests` array in [Drift CI](../../.github/workflows/drift-ep.yml)
 with the fusion-ablation release build and Metal backend. The CI gate

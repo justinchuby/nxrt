@@ -4,6 +4,14 @@ use super::*;
 mod controls;
 
 pub(in crate::drift) fn bound(source: Graph, expected: &str) -> anyhow::Result<Graph> {
+    bound_with_inputs(source, expected, &[])
+}
+
+pub(in crate::drift) fn bound_with_inputs(
+    source: Graph,
+    expected: &str,
+    feeds: &[&[u8]],
+) -> anyhow::Result<Graph> {
     let path = std::env::var_os(crate::BACKEND_PATH)
         .ok_or_else(|| anyhow::anyhow!("select a Metal backend for {expected} replay"))?;
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
@@ -11,7 +19,7 @@ pub(in crate::drift) fn bound(source: Graph, expected: &str) -> anyhow::Result<G
     let info = device.info()?;
     let subgroup = info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
     let limit = crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT;
-    controls::check(&backend.primitive_api, &source, expected, limit)?;
+    let baseline = controls::check(&backend.primitive_api, &source, expected, limit, feeds)?;
     let bytes = {
         let api = Api {
             ablation: device.api().ablation.staged(),
@@ -71,7 +79,13 @@ pub(in crate::drift) fn bound(source: Graph, expected: &str) -> anyhow::Result<G
     // Exercise the actual compiler entry. Fixture execution below uses a
     // different device and can also exercise lazy binding or row validation.
     let before = plan::DISCOVERIES.with(|n| n.get());
-    compile_graph(&|_| false, &device, &graph, limit, &[], None)?;
+    let (exe, status, bindings, rows) =
+        compile_graph(&|_| false, &device, &graph, limit, &[], None)?;
+    if let Some(baseline) = baseline {
+        assert!(rows.is_empty());
+        let actual = controls::execute(&graph, &exe, &status, &bindings, feeds)?;
+        controls::compare(&graph, expected, "reload", &baseline, actual);
+    }
     anyhow::ensure!(
         plan::DISCOVERIES.with(|n| n.get()) == before,
         "rediscovered {expected} after deserialization: {ops:?}"
