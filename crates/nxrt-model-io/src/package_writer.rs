@@ -1,4 +1,5 @@
 //! Portable directory export. The workflow owns the artifact name.
+pub mod program;
 use anyhow::{Context, Result, ensure};
 pub use nxrt_loader::ModelFormat;
 use nxrt_metadata::{ComponentImplementation, InferenceMetadata};
@@ -254,11 +255,19 @@ fn publish<'a>(
         .chain([METADATA])
     {
         ensure!(
-            Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
-                && !name.contains(['/', '\\', ':'])
+            nxrt_metadata::schema::is_package_artifact_path(name)
                 && members.insert(name.to_ascii_lowercase()),
-            "invalid or duplicate package member {name:?}, use unique bare filenames"
+            "invalid or duplicate package member {name:?}, use unique package-relative paths"
         );
+    }
+    for member in &members {
+        for (i, _) in member.match_indices('/') {
+            ensure!(
+                !members.contains(&member[..i]),
+                "package file {} conflicts with directory in {member}",
+                &member[..i]
+            );
+        }
     }
     let encode = |name: &str, model: &nxrt_loader::Model<'_>| -> Result<Vec<u8>> {
         let format = ModelFormat::for_path(Path::new(name));
@@ -313,7 +322,14 @@ fn publish<'a>(
     let dir = root.join("portable");
     fs::create_dir(&dir).with_context(|| format!("create variant {}", dir.display()))?;
     let write = |name: &str, bytes: &[u8]| -> Result<()> {
-        fs::File::create_new(dir.join(name))?.write_all(bytes)?;
+        let file = dir.join(name);
+        let parent = file.parent().context("missing package member directory")?;
+        fs::create_dir_all(parent)?;
+        ensure!(
+            parent.canonicalize()?.starts_with(dir.canonicalize()?),
+            "asset path {name} escapes the package"
+        );
+        fs::File::create_new(file)?.write_all(bytes)?;
         Ok(())
     };
     for (name, model) in graphs {

@@ -73,6 +73,14 @@ for all peer programs. Independent model variants may have different documents.
   handles. Preserve shared ownership without requiring duplicate payloads.
   A package cannot grant permission to load code.
 
+Use [program I/O](../../crates/nxrt-model-io/src/package_writer/program.rs)
+to publish a checked product. `write` projects graph names from their
+component identities. `open` loads every graph and its weights from one
+mapping scope. Pass the primary component explicitly. Use `open_with_assets`
+with the names and aggregate budget required by the selected contract.
+Only requested auxiliary assets are retained in the reopened product.
+An export with external bindings by name needs those bindings separately.
+
 ## Conformance
 
 Import a real source fixture, execute the checked assembly, publish, move
