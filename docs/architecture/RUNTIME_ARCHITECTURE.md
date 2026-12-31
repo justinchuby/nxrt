@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T07:57:07-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T08:09:45-08:00`
 
 **Any Model, Anywhere.**
 
@@ -408,7 +408,7 @@ Keep preferences in deployment configuration. A required device restriction
 must be honored or rejected. A preference can yield to a cheaper legal plan.
 A transfer is explicit in the lowered execution plan. Never serialize the
 current machine's transfers, memory budget, page geometry or queue order as
-portable workflow semantics. See [metadata](../genai/MODEL_METADATA.md) and
+portable workflow semantics. See [inference metadata and workflow design](INFERENCE_METADATA.md) and
 [workflow policy components](../genai/WORKFLOW_POLICY_COMPONENTS.md).
 
 ## How much compiler does a provider need?

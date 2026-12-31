@@ -195,8 +195,8 @@ Admission is fail-closed:
 1. schema and semantic validation reject unknown core fields, missing values,
    invalid control flow, incompatible ports, undeclared effects, and malformed
    state;
-2. the workflow manifest declares every required capability, including those
-   derived from its structure;
+2. the reader derives requirements from workflow structure and checks
+   explicit contracts such as adapter ABIs and required extensions;
 3. known contracts enforce exact versions/actions/binding obligations;
 4. component substitution must satisfy contract, port ABI, effects, state,
    and equivalence;
@@ -646,7 +646,7 @@ adapters:
           weight_key: layers.0.attention.q_proj
 ```
 
-### Runtime target discovery intent (schema v1.22)
+### Runtime target discovery intent
 
 `targets.kind: discover` declares an unresolved source contract, with the exact decoder
 `component`, `source_identity` (`exact_initializer_names` or
