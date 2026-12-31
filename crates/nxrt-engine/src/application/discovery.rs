@@ -745,9 +745,12 @@ impl TensorModel {
         inputs: &[(&str, &nxrt_session::Tensor)],
     ) -> Result<crate::pipeline::WorkflowExecutionPlan<'_>> {
         let args = self.arguments(inputs)?;
-        super::validate_args(&self.0.io, &args)?;
-        let request = super::tensor_request(&self.0.io, args)?;
-        let plan = self.0.engine.prepare_pipeline(request)?;
+        let super::Backend::Workflow { engine, io, .. } = &mut self.0.backend else {
+            bail!("forecast results are finite, use ApplicationModel::run");
+        };
+        super::validate_args(io, &args)?;
+        let request = super::tensor_request(io, args)?;
+        let plan = engine.prepare_pipeline(request)?;
         crate::execution_metrics::uncovered_operation();
         Ok(plan)
     }

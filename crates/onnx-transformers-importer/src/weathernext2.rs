@@ -4,7 +4,7 @@ use crate::{
     family_registry::FamilyRegistration, open_checkpoint_weights,
 };
 use anyhow::{Context, Result, ensure};
-use nxrt_ir::{DataType, Graph};
+use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
@@ -111,16 +111,28 @@ fn export(
         &files,
         admission,
     )?;
-    let graph = component.into_parts().0;
-    let metadata = target
-        .artifact()
-        .map(|name| metadata(&graph, name, program))
-        .transpose()?;
+    if let Some(artifact) = target.artifact() {
+        let mut declaration = nxrt_mobius::assembly::program::direct_program(
+            "step",
+            "forecast",
+            artifact,
+            component.graph(),
+        )?;
+        if let Some(physical) = program {
+            declaration.interfaces.insert(
+                "forecast".into(),
+                physical.interface("step").map_err(anyhow::Error::msg)?,
+            );
+        }
+        let product = nxrt_mobius::assembly::ModelAssembly::new("forecast", component, weights)
+            .finish_program(declaration.check(Default::default())?)?;
+        return Ok(crate::CheckpointExport::Programs(Box::new(product)));
+    }
     Ok(crate::CheckpointExport::Single(Box::new(
         crate::SingleGraphExport {
-            graph,
+            graph: component.into_parts().0,
             weights,
-            metadata,
+            metadata: None,
         },
     )))
 }
@@ -442,71 +454,6 @@ impl Config {
         );
         Ok(net)
     }
-}
-
-/// Declare a stateless step. The shared mesh mask has no ensemble axis.
-fn metadata(
-    graph: &Graph,
-    artifact: &str,
-    program: Option<nxrt_metadata::application::ApplicationProgram>,
-) -> Result<nxrt_metadata::InferenceMetadata> {
-    use nxrt_metadata::{
-        BatchLayout, ComponentPorts, MetadataBuilder, WorkflowBuilder, WorkflowEmitMode,
-        WorkflowOutputRole,
-    };
-    use nxrt_mobius::assembly::tensor_contract;
-    let mut ports = ComponentPorts::default();
-    let mut builder = WorkflowBuilder::new();
-    let mut inputs = BTreeMap::new();
-    for &id in graph.inputs() {
-        let name = graph
-            .value(id)
-            .name
-            .clone()
-            .context("forecast graph input missing name")?;
-        let contract = tensor_contract(
-            graph,
-            id,
-            if name == "attention_mask" {
-                BatchLayout::Shared
-            } else {
-                BatchLayout::RequestAligned { axis: 0 }
-            },
-        )?;
-        builder = builder.application_input(&name, &name, contract.clone());
-        ports.inputs.insert(name.clone(), contract);
-        inputs.insert(name.clone(), name);
-    }
-    let &id = graph
-        .outputs()
-        .first()
-        .context("missing forecast prediction")?;
-    let contract = tensor_contract(graph, id, BatchLayout::RequestAligned { axis: 0 })?;
-    ports.outputs.insert("prediction".into(), contract.clone());
-    let mut flow = builder
-        .onnx_component("forecast", artifact, ports)
-        .output("prediction", WorkflowOutputRole::Tensor, contract)
-        .invoke(
-            "forecast",
-            inputs,
-            [("prediction".into(), "result".into())].into(),
-        )
-        .emit("prediction", "result", WorkflowEmitMode::Replace)
-        .build()?;
-    // The graph accepts independent rows on the symbolic leading axis.
-    // No other dimension varies across rows and the mask is shared.
-    flow.components
-        .get_mut("forecast")
-        .context("missing forecast component")?
-        .batch_capacity = Some(Default::default());
-    let mut builder = MetadataBuilder::new().workflow(flow);
-    if let Some(application) = program {
-        builder = builder.preprocessing(nxrt_metadata::schema::PreprocessingSpec {
-            application: Some(application),
-            ..Default::default()
-        });
-    }
-    Ok(builder.build()?)
 }
 
 fn validate_indices(

@@ -43,13 +43,13 @@ pub(super) fn program(dir: &Path, c: &Config) -> Result<ApplicationProgram> {
         dir,
         "preprocessor_config.json",
         1024 * 1024,
-    )?)
+    ).context("supply preprocessor_config.json from the same checkpoint for a physical forecast package")?)
     .context("supply the matching feature extractor for a physical forecast package")?;
     let defaults: Defaults = serde_json::from_slice(&read_checkpoint_metadata(
         dir,
         "generation_config.json",
         1024 * 1024,
-    )?)
+    ).context("supply generation_config.json from the same checkpoint for a physical forecast package")?)
     .context("supply num_steps and num_members in generation_config.json")?;
     ensure!(
         p.input_variables == c.input_variables

@@ -6,6 +6,13 @@ supported local checkpoint. The Rust entry point `import_for_export` reads
 Supply an artifact name to include workflow metadata for the graph.
 See the [examples](../../examples/) for input preparation and inference.
 
+## Regular grid forecasts
+
+[WeatherNext 2](../../examples/weathernext2/) returns `CheckpointExport::Programs`
+for metadata requests. Its public v3 step accepts normalized tensors. A package
+also requires matching processor and generation settings and the mesh mask
+to expose physical fields through `pkg.nxrt.regular_grid@1`.
+
 ## Causal decoders
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers

@@ -17,12 +17,34 @@ pub struct ForecastLimits {
 /// generator and physical fields. Only a complete forecast is returned.
 pub struct GridForecast<'a> {
     runtime: &'a mut ProgramRuntime,
+    plan: ForecastPlan,
+}
+
+pub(super) struct ForecastPlan {
     entry: String,
     program: ApplicationProgram,
     io: ApplicationIo,
 }
 impl<'a> GridForecast<'a> {
     pub fn bind(runtime: &'a mut ProgramRuntime, key: &str) -> Result<Self> {
+        let plan = ForecastPlan::bind(runtime, key)?;
+        Ok(Self { runtime, plan })
+    }
+    pub fn io(&self) -> &ApplicationIo {
+        &self.plan.io
+    }
+    pub fn run(
+        &mut self,
+        args: Inputs,
+        limits: ForecastLimits,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Fields> {
+        self.plan.run(self.runtime, args, limits, cancelled)
+    }
+}
+
+impl ForecastPlan {
+    pub(super) fn bind(runtime: &ProgramRuntime, key: &str) -> Result<Self> {
         let package = runtime.package();
         package
             .interfaces()
@@ -36,18 +58,17 @@ impl<'a> GridForecast<'a> {
             ApplicationProgram::from_interface(view, &doc.programs).map_err(anyhow::Error::msg)?;
         let entry = view.program.clone().context("supply a public grid step")?;
         let io = program.io().map_err(anyhow::Error::msg)?;
-        Ok(Self {
-            runtime,
-            entry,
-            program,
-            io,
-        })
+        Ok(Self { entry, program, io })
     }
-    pub fn io(&self) -> &ApplicationIo {
+    pub(super) fn transform(&self) -> &Transform {
+        &self.program.transform
+    }
+    pub(super) fn io(&self) -> &ApplicationIo {
         &self.io
     }
-    pub fn run(
-        &mut self,
+    pub(super) fn run(
+        &self,
+        runtime: &mut ProgramRuntime,
         args: Inputs,
         limits: ForecastLimits,
         cancelled: &dyn Fn() -> bool,
@@ -62,7 +83,7 @@ impl<'a> GridForecast<'a> {
         );
         ensure!(!cancelled(), "forecast cancelled before grid allocation");
         let Transform::RegularGrid(spec) = &self.program.transform;
-        let allocator = self.runtime.allocator();
+        let allocator = runtime.allocator();
         let mut grid = grid::bind(spec, &bound, steps, Some((limits, allocator.clone())))?;
         for i in 0..steps {
             ensure!(!cancelled(), "forecast cancelled before step {}", i + 1);
@@ -80,8 +101,7 @@ impl<'a> GridForecast<'a> {
                     ))
                 })
                 .collect::<Result<_>>()?;
-            let results = self
-                .runtime
+            let results = runtime
                 .run(&self.entry, feeds, limits.step, cancelled)
                 .with_context(|| format!("grid step {}", i + 1))?;
             grid.consume_tensor(
@@ -95,4 +115,78 @@ impl<'a> GridForecast<'a> {
         ensure!(!cancelled(), "forecast cancelled before result publication");
         Ok(grid.finish())
     }
+}
+
+#[test]
+#[ignore = "set NXRT_GRID_PACKAGE to a physical forecast package with state and seconds_since_epoch inputs"]
+fn physical_checkpoint() -> Result<()> {
+    use super::{ApplicationModel, Argument};
+    use nxrt_metadata::schema::FieldSource;
+    use nxrt_session::Tensor;
+    use std::path::Path;
+
+    fn predict(path: &Path) -> Result<Fields> {
+        let mut model = ApplicationModel::open(path, Default::default())?;
+        let description: serde_json::Value = serde_json::from_str(&model.describe_json()?)?;
+        let Transform::RegularGrid(g) = serde_json::from_value(description["transform"].clone())?;
+        let mut state = Fields::new();
+        for field in g.inputs.iter().filter(|f| !f.source.forcing()) {
+            let mut shape = if field.source == FieldSource::History {
+                vec![1, g.history]
+            } else {
+                vec![]
+            };
+            if field.scale.len() > 1 {
+                shape.push(field.scale.len());
+            }
+            shape.extend([g.height, g.width]);
+            let data: Vec<_> = field
+                .mean
+                .iter()
+                .flat_map(|&x| std::iter::repeat_n(x, g.height * g.width))
+                .cycle()
+                .take(shape.iter().product())
+                .collect();
+            state.insert(field.name.clone(), Tensor::from_f32(&shape, &data)?);
+        }
+        let values = model.run(
+            [
+                ("state".into(), Argument::Fields(state)),
+                (
+                    "seconds_since_epoch".into(),
+                    Argument::Tensor(Tensor::from_i64(&[1], &[1728280800])?),
+                ),
+            ]
+            .into(),
+        )?;
+        assert_eq!(values.len(), g.targets.len());
+        for target in &g.targets {
+            let value = &values[&target.name];
+            let mut shape = vec![1, 1, 1];
+            if target.scale.len() > 1 {
+                shape.push(target.scale.len());
+            }
+            shape.extend([g.height, g.width]);
+            assert_eq!(value.shape, shape);
+            assert!(
+                value.to_vec_f32().iter().all(|v| v.is_finite()),
+                "{}",
+                target.name
+            );
+        }
+        eprintln!("{} fields from {}", values.len(), path.display());
+        Ok(values)
+    }
+    let actual = predict(Path::new(
+        &std::env::var_os("NXRT_GRID_PACKAGE").context("supply NXRT_GRID_PACKAGE")?,
+    ))?;
+    if let Some(reference) = std::env::var_os("NXRT_GRID_REFERENCE") {
+        let expected = predict(Path::new(&reference))?;
+        assert_eq!(actual.len(), expected.len());
+        for (name, value) in actual {
+            assert_eq!(value.shape, expected[&name].shape);
+            assert!(value.to_vec_f32() == expected[&name].to_vec_f32(), "{name}");
+        }
+    }
+    Ok(())
 }

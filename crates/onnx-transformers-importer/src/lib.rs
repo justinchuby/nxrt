@@ -501,6 +501,15 @@ pub struct ImportedCheckpoint {
 
 /// A source-bound graph and optional workflow, ready for the shared package writer.
 pub enum CheckpointExport {
+    /// A final set of graphs and the checked v3 declaration.
+    Programs(
+        Box<
+            nxrt_mobius::assembly::ModelArtifact<
+                WeightStore,
+                nxrt_metadata::program::resolve::ResolvedPackage,
+            >,
+        >,
+    ),
     Single(Box<SingleGraphExport>),
     Assembly(Box<nxrt_mobius::assembly::ModelArtifact<WeightStore>>),
 }

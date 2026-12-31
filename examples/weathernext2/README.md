@@ -25,6 +25,16 @@ defaults. The mask is external ONNX initializer data, mapped with the weights
 once per session. Keep the default weight export for a standalone package.
 `--exclude-weights` creates references that require the original backing files.
 
+The v3 declaration exposes a public normalized tensor program named `step`.
+The optional `forecast` interface binds physical fields, clock features and
+ensemble generation to this program. A loose export with `--metadata-out`
+declares only the normalized step and requires the attention mask as an input.
+Without a metadata request the loose graph has no inference declaration.
+
+To smoke test an exported package with field means and a fixed clock on CPU,
+run `NXRT_GRID_PACKAGE=forecast cargo test -p nxrt-engine --lib physical_checkpoint -- --ignored`.
+Set `NXRT_GRID_REFERENCE` to a second package to compare every predicted field.
+
 The Python runtime needs nxrt and NumPy. This example uses xarray and a NetCDF
 reader for physical observations. The last two commands render the video.
 

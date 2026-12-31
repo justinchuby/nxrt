@@ -164,8 +164,21 @@ def check_package(directory, cfg, cli, mask, model):
     )
     assert wrong.returncode and "disagree" in wrong.stderr and not package.exists()
     processor.write_text(json.dumps(config))
+    for name in ("preprocessor_config.json", "generation_config.json", "attention_mask.safetensors"):
+        file = directory / name
+        hidden = file.rename(file.with_suffix(".missing"))
+        try:
+            result = subprocess.run(
+                [cli, "import", directory, "--package-dir", package],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert result.returncode and name in result.stderr and not package.exists()
+        finally:
+            hidden.rename(file)
     subprocess.run([cli, "import", directory, "--package-dir", package], check=True)
-    graph = onnx.load(package / "portable/model.onnx", load_external_data=False).graph
+    graph = onnx.load(package / "portable/graph-0.onnx", load_external_data=False).graph
     assert [v.name for v in graph.input] == [
         "grid_features",
         "global_features",
@@ -296,7 +309,7 @@ def check_package(directory, cfg, cli, mask, model):
     # package's application bindings determine how requests are interpreted.
     sidecar = package / "portable/inference_metadata.json"
     metadata = json.loads(sidecar.read_text())
-    ports = metadata["preprocessing"]["application"]["inputs"]
+    ports = metadata["interfaces"]["forecast"]["parameters"]["inputs"]
     ports["cycles"] = ports.pop("steps") | {"default": 1, "maximum": 1}
     ports["samples"] = ports.pop("members") | {"default": 1}
     ports["initial"] = ports.pop("state")
@@ -315,7 +328,7 @@ def check_package(directory, cfg, cli, mask, model):
         {"duplicate": ports["cycles"]},
         {"cycles": ports["cycles"] | {"minimum": 0}},
     ):
-        metadata["preprocessing"]["application"]["inputs"] = ports | invalid
+        metadata["interfaces"]["forecast"]["parameters"]["inputs"] = ports | invalid
         sidecar.write_text(json.dumps(metadata))
         with pytest.raises(ValueError):
             nxrt.load(package)
