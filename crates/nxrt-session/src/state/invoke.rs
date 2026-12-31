@@ -40,7 +40,7 @@ pub use slots::{
 mod replacement;
 pub use replacement::RowReplacement;
 mod value;
-pub(super) use value::SnapshotIdentity;
+pub use value::SnapshotIdentity;
 pub use value::{
     ExactKvPrefixes, HostTransferFootprint, KvAppendBatch, KvAppendFootprint, KvBlocks, KvDirect,
     KvExport, KvImport, KvOwner, KvRowAccess, KvRowStore, KvTransfer, ProjectedKv, RowAppend,
