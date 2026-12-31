@@ -699,3 +699,108 @@ pub(super) fn video_patch(
     };
     Ok(b.convolution_2d(&data, &weight, bias.as_ref(), &desc)?)
 }
+
+// Convert an overlapping time window to channels in the filter's original
+// [C, KT] order. Fold independent output frames into batch so spatial taps
+// never cross frame boundaries.
+pub(super) fn volume_conv(
+    g: &Source,
+    b: &Builder,
+    node: &Node,
+    x: &Tensor,
+    out: ValueId,
+) -> Result<Tensor> {
+    let [Some(data), Some(filter), rest @ ..] = node.inputs() else {
+        return Err("volume Conv requires data and filter".into());
+    };
+    let [n, c, t, h, w] = dims(g, *data)?[..] else {
+        return Err("expected NCTHW input".into());
+    };
+    let [o, ic, k, kh, kw] = dims(g, *filter)?[..] else {
+        return Err("expected OICTHW filter".into());
+    };
+    // Bound the number of overlapping slices and activation expansion.
+    if !node.is_default_domain()
+        || g.value(*data).dtype() != DataType::Float32
+        || g.value(*filter).dtype() != DataType::Float32
+        || g.value(out).dtype() != DataType::Float32
+        || c != ic
+        || k == 0
+        || k > 3
+        || x.shape() != [n, c, t * h, w]
+    {
+        return Err("volume Conv needs dense FP32 frames and matching channels with at most three temporal taps".into());
+    }
+    let mut spatial = node.clone();
+    let mut front = 0;
+    for (key, a) in &node.attributes {
+        let values = match (key.as_str(), a.as_ints()) {
+            ("kernel_shape", Some([kt, y, x])) if *kt == k as i64 => vec![*y, *x],
+            ("strides" | "dilations", Some([1, y, x])) => vec![*y, *x],
+            ("pads", Some([before, top, left, 0, bottom, right]))
+                if *before == 0 || *before == k as i64 - 1 =>
+            {
+                front = *before as usize;
+                vec![*top, *left, *bottom, *right]
+            }
+            ("group", _) if a.as_int() == Some(1) => continue,
+            ("auto_pad", _) if a.as_str() == Some("NOTSET") => continue,
+            _ => {
+                return Err("volume Conv requires explicit spatial padding and unit temporal stride and dilation".into());
+            }
+        };
+        spatial
+            .attributes
+            .insert(key.clone(), nxrt_ir::Attribute::Ints(values));
+    }
+    let t = t
+        .checked_add(front)
+        .filter(|&v| v >= k)
+        .ok_or("invalid temporal Conv extent")?;
+    let depth = t - k + 1;
+    let channels = c.checked_mul(k).ok_or("volume channel overflow")?;
+    let shape = [o, channels, kh, kw];
+    let desc = lower::convolution_descriptor(&spatial, false, shape)?;
+    let input_shape = [n * depth, channels, h, w];
+    let [_, _, oh, ow] = desc.output_shape(input_shape, shape)?;
+    if dims(g, out)? != [n, o, depth, oh, ow] {
+        return Err("volume Conv output shape mismatch".into());
+    }
+    let weight = projection::projection_constant(g, b, *filter, &shape, false)?;
+    let bias = match rest {
+        [] | [None] => None,
+        [Some(v)] if g.value(*v).dtype() == DataType::Float32 && dims(g, *v)? == [o] => {
+            Some(projection::projection_constant(g, b, *v, &[o], false)?)
+        }
+        _ => return Err("volume Conv requires an optional constant channel bias".into()),
+    };
+    if k == 1 && kh == 1 && kw == 1 && desc.padding == [0; 4] && desc.strides == [1; 2] {
+        return Ok(b.convolution_2d(x, &weight, bias.as_ref(), &desc)?);
+    }
+    // The physical height stacks complete frames. A zero prefix therefore
+    // adds temporal history without altering any spatial boundary.
+    let padded;
+    let x = if front == 0 {
+        x
+    } else {
+        let rows = front.checked_mul(h).ok_or("volume padding overflow")?;
+        padded = b.pad(x, [rows, 0, 0, 0], ane::PadFillMode::Constant, 0.)?;
+        &padded
+    };
+    let taps = if k == 1 || depth == 1 {
+        *x
+    } else {
+        let planes = b.reshape(x, [n * c, t, h, w])?;
+        let windows = (0..k)
+            .map(|i| b.slice(&planes, [0, i, 0, 0], [n * c, depth, h, w]))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        b.concat(&windows.iter().collect::<Vec<_>>(), 1, false)?
+    };
+    let frames = b.reshape(&taps, [n, channels, depth, h * w])?;
+    let frames = b.transpose(&frames, [0, 2, 1, 3])?;
+    let frames = b.reshape(&frames, input_shape)?;
+    let y = b.convolution_2d(&frames, &weight, bias.as_ref(), &desc)?;
+    let y = b.reshape(&y, [n, depth, o, oh * ow])?;
+    let y = b.transpose(&y, [0, 2, 1, 3])?;
+    Ok(b.reshape(&y, [n, o, depth * oh, ow])?)
+}
