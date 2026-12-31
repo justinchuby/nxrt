@@ -37,3 +37,9 @@ Keep provider setup, session construction, first use and warm samples
 separate. Reuse the qualifying first run for lazy providers. Publish startup
 observations only on verified timed arms. Ignore blank partition evidence
 and reject any control that still commits a disabled implementation.
+
+Use `ablate --verify-reload` to qualify a serialized active graph after
+the control runs. Release the source session before loading its bytes.
+Disable optional graph rewrites on a fresh provider, keep physical
+selection active and require identical plans and all output bytes.
+Keep this stage outside warm and startup timing.

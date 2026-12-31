@@ -61,3 +61,8 @@ schema order for sibling projections, state and auxiliary outputs. Record
 cleanup only for accepted regions. When changing packed projection passes,
 update `scripts/check_cpu_ablation.py` and the reload tests together.
 Verify the actual one-call plan, disabled route, hit counts and all outputs.
+
+Keep every CPU private rule in the dynamic inventory comparison in
+`scripts/check_cpu_ablation.py`. Require the active graph to survive
+`--verify-reload` even for rules that materialize weights or lower to
+several standard operators.

@@ -568,6 +568,15 @@ target/release/nxrt-bench ablate --model net.onnx --fusion Activation --verify-o
 tq run target/release/nxrt-bench ablate --model net.onnx --fusion all --runs 15
 ```
 
+Add `--verify-reload` to qualify the active graph after the comparison.
+The command appends a `reloaded` JSON record only after a new session
+reproduces the graph calls, execution plan and exact output bytes.
+Optional graph rewrites are disabled on reload. Physical compiler choices
+stay available. The check serializes the final graph with inline weights
+in memory, so use bounded fixtures. It requires host-readable output
+tensors and does not measure replay latency. A plugin whose internal
+lowering is opaque can only demonstrate replay of its visible graph.
+
 Use `ablate-cuda`, `ablate-amdgpu`, `ablate-drift` or `ablate-ane` for the
 corresponding direct adapter. Supply a trusted `--library` for Drift or MLX,
 or an SDK directory for AMDGPU or QNN. Select `--backend htp` or `gpu` for QNN.

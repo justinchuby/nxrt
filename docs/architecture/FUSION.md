@@ -534,6 +534,31 @@ a rejection test. Family entries need coverage of their members.
 Keep evidence with the owning provider. Shared infrastructure must have no
 private name inventory. Hardware unavailable on the test host remains unverified.
 
+### Session replay evidence (P3–P5)
+
+[Reload verification](../../crates/nxrt-bench/src/bin/ablate/reload.rs)
+serializes the active graph after all ablation arms finish. The input
+graph and its weight store are released, and only host copies of the
+reference outputs survive the original session. The fresh provider
+disables optional graph rewrites through its catalog. The check compares
+top-level operator identities, overloads, effective opsets, ordered model
+boundaries, reported partitions and all output shapes, types and bytes.
+A fallback or a committed disabled rewrite fails the command.
+
+On the patch based on dd6c133a2, the debug build of nxrt-bench with
+`--no-default-features --features ablate-drift` ran both scripts below
+without `--runs`. Follow the provider sections for library setup.
+
+| Script | Observed comparisons | Serialized replay |
+| --- | --- | --- |
+| [CPU](../../scripts/check_cpu_ablation.py) | 16 private rules from the provider inventory, one fixture per rule | 16 active graphs, 21 outputs bitwise equal |
+| [Drift](../../scripts/check_drift_ablation.py) | 21 models × rewrite, compiler and plugin routes on Metal | 21 in-process rewritten graphs, 28 outputs bitwise equal |
+
+These checks cover the visible graph and reported execution plan.
+They do not inspect opaque provider internals or count discovery calls.
+Keep the dedicated Drift discovery-counter tests and separate release
+timings. A rule with several patterns still needs per-pattern evidence.
+
 ### Fixed and variable ports (P0, P2 and P4)
 
 [Ports](../../crates/nxrt-ir/src/operator.rs) reads a counted prefix

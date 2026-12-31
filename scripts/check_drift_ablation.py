@@ -135,6 +135,8 @@ def check(args, case, path, route):
     key = "drift/" + (source if route == "rewrite" else physical)
     cmd = [args.bench, "ablate", "--model", path, "--fusion", key, "--exact",
            "--atol", "1e-6" if case.op == "DenseSwiGLU" else "0", "--rtol", "0"]
+    if route == "rewrite":
+        cmd.append("--verify-reload")
     if route == "plugin":
         cmd.extend(["--plugin", "--ep", "ml_drift", "--library", args.library])
     else:
@@ -152,7 +154,13 @@ def check(args, case, path, route):
     run = subprocess.run(cmd, env=env, text=True, capture_output=True)
     if run.returncode:
         raise RuntimeError(f"{run.stderr} {run.stdout}")
-    active, control = map(json.loads, run.stdout.splitlines())
+    active, control, *reloads = map(json.loads, run.stdout.splitlines())
+    if route == "rewrite":
+        if (len(reloads) != 1 or reloads[0]["status"] != "reloaded"
+                or reloads[0]["plan"] != active["plan"] or reloads[0]["outputs"] < 1):
+            raise RuntimeError(f"unexpected replay: {run.stdout}")
+    elif reloads:
+        raise RuntimeError(f"unexpected extra evidence: {run.stdout}")
     rows = active, control
     wire = "pkg.nxrt._private.drift::" + case.op
     graphs = [[p for p in r["plan"] if not p.startswith("partition ")] for r in rows]
@@ -178,6 +186,7 @@ def check(args, case, path, route):
     if not valid:
         raise RuntimeError(f"unexpected plan: {run.stdout}")
     print(json.dumps({"model": case.name, "route": route, "rule": key,
+                      **({"reloaded_outputs": reloads[0]["outputs"]} if reloads else {}),
                       **{k: control[k] for k in ("max_abs", "default_ms", "disabled_ms",
                                                  "default_startup", "disabled_startup")
                          if k in control}}), flush=True)

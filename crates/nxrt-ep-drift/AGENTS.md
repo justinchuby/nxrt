@@ -156,3 +156,7 @@ host replay cases alongside the generated Metal fixtures.
 Decode variable expert and state operand groups with `operator::Ports`.
 Keep the original optional slots in the parent signature. Consume each
 enabled group in schema order and reject leftover ports before dispatch.
+
+Use `--verify-reload` on the in-process rewrite arm to qualify the
+private graph and its compiled partition together. Keep source-only
+plugin checks separate. They cannot attest to a private graph export.
