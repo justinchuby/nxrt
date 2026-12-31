@@ -6399,6 +6399,36 @@ fn check_q8_half_pair(device: Option<Device>) -> anyhow::Result<()> {
     g2.add_output(biased);
 
     let Some(device) = device else {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        let mut mixed = g2.clone();
+        nxrt_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
+            crate::packed_matmul::parallel::accepts,
+        )
+        .run(&mut mixed, &PassContext::new())?;
+        let mut bad = mixed.clone();
+        bad.value_mut(wq).set_shape(static_shape([p_q8.len() - 4]));
+        crate::drift::graph::FuseMixed.run(&mut bad, &PassContext::new())?;
+        assert!(bad.nodes().values().all(|n| n.op_type != "Q8HalfPair"));
+        let mut exposed = mixed.clone();
+        exposed.add_output(oh);
+        crate::drift::graph::FuseMixed.run(&mut exposed, &PassContext::new())?;
+        assert!(exposed.nodes().values().any(|n| n.op_type == "Add"));
+        assert!(
+            exposed
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "Q8HalfPair" && n.inputs().len() == 3)
+        );
+        crate::drift::graph::FuseMixed.run(&mut mixed, &PassContext::new())?;
+        let pair = mixed
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Q8HalfPair")
+            .unwrap();
+        assert!(crate::drift::graph::standalone_graph_op(&mixed, pair));
+        assert_eq!(pair.inputs()[1], Some(wh));
+        assert_eq!(pair.outputs(), [Some(biased), Some(oq)]);
+
         return super::assert_single_shader(&g2);
     };
     let exec2 = crate::drift::graph::compile(&device, &g2)?;
@@ -6438,6 +6468,60 @@ fn check_q8_half_pair(device: Option<Device>) -> anyhow::Result<()> {
         max_abs_difference(out_h.host_bytes()?, &exp_h) < 1e-4,
         "Q8HalfPair BF16 output mismatch"
     );
+
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    for ty in [DataType::BFloat16, DataType::Float16] {
+        let mut graph = g2.clone();
+        graph.value_mut(wh).set_dtype(ty);
+        let half_bytes: Vec<_> = half_f32
+            .iter()
+            .flat_map(|&v| {
+                if ty == DataType::Float16 {
+                    half::f16::from_f32(v).to_le_bytes()
+                } else {
+                    half::bf16::from_f32(v).to_le_bytes()
+                }
+            })
+            .collect();
+        let mut wire = crate::drift::graph::check_replay(
+            graph,
+            crate::fusion::Rules::DriftQ8HalfPair,
+            "Q8HalfPair",
+            |exe| {
+                let mut values = vec![
+                    act_v.clone(),
+                    bank_words(&p_q8),
+                    bank_words(&half_bytes),
+                    vec![0.5; half_cols],
+                    vec![f32::NAN; q8_cols],
+                    vec![f32::NAN; half_cols],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2, 3], &[4, 5])?;
+                for (actual, expected) in values[4..].iter().zip([&exp_q, &exp_h]) {
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| (a - b).abs() < 1e-4)
+                    );
+                }
+                Ok(())
+            },
+        )?;
+        let node = wire
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Q8HalfPair")
+            .unwrap();
+        assert!(matches!(
+            node.inputs(),
+            [Some(_), Some(_), Some(_), Some(_)]
+        ));
+        let half = node.inputs()[1].unwrap();
+        assert_eq!(wire.value(half).dtype(), ty);
+        wire.value_mut(half).set_dtype(DataType::Float32);
+        assert!(!crate::drift::graph::admits_source(&wire));
+    }
     Ok(())
 }
 

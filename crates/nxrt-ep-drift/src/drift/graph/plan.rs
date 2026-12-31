@@ -624,7 +624,9 @@ impl<'g> Discovery<'g> {
         for (id, kv) in self.quantized.q8_kv_pairs.drain() {
             schedule.fixed(&mut signatures, id, kv.call());
         }
-        schedule.place(&mut self.quantized.q8_half_pairs, Proof::HalfPair);
+        for (id, op) in self.quantized.q8_half_pairs.drain() {
+            schedule.fixed(&mut signatures, id, op.call());
+        }
         schedule.place(&mut self.terminal.scatter_pairs, Proof::ScatterPair);
         schedule.place(
             &mut self.terminal.tensor_scatter_pairs,

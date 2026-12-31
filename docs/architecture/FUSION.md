@@ -1086,3 +1086,60 @@ Each row reports the median of four process medians with 15 warmups
 and 151 runs on Apple Silicon Metal. These comparisons isolate disabled
 rules on synthetic graphs. They do not measure end-to-end model speed
 or changes relative to the previous release.
+
+### Drift mixed Q8 and half projections (P3 checkpoint)
+
+The v1 private `Q8HalfPair(x, wa, wb, bias_a?, bias_b?) -> (ya, yb)`
+encodes one Q8_0 bank and one FP16 or BF16 bank. The provider specializes
+a plain two-bank ParallelPackedMatMul. It leaves larger groups and
+dependent stages intact. The whole-graph compiler can also select two
+independent projections before a provider pass. Both routes check one
+FP32 row, exact storage extents, channel widths and layout. Both use the
+same Selection checks for channel Add as the homogeneous pair.
+
+Keep standalone slots dense. For a single half-bank bias move that bank,
+bias and result to the first position. Selection restores Q8-first
+shader bindings by dtype while preserving result IDs. A missing slot in
+the middle otherwise reaches the runtime as an extra argument even
+though compiler-only replay sees just the present values. The emitter
+consumes validated matrices directly. Neither a source node ID nor a
+late PackedBias rewrite is needed.
+
+Run the Drift library tests with fusion-ablation, including the ignored
+Metal test `metal_v5_whole_graph_q8_half_pair_and_la_gated_rms`. Host
+checks cover a truncated Q8 buffer, a visible raw half result and dense
+standalone admission. Both half types replay from serialized calls with
+discovery idle, compare enabled and disabled kernels to the CPU oracle
+and reject an FP32 bank substituted after reload.
+
+Use the release ablation setup above with x [1,1,512], a [2048,512]
+Q8_0 bank and a [16,512] half bank. Replace the latter dequantization
+with Cast to FP32. Draw x and Q8 as above, then row-major half values
+from randint(-9,9)/16, followed by any FP32 biases in Q8 then half
+order. Use Add(bias, product) and expose the half result first. Disable
+DriftQ8HalfFusion, DriftQ8HalfPair and, for biased graphs, DriftPackedBias
+one at a time. All eight verify-only controls changed plans and reported
+the matching skips. Bias controls matched exactly. Maximum absolute
+differences were 2.99e-7 for graph and 1.79e-7 for kernel controls.
+
+| Graph | Default / graph off µs | Default / kernel off µs |
+| --- | ---: | ---: |
+| BF16, half bias | 308.04 / 583.67 | 319.08 / 329.08 |
+| FP16, no bias | 315.17 / 323.62 | 312.31 / 318.02 |
+| FP16, both biases | 298.88 / 587.31 | 325.83 / 332.44 |
+
+Each column is a separate four-process Metal comparison, with 15
+warmups and 151 runs. Disabling the graph rule keeps the generic
+parallel operation and any separate Adds. Disabling the kernel keeps
+the private call and emits separate projections. The largest observed
+difference was on biased graphs. These tests do not predict whole-model
+throughput.
+
+Cross-check against the retained #6904 release binary. Its default
+plans matched all three graph-off plans. In separate batches its
+medians were 543.27, 299.00 and 563.31 µs in table order. To investigate
+the apparent plain FP16 regression, interleave old A and new B in
+ABBA BAAB order with the same shared/ParallelPackedMatMulFusion control,
+40 warmups and 501 runs each. Default process medians were 290.94 µs
+for A (290.50–292.63) and 285.12 µs for B (282.08–307.83). The ranges
+overlap. No consistent unbiased gain or regression was established.

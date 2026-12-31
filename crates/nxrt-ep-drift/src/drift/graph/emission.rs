@@ -90,6 +90,7 @@ impl Emitter<'_, '_> {
                         let (q, kv) = op.parts();
                         self.kv_pair(kv, Some(q), selected)
                     }
+                    fixed::Kernel::Mixed(op) => self.half_pair(op, selected),
                     fixed::Kernel::KvPair(op) => self.kv_pair(op, None, selected),
                     fixed::Kernel::Packed(op) => self.packed_swi_glu(op, selected),
                     fixed::Kernel::Routed(op) => self.swi_glu_router(call, op, selected),
@@ -113,35 +114,6 @@ impl Emitter<'_, '_> {
             Operation::Standard => self.operator(id),
         }
     }
-    fn packed_bias(
-        &mut self,
-        id: NodeId,
-        outputs: [ValueId; 2],
-    ) -> Result<([ValueId; 2], [Option<Value>; 2])> {
-        #[cfg(feature = "fusion-ablation")]
-        let api = self.api;
-        let result = bind_packed_bias(
-            |add, result, skipped| {
-                self.plan.selection.upgrade(
-                    selection::Candidate::new(id, [add]).publish([result]),
-                    skipped,
-                    || dispatch!(DriftPackedBias, api),
-                )
-            },
-            self.plan.graph,
-            &self.plan.matcher,
-            &mut self.builder,
-            &mut self.plan.skipped_views,
-            &mut self.inputs.values,
-            outputs,
-        )?;
-        if result.1.iter().any(Option::is_some) {
-            self.revision
-                .upgrade(&self.plan.selection, id, private::Kind::PackedBias)?;
-        }
-        Ok(result)
-    }
-
     fn finish(self) -> Result<Program> {
         let Self {
             revision,

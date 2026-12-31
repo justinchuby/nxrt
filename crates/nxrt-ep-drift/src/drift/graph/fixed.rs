@@ -7,6 +7,9 @@ use nxrt_ep_api::registry::select_typed_node;
 mod qkv;
 pub(crate) use qkv::{FuseJoint, FuseSplit};
 pub(super) use qkv::{Qkv, Split};
+mod mixed;
+pub(crate) use mixed::FuseMixed;
+pub(super) use mixed::{Mixed, mixed_pairs};
 mod q8_pair;
 pub(crate) use q8_pair::FuseQ8Pair;
 pub(super) use q8_pair::Q8KvPair;
@@ -67,6 +70,7 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
 pub(super) enum Kernel {
     Split(Split),
     Qkv(Qkv),
+    Mixed(Mixed),
     KvPair(Q8KvPair),
     ProjectionGate(GatedProjection),
     Packed(Packed),
@@ -92,6 +96,8 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         "Q8QKVGatedProjection" => {
             select_typed_node(&[qkv::JointKernel], graph, n, graph).map(|k| Kernel::Qkv(k.op))
         }
+        "Q8HalfPair" => select_typed_node(&[mixed::Pair], graph, n, graph)
+            .map(|k| Kernel::Mixed(k.op.q8_first(graph))),
         "Q8ProjectionPair" => {
             select_typed_node(&[q8_pair::Pair], graph, n, graph).map(|k| Kernel::KvPair(k.op))
         }

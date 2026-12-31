@@ -658,16 +658,6 @@ pub(super) fn match_recurrent_gates(
     })
 }
 
-pub(super) struct Q8HalfPair {
-    pub(super) activation: ValueId,
-    pub(super) q8_proj: NodeId,
-    pub(super) half_proj: NodeId,
-    pub(super) q8_weights: ValueId,
-    pub(super) half_weights: ValueId,
-    pub(super) out_q8: ValueId,
-    pub(super) out_half: ValueId,
-}
-
 pub(super) fn match_q8_split_gate(
     graph: &Graph,
     proj: &Node,

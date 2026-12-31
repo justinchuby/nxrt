@@ -8,6 +8,82 @@ use std::collections::HashSet;
 nxrt_ir::define_operator!(pub(in crate::drift::graph) Q8KvPair,crate::drift::DRIFT_DOMAIN,"Q8ProjectionPair",1,
     inputs [activation,weights_a,weights_b], optional [bias_a,bias_b], outputs [out_a,out_b], optional [], attributes []);
 
+pub(super) fn absorb_pair_bias(
+    g: &Graph,
+    id: NodeId,
+    selection: &mut selection::Selection<'_>,
+    skipped: &mut HashSet<NodeId>,
+    mut enabled: impl FnMut() -> bool,
+    ports: [(&mut ValueId, &mut Option<ValueId>); 2],
+) {
+    for (output, slot) in ports {
+        if !selection.private_edge(*output) {
+            continue;
+        }
+        let [add] = *g.consumers(*output).as_slice() else {
+            continue;
+        };
+        let node = g.node(add);
+        if !node.is_default_domain()
+            || node.op_type != "Add"
+            || !node.attributes.is_empty()
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+            || g.effective_opset(node).unwrap_or(0) < 7
+        {
+            continue;
+        }
+        let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+            continue;
+        };
+        let bias = if *a == *output { *b } else { *a };
+        // Selection checks when an external producer is ready. An
+        // internal product cannot also be an input to this call.
+        let Ok(shape) = logical_shape(g, *output) else {
+            continue;
+        };
+        let Some(&width) = shape.last() else {
+            continue;
+        };
+        if g.value(bias)
+            .producer()
+            .is_some_and(|p| selection.region(id).body.contains(&p))
+            || (!selection.exposed(*y) && g.consumers(*y).is_empty())
+            || g.value(bias).dtype() != DataType::Float32
+            || g.value(*y).dtype() != DataType::Float32
+            || !logical_shape(g, *y).is_ok_and(|target| target == shape)
+            || !logical_shape(g, bias).is_ok_and(|dims| dims == [width])
+            || nxrt_optimizer::layout::LayoutAnalysis::new(g)
+                .select(bias, &[nxrt_ir::LayoutConstraint::Contiguous])
+                .is_none()
+        {
+            continue;
+        }
+        if selection.upgrade(
+            selection::Candidate::new(id, [add]).publish([*y]),
+            skipped,
+            &mut enabled,
+        ) {
+            *slot = Some(bias);
+            *output = *y;
+        }
+    }
+}
+pub(super) fn plain_pair(g: &Graph, n: &Node) -> Option<nxrt_ir::packed_matmul::ParallelMetadata> {
+    if n.domain() != nxrt_ir::RUNTIME_DOMAIN
+        || n.op_type != nxrt_ir::packed_matmul::PARALLEL_OP
+        || g.effective_opset(n) != Some(1)
+        || !n.overload.is_empty()
+        || n.has_runtime_artifact()
+        || n.attributes
+            .keys()
+            .any(|key| !matches!(key.as_str(), "depth" | "widths" | "weight_dtypes"))
+    {
+        return None;
+    }
+    let meta = nxrt_ir::packed_matmul::parallel_metadata(n).ok()?;
+    (meta.stage.is_none() && meta.banks.len() == 2).then_some(meta)
+}
 impl Q8KvPair {
     pub(in crate::drift::graph) fn call(self) -> Node {
         let mut call = self.into_node();
@@ -78,63 +154,19 @@ impl Q8KvPair {
         id: NodeId,
         selection: &mut selection::Selection<'_>,
         skipped: &mut HashSet<NodeId>,
-        mut enabled: impl FnMut() -> bool,
+        enabled: impl FnMut() -> bool,
     ) {
-        for (output, slot) in [
-            (&mut self.out_a, &mut self.bias_a),
-            (&mut self.out_b, &mut self.bias_b),
-        ] {
-            if !selection.private_edge(*output) {
-                continue;
-            }
-            let [add] = *g.consumers(*output).as_slice() else {
-                continue;
-            };
-            let node = g.node(add);
-            if !node.is_default_domain()
-                || node.op_type != "Add"
-                || !node.attributes.is_empty()
-                || !node.overload.is_empty()
-                || node.has_runtime_artifact()
-                || g.effective_opset(node).unwrap_or(0) < 7
-            {
-                continue;
-            }
-            let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
-                continue;
-            };
-            let bias = if *a == *output { *b } else { *a };
-            // Selection checks when an external producer is ready. An
-            // internal product cannot also be an input to this call.
-            let Ok(shape) = logical_shape(g, *output) else {
-                continue;
-            };
-            let Some(&width) = shape.last() else {
-                continue;
-            };
-            if g.value(bias)
-                .producer()
-                .is_some_and(|p| selection.region(id).body.contains(&p))
-                || (!selection.exposed(*y) && g.consumers(*y).is_empty())
-                || g.value(bias).dtype() != DataType::Float32
-                || g.value(*y).dtype() != DataType::Float32
-                || !logical_shape(g, *y).is_ok_and(|target| target == shape)
-                || !logical_shape(g, bias).is_ok_and(|dims| dims == [width])
-                || nxrt_optimizer::layout::LayoutAnalysis::new(g)
-                    .select(bias, &[nxrt_ir::LayoutConstraint::Contiguous])
-                    .is_none()
-            {
-                continue;
-            }
-            if selection.upgrade(
-                selection::Candidate::new(id, [add]).publish([*y]),
-                skipped,
-                &mut enabled,
-            ) {
-                *slot = Some(bias);
-                *output = *y;
-            }
-        }
+        absorb_pair_bias(
+            g,
+            id,
+            selection,
+            skipped,
+            enabled,
+            [
+                (&mut self.out_a, &mut self.bias_a),
+                (&mut self.out_b, &mut self.bias_b),
+            ],
+        );
         // Keep the standalone ABI dense even for a single second-bank bias.
         if self.bias_a.is_none() && self.bias_b.is_some() {
             std::mem::swap(&mut self.weights_a, &mut self.weights_b);
@@ -144,18 +176,7 @@ impl Q8KvPair {
     }
 
     fn parallel(g: &Graph, n: &Node) -> Option<Self> {
-        if n.domain() != nxrt_ir::RUNTIME_DOMAIN
-            || n.op_type != nxrt_ir::packed_matmul::PARALLEL_OP
-            || g.effective_opset(n) != Some(1)
-            || !n.overload.is_empty()
-            || n.has_runtime_artifact()
-            || n.attributes
-                .keys()
-                .any(|key| !matches!(key.as_str(), "depth" | "widths" | "weight_dtypes"))
-        {
-            return None;
-        }
-        let meta = nxrt_ir::packed_matmul::parallel_metadata(n).ok()?;
+        let meta = plain_pair(g, n)?;
         let [(a, DataType::Uint8), (b, DataType::Uint8)] = *meta.banks.as_slice() else {
             return None;
         };
@@ -163,8 +184,7 @@ impl Q8KvPair {
         else {
             return None;
         };
-        if meta.stage.is_some()
-            || a != b
+        if a != b
             || wa == wb
             || logical_shape(g, *x).ok()?.last() != Some(&meta.depth)
             || logical_shape(g, *oa).ok()?.last() != Some(&a)
