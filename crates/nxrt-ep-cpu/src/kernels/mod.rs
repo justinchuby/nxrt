@@ -274,7 +274,6 @@ pub fn input_dtype_constraints_for_op(
         (7, QUANTIZED_STORAGE_DTYPES),
     ];
     // X, position_ids, cos_cache, sin_cache.
-    static MSFT_ROTARY_SLOTS: &[(usize, &[DataType])] = &[(1, INDEX_DTYPES)];
     // X, cos_cache, sin_cache, position_ids.
     static ONNX_ROTARY_SLOTS: &[(usize, &[DataType])] = &[(3, INDEX_DTYPES)];
     // query, key, value, past_key, past_value, seqlens_k, total_sequence_length,
@@ -373,7 +372,6 @@ pub fn input_dtype_constraints_for_op(
         ("BlockQuantizedMoE", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_MOE_SLOTS,
         ("MatMulInteger", "") => INTEGER_SLOTS,
         ("QLinearMatMul", "") => QLINEAR_MATMUL_SLOTS,
-        ("RotaryEmbedding", "com.microsoft") => MSFT_ROTARY_SLOTS,
         ("RotaryEmbedding", "") => ONNX_ROTARY_SLOTS,
         ("GroupQueryAttention", "com.microsoft") => GQA_SLOTS,
         ("MultiHeadAttention", "com.microsoft") => MHA_SLOTS,
@@ -655,8 +653,9 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("IsInf", "") | ("IsNaN", "") => FLOAT_DTYPES,
         ("EyeLike", "") => nxrt_ir::eye_like::DTYPES,
         ("Det", "") => nxrt_ep_api::det::DTYPES,
-        ("CDist", "com.microsoft") => &[DataType::Float64],
-        ("Inverse", "com.microsoft") => &[DataType::Float32, DataType::Float64],
+        ("PairwiseDistance" | "PairwiseSquaredDistance", nxrt_ir::RUNTIME_DOMAIN) => {
+            &[DataType::Float64]
+        }
         (
             "linalg_inv" | "linalg_solve_triangular" | "linalg_qr" | "linalg_svd" | "linalg_eigh",
             nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN,
@@ -736,26 +735,18 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("STFT", "") => STFT_DTYPES,
 
         // com.microsoft contrib ops.
-        ("LayerNormalization", "com.microsoft")
-        | ("FusedMatMulBias", "com.microsoft")
-        | ("FusedGemm", "com.microsoft")
-        | ("FusedAttention", "com.microsoft")
+        ("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN)
+        | ("FusedGemm", nxrt_ir::RUNTIME_DOMAIN)
+        | ("FusedAttention", nxrt_ir::RUNTIME_DOMAIN)
         | ("GroupQueryAttention", "com.microsoft")
         | ("MultiHeadAttention", "com.microsoft")
         | ("Attention", "com.microsoft")
-        | ("Gelu", "com.microsoft")
-        | ("BiasGelu", "com.microsoft")
-        | ("FastGelu", "com.microsoft")
-        | ("QuickGelu", "com.microsoft")
-        | ("Silu", "com.microsoft")
         | ("SkipLayerNormalization", "com.microsoft")
         | ("SimplifiedLayerNormalization", "com.microsoft")
         | ("SkipSimplifiedLayerNormalization", "com.microsoft")
-        | ("RotaryEmbedding", "com.microsoft")
-        | ("CausalConvWithState", "com.microsoft")
-        | ("LinearAttention", "com.microsoft")
         | ("GatherBlockQuantized", "com.microsoft") => FLOAT_DTYPES,
 
+        ("ChannelGelu" | "ChannelTanhGelu" | "GuardedSwish", nxrt_ir::RUNTIME_DOMAIN) => F32_ONLY,
         ("SimplifiedLayerNormalization", "") => FLOAT_DTYPES,
         ("LinearAttention", "") | ("CausalConvWithState", "") => FLOAT_COMPUTE_DTYPES,
 
@@ -1505,9 +1496,9 @@ pub(crate) fn build_cpu_registry_with_resources(
             Box::new(bit_packing::Factory),
         );
     }
-    for name in ["CDist", "Inverse"] {
+    for name in ["PairwiseDistance", "PairwiseSquaredDistance"] {
         rec.register(
-            OpKey::new(name, "com.microsoft", 1),
+            OpKey::new(name, nxrt_ir::RUNTIME_DOMAIN, 1),
             nxrt_ep_api::WorkspacePlanning::None,
             Box::new(matrix_ops::Factory),
         );
@@ -1693,20 +1684,11 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(layernorm::LayerNormFactory),
     );
-    // The optimizer emits fused `LayerNormalization` in the private contrib
-    // domain (`com.microsoft`); bind the same kernel there so dispatch resolves
-    // the fused op by (domain, op_type). The default-domain registration above
-    // still serves standard ONNX `LayerNormalization`.
-    rec.register(
-        OpKey::new("LayerNormalization", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(layernorm::LayerNormFactory),
-    );
     // The optimizer's `MatMul + Add(bias)` fusion emits `FusedMatMulBias` in the
-    // contrib domain; bind its kernel there so dispatch resolves the fused op by
+    // CPU domain; bind its kernel there so dispatch resolves the fused op by
     // (domain, op_type). It reuses the shared MatMul GEMM + broadcast-Add.
     rec.register(
-        OpKey::new("FusedMatMulBias", "com.microsoft", 1),
+        OpKey::new("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_matmul_bias::FusedMatMulBiasFactory::new(
             resources.clone(),
@@ -1714,11 +1696,11 @@ pub(crate) fn build_cpu_registry_with_resources(
         )),
     );
     // The optimizer's `MatMul + Add(bias) + Relu` fusion emits `FusedGemm` in
-    // the contrib domain; bind its kernel there so dispatch resolves the fused
+    // the CPU domain; bind its kernel there so dispatch resolves the fused
     // op by (domain, op_type). It reuses the shared MatMul GEMM + broadcast-Add
     // + elementwise Relu.
     rec.register(
-        OpKey::new("FusedGemm", "com.microsoft", 1),
+        OpKey::new("FusedGemm", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_gemm::FusedGemmFactory::new(
             resources.clone(),
@@ -1726,12 +1708,12 @@ pub(crate) fn build_cpu_registry_with_resources(
         )),
     );
     // The optimizer's SDPA-core fusion (MatMul(QKᵀ) → scale → [+mask] → Softmax
-    // → MatMul(·V)) emits `FusedAttention` in the contrib domain; bind its
+    // → MatMul(·V)) emits `FusedAttention` in the CPU domain; bind its
     // kernel there so dispatch resolves the fused op by (domain, op_type). It
     // reuses the shared MatMul GEMM (twice), broadcast-Add (mask) and the
     // extracted last-axis softmax helper.
     rec.register(
-        OpKey::new("FusedAttention", "com.microsoft", 1),
+        OpKey::new("FusedAttention", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_attention::FusedAttentionFactory::new(backend)),
     );
@@ -1767,14 +1749,6 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(msft_attention::MsftAttentionFactory),
     );
-    // `com.microsoft::CausalConvWithState` and `com.microsoft::LinearAttention`:
-    // the hybrid linear-attention (Gated DeltaNet) primitives used by Qwen3.5 /
-    // Qwen3-Next. Shape-driven and gate-configurable (no model-specific dims).
-    rec.register(
-        OpKey::new("CausalConvWithState", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(causal_conv::CausalConvWithStateFactory),
-    );
     // The factory resolves the versioned dilation attribute for the standard op.
     if !standalone {
         rec.register_through(
@@ -1788,11 +1762,6 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("CausalConvWithState", "", 29),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(causal_conv::CausalConvWithStateFactory),
-    );
-    rec.register(
-        OpKey::new("LinearAttention", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(linear_attention::LinearAttentionFactory),
     );
     if !standalone {
         rec.register_through(
@@ -1845,32 +1814,20 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(attention::StorageAttentionFactory),
     );
-    // Keep an exact-only entry for contrib graphs with lowering disabled or
-    // opset-pinned; both domains execute the same CPU implementation.
     rec.register(
-        OpKey::new("Gelu", "com.microsoft", 1),
+        OpKey::new("ChannelGelu", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(gelu::GeluFactory),
+        Box::new(contrib_fused::ChannelGeluFactory),
     );
     rec.register(
-        OpKey::new("BiasGelu", "com.microsoft", 1),
+        OpKey::new("ChannelTanhGelu", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(contrib_fused::BiasGeluFactory),
+        Box::new(contrib_fused::ChannelTanhGeluFactory),
     );
     rec.register(
-        OpKey::new("FastGelu", "com.microsoft", 1),
+        OpKey::new("GuardedSwish", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(contrib_fused::FastGeluFactory),
-    );
-    rec.register(
-        OpKey::new("QuickGelu", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(contrib_fused::QuickGeluFactory),
-    );
-    rec.register(
-        OpKey::new("Silu", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(activations::SiluFactory),
+        Box::new(contrib_fused::GuardedSwishFactory),
     );
     rec.register(
         OpKey::new("SkipLayerNormalization", "com.microsoft", 1),
@@ -1929,13 +1886,6 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("RotaryEmbedding", "", 23),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(rotary_embedding::RotaryEmbeddingFactory),
-    );
-    // `com.microsoft::RotaryEmbedding` contrib op: same rotation math, but the
-    // inputs are ordered `(X, position_ids, cos_cache, sin_cache)`.
-    rec.register(
-        OpKey::new("RotaryEmbedding", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(rotary_embedding::RotaryEmbeddingContribFactory),
     );
     // `ai.onnx::Swish` added at opset 24: y = x·sigmoid(alpha·x).
     rec.register(
@@ -4407,9 +4357,9 @@ mod tests {
         );
         assert!(
             reg.lookup("CausalConvWithState", "com.microsoft", 1)
-                .is_some()
+                .is_none()
         );
-        assert!(reg.lookup("LinearAttention", "com.microsoft", 1).is_some());
+        assert!(reg.lookup("LinearAttention", "com.microsoft", 1).is_none());
         for op in ["LinearAttention", "CausalConvWithState"] {
             assert!(!reg.supports(op, "", 26));
             assert!(!reg.supports(op, "ai.onnx", 28));
@@ -4421,28 +4371,17 @@ mod tests {
                 .is_some()
         );
         assert!(reg.lookup("SimplifiedLayerNormalization", "", 29).is_some());
-        // The fused contrib-domain LayerNormalization resolves to the same
-        // kernel as the standard default-domain op.
-        assert!(
-            reg.lookup("LayerNormalization", "com.microsoft", 1)
-                .is_some()
-        );
-        assert!(reg.supports("LayerNormalization", "com.microsoft", 1));
         assert!(reg.supports("MatMul", "ai.onnx", 29));
         // The `MatMul + Add` fusion's contrib op now has a CPU kernel.
-        assert!(reg.supports("FusedMatMulBias", "com.microsoft", 1));
+        assert!(reg.supports("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN, 1));
         // The `MatMul + Add + Relu` fusion's contrib op now has a CPU kernel.
-        assert!(reg.supports("FusedGemm", "com.microsoft", 1));
-        assert!(reg.lookup("FusedGemm", "com.microsoft", 1).is_some());
-        // The exact-GELU fusion's contrib op has a CPU kernel (contrib-only).
-        assert!(reg.supports("Gelu", "com.microsoft", 1));
+        assert!(reg.supports("FusedGemm", nxrt_ir::RUNTIME_DOMAIN, 1));
+        assert!(
+            reg.lookup("FusedGemm", nxrt_ir::RUNTIME_DOMAIN, 1)
+                .is_some()
+        );
         assert!(reg.supports("MoE", "com.microsoft", 1));
-        assert!(reg.lookup("Gelu", "com.microsoft", 1).is_some());
         for op in [
-            "BiasGelu",
-            "FastGelu",
-            "QuickGelu",
-            "Silu",
             "SkipLayerNormalization",
             "SimplifiedLayerNormalization",
             "SkipSimplifiedLayerNormalization",
@@ -4467,7 +4406,7 @@ mod tests {
         ] {
             assert!(reg.lookup(op, "", current).is_some(), "{op}");
         }
-        assert!(reg.lookup("RotaryEmbedding", "com.microsoft", 1).is_some());
+        assert!(reg.lookup("RotaryEmbedding", "com.microsoft", 1).is_none());
         for &op in nxrt_ir::linalg_ops::OPS {
             assert!(
                 reg.lookup(op, nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN, 1)

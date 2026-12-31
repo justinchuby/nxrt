@@ -1,3 +1,5 @@
+mod activation;
+mod distance;
 mod normalizer;
 
 use nxrt_ir::graph_rewrite::Result as OptimizerResult;
@@ -31,7 +33,7 @@ static GATE_UP: LazyLock<RecognitionRule> = LazyLock::new(|| {
         "(x, gs:slots[0:*], us:slots[0:*]) => {
             gate = com.microsoft.MatMulNBits(x, ...gs)
             up = com.microsoft.MatMulNBits(x, ...us)
-            activation = Swish(gate) | com.microsoft.Silu(gate)
+            activation = Swish(gate)
             out = Mul(activation, up) | Mul(up, activation)
             return out
         }",
@@ -58,7 +60,7 @@ static SIBLING_PROJECTION: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "CPU sibling projection",
         "(activation, args:slots[1:*]) => {
-            out = MatMul(activation, ...args) | com.microsoft.FusedMatMulBias(activation, ...args)
+            out = MatMul(activation, ...args) | pkg.nxrt._private.FusedMatMulBias(activation, ...args)
             return out
         }",
         "out",
@@ -167,15 +169,17 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
     } else {
         packed
     }));
-    // The generic fusion machinery emits contrib/private fused ops that the CPU
+    // The generic fusion machinery emits standard and CPU-private ops that the CPU
     // EP registers kernels for. Keeping it EP-scoped prevents those rewrites from
     // shrinking another provider's chance to claim the original standard ops.
     #[cfg(not(feature = "fusion-ablation"))]
-    passes.push(Box::new(OpFusion::new()));
+    passes.push(Box::new(OpFusion::new(nxrt_ir::RUNTIME_DOMAIN)));
     // The built-in scanner already processes each pattern to completion
     // before advancing. Preserve its order while exposing individual rules.
     #[cfg(feature = "fusion-ablation")]
-    passes.extend(nxrt_optimizer::ablation::builtin_patterns());
+    passes.extend(nxrt_optimizer::ablation::builtin_patterns(
+        nxrt_ir::RUNTIME_DOMAIN,
+    ));
     // Q/K/V sibling-projection merge: when 3 (or 2) FusedMatMulBias nodes share
     // the same activation input, merge them into a single wider GEMM + Split.
     //
@@ -221,6 +225,10 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
     passes.push(Box::new(
         crate::packed_fp32_fusion::CpuBlockQuantizedEpilogueFusion,
     ));
+    if standalone {
+        passes.push(Box::new(activation::Fusion));
+        passes.push(Box::new(distance::Fusion));
+    }
     // Let compute fusions inspect original edges before moving conversions
     // across broadcasts. CPU Expand can lend the converted row as a view.
     passes.push(Box::new(nxrt_optimizer::CompactExpand));
@@ -274,9 +282,6 @@ impl OptimizationPass for ProjectionFusion {
 }
 
 fn is_silu_like_activation(node: &Node) -> bool {
-    if node.op_type == "Silu" && node.domain() == MICROSOFT_DOMAIN {
-        return true;
-    }
     nxrt_optimizer::expression::swish_alpha(node) == Some(1.0)
 }
 
@@ -1299,7 +1304,7 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
     );
     let mut merged_node = merged_node;
     if group.has_bias {
-        merged_node.set_domain(MICROSOFT_DOMAIN);
+        merged_node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     }
     graph.insert_node(merged_node);
 

@@ -55,7 +55,6 @@ use crate::kernels::block_quantized_fused::{
 };
 use crate::kernels::block_quantized_matmul::BlockFormat;
 
-const MICROSOFT_DOMAIN: &str = "com.microsoft";
 const BLOCK_LAYOUT_VERSION_ATTR: &str = "block_layout_version";
 const BLOCK_LAYOUT_VERSION: i64 = 1;
 const STREAM_DECODED_ROWS_ATTR: &str = "_nxrt_stream_decoded_rows";
@@ -316,11 +315,7 @@ fn is_silu_activation_node(node: &Node) -> bool {
     if !node.overload.is_empty() || node.inputs().len() != 1 || node.outputs().len() != 1 {
         return false;
     }
-    if node.is_default_domain() && node.op_type == "Swish" {
-        nxrt_optimizer::expression::swish_alpha(node) == Some(1.0)
-    } else {
-        node.domain() == MICROSOFT_DOMAIN && node.op_type == "Silu" && node.attributes.is_empty()
-    }
+    nxrt_optimizer::expression::swish_alpha(node) == Some(1.0)
 }
 
 fn read_const_ints(graph: &Graph, ctx: &PassContext, vid: ValueId) -> Option<Vec<i64>> {
@@ -637,7 +632,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             .nodes()
             .iter()
             .filter_map(|(id, n)| {
-                ((n.is_default_domain() || n.domain() == MICROSOFT_DOMAIN)
+                (n.is_default_domain()
                     && n.op_type == "CausalConvWithState"
                     && n.overload.is_empty())
                 .then_some(id)
@@ -1391,11 +1386,7 @@ impl OptimizationPass for CpuBlockQuantizedSiblingFusion {
 
 pub struct CpuBlockQuantizedEpilogueFusion;
 
-fn match_activation_epilogue(
-    graph: &Graph,
-    act_node: &Node,
-    bqmm: &ParsedFp32Bqmm,
-) -> Option<(&'static [u8], Option<ValueId>)> {
+fn match_activation_epilogue(act_node: &Node, bqmm: &ParsedFp32Bqmm) -> Option<&'static [u8]> {
     if !act_node.overload.is_empty() || act_node.outputs().len() != 1 {
         return None;
     }
@@ -1404,7 +1395,7 @@ fn match_activation_epilogue(
     }
 
     if is_silu_activation_node(act_node) {
-        return Some((b"silu", None));
+        return Some(b"silu");
     }
 
     if act_node.is_default_domain() && act_node.op_type == "Gelu" && act_node.inputs().len() == 1 {
@@ -1414,34 +1405,10 @@ fn match_activation_epilogue(
             }
         }
         return match act_node.attr("approximate").and_then(Attribute::as_str) {
-            None | Some("none") => Some((b"gelu_erf", None)),
-            Some("tanh") => Some((b"gelu_tanh", None)),
+            None | Some("none") => Some(b"gelu_erf"),
+            Some("tanh") => Some(b"gelu_tanh"),
             Some(_) => None,
         };
-    }
-
-    if act_node.domain() == MICROSOFT_DOMAIN && act_node.attributes.is_empty() {
-        match act_node.op_type.as_str() {
-            "Gelu" if act_node.inputs().len() == 1 => return Some((b"gelu_erf", None)),
-            "FastGelu" if act_node.inputs().len() == 1 => return Some((b"gelu_tanh", None)),
-            "FastGelu" if act_node.inputs().len() == 2 => match act_node.inputs()[1] {
-                None => return Some((b"gelu_tanh", None)),
-                Some(bias)
-                    if bqmm.bias.is_none()
-                        && is_valid_const_bias(graph, bias, bqmm.x_dtype, bqmm.n) =>
-                {
-                    return Some((b"gelu_tanh", Some(bias)));
-                }
-                Some(_) => return None,
-            },
-            "BiasGelu" if act_node.inputs().len() == 2 && bqmm.bias.is_none() => {
-                let bias = act_node.inputs()[1]?;
-                if is_valid_const_bias(graph, bias, bqmm.x_dtype, bqmm.n) {
-                    return Some((b"gelu_erf", Some(bias)));
-                }
-            }
-            _ => {}
-        }
     }
 
     None
@@ -1474,8 +1441,7 @@ impl OptimizationPass for CpuBlockQuantizedEpilogueFusion {
             let Some(act_node) = graph.try_node(act_id) else {
                 continue;
             };
-            let Some((epilogue, extra_bias)) = match_activation_epilogue(graph, act_node, &bqmm)
-            else {
+            let Some(epilogue) = match_activation_epilogue(act_node, &bqmm) else {
                 continue;
             };
             let Some(act_out) = act_node.outputs()[0] else {
@@ -1486,12 +1452,6 @@ impl OptimizationPass for CpuBlockQuantizedEpilogueFusion {
             }
 
             let mut updated = graph.node(bqmm.node_id).clone();
-            let final_bias = bqmm.bias.or(extra_bias);
-            updated.set_inputs(if let Some(b) = final_bias {
-                vec![Some(bqmm.x), Some(bqmm.w), Some(b)]
-            } else {
-                vec![Some(bqmm.x), Some(bqmm.w)]
-            });
             updated.set_outputs(vec![Some(act_out)]);
             updated
                 .attributes

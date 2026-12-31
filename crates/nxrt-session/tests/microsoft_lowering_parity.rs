@@ -1,21 +1,14 @@
 //! End-to-end numerical parity and pre-EP lowering verification for
 //! [`nxrt_optimizer::MicrosoftDomainLowering`].
 //!
-//! Covers all 17 lowered `com.microsoft` operators across BOTH:
-//! * the standalone portable pipeline (`nxrt_optimizer::standard_fusion_passes()`,
-//!   asserting ZERO `com.microsoft` nodes remain in the candidate)
-//! * full `InferenceSession` execution against CPU legacy kernels in a
-//!   fixed executor that bypasses model ingress, or exact
-//!   mathematical references for `com.microsoft` ops without a CPU legacy kernel
-//!   such as `BiasAdd`, `ScaledSiLU`, and `FusedMatMul`).
-//!
+//! Compare both session entry points against outputs recorded with the
+//! direct CPU executor at ca7e21eb2, or independent mathematical references.
+//! Also verify the portable pipeline before any provider fuses its candidate.
 //! Also verifies negative guards (used `inv_std_var` on
 //! `SimplifiedLayerNormalization` / `SkipSimplifiedLayerNormalization`, inverse
 //! GQA `LinearAttention`, non-unit `scale` on `RotaryEmbedding`) and
 //! single-opset `EPContext` export compatibility (`allow_opset_bump = false`).
 
-#[path = "support/legacy_cpu.rs"]
-mod legacy_cpu;
 use std::collections::HashMap;
 
 use half::f16;
@@ -145,10 +138,43 @@ fn assert_close(label: &str, actual: &[Tensor], expected: &[Tensor], atol: f64) 
     }
 }
 
-/// Verify standalone `standard_fusion_passes()` eliminates all `com.microsoft`
-/// nodes, then run both the reference (legacy `com.microsoft` CPU
-/// kernel) and regular inference via `model_bytes` and `from_graph`
-/// and assert numerical parity within `atol`.
+// One row per output, in model order. Keep references independent of
+// both the importer and the current provider's graph rewrites.
+fn reference_outputs(label: &str) -> Vec<Tensor> {
+    include_str!("support/microsoft_lowering.txt")
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('|');
+            if fields.next()? != label {
+                return None;
+            }
+            let dtype = fields.next().unwrap();
+            let shape: Vec<usize> = fields
+                .next()
+                .unwrap()
+                .split(',')
+                .map(|v| v.parse().unwrap())
+                .collect();
+            let mut data = fields.next().unwrap().split(',');
+            Some(match dtype {
+                "f32" => Tensor::from_f32(
+                    &shape,
+                    &data
+                        .by_ref()
+                        .map(|v| v.parse().unwrap())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                "f64" => tensor_f64(
+                    &shape,
+                    &data.map(|v| v.parse().unwrap()).collect::<Vec<_>>(),
+                ),
+                _ => panic!("unknown reference dtype {dtype}"),
+            })
+        })
+        .collect()
+}
+
 fn assert_lowering_parity(
     label: &str,
     graph: Graph,
@@ -169,18 +195,8 @@ fn assert_lowering_parity(
 
     let bytes = encode_model(&Model::new(&graph)).expect("encode ONNX bytes");
 
-    // Exercise the original kernel directly. Session ingress always lowers
-    // eligible Microsoft nodes, including for an unfused CPU provider.
-    let cpu =
-        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
-    let mut legacy = legacy_cpu::build(&bytes, cpu);
-    assert!(
-        count_msft(legacy.graph()) > 0,
-        "{label}: expected legacy CPU kernel"
-    );
-    let expected = legacy
-        .run(feeds)
-        .unwrap_or_else(|e| panic!("{label}: run legacy failed: {e}"));
+    let expected = reference_outputs(label);
+    assert!(!expected.is_empty(), "missing CPU reference for {label}");
 
     // 3. Lowered via model_bytes.
     let mut lowered_bytes = InferenceSession::builder()
@@ -817,9 +833,7 @@ fn parity_newly_executable_bias_add_scaled_silu_and_fused_matmul() {
 }
 
 #[test]
-fn negative_guards_preserve_non_standard_contrib_ops() {
-    // Inverse-GQA LinearAttention (q_num_heads=2 < kv_num_heads=4) must NOT be lowered
-    // to opset-29 standard LinearAttention and must still execute cleanly.
+fn inverse_gqa_repeats_each_query_for_its_contiguous_state_group() {
     let mut g = Graph::new();
     g.set_opset_import("", 17);
     g.set_opset_import(MICROSOFT_DOMAIN, 1);
@@ -845,8 +859,8 @@ fn negative_guards_preserve_non_standard_contrib_ops() {
     ));
 
     let mut session = InferenceSession::from_graph(g).unwrap();
-    assert_eq!(count_msft(session.graph()), 1);
-    let q_t = Tensor::from_f32(&[1, 2, 4], &[0.5; 8]).unwrap();
+    assert_eq!(count_msft(session.graph()), 0);
+    let q_t = Tensor::from_f32(&[1, 2, 4], &[1., 1., 2., 2., 1., 1., 2., 2.]).unwrap();
     let k_t = Tensor::from_f32(&[1, 2, 8], &[0.25; 16]).unwrap();
     let v_t = Tensor::from_f32(&[1, 2, 8], &[1.0; 16]).unwrap();
     let out = session
@@ -854,6 +868,13 @@ fn negative_guards_preserve_non_standard_contrib_ops() {
         .unwrap();
     assert_eq!(out[0].shape, [1, 2, 8]);
     assert_eq!(out[1].shape, [1, 4, 2, 2]);
+    for (i, actual) in out[0].to_vec_f32().into_iter().enumerate() {
+        let expected = (1 + i / 8) as f32 * (1 + (i % 8) / 4) as f32 * 0.5 / 2f32.sqrt();
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "index {i} got {actual}, expected {expected}"
+        );
+    }
 }
 
 #[test]
@@ -988,11 +1009,9 @@ fn scaled_silu_fp16_preserves_exact_fp32_scale_product_bits() {
 }
 
 #[test]
-fn quick_gelu_stays_unlowered_and_preserves_neg_inf_semantics_across_all_alphas() {
+fn quick_gelu_lowers_and_preserves_neg_inf_semantics_across_all_alphas() {
     // QuickGelu returns 0.0 at X = -inf across all alphas, while standard ONNX
     // Swish evaluates `-inf * 0 = NaN` (alpha > 0) or `-inf` (alpha <= 0).
-    // QuickGelu stays unlowered so standard Swish semantics are untouched and
-    // QuickGelu matches legacy execution bit-for-bit.
     let vals = [f32::NEG_INFINITY, f32::INFINITY, f32::NAN, -1.0, 0.0, 1.0];
     let x_t = Tensor::from_f32(&[6], &vals).unwrap();
 
@@ -1014,24 +1033,25 @@ fn quick_gelu_stays_unlowered_and_preserves_neg_inf_semantics_across_all_alphas(
         ));
 
         let bytes = encode_model(&Model::new(&g)).unwrap();
-        let mut legacy = InferenceSession::builder()
-            .model_bytes(bytes.clone())
-            .build()
-            .unwrap();
-        let expected = legacy.run(&[("x", &x_t)]).unwrap();
-
         let mut opt = InferenceSession::builder()
             .model_bytes(bytes)
             .build()
             .unwrap();
-        assert_eq!(
-            count_msft(opt.graph()),
-            1,
-            "QuickGelu(alpha={alpha}) must stay unlowered to preserve -inf -> 0.0"
-        );
+        assert_eq!(count_msft(opt.graph()), 0);
         let actual = opt.run(&[("x", &x_t)]).unwrap();
-        assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
-        assert_eq!(actual[0].to_vec_f32()[0], 0.0);
+        for (x, y) in vals.into_iter().zip(actual[0].to_vec_f32()) {
+            let expected = if x == f32::NEG_INFINITY {
+                0.
+            } else {
+                x / (1. + (-alpha * x).exp())
+            };
+            assert!(
+                y.to_bits() == expected.to_bits()
+                    || (y.is_nan() && expected.is_nan())
+                    || (y - expected).abs() < 1e-6,
+                "alpha={alpha}, x={x}, got {y}, expected {expected}"
+            );
+        }
     }
 }
 
@@ -1074,7 +1094,7 @@ fn simplified_norm_stash_type_10_does_not_overflow_fp32_inputs() {
 fn linear_attention_v_num_heads_mismatch_preserves_legacy_state_geometry() {
     // Legacy com.microsoft::LinearAttention ignores positive v_num_heads != kv_num_heads
     // (keeping state head count == kv_num_heads = 2), whereas opset-29 would change
-    // state head count to v_num_heads = 4. Ensure it stays unlowered and matches legacy.
+    // state head count to v_num_heads = 4. Drop the ignored field before converting.
     let mut g = Graph::new();
     g.set_opset_import("", 17);
     g.set_opset_import(MICROSOFT_DOMAIN, 1);
@@ -1109,18 +1129,64 @@ fn linear_attention_v_num_heads_mismatch_preserves_legacy_state_geometry() {
         Tensor::from_f32(&[1, 2, 2, 2], &[0.1, 0.2, 0.3, 0.4, -0.1, -0.2, 0.5, 0.6]).unwrap();
     let feeds = [("q", &q_t), ("k", &k_t), ("v", &v_t), ("past", &past_t)];
 
-    let bytes = encode_model(&Model::new(&g)).unwrap();
-    let mut legacy = InferenceSession::builder()
-        .model_bytes(bytes.clone())
-        .build()
+    let mut control = g.clone();
+    control
+        .nodes_mut()
+        .next()
+        .unwrap()
+        .attributes_mut()
+        .remove("v_num_heads");
+    let expected = InferenceSession::from_graph(control)
+        .unwrap()
+        .run(&feeds)
         .unwrap();
-    let expected = legacy.run(&feeds).unwrap();
-
-    let mut opt = InferenceSession::builder()
-        .model_bytes(bytes)
-        .build()
-        .unwrap();
-    assert_eq!(count_msft(opt.graph()), 1);
+    let mut opt = InferenceSession::from_graph(g).unwrap();
+    assert_eq!(count_msft(opt.graph()), 0);
     let actual = opt.run(&feeds).unwrap();
     assert_close("LinearAttention(v_num_heads!=kv)", &actual, &expected, 1e-6);
+}
+
+#[test]
+fn imported_attention_preserves_key_order_mask_and_scale() {
+    for transposed in [0, 1] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        g.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let mut input = |name: &str, shape: [usize; 2]| {
+            let x = g.create_named_value(name, DataType::Float32, static_shape(shape));
+            g.add_input(x);
+            x
+        };
+        let q = input("q", [1, 2]);
+        let k = input("k", if transposed == 1 { [2, 3] } else { [3, 2] });
+        let v = input("v", [3, 1]);
+        let m = input("m", [1, 3]);
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 1]));
+        g.add_output(y);
+        g.insert_node(contrib_node(
+            "FusedAttention",
+            vec![Some(q), Some(k), Some(v), Some(m)],
+            vec![Some(y)],
+            HashMap::from([
+                ("scale".into(), Attribute::Float(0.5)),
+                ("k_transposed".into(), Attribute::Int(transposed)),
+            ]),
+        ));
+        let mut session = InferenceSession::from_graph(g).unwrap();
+        assert_eq!(count_msft(session.graph()), 0);
+        let q = Tensor::from_f32(&[1, 2], &[1., 2.]).unwrap();
+        let k = if transposed == 1 {
+            Tensor::from_f32(&[2, 3], &[2., 0., 2., 0., 2., 2.])
+        } else {
+            Tensor::from_f32(&[3, 2], &[2., 0., 0., 2., 2., 2.])
+        }
+        .unwrap();
+        let v = Tensor::from_f32(&[3, 1], &[1., 4., 7.]).unwrap();
+        let m = Tensor::from_f32(&[1, 3], &[0., -1., -2.]).unwrap();
+        let result = session
+            .run(&[("q", &q), ("k", &k), ("v", &v), ("m", &m)])
+            .unwrap();
+        // Scores [1,2,3] become uniform only after the mask.
+        assert!((result[0].to_vec_f32()[0] - 4.).abs() < 1e-6);
+    }
 }

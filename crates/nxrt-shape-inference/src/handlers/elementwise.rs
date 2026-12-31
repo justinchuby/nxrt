@@ -397,6 +397,10 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register("", "Gelu", 20, unary);
     // `ai.onnx::Swish` (opset 24): elementwise x·sigmoid(alpha·x), same-shape.
     reg.register("", "Swish", 24, unary);
+    // Channel bias is constrained to the existing final dimension.
+    for op in ["ChannelGelu", "ChannelTanhGelu", "GuardedSwish"] {
+        reg.register(nxrt_ir::RUNTIME_DOMAIN, op, 1, unary);
+    }
     for op in ["Add", "Sub", "Mul", "Div", "Pow"] {
         reg.register("", op, 1, binary);
     }

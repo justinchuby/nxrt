@@ -420,7 +420,7 @@ impl OptimizationPass for Observed {
     }
 }
 
-pub fn builtin_patterns() -> impl Iterator<Item = Box<dyn OptimizationPass>> {
+pub fn builtin_patterns(domain: &str) -> impl Iterator<Item = Box<dyn OptimizationPass>> {
     struct Single(String, crate::OpFusion);
     impl OptimizationPass for Single {
         fn name(&self) -> &str {
@@ -430,7 +430,7 @@ pub fn builtin_patterns() -> impl Iterator<Item = Box<dyn OptimizationPass>> {
             self.1.run(g, ctx)
         }
     }
-    crate::default_fusion_patterns().into_iter().map(|p| {
+    crate::default_fusion_patterns(domain).into_iter().map(|p| {
         Box::new(Single(
             format!("OpFusion.{}", p.pattern_name()),
             crate::OpFusion::with_patterns(vec![p]),
@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn family_control_works_without_an_observer() {
-        let mut passes: Vec<_> = builtin_patterns().take(1).collect();
+        let mut passes: Vec<_> = builtin_patterns("test.private").take(1).collect();
         let rule = Fusion::named(passes[0].name()).unwrap();
         Ablation::default().without([rule]).register(&mut passes);
         assert!(passes.is_empty());
@@ -499,7 +499,7 @@ mod tests {
         let single = Ablation::default().without_exact([Fusion::Projection]);
         assert!(!single.allows(&Fusion::Projection));
         assert!(single.allows(&Example::ProjectionChild));
-        for p in builtin_patterns() {
+        for p in builtin_patterns("test.private") {
             assert!(Fusion::named(p.name()).is_some(), "{}", p.name())
         }
         let policy = Ablation::default().without([Fusion::Projection]).observed();

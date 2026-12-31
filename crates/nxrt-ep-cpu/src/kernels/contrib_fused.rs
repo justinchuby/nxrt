@@ -1,7 +1,4 @@
-//! `com.microsoft` fused transformer kernels composed from the shared CPU
-//! GELU, LayerNorm, and RMSNorm implementations. Floating activation kernels
-//! widen f16/bf16 to f32 for compute and narrow their result back to storage.
-
+//! CPU vector activation kernels and normalization factories.
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, Node};
 
@@ -49,32 +46,32 @@ fn last_dim_bias(x_shape: &[usize], bias: &[f32], op: &str) -> Result<usize> {
     Ok(width)
 }
 
-pub struct BiasGeluKernel;
-pub struct BiasGeluFactory;
+pub struct ChannelGeluKernel;
+pub struct ChannelGeluFactory;
 
-impl KernelFactory for BiasGeluFactory {
+impl KernelFactory for ChannelGeluFactory {
     fn create(&self, _node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(BiasGeluKernel))
+        Ok(Box::new(ChannelGeluKernel))
     }
 }
 
-impl Kernel for BiasGeluKernel {
+impl Kernel for ChannelGeluKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        check_arity("BiasGelu", inputs, outputs, 2, 2, 1)?;
-        require_fused_float_dtype("BiasGelu", inputs, outputs)?;
-        let x = to_dense_f32_widen("BiasGelu", &inputs[0])?;
-        let bias = to_dense_f32_widen("BiasGelu", &inputs[1])?;
-        let width = last_dim_bias(inputs[0].shape, &bias, "BiasGelu")?;
+        check_arity("ChannelGelu", inputs, outputs, 2, 2, 1)?;
+        require_fused_float_dtype("ChannelGelu", inputs, outputs)?;
+        let x = to_dense_f32_widen("ChannelGelu", &inputs[0])?;
+        let bias = to_dense_f32_widen("ChannelGelu", &inputs[1])?;
+        let width = last_dim_bias(inputs[0].shape, &bias, "ChannelGelu")?;
         if width == 0 {
             // A zero last dimension means the tensor is empty, so there is
             // nothing to compute and no bias row to broadcast.
-            return write_dense_f32_narrow("BiasGelu", &mut outputs[0], &[]);
+            return write_dense_f32_narrow("ChannelGelu", &mut outputs[0], &[]);
         }
-        // Bias folded in-register, exactly as `FastGelu` does — see
+        // Bias folded in-register, exactly as `ChannelTanhGelu` does — see
         // `kernels::simd_activations::erf_gelu_bias_f32_slice`. `bias` may
         // borrow the input tensor's storage, so it is declared as a read range.
         simd_activations::write_mapped_rows!(
-            "BiasGelu",
+            "ChannelGelu",
             &mut outputs[0],
             &x,
             width,
@@ -88,28 +85,28 @@ impl Kernel for BiasGeluKernel {
     }
 }
 
-pub struct FastGeluKernel;
-pub struct FastGeluFactory;
+pub struct ChannelTanhGeluKernel;
+pub struct ChannelTanhGeluFactory;
 
-impl KernelFactory for FastGeluFactory {
+impl KernelFactory for ChannelTanhGeluFactory {
     fn create(&self, _node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(FastGeluKernel))
+        Ok(Box::new(ChannelTanhGeluKernel))
     }
 }
 
-impl Kernel for FastGeluKernel {
+impl Kernel for ChannelTanhGeluKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        check_arity("FastGelu", inputs, outputs, 1, 2, 1)?;
-        require_fused_float_dtype("FastGelu", inputs, outputs)?;
-        let x = to_dense_f32_widen("FastGelu", &inputs[0])?;
+        check_arity("ChannelTanhGelu", inputs, outputs, 1, 2, 1)?;
+        require_fused_float_dtype("ChannelTanhGelu", inputs, outputs)?;
+        let x = to_dense_f32_widen("ChannelTanhGelu", &inputs[0])?;
         let bias = if inputs.len() == 2 {
-            Some(to_dense_f32_widen("FastGelu", &inputs[1])?)
+            Some(to_dense_f32_widen("ChannelTanhGelu", &inputs[1])?)
         } else {
             None
         };
         let width = bias
             .as_deref()
-            .map(|b| last_dim_bias(inputs[0].shape, b, "FastGelu"))
+            .map(|b| last_dim_bias(inputs[0].shape, b, "ChannelTanhGelu"))
             .transpose()?;
         // The bias is a broadcast over the last dimension. Fuse it into the
         // activation rather than materialising `x + bias`, so the op stays at
@@ -120,14 +117,14 @@ impl Kernel for FastGeluKernel {
             // has to be declared as a read range too, or a direct write could
             // clobber it mid-kernel.
             (Some(bias), Some(width)) if width != 0 => simd_activations::write_mapped_rows!(
-                "FastGelu",
+                "ChannelTanhGelu",
                 &mut outputs[0],
                 &x,
                 width,
                 &[crate::dtype::slice_byte_range(bias)],
                 |x, y| simd_activations::tanh_gelu_bias_f32_slice(x, bias, width, y),
             ),
-            _ => simd_activations::write_mapped!("FastGelu", &mut outputs[0], &x, |x, y| {
+            _ => simd_activations::write_mapped!("ChannelTanhGelu", &mut outputs[0], &x, |x, y| {
                 simd_activations::tanh_gelu_f32_slice(x, y)
             }),
         }
@@ -138,15 +135,15 @@ impl Kernel for FastGeluKernel {
     }
 }
 
-pub struct QuickGeluKernel {
+pub struct GuardedSwishKernel {
     alpha: f32,
 }
 
-pub struct QuickGeluFactory;
+pub struct GuardedSwishFactory;
 
-impl KernelFactory for QuickGeluFactory {
+impl KernelFactory for GuardedSwishFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(QuickGeluKernel {
+        Ok(Box::new(GuardedSwishKernel {
             alpha: node
                 .attr("alpha")
                 .and_then(|a| a.as_float())
@@ -155,13 +152,13 @@ impl KernelFactory for QuickGeluFactory {
     }
 }
 
-impl Kernel for QuickGeluKernel {
+impl Kernel for GuardedSwishKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        check_arity("QuickGelu", inputs, outputs, 1, 1, 1)?;
-        require_fused_float_dtype("QuickGelu", inputs, outputs)?;
-        let x = to_dense_f32_widen("QuickGelu", &inputs[0])?;
+        check_arity("GuardedSwish", inputs, outputs, 1, 1, 1)?;
+        require_fused_float_dtype("GuardedSwish", inputs, outputs)?;
+        let x = to_dense_f32_widen("GuardedSwish", &inputs[0])?;
         let alpha = self.alpha;
-        simd_activations::write_mapped!("QuickGelu", &mut outputs[0], &x, |x, y| {
+        simd_activations::write_mapped!("GuardedSwish", &mut outputs[0], &x, |x, y| {
             simd_activations::quick_gelu_f32_slice(x, y, alpha)
         })
     }
@@ -216,7 +213,7 @@ mod tests {
         let x = Owned::f32(&[2, 3], &[-1., 0., 1., 2., -2., 0.5]);
         let bias = Owned::f32(&[3], &[0.5, -0.25, 1.]);
         let mut out = Owned::zeros_f32(&[2, 3]);
-        BiasGeluKernel
+        ChannelGeluKernel
             .execute(&[x.view(), bias.view()], &mut [out.view_mut()])
             .unwrap();
         let want = [-0.5f32, -0.25, 2., 2.5, -2.25, 1.5].map(|v| {
@@ -231,7 +228,7 @@ mod tests {
         let x = Owned::f32(&[2, 2], &[-1., 0.5, 1., 2.]);
         let bias = Owned::f32(&[2], &[0.25, -0.5]);
         let mut out = Owned::zeros_f32(&[2, 2]);
-        FastGeluKernel
+        ChannelTanhGeluKernel
             .execute(&[x.view(), bias.view()], &mut [out.view_mut()])
             .unwrap();
         let want = [-0.75f32, 0., 1.25, 1.5].map(|v| {
@@ -246,7 +243,7 @@ mod tests {
     fn quick_gelu_matches_alpha_reference() {
         let x = Owned::f32(&[3], &[-1., 0.5, 2.]);
         let mut out = Owned::zeros_f32(&[3]);
-        QuickGeluKernel { alpha: 2. }
+        GuardedSwishKernel { alpha: 2. }
             .execute(&[x.view()], &mut [out.view_mut()])
             .unwrap();
         let want = [-1f32, 0.5, 2.].map(|v| v / (1. + (-2. * v).exp()));
@@ -261,27 +258,27 @@ mod tests {
         let zero_bias = Owned::bf16(&[values.len()], &[0.0; 5]);
 
         // GELU(-inf) = +0 and GELU(+inf) = +inf. Adding the +0 Bias changes
-        // -0 to +0 before BiasGelu/FastGelu; QuickGelu preserves its -0.
+        // -0 to +0 before ChannelGelu/ChannelTanhGelu; GuardedSwish preserves its -0.
         // NaN payloads are intentionally not prescribed.
         let biased_expected = [0, 0, 0, 0x7f80, NAN];
         let quick_expected = [0, 0x8000, 0, 0x7f80, NAN];
         let mut output = Owned::zeros(DataType::BFloat16, &[values.len()]);
-        BiasGeluKernel
+        ChannelGeluKernel
             .execute(&[x.view(), zero_bias.view()], &mut [output.view_mut()])
             .unwrap();
-        assert_bf16_special_values("BiasGelu", &output.to_u16_bits(), &biased_expected);
+        assert_bf16_special_values("ChannelGelu", &output.to_u16_bits(), &biased_expected);
 
         let mut output = Owned::zeros(DataType::BFloat16, &[values.len()]);
-        FastGeluKernel
+        ChannelTanhGeluKernel
             .execute(&[x.view(), zero_bias.view()], &mut [output.view_mut()])
             .unwrap();
-        assert_bf16_special_values("FastGelu", &output.to_u16_bits(), &biased_expected);
+        assert_bf16_special_values("ChannelTanhGelu", &output.to_u16_bits(), &biased_expected);
 
         let mut output = Owned::zeros(DataType::BFloat16, &[values.len()]);
-        QuickGeluKernel { alpha: 1.702 }
+        GuardedSwishKernel { alpha: 1.702 }
             .execute(&[x.view()], &mut [output.view_mut()])
             .unwrap();
-        assert_bf16_special_values("QuickGelu", &output.to_u16_bits(), &quick_expected);
+        assert_bf16_special_values("GuardedSwish", &output.to_u16_bits(), &quick_expected);
     }
 
     #[test]
@@ -293,19 +290,19 @@ mod tests {
         let x = Owned::bf16(&[values.len()], &values);
         let bias = Owned::bf16(&[values.len()], &[0.0; 4]);
         let mut output = Owned::zeros(DataType::BFloat16, &[values.len()]);
-        BiasGeluKernel
+        ChannelGeluKernel
             .execute(&[x.view(), bias.view()], &mut [output.view_mut()])
             .unwrap();
         assert_eq!(output.to_u16_bits(), vec![0xbe07, 0xbe1e, 0x3f14, 0x3fb3]);
 
         let mut output = Owned::zeros(DataType::BFloat16, &[values.len()]);
-        FastGeluKernel
+        ChannelTanhGeluKernel
             .execute(&[x.view(), bias.view()], &mut [output.view_mut()])
             .unwrap();
         assert_eq!(output.to_u16_bits(), vec![0xbe07, 0xbe1e, 0x3f14, 0x3fb3]);
 
         let mut output = Owned::zeros(DataType::BFloat16, &[values.len()]);
-        QuickGeluKernel { alpha: 1.702 }
+        GuardedSwishKernel { alpha: 1.702 }
             .execute(&[x.view()], &mut [output.view_mut()])
             .unwrap();
         assert_eq!(output.to_u16_bits(), vec![0xbe08, 0xbe19, 0x3f16, 0x3fb2]);

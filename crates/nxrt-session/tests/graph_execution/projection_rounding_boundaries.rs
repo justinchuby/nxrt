@@ -63,7 +63,7 @@ fn run_half(dtype: DataType, x: u16, weight: u16, bias: u16, expected: u16) {
                 .graph()
                 .nodes()
                 .values()
-                .filter(|node| node.domain() == "com.microsoft" && node.op_type == fused)
+                .filter(|node| node.domain() == "pkg.nxrt._private" && node.op_type == fused)
                 .count(),
             1,
             "actual EP fusion must remain enabled"
@@ -113,7 +113,7 @@ fn cpu_projection_f64_keeps_wide_arithmetic_and_actual_fusion() {
                 .graph()
                 .nodes()
                 .values()
-                .any(|node| node.domain() == "com.microsoft" && node.op_type == fused)
+                .any(|node| node.domain() == "pkg.nxrt._private" && node.op_type == fused)
         );
         let input =
             Tensor::from_raw(DataType::Float64, vec![1, 1], &1e-200f64.to_le_bytes()).unwrap();

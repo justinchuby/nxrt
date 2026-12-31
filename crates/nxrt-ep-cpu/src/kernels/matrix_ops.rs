@@ -1,4 +1,4 @@
-//! Explicit host implementations for the matrix contrib ops.
+//! Streaming pairwise distances and the FP64 LU implementation for linalg_inv.
 
 use std::borrow::Cow;
 use std::mem::MaybeUninit;
@@ -6,7 +6,7 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use nxrt_ir::{DataType, Node, Shape, matrix_ops::MatrixOp};
+use nxrt_ir::{DataType, Node};
 
 use crate::dtype::{
     output_direct_write_eligible_typed, slice_byte_range, to_dense_borrowed, write_dense,
@@ -56,93 +56,40 @@ fn failure(op: &str, reason: impl std::fmt::Display) -> EpError {
 
 impl KernelFactory for Factory {
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(HostMatrixOp(
-            MatrixOp::from_node(node).map_err(|reason| failure(&node.op_type, reason))?,
-        )))
-    }
-
-    fn unsupported_reason(
-        &self,
-        node: &Node,
-        opset: u64,
-        shapes: &[Shape],
-        dtypes: &[DataType],
-    ) -> Option<String> {
-        if opset != 1 {
-            return Some(format!(
-                "CPU {} supports com.microsoft opset 1",
-                node.op_type
-            ));
-        }
-        let op = match MatrixOp::from_node(node) {
-            Ok(op) => op,
-            Err(reason) => return Some(failure(&node.op_type, reason).to_string()),
-        };
-        let supported = super::supported_dtypes_for_op(op.name(), node.domain());
-        if let Some(dtype) = dtypes
-            .iter()
-            .find(|&&dtype| dtype != DataType::Undefined && !supported.contains(&dtype))
-        {
-            return Some(format!(
-                "CPU {} received {dtype:?}. Supply inputs of type {supported:?}",
-                op.name()
-            ));
-        }
-        let matches_extent = |a: &nxrt_ir::Dim, b: &nxrt_ir::Dim| !matches!((a.as_static(), b.as_static()), (Some(a), Some(b)) if a != b);
-        match (op, shapes) {
-            (MatrixOp::CDist { .. }, [a, b])
-                if !a.is_empty()
-                    && !b.is_empty()
-                    && !matches!((a.as_slice(), b.as_slice()), ([_, x], [_, y]) if matches_extent(x, y)) =>
-            {
-                Some("CPU CDist requires A[M,D] and B[K,D] with matching feature width".into())
-            }
-            (MatrixOp::Inverse, [x])
-                if !x.is_empty() && !matches!(x.as_slice(), [.., m, n] if matches_extent(m, n)) =>
-            {
-                Some("CPU Inverse requires X[...,N,N] with square trailing dimensions".into())
-            }
-            _ => None,
-        }
+        Ok(Box::new(Distance {
+            euclidean: node.op_type == "PairwiseDistance",
+        }))
     }
 }
 
-struct HostMatrixOp(MatrixOp);
+struct Distance {
+    euclidean: bool,
+}
 
-impl Kernel for HostMatrixOp {
+impl Kernel for Distance {
     fn uses_workspace(&self) -> bool {
         false
     }
-
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let op = self.0.name();
-        let [output] = outputs else {
-            return Err(failure(op, "bind one output"));
-        };
-        if !output.device.is_host_accessible()
-            || inputs.iter().any(|x| !x.device.is_host_accessible())
-        {
-            return Err(failure(op, "bind host-accessible input and output tensors"));
-        }
-        let supported = super::supported_dtypes_for_op(op, "com.microsoft");
-        if !supported.contains(&output.dtype) || inputs.iter().any(|x| x.dtype != output.dtype) {
+        let ([a, b], [out]) = (inputs, outputs) else {
             return Err(failure(
-                op,
-                format!("bind matching input and output types from {supported:?}"),
+                "PairwiseDistance",
+                "bind two matrices and one output",
+            ));
+        };
+        if !out.device.is_host_accessible()
+            || out.dtype != DataType::Float64
+            || inputs
+                .iter()
+                .any(|t| t.dtype != DataType::Float64 || !t.device.is_host_accessible())
+        {
+            return Err(failure(
+                "PairwiseDistance",
+                "bind host-accessible FP64 inputs and output",
             ));
         }
-        // Pinned imports preserve com.microsoft::Inverse. Reuse the FP32
-        // solve without adding a foreign opset to the caller's graph.
-        if self.0 == MatrixOp::Inverse && output.dtype == DataType::Float32 {
-            return super::linalg_ops::exec_inv(op, inputs, outputs);
-        }
-        match (self.0, inputs) {
-            (MatrixOp::CDist { euclidean }, [a, b]) => cdist(a, b, output, euclidean),
-            (MatrixOp::Inverse, [x]) => inverse(x, output),
-            _ => Err(failure(op, "bind all required inputs")),
-        }
+        cdist(a, b, out, self.euclidean)
     }
-
     fn supports_strided_input(&self, _: usize) -> bool {
         true
     }
@@ -275,8 +222,15 @@ fn cdist(a: &TensorView, b: &TensorView, output: &mut TensorMut, euclidean: bool
     }
 }
 
-fn inverse(input: &TensorView, output: &mut TensorMut) -> Result<()> {
-    const OP: &str = "Inverse";
+pub(super) fn inverse(input: &TensorView, output: &mut TensorMut) -> Result<()> {
+    const OP: &str = "linalg_inv";
+    if input.dtype != DataType::Float64
+        || output.dtype != DataType::Float64
+        || !input.device.is_host_accessible()
+        || !output.device.is_host_accessible()
+    {
+        return Err(failure(OP, "bind host FP64 inputs and output"));
+    }
     let [.., m, n] = input.shape else {
         return Err(failure(OP, "bind input with rank at least two"));
     };
@@ -651,7 +605,7 @@ mod tests {
             DeviceId::cpu(),
         );
         let before = PARALLEL_MATRIX_OPS_NATIVE_DISPATCHES.load(Ordering::Relaxed);
-        HostMatrixOp(MatrixOp::CDist { euclidean: false })
+        Distance { euclidean: false }
             .execute(&[a.view(), b.view()], std::slice::from_mut(&mut ov))
             .unwrap();
         let after = PARALLEL_MATRIX_OPS_NATIVE_DISPATCHES.load(Ordering::Relaxed);
@@ -677,9 +631,12 @@ mod tests {
             &[2, 1],
             DeviceId::cpu(),
         );
-        HostMatrixOp(MatrixOp::Inverse)
-            .execute(&[mat.view()], std::slice::from_mut(&mut inv_ov))
-            .unwrap();
+        super::super::linalg_ops::exec_inv(
+            "linalg_inv",
+            &[mat.view()],
+            std::slice::from_mut(&mut inv_ov),
+        )
+        .unwrap();
         let got_inv: Vec<f64> = inv_uninit
             .iter()
             .map(|s| unsafe { s.assume_init() })
@@ -691,24 +648,24 @@ mod tests {
         // Shared-backing aliased single-matrix Inverse (Stacked Borrows staging check).
         let mut inv_alias = [4.0f64, 7.0, 2.0, 6.0];
         let iptr = inv_alias.as_mut_ptr();
-        HostMatrixOp(MatrixOp::Inverse)
-            .execute(
-                &[TensorView::new(
-                    DevicePtr(iptr.cast()),
-                    DataType::Float64,
-                    &[2, 2],
-                    &[2, 1],
-                    DeviceId::cpu(),
-                )],
-                &mut [TensorMut::new(
-                    DevicePtrMut(iptr.cast()),
-                    DataType::Float64,
-                    &[2, 2],
-                    &[2, 1],
-                    DeviceId::cpu(),
-                )],
-            )
-            .unwrap();
+        super::super::linalg_ops::exec_inv(
+            "linalg_inv",
+            &[TensorView::new(
+                DevicePtr(iptr.cast()),
+                DataType::Float64,
+                &[2, 2],
+                &[2, 1],
+                DeviceId::cpu(),
+            )],
+            &mut [TensorMut::new(
+                DevicePtrMut(iptr.cast()),
+                DataType::Float64,
+                &[2, 2],
+                &[2, 1],
+                DeviceId::cpu(),
+            )],
+        )
+        .unwrap();
         for (g, w) in inv_alias.iter().zip([0.6, -0.7, -0.2, 0.4]) {
             assert!((g - w).abs() < 1e-12, "{g} != {w}");
         }
@@ -717,7 +674,7 @@ mod tests {
         let mut cdist_alias = [0.0f64, 3.0, 4.0, 0.0];
         let cptr = cdist_alias.as_mut_ptr();
         let b2 = Owned::f64(&[2, 2], &[0.0, 0.0, 4.0, 3.0]);
-        HostMatrixOp(MatrixOp::CDist { euclidean: true })
+        Distance { euclidean: true }
             .execute(
                 &[
                     TensorView::new(
@@ -752,9 +709,12 @@ mod tests {
         let batch_in = Owned::f64(&[batch, 2, 2], &batch_vals);
         let mut batch_out = Owned::zeros(DataType::Float64, &[batch, 2, 2]);
         let before = PARALLEL_MATRIX_OPS_NATIVE_DISPATCHES.load(Ordering::Relaxed);
-        HostMatrixOp(MatrixOp::Inverse)
-            .execute(&[batch_in.view()], &mut [batch_out.view_mut()])
-            .unwrap();
+        super::super::linalg_ops::exec_inv(
+            "linalg_inv",
+            &[batch_in.view()],
+            &mut [batch_out.view_mut()],
+        )
+        .unwrap();
         let after = PARALLEL_MATRIX_OPS_NATIVE_DISPATCHES.load(Ordering::Relaxed);
         if expect_native {
             assert!(after > before, "Inverse expected Backend::Native dispatch");
@@ -766,9 +726,12 @@ mod tests {
         // Singular batch 0 before non-finite batch 1 must report matrix 0 and leave buffer intact.
         let sing_first = Owned::f64(&[2, 2, 2], &[1.0, 2.0, 2.0, 4.0, f64::NAN, 0.0, 0.0, 1.0]);
         let mut sentinel = Owned::f64(&[2, 2, 2], &[99.0; 8]);
-        let err = HostMatrixOp(MatrixOp::Inverse)
-            .execute(&[sing_first.view()], &mut [sentinel.view_mut()])
-            .unwrap_err();
+        let err = super::super::linalg_ops::exec_inv(
+            "linalg_inv",
+            &[sing_first.view()],
+            &mut [sentinel.view_mut()],
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("matrix 0"), "{err}");
         assert_eq!(sentinel.to_f64(), [99.0; 8]);
 
@@ -781,9 +744,12 @@ mod tests {
             DeviceId::cuda(0),
         );
         assert!(
-            HostMatrixOp(MatrixOp::Inverse)
-                .execute(&[gpu_in], std::slice::from_mut(&mut inv_ov))
-                .is_err()
+            super::super::linalg_ops::exec_inv(
+                "linalg_inv",
+                &[gpu_in],
+                std::slice::from_mut(&mut inv_ov)
+            )
+            .is_err()
         );
     }
 }

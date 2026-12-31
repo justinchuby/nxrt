@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Recover imported operators from standard ONNX in the provider pipeline. Keep shared shape contracts in the runtime domain and use the same target domains in production and ablation builds. Never register another Microsoft-domain CPU kernel.
 - Run expression sharing only after standalone compute fusions have inspected original reader counts. Preserve private projection and state contracts.
 - Compile the closed FP32 causal convolution profile over borrowed history spans. Share tensor convolution arithmetic and leave raw prefix retention to the caller.
 - Compile the closed FP32 KV row profile for standalone Native use. Read a committed input or staged successor through borrowed rows and leave publication to the caller.

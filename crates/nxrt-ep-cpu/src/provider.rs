@@ -4106,34 +4106,49 @@ mod tests {
     }
 
     #[test]
-    fn supports_fused_contrib_domain_layernorm() {
+    fn ingress_only_nodes_have_no_cpu_kernel() {
         let ep = CpuExecutionProvider::new().unwrap();
-        // The optimizer emits fused LayerNormalization in `com.microsoft`; the
-        // EP must accept it (bound to the same kernel as the standard op).
-        let mut fused = Node::new(nxrt_ir::NodeId(0), "LayerNormalization", vec![], vec![]);
-        fused.set_domain("com.microsoft");
-        assert!(ep.supports_op(&fused, 1, &[], &[], &[]).is_supported());
-        assert!(ep.get_kernel(&fused, &[], 1).is_ok());
+        for op in [
+            "RotaryEmbedding",
+            "CDist",
+            "Inverse",
+            "LayerNormalization",
+            "FusedGemm",
+            "FusedMatMulBias",
+            "FusedAttention",
+            "Gelu",
+            "BiasGelu",
+            "FastGelu",
+            "QuickGelu",
+            "Silu",
+        ] {
+            let mut node = Node::new(nxrt_ir::NodeId(0), op, vec![], vec![]);
+            node.set_domain("com.microsoft");
+            assert!(
+                !ep.supports_op(&node, 1, &[], &[], &[]).is_supported(),
+                "{op}"
+            );
+            assert!(ep.get_kernel(&node, &[], 1).is_err(), "{op}");
+        }
 
-        // The fused `FusedMatMulBias` (MatMul+Add) now has a contrib-domain
+        // The fused `FusedMatMulBias` (MatMul+Add) now has a CPU-private
         // kernel, so it is supported and instantiable.
         let mut fmb = Node::new(nxrt_ir::NodeId(1), "FusedMatMulBias", vec![], vec![]);
-        fmb.set_domain("com.microsoft");
+        fmb.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fmb, 1, &[], &[], &[]).is_supported());
         assert!(ep.get_kernel(&fmb, &[], 1).is_ok());
 
-        // The fused `FusedGemm` (MatMul+Add+Relu) now has a contrib-domain
+        // The fused `FusedGemm` (MatMul+Add+Relu) now has a CPU-private
         // kernel too, so it is supported and instantiable.
         let mut fg = Node::new(nxrt_ir::NodeId(2), "FusedGemm", vec![], vec![]);
-        fg.set_domain("com.microsoft");
+        fg.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fg, 1, &[], &[], &[]).is_supported());
         assert!(ep.get_kernel(&fg, &[], 1).is_ok());
 
-        // The fused `FusedAttention` (SDPA core) is supported in the contrib
-        // domain; its factory needs the synthesized `scale` attribute to
+        // The fused `FusedAttention` (SDPA core) is supported in the CPU domain; its factory needs the synthesized `scale` attribute to
         // instantiate.
         let mut fa = Node::new(nxrt_ir::NodeId(4), "FusedAttention", vec![], vec![]);
-        fa.set_domain("com.microsoft");
+        fa.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fa, 1, &[], &[], &[]).is_supported());
         fa.attributes
             .insert("scale".to_string(), nxrt_ir::Attribute::Float(0.5));

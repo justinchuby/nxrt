@@ -8,6 +8,8 @@ nxrt_optimizer::fusion_rules! {
         ConvFilterFolding, CompactExpand, ShareExpressions, OpAttention, OpLayerNorm, OpGelu,
         OpMatMulBias, OpMatMulBiasRelu,
     ];
+    CpuChannelGeluAndGuardedSwishFusion, "CpuChannelGeluAndGuardedSwishFusion", "private";
+    CpuPairwiseDistanceFusion, "CpuPairwiseDistanceFusion", "private";
     CpuAttentionLogNormalizerFusion, "CpuAttentionLogNormalizerFusion", "private";
     CpuProjectionFusion, "CpuProjectionFusion", "private", ("shared", "Projection");
     CpuMatMulNBitsBiasFusion, "CpuMatMulNBitsBiasFusion", "private";

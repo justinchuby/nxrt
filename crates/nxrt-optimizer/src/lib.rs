@@ -60,7 +60,7 @@ pub mod transpose_matmul;
 pub use compact_expand::CompactExpand;
 pub use constant_folding::{ConstantFolding, ConvFilterFolding};
 pub use dead_node::DeadNodeElimination;
-pub use fusion::{CONTRIB_DOMAIN, FusionPattern, OpFusion, PatternMatch, default_fusion_patterns};
+pub use fusion::{FusionPattern, OpFusion, PatternMatch, default_fusion_patterns};
 pub use grouped_matmul::GroupedMatMulTransposeFusion;
 pub use microsoft_lowering::{MicrosoftDomainLowering, MicrosoftDomainLoweringConfig};
 use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext, Result};

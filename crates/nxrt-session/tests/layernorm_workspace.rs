@@ -415,7 +415,7 @@ fn cpu_scoped_layernorm_fusion_runs_broadcast_coefficients_with_one_admitted_buf
         );
         let fused = session.graph().nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "LayerNormalization");
-        assert_eq!(fused.domain(), "com.microsoft");
+        assert!(fused.is_default_domain());
         if budget < 96 {
             assert!(
                 session
