@@ -234,6 +234,43 @@ fn metal_reloaded_projection_pair_keeps_both_outputs() -> anyhow::Result<()> {
                 vec![out],
             ));
         }
+        // Exercise the provider pass order as well as compiler selection.
+        // An earlier singleton pass used to consume both transposes here.
+        if rows == 3 {
+            let path = std::path::PathBuf::from(
+                std::env::var_os(crate::BACKEND_PATH).expect("Metal library"),
+            );
+            let rule = crate::fusion::Rules::DriftProjectionPair;
+            for (policy, enabled) in [
+                (Ablation::default(), true),
+                (Ablation::default().without_exact([rule.clone()]), false),
+            ] {
+                let policy = policy.observed();
+                // SAFETY: the same operator-supplied Metal library as check_replay.
+                let provider =
+                    unsafe { crate::open_provider_with_ablation(&path, "metal", policy.clone())? };
+                let mut candidate = g.clone();
+                for pass in provider.custom_passes() {
+                    pass.run(&mut candidate, &PassContext::new())?;
+                }
+                candidate.validate().unwrap();
+                let counts = policy.snapshot().remove(&rule).unwrap_or_default();
+                assert_eq!(
+                    (counts.changed, counts.skipped),
+                    (usize::from(enabled), usize::from(!enabled))
+                );
+                let ops: Vec<_> = candidate
+                    .nodes()
+                    .values()
+                    .map(|n| n.op_type.as_str())
+                    .collect();
+                if enabled {
+                    assert_eq!(ops, ["ProjectionPair"]);
+                } else {
+                    assert_eq!(ops.iter().filter(|&&op| op == "FusedMatMul").count(), 2);
+                }
+            }
+        }
         let graph = check_replay(
             g,
             crate::fusion::Rules::DriftOrderedMatMuls,

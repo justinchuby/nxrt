@@ -690,3 +690,51 @@ The wire fixture publishes the gate first and checks both results against
 scalar references in three cases, covering a column, a row with five
 router outputs, and a reshaped bank. The same serialized winner runs with
 and without the fused kernel. Neither execution may rediscover the source.
+
+#### Provider ordering and release measurements
+
+Run `DriftProjectionPair` ahead of `TransposeMatMulFusion`. On the parent
+5a4f995c5 the two standalone products consumed both transposes. Disabling
+only the singleton rewrite let regional fusion take over. Neither path
+hit `DriftOrderedMatMuls`. The provider now uses the same Selection and
+geometry checks as the graph compiler. Disabling the pair rewrite restores
+two singleton products. Disabling just the compiler rule retains the pair
+and emits separate matrix products and a sigmoid.
+
+To reproduce, build `cargo build --release -p nxrt-bench --no-default-features
+--features ablate-drift --bin nxrt-bench`. Use a static opset 29 FP32 graph
+with inputs x [M,2048], w [128,2048], g [1,2048] in that order. Transpose w,
+multiply x by the result, transpose g, multiply x by that result and apply
+Sigmoid to the second product. Publish the sigmoid first and the first
+product second. Supply intermediate shapes. Use the default benchmark
+inputs and repeat for M=1 and M=8.
+
+```sh
+tq run nxrt-bench ablate --ep drift --library "$METAL" --model "$MODEL" \
+  --fusion drift/DriftProjectionPair --exact --warmup 15 --runs 151
+tq run nxrt-bench ablate --ep drift --library "$METAL" --model "$MODEL" \
+  --fusion drift/DriftOrderedMatMuls --exact --verify-only
+```
+
+Apple Silicon Metal measurements in microseconds per session run, median
+of four run medians per build. The interleaved order was ABBABAAB. A was
+5a4f995c5 with TransposeMatMulFusion as its ablation target. B included
+the earlier pair pass. The third column of measurements uses B's paired
+control within each run.
+
+| M | A default | B default | B pair rewrite off |
+|---|---:|---:|---:|
+| 1 | 793.23 | 305.48 | 794.65 |
+| 8 | 1185.52 | 336.23 | 1120.17 |
+
+Both B rules reported one change by default and one skip under their
+respective exact controls. Both comparisons had maximum absolute error
+zero. This measures only the described subgraphs on this machine.
+
+For an independent correctness check, use Python `random.Random(6859)`
+to generate little-endian FP32 uniform samples in [-0.25, 0.25] in order
+w, g, x for one row, x for eight rows. Pass the files via `--input` with
+`--exact --verify-only`. At M=1 and 8, maximum absolute errors were
+6.86e-7 and 1.67e-6 for the rewrite and 1.20e-6 and 1.67e-6 for kernel
+selection (rounded up). Both passed the default tolerances. The random
+results do not establish bitwise agreement.

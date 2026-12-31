@@ -223,3 +223,60 @@ impl nxrt_ep_api::registry::KernelSpec for PairedProduct {
             && gate.strip_suffix(&[1]) == Some(x.as_slice())
     }
 }
+
+// Claim the same closed region before single-product provider passes.
+// The compiler still owns device selection and the independent kernel
+// switch, including when a serialized call bypasses this rewrite.
+pub(crate) struct FuseProjectionPair;
+impl OptimizationPass for FuseProjectionPair {
+    fn name(&self) -> &str {
+        "DriftProjectionPair"
+    }
+    fn run(&self, g: &mut Graph, _: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
+        if !g.nodes().values().any(|n| n.op_type == "Sigmoid") {
+            return Ok(());
+        }
+        let mut separate: HashMap<_, _> = g
+            .nodes()
+            .values()
+            .filter_map(|n| {
+                let (id, w, _) = direct_matmul_source(g, n)?;
+                Some((id, w))
+            })
+            .collect();
+        if separate.is_empty() {
+            return Ok(());
+        }
+        let Ok(order) = g.topological_order() else {
+            return Ok(());
+        };
+        let mut selection = selection::Selection::new(g, &order);
+        let Ok(pairs) = pair_ordered_matmuls(
+            &mut selection,
+            |op| {
+                // Isolated graph kernels bind each input once.
+                op.x != op.router && op.x != op.gate_weights && op.router != op.gate_weights
+            },
+            g,
+            &order,
+            &mut separate,
+            &mut Default::default(),
+        ) else {
+            return Ok(());
+        };
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let calls = order.iter().filter_map(|&id| {
+            let &ports = pairs.get(&id)?;
+            let x = g.node(id).inputs()[0]?;
+            Some((id, ProjectionPair::from_ports(x, ports).into_node()))
+        });
+        let next = selection
+            .rewrite_mixed::<emission::private::Kind, _>([], |_| calls)?
+            .finish()?
+            .into_owned();
+        *g = next;
+        Ok(())
+    }
+}

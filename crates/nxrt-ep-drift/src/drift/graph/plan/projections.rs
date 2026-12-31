@@ -274,32 +274,8 @@ impl Discovery<'_> {
             })
             .collect();
         self.projection.paired_matmuls = pair_ordered_matmuls(
-            |first, second, sigmoid, wide, gate, skipped| {
-                // A fixed pair defines both outputs. Avoid contracting a
-                // dead branch which is absent from the visible boundary.
-                if [wide, gate]
-                    .into_iter()
-                    .any(|v| !self.layout.selection.exposed(v) && graph.consumers(v).is_empty())
-                {
-                    return false;
-                }
-                let transposes = [first, second].into_iter().filter_map(|id| {
-                    let rhs = graph.node(id).inputs()[1]?;
-                    graph
-                        .value(rhs)
-                        .producer()
-                        .filter(|&id| graph.node(id).op_type == "Transpose")
-                });
-                self.layout.selection.commit(
-                    selection::Candidate::new(
-                        first,
-                        [second, sigmoid].into_iter().chain(transposes),
-                    )
-                    .publish([wide, gate]),
-                    skipped,
-                    || dispatch!(DriftOrderedMatMuls, api),
-                )
-            },
+            &mut self.layout.selection,
+            |_| dispatch!(DriftOrderedMatMuls, api),
             graph,
             &self.order,
             &mut self.projection.direct_matmuls,

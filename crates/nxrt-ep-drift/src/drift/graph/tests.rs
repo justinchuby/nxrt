@@ -262,7 +262,8 @@ fn paired_projection_reuses_only_a_private_column() {
     let pairs = |g: &Graph| {
         let (id, weight, _) = direct_matmul_source(g, g.node(NodeId(2))).unwrap();
         pair_ordered_matmuls(
-            |_, _, _, _, _, _| true,
+            &mut selection::Selection::new(g, &[NodeId(0), NodeId(1), NodeId(2), NodeId(3)]),
+            |_| true,
             g,
             &[NodeId(0), NodeId(1), NodeId(2), NodeId(3)],
             &mut HashMap::from([(id, weight)]),
@@ -292,6 +293,16 @@ fn paired_projection_reuses_only_a_private_column() {
     assert_eq!(scalar.output, gate);
     assert_eq!(scalar.weights, column);
     assert_eq!(scalar.layout.shape(), [1, 1, 1, 32]);
+    let mut lowered = graph.clone();
+    FuseProjectionPair
+        .run(&mut lowered, &PassContext::new())
+        .unwrap();
+    lowered.validate().unwrap();
+    assert_eq!(lowered.num_nodes(), 1);
+    let call = lowered.nodes().values().next().unwrap();
+    assert!(standalone_graph_op(&lowered, call));
+    assert_eq!(call.outputs(), &[Some(scores), Some(gate)]);
+    assert_eq!(lowered.outputs(), &[gate, scores]);
     let mut prefill = graph.clone();
     for (id, cols) in [(x, 32), (raw, 1), (gate, 1), (scores, 4)] {
         prefill.value_mut(id).set_shape(static_shape([3, cols]));
