@@ -1866,22 +1866,67 @@ the output exactly. The dyadic inputs keep accumulation exact.
 
 | Fixture | Enabled µs | Disabled µs |
 | --- | ---: | ---: |
-| Regional capture | 407.46 | 398.21 |
-| Packed Gemm with bias | 407.04 | 413.46 |
-| Packed MatMul | 431.54 | 432.92 |
-| Packed pointwise Conv | 416.88 | 457.42 |
-| Packed Gather | 404.46 | 418.71 |
-| QDQ Gemm | 406.88 | 414.04 |
-| LUT4 MatMul | 366.92 | 805.87 |
+| Regional capture | 410.92 | 396.75 |
+| Packed Gemm with bias | 397.04 | 406.46 |
+| Packed MatMul | 421.08 | 420.21 |
+| Packed pointwise Conv | 424.67 | 460.33 |
+| Packed Gather | 398.83 | 416.75 |
+| QDQ Gemm | 409.58 | 421.00 |
+| QDQ MatMul | 417.88 | 428.71 |
+| LUT4 MatMul | 367.88 | 798.79 |
+| LUT4 FP16 rounding | 350.29 | 792.46 |
+| LUT4 BF16 rounding | 348.12 | 802.42 |
+| LUT4 transposed | 356.42 | 798.75 |
+| LUT4 transposed FP16 rounding | 345.75 | 793.42 |
+| LUT4 transposed BF16 rounding | 350.38 | 801.25 |
 
-These are medians of three local run medians after five warmups.
-All seven comparisons returned zero maximum absolute error. Regional
-capture was slightly slower on this tiny input. These measurements
-include invocation overhead and do not establish model throughput.
+These are medians of three local run medians with five warmups and 51
+samples per arm. All 13 comparisons returned zero maximum absolute error.
+Regional capture and packed MatMul were slower on these tiny inputs.
+Direct LUT4 ranged from 353.79 to 379.75 µs across runs, encompassing
+the previous 366.92 µs median. These measurements include invocation
+overhead and do not establish model throughput.
 The grouped case requires a tiled dispatch and a declined packed bank
 when disabled. It has no disabled timing or numerical comparison.
-Independent serialized replay and coverage of other kernel variants
-remain open.
+The expanded matrix checks 13 numerical pairs, one mandatory grouped
+refusal and three empty-work cases. It includes tiled QDQ MatMul and
+the six layout and rounding combinations below. A zero-row lookup
+can change the schedule without launching any kernel. Its dispatch
+counter must stay zero.
+
+#### MLX Lookup4MatMul v1
+
+The [MLX registration](../../crates/nxrt-ep-mlx/src/ops/lut4/wire.rs)
+accepts `pkg.nxrt._private.mlx::Lookup4MatMul` at version 1. The three
+ordered operands are X, immutable UINT8 packed bytes and immutable FP32
+block scales. The result has X's dtype and leading dimensions. The
+attributes `rows`, `cols` and `block_size` describe the stored matrix.
+Each even-sized block uses one scale. The final block is padded to capacity.
+Read high nibble first, index the sixteen unsigned FP32 bit patterns in
+`codebook_bits`, multiply by the block scale and apply `round_to` (0,
+10 for FP16 or 16 for BF16). Apply `transB` after rounding. The private
+call owns no decoder and requires no source MatMul. Diagnostic builds
+record whether the compiler actually proposed this rewrite.
+
+The source and replay checks exercise different boundaries.
+
+- `selected_lookup_replays_after_dropping_source_and_plan` exports the
+  selected descriptor as ONNX, discards the source and compiled descriptor,
+  rebuilds it through the graph ABI and executes on the MLX CPU stream.
+- `lookup4_reloads_without_decoder_or_source_graph` loads six independently
+  authored private graphs on the exclusive Metal plugin. Non-square
+  weights, distinct nibbles, a padded block and non-dyadic values check
+  orientation and rounding against a scalar reference. Run with
+  `NXRT_MLX_PLUGIN_PATH` pointing to the release dylib and
+  `cargo test -p nxrt-ep-mlx --test strict_session -- --ignored --test-threads=1`.
+- The dynamic matrix checks both transpose settings for direct FP32
+  Metal dispatch and for FP16/BF16 rounding followed by MLX GEMM.
+  The latter launches a separate decode. The tests distinguish those
+  receipts even when numerical outputs happen to coincide.
+
+Independent serialized replay of QDQ and packed consumers remains open.
+Their descriptors retain the source operands for fallback and grouped
+routing needs a fresh validation of the live index bounds.
 
 ### QNN QDQ region selection and evidence
 

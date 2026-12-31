@@ -49,3 +49,10 @@ after lazy specialization and keep compiler policy local to the instance.
 Run `scripts/check_mlx_ablation.py` for changes to weight dispatch or
 regional receipts. Empty products and gathers must not report a kernel
 launch. Keep grouped bank refusal separate from numerical comparisons.
+
+Keep Lookup4MatMul v1 self-contained. Its ordinary inputs carry X, the
+immutable packed bank and block scales. Preserve codebook bit patterns,
+rounding before transpose and the padded final block. A selected call must
+run after serialization without its decoder, matcher or diagnostic flag.
+Validate both a selected call and independently authored graphs. Check
+execution_region for every routed partition in strict plugin tests.

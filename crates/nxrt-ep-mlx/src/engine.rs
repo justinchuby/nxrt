@@ -248,7 +248,9 @@ pub struct NodeDesc {
     pub subgraphs: Vec<SubgraphDesc>,
     /// Recognized DQ operands for a private quantized kernel, never a public ONNX op.
     pub(crate) qdq: Option<Box<crate::ops::qdq::QuantizedMatMul>>,
-    pub(crate) lut4: Option<Box<crate::ops::lut4::LookupMatMul>>,
+    /// Diagnostic provenance only. A pre-lowered call did not run discovery.
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) lookup_rewrite: bool,
     pub(crate) packed_weight: Option<Box<crate::ops::packed::FusedWeight>>,
     /// Static output column width for `GatedDeltaNet` output 2 (`[B, cols]`), if known.
     pub gdn_updates_cols: Option<i64>,
@@ -314,9 +316,6 @@ impl NodeDesc {
         if let Some(pattern) = &self.qdq {
             pattern.visit_dependencies(visit);
         }
-        if let Some(pattern) = &self.lut4 {
-            pattern.visit_dependencies(visit);
-        }
     }
 
     /// The mutable counterpart is used only while constructing an independent
@@ -335,9 +334,6 @@ impl NodeDesc {
             pattern.visit_dependencies_mut(visit);
         }
         if let Some(pattern) = &mut self.qdq {
-            pattern.visit_dependencies_mut(visit);
-        }
-        if let Some(pattern) = &mut self.lut4 {
             pattern.visit_dependencies_mut(visit);
         }
     }
@@ -366,7 +362,8 @@ impl NodeDesc {
             outputs: Vec::new(),
             subgraphs: Vec::new(),
             qdq: None,
-            lut4: None,
+            #[cfg(feature = "fusion-ablation")]
+            lookup_rewrite: false,
             packed_weight: None,
             gdn_updates_cols: None,
         }
@@ -777,9 +774,6 @@ impl ScatterPlanStats {
                     pattern.visit_dependencies(&mut visit_dep);
                 }
                 if let Some(pattern) = &node.qdq {
-                    pattern.visit_dependencies(&mut visit_dep);
-                }
-                if let Some(pattern) = &node.lut4 {
                     pattern.visit_dependencies(&mut visit_dep);
                 }
                 for output in &node.outputs {

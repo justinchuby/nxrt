@@ -2866,6 +2866,7 @@ dependencies = [
  "nxrt-ep-cpu",
  "nxrt-ep-ops",
  "nxrt-ir",
+ "nxrt-loader",
  "nxrt-mlx-sys",
  "nxrt-optimizer",
  "nxrt-session",

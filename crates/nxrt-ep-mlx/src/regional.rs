@@ -273,7 +273,6 @@ fn parameterized(
 
 fn packed_capture_candidate(node: &NodeDesc) -> bool {
     node.qdq.is_none()
-        && node.lut4.is_none()
         && node
             .packed_weight
             .as_ref()
@@ -281,7 +280,7 @@ fn packed_capture_candidate(node: &NodeDesc) -> bool {
 }
 
 fn opaque_inputs(node: &NodeDesc) -> bool {
-    node.qdq.is_some() || node.lut4.is_some() || node.packed_weight.is_some()
+    node.qdq.is_some() || node.packed_weight.is_some()
 }
 // Numeric list attributes own Vec payloads too. Bound their aggregate before
 // any template clone; this is a cold major-copy guard, not runtime accounting.

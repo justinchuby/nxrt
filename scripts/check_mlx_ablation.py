@@ -41,7 +41,7 @@ def fixture(kind, root):
     def values(shape):
         return rng.integers(-8, 9, shape).astype(np.float32) / 32
 
-    if kind == "lut4":
+    if kind.startswith("lut4"):
         packed = put("packed", rng.integers(256, size=8192, dtype=np.uint8))
         data = emit("Cast", [packed], [8192], T.INT64, to=T.INT64)
         halves = []
@@ -57,10 +57,17 @@ def fixture(kind, root):
         flat = emit("Reshape", [scaled, ints(-1)], [16384])
         sliced = emit("Slice", [flat, ints(0), ints(16384), ints(0)], [16384])
         w = emit("Reshape", [sliced, ints(128, 128)], [128, 128])
-        emit("MatMul", [put("x", values((1, 128)), True), w], [1, 128])
+        if kind.endswith(("_fp16", "_bf16")):
+            dtype = T.FLOAT16 if kind.endswith("_fp16") else T.BFLOAT16
+            w = emit("Cast", [w], [128, 128], dtype, to=dtype)
+            w = emit("Cast", [w], [128, 128], to=T.FLOAT)
+        if "_transposed" in kind:
+            w = emit("Transpose", [w], [128, 128], perm=[1, 0])
+        rows = 0 if empty else 1
+        emit("MatMul", [put("x", values((rows, 128)), True), w], [rows, 128])
     else:
         shape = [2, 256, 128] if kind == "grouped" else [128, 256]
-        if kind == "qdq":
+        if kind.startswith("qdq"):
             codes = put("codes", rng.integers(-16, 16, shape, np.int8), True)
             w = emit("DequantizeLinear", [codes, put("scale", np.array(1/32, np.float32))], shape)
         else:
@@ -80,7 +87,7 @@ def fixture(kind, root):
             batch = 0 if empty else 1
             x = put("x", values((batch, 256, 1, 4)), True)
             emit("Conv", [x, w, put("bias", values(128))], [batch, 128, 1, 4])
-        elif kind == "matmul":
+        elif kind in ("matmul", "qdq_matmul"):
             emit("MatMul", [put("x", values((2, 128)), True), w], [2, 256])
         else:
             x = put("x", values((1, 256)), True)
@@ -99,7 +106,9 @@ CASES = {
     "grouped": ("MlxPackedGrouped", "mlx_packed_tiled_matmul"),
     "gather": ("MlxPackedGather", "mlx_packed_gather"),
     "qdq": ("MlxQdq", "mlx_qdq_matvec"),
-    "lut4": ("MlxLut4", "mlx_lookup4_matmul"),
+    "qdq_matmul": ("MlxQdq", "mlx_qdq_tiled_matmul"),
+    **{"lut4" + layout + rounding: ("MlxLut4", "lookup4 decode + MLX GEMM" if rounding else "mlx_lookup4_matmul")
+       for layout in ("", "_transposed") for rounding in ("", "_fp16", "_bf16")},
 }
 
 
@@ -157,7 +166,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
-        cases = {**CASES, **{"empty_" + k: CASES[k] for k in ("gather", "conv")}}
+        cases = {**CASES, **{"empty_" + k: CASES[k] for k in ("gather", "conv", "lut4")}}
         for kind, (rule, kernel) in cases.items():
             try:
                 check(args, Path(tmp), kind, rule, kernel)
