@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-30T23:43:19-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T06:57:18-08:00`
 
 **Any Model, Anywhere.**
 
@@ -100,6 +100,8 @@ reconstructing its graphs. These are three independently testable promises.
                          |                                     |
    application contract  inspect → resolve → prepare            |
                          |                                     |
+   optional hosting      nxrt-serving manages model lifetimes  |
+                         |                                     |
    invocation            direct call or stream + optional history
                          |                                     |
    orchestration         driver → workflow → component calls    |
@@ -158,6 +160,23 @@ admission and execution semantics below the transport. Test the same task
 through different callers and different tasks through one loaded package.
 The [usage validation matrix](decisions/usage.md) distinguishes a router
 fixture from an independent client and a real model run.
+
+## Model hosting is optional
+
+Applications describe the task. The Model Host shares execution resources.
+The engine executes the model. The server exposes the protocol.
+
+In the [target architecture](decisions/hosting.md), an application can
+own a prepared model directly or register it with the existing Rust
+`nxrt_serving::Runtime`. Managed callers share a registry, residency policy
+and admission to ready work. A custom server and an offline voice assistant
+can both use the library. Neither HTTP nor a background service is required.
+
+A resource scope supplies budget authorities before loading. It can span
+several hosts and direct engines. Resource groups retain compatible backing
+and leases within those limits. Independent histories stay isolated. The
+scheduler orders work, memory governors grant capacity and execution
+owners report completion. No new scheduler or second ledger is implied.
 
 ## Language bindings and binary boundaries
 

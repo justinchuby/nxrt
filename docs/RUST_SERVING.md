@@ -4,6 +4,14 @@ See [usage validators](architecture/decisions/usage.md) for the boundary
 between a protocol adapter and the reusable serving API, with video and chat
 conformance examples.
 
+## Choose the owner
+
+Use the [lower-level example](../crates/nxrt/examples/serving.rs) for
+application-owned execution or the [shared runtime example](../crates/nxrt-serving/examples/chat_server.rs)
+for reusable serving behavior. HTTP stays in the adapter. The
+[Model Host design](architecture/decisions/hosting.md) extends this same
+runtime to managed SDK use. The multi-model voice API is proposed work.
+
 ## Share the built-in server's runtime
 
 Use `nxrt-serving` directly or enable the `serving` feature of `nxrt` and
@@ -45,8 +53,8 @@ curl -N --data-binary 'tok1 tok2' http://127.0.0.1:8080/chat
   drop the stream on disconnect to cancel it. The example exposes only
   assistant content. A tool-aware transport can read terminal publications
   after draining the stream. Avoid unbounded forwarding queues.
-- Use `Runtime::load_from_specs` for a catalog. Stop accepting work before
-  shutdown. The [external consumer tests](../crates/nxrt-serving/tests/runtime.rs)
+- Use `Runtime::load_from_specs` for an application-supplied list of models.
+  Stop accepting work before shutdown. The [external consumer tests](../crates/nxrt-serving/tests/runtime.rs)
   cover concurrent requests, limits, stream cancellation and shutdown.
 
 | Layer | Responsibilities |

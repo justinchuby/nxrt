@@ -1,6 +1,6 @@
 # Cooperative scheduling on a shared machine
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T23:27:32-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T06:57:18-08:00`
 
 **Design target.** An application can run a single graph in-process with
 no host adapter. A browser or OS may know that a tab became hidden, an
@@ -16,6 +16,11 @@ admission and scheduling  <─────  ready workflow calls
     v
 device queues ──► completion ──► progress, reclaim and deadline reports
 ```
+
+Here the embedding host can be an app, browser or OS broker. It can
+delegate a scope to the [Model Host](hosting.md) in `nxrt-serving` or
+directly to an engine. Both must use the delegated authorities. The
+scheduler's `HostGovernor` deals specifically with host RAM pressure.
 
 ## One budget across independent models
 
