@@ -1,6 +1,6 @@
 # 4 · Designing the optimizer
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:39:33-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:43:06-08:00`
 
 Suppose we give a hundred agents the same profiler trace. If all of them
 rewrite the hottest loop, we have bought a hundred attempts at one idea.
@@ -42,9 +42,68 @@ A failed experiment can send the agent back to its hypothesis. Repeated
 failures for the same structural reason can justify a design review.
 Only an approved change alters what the next round may assume.
 
+## The inner loop changes the implementation
+
+Consider a text generator. Its attention mechanism reuses information
+from earlier tokens. Suppose its interface requires returning the entire
+history as one dense array after every call. An agent can optimize the copy. Another can
+avoid a temporary allocation. Neither can remove the obligation to produce
+that tensor when a caller can inspect it. A backend that naturally stores
+history in pages may spend much of its time satisfying the interface.
+
+This is a question about what callers actually need. Some need the explicit
+tensor. Others only need to pass a valid successor to the next operation.
+Which of those obligations should the interface impose?
+
+To test the inner loop, hold the dense interface fixed and ask one agent
+to reduce temporary allocations. Give another the job of constructing a
+workload where retaining the new buffer hurts a concurrent model. Give
+both the same baseline, resource budget and success criteria.
+
+Each can investigate freely inside that boundary. Retain a short record
+of the mechanism, measurement and failed alternatives. Re-evaluate combined
+changes against the current baseline. Two agents may independently remove
+the same bottleneck or compete for the same worker threads.
+
+## The outer loop changes the search space
+
+Escalate when multiple implementations work around the same restriction,
+when a correctness rule cannot be stated locally, or when a plausible design
+is excluded by the interface. First ask whether the limitation follows from
+user-visible semantics. Then compare alternate boundaries on more than the
+workload that exposed it.
+
+For attention, an opaque state value can preserve logical history while
+allowing different physical layouts. The new boundary must still specify
+initialization, old readers, failure, sharing and explicit export. Without
+those obligations, moving complexity behind an opaque handle merely hides it.
+
+## What an agent should leave behind
+
+For the attention example, a useful handoff might fit in a few lines.
+
+> **Claim.** We can remove the dense export on the ordinary decode path.
+>
+> **Invariant.** A reader holding the previous state sees the same history
+> after a failed append.
+>
+> **Discriminating test.** Fork two readers, force an allocation failure
+> during one append, then resume both and compare with the reference.
+>
+> **Decision.** If the old reader changes, reject the implementation. If
+> the history is correct but export still dominates, identify the caller
+> that requires it before writing another copy kernel.
+
+This is a proposed experiment. Its value to the next agent depends on
+recording what actually happened. Did the copy disappear? Did time move
+to a different operation? A rejected explanation can narrow the next
+search even when we keep the patch. [Chapter 9](09-evidence.md) returns
+to this distinction with measurements from a CPU dispatch change.
+
 ## The development process is a search policy
 
-For NXRT, one useful description of a development round is
+We can now describe both loops in the same terms. At round $t$, what
+does the team know, and how does it choose the next action?
 
 $$
 S_t=(P_t,A_t,C_t,E_t,H_t,B_t),\qquad a_t\sim\pi(\cdot\mid S_t).
@@ -108,68 +167,6 @@ regression before release. Count the cost of that investigation and score
 both teams on the integrated result. The evaluator stays fixed during the
 comparison.
 
-Consider where to spend the next hour of work.
-
-Suppose every attention implementation must expose its entire history as a
-dense tensor after every call. An agent can optimize the copy. Another can
-avoid a temporary allocation. Neither can remove the obligation to produce
-that tensor when a caller can inspect it. A backend that naturally stores
-history in pages may spend much of its time satisfying the interface.
-
-This is a question about what callers actually need. Some need the explicit
-tensor. Others only need to pass a valid successor to the next operation.
-The architect has to decide which of those obligations the interface should impose.
-
-## The inner loop changes the implementation
-
-For example, hold the dense interface fixed and give one agent the job of
-reducing temporary allocations. Give another the job of constructing a
-workload where retaining the new buffer hurts a concurrent model. Give
-both the same baseline, resource budget and success criteria.
-
-Each can investigate freely inside that boundary. Retain a short record
-of the mechanism, measurement and failed alternatives. Re-evaluate combined
-changes against the current baseline. Two agents may independently remove
-the same bottleneck or compete for the same worker threads.
-
-## The outer loop changes the search space
-
-Escalate when multiple implementations work around the same restriction,
-when a correctness rule cannot be stated locally, or when a plausible design
-is excluded by the interface. First ask whether the limitation follows from
-user-visible semantics. Then compare alternate boundaries on more than the
-workload that exposed it.
-
-For attention, an opaque state value can preserve logical history while
-allowing different physical layouts. The new boundary must still specify
-initialization, old readers, failure, sharing and explicit export. Without
-those obligations, moving complexity behind an opaque handle merely hides it.
-
-## What an agent should leave behind
-
-For the attention example, a useful handoff might fit in a few lines.
-
-> **Claim.** We can remove the dense export on the ordinary decode path.
->
-> **Invariant.** A reader holding the previous state sees the same history
-> after a failed append.
->
-> **Discriminating test.** Fork two readers, force an allocation failure
-> during one append, then resume both and compare with the reference.
->
-> **Decision.** If the old reader changes, reject the implementation. If
-> the history is correct but export still dominates, identify the caller
-> that requires it before writing another copy kernel.
-
-This is a proposed experiment. The [CPU dispatch investigation](09-evidence.md)
-shows why the distinction between a claim and an observation matters in
-practice. A change saved instructions while the very calculation credited
-for the saving became more expensive.
-
-A system that remembers only merged patches would teach the next agent
-to repeat the explanation. A system that retains the counterexample can
-teach it to ask a better question.
-
 ## Who can change the rules?
 
 The agent proposing an implementation should not unilaterally relax its
@@ -182,7 +179,8 @@ One practical test for the agent system is to give a fresh agent the
 repository tomorrow. Can it explain what must stay true, reproduce the
 last decision and name an experiment that might overturn it?
 
-Part II applies these ideas to NXRT. Its value to a user must stand on the
-quality of the inference it delivers, regardless of who wrote the code.
+So far we have treated the program as the object of a search. What
+happens when the program we build must itself choose among implementations
+every time a request arrives? That is the design problem of Part II.
 
 [Contents](README.md) · [Next — One model, many executions](05-portability.md)

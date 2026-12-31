@@ -1,6 +1,12 @@
 # 5 · One model, many executions
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:32:08-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:43:06-08:00`
+
+Part II follows **NXRT**, an inference runtime that loads models and
+executes them on CPUs, GPUs and specialized accelerators. It has two roles
+in this paper. As a product, it must earn its place by running real
+workloads well. As a case study, it lets us ask whether the contracts
+from Part I leave room for better implementations.
 
 > **Any Model, Anywhere.**
 >
@@ -26,8 +32,10 @@ ability to find out where a model will fail before committing a request.
 
 ## Two moments of optimization
 
-NXRT plays both roles in this paper. It is the program agents improve and
-the runtime that selects among implementations when a model runs.
+During development, agents search over programs. During inference,
+the resulting program chooses how to run a particular request. Every
+choice settled during development narrows the second search. Which
+decisions can we afford to settle early?
 
 | | During development | During inference |
 | --- | --- | --- |

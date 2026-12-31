@@ -1,8 +1,8 @@
 # Designing for continuous optimization
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:44:15-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:43:06-08:00`
 
-*A white paper on agent-driven software engineering and the architecture of NXRT*
+*A white paper on agent-driven software engineering and inference runtime design*
 
 **Working draft**
 
@@ -26,12 +26,11 @@ wrong lesson.
 
 > **Specify the invariants. Make the contracts explicit. Leave the implementation open.**
 
-We are building NXRT to run models across very different machines. It gives
-us a way to test this thesis twice. During development, agents search over
-programs. During inference, the resulting program chooses how to run a
-particular request. A choice we bake into the first search disappears from
-the second. Much of runtime architecture comes down to deciding which
-choices we can afford to settle early.
+Part I asks how to organize a search over programs when generating
+another implementation is cheap. We use inference examples throughout
+because a change that helps one device can easily hurt another. Part II
+takes up a concrete design problem. Which choices should developers make
+once, and which should the software leave open until it sees a request?
 
 ## Outline
 
@@ -42,11 +41,14 @@ choices we can afford to settle early.
 2. [Contracts define the limits of autonomy](02-contracts.md) — Which
    obligations are absolute, and how does architecture constrain complexity?
 3. [What counts as an improvement?](03-evaluation.md) — How do we compare
-   candidates, test real usage and catch overfitting?
+   candidates, test real usage and [detect software overfitting](03-evaluation.md#software-overfitting)?
 4. [Designing the optimizer](04-evolution.md) — How does an agent learn from a
    failed change, and when should it question the architecture?
 
 ### Part II · NXRT as a product and a test of the method
+
+NXRT is an inference runtime for running models across different devices.
+We use it to examine the method against real design decisions.
 
 5. [One model, many executions](05-portability.md) — What should a model
    author be able to take from one machine to another?

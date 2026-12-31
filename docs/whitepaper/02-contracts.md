@@ -1,6 +1,6 @@
 # 2 · Contracts define the limits of autonomy
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:08:36-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:43:06-08:00`
 
 Consider a projection that adds bias and then applies an activation. An agent
 proposes folding all three operations into one kernel. The dimensions match,
@@ -88,8 +88,7 @@ This is one way to regularize the search for better software. Count
 independent places that can grant the same capacity. A smaller class
 count alone tells us little.
 
-In [model hosting](../architecture/decisions/hosting.md), many callers
-may estimate demand. One authority must account for the contested bytes.
+When models share memory, many callers may estimate demand. One authority must account for the contested bytes.
 The scheduler can choose a different caller without changing that fact.
 A test that races two requests against one budget protects this boundary
 even if every implementation behind it changes.
@@ -106,5 +105,9 @@ Put obligations in types where possible, executable checks where necessary
 and independent reference tests where semantics are subtle. Document what
 remains a judgment call. The wider the freedom inside a module, the more
 important it is that its contract covers behavior visible outside it.
+
+Now suppose two implementations keep every promise. One starts quickly.
+The other spends longer preparing and runs faster thereafter. Which
+should the agent submit?
 
 [Contents](README.md) · [Next — Evaluation](03-evaluation.md)
