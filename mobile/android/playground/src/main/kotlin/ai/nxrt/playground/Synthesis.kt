@@ -38,7 +38,7 @@ internal class Synthesis(context: Context) {
         val inputs = mapOf("input_ids" to Tensor.longs(shape, ids),
             "attention_mask" to Tensor.longs(shape, LongArray(ids.size) { 1L }))
         ensureActive()
-        val output = Stage.open("mms", model.open(root).absolutePath, maxLoadBytes = 128_000_000, admission = host).use {
+        val output = Stage.open("mms", model.open(root).absolutePath, maxLoadBytes = 128_000_000, admission = host, execution = Stage.Execution.PRIVATE_NODES).use {
             it.run(inputs, listOf("waveform")).getValue("waveform")
         }
         ensureActive()

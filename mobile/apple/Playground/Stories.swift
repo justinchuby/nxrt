@@ -38,7 +38,7 @@ struct Stories: Sendable {
     guard (1...Self.promptLimit).contains(next.count) else { throw LabError("Enter 1–64 prompt tokens.") }
     var sequence = next
     try Task.checkCancellation()
-    let session = try await Stage.load("tiny", path, maxLoadBytes: 16_000_000, admission: admission, feedback: true)
+    let session = try await Stage.load("tiny", path, maxLoadBytes: 16_000_000, admission: admission, execution: .feedback)
     do {
       let vocab = try await session.workflow.info().vocabulary
       guard vocab > 0 else { throw LabError("Missing decoder vocabulary.") }

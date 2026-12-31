@@ -26,6 +26,7 @@ cp ../native/external.pin.json ../native/external.onnx.textproto ../catalog/mnis
 mkdir -p "$work/src/genai/assets/tiny-llm"
 cp ../native/{generation,chat}.nxrtpackage "$work/src/genai/assets/"
 cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/genai/assets/tiny-llm/"
+cp ../catalog/workflows/normalize/inference_metadata.json "$work/src/genai/assets/"
 cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/sdkChecks/kotlin/"
 gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleRelease "$@"
 # This app must compile outside the development project using just the GenAI AAR.

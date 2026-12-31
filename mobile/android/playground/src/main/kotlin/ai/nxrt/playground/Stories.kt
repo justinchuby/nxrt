@@ -42,7 +42,7 @@ internal class Stories(context: Context) {
                 require(next.size in 1..promptLimit) { "Enter 1–64 prompt tokens." }
                 val sequence = next.toMutableList()
                 ensureActive()
-                Stage.open("tiny", path.absolutePath, maxLoadBytes = 16_000_000, admission = host, feedback = true).use { session ->
+                Stage.open("tiny", path.absolutePath, maxLoadBytes = 16_000_000, admission = host, execution = Stage.Execution.FEEDBACK).use { session ->
                     val vocab = session.workflow.info().vocabulary
                     require(vocab > 0) { "Missing decoder vocabulary." }
                     var offset = 0

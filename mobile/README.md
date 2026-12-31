@@ -56,6 +56,19 @@ materialized results. Prepare once per inspection. Each run starts fresh.
 Keep files immutable until close. Reinspect after changing the installation
 or after failed preparation. Keep Kotlin calls on the owning worker thread.
 
+Playground selects execution explicitly. Independent stages use the prepared
+tensor model. Graphs with private node state (such as random sampling in MMS)
+use a dedicated Workflow session. Stages carrying declared outputs to the
+next call opt into feedback. A preparation error always reaches the caller.
+
+To exercise the six real catalog graphs on simulators, verify each file
+against the byte count and SHA-256 in `catalog/<name>.json` and copy it as
+`catalog/<name>.onnx` under the Playground app cache (`Library/Caches` on iOS,
+`cache` on Android). Use `mnist`, `mobilenet`, `u2netp`, `kolam`, `mnli` and
+`mms`. Run `DownloadTests/testCatalogTensors` on the iOS simulator and
+`-e catalog true -e class ai.nxrt.playground.PlaygroundTest#catalogTensors`
+on the Android emulator. The tests validate waveform samples without playback.
+
 ## Stream paired speech
 
 The GenAI distribution exposes `pkg.nxrt.speech.encoder_decoder` version 1.

@@ -2,6 +2,7 @@ package ai.nxrt.playground
 
 import android.os.Build
 import ai.nxrt.HubArtifact
+import ai.nxrt.Tensor
 import java.io.File
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -18,6 +19,38 @@ import org.junit.Test
 
 class PlaygroundTest {
     @get:Rule val ui = createAndroidComposeRule<PlaygroundActivity>()
+
+    @Test fun catalogTensors() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
+        val root = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "catalog")
+        ai.nxrt.HostAdmission(1).use { host ->
+            fun run(name: String, inputs: Map<String, Tensor>, key: String, execution: Stage.Execution = Stage.Execution.TENSORS): Tensor =
+                Stage.open(name, File(root, "$name.onnx").path, admission = host, execution = execution).use {
+                    val result = it.run(inputs, listOf(key)).getValue(key)
+                    check(result.toFloatArray().all { value -> value.isFinite() }) { name }
+                    result
+                }
+            fun zeros(vararg dims: Long) = Tensor.floats(dims, FloatArray(dims.reduce(Long::times).toInt()))
+            val digit = run("mnist", mapOf("image" to zeros(1, 1, 28, 28)), "scores")
+            check(digit.shape.contentEquals(longArrayOf(1, 10)))
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val input = context.withNormalizer(host) {
+                val rgb = Tensor(2, longArrayOf(1, 224, 224, 3), ByteArray(224 * 224 * 3))
+                it.run(mapOf("rgb" to rgb), listOf("input"))
+            }
+            check(run("mobilenet", input, "output").toFloatArray().size == 1000)
+            val mask = run("u2netp", mapOf("image" to zeros(1, 3, 320, 320)), "mask")
+            check(mask.shape.contentEquals(longArrayOf(1, 1, 320, 320)))
+            check(mask.toFloatArray().all { it in 0f..1f })
+            val pattern = run("kolam", mapOf("noise" to zeros(1, 100)), "picture")
+            check(pattern.shape.contentEquals(longArrayOf(1, 64, 64)))
+            fun ids(vararg values: Long) = Tensor.longs(longArrayOf(1, values.size.toLong()), values)
+            val text = mapOf("input_ids" to ids(1, 2, 3), "attention_mask" to ids(1, 1, 1))
+            val logits = run("mnli", text + ("token_type_ids" to ids(0, 0, 1)), "logits")
+            check(logits.shape.contentEquals(longArrayOf(1, 3)))
+            check(voicePcm(run("mms", text, "waveform", execution = Stage.Execution.PRIVATE_NODES)).isNotEmpty())
+        }
+    }
 
     @Test fun packageSpeech() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("speech") == "true")

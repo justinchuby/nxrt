@@ -149,7 +149,7 @@ private suspend fun Context.captions(selection: HubSelection, root: File, host: 
     Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
         withContext(worker) {
             val files = selection.open(root)
-            fun open(i: Int) = Stage.open(listOf("starlingEncoder", "starlingDecoder", "starlingJoiner")[i], files[i].absolutePath, maxLoadBytes = selection.files[i].bytes, admission = host, feedback = i == 0)
+            fun open(i: Int) = Stage.open(listOf("starlingEncoder", "starlingDecoder", "starlingJoiner")[i], files[i].absolutePath, maxLoadBytes = selection.files[i].bytes, admission = host, execution = if (i == 0) Stage.Execution.FEEDBACK else Stage.Execution.TENSORS)
             // Exclude the 16 trailing disambiguation symbols from the joiner vocabulary.
             val tokens = files[3].readLines().take(16000).map { it.substringBeforeLast(' ') }
             withFeatures(host, "starlingFeatures", "starling_features.onnx.textproto") { features ->
