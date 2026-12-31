@@ -3482,3 +3482,86 @@ the transition shape resolver. It checks five initializers for the original
 graph and only the zero scalar on reload. This uses a stand-in kernel.
 Actual CUDA graph capture, numerical comparison and timings on device
 remain open.
+
+### P6 CPU projection destination study (#6928)
+
+Source at 43b309f99 plus the
+[projection probe](../../crates/nxrt-session/benches/workspace_loan/projection.rs)
+on both builds. Follow the [release commands](../../crates/nxrt-session/benches/README.md#cpu-projection-destination).
+Apple M5 Ultra (Virtual), macOS arm64, Rust 1.100.1, default features,
+one worker. One default tq reservation, baseline/candidate/candidate/baseline,
+five measured 20 ms or longer windows per arm per process after window zero.
+Exact output checks cover both sides of Relu. Session must reduce the
+three-node source to one FusedGemm. The provider probe takes that same
+call, binds constant W and bias and refines the live workspace requirement.
+
+| FP32 M × K × N | Required bytes before → after | Direct median µs before → after | Session median µs before → after | Session wall range µs before → after |
+| --- | ---: | ---: | ---: | --- |
+| 1 × 64 × 256 | 1024 → 0 | 0.984 → 0.748 | 1.981 → 1.744 | 1.947–2.021 → 1.721–1.773 |
+| 16 × 64 × 256 | 16384 → 0 | 10.774 → 2.200 | 12.384 → 3.479 | 12.319–12.456 → 3.400–3.589 |
+| 1 × 512 × 1024 | 4096 → 0 | 22.149 → 21.313 | 23.475 → 22.332 | 22.863–23.916 → 21.816–22.939 |
+
+Keep the shared channel epilogue and guarded destination. The combined
+change removes the staged FP32 result and general per-element broadcast
+indexing for this case. The larger single-row windows overlap. Cold builds
+ranged from 2.07–5.29 ms before and 2.07–29.90 ms after. First runs ranged
+from 70–570 µs before and 56–3348 µs after. Two processes per revision
+cannot establish a cold-start benefit or a break-even count.
+
+Reproduce correctness with `cargo test -p nxrt-ep-cpu --lib`,
+`cargo test -p nxrt-executor --lib` and
+`cargo test -p nxrt-session --test fused_gemm_parity --test projection_fusion --test standard_fusion_parity --test sibling_projection_merge_parity`.
+The live bias overlap test forces a direct → staged decision on the same
+kernel. Origin canaries exercise aligned and unaligned outputs. Session
+compares fused against disabled execution. Kernel workspace excludes
+output ownership, packs and peak process memory. This probe does not
+measure plan misses, worker coordination or application throughput. The
+remaining Session gap includes output allocation and retirement. It cannot
+justify a second execution path. P7 and P8 remain open.
+
+### P7 guarded CPU dispatch (#6928)
+
+The selected executor already guards prebound calls by input shapes, shape
+facts and entry lifetime. Workspace preparation can install a new binding
+before dispatch. One invocation can therefore record both a miss and a
+prebind hit. The static and dynamic tests in
+[`decode_memo_and_capture`](../../crates/nxrt-executor/src/selected/tests/decode_memo_and_capture.rs)
+check the exact executor, changed rows, rebound values and retained output.
+Run `cargo test -p nxrt-executor --lib` and `cargo test -p nxrt-session --lib`.
+The latter also checks cancellation during transfer and rejection of a
+cancelled successor at a reused epoch.
+
+Repeat the P6 protocol against c7ec738e3 with the domain lookup moved
+to the binding miss path. The three warmed cases each held one variant,
+one cumulative miss and zero evictions. The first candidate process ended
+with 69,379 / 35,203 / 5,331 prebind hits respectively. Session medians
+in µs were 1.692 → 1.720, 3.534 → 3.364 and 22.262 → 22.722. All three
+wall ranges overlap and the direct control also moved. Keep the simpler
+miss-only lookup. There is no measured case for another interpreter or
+an additional replay cache on this projection. Worker scaling and
+application-level performance remain unverified.
+
+#### Projection worker sensitivity
+
+Use the projection protocol above and the
+[worker override](../../crates/nxrt-session/benches/README.md#cpu-projection-destination).
+On the virtual Apple machine the 1/4/4/1 run reported the requested
+pool bounds. With window zero dropped per process (ten windows per arm),
+the 1 × 64 × 256 and 16 × 64 × 256 Session medians in µs were
+2.525 → 2.447 and 4.920 → 4.960 with overlapping ranges.
+At 1 × 512 × 1024 the direct medians were 26.841 → 94.334 µs
+and Session medians 28.719 → 120.417 µs. Four-worker Session windows
+ranged from 66.824 to 6476.831 µs. Every case retained one entry, one
+miss and zero evictions. A concurrent build and extreme dispersion
+prevent isolating scheduler cost. This result warrants a quiet repeat
+before changing a production worker threshold.
+
+Repeating after the builds finished preserved the direction. In the same
+order the three Session medians were 2.286 → 1.862, 4.413 → 4.304 and
+26.972 → 100.253 µs. The first two ranges overlap. The last Session ranges
+were 24.529–29.349 and 79.176–134.267 µs. Direct execution also slowed
+from 24.632 to 86.486 µs, with no overlap. All twelve processes/cases
+reported one entry and one miss with no evictions. Keep one worker for
+this probe. The direct result locates a cost below Session but does not
+identify the cost of the scheduling primitive alone. Leave production
+thresholds unchanged pending data on physical CPUs.

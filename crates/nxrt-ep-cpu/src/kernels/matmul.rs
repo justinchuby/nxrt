@@ -9250,7 +9250,7 @@ mod tests {
         let sentinel = u128::from_ne_bytes([0xa5; 16]);
         for shift in 0..=4 {
             for byte_offset in [0, 4] {
-                for fused in [false, true] {
+                for fused in [None, Some(false), Some(true)] {
                     let mut storage = [sentinel; 4];
                     let base = storage.as_mut_ptr().cast::<u8>();
                     // SAFETY: every shifted origin and four-result payload is
@@ -9269,8 +9269,13 @@ mod tests {
                         shift % 4 == 0
                     );
                     for _ in 0..2 {
-                        if fused {
-                            FusedMatMulBiasKernel::default()
+                        if let Some(relu) = fused {
+                            let kernel: Box<dyn nxrt_ep_api::Kernel> = if relu {
+                                Box::new(crate::kernels::fused_gemm::FusedGemmKernel::default())
+                            } else {
+                                Box::new(FusedMatMulBiasKernel::default())
+                            };
+                            kernel
                                 .execute_prepared(
                                     &[a.view(), b.view(), bias.view()],
                                     std::slice::from_mut(&mut output),
@@ -9285,7 +9290,7 @@ mod tests {
                                 )
                                 .unwrap();
                         }
-                        let expected = if fused {
+                        let expected = if fused.is_some() {
                             [7.5, 11.5, 15.5, 23.5]
                         } else {
                             [7., 10., 15., 22.]

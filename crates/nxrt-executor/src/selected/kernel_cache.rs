@@ -7,14 +7,12 @@ pub(super) use crate::{
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Global counters for kernel pre-binding path reachability.
-/// Incremented on the pre-bound fast path; read by tests to prove the path fires.
+// Manifest reachability probe. Per-executor statistics below separately
+// distinguish compilation from reuse during workspace preparation.
 #[cfg(test)]
-pub(crate) static PREBIND_FAST_PATH_TEST_HITS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-pub(crate) static PREBIND_FALLBACK_TEST_HITS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    pub(super) static PREBIND_FAST_PATH_TEST_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Cache key for a compiled kernel. Keyed by the concrete node and its
 /// **resolved** (concrete) input shapes and cold shape facts. Attributes are
@@ -1560,7 +1558,7 @@ impl KernelCache {
         self.touch_entry(kernel);
         self.prebind_hits.set(self.prebind_hits.get() + 1);
         #[cfg(test)]
-        PREBIND_FAST_PATH_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PREBIND_FAST_PATH_TEST_HITS.set(PREBIND_FAST_PATH_TEST_HITS.get() + 1);
         Some(kernel)
     }
 
@@ -1698,8 +1696,6 @@ impl KernelCache {
                 }
             }
         }
-        #[cfg(test)]
-        PREBIND_FALLBACK_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let kernel_ref = self.entries.get(&key).expect("just inserted");
         self.touch_entry(kernel_ref);
         Ok((kernel_ref, key))

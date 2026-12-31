@@ -815,13 +815,10 @@ fn decode_view_plan_rebuilds_on_source_buffer_move() {
 // Kernel pre-binding (Stage 3): reachability proof
 // ============================================================================
 
-/// Proves the kernel pre-binding fast path is taken during steady-state dispatch
-/// for a static-shape graph. The TEST_HITS counter increments on the pre-bound
-/// path; a non-zero delta after two runs proves the path fires.
+/// This executor must serve the first static invocation from its build-time
+/// binding. Activity in another session cannot satisfy this assertion.
 #[test]
 fn kernel_prebinding_fast_path_fires_on_static_graph() {
-    use super::PREBIND_FAST_PATH_TEST_HITS;
-
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
     let a = graph.create_named_value("a", DataType::Float32, static_shape([4]));
@@ -850,46 +847,29 @@ fn kernel_prebinding_fast_path_fires_on_static_graph() {
     let a_val = Tensor::from_f32(&[4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
     let b_val = Tensor::from_f32(&[4], &[10.0, 20.0, 30.0, 40.0]).unwrap();
 
-    // First run populates the binding (build already pre-compiled for static graphs).
-    let before = PREBIND_FAST_PATH_TEST_HITS.load(Ordering::Relaxed);
-    executor
-        .run(&[("a", &a_val), ("b", &b_val)])
-        .expect("first run");
-    let after_first = PREBIND_FAST_PATH_TEST_HITS.load(Ordering::Relaxed);
-
-    // The static-shape build pre-populates kernel_bindings, so the very first
-    // run should already hit the fast path.
-    assert!(
-        after_first > before,
-        "pre-bound fast path must fire on the first run of a static-shape graph \
-         (before={before}, after={after_first})"
+    let before = PREBIND_FAST_PATH_TEST_HITS.get();
+    let initial = executor.cache.stats();
+    // Retain both input owners and the first result while rebinding a fresh
+    // tensor with the same shape. No call may reuse old data or overwrite it.
+    let first = executor.run(&[("a", &a_val), ("b", &b_val)]).unwrap();
+    assert_eq!(
+        executor.cache.stats().prebind_hits,
+        initial.prebind_hits + 1
     );
-
-    // Second run: same shapes, so fast path fires again.
-    executor
-        .run(&[("a", &a_val), ("b", &b_val)])
-        .expect("second run");
-    let after_second = PREBIND_FAST_PATH_TEST_HITS.load(Ordering::Relaxed);
-    assert!(
-        after_second > after_first,
-        "pre-bound fast path must fire on subsequent runs with stable shapes \
-         (after_first={after_first}, after_second={after_second})"
-    );
-
-    // Verify correctness too.
-    let out = executor.run(&[("a", &a_val), ("b", &b_val)]).unwrap();
-    assert_eq!(out[0].to_vec_f32(), vec![11.0, 22.0, 33.0, 44.0]);
+    let other = Tensor::from_f32(&[4], &[4., 3., 2., 1.]).unwrap();
+    let second = executor.run(&[("a", &other), ("b", &b_val)]).unwrap();
+    let after = executor.cache.stats();
+    assert_eq!(PREBIND_FAST_PATH_TEST_HITS.get(), before + 2);
+    assert_eq!(after.prebind_hits, initial.prebind_hits + 2);
+    assert_eq!(after.misses, initial.misses);
+    assert_eq!(after.entries, initial.entries);
+    assert_eq!(second[0].to_vec_f32(), [14., 23., 32., 41.]);
+    assert_eq!(first[0].to_vec_f32(), [11., 22., 33., 44.]);
 }
 
-/// Proves the fallback path fires when shapes change (e.g. prefill→decode), and
-/// that the pre-binding is updated so subsequent calls with the new shape hit
-/// the fast path.
+/// Changing row count must miss the old guard and install the new binding.
 #[test]
 fn kernel_prebinding_fallback_fires_on_shape_change() {
-    use super::{PREBIND_FALLBACK_TEST_HITS, PREBIND_FAST_PATH_TEST_HITS};
-    #[allow(unused_imports)]
-    use nxrt_ir::SymbolId;
-
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
 
@@ -926,39 +906,29 @@ fn kernel_prebinding_fallback_fires_on_shape_change() {
     let b1 = Tensor::from_f32(&[3, 4], &[2.0; 12]).unwrap();
     executor.run(&[("a", &a1), ("b", &b1)]).expect("run seq=3");
 
-    // Run 2: same seq=3 → fast path.
-    let fast_before = PREBIND_FAST_PATH_TEST_HITS.load(Ordering::Relaxed);
-    executor
-        .run(&[("a", &a1), ("b", &b1)])
-        .expect("run seq=3 again");
-    let fast_after = PREBIND_FAST_PATH_TEST_HITS.load(Ordering::Relaxed);
-    assert!(
-        fast_after > fast_before,
-        "fast path must fire on same-shape repeat"
+    let cold = executor.cache.stats();
+    let first = executor.run(&[("a", &a1), ("b", &b1)]).unwrap();
+    let warm = executor.cache.stats();
+    assert_eq!(warm.prebind_hits, cold.prebind_hits + 1);
+    assert_eq!(warm.misses, cold.misses);
+    let a2 = Tensor::from_f32(&[1, 4], &[5., 6., 7., 8.]).unwrap();
+    let b2 = Tensor::from_f32(&[1, 4], &[1.; 4]).unwrap();
+    let next = executor.run(&[("a", &a2), ("b", &b2)]).unwrap();
+    let changed = executor.cache.stats();
+    // Workspace preparation can install the new binding before dispatch,
+    // so a prebind hit and a compilation miss can occur in the same run.
+    assert_eq!(
+        executor.kernel_bindings[0].as_ref().unwrap().shapes,
+        [vec![1, 4], vec![1, 4]]
     );
-
-    // Run 3: seq=1 → shape change → fallback fires, binding updated.
-    let a2 = Tensor::from_f32(&[1, 4], &[5.0, 6.0, 7.0, 8.0]).unwrap();
-    let b2 = Tensor::from_f32(&[1, 4], &[1.0, 1.0, 1.0, 1.0]).unwrap();
-    let fallback_before = PREBIND_FALLBACK_TEST_HITS.load(Ordering::Relaxed);
-    let out = executor.run(&[("a", &a2), ("b", &b2)]).expect("run seq=1");
-    let fallback_after = PREBIND_FALLBACK_TEST_HITS.load(Ordering::Relaxed);
-    assert!(
-        fallback_after > fallback_before,
-        "fallback path must fire on shape change"
-    );
-    assert_eq!(out[0].to_vec_f32(), vec![6.0, 7.0, 8.0, 9.0]);
-
-    // Run 4: seq=1 again → fast path fires (binding was updated).
-    let fast_before2 = PREBIND_FAST_PATH_TEST_HITS.load(Ordering::Relaxed);
-    executor
-        .run(&[("a", &a2), ("b", &b2)])
-        .expect("run seq=1 again");
-    let fast_after2 = PREBIND_FAST_PATH_TEST_HITS.load(Ordering::Relaxed);
-    assert!(
-        fast_after2 > fast_before2,
-        "after shape change, the updated binding must serve the fast path"
-    );
+    assert_eq!(changed.misses, warm.misses + 1);
+    assert_eq!(next[0].to_vec_f32(), [6., 7., 8., 9.]);
+    let again = executor.run(&[("a", &a2), ("b", &b2)]).unwrap();
+    let rebound = executor.cache.stats();
+    assert_eq!(rebound.prebind_hits, changed.prebind_hits + 1);
+    assert_eq!(rebound.misses, changed.misses);
+    assert_eq!(again[0].to_vec_f32(), next[0].to_vec_f32());
+    assert_eq!(first[0].to_vec_f32(), [3.; 12]);
 }
 
 /// Build a parent graph with a single `Scan` over a **multi-node** body so the

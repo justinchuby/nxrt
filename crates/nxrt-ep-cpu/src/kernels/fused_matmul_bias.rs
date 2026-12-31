@@ -120,7 +120,7 @@ impl Kernel for FusedMatMulBiasKernel {
         let requirement = if super::matmul::wide::required(inputs, outputs) {
             super::matmul::wide::workspace(inputs, outputs, true)?
         } else {
-            self.operation_plan(inputs, outputs)?.requirement()
+            self.operation_plan(inputs, outputs)?.0.requirement()
         };
         Ok(nxrt_ep_api::WorkspaceExecutionPreparation::Ready(
             requirement,
@@ -161,19 +161,46 @@ impl Kernel for FusedMatMulBiasKernel {
     }
 }
 
-impl FusedMatMulBiasKernel {
-    fn direct_output_is_eligible(inputs: &[TensorView], outputs: &[TensorMut]) -> bool {
-        let Some(output) = outputs.first() else {
-            return false;
-        };
-        let bias_shape = inputs[2].shape;
-        let out_shape = output.shape;
-        bias_shape.len()==1 && !out_shape.is_empty() && bias_shape[0]==out_shape[out_shape.len()-1]
-            && output_is_direct_f32_eligible(&inputs[0],&inputs[1],&outputs[0])
-            // The bias must also stay readable until the direct epilogue ends.
-            && output_is_direct_f32_eligible(&inputs[0],&inputs[2],&outputs[0])
+/// A channel epilogue cannot fail after widening the bias. General
+/// broadcasting stays staged so a shape error never exposes a partial result.
+fn channel_bias(bias: &[usize], output: &[usize]) -> bool {
+    matches!(bias, [n] if Some(n) == output.last())
+}
+
+// The bias stays live throughout the epilogue. Check its full strided
+// footprint along with both matrix operands on every live binding.
+pub(super) fn direct_bias_output(inputs: &[TensorView], output: &TensorMut) -> bool {
+    channel_bias(inputs[2].shape, output.shape)
+        && output_is_direct_f32_eligible(&inputs[0], &inputs[1], output)
+        && output_is_direct_f32_eligible(&inputs[0], &inputs[2], output)
+}
+
+pub(super) fn add_projection_bias(
+    out: &mut [f32],
+    out_shape: &[usize],
+    bias: &[f32],
+    bias_shape: &[usize],
+) -> Result<()> {
+    if !channel_bias(bias_shape, out_shape) {
+        return broadcast_apply(bias, bias_shape, out_shape, |i, v| out[i] += v);
     }
-    fn operation_plan(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<ResultPlan> {
+    if !bias.is_empty() {
+        for row in out.chunks_exact_mut(bias.len()) {
+            for (value, &b) in row.iter_mut().zip(bias) {
+                *value += b;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl FusedMatMulBiasKernel {
+    fn operation_plan(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+    ) -> Result<(ResultPlan, bool)> {
+        let direct = direct_bias_output(inputs, &outputs[0]);
         let geom = super::matmul::matmul_geometry(&inputs[0], &inputs[1])?;
         let phase = OperationPlan::projection(
             &inputs[0],
@@ -182,14 +209,14 @@ impl FusedMatMulBiasKernel {
             self.backend,
             DecodeRoutes::MatricesOnly,
             false,
-            Self::direct_output_is_eligible(inputs, outputs),
+            direct,
         )?;
-        let storage = if Self::direct_output_is_eligible(inputs, outputs) {
+        let storage = if direct {
             ResultStorage::Direct(geom.result_len())
         } else {
             ResultStorage::Workspace(geom.result_len())
         };
-        ResultPlan::new(phase, storage)
+        Ok((ResultPlan::new(phase, storage)?, direct))
     }
     fn run(
         &self,
@@ -208,11 +235,10 @@ impl FusedMatMulBiasKernel {
             );
         }
 
-        let operation_plan = self.operation_plan(inputs, outputs)?;
+        let (operation_plan, direct) = self.operation_plan(inputs, outputs)?;
         // SAFETY: complete exclusive Host loan remains disjoint and live until
         // all computation and epilogue callbacks return.
         let mut result = unsafe { operation_plan.bind(workspace) }?;
-        let direct = Self::direct_output_is_eligible(inputs, outputs);
         let dtype = outputs[0].dtype;
         let out_shape = outputs[0].shape.to_vec();
         // Bias conversion and shape validation must finish before `with_output`
@@ -306,22 +332,7 @@ impl FusedMatMulBiasKernel {
                 }
                 let out = out.initialized();
                 round_projection_boundary(out, inputs, dtype);
-                let bias_shape = inputs[2].shape;
-                if bias_shape.len() == 1
-                    && !out_shape.is_empty()
-                    && bias_shape[0] == out_shape[out_shape.len() - 1]
-                {
-                    let n = bias_shape[0];
-                    if n != 0 {
-                        for row in out.chunks_exact_mut(n) {
-                            for (value, &bias) in row.iter_mut().zip(bias.iter()) {
-                                *value += bias;
-                            }
-                        }
-                    }
-                } else {
-                    broadcast_apply(&bias, bias_shape, &out_shape, |i, v| out[i] += v)?;
-                }
+                add_projection_bias(out, &out_shape, &bias, inputs[2].shape)?;
                 Ok(())
             })
         }
