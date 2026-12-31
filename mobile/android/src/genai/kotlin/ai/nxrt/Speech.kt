@@ -8,6 +8,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.single
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -169,7 +170,11 @@ internal object StreamNative {
     external fun previewNext(run: Long, header: LongArray): Array<Any?>?
     external fun decision(run: Long, header: LongArray): ByteArray?
     external fun cursor(run: Long, index: Int, header: LongArray): Array<ByteArray>
-    external fun prepareMap(model: Long, entry: ByteArray?)
+    external fun prepareTensor(model: Long, entry: ByteArray?, mode: Int)
+    external fun startUpload(model: Long, input: ByteArray, names: Array<ByteArray>, values: Array<Tensor>,
+                             outputs: Array<ByteArray>, staging: Int, items: Int, inputBytes: Int, outputBytes: Int): Long
+    external fun sendChunk(run: Long, offset: Long, values: Array<Tensor>): Boolean
+    external fun uploadNext(run: Long, count: Int): Array<Tensor>?
     external fun startMap(model: Long, input: ByteArray, output: ByteArray, items: Int, inputBytes: Int, outputBytes: Int): Long
     external fun sendTensor(run: Long, values: Array<Tensor>): Boolean
     external fun nextTensor(run: Long): Tensor?
@@ -184,4 +189,28 @@ internal object StreamNative {
     external fun text(caption: Long, index: Int, range: LongArray?): ByteArray
     external fun release(caption: Long)
     external fun close(run: Long, collect: Boolean): LongArray?
+}
+
+/** Offset counts elements of the flattened input, starting at zero. */
+data class TensorChunk(val offset: Long, val values: Tensor)
+
+class UploadModel internal constructor(private val live: () -> Long) {
+    suspend fun upload(source: Flow<TensorChunk>, input: String, outputs: List<String>,
+                       stagingBytes: Int, inputBytes: Int, outputBytes: Int, queueItems: Int = 2,
+                       fixed: Map<String, Tensor> = emptyMap(),
+                       onMetrics: ((StreamMetrics) -> Unit)? = null): Map<String, Tensor> {
+        val keys = outputs.toList()
+        val pairs = fixed.toList()
+        val result = flow<Array<Tensor>> {
+            val run = StreamNative.startUpload(live(), input.utf8("Input"),
+                Array(pairs.size) { pairs[it].first.utf8("Fixed input") }, Array(pairs.size) { pairs[it].second },
+                Array(keys.size) { keys[it].utf8("Output") }, stagingBytes, queueItems, inputBytes, outputBytes)
+            stream(run, onMetrics, { handle ->
+                source.collect { chunk ->
+                    if (!StreamNative.sendChunk(handle, chunk.offset, arrayOf(chunk.values))) throw InputClosed()
+                }
+            }, { handle -> StreamNative.uploadNext(handle, keys.size) })
+        }.single()
+        return keys.zip(result.asList()).toMap()
+    }
 }

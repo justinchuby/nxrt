@@ -2209,6 +2209,70 @@ fn sdk_tensor_model_checks_logical_ports_before_independent_calls() -> anyhow::R
     assert!(upload.push(4, &one).is_err());
     assert!(upload.push(3, &three).is_err());
     upload.push(3, &one)?;
+    use nxrt_engine::application::{
+        Session, StreamOutcome, TensorChunk, TensorPacket, UploadRequest,
+        transport::{Delivery, Limits},
+    };
+    let inspected = InspectedModel::inspect(&root, Default::default())?;
+    let mut session =
+        Session::<UploadRequest>::prepare(move || inspected.prepare_tensors(None), None)?;
+    for (offset, budget) in [(2, 16usize), (3, 15), (3, 16)] {
+        let mut run = session.start(UploadRequest {
+            fixed: vec![("increment".into(), TensorPacket::copy(&delta)?)],
+            input: "query".into(),
+            outputs: vec!["average".into()],
+            incoming: Limits {
+                items: 2.try_into()?,
+                bytes: 16.try_into()?,
+            },
+            output_bytes: budget.try_into()?,
+            staging_bytes: 16,
+        })?;
+        run.input
+            .try_send(TensorChunk {
+                offset: 0,
+                packet: TensorPacket::copy(&three)?,
+            })
+            .unwrap();
+        assert!(matches!(run.output.try_next(), Delivery::Pending));
+        run.input
+            .try_send(TensorChunk {
+                offset,
+                packet: TensorPacket::copy(&one)?,
+            })
+            .unwrap();
+        run.input.finish();
+        let mut published = false;
+        loop {
+            let epoch = run.control.epoch();
+            match run.output.try_next() {
+                Delivery::Pending => run.control.wait(epoch),
+                Delivery::Publication(bundle) => {
+                    assert!(!published);
+                    assert_eq!(bundle.tensors()[0].to_vec_f32(), [5.75, 8., 5.75, 8.]);
+                    published = true;
+                }
+                Delivery::Terminal(outcome) => {
+                    assert_eq!(published, offset == 3 && budget == 16);
+                    match &*outcome {
+                        StreamOutcome::Completed => assert!(published),
+                        StreamOutcome::Failed(e) => assert!(
+                            !published
+                                && e.to_string().contains(if offset == 2 {
+                                    "resume at 3"
+                                } else {
+                                    "16 bytes"
+                                }),
+                            "{e:#}"
+                        ),
+                        StreamOutcome::Cancelled => panic!("unexpected cancellation"),
+                    }
+                    break;
+                }
+                Delivery::End => panic!("missing terminal"),
+            }
+        }
+    }
     let uploaded = upload.finish()?;
     assert_eq!(
         uploaded[0].to_vec_f32(),

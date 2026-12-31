@@ -781,12 +781,65 @@ extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_UtteranceNative_close(JNIEnv *, j
     nxrt_release_utterances(reinterpret_cast<NxrtUtterances *>(ptr));
 }
 
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepareMap(
-        JNIEnv *env, jobject, jlong model, jbyteArray key) {
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepareTensor(
+        JNIEnv *env, jobject, jlong model, jbyteArray key, jint mode) {
     guarded<int>(env, [&] {
         const auto entry = key ? utf8(env, key) : std::string();
-        check(env, nxrt_prepare_tensor_stream(reinterpret_cast<NxrtModel *>(model), key ? entry.c_str() : nullptr));
+        check(env, nxrt_prepare_tensor_stream(reinterpret_cast<NxrtModel *>(model), key ? entry.c_str() : nullptr, mode));
         return 0;
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startUpload(
+        JNIEnv *env, jobject, jlong model, jbyteArray key, jobjectArray names, jobjectArray values,
+        jobjectArray outputs, jint staging, jint items, jint inBytes, jint outBytes) {
+    return guarded<jlong>(env, [&] {
+        if (staging <= 0 || items <= 0 || inBytes <= 0 || outBytes <= 0)
+            throw std::length_error("Use positive upload staging and queue limits");
+        TensorBindings fixed(env, names, values);
+        Names requested(env, outputs);
+        const NxrtStreamLimits limits = {static_cast<size_t>(items), static_cast<size_t>(inBytes),
+                                         1, static_cast<size_t>(outBytes)};
+        auto holder = std::make_unique<StreamRun>();
+        check(env, nxrt_start_upload(reinterpret_cast<NxrtModel *>(model), utf8(env, key).c_str(),
+              fixed.feeds.data(), fixed.feeds.size(), requested.pointers.data(), requested.pointers.size(),
+              staging, &limits, &holder->run));
+        check(env, nxrt_stream_waiter(holder->run, &holder->input));
+        check(env, nxrt_stream_waiter(holder->run, &holder->output));
+        return reinterpret_cast<jlong>(holder.release());
+    });
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_ai_nxrt_StreamNative_sendChunk(
+        JNIEnv *env, jobject, jlong ptr, jlong offset, jobjectArray values) {
+    return guarded<jboolean>(env, [&] {
+        if (offset < 0 || static_cast<uint64_t>(offset) > SIZE_MAX)
+            throw std::length_error("Use a nonnegative upload offset within native indexing limits");
+        auto &r = *reinterpret_cast<StreamRun *>(ptr);
+        auto input = readTensors(env, 1, required(values));
+        for (;;) {
+            int32_t status = 0;
+            check(env, nxrt_upload_send(r.run, offset, input[0].get(), &status));
+            if (status) return status == 1;
+            check(env, nxrt_stream_wait(r.input));
+        }
+    });
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_StreamNative_uploadNext(
+        JNIEnv *env, jobject, jlong ptr, jint count) {
+    return guarded<jobjectArray>(env, [&]() -> jobjectArray {
+        if (count <= 0) throw std::length_error("Supply a positive output count");
+        auto &r = *reinterpret_cast<StreamRun *>(ptr);
+        Outputs outputs(count);
+        for (;;) {
+            int32_t status = 0;
+            check(env, nxrt_upload_next(r.run, outputs.values.data(), outputs.values.size(), &status));
+            if (status == 1) return copyOutputs(env, outputs);
+            if (status == 3) throw std::length_error("Tensor upload cancelled");
+            if (status) return nullptr;
+            check(env, nxrt_stream_wait(r.output));
+        }
     });
 }
 

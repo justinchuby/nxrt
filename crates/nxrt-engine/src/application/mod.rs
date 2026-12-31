@@ -20,6 +20,7 @@ pub use tensor_map::{StreamOutcome, TensorMap, TensorPacket};
 pub mod synthesis;
 pub mod transport;
 mod upload;
+mod upload_run;
 use crate::{
     Engine, EngineConfig, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
     managed::PreparedWorkflowPackage, pipeline::PipelineTensors,
@@ -32,6 +33,7 @@ use nxrt_model_io::Value;
 use nxrt_session::Tensor;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 pub use upload::TensorUpload;
+pub use upload_run::{TensorChunk, UploadRequest, UploadResult};
 
 pub type Fields = BTreeMap<String, Tensor>;
 pub enum Argument {

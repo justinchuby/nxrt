@@ -5,7 +5,8 @@ use super::{
 };
 use nxrt_engine::{
     application::{
-        Run, Session, StreamOutcome, StreamRequest, TensorMap, TensorPacket,
+        Run, Session, StreamOutcome, StreamRequest, TensorChunk, TensorMap, TensorPacket,
+        UploadRequest,
         transport::{self, Control, Delivery, Epoch, Limits, Rejected, RunMetrics},
     },
     transcription::paired::{SpeechOutcome, SpeechRequest, SpeechStatus},
@@ -47,12 +48,14 @@ pub(super) enum Stream {
     Speech(Ports<SpeechRequest>),
     Preview(Ports<nxrt_engine::application::Preview>),
     Tensor(Ports<TensorMap>),
+    Upload(Ports<UploadRequest>, usize),
 }
 impl NxrtStreamRun {
     fn shared(&self) -> Shared {
         match &self.0 {
             Stream::Preview(p) => p.control.clone(),
             Stream::Speech(p) => p.control.clone(),
+            Stream::Upload(p, _) => p.control.clone(),
             Stream::Tensor(p) => p.control.clone(),
         }
     }
@@ -128,6 +131,7 @@ pub unsafe extern "C" fn nxrt_stream_finish(run: *const NxrtStreamRun) -> *mut O
         match &r.0 {
             Stream::Preview(ports) => ports.finish(),
             Stream::Speech(ports) => ports.finish(),
+            Stream::Upload(ports, _) => ports.finish(),
             Stream::Tensor(ports) => ports.finish(),
         }
     })
@@ -313,7 +317,7 @@ pub unsafe extern "C" fn nxrt_stream_metrics(
     })
 }
 
-/// Prepare independent complete tensor calls on a reusable stream session.
+/// Prepare a reusable tensor session. Mode 1 maps complete calls and mode 2 uploads chunks.
 /// # Safety
 /// Exclusively borrow the inspection on its owner thread. Entry is null
 /// or a borrowed UTF-8 key through return.
@@ -321,6 +325,7 @@ pub unsafe extern "C" fn nxrt_stream_metrics(
 pub unsafe extern "C" fn nxrt_prepare_tensor_stream(
     model: *mut NxrtModel,
     entry: *const c_char,
+    mode: i32,
 ) -> *mut OrtStatus {
     guard(|| {
         // SAFETY: exclusive inspection and optional borrowed name by contract.
@@ -332,6 +337,9 @@ pub unsafe extern "C" fn nxrt_prepare_tensor_stream(
         } else {
             Some(unsafe { text(entry) }?.to_owned())
         };
+        if !matches!(mode, 1 | 2) {
+            return Err(invalid("choose tensor stream mode 1 (map) or 2 (upload)"));
+        }
         let _permit = admission::enter(m.host.as_ref())?;
         if !matches!(m.state, ModelState::Inspected(_)) {
             return Err(invalid("inspection consumed, inspect a new tensor model"));
@@ -339,12 +347,16 @@ pub unsafe extern "C" fn nxrt_prepare_tensor_stream(
         if let ModelState::Inspected(inspected) =
             std::mem::replace(&mut m.state, ModelState::Failed)
         {
-            let owner = Session::<TensorMap>::prepare(
-                move || inspected.prepare_tensors(entry.as_deref()),
-                m.host.clone(),
-            )
-            .map_err(failed)?;
-            m.state = ModelState::TensorStream(Box::new(owner));
+            let prepare = move || inspected.prepare_tensors(entry.as_deref());
+            m.state = if mode == 1 {
+                ModelState::TensorStream(Box::new(
+                    Session::<TensorMap>::prepare(prepare, m.host.clone()).map_err(failed)?,
+                ))
+            } else {
+                ModelState::Upload(Box::new(
+                    Session::<UploadRequest>::prepare(prepare, m.host.clone()).map_err(failed)?,
+                ))
+            };
         }
         Ok(())
     })
@@ -426,29 +438,38 @@ pub unsafe extern "C" fn nxrt_stream_send_tensor(
                 "provide a tensor stream, tensor and send status slot",
             ));
         };
-        let bytes = t.inner.try_as_host_bytes().map_err(failed)?.len();
-        if bytes > r.input_limit {
+        send_tensor(r, t, status, |packet| packet)
+    })
+}
+
+fn send_tensor<R: StreamRequest>(
+    r: &Ports<R>,
+    t: &OrtValue,
+    status: &mut i32,
+    wrap: impl FnOnce(TensorPacket) -> R::Input,
+) -> Result<(), Error> {
+    let bytes = t.inner.try_as_host_bytes().map_err(failed)?.len();
+    if bytes > r.input_limit {
+        return Err(invalid(format!(
+            "input needs {bytes} bytes, increase stream capacity from {}",
+            r.input_limit
+        )));
+    }
+    let mut sender = r
+        .sender
+        .try_lock()
+        .map_err(|_| invalid("serialize tensor sends and finish"))?;
+    *status = match sender.try_send(wrap(TensorPacket::copy(&t.inner).map_err(failed)?)) {
+        Ok(()) => 1,
+        Err(Rejected::WouldBlock(_)) => 0,
+        Err(Rejected::Closed(_)) => 2,
+        Err(Rejected::Oversized { bytes, limit, .. }) => {
             return Err(invalid(format!(
-                "input needs {bytes} bytes, increase stream capacity from {}",
-                r.input_limit
+                "tensor needs {bytes} bytes, increase capacity from {limit}"
             )));
         }
-        let mut sender = r
-            .sender
-            .try_lock()
-            .map_err(|_| invalid("serialize tensor sends and finish"))?;
-        *status = match sender.try_send(TensorPacket::copy(&t.inner).map_err(failed)?) {
-            Ok(()) => 1,
-            Err(Rejected::WouldBlock(_)) => 0,
-            Err(Rejected::Closed(_)) => 2,
-            Err(Rejected::Oversized { bytes, limit, .. }) => {
-                return Err(invalid(format!(
-                    "tensor needs {bytes} bytes, increase capacity from {limit}"
-                )));
-            }
-        };
-        Ok(())
-    })
+    };
+    Ok(())
 }
 
 /// Status 0 pending, 1 caller-owned tensor, 2 completed, 3 cancelled, 4 end.
@@ -479,6 +500,159 @@ pub unsafe extern "C" fn nxrt_stream_next_tensor(
                 *out = Box::into_raw(Box::new(OrtValue {
                     inner: t.tensor().try_clone().map_err(failed)?,
                 }));
+                1
+            }
+            Delivery::Terminal(s) => s.summary()?.0,
+            Delivery::End => 4,
+        };
+        Ok(())
+    })
+}
+
+/// Upload one fixed-size data port and return one bundle after EOF.
+/// Use positive staging and queue limits. Output items must equal one.
+/// # Safety
+/// Exclusively borrow a mode 2 model. Provide counted live fixed tensors,
+/// UTF-8 input and output names, limits and an independent writable slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_start_upload(
+    model: *mut NxrtModel,
+    input: *const c_char,
+    fixed: *const crate::state::NxrtTensorInput,
+    count: usize,
+    names: *const *const c_char,
+    outputs: usize,
+    staging_bytes: usize,
+    limits: *const NxrtStreamLimits,
+    out: *mut *mut NxrtStreamRun,
+) -> *mut OrtStatus {
+    // SAFETY: all input arrays and names live through return by contract.
+    unsafe {
+        create(out, || {
+            let Some(NxrtModel {
+                state: ModelState::Upload(owner),
+                ..
+            }) = model.as_mut()
+            else {
+                return Err(invalid("prepare a mode 2 upload model first"));
+            };
+            let limits = limits
+                .as_ref()
+                .ok_or_else(|| invalid("supply positive upload queue limits"))?;
+            if limits.output_items != 1 {
+                return Err(invalid("upload returns one bundle, set output_items to 1"));
+            }
+            let incoming = Limits {
+                items: limits
+                    .input_items
+                    .try_into()
+                    .map_err(|_| invalid("choose a positive input_items"))?,
+                bytes: limits
+                    .input_bytes
+                    .try_into()
+                    .map_err(|_| invalid("choose a positive input_bytes"))?,
+            };
+            let output_bytes = limits
+                .output_bytes
+                .try_into()
+                .map_err(|_| invalid("choose a positive output_bytes"))?;
+            let fixed = super::inputs(fixed, count)?
+                .iter()
+                .map(|f| {
+                    let key = text(f.name)?.to_owned();
+                    let t = f
+                        .tensor
+                        .as_ref()
+                        .ok_or_else(|| invalid(format!("supply fixed input {key:?}")))?;
+                    Ok((key, TensorPacket::copy(&t.inner).map_err(failed)?))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let keys = super::inputs(names, outputs)?
+                .iter()
+                .map(|&p| text(p).map(str::to_owned))
+                .collect::<Result<Vec<_>, Error>>()?;
+            let run = owner
+                .start(UploadRequest {
+                    input: text(input)?.to_owned(),
+                    fixed,
+                    outputs: keys,
+                    staging_bytes,
+                    incoming,
+                    output_bytes,
+                })
+                .map_err(failed)?;
+            Ok(NxrtStreamRun(Stream::Upload(
+                Ports::new(run, limits.input_bytes),
+                outputs,
+            )))
+        })
+    }
+}
+
+/// Send a contiguous rank-one chunk at a zero-based element offset.
+/// Status 1 accepted, 0 retry after credit, 2 closed. Read the outcome for validation errors.
+/// # Safety
+/// Borrow live handles and a writable status through return. Serialize with finish.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_upload_send(
+    run: *const NxrtStreamRun,
+    offset: usize,
+    value: *const OrtValue,
+    status: *mut i32,
+) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: borrowed live slots through return.
+        let (Some(NxrtStreamRun(Stream::Upload(r, _))), Some(t), Some(status)) =
+            (unsafe { (run.as_ref(), value.as_ref(), status.as_mut()) })
+        else {
+            return Err(invalid("provide an upload stream, tensor and status slot"));
+        };
+        send_tensor(r, t, status, |packet| TensorChunk { offset, packet })
+    })
+}
+
+/// Status 0 pending, 1 complete bundle in requested order, 2 completed,
+/// 3 cancelled, 4 end. Release each returned value separately.
+/// # Safety
+/// One reader borrows the run, a writable array of count slots and a distinct status.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_upload_next(
+    run: *const NxrtStreamRun,
+    out: *mut *mut OrtValue,
+    count: usize,
+    status: *mut i32,
+) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: run and status are live through return.
+        let (Some(NxrtStreamRun(Stream::Upload(r, n))), Some(status)) =
+            (unsafe { (run.as_ref(), status.as_mut()) })
+        else {
+            return Err(invalid("provide an upload stream and status slot"));
+        };
+        if count != *n || out.is_null() {
+            return Err(invalid(format!(
+                "provide {n} upload output slots, got {count}"
+            )));
+        }
+        // SAFETY: count matches the validated input name array and caller provides disjoint writable slots.
+        let out = unsafe { std::slice::from_raw_parts_mut(out, count) };
+        out.fill(ptr::null_mut());
+        let mut reader = r
+            .reader
+            .try_lock()
+            .map_err(|_| invalid("use a single upload reader"))?;
+        *status = match reader.try_next() {
+            Delivery::Pending => 0,
+            Delivery::Publication(bundle) => {
+                let values = bundle
+                    .tensors()
+                    .iter()
+                    .map(|t| t.try_clone().map(|inner| Box::new(OrtValue { inner })))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(failed)?;
+                for (slot, value) in out.iter_mut().zip(values) {
+                    *slot = Box::into_raw(value);
+                }
                 1
             }
             Delivery::Terminal(s) => s.summary()?.0,
