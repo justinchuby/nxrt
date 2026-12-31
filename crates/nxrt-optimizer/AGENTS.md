@@ -103,6 +103,12 @@ to publish a batch and its import together.
 Preparation and final validation errors must leave the source intact.
 Keep candidate discovery on a single borrowed revision.
 
+Use `selection::materialize_batch` when regions create fresh literals or
+helper nodes. Share the lazy reservation index with single-call rewrites.
+Finish fallible discovery before installing any group. Keep provider
+arithmetic out of the selector and preserve every declared boundary ID.
+Test overlap, discovery errors and a declined group beside an accepted one.
+
 Reject malformed stride ranks even if selection requests no additional
 constraints. Keep offered alternatives local to the borrowed revision.
 Do not use an offered view as evidence of an existing physical binding.

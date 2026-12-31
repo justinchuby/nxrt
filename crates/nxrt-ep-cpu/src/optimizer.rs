@@ -6,7 +6,8 @@ mod residual;
 mod segmented;
 
 use nxrt_ir::graph_rewrite::Result as OptimizerResult;
-use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
+use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+use nxrt_ir::pattern::MatchSession;
 use nxrt_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
 };
@@ -14,6 +15,7 @@ use nxrt_ir::{
 use nxrt_optimizer::OpFusion;
 use nxrt_optimizer::RecognitionRule;
 use nxrt_optimizer::recognition::{capture_node, capture_value, rewrite_matmul_nbits_bias};
+use nxrt_optimizer::selection::{Materializations, materialize_batch, private_reader};
 use std::sync::LazyLock;
 
 static NATIVE_GATE_UP: LazyLock<RecognitionRule> = LazyLock::new(|| {
@@ -271,38 +273,48 @@ impl OptimizationPass for ProjectionFusion {
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
-        if !self.enabled {
+        if !self.enabled || graph.opset_import("").is_none_or(|v| v < 13) {
             return Ok(());
         }
 
-        let mut changed = false;
-        for (rule, native) in [(&*GATE_UP, false), (&*NATIVE_GATE_UP, true)] {
-            changed |= rule.rewrite(
-                graph,
-                |graph, matched| {
-                    let activation_id = if native {
-                        None
-                    } else {
-                        Some(capture_node(matched, "activation")?)
-                    };
-                    let gate_output = capture_value(matched, "gate")?;
-                    let up_output = capture_value(matched, "up")?;
-                    let mul_id = capture_node(matched, "out")?;
-                    Ok(GateUpCandidate::prepare(
-                        graph,
-                        activation_id,
-                        gate_output,
-                        up_output,
-                        mul_id,
-                        ctx,
-                    ))
-                },
-                |graph, candidate| candidate.apply(graph),
-            )?;
-        }
-        if changed {
-            graph.validate().map_err(OptimizerError::from)?;
-        }
+        // Both spellings leave their activation and original projection
+        // outputs in place. Neither can introduce a new match in this stage.
+        materialize_batch(
+            graph,
+            |graph, batch| {
+                let session = MatchSession::new(graph)?;
+                for (rule, native) in [(&*GATE_UP, false), (&*NATIVE_GATE_UP, true)] {
+                    for (_, matched) in rule.candidates(&session)? {
+                        let activation_id = if native {
+                            None
+                        } else {
+                            Some(capture_node(&matched, "activation")?)
+                        };
+                        let gate = capture_value(&matched, "gate")?;
+                        let up = capture_value(&matched, "up")?;
+                        let mul = capture_node(&matched, "out")?;
+                        if let Some(pair) =
+                            GateUpCandidate::members(graph, activation_id, gate, up, mul)
+                        {
+                            batch.offer(
+                                pair.to_vec(),
+                                &[Some(capture_value(&matched, "x")?)],
+                                &[gate, up],
+                                pair,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+            |g, [gate, up]| {
+                let Some(candidate) = GateUpCandidate::prepare(g, gate, up, ctx) else {
+                    return false;
+                };
+                candidate.apply(g);
+                true
+            },
+        )?;
         Ok(())
     }
 }
@@ -365,15 +377,20 @@ struct Projection {
     bits: usize,
     block_size: usize,
     accuracy_level: i64,
-    weight_bytes: Vec<u8>,
-    scale_bytes: Vec<u8>,
 }
 
 impl Projection {
-    fn parse(graph: &Graph, node_id: NodeId, ctx: &PassContext) -> Option<Self> {
+    fn parse<'a>(
+        graph: &'a Graph,
+        node_id: NodeId,
+        ctx: &'a PassContext,
+    ) -> Option<(Self, &'a [u8], &'a [u8])> {
         let node = graph.try_node(node_id)?;
         if node.op_type != "MatMulNBits"
             || node.domain() != PACKED_DOMAIN
+            || graph.effective_opset(node) != Some(1)
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
             || node.outputs().len() != 1
             || !(3..=6).contains(&node.inputs().len())
             || node.inputs().iter().skip(3).any(Option::is_some)
@@ -404,12 +421,14 @@ impl Projection {
         let n = positive_attr(node, "N")?;
         let bits = optional_nonnegative_attr(node, "bits", 4)?;
         let block_size = positive_attr(node, "block_size")?;
-        let accuracy_level = node
-            .attr("accuracy_level")
-            .and_then(Attribute::as_int)
-            .unwrap_or(0);
+        let accuracy_level = match node.attr("accuracy_level") {
+            None => 0,
+            Some(attr) => attr.as_int()?,
+        };
         let weight_prepacked = optional_nonnegative_attr(node, "weight_prepacked", 0)?;
-        if bits != 4
+        if !graph.is_constant_initializer(weight)
+            || !graph.is_constant_initializer(scales)
+            || bits != 4
             || weight_prepacked != 0
             || block_size < 16
             || !block_size.is_power_of_two()
@@ -421,7 +440,11 @@ impl Projection {
         }
 
         let output_shape = &graph.value(output).shape();
-        if output_shape.last() != Some(&Dim::Static(n)) {
+        let input_shape = graph.value(activation).shape();
+        if output_shape.last() != Some(&Dim::Static(n))
+            || input_shape.len() != output_shape.len()
+            || input_shape[..input_shape.len() - 1] != output_shape[..output_shape.len() - 1]
+        {
             return None;
         }
 
@@ -452,20 +475,22 @@ impl Projection {
             return None;
         }
 
-        Some(Self {
-            node_id,
-            activation,
-            output,
-            weight,
-            scales,
-            k,
-            n,
-            bits,
-            block_size,
-            accuracy_level,
-            weight_bytes: weight_bytes.to_vec(),
-            scale_bytes: scale_bytes.to_vec(),
-        })
+        Some((
+            Self {
+                node_id,
+                activation,
+                output,
+                weight,
+                scales,
+                k,
+                n,
+                bits,
+                block_size,
+                accuracy_level,
+            },
+            weight_bytes,
+            scale_bytes,
+        ))
     }
 
     fn compatible_with(&self, other: &Self, graph: &Graph) -> bool {
@@ -488,34 +513,29 @@ struct GateUpCandidate {
 }
 
 impl GateUpCandidate {
-    fn prepare(
+    fn members(
         graph: &Graph,
         activation_id: Option<NodeId>,
         gate_output: ValueId,
         up_output: ValueId,
         mul_id: NodeId,
-        ctx: &PassContext,
-    ) -> Option<Self> {
+    ) -> Option<[NodeId; 2]> {
         if let Some(id) = activation_id {
             let activation = graph.try_node(id)?;
             if !is_silu_like_activation(activation) {
                 return None;
             }
             let output = activation.outputs()[0]?;
-            if nxrt_optimizer::selection::private_reader(graph, output) != Some(mul_id) {
+            if private_reader(graph, output) != Some(mul_id) {
                 return None;
             }
         } else if !nxrt_ir::standard_math::is_unit_swiglu(graph, graph.try_node(mul_id)?) {
             return None;
         }
-        if nxrt_optimizer::selection::private_reader(graph, gate_output)
-            != Some(activation_id.unwrap_or(mul_id))
-        {
+        if private_reader(graph, gate_output) != Some(activation_id.unwrap_or(mul_id)) {
             return None;
         }
-        if up_output == gate_output
-            || nxrt_optimizer::selection::private_reader(graph, up_output) != Some(mul_id)
-        {
+        if up_output == gate_output || private_reader(graph, up_output) != Some(mul_id) {
             return None;
         }
 
@@ -524,42 +544,19 @@ impl GateUpCandidate {
         if gate_id == up_id {
             return None;
         }
-        let activation = graph
-            .try_node(gate_id)?
-            .inputs()
-            .first()
-            .copied()
-            .flatten()?;
-        if !nxrt_optimizer::selection::can_materialize(
-            graph,
-            vec![gate_id, up_id],
-            &[Some(activation)],
-            &[gate_output, up_output],
-        ) {
-            return None;
-        }
-        let mut gate = Projection::parse(graph, gate_id, ctx)?;
-        let mut up = Projection::parse(graph, up_id, ctx)?;
-        if gate.output != gate_output || up.output != up_output || !gate.compatible_with(&up, graph)
-        {
+        Some([gate_id, up_id])
+    }
+
+    fn prepare(graph: &Graph, gate_id: NodeId, up_id: NodeId, ctx: &PassContext) -> Option<Self> {
+        let (gate, gw, gs) = Projection::parse(graph, gate_id, ctx)?;
+        let (up, uw, us) = Projection::parse(graph, up_id, ctx)?;
+        if !gate.compatible_with(&up, graph) {
             return None;
         }
         let total_n = gate.n.checked_add(up.n)?;
         i64::try_from(total_n).ok()?;
-        let fused_weight_len =
-            checked_combined_initializer_len(gate.weight_bytes.len(), up.weight_bytes.len())?;
-        let fused_scale_len =
-            checked_combined_initializer_len(gate.scale_bytes.len(), up.scale_bytes.len())?;
-        let fused_weight = concatenate_initializer_bytes(
-            std::mem::take(&mut gate.weight_bytes),
-            std::mem::take(&mut up.weight_bytes),
-            fused_weight_len,
-        )?;
-        let fused_scales = concatenate_initializer_bytes(
-            std::mem::take(&mut gate.scale_bytes),
-            std::mem::take(&mut up.scale_bytes),
-            fused_scale_len,
-        )?;
+        let fused_weight = concatenate_initializer_bytes(gw, uw)?;
+        let fused_scales = concatenate_initializer_bytes(gs, us)?;
 
         Some(Self {
             gate,
@@ -703,46 +700,48 @@ impl OptimizationPass for ConvBatchNormActivationFusion {
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
-        let changed = CONV_BN.rewrite(
+        materialize_batch(
             graph,
-            |graph, matched| {
-                let bn_id = capture_node(matched, "bn")?;
-                let conv_id = capture_node(matched, "conv")?;
-                let bn_output = capture_value(matched, "bn")?;
-                let output = capture_value(matched, "out")?;
-                let relu = if output != bn_output {
-                    let relu_id = capture_node(matched, "out")?;
-                    (nxrt_optimizer::selection::private_reader(graph, bn_output) == Some(relu_id))
-                        .then_some((relu_id, output))
-                } else {
-                    None
-                };
-                let mut region = vec![conv_id, bn_id];
-                let boundary = if let Some((relu_id, output)) = relu {
-                    region.push(relu_id);
-                    output
-                } else {
-                    bn_output
-                };
-                let input = graph.node(conv_id).inputs().first().copied().flatten();
-                if input.is_none()
-                    || !nxrt_optimizer::selection::can_materialize(
-                        graph,
-                        region,
-                        &[input],
-                        &[boundary],
-                    )
-                {
-                    return Ok(None);
+            |graph, batch| {
+                let session = MatchSession::new(graph)?;
+                for (_, matched) in CONV_BN.candidates(&session)? {
+                    let bn = capture_node(&matched, "bn")?;
+                    let conv = capture_node(&matched, "conv")?;
+                    let bn_output = capture_value(&matched, "bn")?;
+                    let output = capture_value(&matched, "out")?;
+                    let mut region = vec![conv, bn];
+                    let mut relu = None;
+                    if output != bn_output {
+                        let id = capture_node(&matched, "out")?;
+                        let node = graph.node(id);
+                        if private_reader(graph, bn_output) == Some(id)
+                            && node.attributes.is_empty()
+                            && node.overload.is_empty()
+                            && !node.has_runtime_artifact()
+                        {
+                            region.push(id);
+                            relu = Some((id, output));
+                        }
+                    }
+                    if let Some(&Some(x)) = graph.node(conv).inputs().first() {
+                        batch.offer(
+                            region,
+                            &[Some(x)],
+                            &[relu.map_or(bn_output, |(_, v)| v)],
+                            (bn, conv, relu),
+                        )?;
+                    }
                 }
-                Ok(ConvBnFusion::prepare(graph, bn_id, conv_id, relu, ctx))
+                Ok(())
             },
-            |graph, fusion| fusion.apply(graph),
+            |g, (bn, conv, relu)| {
+                let Some(fusion) = ConvBnFusion::prepare(g, bn, conv, relu, ctx) else {
+                    return false;
+                };
+                fusion.apply(g);
+                true
+            },
         )?;
-
-        if changed {
-            graph.validate().map_err(OptimizerError::from)?;
-        }
         Ok(())
     }
 }
@@ -776,11 +775,29 @@ impl ConvBnFusion {
         let bn_output = bn.outputs()[0]?;
 
         let conv = graph.try_node(conv_id)?;
-        if conv.attr("activation").is_some() {
+        if conv
+            .input_values()
+            .skip(1)
+            .chain(bn.input_values().skip(1))
+            .any(|id| !graph.is_constant_initializer(id))
+            || conv.attr("activation").is_some()
+            || !(2..=3).contains(&conv.inputs().len())
+            || !conv.overload.is_empty()
+            || !bn.overload.is_empty()
+            || !matches!(bn.attr("training_mode"), None | Some(Attribute::Int(0)))
+            || !matches!(bn.attr("spatial"), None | Some(Attribute::Int(1)))
+            || !matches!(bn.attr("epsilon"), None | Some(Attribute::Float(_)))
+            || bn.attributes.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "epsilon" | "momentum" | "training_mode" | "spatial"
+                )
+            })
+        {
             return None;
         }
         // The Conv result must be private to this BN so it can be rewritten away.
-        if nxrt_optimizer::selection::private_reader(graph, conv_output) != Some(bn_id) {
+        if private_reader(graph, conv_output) != Some(bn_id) {
             return None;
         }
 
@@ -795,7 +812,11 @@ impl ConvBnFusion {
             return None;
         }
         let weight_vals = bytes_to_f32(ctx.initializer_bytes(weight_ref)?)?;
-        if !weight_vals.len().is_multiple_of(out_ch) {
+        if weight_dims
+            .iter()
+            .try_fold(1usize, |a, &b| a.checked_mul(b))?
+            != weight_vals.len()
+        {
             return None;
         }
 
@@ -822,6 +843,9 @@ impl ConvBnFusion {
             }
             bn_params.push(value);
             params.push(bytes_to_f32(ctx.initializer_bytes(param_ref)?)?);
+        }
+        if bias_vals.len() != out_ch || params.iter().any(|v| v.len() != out_ch) {
+            return None;
         }
         let (scale, beta, mean, var) = (&params[0], &params[1], &params[2], &params[3]);
         let epsilon = bn
@@ -980,15 +1004,14 @@ fn checked_combined_initializer_len(first: usize, second: usize) -> Option<usize
         .filter(|&combined| combined <= isize::MAX as usize)
 }
 
-fn concatenate_initializer_bytes(
-    mut first: Vec<u8>,
-    second: Vec<u8>,
-    combined_len: usize,
-) -> Option<Vec<u8>> {
-    first.try_reserve_exact(second.len()).ok()?;
-    first.extend_from_slice(&second);
-    debug_assert_eq!(first.len(), combined_len);
-    Some(first)
+fn concatenate_initializer_bytes(first: &[u8], second: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(checked_combined_initializer_len(first.len(), second.len())?)
+        .ok()?;
+    bytes.extend_from_slice(first);
+    bytes.extend_from_slice(second);
+    Some(bytes)
 }
 
 fn remove_orphan_initializer(graph: &mut Graph, value: ValueId) {
@@ -1010,7 +1033,7 @@ fn remove_orphan_initializer(graph: &mut Graph, value: ValueId) {
 // nodes that share the same activation input into a single wider GEMM + Split.
 // ---------------------------------------------------------------------------
 
-/// Merges 2 or 3 sibling `FusedMatMulBias` (or plain `MatMul`) nodes sharing the
+/// Merges two or more sibling `FusedMatMulBias` (or plain `MatMul`) nodes sharing the
 /// same first input into a single wider GEMM + `Split`, cutting dispatch overhead.
 ///
 /// The merge is only attempted when:
@@ -1021,8 +1044,8 @@ fn remove_orphan_initializer(graph: &mut Graph, value: ValueId) {
 ///
 /// The rewrite physically concatenates weight matrices along the N axis and
 /// concatenates biases, producing a single `FusedMatMulBias` (or `MatMul`) whose
-/// output is then split. Since GEMM columns are independent, the output is
-/// bit-for-bit identical to running the projections separately.
+/// output is split in the original port order. A wider GEMM can select a
+/// different kernel, so verify numerical parity for each enabled dtype.
 pub struct SiblingProjectionMerge;
 
 impl SiblingProjectionMerge {
@@ -1053,32 +1076,19 @@ impl OptimizationPass for SiblingProjectionMerge {
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
-        let mut changed = false;
-
-        // Find groups of 2+ sibling FusedMatMulBias or plain MatMul sharing the
-        // same activation input.
-        loop {
-            let group = find_mergeable_sibling_group(graph, ctx)?;
-            if group.is_none() {
-                break;
-            }
-            let group = group.unwrap();
-            apply_sibling_merge(graph, &group, ctx);
-            changed = true;
+        // Split sizes are an input beginning with opset 13.
+        if graph.opset_import("").is_none_or(|v| v < 13) {
+            return Ok(());
         }
-
-        if changed {
-            graph.validate().map_err(OptimizerError::from)?;
-        }
+        materialize_batch(graph, select_sibling_groups, |g, group| {
+            apply_sibling_merge(g, &group, ctx)
+        })?;
         Ok(())
     }
 }
 
 /// A group of sibling projection nodes eligible for merging.
 struct SiblingGroup {
-    /// Node IDs of the siblings, sorted by their output N dimension (largest first
-    /// by convention — Q is typically widest).
-    node_ids: Vec<NodeId>,
     /// The shared activation input.
     activation: ValueId,
     /// Whether these are FusedMatMulBias (true) or plain MatMul (false).
@@ -1096,200 +1106,166 @@ struct SiblingProjection {
     k: usize,
 }
 
-fn find_mergeable_sibling_group(
+fn select_sibling_groups(
     graph: &Graph,
-    ctx: &PassContext,
-) -> OptimizerResult<Option<SiblingGroup>> {
-    // Build a map: activation value → list of FusedMatMulBias/MatMul consuming it.
-    let mut activation_to_projs = std::collections::BTreeMap::<ValueId, Vec<NodeId>>::new();
-    let session = nxrt_ir::pattern::MatchSession::new(graph)?;
+    batch: &mut Materializations<'_, SiblingGroup>,
+) -> OptimizerResult<()> {
+    let mut groups = std::collections::BTreeMap::<_, Vec<NodeId>>::new();
+    let session = MatchSession::new(graph)?;
     for (id, matched) in SIBLING_PROJECTION.candidates(&session)? {
         let activation = capture_value(&matched, "activation")?;
-        activation_to_projs.entry(activation).or_default().push(id);
+        let has_bias = graph.node(id).op_type == "FusedMatMulBias";
+        groups.entry((activation, has_bias)).or_default().push(id);
     }
-    Ok(select_sibling_group(graph, ctx, activation_to_projs))
-}
-
-fn select_sibling_group(
-    graph: &Graph,
-    ctx: &PassContext,
-    activation_to_projs: std::collections::BTreeMap<ValueId, Vec<NodeId>>,
-) -> Option<SiblingGroup> {
-    // Look for groups of 2+ siblings of the SAME op type.
-    for (activation, mut candidates) in activation_to_projs {
+    for ((activation, has_bias), candidates) in groups {
         if candidates.len() < 2 {
             continue;
         }
-
-        // Group by op type (don't mix FusedMatMulBias with plain MatMul).
-        let first_op = graph.node(candidates[0]).op_type.clone();
-        candidates.retain(|&id| graph.node(id).op_type == first_op);
-        if candidates.len() < 2 {
+        let Some(mut projections) = parse_siblings(graph, &candidates, has_bias) else {
             continue;
-        }
-
-        let has_bias = first_op == "FusedMatMulBias";
-
-        // Validate each candidate: weight must be an initializer with known shape.
-        let mut projections = Vec::new();
-        let mut valid = true;
-        for &nid in &candidates {
-            let node = graph.node(nid);
-            let output = node.outputs()[0]?;
-
-            // The output must not be a graph output.
-            if graph.outputs().contains(&output) {
-                valid = false;
-                break;
-            }
-
-            // Extract weight and bias.
-            let weight = if has_bias {
-                // FusedMatMulBias inputs: [A, B, bias]
-                if node.inputs().len() != 3 {
-                    valid = false;
-                    break;
-                }
-                node.inputs()[1]?
-            } else {
-                // MatMul inputs: [A, B]
-                if node.inputs().len() != 2 {
-                    valid = false;
-                    break;
-                }
-                node.inputs()[1]?
-            };
-
-            let bias = if has_bias {
-                Some(node.inputs()[2]?)
-            } else {
-                None
-            };
-
-            // Weight must be an initializer with rank 2 and known static dims.
-            if !graph.initializers().contains_key(&weight) {
-                valid = false;
-                break;
-            }
-            let weight_shape = &graph.value(weight).shape();
-            if weight_shape.len() != 2 {
-                valid = false;
-                break;
-            }
-            let k = match weight_shape[0] {
-                Dim::Static(k) => k,
-                _ => {
-                    valid = false;
-                    break;
-                }
-            };
-            let n = match weight_shape[1] {
-                Dim::Static(n) => n,
-                _ => {
-                    valid = false;
-                    break;
-                }
-            };
-
-            // If bias exists, it must be an initializer with shape [N].
-            if let Some(b) = bias {
-                if !graph.initializers().contains_key(&b) {
-                    valid = false;
-                    break;
-                }
-                let bias_shape = &graph.value(b).shape();
-                if bias_shape.len() != 1 || bias_shape[0] != Dim::Static(n) {
-                    valid = false;
-                    break;
-                }
-            }
-
-            // Verify weight bytes are accessible.
-            let weight_ref = graph.initializers().get(&weight)?;
-            if ctx.initializer_bytes(weight_ref).is_none() {
-                valid = false;
-                break;
-            }
-            if let Some(b) = bias {
-                let bias_ref = graph.initializers().get(&b)?;
-                if ctx.initializer_bytes(bias_ref).is_none() {
-                    valid = false;
-                    break;
-                }
-            }
-
-            projections.push(SiblingProjection {
-                node_id: nid,
-                weight,
-                bias,
-                output,
-                n,
-                k,
-            });
-        }
-
-        if !valid || projections.len() < 2 {
-            continue;
-        }
-
-        // All siblings must share the same K dimension.
-        let k0 = projections[0].k;
-        if projections.iter().any(|p| p.k != k0) {
-            continue;
-        }
-
-        // All siblings must share the same weight dtype.
-        let dtype0 = graph.value(projections[0].weight).dtype();
-        if projections
-            .iter()
-            .any(|p| graph.value(p.weight).dtype() != dtype0)
-        {
-            continue;
-        }
-
-        // Sort by N (largest first) for deterministic output order.
+        };
         projections.sort_by(|a, b| b.n.cmp(&a.n).then(a.node_id.0.cmp(&b.node_id.0)));
-        let node_ids: Vec<NodeId> = projections.iter().map(|p| p.node_id).collect();
-
+        let node_ids: Vec<_> = projections.iter().map(|p| p.node_id).collect();
         let outputs: Vec<_> = projections.iter().map(|p| p.output).collect();
-        if !nxrt_optimizer::selection::can_materialize(
-            graph,
-            node_ids.clone(),
+        batch.offer(
+            node_ids,
             &[Some(activation)],
             &outputs,
-        ) {
-            continue;
-        }
-        return Some(SiblingGroup {
-            node_ids,
-            activation,
-            has_bias,
-            projections,
-        });
+            SiblingGroup {
+                activation,
+                has_bias,
+                projections,
+            },
+        )?;
     }
-    None
+    Ok(())
 }
 
-fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContext) {
-    let k = group.projections[0].k;
-    let weight_dtype = graph.value(group.projections[0].weight).dtype();
-    let total_n: usize = group.projections.iter().map(|p| p.n).sum();
-    let byte_size = weight_dtype.byte_size();
+fn parse_siblings(
+    graph: &Graph,
+    candidates: &[NodeId],
+    has_bias: bool,
+) -> Option<Vec<SiblingProjection>> {
+    let mut projections = Vec::with_capacity(candidates.len());
+    for &node_id in candidates {
+        let node = graph.node(node_id);
+        if !node.attributes.is_empty()
+            || !node.overload.is_empty()
+            || (has_bias && graph.effective_opset(node) != Some(1))
+            || node.inputs().len() != 2 + usize::from(has_bias)
+            || node.outputs().len() != 1
+        {
+            return None;
+        }
+        let output = node.outputs()[0]?;
+        let weight = node.inputs()[1]?;
+        let bias = if has_bias {
+            Some(node.inputs()[2]?)
+        } else {
+            None
+        };
+        let [Dim::Static(k), Dim::Static(n)] = graph.value(weight).shape() else {
+            return None;
+        };
+        let (k, n) = (*k, *n);
+        let dtype = graph.value(weight).dtype();
+        let input = graph.value(node.inputs()[0]?);
+        let result = graph.value(output);
+        if k == 0
+            || n == 0
+            || result.is_graph_output()
+            || !graph.is_constant_initializer(weight)
+            || matches!(input.shape().last(),Some(Dim::Static(width)) if *width != k)
+            || input.dtype() != dtype
+            || result.dtype() != dtype
+            || result.shape().last() != Some(&Dim::Static(n))
+            || input.shape().len() != result.shape().len()
+            || input.shape()[..input.shape().len() - 1]
+                != result.shape()[..result.shape().len() - 1]
+            || bias.is_some_and(|b| {
+                !graph.is_constant_initializer(b)
+                    || graph.value(b).shape() != [Dim::Static(n)]
+                    || graph.value(b).dtype() != dtype
+            })
+        {
+            return None;
+        }
+        projections.push(SiblingProjection {
+            node_id,
+            weight,
+            bias,
+            output,
+            n,
+            k,
+        });
+    }
+    projections
+        .iter()
+        .all(|p| p.k == projections[0].k)
+        .then_some(projections)
+}
 
-    // Concatenate weights along N axis: each weight is [K, N_i], concatenated to [K, total_N].
-    let mut merged_weight_bytes = Vec::with_capacity(k * total_n * byte_size);
-    for row in 0..k {
-        for proj in &group.projections {
-            let weight_ref = graph.initializers().get(&proj.weight).unwrap();
-            let bytes = ctx.initializer_bytes(weight_ref).unwrap();
-            let row_start = row * proj.n * byte_size;
-            let row_end = row_start + proj.n * byte_size;
-            merged_weight_bytes.extend_from_slice(&bytes[row_start..row_end]);
+// Resolve each external tensor exactly once per group. Validate all lengths
+// before the first graph edit, including when the last bias is unavailable.
+fn sibling_bytes(
+    graph: &Graph,
+    group: &SiblingGroup,
+    ctx: &PassContext,
+) -> Option<(Vec<u8>, Vec<u8>, usize)> {
+    let k = group.projections[0].k;
+    let dtype = graph.value(group.activation).dtype();
+    let size = dtype.byte_size();
+    if size == 0 {
+        return None;
+    }
+    let total_n = group
+        .projections
+        .iter()
+        .try_fold(0usize, |sum, p| sum.checked_add(p.n))?;
+    i64::try_from(total_n).ok()?;
+    let row_bytes = total_n.checked_mul(size)?;
+    let read = |v, dims: &[usize], len| {
+        let w = graph.initializers().get(&v)?;
+        if w.dims() != dims || w.dtype() != dtype {
+            return None;
+        }
+        ctx.initializer_bytes(w).filter(|data| data.len() == len)
+    };
+    let mut sources = Vec::with_capacity(group.projections.len());
+    let mut biases = Vec::new();
+    if group.has_bias {
+        biases.try_reserve_exact(row_bytes).ok()?;
+    }
+    for p in &group.projections {
+        let stride = p.n.checked_mul(size)?;
+        let data = read(p.weight, &[k, p.n], k.checked_mul(stride)?)?;
+        sources.push((data, stride));
+        if let Some(b) = p.bias {
+            biases.extend_from_slice(read(b, &[p.n], stride)?);
         }
     }
+    let mut weights = Vec::new();
+    weights.try_reserve_exact(k.checked_mul(row_bytes)?).ok()?;
+    for row in 0..k {
+        for &(data, stride) in &sources {
+            weights.extend_from_slice(&data[row * stride..(row + 1) * stride]);
+        }
+    }
+    Some((weights, biases, total_n))
+}
+
+fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContext) -> bool {
+    let Some((merged_weight_bytes, bias_bytes, total_n)) = sibling_bytes(graph, group, ctx) else {
+        return false;
+    };
+    let k = group.projections[0].k;
+    let weight_dtype = graph.value(group.projections[0].weight).dtype();
 
     // Create merged weight initializer.
-    let merged_weight_name = format!("__nxrt_sibling_merged_{}_weight", group.node_ids[0].0);
+    let merged_weight_name = format!(
+        "__nxrt_sibling_merged_{}_weight",
+        group.projections[0].node_id.0
+    );
     let merged_weight_vid = graph.create_named_value(
         &merged_weight_name,
         weight_dtype,
@@ -1305,15 +1281,11 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
     // Concatenate biases if present: each bias is [N_i], merged to [total_N].
     let merged_bias_vid = if group.has_bias {
         let bias_dtype = graph.value(group.projections[0].bias.unwrap()).dtype();
-        let bias_byte_size = bias_dtype.byte_size();
-        let mut merged_bias_bytes = Vec::with_capacity(total_n * bias_byte_size);
-        for proj in &group.projections {
-            let bias_ref = graph.initializers().get(&proj.bias.unwrap()).unwrap();
-            let bytes = ctx.initializer_bytes(bias_ref).unwrap();
-            merged_bias_bytes.extend_from_slice(bytes);
-        }
-
-        let merged_bias_name = format!("__nxrt_sibling_merged_{}_bias", group.node_ids[0].0);
+        let merged_bias_bytes = bias_bytes;
+        let merged_bias_name = format!(
+            "__nxrt_sibling_merged_{}_bias",
+            group.projections[0].node_id.0
+        );
         let vid = graph.create_named_value(&merged_bias_name, bias_dtype, static_shape([total_n]));
         graph.set_initializer(
             vid,
@@ -1365,7 +1337,10 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
 
     // Create Split node: splits the merged output along the last axis.
     let split_sizes: Vec<i64> = group.projections.iter().map(|p| p.n as i64).collect();
-    let split_sizes_name = format!("__nxrt_sibling_merged_{}_split_sizes", group.node_ids[0].0);
+    let split_sizes_name = format!(
+        "__nxrt_sibling_merged_{}_split_sizes",
+        group.projections[0].node_id.0
+    );
     let split_sizes_vid = graph.create_named_value(
         &split_sizes_name,
         DataType::Int64,
@@ -1405,6 +1380,7 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
             remove_orphan_initializer(graph, b);
         }
     }
+    true
 }
 
 fn rewrite_closed(
@@ -1980,6 +1956,81 @@ mod tests {
         ConvBatchNormActivationFusion::new()
             .run(graph, &PassContext::new())
             .expect("conv-bn fusion pass");
+    }
+
+    #[test]
+    fn conv_bn_declines_training_or_incomplete_literals_before_editing() {
+        let (source, conv) = conv_bn_graph(
+            &[1.; 27],
+            &[1, 3, 3, 3],
+            None,
+            &[1.],
+            &[0.],
+            &[0.],
+            &[1.],
+            1e-5,
+            true,
+        );
+        let bn = source.consumers(source.node(conv).outputs()[0].unwrap())[0];
+        for (name, attr) in [
+            ("training_mode", Attribute::Int(1)),
+            ("epsilon", Attribute::Int(0)),
+            ("spatial", Attribute::Int(0)),
+        ] {
+            let mut graph = source.clone();
+            graph
+                .node_mut(bn)
+                .attributes_mut()
+                .insert(name.into(), attr);
+            run_conv_bn_pass(&mut graph);
+            assert_eq!(graph.num_nodes(), 3);
+        }
+        for id in [
+            source.node(conv).inputs()[1].unwrap(),
+            source.node(bn).inputs()[4].unwrap(),
+        ] {
+            let mut graph = source.clone();
+            let dims = graph.initializers()[&id].dims().to_vec();
+            graph.set_initializer(
+                id,
+                WeightRef::Inline(TensorData::from_raw(DataType::Float32, dims, vec![]).into()),
+            );
+            run_conv_bn_pass(&mut graph);
+            assert_eq!(graph.num_nodes(), 3);
+        }
+    }
+
+    #[test]
+    fn unavailable_sibling_weight_does_not_block_an_independent_group() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        for i in 0..2 {
+            let x =
+                graph.create_named_value(format!("x{i}"), DataType::Float32, static_shape([1, 2]));
+            graph.add_input(x);
+            for j in 0..2 {
+                let bytes: &[f32] = if i == 0 && j == 1 { &[1.] } else { &[1., 2.] };
+                let w = set_f32_initializer(&mut graph, &format!("w{i}{j}"), &[2, 1], bytes);
+                let mm = graph.create_value(DataType::Float32, static_shape([1, 1]));
+                let y = graph.create_value(DataType::Float32, static_shape([1, 1]));
+                graph.insert_node(Node::new(
+                    NodeId(0),
+                    "MatMul",
+                    vec![Some(x), Some(w)],
+                    vec![mm],
+                ));
+                graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(mm)], vec![y]));
+                graph.add_output(y);
+            }
+        }
+        let outputs = graph.outputs().to_vec();
+        super::SiblingProjectionMerge::new()
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert_eq!(graph.outputs(), outputs);
+        assert_eq!(count(&graph, "MatMul"), 3);
+        assert_eq!(count(&graph, "Split"), 1);
+        assert_eq!(graph.initializers().len(), 4);
     }
 
     #[test]

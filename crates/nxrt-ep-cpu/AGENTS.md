@@ -73,6 +73,11 @@ cleanup only for accepted regions. When changing packed projection passes,
 update `scripts/check_cpu_ablation.py` and the reload tests together.
 Verify the actual one-call plan, disabled route, hit counts and all outputs.
 
+For weight folding or Split insertion, use `selection::materialize_batch`.
+Keep descriptors small, check lengths before the first edit and resolve
+only the current group. Preserve public IDs and shared literals. Cover
+multiple regions and verify every reloaded output against the ONNX oracle.
+
 Keep every CPU private rule in the dynamic inventory comparison in
 `scripts/check_cpu_ablation.py`. Require the active graph to survive
 `--verify-reload` even for rules that materialize weights or lower to
