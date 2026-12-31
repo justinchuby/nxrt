@@ -41,3 +41,9 @@ when falling back to the general implementation.
 Use the shared projection-bias rewrite for imported MatMulNBits. Keep
 capture eligibility, group index support and post-round launch selection
 local. Test overridable initializers separately from persistent banks.
+
+Keep native arithmetic in revisioned private ONNX signatures. Check the
+same input contract on registry and graph paths. Revalidate output metadata,
+layout and live bindings during graph selection. Keep ORT plugin checkpoints
+separate. A tagged standard or contrib node whose arithmetic differs from
+its public schema must stay runtime-only until it has its own wire operator.

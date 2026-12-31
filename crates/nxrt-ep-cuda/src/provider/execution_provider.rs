@@ -646,6 +646,12 @@ impl ExecutionProvider for CudaExecutionProvider {
                 opset
             );
         };
+        if op.domain() == CUDA_DOMAIN && !StandaloneCudaRewrite::accepts(op, shapes, input_dtypes) {
+            deny!(
+                "{}: unsupported CUDA private input shapes or dtypes",
+                op.op_type
+            );
+        }
         if let Some(reason) = factory.unsupported_reason(op, opset, shapes, input_dtypes) {
             return KernelMatch::unsupported(reason);
         }
@@ -1115,35 +1121,27 @@ impl ExecutionProvider for CudaExecutionProvider {
         ) {
             return Ok(Vec::new());
         }
-        // Private rewrites have no shared shape rules. Dispatch unresolved
-        // outputs through the kernel's metadata sizing hook.
-        Ok(graph
-            .nodes()
-            .iter()
-            .filter_map(|(id, node)| {
-                if !StandaloneCudaRewrite::matches(node)
-                    || node.output_values().all(|value| {
-                        graph
-                            .value(value)
-                            .tensor_shape()
-                            .is_some_and(|shape| shape.iter().all(|dim| dim.is_static()))
-                    })
-                {
-                    return None;
-                }
-                let opset = graph.effective_opset(node)?;
-                let (shapes, dtypes): (Vec<_>, Vec<_>) = node
-                    .input_values()
-                    .map(|id| {
-                        let value = graph.value(id);
-                        (value.shape().to_vec(), value.dtype())
-                    })
-                    .unzip();
-                self.supports_op(node, opset, &shapes, &dtypes, &[])
-                    .is_supported()
-                    .then_some(id)
-            })
-            .collect())
+        let mut symbolic = Vec::new();
+        for (id, node) in graph.nodes().iter() {
+            if node.domain() != CUDA_DOMAIN || !StandaloneCudaRewrite::needs_sizing(graph, node)? {
+                continue;
+            }
+            let (shapes, dtypes): (Vec<_>, Vec<_>) = node
+                .input_values()
+                .map(|id| {
+                    let value = graph.value(id);
+                    (value.shape().to_vec(), value.dtype())
+                })
+                .unzip();
+            // Only revision 1 is admitted by the typed decoder above.
+            if self
+                .supports_op(node, 1, &shapes, &dtypes, &[])
+                .is_supported()
+            {
+                symbolic.push(id);
+            }
+        }
+        Ok(symbolic)
     }
 
     fn get_graph_kernel(
@@ -1170,7 +1168,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             );
         }
         StandaloneCudaRewrite::validate(request.node)?;
-        if !StandaloneCudaRewrite::matches(request.node) {
+        if !StandaloneCudaRewrite::selected(request.graph, request.node) {
             return Err(EpError::NoEpForOp {
                 domain: request.node.domain().to_owned(),
                 op_type: request.node.op_type.clone(),

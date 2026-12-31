@@ -1,0 +1,312 @@
+//! Native-only CUDA calls. A wire call describes arithmetic, never permission
+//! to use a device pointer or an executable captured in a different session.
+use super::*;
+use crate::kernels::{half_weight_matmul, normalization::FP32_RESIDUAL_RMS_OP};
+use nxrt_ep_api::registry::{KernelSpec, select_typed_node};
+use nxrt_ir::Shape;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StandaloneCudaRewrite {
+    NarrowSilu,
+    HalfWeight,
+    MatMulBias,
+    GemmRelu,
+    SkipRms,
+    ResidualRms,
+    BiasGelu,
+    FastGelu,
+}
+
+impl StandaloneCudaRewrite {
+    pub(super) fn stamp(node: &mut Node, op: &'static str) {
+        node.op_type = op.into();
+        node.set_domain(CUDA_DOMAIN);
+        node.version = Some(1);
+    }
+
+    pub(super) fn stamp_with_epsilon(node: &mut Node, op: &'static str, epsilon: f32) {
+        Self::stamp(node, op);
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(epsilon));
+    }
+
+    pub(crate) fn epsilon(node: &Node) -> Option<f32> {
+        node.attr("epsilon")?
+            .as_float()
+            .filter(|v| v.is_finite() && *v >= 0.)
+    }
+
+    fn parse(n: &Node) -> Option<Self> {
+        if n.domain() != CUDA_DOMAIN
+            || n.has_runtime_artifact()
+            || !n.overload.is_empty()
+            || n.version.is_some_and(|v| v != 1)
+        {
+            return None;
+        }
+        let (op, inputs, outputs) = match n.op_type.as_str() {
+            DECOMPOSED_SILU_OP => (Self::NarrowSilu, 1, 1),
+            half_weight_matmul::OP => (Self::HalfWeight, 2, 1),
+            "FusedMatMulBias" => (Self::MatMulBias, 3, 1),
+            "FusedGemm" => (Self::GemmRelu, 3, 1),
+            "SkipSimplifiedLayerNormalization" => (Self::SkipRms, 3, 4),
+            FP32_RESIDUAL_RMS_OP => (Self::ResidualRms, 3, 2),
+            "BiasGelu" => (Self::BiasGelu, 2, 1),
+            "FastGelu" => (Self::FastGelu, 2, 1),
+            _ => return None,
+        };
+        if n.inputs().len() != inputs
+            || n.outputs().len() != outputs
+            || n.inputs().contains(&None)
+            || n.outputs().contains(&None)
+            || n.outputs()
+                .iter()
+                .enumerate()
+                .any(|(i, v)| n.inputs().contains(v) || n.outputs()[..i].contains(v))
+        {
+            return None;
+        }
+        if matches!(op, Self::SkipRms | Self::ResidualRms) {
+            Self::epsilon(n)?;
+            (n.attributes.len() == 1).then_some(op)
+        } else {
+            n.attributes.is_empty().then_some(op)
+        }
+    }
+
+    pub(crate) fn matches(node: &Node) -> bool {
+        Self::parse(node).is_some()
+    }
+
+    pub(super) fn protects_uses_of(graph: &Graph, value: ValueId) -> bool {
+        graph
+            .consumers(value)
+            .iter()
+            .any(|&consumer| Self::matches(graph.node(consumer)))
+    }
+
+    pub(crate) fn validate(node: &Node) -> nxrt_ep_api::Result<()> {
+        if node.domain() == CUDA_DOMAIN && !Self::matches(node) {
+            return Err(nxrt_ep_api::EpError::KernelFailed(format!(
+                "cuda_ep: invalid {}::{} revision, ports or attributes; use the revision 1 native signature",
+                node.domain(),
+                node.op_type,
+            )));
+        }
+        Ok(())
+    }
+
+    // The ordinary registry receives metadata without a Graph. Use the same
+    // signature here and on the symbolic graph-kernel path.
+    pub(crate) fn accepts(node: &Node, shapes: &[Shape], types: &[DataType]) -> bool {
+        Self::parse(node).is_some_and(|op| op.accepts_inputs(node, shapes, types))
+    }
+
+    fn accepts_inputs(self, node: &Node, s: &[Shape], t: &[DataType]) -> bool {
+        use DataType::{BFloat16, Float32};
+        if s.len() != node.inputs().len() || t.len() != s.len() {
+            return false;
+        }
+        match self {
+            Self::NarrowSilu => DECOMPOSED_SILU_DTYPES.contains(&t[0]),
+            Self::HalfWeight => {
+                t[0] == Float32
+                    && half_weight_matmul::supports_weight_dtype(t[1])
+                    && s[1].len() == 2
+                    && s[0].last() == s[1].last()
+            }
+            Self::MatMulBias | Self::GemmRelu => {
+                t == [Float32; 3]
+                    && crate::kernels::fused_gemm::unsupported_reason(node, s).is_none()
+            }
+            Self::BiasGelu | Self::FastGelu => {
+                t == [Float32; 2]
+                    && s[0].len() >= 2
+                    && crate::kernels::fused_gelu::last_axis_bias_width(&s[0], &s[1])
+                        .is_some_and(|d| d != Dim::Static(0))
+            }
+            Self::ResidualRms | Self::SkipRms => {
+                let types_ok = if self == Self::SkipRms {
+                    matches!(t, [BFloat16, BFloat16, BFloat16 | Float32])
+                } else {
+                    t == [Float32; 3]
+                };
+                types_ok && s[0] == s[1] && s[0].last().is_some_and(|d| s[2] == [*d])
+            }
+        }
+    }
+
+    // Static calls go through ordinary registry dispatch. Validate them
+    // before splitting the paths so bad outputs cannot escape via fallback.
+    pub(crate) fn needs_sizing(g: &Graph, n: &Node) -> nxrt_ep_api::Result<bool> {
+        if !Self::selected(g, n) {
+            return Err(nxrt_ep_api::EpError::KernelFailed(format!(
+                "cuda_ep: {}::{} node {:?} has incompatible revision, ports, types, shapes or layout; recompile the original ONNX graph for this provider",
+                n.domain(),
+                n.op_type,
+                n.id()
+            )));
+        }
+        Ok(n.output_values()
+            .any(|id| g.value(id).shape().iter().any(|dim| !dim.is_static())))
+    }
+
+    pub(crate) fn selected(g: &Graph, n: &Node) -> bool {
+        g.try_node(n.id()).is_some_and(|live| std::ptr::eq(live, n))
+            && select_typed_node(&[NativeKernel(n.id())], g, n, g).is_some()
+    }
+}
+
+impl nxrt_ir::operator::Operator<'_> for StandaloneCudaRewrite {
+    fn decode(g: &Graph, n: &Node) -> Option<Self> {
+        if g.opset_import(CUDA_DOMAIN) != Some(1) || g.effective_opset(n) != Some(1) {
+            return None;
+        }
+        let op = Self::parse(n)?;
+        let mut shapes = Vec::new();
+        let mut types = Vec::new();
+        for id in n.input_values() {
+            let value = g.try_value(id)?;
+            shapes.push(value.tensor_shape()?.clone());
+            types.push(value.tensor_dtype()?);
+        }
+        if !op.accepts_inputs(n, &shapes, &types) {
+            return None;
+        }
+        let mut result = shapes[0].clone();
+        match op {
+            Self::HalfWeight => *result.last_mut()? = shapes[1][0],
+            Self::MatMulBias | Self::GemmRelu => *result.last_mut()? = shapes[1][1],
+            _ => {}
+        }
+        for (index, id) in n.output_values().enumerate() {
+            let output = g.try_value(id)?;
+            let stat = op == Self::SkipRms && matches!(index, 1 | 2);
+            let shape = if stat {
+                &result[..result.len() - 1]
+            } else {
+                &result[..]
+            };
+            let dtype = if stat { DataType::Float32 } else { types[0] };
+            if output.tensor_dtype() != Some(dtype) || output.tensor_shape()?.as_slice() != shape {
+                return None;
+            }
+        }
+        Some(op)
+    }
+}
+
+struct NativeKernel(NodeId);
+impl KernelSpec for NativeKernel {
+    type Op<'g> = StandaloneCudaRewrite;
+    type Context = Graph;
+    fn admits(&self, _: &Self::Op<'_>, g: &Graph) -> bool {
+        let n = g.node(self.0);
+        n.input_values().chain(n.output_values()).all(|id| {
+            let v = g.value(id);
+            v.layout.strides.is_none()
+                || nxrt_ir::as_static_shape(v.shape())
+                    .is_some_and(|shape| v.layout.is_contiguous(&shape))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use DataType::{BFloat16 as BF, Float16 as H, Float32 as F};
+
+    #[test]
+    fn native_signatures_select_after_reload_and_reject_invalid_ports() {
+        for op in [
+            DECOMPOSED_SILU_OP,
+            half_weight_matmul::OP,
+            "FusedMatMulBias",
+            "FusedGemm",
+            "SkipSimplifiedLayerNormalization",
+            FP32_RESIDUAL_RMS_OP,
+            "BiasGelu",
+            "FastGelu",
+        ] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            g.set_opset_import(CUDA_DOMAIN, 1);
+            let x = (F, vec![2, 4]);
+            let b = (F, vec![4]);
+            let (inputs, outputs) = match op {
+                DECOMPOSED_SILU_OP => (vec![(H, vec![2, 4])], vec![(H, vec![2, 4])]),
+                half_weight_matmul::OP => (vec![x, (BF, vec![5, 4])], vec![(F, vec![2, 5])]),
+                "FusedMatMulBias" | "FusedGemm" => (
+                    vec![x, (F, vec![4, 5]), (F, vec![5])],
+                    vec![(F, vec![2, 5])],
+                ),
+                "SkipSimplifiedLayerNormalization" => (
+                    vec![(BF, vec![2, 4]), (BF, vec![2, 4]), b],
+                    vec![
+                        (BF, vec![2, 4]),
+                        (F, vec![2]),
+                        (F, vec![2]),
+                        (BF, vec![2, 4]),
+                    ],
+                ),
+                FP32_RESIDUAL_RMS_OP => (vec![x.clone(), x.clone(), b], vec![x.clone(), x]),
+                _ => (vec![x.clone(), b], vec![x]),
+            };
+            let ins = inputs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (dt, dims))| {
+                    let v = g.create_named_value(format!("x{i}"), dt, static_shape(dims));
+                    g.add_input(v);
+                    Some(v)
+                })
+                .collect();
+            let outs = outputs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (dt, dims))| {
+                    let v = g.create_named_value(format!("y{i}"), dt, static_shape(dims));
+                    g.add_output(v);
+                    v
+                })
+                .collect();
+            let mut node = Node::new(NodeId(0), op, ins, outs);
+            if matches!(
+                op,
+                "SkipSimplifiedLayerNormalization" | FP32_RESIDUAL_RMS_OP
+            ) {
+                StandaloneCudaRewrite::stamp_with_epsilon(&mut node, op, 1e-5);
+            } else {
+                StandaloneCudaRewrite::stamp(&mut node, op);
+            }
+            g.insert_node(node);
+            let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap();
+            drop(g);
+            let mut loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+            let n = loaded.nodes().values().next().unwrap();
+            let id = n.id();
+            assert!(
+                !StandaloneCudaRewrite::needs_sizing(&loaded, n).unwrap(),
+                "{op}"
+            );
+            let mut stale = loaded.clone();
+            let y = stale.outputs()[0];
+            stale.value_mut(y).set_shape(static_shape([42]));
+            assert!(StandaloneCudaRewrite::needs_sizing(&stale, stale.node(id)).is_err());
+            let mut newer = loaded.clone();
+            newer.set_opset_import(CUDA_DOMAIN, 2);
+            assert!(StandaloneCudaRewrite::needs_sizing(&newer, newer.node(id)).is_err());
+            let mut altered = n.clone();
+            altered
+                .attributes
+                .insert("invalid".into(), Attribute::Int(1));
+            assert!(StandaloneCudaRewrite::validate(&altered).is_err());
+            let mut bad = loaded.clone();
+            bad.replace_input(id, 0, None);
+            assert!(!StandaloneCudaRewrite::selected(&bad, bad.node(id)));
+            let output = loaded.outputs()[0];
+            loaded.value_mut(output).set_dtype(DataType::Int32);
+            assert!(!StandaloneCudaRewrite::selected(&loaded, loaded.node(id)));
+        }
+    }
+}

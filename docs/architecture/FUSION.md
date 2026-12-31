@@ -1720,3 +1720,38 @@ checks the independent adapter requirements. Both AMDGPU configurations
 also passed strict Clippy for x86_64 Linux. These checks establish host
 selection and routing only. ROCm execution, applied hits, numerical parity
 and throughput still require a device run.
+
+### CUDA native arithmetic calls
+
+The standalone provider accepts eight revision 1 signatures in
+`pkg.nxrt._private.cuda` through `optimizer/private.rs`.
+
+| Calls | Wire semantics |
+| --- | --- |
+| DecomposedSilu | Keep the FP16 or BF16 store after Sigmoid |
+| HalfWeightMatMul | FP32 input and a stored FP16 or BF16 matrix in output-row order |
+| FusedMatMulBias, FusedGemm | FP32 matrix product and vector bias, with ReLU for FusedGemm |
+| BiasGelu, FastGelu | FP32 final-axis bias with exact or tanh GELU |
+| SkipSimplifiedLayerNormalization, ResidualRMSNormalizationF32 | Explicit epsilon and ordered state outputs for the BF16 and FP32 paths |
+
+The private graph describes the operation. At graph admission the typed
+decoder checks ordered ports, revision, shapes and dtypes. The kernel
+checks dense layout before static dispatch and symbolic metadata sizing
+diverge. Graph kernel construction checks the live node and ordered inputs
+again. The ORT plugin does not advertise these native calls. Portable
+export from source still requests the standard graph. The derived narrow
+SwiGLU forms tagged on Mul and MatMulNBits remain runtime-only. Their
+attributes change arithmetic and need separate private signatures before
+they can safely round-trip. Fixed replay retains its own resource owner.
+
+Run `cargo test --locked -p nxrt-ep-cuda --lib` with and without
+`--features fusion-ablation`. The test
+`native_signatures_select_after_reload_and_reject_invalid_ports` encodes
+each signature, drops the source graph and selects from reloaded metadata.
+It also rejects stale output shapes, wrong revisions, unknown attributes,
+missing operands and wrong output types. The source SiLU test additionally
+checks that downstream fusion cannot leak a tagged Mul into export.
+On CUDA hardware run `cuda_dynamic_decomposed_silu_executes_and_round_trips_portably`
+in the session executor tests to compare native reload, portable reload
+and direct execution at two dynamic lengths. Hardware parity, applied
+ablation hits and timings are still pending.
