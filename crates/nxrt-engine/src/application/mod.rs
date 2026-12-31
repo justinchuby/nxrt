@@ -136,14 +136,15 @@ impl ApplicationModel {
     ) -> Result<Self> {
         let (options, resources) =
             crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
+        let steps = config.workflow_steps.resolve(inspection.declaration());
         let product = inspection.prepare_in(
             None,
             &[],
             config.onnx_load_limits.text_bytes.get(),
             options.mapping_admission.clone(),
-            &crate::pipeline::program::NativeDrivers,
+            &steps,
         )?;
-        Self::bind_product(&product, options, resources, selected)
+        Self::bind_product(&product, options, resources, selected, steps)
     }
 
     /// Bind an in-memory checked assembly without publishing or reparsing it.
@@ -156,7 +157,13 @@ impl ApplicationModel {
     ) -> Result<Self> {
         let (options, resources) =
             crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
-        Self::bind_product(product, options, resources, selected)
+        let steps = config.workflow_steps.resolve(
+            product
+                .metadata()
+                .context("package needs a checked declaration")?
+                .declaration(),
+        );
+        Self::bind_product(product, options, resources, selected, steps)
     }
 
     fn bind_product(
@@ -164,6 +171,7 @@ impl ApplicationModel {
         options: crate::managed::ManagedLoadOptions,
         resources: crate::EngineResources,
         selected: Option<TensorEntry>,
+        steps: crate::pipeline::program::StepBindings,
     ) -> Result<Self> {
         let metadata = product
             .metadata()
@@ -187,16 +195,22 @@ impl ApplicationModel {
             );
             (TensorEntry::Program(entry), grid)
         };
+        let refreshed;
         let selected = match &entry {
             TensorEntry::Program(name) => name,
-            TensorEntry::Projection(key) => metadata
-                .projection(key)?
-                .0
-                .program
-                .as_ref()
-                .context("select a direct projection of one program")?,
+            TensorEntry::Projection(key) => {
+                refreshed = steps.refresh(metadata)?;
+                refreshed
+                    .as_ref()
+                    .unwrap_or(metadata)
+                    .projection(key)?
+                    .0
+                    .program
+                    .as_ref()
+                    .context("select a direct projection of one program")?
+            }
         };
-        let runtime = crate::pipeline::program::ProgramRuntime::from_product(
+        let runtime = steps.prepare(
             product,
             &[selected],
             &options.resources,

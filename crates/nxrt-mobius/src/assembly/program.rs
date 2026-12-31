@@ -10,8 +10,8 @@ impl Environment for Facts<'_> {
     fn driver(&self, id: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
         self.1.driver(id, view, programs)
     }
-    fn host(&self, id: &str, parameters: &Parameters) -> Outcome<Signature> {
-        self.1.host(id, parameters)
+    fn host(&self, key: &str, id: &str, parameters: &Parameters) -> Outcome<Signature> {
+        self.1.host(key, id, parameters)
     }
     fn extension(&self, id: &str, parameters: &Parameters) -> Outcome<()> {
         self.1.extension(id, parameters)

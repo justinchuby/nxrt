@@ -26,13 +26,13 @@ pub type Outcome<T> = Result<T, Issue>;
 
 /// The graph owner supplies an opaque input only after proving its successor
 /// descends from that input or proving the use read-only.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Transition {
     pub opaque_type: String,
     pub successor: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Signature {
     /// Public inputs with graph-proven overridable initializers. Omitted
     /// inputs are evaluated by the graph using its original tensor bytes.
@@ -55,7 +55,7 @@ pub trait Environment {
             "provide graph {name} at {artifact}"
         )))
     }
-    fn host(&self, contract: &str, _parameters: &Parameters) -> Outcome<Signature> {
+    fn host(&self, _key: &str, contract: &str, _parameters: &Parameters) -> Outcome<Signature> {
         Err(Issue::Unavailable(format!(
             "register a workflow step implementing {contract}"
         )))
@@ -195,7 +195,7 @@ impl CheckedDocument {
                 Component::Graph { graph, .. } => (env.graph(key, graph), format!("graph {graph}")),
                 Component::Host {
                     host, parameters, ..
-                } => (env.host(host, parameters), format!("host step {host}")),
+                } => (env.host(key, host, parameters), format!("host step {host}")),
             };
             let result = signature
                 .and_then(|s| check_ports(doc, c, s))

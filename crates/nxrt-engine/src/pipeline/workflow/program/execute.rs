@@ -48,6 +48,18 @@ impl<'a> Frame<'a> {
             strategy: Strategy::default(),
         }
     }
+    fn check_steps(&self) -> Result<()> {
+        for id in &self.plan.components {
+            if let Some(Bound {
+                target: Target::Host(step),
+                ..
+            }) = &self.bindings[id.0]
+            {
+                step.check()?;
+            }
+        }
+        Ok(())
+    }
     fn live(&self) -> Result<()> {
         ensure!(
             !(self.cancelled)(),
@@ -85,6 +97,7 @@ impl<'a> Frame<'a> {
         inputs: Names<T>,
     ) -> Result<Committed> {
         self.live()?;
+        self.check_steps()?;
         for (k, t) in inputs {
             let t = t.into();
             let key = match view.and_then(|v| v.inputs.as_ref()) {
@@ -174,6 +187,7 @@ impl<'a> Frame<'a> {
             .map(|(i, t)| (names[i].clone(), t))
             .collect();
         self.live()?;
+        self.check_steps()?;
         Ok(Committed {
             values,
             events,
@@ -204,6 +218,12 @@ impl<'a> Frame<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
         let results = match &bound.target {
+            Target::Host(host) => {
+                host.check()?;
+                let result = host.step.invoke(self.allocator, &feeds, self.cancelled);
+                host.check()?;
+                result
+            }
             Target::Tensor(index) => self.sessions[*index]
                 .run(&feeds)
                 .map_err(anyhow::Error::from),

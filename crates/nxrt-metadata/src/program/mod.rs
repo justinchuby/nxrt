@@ -11,6 +11,7 @@ mod assets;
 pub mod audio;
 pub mod builder;
 mod check;
+pub use check::contract as validate_contract;
 pub mod ctc;
 mod endpoints;
 pub mod feedback;
