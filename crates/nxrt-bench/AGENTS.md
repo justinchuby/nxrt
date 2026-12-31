@@ -32,3 +32,8 @@ Read each dynamic plugin's V1 report once, after the corresponding successful
 qualification run and before timed samples. Preserve plugin instance identity
 until then. Treat opaque or indistinguishable paths as unverified. See the
 [Drift and MLX verification procedure](../../docs/architecture/FUSION.md#drift-and-mlx-verification).
+
+Keep provider setup, session construction, first use and warm samples
+separate. Reuse the qualifying first run for lazy providers. Publish startup
+observations only on verified timed arms. Ignore blank partition evidence
+and reject any control that still commits a disabled implementation.

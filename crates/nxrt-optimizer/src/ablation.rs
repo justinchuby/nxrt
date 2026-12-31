@@ -140,7 +140,7 @@ portable_rules! {
     Projection, "Projection", "standard";
     BlockProjection, "BlockProjectionFusion", "packed";
     SelectedExperts, "SelectedExpertsFusion", "packed";
-    GroupedAttention, "GroupedAttentionFusion", "attention";
+    GroupedAttention, "GroupedAttentionFusion", "portable";
     AffineMatMul, "AffineMatMulFusion", "packed";
     PackedGather, "DequantizePackedGatherFusion", "packed";
     PackedGrouped, "QuantizedGroupedFusion", "packed";

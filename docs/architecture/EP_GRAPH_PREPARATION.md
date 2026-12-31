@@ -586,6 +586,29 @@ cases carry no speedup claim. Timings alternate execution order after warmup.
 Speedup is disabled median divided by default median. The activation estimate
 covers the session memory plan only. Vendor compiler internals remain opaque.
 
+The `rules` array describes the requested control. `observed_rules`
+lists disabled sites with a default change or graph proposal and a
+corresponding skip in the control. A grouped result measures the whole
+group. It cannot attribute a speedup to each member. Empty partitions
+and blank operations contribute no compiler evidence. A control with
+any disabled site still reporting a committed change is unverified.
+
+Timed results include `default_startup` and `disabled_startup`. Each
+records three wall-clock observations in milliseconds.
+
+| Field | Scope |
+| --- | --- |
+| `provider_ms` | Construct the selected EP after discovery. |
+| `session_ms` | Build the session on an already cloned graph and weights, including eager compilation. |
+| `first_run_ms` | Run the parity inputs once, including deferred provider work. |
+
+The default startup is measured once per invocation and reused across
+controls. Model loading, catalog discovery, input generation and report
+import are outside these intervals. Caches can carry across sessions.
+For kernel compilation alone, collect the provider's own trace separately.
+`default_ms` and `disabled_ms` remain medians after the indicated warmup
+count. Verification-only, mismatched and unverified arms omit timings.
+
 For the packed CPU probe, run from the checkout root under the default
 shared queue. For CUDA add `gpu-tests` and select `packed_fusion_cuda_release_ab`.
 

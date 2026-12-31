@@ -118,6 +118,12 @@ def audit():
 
 
 def smoke(binary, registry, mlx_library=None):
+    # Verification must stay untimed even when an explicit request fails.
+    def check_untimed(row):
+        forbidden = {"default_startup", "disabled_startup", "default_ms", "disabled_ms", "speedup"}
+        if forbidden.intersection(row):
+            raise SystemExit(f"Unexpected timing in qualification report {row}")
+
     # Only adapters compiled into the default diagnostic binary are available.
     for ep in ("cpu", "qnn"):
         listing = subprocess.check_output([binary, "ablate", "--ep", ep, "--list"], text=True)
@@ -167,6 +173,12 @@ def smoke(binary, registry, mlx_library=None):
         rows = [json.loads(line) for line in result.splitlines()]
         if len(rows) != 2 or rows[1]["status"] != "verified" or rows[0]["plan"] == rows[1]["plan"]:
             raise SystemExit(result)
+        check_untimed(rows[0])
+        check_untimed(rows[1])
+        if not rows[1]["observed_rules"] or any(
+            rows[1]["stats"][name]["skipped"] == 0 for name in rows[1]["observed_rules"]
+        ):
+            raise SystemExit(f"Missing evidence for disabled CPU rule {rows[1]}")
         print("Verified CPU Swish selection, fallback plan and parity")
         if mlx_library:
             # Importing before Compute misses lazy specialization and handler decisions.
@@ -174,6 +186,8 @@ def smoke(binary, registry, mlx_library=None):
             mlx[mlx.index("Activation")] = "shared/Activation"
             result = subprocess.check_output([*mlx, "--exact"], text=True)
             active, control = map(json.loads, result.splitlines())
+            check_untimed(active)
+            check_untimed(control)
             if (control["status"] != "verified"
                     or not all(any("path/" in item for item in row["plan"])
                                for row in (active, control))):
@@ -181,13 +195,15 @@ def smoke(binary, registry, mlx_library=None):
             mlx[mlx.index("shared/Activation")] = "mlx/MlxRegional"
             probe = subprocess.run([*mlx, "--exact"], capture_output=True, text=True)
             inactive = json.loads(probe.stdout.splitlines()[-1])
-            if not probe.returncode or inactive["status"] != "unverified" or "speedup" in inactive:
+            check_untimed(inactive)
+            if not probe.returncode or inactive["status"] != "unverified":
                 raise SystemExit("A pure Swish graph cannot verify partial MLX capture")
             print("Verified MLX execution evidence and inactive regional control")
         cmd[cmd.index("Activation")] = "CpuStorageAttentionFusion"
         negative = subprocess.run(cmd, capture_output=True, text=True, check=False)
         outcome = json.loads(negative.stdout.splitlines()[-1])
-        if negative.returncode == 0 or outcome["status"] != "unverified" or "speedup" in outcome:
+        check_untimed(outcome)
+        if negative.returncode == 0 or outcome["status"] != "unverified":
             raise SystemExit("Unmatched explicit request must fail without reporting speedup")
 
 
