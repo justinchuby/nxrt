@@ -4,7 +4,7 @@
     "pkg.nxrt.foreground": {
       "version": "1",
       "requirement": "ignorable",
-      "config": {"rgb": "canvas", "mask": "mask"}
+      "config": {"rgb": "canvas", "mask": "mask", "canvas": {"mode": "letterbox", "pad_rgb": [0, 0, 0]}}
     }
   },
   "pipeline": {

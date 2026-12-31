@@ -27,15 +27,15 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
-import ai.nxrt.Classification
+import ai.nxrt.ClassificationModel
+import ai.nxrt.Model
 import kotlinx.coroutines.*
 
 internal const val edge = 224
-private const val area = edge * edge
 
 // Read the picker stream once. Bounds, orientation and pixels must come from the same bytes.
 private class EncodedPhoto : ByteArrayOutputStream() {
-    fun crop(edge: Int, fit: Boolean): Bitmap {
+    fun decode(lab: Boolean): Bitmap {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(buf, 0, count, opts)
         require(opts.outWidth > 0 && opts.outHeight > 0 && opts.outWidth.toLong() * opts.outHeight <= 50_000_000) {
@@ -48,7 +48,10 @@ private class EncodedPhoto : ByteArrayOutputStream() {
         val orientation = ExifInterface(ByteArrayInputStream(buf, 0, count))
             .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         val image = requireNotNull(BitmapFactory.decodeByteArray(buf, 0, count, opts)) { "Cannot decode image." }
-        val scale = edge.toFloat() / (if (fit) maxOf(image.width, image.height) else minOf(image.width, image.height))
+        val swap = orientation in ExifInterface.ORIENTATION_TRANSPOSE..ExifInterface.ORIENTATION_ROTATE_270
+        val width = if (lab) edge else if (swap) image.height else image.width
+        val height = if (lab) edge else if (swap) image.width else image.height
+        val scale = if (lab) edge.toFloat() / minOf(image.width, image.height) else 1f
         val transform = Matrix().apply {
             setTranslate(-image.width / 2f, -image.height / 2f)
             when (orientation) {
@@ -61,9 +64,9 @@ private class EncodedPhoto : ByteArrayOutputStream() {
                 ExifInterface.ORIENTATION_ROTATE_270 -> postRotate(270f)
             }
             postScale(scale, scale)
-            postTranslate(edge / 2f, edge / 2f)
+            postTranslate(width / 2f, height / 2f)
         }
-        return Bitmap.createBitmap(edge, edge, Bitmap.Config.ARGB_8888).also {
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
             val canvas = Canvas(it)
             canvas.drawColor(Color.BLACK)
             canvas.drawBitmap(image, transform, Paint(Paint.FILTER_BITMAP_FLAG))
@@ -72,7 +75,7 @@ private class EncodedPhoto : ByteArrayOutputStream() {
     }
 }
 
-internal suspend fun Context.photo(uri: Uri?, size: Int = edge, fit: Boolean = false): Bitmap {
+internal suspend fun Context.photo(uri: Uri?, lab: Boolean = true): Bitmap {
     val data = EncodedPhoto()
     val input = if (uri == null) assets.open("chelsea.png") else requireNotNull(contentResolver.openInputStream(uri))
     input.use {
@@ -85,23 +88,19 @@ internal suspend fun Context.photo(uri: Uri?, size: Int = edge, fit: Boolean = f
             data.write(buffer, 0, n)
         }
     }
-    return data.crop(size, fit)
+    return data.decode(lab)
 }
 
 internal fun Bitmap.input(): Tensor {
-    val rgb = IntArray(area)
-    getPixels(rgb, 0, edge, 0, 0, edge, edge)
-    return canvas(rgb, edge)
-}
-
-private fun canvas(rgb: IntArray, size: Int): Tensor {
+    val rgb = IntArray(width * height)
+    getPixels(rgb, 0, width, 0, 0, width, height)
     val pixels = ByteArray(3 * rgb.size)
     for ((i, pixel) in rgb.withIndex()) {
         pixels[i * 3] = Color.red(pixel).toByte()
         pixels[i * 3 + 1] = Color.green(pixel).toByte()
         pixels[i * 3 + 2] = Color.blue(pixel).toByte()
     }
-    return Tensor(2, longArrayOf(1, size.toLong(), size.toLong(), 3), pixels)
+    return Tensor(2, longArrayOf(1, height.toLong(), width.toLong(), 3), pixels)
 }
 
 internal data class Prediction(val labels: String, val subject: String)
@@ -122,22 +121,34 @@ internal suspend fun Context.normalized(bitmap: Bitmap, host: ai.nxrt.HostAdmiss
     return inputs.getValue("input")
 }
 
-private suspend fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.HostAdmission): Prediction {
-    val input = normalized(bitmap, host)
-    val result = Stage.withModel("mobilenet", model, maxLoadBytes = 16_000_000, admission = host) {
-        it.prepareClassifier().classify(input)
+private fun Tensor.bitmap(): Bitmap {
+    val width = shape[2].toInt()
+    val height = shape[1].toInt()
+    fun channel(index: Int) = data[index].toInt() and 255
+    val pixels = IntArray(width * height) { i ->
+        Color.rgb(channel(3 * i), channel(3 * i + 1), channel(3 * i + 2))
     }
-    val labels = assets.open("synset.txt").bufferedReader().use { it.readLines() }
-    return predictScores(result, labels)
+    return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
 }
 
-internal fun predictScores(result: Classification, labels: List<String>): Prediction {
-    require(labels.size == result.indices.size) { "Expected one label per class. Check the installed model." }
-    fun name(i: Int) = labels[result.indices[i].toInt()].substringAfter(' ').substringBefore(',')
-    val summary = result.indices.indices.take(3).joinToString("\n") {
-        String.format(Locale.ROOT, "%s · %.1f%%", name(it), 100 * result.probabilities[it])
+internal inline fun <T> Context.withClassifier(graph: File, host: ai.nxrt.HostAdmission, run: (ClassificationModel) -> T): T {
+    val folder = Stage.assemble("mobilenet/rgb.json", listOf(graph to "model.onnx"))
+    try {
+        for ((name, leaf) in listOf("mobilenet_input.onnx.textproto" to "input.onnx.textproto", "synset.txt" to "synset.txt")) {
+            assets.open(name).use { src -> folder.resolve(leaf).outputStream().use { src.copyTo(it) } }
+        }
+        return Model.inspect(folder.absolutePath, 16_000_000, host).use { run(it.prepareClassifier()) }
+    } finally {
+        folder.deleteRecursively()
     }
-    return Prediction(summary, name(0))
+}
+
+internal fun ClassificationModel.predict(bitmap: Bitmap): Pair<Bitmap, Prediction> {
+    val result = classifyImage(bitmap.input())
+    val summary = result.labels.indices.take(3).joinToString("\n") {
+        String.format(Locale.ROOT, "%s · %.1f%%", result.labels[it], 100 * result.ranking.probabilities[it])
+    }
+    return result.canvas.bitmap() to Prediction(summary, result.labels.first())
 }
 
 @Composable
@@ -150,9 +161,9 @@ internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: 
         start {
             result = null
             result = withContext(Dispatchers.IO) {
-                val bitmap = context.photo(uri)
+                val bitmap = context.photo(uri, lab = false)
                 ensureActive()
-                bitmap to context.classify(bitmap, pin.open(root), host)
+                context.withClassifier(pin.open(root), host) { it.predict(bitmap) }
             }
         }
     }
@@ -222,19 +233,19 @@ internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: 
     }
 }
 
-private const val maskEdge = 320
 private data class Segmentation(val photo: Bitmap, val mask: Bitmap, val overlay: Bitmap, val percent: Int)
 
-private suspend fun segment(photo: Bitmap, model: File, host: ai.nxrt.HostAdmission): Segmentation {
-    val count = maskEdge * maskEdge
-    val pixels = IntArray(count)
-    photo.getPixels(pixels, 0, maskEdge, 0, 0, maskEdge, maskEdge)
+private suspend fun segment(source: Bitmap, model: File, host: ai.nxrt.HostAdmission): Segmentation {
     currentCoroutineContext().ensureActive()
     val output = Stage.withModel("u2netp", model, maxLoadBytes = 5_000_000, admission = host) {
-        it.prepareForeground().segment(canvas(pixels, maskEdge))
+        it.prepareForeground().segmentAligned(source.input())
     }
     currentCoroutineContext().ensureActive()
-    val scores = output.toFloatArray()
+    val photo = output.canvas.bitmap()
+    val scores = output.mask.toFloatArray()
+    val count = scores.size
+    val pixels = IntArray(count)
+    photo.getPixels(pixels, 0, photo.width, 0, 0, photo.width, photo.height)
     val mask = IntArray(count)
     var selected = 0
     scores.forEachIndexed { i, score ->
@@ -246,7 +257,7 @@ private suspend fun segment(photo: Bitmap, model: File, host: ai.nxrt.HostAdmiss
             pixels[i] = Color.rgb(Color.red(p) / 2, (Color.green(p) + 230) / 2, (Color.blue(p) + 210) / 2)
         }
     }
-    fun bitmap(data: IntArray) = Bitmap.createBitmap(data, maskEdge, maskEdge, Bitmap.Config.ARGB_8888)
+    fun bitmap(data: IntArray) = Bitmap.createBitmap(data, photo.width, photo.height, Bitmap.Config.ARGB_8888)
     return Segmentation(photo, bitmap(mask), bitmap(pixels), selected * 100 / count)
 }
 
@@ -261,7 +272,7 @@ internal fun SegmentLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle
         result = null
         mode = 0
         val prediction = withContext(Dispatchers.IO) {
-            segment(context.photo(uri, maskEdge, fit = true), pin.open(root), host)
+            segment(context.photo(uri, lab = false), pin.open(root), host)
         }
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) result = prediction
     }

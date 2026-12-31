@@ -72,14 +72,25 @@ Both apps bundle the following unmodified files for the MobileNetV2 example.
 
 ### Two-stage image inference
 
-Both apps crop and composite onto black in sRGB using platform APIs, then
-run the [same input graph](mobilenet_input.onnx.textproto) and pinned classifier
-with the public CPU SDK. This recipe is specific to the catalog entry.
+Both apps orient the image and composite onto black in sRGB using platform
+APIs. The [RGB workflow](workflows/mobilenet/rgb.json) binds the
+[input graph](mobilenet_input.onnx.textproto) and pinned classifier.
+Call `prepareClassifier` and then `classifyImage` with packed UInt8
+`[1,height,width,3]`. Rust uses bilinear sampling with rounded extents and
+floor-centered offsets. The result includes the exact crop, ranking and
+display names. The normalized tensor entry remains available for the lab.
+
+The optional classification `labels` declaration gives a UTF-8 artifact path
+and format. Use `lines` for one display name per class or `wordnet` for noun
+IDs followed by comma-separated aliases. The first alias is displayed.
+Preparation checks the label count. Dynamic callers can request `canvas`
+and `labels` when declared. Labels are a UInt8 vector of newline-separated
+UTF-8 names in rank order without a trailing newline.
 
 ```text
 rgb    UINT8 [1,224,224,3]   interleaved RGB, no alpha or row padding
   → Cast → divide by 255 → subtract RGB means → divide by RGB std → Transpose
-input  FLOAT [1,3,224,224]   owned output of the first session
+input  FLOAT [1,3,224,224]   intermediate workflow value
   → MobileNetV2
 output FLOAT                 1,000 class scores in synset order
 ```
@@ -259,15 +270,17 @@ is a [pinned](u2netp.json) Apache-2.0 ONNX mirror. The publisher attributes the
 weights to [U-2-Net](https://github.com/xuebinqin/U-2-Net) and the export to
 [rembg](https://github.com/danielgatis/rembg). The download is optional.
 
-Keep the full oriented image, scale to fit a 320 × 320 black canvas, divide
-RGB by the largest channel value in the frame (at least one), then apply
+Pass packed sRGB8 to `prepareForeground` and `segmentAligned` to obtain the
+canvas and mask together. Rust fits the full oriented image on a 320 × 320
+black canvas using the declared letterbox policy. The input graph divides
+RGB by the largest channel value in the frame (at least one), then applies
 the RGB means and standard deviations from the table in the mobile guide.
 Feed Float32 NCHW to `input.1`. Request the fused foreground output `1959`
 with shape [1,1,320,320]. Display its continuous scores as grayscale. Tint
 pixels at or above 0.5 in the overlay and count them across the padded frame.
 Coverage is an area fraction, not a probability of a correct prediction.
 The sample reuses Chelsea, credited above. Expect roughly 40% coverage.
-Resampling differs across platforms. The live tests accept 30–50%.
+Platform image decoders can differ. The live tests accept 30–50%.
 
 ## Image generation
 

@@ -159,8 +159,25 @@ public struct Classification: Sendable {
 public struct ClassificationModel: Sendable {
   fileprivate let tensors: TensorModel
 
+  /// Classify packed sRGB8 [1,H,W,3] with declared geometry and display labels.
+  public func classifyImage(_ rgb: Tensor) async throws -> (canvas: Tensor, labels: [String], ranking: Classification) {
+    let result = try await tensors.run(["input": rgb], outputs: ["indices", "probabilities", "labels", "canvas"])
+    let ranking = try decode(result)
+    guard let canvas = result["canvas"], let data = result["labels"]?.bytes,
+          let text = String(data: data, encoding: .utf8) else {
+      throw NXRTError("Expected an RGB canvas and UTF-8 labels. Check the image classification contract.")
+    }
+    let names = text.components(separatedBy: "\n")
+    guard names.count == ranking.indices.count else { throw NXRTError("Expected one label per ranked class.") }
+    return (canvas, names, ranking)
+  }
+
   public func classify(_ input: Tensor) async throws -> Classification {
     let result = try await tensors.run(["input": input], outputs: ["indices", "probabilities"])
+    return try decode(result)
+  }
+
+  private func decode(_ result: [String: Tensor]) throws -> Classification {
     guard let indices = try result["indices"]?.int64s(), let probabilities = try result["probabilities"]?.floats(),
           !indices.isEmpty, indices.count == probabilities.count else {
       throw NXRTError("Incomplete classification ranking. Check the native SDK version.")
@@ -174,6 +191,14 @@ public struct ClassificationModel: Sendable {
 /// Maps an RGB8 canvas to one aligned plane of foreground probabilities.
 public struct ForegroundModel: Sendable {
   fileprivate let tensors: TensorModel
+
+  public func segmentAligned(_ rgb: Tensor) async throws -> (canvas: Tensor, mask: Tensor) {
+    let result = try await tensors.run(["rgb": rgb], outputs: ["canvas", "mask"])
+    guard let canvas = result["canvas"], let mask = result["mask"] else {
+      throw NXRTError("Missing aligned image or foreground mask. Check the native SDK version.")
+    }
+    return (canvas, mask)
+  }
 
   public func segment(_ rgb: Tensor) async throws -> Tensor {
     let result = try await tensors.run(["rgb": rgb], outputs: ["mask"])

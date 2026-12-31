@@ -13,11 +13,14 @@ pub const ID: &str = "pkg.nxrt.foreground";
 struct Binding {
     rgb: String,
     mask: String,
+    canvas: Option<nxrt_preprocess::image::CanvasPolicy>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ForegroundInterface {
     pub rgb: nxrt_metadata::application::Port,
+    pub canvas: nxrt_metadata::application::Port,
+    pub geometry: Option<nxrt_preprocess::image::CanvasPolicy>,
     pub mask: nxrt_metadata::application::Port,
     #[serde(skip)]
     binding: Binding,
@@ -63,7 +66,13 @@ impl ForegroundInterface {
             "declare float32 foreground probabilities [1,1,height,width] aligned with rgb, got {mask:?}"
         );
         Ok(Self {
-            rgb: rgb.clone(),
+            rgb: if binding.canvas.is_some() {
+                super::canvas::source(rgb)?
+            } else {
+                rgb.clone()
+            },
+            canvas: rgb.clone(),
+            geometry: binding.canvas,
             mask: mask.clone(),
             binding,
         })
@@ -79,6 +88,11 @@ impl ForegroundModel {
         &self.io
     }
     pub fn segment(&mut self, rgb: &Tensor) -> Result<Tensor> {
+        Ok(self.segment_aligned(rgb)?.0)
+    }
+    /// Return the mask and the exact input canvas in matching coordinates.
+    pub fn segment_aligned(&mut self, input: &Tensor) -> Result<(Tensor, Tensor)> {
+        let rgb = super::canvas::apply(self.io.geometry, &self.io.canvas, input)?;
         let [1, h, w, 3] = rgb.shape.as_slice() else {
             anyhow::bail!("expected [1,height,width,3] RGB, got {:?}", rgb.shape)
         };
@@ -89,7 +103,7 @@ impl ForegroundModel {
         let b = &self.io.binding;
         let mask = self
             .model
-            .run(&[(&b.rgb, rgb)], &[&b.mask])?
+            .run(&[(&b.rgb, &rgb)], &[&b.mask])?
             .pop()
             .context("missing declared foreground mask")?;
         ensure!(
@@ -105,12 +119,21 @@ impl ForegroundModel {
             probabilities.iter().all(|p| (0.0..=1.0).contains(p)),
             "foreground mask requires finite probabilities in [0,1], check output activation"
         );
-        Ok(mask)
+        Ok((mask, rgb))
     }
     pub fn run(&mut self, inputs: &[(&str, &Tensor)], outputs: &[&str]) -> Result<Vec<Tensor>> {
-        let ([("rgb", input)], ["mask"]) = (inputs, outputs) else {
-            anyhow::bail!("supply one rgb tensor and request mask")
+        let [("rgb", input)] = inputs else {
+            anyhow::bail!("supply one rgb tensor")
         };
-        Ok(vec![self.segment(input)?])
+        ensure!(
+            matches!(outputs, ["mask"] | ["canvas", "mask"] | ["mask", "canvas"]),
+            "request mask and optional canvas, got {outputs:?}"
+        );
+        let (mask, canvas) = self.segment_aligned(input)?;
+        Ok(match outputs {
+            ["mask"] => vec![mask],
+            ["mask", "canvas"] => vec![mask, canvas],
+            _ => vec![canvas, mask],
+        })
     }
 }

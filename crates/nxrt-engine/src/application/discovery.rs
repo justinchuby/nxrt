@@ -534,7 +534,18 @@ impl Selection {
         else {
             bail!("select the classification interface before preparing a classifier")
         };
+        let labels = io
+            .labels()
+            .map(|l| {
+                let text = self
+                    .model
+                    .package
+                    .text_artifact(&l.path, "classification labels")?;
+                l.parse(&text, io.classes)
+            })
+            .transpose()?;
         Ok(Classifier {
+            labels,
             model: self.model.prepare_tensors(None)?,
             io,
         })

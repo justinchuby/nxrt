@@ -8,11 +8,66 @@ use serde::{Deserialize, Serialize};
 
 pub const ID: &str = "pkg.nxrt.classification";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
+    #[serde(skip_serializing)]
     input: String,
+    #[serde(skip_serializing)]
     logits: String,
+    canvas: Option<nxrt_preprocess::image::CanvasPolicy>,
+    labels: Option<Labels>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Labels {
+    pub(super) path: String,
+    format: Format,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Format {
+    Lines,
+    Wordnet,
+}
+
+impl Labels {
+    pub(super) fn parse(&self, text: &str, count: usize) -> Result<Vec<String>> {
+        ensure!(
+            text.lines().count() == count,
+            "{} needs one UTF-8 line per class, expected {count} labels",
+            self.path
+        );
+        text.lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let name = match self.format {
+                    Format::Lines => Some(line),
+                    Format::Wordnet => line
+                        .split_once(' ')
+                        .filter(|(id, _)| {
+                            id.len() == 9
+                                && id.starts_with('n')
+                                && id[1..].bytes().all(|b| b.is_ascii_digit())
+                        })
+                        .and_then(|(_, names)| names.split(',').next()),
+                }
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains(['\r', '\0']))
+                .with_context(|| {
+                    format!(
+                        "invalid label {} in {}, supply a nonempty {:?} entry",
+                        i + 1,
+                        self.path,
+                        self.format
+                    )
+                })?;
+                Ok(name.to_owned())
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -20,7 +75,7 @@ pub struct ClassificationInterface {
     pub input: nxrt_metadata::application::Port,
     pub classes: usize,
     pub outputs: std::collections::BTreeMap<&'static str, nxrt_metadata::application::Port>,
-    #[serde(skip)]
+    #[serde(flatten)]
     binding: Binding,
 }
 
@@ -67,13 +122,28 @@ impl ClassificationInterface {
             dtype: dtype.into(),
             shape: vec![Fixed(*count)],
         };
-        let outputs = [
+        let mut outputs: std::collections::BTreeMap<_, _> = [
             ("indices", vector("int64")),
             ("probabilities", vector("float32")),
         ]
         .into();
+        let input = if binding.canvas.is_some() {
+            outputs.insert("canvas", port.clone());
+            super::canvas::source(port)?
+        } else {
+            port.clone()
+        };
+        if binding.labels.is_some() {
+            outputs.insert(
+                "labels",
+                nxrt_metadata::application::Port {
+                    dtype: "uint8".into(),
+                    shape: vec![nxrt_metadata::TensorDimension::Any],
+                },
+            );
+        }
         Ok(Self {
-            input: port.clone(),
+            input,
             classes: usize::try_from(*count)?,
             outputs,
             binding,
@@ -81,7 +151,14 @@ impl ClassificationInterface {
     }
 }
 
+impl ClassificationInterface {
+    pub(super) fn labels(&self) -> Option<&Labels> {
+        self.binding.labels.as_ref()
+    }
+}
+
 pub struct Classifier {
+    pub(super) labels: Option<Vec<String>>,
     pub(super) model: TensorModel,
     pub(super) io: ClassificationInterface,
 }
@@ -91,6 +168,9 @@ pub struct Ranking {
     pub indices: Vec<i64>,
     /// Softmax probabilities in the same order as indices.
     pub probabilities: Vec<f32>,
+    /// Display names in rank order when declared by the package.
+    pub labels: Option<Vec<String>>,
+    pub canvas: Option<Tensor>,
 }
 
 pub(super) fn softmax(scores: &[f32]) -> Result<Vec<f32>> {
@@ -117,6 +197,8 @@ fn rank(scores: &[f32]) -> Result<Ranking> {
     Ok(Ranking {
         indices,
         probabilities,
+        labels: None,
+        canvas: None,
     })
 }
 
@@ -126,6 +208,11 @@ impl Classifier {
     }
     pub fn classify(&mut self, input: &Tensor) -> Result<Ranking> {
         let b = &self.io.binding;
+        let canvas = b
+            .canvas
+            .map(|policy| super::canvas::apply(Some(policy), &self.io.outputs["canvas"], input))
+            .transpose()?;
+        let input = canvas.as_ref().unwrap_or(input);
         let row = self
             .model
             .run(&[(&b.input, input)], &[&b.logits])?
@@ -137,9 +224,18 @@ impl Classifier {
             self.io.classes,
             row.shape
         );
-        rank(row.try_as_slice_f32().context(
+        let mut result = rank(row.try_as_slice_f32().context(
             "classification requires contiguous host float32 logits, declare a host output",
-        )?)
+        )?)?;
+        result.canvas = canvas;
+        result.labels = self.labels.as_ref().map(|names| {
+            result
+                .indices
+                .iter()
+                .map(|&i| names[i as usize].clone())
+                .collect()
+        });
+        Ok(result)
     }
 
     /// Logical tensor view of the same ranked result.
@@ -152,9 +248,9 @@ impl Classifier {
                 && outputs
                     .iter()
                     .enumerate()
-                    .all(|(i, k)| matches!(*k, "indices" | "probabilities")
-                        && !outputs[..i].contains(k)),
-            "request indices or probabilities once each"
+                    .all(|(i, k)| self.io.outputs.contains_key(*k) && !outputs[..i].contains(k)),
+            "request declared classification outputs once each, got {outputs:?}, available {:?}",
+            self.io.outputs.keys()
         );
         let ranking = self.classify(input)?;
         outputs
@@ -162,6 +258,19 @@ impl Classifier {
             .map(|&key| {
                 Ok(if key == "indices" {
                     Tensor::from_i64(&[self.io.classes], &ranking.indices)?
+                } else if key == "canvas" {
+                    ranking.canvas.clone().context("declare canvas geometry")?
+                } else if key == "labels" {
+                    let names = ranking
+                        .labels
+                        .as_ref()
+                        .context("declare classification labels")?
+                        .join("\n");
+                    Tensor::from_raw(
+                        nxrt_ir::DataType::Uint8,
+                        vec![names.len()],
+                        names.as_bytes(),
+                    )?
                 } else {
                     Tensor::from_f32(&[self.io.classes], &ranking.probabilities)?
                 })
@@ -173,6 +282,22 @@ impl Classifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn validates_label_order_and_format() {
+        let table = Labels {
+            path: "labels.txt".into(),
+            format: Format::Wordnet,
+        };
+        assert_eq!(
+            table
+                .parse("n00000001 cat, kitten\nn00000002 dog\n", 2)
+                .unwrap(),
+            ["cat", "dog"]
+        );
+        assert!(table.parse("cat", 1).is_err());
+        assert!(table.parse("n00000001 ", 1).is_err());
+        assert!(table.parse("n00000001 cat", 2).is_err());
+    }
     #[test]
     fn stable_softmax_ranks_before_rounding() {
         let result = rank(&[-1000., 1000., 1000., -900.]).unwrap();
