@@ -5093,18 +5093,66 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
                 inputs: &inputs,
                 outputs: &[result.span(0..rows * columns * 4)?],
             }])?;
-            if !biased {
-                let original = result.host_bytes()?.to_vec();
+            let original = result.host_bytes()?.to_vec();
+            let executable = crate::drift::graph::replay_runtime(plan.clone(), |g| {
+                crate::drift::graph::compile(&device, g)
+            })?;
+            result.host_bytes()?.fill(0);
+            device.execute(&[Dispatch {
+                executable: &executable,
+                inputs: &inputs,
+                outputs: &[result.span(0..rows * columns * 4)?],
+            }])?;
+            assert_eq!(result.host_bytes()?, original);
+
+            if rows == 1 {
+                use nxrt_ir::{RUNTIME_DOMAIN, sample_logits};
+                let logits = plan.outputs()[0];
+                let params =
+                    plan.create_value(DataType::Float32, static_shape([sample_logits::PARAMS_LEN]));
+                let token =
+                    plan.create_value(DataType::Int32, static_shape([sample_logits::RESULT_LEN]));
+                plan.add_input(params);
+                plan.insert_node(
+                    Node::new(
+                        NodeId(0),
+                        sample_logits::OP,
+                        vec![Some(logits), Some(params)],
+                        vec![token],
+                    )
+                    .with_domain(RUNTIME_DOMAIN),
+                );
+                plan.set_outputs(vec![logits, token]);
                 let executable = crate::drift::graph::replay_runtime(plan, |g| {
                     crate::drift::graph::compile(&device, g)
                 })?;
+                let params = shared(
+                    &device,
+                    &sample_logits::encode_params(0., 0, 1., 0., true, 0.5, false),
+                )?;
+                let mut sample = device.allocate(sample_logits::RESULT_LEN * 4, true)?;
+                inputs.push(params.span(0..sample_logits::PARAMS_LEN * 4)?);
                 result.host_bytes()?.fill(0);
                 device.execute(&[Dispatch {
                     executable: &executable,
                     inputs: &inputs,
-                    outputs: &[result.span(0..rows * columns * 4)?],
+                    outputs: &[
+                        result.span(0..columns * 4)?,
+                        sample.span(0..sample_logits::RESULT_LEN * 4)?,
+                    ],
                 }])?;
                 assert_eq!(result.host_bytes()?, original);
+                let scores = original
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .collect::<Vec<_>>();
+                let winner = (0..columns)
+                    .min_by(|&a, &b| scores[b].total_cmp(&scores[a]))
+                    .unwrap();
+                assert_eq!(
+                    sample.host_bytes()?,
+                    [winner as i32, 0].map(i32::to_le_bytes).concat()
+                );
             }
             let expected: Vec<_> = input
                 .chunks_exact(depth)

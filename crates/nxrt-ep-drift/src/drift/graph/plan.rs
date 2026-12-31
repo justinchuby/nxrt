@@ -301,8 +301,6 @@ fn fixed_parameter(g: &Graph, n: &Node) -> bool {
         })
 }
 
-// A single runtime call has no adjacent source fusion to discover. Keep
-// multi-node projection groups in discovery for shared bank and gate plans.
 // Emission still verifies the actual weight spans and output geometry.
 fn runtime_step(graph: &Graph, node: &Node, subgroup: bool) -> Option<Operation> {
     if node.domain() != nxrt_ir::RUNTIME_DOMAIN
@@ -314,13 +312,12 @@ fn runtime_step(graph: &Graph, node: &Node, subgroup: bool) -> Option<Operation>
         return Some(Operation::SampleLogits);
     }
     let version = graph.effective_opset(node)?;
-    let admit = if crate::packed_matmul::accepts_graph_at(node, version) {
-        crate::packed_matmul::admit
-    } else if crate::packed_grouped::accepts_graph_at(node, version) {
-        crate::packed_grouped::admit
-    } else {
+    if crate::packed_matmul::admits_replay(graph, node, version).is_some() {
+        return Some(Operation::Standard);
+    }
+    if !crate::packed_grouped::accepts_graph_at(node, version) {
         return None;
-    };
+    }
     let [Some(y)] = node.outputs() else {
         return None;
     };
@@ -334,8 +331,55 @@ fn runtime_step(graph: &Graph, node: &Node, subgroup: bool) -> Option<Operation>
         shapes.push(v.tensor_shape()?.to_vec());
         types.push(v.tensor_dtype()?);
     }
-    admit(node, &shapes, &types).ok()?;
+    crate::packed_grouped::admit(node, &shapes, &types).ok()?;
     Some(Operation::Standard)
+}
+
+// A packed output head with a terminal Add and/or SampleLogits needs no
+// source discovery. Emit each operation in order, preserving exposed logits.
+// Multiple banks, gates and half projections with bias still need selection.
+fn runtime_tail(graph: &Graph, subgroup: bool) -> Option<(Vec<NodeId>, Vec<Step>)> {
+    if !matches!(graph.num_nodes(), 2 | 3)
+        || !graph.nodes().values().any(|n| {
+            n.domain() == nxrt_ir::RUNTIME_DOMAIN && n.op_type == nxrt_ir::packed_matmul::OP
+        })
+    {
+        return None;
+    }
+    let order = graph.topological_order().ok()?;
+    let (&anchor, tail) = order.split_first()?;
+    let head = graph.node(anchor);
+    if head.op_type != nxrt_ir::packed_matmul::OP {
+        return None;
+    }
+    let mut steps = Vec::with_capacity(order.len());
+    steps.push(Step {
+        anchor,
+        op: runtime_step(graph, head, subgroup)?,
+    });
+    let mut value = head.output_values().next()?;
+    for &anchor in tail {
+        let node = graph.node(anchor);
+        let op = if steps.len() == 1
+            && node.is_default_domain()
+            && node.op_type == "Add"
+            && node.input_values().any(|id| id == value)
+        {
+            replay_standard(graph, node)?;
+            Operation::Standard
+        } else if steps.len() + 1 == order.len()
+            && subgroup
+            && crate::sample_logits::accepts_graph(graph, node)
+            && node.inputs()[0] == Some(value)
+        {
+            Operation::SampleLogits
+        } else {
+            return None;
+        };
+        steps.push(Step { anchor, op });
+        value = node.output_values().next()?;
+    }
+    Some((order, steps))
 }
 
 /// Replay typed calls, simple arithmetic, validated cache reads and state convolution. Other standard
@@ -351,6 +395,15 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         return Ok(Some(LoweringPlan {
             layout,
             steps: vec![Step { anchor, op }],
+            program,
+        }));
+    }
+    if let Some((order, steps)) = runtime_tail(graph, subgroup) {
+        let layout = Layout::new(graph, &order, subgroup)?;
+        let program = super::emission::private::Revision::borrowed(&layout.selection)?;
+        return Ok(Some(LoweringPlan {
+            layout,
+            steps,
             program,
         }));
     }

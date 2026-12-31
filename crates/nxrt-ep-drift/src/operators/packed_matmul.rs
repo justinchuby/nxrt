@@ -147,6 +147,46 @@ impl Matrix {
         })
     }
 
+    // Reuse the exact emission geometry before committing to direct replay.
+    fn graph_rows(
+        &self,
+        input_shape: &[usize],
+        weight_dtype: DataType,
+        weight_shape: &[usize],
+        output_shape: &[usize],
+    ) -> Result<usize> {
+        let Some((&depth, prefix)) = input_shape.split_last() else {
+            return Err(invalid(
+                "whole-graph projection needs an activation channel axis",
+            ));
+        };
+        let rows = nxrt_ir::checked_numel(prefix)
+            .ok_or_else(|| invalid("activation row count overflows"))?;
+        let Some((&columns, output_prefix)) = output_shape.split_last() else {
+            return Err(invalid(
+                "whole-graph projection needs an output channel axis",
+            ));
+        };
+        if self.weights != weight_dtype
+            || !self.weight_shape_matches(weight_shape, |&dim| Some(dim))
+            || depth != self.k
+            || columns != self.n
+            || prefix != output_prefix
+            || rows == 0
+        {
+            return Err(invalid(
+                "whole-graph projection weight metadata, input and output shapes must agree",
+            ));
+        }
+        let weight_bytes = self.row_bytes * self.n;
+        if weight_bytes > (i32::MAX - 48) as usize {
+            return Err(invalid(
+                "packed weight byte offsets exceed shader indexing capacity",
+            ));
+        }
+        Ok(rows)
+    }
+
     fn weight_shape_matches<T>(&self, shape: &[T], extent: impl Fn(&T) -> Option<usize>) -> bool {
         match (self.weights, shape) {
             (DataType::Uint8, [bytes]) => extent(bytes) == Some(self.n * self.row_bytes),
@@ -195,9 +235,35 @@ pub(crate) fn accepts_graph(node: &Node) -> bool {
     accepts_graph_at(node, 0)
 }
 pub(crate) fn accepts_graph_at(node: &Node, version: u64) -> bool {
-    matches_at(node, version)
-        && Matrix::from_node(node)
-            .is_ok_and(|m| m.weights != DataType::Float32 && (m.n * m.row_bytes).is_multiple_of(4))
+    graph_matrix(node, version).is_some()
+}
+
+fn graph_matrix(node: &Node, version: u64) -> Option<Matrix> {
+    if !matches_at(node, version) {
+        return None;
+    }
+    let m = Matrix::from_node(node).ok()?;
+    (m.weights != DataType::Float32 && (m.n * m.row_bytes).is_multiple_of(4)).then_some(m)
+}
+
+pub(crate) fn admits_replay(g: &nxrt_ir::Graph, node: &Node, version: u64) -> Option<()> {
+    let matrix = graph_matrix(node, version)?;
+    let ([Some(x), Some(w)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return None;
+    };
+    let (x, w, y) = (g.try_value(*x)?, g.try_value(*w)?, g.try_value(*y)?);
+    if x.tensor_dtype()? != DataType::Float32 || y.tensor_dtype()? != DataType::Float32 {
+        return None;
+    }
+    matrix
+        .graph_rows(
+            &nxrt_ir::as_static_shape(x.tensor_shape()?)?,
+            w.tensor_dtype()?,
+            &nxrt_ir::as_static_shape(w.tensor_shape()?)?,
+            &nxrt_ir::as_static_shape(y.tensor_shape()?)?,
+        )
+        .ok()?;
+    Some(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -276,35 +342,9 @@ pub(crate) fn emit_matrix(
     input_gate: Option<&crate::drift::builder::Value>,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
-    let Some((&depth, prefix)) = input_shape.split_last() else {
-        return Err(invalid(
-            "whole-graph projection needs an activation channel axis",
-        ));
-    };
-    let rows =
-        nxrt_ir::checked_numel(prefix).ok_or_else(|| invalid("activation row count overflows"))?;
-    let Some((&columns, output_prefix)) = output_shape.split_last() else {
-        return Err(invalid(
-            "whole-graph projection needs an output channel axis",
-        ));
-    };
-    if matrix.weights != weight_dtype
-        || !matrix.weight_shape_matches(weight_shape, |&dim| Some(dim))
-        || depth != matrix.k
-        || columns != matrix.n
-        || prefix != output_prefix
-        || rows == 0
-    {
-        return Err(invalid(
-            "whole-graph projection weight metadata, input and output shapes must agree",
-        ));
-    }
-    let weight_bytes = matrix.row_bytes * matrix.n;
-    if weight_bytes > (i32::MAX - 48) as usize {
-        return Err(invalid(
-            "packed weight byte offsets exceed shader indexing capacity",
-        ));
-    }
+    let rows = matrix.graph_rows(input_shape, weight_dtype, weight_shape, output_shape)?;
+    let (depth, columns) = (matrix.k, matrix.n);
+    let weight_bytes = matrix.row_bytes * columns;
     let wire_words = i32::try_from(weight_bytes / 4)
         .map_err(|_| invalid("packed word count exceeds GPU limits"))?;
     if !weight_bytes.is_multiple_of(4) || weights.shape() != [1, 1, 1, wire_words] {

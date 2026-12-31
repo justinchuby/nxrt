@@ -1128,6 +1128,28 @@ from 0.8546 to 1.0653. Neither direction reproduced. These timings cover
 small fixtures only. Full decode and default pipeline cache shutdown
 remain unverified by this comparison.
 
+#### Drift terminal projection replay
+
+A revision-1 PackedMatMul may feed a terminal standard Add, SampleLogits
+or both in sequence. [Direct replay](../../crates/nxrt-ep-drift/src/drift/graph/plan.rs)
+checks the complete topological order and the actual connecting ports.
+The projection shares the emitter's checked matrix geometry. The Add uses
+standard broadcast validation and the sampler requires its original typed
+contract and subgroup support. This path schedules the existing operations
+individually. Multiple projections, gates and half-weight bias opportunities
+still go through selection.
+
+The host test `terminal_projection_replay_checks_all_ports_and_preserves_selection`
+rejects short banks, inconsistent row counts and widths, bad bias or
+parameter shapes, missing subgroups and incompatible runtime imports.
+The existing Metal gate `metal_v5_whole_graph_q8_short_and_multirow_projection`
+now covers all 16 combinations of four geometries, MatMul or Gemm source,
+and optional bias. Reloaded results matched source bytes and stayed within
+1e-5 of the Q8 reference. The four single-row cases also reloaded with
+sampling and exported both logits and the greedy result. The ablation build
+asserted no discovery during these compiles. This verifies a graph boundary,
+not full-model token latency.
+
 ### Drift region controls and standalone dispatch (P2–P5)
 
 The provider registers CastInt64View, CompareSelect and Region formation
