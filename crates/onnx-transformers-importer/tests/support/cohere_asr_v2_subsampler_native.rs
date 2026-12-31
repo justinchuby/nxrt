@@ -937,6 +937,23 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
                 .try_into()?,
         };
         let origin = 12345;
+        if std::env::var_os("NXRT_SPEECH_TRACE").is_some() {
+            let units = times
+                .iter()
+                .map(|unit| {
+                    json!({
+                        "text":unit.text, "start":origin + unit.samples.start as u64,
+                        "end":origin + unit.samples.end as u64,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let record = json!({
+                "locale":language, "text":text, "stop":"end", "units":units,
+                "origin":origin, "end":origin + wav.samples.len() as u64,
+                "rate":wav.sample_rate,
+            });
+            eprintln!("NXRT_SPEECH_TRACE {record}");
+        }
         assert!(model.stream(origin, 0, options).is_err());
         assert!(model.stream(origin, 48000, options).is_err());
         if language == "en" {
@@ -1088,6 +1105,9 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
     let io = &speech["availability"]["io"];
     assert_eq!(io["languages"], json!(expected_languages));
     assert_eq!(io["delivery"], "windowed");
+    if std::env::var_os("NXRT_SPEECH_TRACE").is_some() {
+        eprintln!("NXRT_SPEECH_DESCRIPTOR {speech}");
+    }
     let mut model = inspected.prepare_speech()?;
     assert_eq!(io["sample_rate"], model.profile().frontend.sampling_rate);
     // Long silence exercises first delivery before EOF and the overlap-only
