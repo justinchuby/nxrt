@@ -10,7 +10,11 @@ pub use discovery::{
 };
 mod grid;
 mod registry;
+mod session;
+mod tensor_map;
 pub use registry::{TensorContract, TensorExecutor, TensorRegistry};
+pub use session::{Run, Session, StreamRequest};
+pub use tensor_map::{StreamOutcome, TensorMap, TensorPacket};
 pub mod synthesis;
 pub mod transport;
 mod upload;

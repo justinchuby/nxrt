@@ -1165,7 +1165,7 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
     use nxrt_engine::application::transport::{Delivery, Limits};
     use nxrt_engine::transcription::paired::{SpeechOwner, SpeechRequest, SpeechStatus};
     let inspected = nxrt_engine::application::InspectedModel::inspect(&path, Default::default())?;
-    let mut owner = SpeechOwner::prepare(inspected, None)?;
+    let mut owner = SpeechOwner::prepare(move || inspected.prepare_speech(), None)?;
     let limits = Limits {
         items: 1.try_into()?,
         bytes: (size * 4).try_into()?,

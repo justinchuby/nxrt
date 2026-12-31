@@ -14,6 +14,20 @@ publication and accepted cancellation to owner resolution. Item and byte
 peaks include outstanding leases. Blocked attempts count retries.
 They do not measure capture overruns or total process memory.
 
+[Session](../../crates/nxrt-engine/src/application/session.rs) prepares a
+model once on an owner thread. Each `StreamRequest` validates its options
+on that thread before handing a `Run` to the caller. Use separate tasks for
+`run.input` and `run.output`. A second start requires the previous owner
+outcome. Closing a session requests cancellation and joins the worker.
+
+[TensorMap](../../crates/nxrt-engine/src/application/tensor_map.rs) maps
+one complete input tensor to one selected output per packet. Prepare with
+`Session::<TensorMap>::prepare(move || inspected.prepare_tensors(None), None)`.
+Each call has independent state. Results arrive in order before input EOF.
+A held result keeps its output credit until dropped. The worker may hold
+one additional result while waiting for credit. Use `TensorModel::upload`
+instead when all packets are fragments of one invocation.
+
 [Paired speech](../../crates/nxrt-engine/src/transcription/paired/window.rs)
 offers windowed recognition through `SpeechModel::stream`. Supply contiguous
 normalized mono samples at the declared frontend rate and a source sample

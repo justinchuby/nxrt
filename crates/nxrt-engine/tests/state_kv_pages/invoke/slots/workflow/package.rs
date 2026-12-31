@@ -2682,3 +2682,86 @@ fn host_tensor_adapters_are_local_versioned_and_bound_once() -> anyhow::Result<(
     );
     Ok(())
 }
+
+#[test]
+fn tensor_map_streams_before_eof_and_recovers_after_backpressure() -> anyhow::Result<()> {
+    use nxrt_engine::application::{
+        InspectedModel, Run, Session, StreamOutcome, TensorMap, TensorPacket,
+        transport::{Delivery, Limits},
+    };
+    use nxrt_session::Tensor;
+    use std::time::{Duration, Instant};
+    fn next(run: &mut Run<TensorMap>) -> Delivery<TensorPacket, StreamOutcome> {
+        loop {
+            let epoch = run.control.epoch();
+            match run.output.try_next() {
+                Delivery::Pending => run.control.wait(epoch),
+                ready => return ready,
+            }
+        }
+    }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    save(root, &write_activation(root)?)?;
+    let inspected = InspectedModel::inspect(root, Default::default())?;
+    let mut session = Session::<TensorMap>::prepare(move || inspected.prepare_tensors(None), None)?;
+    let limits = Limits {
+        items: 1usize.try_into()?,
+        bytes: 16usize.try_into()?,
+    };
+    let request = || TensorMap {
+        input: "pixels".into(),
+        output: "scores".into(),
+        incoming: limits,
+        outgoing: limits,
+    };
+    assert!(
+        session
+            .start(TensorMap {
+                output: "missing".into(),
+                ..request()
+            })
+            .is_err()
+    );
+    let packet = || TensorPacket::copy(&Tensor::from_f32(&[1, 4], &[-1., 2., 0., 3.])?);
+    let mut run = session.start(request())?;
+    assert!(session.start(request()).is_err());
+    run.input.try_send(packet()?).unwrap();
+    let Delivery::Publication(held) = next(&mut run) else {
+        panic!("expected live output")
+    };
+    assert_eq!(held.tensor().to_vec_f32(), [0., 2., 0., 3.]);
+    run.input.try_send(packet()?).unwrap();
+    let start = Instant::now();
+    while run.control.metrics().output.blocked_attempts == 0 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    }
+    run.control.cancel();
+    assert!(
+        matches!(next(&mut run),Delivery::Terminal(s) if matches!(*s,StreamOutcome::Cancelled))
+    );
+    drop(held);
+    for bytes in [15usize, 16] {
+        let mut run = session.start(TensorMap {
+            outgoing: Limits {
+                bytes: bytes.try_into()?,
+                ..limits
+            },
+            ..request()
+        })?;
+        run.input.try_send(packet()?).unwrap();
+        run.input.finish();
+        if bytes == 15 {
+            assert!(
+                matches!(next(&mut run),Delivery::Terminal(s) if matches!(&*s,StreamOutcome::Failed(e) if e.to_string().contains("16 bytes")))
+            );
+        } else {
+            assert!(matches!(next(&mut run), Delivery::Publication(_)));
+            assert!(
+                matches!(next(&mut run),Delivery::Terminal(s) if matches!(*s,StreamOutcome::Completed))
+            );
+        }
+    }
+    Ok(())
+}
