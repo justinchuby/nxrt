@@ -1,8 +1,10 @@
 # 5 · One model, many executions
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:08:44-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:28:36-08:00`
 
 > **Any Model, Anywhere.**
+>
+> **Author once. Specialize many times.**
 >
 > **Keep the core small. Make capabilities composable. Pay only for what you use.**
 
@@ -78,6 +80,12 @@ computation. A physical implementation can divide a graph across devices.
 Jointly compiling several components is also conceivable when every visible
 output, effect and scheduling boundary survives. Neither optimization
 requires the author to merge the model into a single graph.
+
+Consider an image encoder that handles a single photo on a phone and
+batches of photos on a server. A phone can ship a prepared fixed-shape
+plan. The server can select a batch size as requests arrive. Both owe the
+caller the same preprocessing and embedding semantics. The author need
+only describe the encoder once.
 
 ## The decoder illustrates the distinction
 
