@@ -113,7 +113,7 @@ impl Matrix {
         Self::with_format(n, k, DataType::Uint8, Some(format))
     }
 
-    fn new(n: usize, k: usize, weights: DataType) -> Result<Self> {
+    pub(crate) fn new(n: usize, k: usize, weights: DataType) -> Result<Self> {
         let format = (weights == DataType::Uint8).then_some(Format::Q8_0);
         Self::with_format(n, k, weights, format)
     }
@@ -3849,8 +3849,8 @@ MAIN_FUNCTION($0) {{
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_q8_half_pair(
     builder: &mut crate::drift::builder::Builder,
-    q8_proj: &Node,
-    half_proj: &Node,
+    mq: &Matrix,
+    mh: &Matrix,
     activation: &crate::drift::builder::Value,
     q8_weights: &crate::drift::builder::Value,
     half_weights: &crate::drift::builder::Value,
@@ -3861,8 +3861,6 @@ pub(crate) fn emit_graph_q8_half_pair(
 ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
     use crate::drift::builder::{Scalar, Tensor};
 
-    let mq = Matrix::from_node(q8_proj)?;
-    let mh = Matrix::from_node(half_proj)?;
     let depth = *input_shape
         .last()
         .ok_or_else(|| invalid("Q8+half pair requires activation depth"))?;

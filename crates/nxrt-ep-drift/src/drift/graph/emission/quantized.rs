@@ -190,44 +190,75 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn half_pair(&mut self, id: NodeId, qh: Q8HalfPair) -> Result<()> {
-        let graph = self.plan.graph;
-        let input_shape = logical_shape(graph, qh.activation)?;
-        let activation = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            qh.activation,
-        )?;
-        let q8_weights = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            qh.q8_weights,
-        )?;
-        let half_weights = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            qh.half_weights,
-        )?;
-        let out_q8_shape = tensor(graph, qh.out_q8)?.shape();
-        let out_half_shape = tensor(graph, qh.out_half)?.shape();
-        let ([a, b], biases) = self.packed_bias(id, [qh.out_q8, qh.out_half])?;
-        let (vq, vh) = crate::packed_matmul::emit_graph_q8_half_pair(
-            &mut self.builder,
-            graph.node(qh.q8_proj),
-            graph.node(qh.half_proj),
-            &activation,
-            &q8_weights,
-            &half_weights,
-            &input_shape,
-            out_q8_shape,
-            out_half_shape,
-            biases.each_ref().map(Option::as_ref),
-        )?;
-        self.inputs.values.insert(a, vq);
-        self.inputs.values.insert(b, vh);
+    pub(super) fn half_pair(&mut self, op: fixed::Mixed, selected: bool) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let g = self.revision.graph();
+        let [q, h] = op
+            .matrices(g)
+            .ok_or_else(|| invalid("invalid Q8HalfPair geometry"))?;
+        let mut bind = |v| bind_value(g, &mut self.builder, &mut self.inputs.values, v);
+        let x = bind(op.activation)?;
+        let wq = bind(op.weights_a)?;
+        let wh = bind(op.weights_b)?;
+        let biases = [
+            op.bias_a.map(&mut bind).transpose()?,
+            op.bias_b.map(&mut bind).transpose()?,
+        ];
+        let input = logical_shape(g, op.activation)?;
+        let paired = self.plan.subgroup
+            && crate::drift::builder::supports_x(self.device_info, 32)
+            && (selected || enabled!(DriftQ8HalfPair, api));
+        let fused = std::array::from_fn(|i| {
+            biases[i]
+                .as_ref()
+                .filter(|_| paired && (selected || enabled!(DriftPackedBias, api)))
+        });
+        let values = if paired {
+            let (a, b) = crate::packed_matmul::emit_graph_q8_half_pair(
+                &mut self.builder,
+                &q,
+                &h,
+                &x,
+                &wq,
+                &wh,
+                &input,
+                tensor(g, op.out_a)?.shape(),
+                tensor(g, op.out_b)?.shape(),
+                fused,
+            )?;
+            committed!(DriftQ8HalfPair, api);
+            [a, b]
+        } else {
+            let mut project = |matrix, w, id, out| {
+                crate::packed_matmul::emit_matrix(
+                    &mut self.builder,
+                    matrix,
+                    &x,
+                    w,
+                    &input,
+                    (g.value(id).dtype(), &logical_shape(g, id)?),
+                    &logical_shape(g, out)?,
+                    self.plan.subgroup,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            [
+                project(&q, &wq, op.weights_a, op.out_a)?,
+                project(&h, &wh, op.weights_b, op.out_b)?,
+            ]
+        };
+        for (i, mut value) in values.into_iter().enumerate() {
+            if fused[i].is_some() {
+                committed!(DriftPackedBias, api);
+            } else if let Some(bias) = &biases[i] {
+                value = self.builder.binary(Binary::Add, &value, bias)?;
+            }
+            self.inputs.values.insert([op.out_a, op.out_b][i], value);
+        }
         Ok(())
     }
 }

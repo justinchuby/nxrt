@@ -97,3 +97,9 @@ For grouped Q/gate splits, prove the Slice ranges and final axis from
 immutable parameters. Derive widths from the typed outputs on replay.
 Exercise both raw and activated gates. A joint QKV dispatch owns its
 kernel counter exclusively, even if both component proposals matched.
+
+For mixed Q8 and half pairs, preserve full parallel groups and dependent
+stages. Use dense standalone inputs. If one bias requires reordering,
+move the weight and its result with it, then select shader order by dtype.
+Exercise the runtime binding path as well as compiler replay. The latter
+alone cannot detect an absent input passed through the standalone ABI.

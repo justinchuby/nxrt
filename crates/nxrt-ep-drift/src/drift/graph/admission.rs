@@ -59,16 +59,6 @@ pub(super) static PACKED_SWIGLU_PAIR_PATTERN: LazyLock<Pattern> = LazyLock::new(
     )
 });
 
-pub(super) static PACKED_BIAS_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
-    compile_pattern(
-        "(x, w, bias) => {
-            proj = pkg.nxrt._private::PackedMatMul(x, w) | pkg.nxrt._private::TransposedHalfMatMul(x, w)
-            out = Add(proj, bias) | Add(bias, proj)
-            return out
-        }",
-    )
-});
-
 pub(super) static Q8_SCALAR_GATE_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
         "(x, w, gate_scalar) => {

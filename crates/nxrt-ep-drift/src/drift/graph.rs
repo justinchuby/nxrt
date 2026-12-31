@@ -48,7 +48,8 @@ use fixed::Q8KvPair;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 pub(in crate::drift) use fixed::check_replay;
 pub(crate) use fixed::{
-    FuseJoint, FusePacked, FuseProjectionPair, FuseQ8Gate, FuseQ8Pair, FuseRouter, FuseSplit,
+    FuseJoint, FuseMixed, FusePacked, FuseProjectionPair, FuseQ8Gate, FuseQ8Pair, FuseRouter,
+    FuseSplit,
 };
 pub(crate) use plan::FuseGatedRms;
 mod half_causal;
@@ -399,59 +400,6 @@ fn compile_graph(
     Ok((executable, index_status, bindings, row_bindings))
 }
 
-/// Metal links a trailing Add to a single-output shader already. A paired
-/// dispatch has two independent destinations, so bind each private channel
-/// add at the corresponding store. Never pull a later bias producer forward.
-fn bind_packed_bias(
-    mut admit: impl FnMut(NodeId, ValueId, &mut std::collections::HashSet<NodeId>) -> bool,
-    graph: &Graph,
-    matcher: &MatchSession<'_>,
-    builder: &mut Builder,
-    skipped: &mut std::collections::HashSet<NodeId>,
-    values: &mut HashMap<ValueId, Value>,
-    mut outputs: [ValueId; 2],
-) -> Result<([ValueId; 2], [Option<Value>; 2])> {
-    let mut biases = [None, None];
-
-    for (output, slot) in outputs.iter_mut().zip(&mut biases) {
-        let [add] = *graph.consumers(*output).as_slice() else {
-            continue;
-        };
-        if skipped.contains(&add)
-            || graph.node(add).op_type != "Add"
-            || !graph.node(add).attributes.is_empty()
-        {
-            continue;
-        }
-        let Some(matched) = matcher
-            .match_at_where(&PACKED_BIAS_PATTERN, add, closed_options(), |m| {
-                Ok(no_artifacts_or_overload(graph, m) && capture_value(m, "proj")? == *output)
-            })
-            .map_err(|e| unsupported(graph.node(add), e))?
-        else {
-            continue;
-        };
-        let bias = capture_value(&matched, "bias").map_err(|e| unsupported(graph.node(add), e))?;
-        let result = capture_value(&matched, "out").map_err(|e| unsupported(graph.node(add), e))?;
-        let shape = logical_shape(graph, *output)?;
-        let Some(&width) = shape.last() else { continue };
-        if graph.value(bias).dtype() != DataType::Float32
-            || graph.value(result).dtype() != DataType::Float32
-            || logical_shape(graph, result)? != shape
-            || logical_shape(graph, bias)?.as_slice() != [width]
-            || (!values.contains_key(&bias) && !graph.is_constant_initializer(bias))
-        {
-            continue;
-        }
-        if !admit(add, result, skipped) {
-            continue;
-        }
-        *slot = Some(bind_value(graph, builder, values, bias)?);
-        *output = result;
-    }
-    Ok((outputs, biases))
-}
-
 fn bind_value(
     graph: &Graph,
     builder: &mut Builder,
@@ -565,7 +513,8 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 /// Require a complete, non-aliased boundary so the plugin input order is exact.
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
-        "Q8SplitGate"
+        "Q8HalfPair"
+        | "Q8SplitGate"
         | "Q8QKVGatedProjection"
         | "Q8ProjectionPair"
         | "Q8GatedProjection"

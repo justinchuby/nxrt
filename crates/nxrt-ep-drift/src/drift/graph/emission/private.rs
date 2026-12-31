@@ -180,7 +180,7 @@ pub(in super::super) fn reopen(graph: &Graph) -> Result<std::borrow::Cow<'_, Gra
 }
 
 operators! {
-    [PackedBias, GroupSwish, ResizeConv, ConvChannelParts, ConvInputPrefix],
+    [GroupSwish, ResizeConv, ConvChannelParts, ConvInputPrefix],
     Embedding(nxrt_ir::affine_projection::AffineEmbedding) => |ep, id, value| ep.embedding(id, value);
     Affine(nxrt_ir::affine_projection::AffineProjection) => |ep, id, value| ep.affine(id, value);
     Writeback(Writeback) => |ep, id, value| ep.writeback(id, value);
@@ -199,7 +199,7 @@ operators! {
     ResidualRms(crate::drift::prologue_fusion::FusedResidualAddRms) => |ep, _id, value| ep.residual_rms(value);
     NgramHash(crate::drift::prologue_fusion::FusedNgramHash) => |ep, _id, value| ep.ngram_hash(value);
     FlatNorm(FlatStreamRms) => |ep, _id, value| ep.flat_norm(value);
-    HalfPair(Q8HalfPair) => |ep, id, value| ep.half_pair(id, value);
+
     ScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.scatter_pair(value);
     TensorScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.tensor_scatter_pair(value);
     TokenMajorConv(plan::TokenMajorConv) => |ep, id, token| ep.causal_conv(id, Some(token));

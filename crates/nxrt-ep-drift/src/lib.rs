@@ -1457,6 +1457,7 @@ impl ExecutionProvider for DriftProvider {
                 && whole_partition_enabled()
                 && self.backend.supports_whole_graph()
             {
+                passes.push(Box::new(drift::graph::FuseMixed));
                 passes.push(Box::new(drift::graph::FuseQ8Pair));
                 passes.push(Box::new(drift::graph::FuseJoint));
             }
