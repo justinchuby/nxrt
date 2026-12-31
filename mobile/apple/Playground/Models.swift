@@ -1232,7 +1232,7 @@ struct Models: View {
         try Task.checkCancellation()
         let available: Bool
         do {
-          try await GenerationModel.checkTextGeneration(path)
+          try await Model.checkTextGeneration(path)
           available = true
           details.append("The default text workflow passed declaration checks. Device support and weights are checked at load.")
         } catch {

@@ -17,19 +17,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 
-/** Directory claims only. Load the verified package before trusting its contents. */
-class PackagePreview private constructor(
-    val entries: Long, val declaredBytes: ULong, val hasManifest: Boolean, val metadataDocuments: Long
-) {
-    companion object {
-        fun fromTail(tail: ByteArray, totalBytes: Long): PackagePreview {
-            require(tail.size in 1..262144 && totalBytes >= tail.size) { "Invalid package preview size" }
-            val raw = generationNative.previewPackage(tail, totalBytes)
-            return PackagePreview(raw[0], raw[1].toULong(), raw[2] != 0L, raw[3])
-        }
-    }
-}
-
 sealed interface GenerationEvent {
     data class Token(val id: UInt, val text: String) : GenerationEvent
     data class Finished(val reason: FinishReason) : GenerationEvent
@@ -49,11 +36,6 @@ class GenerationModel private constructor() : Closeable {
     private var engine = 0L // Owner thread only.
 
     companion object {
-        /** Checks the default managed workflow without binding sessions or testing device support. */
-        suspend fun checkTextGeneration(file: File) = withContext(kotlinx.coroutines.Dispatchers.IO) {
-            generationNative.checkTextGeneration(file.absolutePath.utf8("Model path"))
-        }
-
         suspend fun load(file: File): GenerationModel {
             val path = file.absolutePath.utf8("Model path")
             val model = GenerationModel()
@@ -191,8 +173,6 @@ private class Turn {
 private val generationNative get() = nativeBinding(GenerationNative)
 
 private object GenerationNative {
-    external fun previewPackage(tail: ByteArray, totalBytes: Long): LongArray
-    external fun checkTextGeneration(path: ByteArray)
     external fun open(path: ByteArray): Long
     external fun request(engine: Long): Long
     external fun cancel(handle: Long)

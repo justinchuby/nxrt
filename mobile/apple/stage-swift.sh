@@ -23,6 +23,7 @@ cp ../native/tests/payload.onnx.textproto "$work/sdk/native/tests/"
 cp ../native/{relu,history,accumulator,external,integers,image_mean}.onnx.textproto "$work/sdk/native/"
 cp ../native/{external,history}.nxrtpackage ../native/external.pin.json "$work/sdk/native/"
 if [[ $suffix == -workflow ]]; then
+    cp ../native/generation.nxrtpackage "$work/sdk/native/"
     mkdir "$work/sdk/native/tests/completion"
     cp ../native/tests/completion/{head.onnx.textproto,inference_metadata.json,text.json} "$work/sdk/native/tests/completion/"
     cp ../native/tests/{classifier.json,publications.json,revisions.json,projection.yaml,generation.yaml,dialog.jinja} "$work/sdk/native/tests/"

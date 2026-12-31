@@ -672,7 +672,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             }
             if (slot.packaged) {
                 val available = try {
-                    GenerationModel.checkTextGeneration(path)
+                    ai.nxrt.Model.checkTextGeneration(path)
                     details += "The default text workflow passed declaration checks. Device support and weights are checked at load."
                     true
                 } catch (error: Exception) {

@@ -2,6 +2,26 @@ import CNXRT
 import Foundation
 import NXRT
 
+/// Directory claims only. Load the verified package before trusting its contents.
+public struct PackagePreview: Sendable {
+  public let entries: Int
+  public let declaredBytes: UInt64
+  public let hasManifest: Bool
+  public let metadataDocuments: Int
+
+  public init(tail: Data, totalBytes: UInt64) throws {
+    var info = NxrtPackagePreview()
+    let status = tail.withUnsafeBytes { bytes in
+      nxrt_preview_package(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, totalBytes, &info)
+    }
+    try check(status, "Inspecting package directory")
+    entries = info.entries
+    declaredBytes = info.declared_bytes
+    hasManifest = info.has_manifest != 0
+    metadataDocuments = info.metadata_documents
+  }
+}
+
 /// An inspected local package. Prepare once on the inspection's owner worker.
 public final class Model: Sendable {
   public struct Descriptor: Decodable, Sendable {
@@ -124,6 +144,17 @@ public final class Model: Sendable {
     descriptorData = data
     descriptors = try JSONDecoder().decode([Descriptor].self, from: data)
     speech = descriptors.lazy.compactMap(\.speech).first
+  }
+
+  /// Validate the default text generation entry without creating sessions.
+  public static func checkTextGeneration(_ root: URL) async throws {
+    try Task.checkCancellation()
+    let path = root.path(percentEncoded: false)
+    guard root.isFileURL, !path.isEmpty, !path.utf8.contains(0) else {
+      throw NXRTError("Provide a local package URL without NUL bytes.")
+    }
+    try check(nxrt_check_text_generation(path), "Checking text generation")
+    try Task.checkCancellation()
   }
 
   /// Omit exact v3 application contracts such as pkg.nxrt.text.generate@1.

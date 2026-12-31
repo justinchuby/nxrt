@@ -1959,7 +1959,7 @@ Playground installation limit. The app requests the final 256 KiB at most
 206 response and never retries with an unrestricted GET. The transport may
 receive extra bytes before cancelling a noncompliant response.
 
-The Hub SDK fetches the suffix. The optional GenAI SDK reads its directory
+The Hub SDK fetches the suffix. The Workflow SDK reads its directory
 using the same Rust ZIP index checks as local admission.
 
 ```swift
@@ -1986,12 +1986,12 @@ components without a standalone default graph. Tap the text workflow status
 for details, including a missing default graph or invalid metadata.
 
 - Use `Session.inspect` to read the default graph declarations.
-- With the GenAI SDK, call `try await GenerationModel.checkTextGeneration(url)`
-  in Swift or `GenerationModel.checkTextGeneration(file)` from a Kotlin coroutine
-  to check the default workflow, token output, context limit and tokenizer
-  declaration. This does not create a session. Load the model separately to
-  validate its assets and prepare kernels. A successful check cannot predict
-  device memory pressure or guarantee execution.
+- With the Workflow SDK, call `try await Model.checkTextGeneration(url)`
+  in Swift or `Model.checkTextGeneration(file)` from a Kotlin coroutine.
+  For v3, this checks the default program's generation interfaces, graph
+  signatures, tokenizer and declared chat template. The check may map weights
+  but creates no sessions. Managed workflows check their generation contract.
+  Load the verified package separately to prepare kernels and check device limits.
 
 ## Inspect a local ONNX model
 

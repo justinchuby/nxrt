@@ -121,6 +121,14 @@ impl ProgramOwner {
     }
 }
 
+/// Bound package assets before any graph session is constructed.
+struct ProgramAssembly {
+    product: nxrt_model_io::program::Product,
+    options: crate::managed::ManagedLoadOptions,
+    resources: crate::EngineResources,
+    steps: crate::pipeline::program::StepBindings,
+}
+
 fn validate_drivers(config: &EngineConfig) -> Result<()> {
     for driver in &config.disabled_workflow_drivers {
         nxrt_metadata::program::validate_contract(driver)
@@ -180,6 +188,20 @@ impl ApplicationModel {
         config: EngineConfig,
         selected: Option<TensorEntry>,
     ) -> Result<Self> {
+        let assembly = Self::assemble_program(inspection, config)?;
+        Self::bind_product(
+            &assembly.product,
+            assembly.options,
+            assembly.resources,
+            selected,
+            assembly.steps,
+        )
+    }
+
+    fn assemble_program(
+        inspection: nxrt_model_io::program::Inspection,
+        config: EngineConfig,
+    ) -> Result<ProgramAssembly> {
         validate_drivers(&config)?;
         let (options, resources) =
             crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
@@ -194,7 +216,12 @@ impl ApplicationModel {
             options.mapping_admission.clone(),
             &steps,
         )?;
-        Self::bind_product(&product, options, resources, selected, steps)
+        Ok(ProgramAssembly {
+            product,
+            options,
+            resources,
+            steps,
+        })
     }
 
     /// Bind an in-memory checked assembly without publishing or reparsing it.

@@ -30,6 +30,16 @@ typedef struct NxrtUtterances NxrtUtterances;
 typedef struct NxrtWorkflow NxrtWorkflow;
 
 /*
+ Unverified archive directory facts. Declared bytes do not predict resident memory.
+ */
+typedef struct NxrtPackagePreview {
+  size_t entries;
+  uint64_t declared_bytes;
+  uint8_t has_manifest;
+  size_t metadata_documents;
+} NxrtPackagePreview;
+
+/*
  Start one independent completion with a fixed UTF-8 prompt.
  Positive bounds for rendering a package-owned conversation template.
  Optional tools_json is a NUL-terminated UTF-8 JSON tool declaration.
@@ -229,6 +239,24 @@ struct NxrtStatus *nxrt_workflow_info(const struct NxrtWorkflow *workflow,
  Pass null or a live workflow exactly once on its owning thread.
  */
 void nxrt_release_workflow(struct NxrtWorkflow *workflow);
+
+/*
+ Inspect an exact archive suffix of at most 256 KiB. Load the complete
+ verified package before trusting these claims.
+ # Safety
+ Borrow len readable tail bytes and a disjoint writable out slot.
+ */
+struct NxrtStatus *nxrt_preview_package(const uint8_t *tail,
+                                        size_t len,
+                                        uint64_t total,
+                                        struct NxrtPackagePreview *out);
+
+/*
+ Check a local package's default text generation entry without creating sessions.
+ # Safety
+ Borrow a NUL-terminated UTF-8 path for the duration of the call.
+ */
+struct NxrtStatus *nxrt_check_text_generation(const char *path);
 
 /*
  Read bounded local workflow declarations without opening graphs or weights.

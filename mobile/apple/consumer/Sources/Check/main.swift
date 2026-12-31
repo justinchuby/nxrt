@@ -580,6 +580,15 @@ try await checkProjection(file.deletingLastPathComponent())
 print("NXRT v3 program and projection passed")
 
 func checkGeneration(_ assets: URL) async throws {
+  let archive = assets.deletingLastPathComponent().appendingPathComponent("generation.nxrtpackage")
+  let data = try Data(contentsOf: archive)
+  let preview = try PackagePreview(tail: data, totalBytes: UInt64(data.count))
+  precondition(!preview.hasManifest && preview.metadataDocuments == 1 && preview.declaredBytes > 0)
+  do {
+    _ = try PackagePreview(tail: data, totalBytes: UInt64(data.count + 1))
+    preconditionFailure("Accepted an inconsistent directory offset")
+  } catch let error as NXRTError { precondition(error.code != nil) }
+  try await Model.checkTextGeneration(archive)
   let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   let fm = FileManager.default
   try fm.createDirectory(at: root, withIntermediateDirectories: false)
@@ -590,6 +599,7 @@ func checkGeneration(_ assets: URL) async throws {
   for name in ["head.onnx.textproto", "text.json"] {
     try fm.copyItem(at: assets.appendingPathComponent("completion/" + name), to: root.appendingPathComponent(name))
   }
+  try await Model.checkTextGeneration(root)
   let admission = try ConcurrencyLimiter(limit: 1)
   let model = try await Model.inspect(root, admission: admission)
   guard let (key, view) = model.descriptors.first?.generation.first else { fatalError("Missing generation view") }
@@ -703,6 +713,13 @@ func checkGeneration(_ assets: URL) async throws {
     preconditionFailure("Prepared without a required driver")
   } catch is NXRTError {}
   await blocked.close()
+  try fm.removeItem(at: root.appendingPathComponent("dialog.jinja"))
+  do {
+    try await Model.checkTextGeneration(root)
+    preconditionFailure("Accepted a missing chat template")
+  } catch let error as NXRTError {
+    precondition(error.code != nil && error.message.contains("dialog.jinja"))
+  }
   print("NXRT v3 resident generation passed", draw)
 }
 try await checkGeneration(file.deletingLastPathComponent().appendingPathComponent("tests"))
