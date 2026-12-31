@@ -3631,7 +3631,7 @@ mod tests {
         shapes.truncate(4);
         dtypes.truncate(4);
         let rejected = ep.supports_op(graph.node(node), 1, &shapes, &dtypes, &[]);
-        assert!(rejected.reason().unwrap().contains("positional signature"));
+        assert!(rejected.reason().unwrap().contains("5 to 9"));
     }
 
     #[test]

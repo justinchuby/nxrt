@@ -1224,19 +1224,8 @@ impl ExecutionProvider for CpuExecutionProvider {
             op.domain()
         };
         let Some(factory) = self.context.registry.lookup_node(op, opset) else {
-            if self
-                .context
-                .registry
-                .supports(&op.op_type, op.domain(), opset)
-            {
-                deny!(
-                    "{}::{} at opset {} has an invalid revision, overload or positional signature ({} inputs, {} outputs)",
-                    domain,
-                    op.op_type,
-                    opset,
-                    op.inputs().len(),
-                    op.outputs().len()
-                );
+            if let Some(reason) = self.context.registry.call_mismatch(op, opset) {
+                return KernelMatch::unsupported(reason);
             }
             if let Some(since) = self
                 .context

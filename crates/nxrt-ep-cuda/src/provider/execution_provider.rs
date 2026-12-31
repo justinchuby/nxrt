@@ -621,6 +621,9 @@ impl ExecutionProvider for CudaExecutionProvider {
         // Keyed on (op_type, domain, opset) via the registry, the same single
         // source of truth the CPU EP uses.
         let Some(factory) = self.registry.lookup_node(op, opset) else {
+            if let Some(reason) = self.registry.call_mismatch(op, opset) {
+                return KernelMatch::unsupported(reason);
+            }
             let domain = if op.domain().is_empty() {
                 "ai.onnx"
             } else {

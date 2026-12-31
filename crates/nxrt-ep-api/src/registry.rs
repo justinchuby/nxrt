@@ -329,6 +329,7 @@ pub trait KernelFactory: Send + Sync {
 /// required prefix followed by optional slots. A custom check can express
 /// interleaved holes, repeated groups or dependencies between outputs.
 pub struct CallSignature {
+    min_slots: usize,
     inputs: std::ops::RangeInclusive<usize>,
     outputs: std::ops::RangeInclusive<usize>,
     check: fn(&Node) -> bool,
@@ -340,10 +341,19 @@ impl CallSignature {
         outputs: std::ops::RangeInclusive<usize>,
     ) -> Self {
         Self {
+            min_slots: *inputs.start(),
             inputs,
             outputs,
             check: |_| true,
         }
+    }
+
+    /// A required input after an optional hole increases the minimum
+    /// serialized length without making the intervening operands required.
+    pub const fn min_input_slots(mut self, count: usize) -> Self {
+        assert!(count >= *self.inputs.start() && count <= *self.inputs.end());
+        self.min_slots = count;
+        self
     }
 
     pub const fn checked(mut self, check: fn(&Node) -> bool) -> Self {
@@ -359,6 +369,7 @@ impl CallSignature {
             && node
                 .version
                 .is_none_or(|v| u64::try_from(v) == Ok(revision))
+            && node.inputs().len() >= self.min_slots
             && valid(node.inputs(), &self.inputs)
             && valid(node.outputs(), &self.outputs)
             && (self.check)(node)
@@ -488,6 +499,35 @@ impl OpRegistry {
             planning,
             factory,
         });
+    }
+
+    /// Explain a declined exact registration without constructing a kernel.
+    /// Call this on the cold path after lookup_node returns None.
+    pub fn call_mismatch(&self, node: &Node, opset: u64) -> Option<String> {
+        let entry = self.lookup_entry(&node.op_type, node.domain(), opset)?;
+        let signature = entry.signature.as_ref()?;
+        if signature.admits(node, opset) {
+            return None;
+        }
+        let name = format!("{}::{} at opset {opset}", node.domain(), node.op_type);
+        let count = node.inputs().len();
+        let min = signature.min_slots;
+        let max = *signature.inputs.end();
+        Some(if !(min..=max).contains(&count) {
+            format!("{name} expected {min} to {max} positional inputs, got {count}")
+        } else if !node.overload.is_empty()
+            || node.version.is_some_and(|v| u64::try_from(v) != Ok(opset))
+        {
+            format!(
+                "{name} requires the default overload and matching local revision, got {:?} and {:?}",
+                node.overload, node.version
+            )
+        } else {
+            format!(
+                "{name} has invalid positional slots ({count} inputs, {} outputs). Check required operands and paired outputs",
+                node.outputs().len()
+            )
+        })
     }
 
     /// Select an executable call. Use name-only lookup for catalog queries.

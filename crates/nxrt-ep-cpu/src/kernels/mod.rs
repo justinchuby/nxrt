@@ -1561,7 +1561,9 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new(crate::optimizer::POST_BIAS, crate::optimizer::CPU_DOMAIN, 1),
     ] {
         let signature = if key.domain == crate::optimizer::CPU_DOMAIN {
-            CallSignature::new(3..=6, 1..=1).checked(|n| matches!(n.inputs().get(5), Some(Some(_))))
+            CallSignature::new(3..=6, 1..=1)
+                .min_input_slots(6)
+                .checked(|n| matches!(n.inputs().get(5), Some(Some(_))))
         } else {
             CallSignature::new(3..=6, 1..=1)
         };
@@ -1589,14 +1591,16 @@ pub(crate) fn build_cpu_registry_with_resources(
     );
     rec.register_exact(
         OpKey::new(block_quantized_fused::OP_MULTI, nxrt_ir::RUNTIME_DOMAIN, 1),
-        CallSignature::new(1..=17, 2..=8).checked(|node| {
-            // Each bank has a weight followed by an optional bias. Only the
-            // last bias slot may be omitted without an explicit hole.
-            let banks = node.outputs().len();
-            (2 * banks..=2 * banks + 1).contains(&node.inputs().len())
-                && node.outputs().iter().all(Option::is_some)
-                && (0..banks).all(|i| node.inputs()[1 + 2 * i].is_some())
-        }),
+        CallSignature::new(1..=17, 2..=8)
+            .min_input_slots(4)
+            .checked(|node| {
+                // Each bank has a weight followed by an optional bias. Only the
+                // last bias slot may be omitted without an explicit hole.
+                let banks = node.outputs().len();
+                (2 * banks..=2 * banks + 1).contains(&node.inputs().len())
+                    && node.outputs().iter().all(Option::is_some)
+                    && (0..banks).all(|i| node.inputs()[1 + 2 * i].is_some())
+            }),
         Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(
@@ -1634,7 +1638,9 @@ pub(crate) fn build_cpu_registry_with_resources(
     );
     rec.register_exact(
         OpKey::new("BlockQuantizedMoE", nxrt_ir::RUNTIME_DOMAIN, 1),
-        CallSignature::new(3..=9, 1..=1).checked(|n| matches!(n.inputs().get(4), Some(Some(_)))),
+        CallSignature::new(3..=9, 1..=1)
+            .min_input_slots(5)
+            .checked(|n| matches!(n.inputs().get(4), Some(Some(_)))),
         Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(block_quantized_moe::BlockQuantizedMoEFactory::new(
@@ -1644,10 +1650,12 @@ pub(crate) fn build_cpu_registry_with_resources(
     );
     rec.register_exact(
         OpKey::new("IndexShare", nxrt_ir::RUNTIME_DOMAIN, 1),
-        CallSignature::new(3..=7, 1..=3).checked(|n| {
-            n.inputs().get(5).is_some_and(Option::is_some)
-                && matches!(n.outputs(), [Some(_)] | [Some(_), Some(_), Some(_)])
-        }),
+        CallSignature::new(3..=7, 1..=3)
+            .min_input_slots(6)
+            .checked(|n| {
+                n.inputs().get(5).is_some_and(Option::is_some)
+                    && matches!(n.outputs(), [Some(_)] | [Some(_), Some(_), Some(_)])
+            }),
         Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(index_share::IndexShareFactory),
@@ -1758,13 +1766,15 @@ pub(crate) fn build_cpu_registry_with_resources(
     );
     rec.register_exact(
         OpKey::new("GroupQueryAttention", nxrt_ir::RUNTIME_DOMAIN, 1),
-        CallSignature::new(1..=14, 1..=3).checked(|n| {
-            matches!(
-                n.inputs(),
-                [_, None, None, _, _, Some(_), Some(_), ..]
-                    | [_, Some(_), Some(_), _, _, Some(_), Some(_), ..]
-            )
-        }),
+        CallSignature::new(1..=14, 1..=3)
+            .min_input_slots(7)
+            .checked(|n| {
+                matches!(
+                    n.inputs(),
+                    [_, None, None, _, _, Some(_), Some(_), ..]
+                        | [_, Some(_), Some(_), _, _, Some(_), Some(_), ..]
+                )
+            }),
         Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(group_query_attention::GroupQueryAttentionFactory),
@@ -1887,7 +1897,9 @@ pub(crate) fn build_cpu_registry_with_resources(
     );
     rec.register_exact(
         OpKey::new("SelectedExperts", nxrt_ir::RUNTIME_DOMAIN, 1),
-        CallSignature::new(3..=8, 1..=1).checked(|n| matches!(n.inputs().get(4), Some(Some(_)))),
+        CallSignature::new(3..=8, 1..=1)
+            .min_input_slots(5)
+            .checked(|n| matches!(n.inputs().get(4), Some(Some(_)))),
         Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(moe::MoEFactory),
@@ -1895,6 +1907,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register_exact(
         OpKey::new("SelectedQuantizedExperts", nxrt_ir::RUNTIME_DOMAIN, 1),
         CallSignature::new(4..=21, 1..=1)
+            .min_input_slots(7)
             .checked(|n| matches!(n.inputs(), [_, _, _, _, _, Some(_), Some(_), ..])),
         Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::Metadata,
