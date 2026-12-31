@@ -261,6 +261,7 @@ DENYLIST: dict[str, str] = {
     # CUDA compile job; runtime GPU honesty is checked separately.
     "nxrt-ep-cuda": "runtime tests require a CUDA GPU",
     "nxrt-ep-mlx": "requires Apple Silicon, the patched MLX SDK and a Metal GPU",
+    "nxrt-mlx-sys": "built with nxrt-ep-mlx against the same patched MLX SDK",
     # PyO3 extension crates need wheel/extension-module packaging so the test
     # binary can find the generated module and runtime DLLs. Plain cargo test on
     # CI is not the right harness.
