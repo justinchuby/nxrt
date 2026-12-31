@@ -1,10 +1,11 @@
-//! Greedy text snapshots for causal tensor programs with explicit feedback.
+//! Policy-selected text snapshots for causal tensor programs with explicit feedback.
 //! Every run gets its own history. Tokens and logits stay on the owner.
 use super::{
     ApplicationIo, Input, NoInput, StreamOutcome, StreamRequest, StreamRun,
     transport::{self, Limits, Payload, Worker},
 };
 use crate::managed::{ManagedEntrypoint, ManagedLoadOptions, ManagedWorkflow};
+use crate::pipeline::program::{SelectionRequest, TokenSelector};
 use anyhow::{Context, Result, ensure};
 use nxrt_metadata::TensorDimension::{Fixed, Symbol};
 use nxrt_model_io::{InspectedPackage, TokenizationOptions, Tokenizer, Value};
@@ -27,7 +28,7 @@ pub struct CompletionInterface {
     positions: Option<String>,
     logits: String,
     feedback: Feedback,
-    sampling: Sampling,
+    sampling: serde_json::Value,
     pub max_rows: usize,
     #[serde(skip_deserializing)]
     pub vocabulary: usize,
@@ -38,19 +39,6 @@ pub struct CompletionInterface {
 #[serde(rename_all = "snake_case")]
 enum Feedback {
     MatchingZero,
-}
-
-// This mobile driver supports only an explicit greedy selection with no stages.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Sampling {
-    select: Selection,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Selection {
-    Greedy,
 }
 
 impl CompletionInterface {
@@ -65,7 +53,7 @@ impl CompletionInterface {
             ext.version
         );
         let mut b: Self = serde_json::from_value(serde_json::to_value(&ext.config)?)
-            .context("bind tokenizer options, sequence ports, row limit and sampling.select (this driver supports only greedy without stages)")?;
+            .context("bind tokenizer options, sequence ports, row limit and sampling.select")?;
         let facts = m
             .package
             .as_ref()
@@ -85,6 +73,8 @@ impl CompletionInterface {
                 && (1..=i64::MAX as usize).contains(&b.max_rows),
             "supply a tokenizer, positive max_rows, valid vocabulary size and in-range stop IDs"
         );
+        crate::processors::policy::validate_policy(&b.sampling, &b.stop)
+            .context("completion sampling")?;
         let mut direct = std::collections::BTreeSet::new();
         for key in std::iter::once(&b.ids).chain(&b.mask).chain(&b.positions) {
             let Some(Input::Tensor {
@@ -140,6 +130,7 @@ impl CompletionInterface {
             "completion head needs {} contiguous token IDs, supply its paired tokenizer",
             self.vocabulary
         );
+        let scope = options.scope.clone();
         let program = ManagedWorkflow::bind_inspected_group(
             source,
             &[ManagedEntrypoint::new(None)],
@@ -148,6 +139,7 @@ impl CompletionInterface {
         .pop()
         .context("bind the root completion workflow")?;
         Ok(CompletionModel {
+            scope,
             program,
             tokenizer,
             io: self,
@@ -155,6 +147,7 @@ impl CompletionInterface {
     }
 }
 pub struct CompletionModel {
+    scope: crate::ProcessorAllocationScope,
     io: CompletionInterface,
     tokenizer: Tokenizer,
     program: ManagedWorkflow,
@@ -166,6 +159,7 @@ impl CompletionModel {
 }
 
 pub struct Completion {
+    pub selection: SelectionRequest,
     pub prompt: String,
     pub max_prompt_tokens: NonZeroUsize,
     pub max_new_tokens: NonZeroUsize,
@@ -222,6 +216,15 @@ impl StreamRequest for Completion {
             self.max_new_tokens,
             b.max_rows
         );
+        let selector = TokenSelector::for_logits(
+            b.vocabulary,
+            b.stop.clone(),
+            &b.sampling,
+            &model.tokenizer,
+            self.selection.clone(),
+            model.scope.clone(),
+        )
+        .context("bind completion selection")?;
         let mut ports = transport::open(
             self.output,
             self.output,
@@ -230,7 +233,7 @@ impl StreamRequest for Completion {
         ports.sender.finish();
         Ok(StreamRun::bind(ports, move |mut worker| {
             let result = self
-                .drive(model, sequence, &mut worker)
+                .drive(model, sequence, selector, &mut worker)
                 .unwrap_or_else(StreamOutcome::Failed);
             worker.complete(result);
         }))
@@ -242,6 +245,7 @@ impl Completion {
         &self,
         model: &mut CompletionModel,
         mut sequence: Vec<u32>,
+        mut selector: TokenSelector,
         owner: &mut Owner,
     ) -> Result<StreamOutcome> {
         let control = owner.control();
@@ -250,6 +254,10 @@ impl Completion {
         let mut carry = model.program.initial_feedback()?;
         let keys = carry.keys().cloned().collect::<Vec<_>>();
         let mut previous = model.tokenizer.decode(&sequence)?;
+        let prompt_len = sequence.len();
+        let mut scores = model
+            .scope
+            .allocate::<f32>(b.vocabulary, crate::ProcessorAllocationRole::Scratch)?;
         let mut offset = 0;
         for _ in 0..self.max_new_tokens.get() {
             if control.cancelled() {
@@ -292,17 +300,28 @@ impl Completion {
                 b.vocabulary,
                 logits.shape()
             );
-            ensure!(
-                logits
-                    .as_slice_f32()?
-                    .iter()
-                    .rev()
-                    .take(b.vocabulary)
-                    .all(|x| x.is_finite()),
-                "decoder returned nonfinite final logits, check the model and precision"
-            );
-            let token = logits.argmax_last_row()?;
-            let stop = b.stop.contains(&token);
+            let row = logits
+                .as_slice_f32()?
+                .rchunks_exact(b.vocabulary)
+                .next()
+                .context("missing final logits row")?;
+            scores.as_mut_slice().copy_from_slice(row);
+            drop(logits);
+            let (prompt_tokens, generated_tokens) = sequence.split_at(prompt_len);
+            let generated_text = if selector.needs_text() {
+                model.tokenizer.decode(generated_tokens)?
+            } else {
+                String::new()
+            };
+            let (token, stop) = selector.select(
+                scores.as_mut_slice(),
+                &crate::ProcessorContext {
+                    prompt_tokens,
+                    generated_tokens,
+                    generated_text: &generated_text,
+                    step: generated_tokens.len(),
+                },
+            )?;
             let mut feedback_bytes = 0usize;
             for key in &keys {
                 let value = result
@@ -346,26 +365,5 @@ impl Completion {
             }
         }
         Ok(StreamOutcome::Completed)
-    }
-}
-
-#[cfg(test)]
-mod selection_tests {
-    use super::*;
-
-    #[test]
-    fn mobile_generation_rejects_unsupported_selection_before_execution() {
-        assert_eq!(ID, "pkg.nxrt.text.generate");
-        assert!(serde_json::from_str::<Sampling>(r#"{"select":"greedy"}"#).is_ok());
-        for invalid in [
-            r#"{"select":"categorical"}"#,
-            r#"{"select":"greedy","stages":[{"top_k":3}]}"#,
-            r#"{}"#,
-        ] {
-            assert!(
-                serde_json::from_str::<Sampling>(invalid).is_err(),
-                "{invalid}"
-            );
-        }
     }
 }

@@ -36,7 +36,13 @@ Each finite stage inspects and prepares once. Repeated calls reuse the model
 with fresh request state. Both simulator suites check this with black and white
 RGB inputs through the same normalizer and compare channels after transposition.
 
-The mobile `pkg.nxrt.text.generate` driver requires `sampling.select: greedy` and explicit tensor feedback. It rejects unsupported sampling policies. A matching application input and logical output identifies a carry.
+The mobile `pkg.nxrt.text.generate` driver requires a declared
+[sampling policy](../../specs/contracts/GENERATION.md) and explicit tensor
+feedback. TinyStories defaults to greedy selection. For one request, pass a
+complete sampling object as `samplingJSON` in Swift or `samplingJson` in Kotlin.
+For example, `{"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}`
+applies top-k before temperature. Omitting the override restores package
+defaults. A matching application input and logical output identifies a carry.
 Fixed dimensions start with zeros, symbolic history starts empty. Only the
 requested results cross the ABI. Reset starts a fresh utterance. Ordinary
 workflows default to no implicit feedback. The apps still own interaction,

@@ -1,0 +1,15 @@
+{
+  "version": "1.0",
+  "pre_tokenizer": {
+    "type": "Whitespace"
+  },
+  "model": {
+    "type": "WordLevel",
+    "vocab": {
+      "a": 0,
+      "k": 1,
+      "?": 2
+    },
+    "unk_token": "?"
+  }
+}

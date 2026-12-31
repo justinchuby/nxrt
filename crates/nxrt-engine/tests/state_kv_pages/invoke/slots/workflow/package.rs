@@ -3130,6 +3130,7 @@ fn greedy_text_restarts_after_early_close() -> anyhow::Result<()> {
         None,
     )?;
     let request = |limit| Completion {
+        selection: Default::default(),
         prompt: "Once upon a time".into(),
         max_prompt_tokens: 64.try_into().unwrap(),
         max_new_tokens: std::num::NonZeroUsize::new(limit).unwrap(),

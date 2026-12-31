@@ -35,6 +35,8 @@ cp ../native/relu.onnx.textproto "$work/src/genai/assets/workflow/model.onnx.tex
 cp ../native/{generation,chat}.nxrtpackage "$work/src/genai/assets/"
 cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/genai/assets/tiny-llm/"
 mkdir -p "$work/src/workflowChecks/assets"
+mkdir -p "$work/src/workflowChecks/assets/completion"
+cp ../native/tests/completion/{head.onnx.textproto,inference_metadata.json,text.json} "$work/src/workflowChecks/assets/completion/"
 cp ../native/tests/{classifier,publications,revisions}.json "$work/src/workflowChecks/assets/"
 cp ../catalog/workflows/normalize/inference_metadata.json "$work/src/workflowChecks/assets/"
 cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/sdkChecks/kotlin/"

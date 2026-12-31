@@ -170,3 +170,51 @@ fn grammar_precedes_optional_filters() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn workflow_sampling_json_replays_the_three_token_mobile_fixture() -> Result<()> {
+    for bad in [b"null".as_slice(), b"[]", b"{", b"\xff"] {
+        assert!(SelectionRequest::from_sampling_json(bad).is_err());
+    }
+    let tokenizer=Tokenizer::from_json_bytes(br#"{"version":"1.0","pre_tokenizer":{"type":"Whitespace"},"model":{"type":"WordLevel","vocab":{"a":0,"k":1,"?":2},"unk_token":"?"}}"#,"text.json")?;
+    let view = serde_json::from_value(
+        json!({"program":"step","contract":"pkg.nxrt.text.generate@1","parameters":{"vocab_size":3,"stop_ids":[],"sampling":{"select":"greedy"}}}),
+    )?;
+    let run = |request| -> Result<Vec<u32>> {
+        let mut selector = TokenSelector::bind(
+            "generate",
+            &view,
+            &tokenizer,
+            request,
+            crate::ProcessorAllocationScope::standalone(1 << 22),
+        )?;
+        let mut ids = Vec::new();
+        for step in 0..4 {
+            let (token, stop) = selector.select(
+                &mut [0., 1., 0.],
+                &ProcessorContext {
+                    prompt_tokens: &[0],
+                    generated_tokens: &ids,
+                    generated_text: "",
+                    step,
+                },
+            )?;
+            assert!(!stop);
+            ids.push(token);
+        }
+        Ok(ids)
+    };
+    let sample = SelectionRequest::from_sampling_json(
+        br#"{"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}"#,
+    )?;
+    assert_eq!(run(sample.clone())?, [0, 1, 0, 1]);
+    assert_eq!(run(sample)?, [0, 1, 0, 1]);
+    assert!(
+        run(SelectionRequest::from_sampling_json(
+            br#"{"select":"greedy","stages":[{"top_k":2}]}"#
+        )?)
+        .is_err()
+    );
+    assert_eq!(run(Default::default())?, [1, 1, 1, 1]);
+    Ok(())
+}

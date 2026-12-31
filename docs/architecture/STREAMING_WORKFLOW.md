@@ -144,8 +144,10 @@ The [replay test](../../crates/nxrt-engine/src/pipeline/workflow/program/tests/g
 compares streamed greedy and seeded categorical requests to finite results
 after deleting the package and cancelling a stalled request.
 
-[Greedy completion](../../crates/nxrt-engine/src/application/completion.rs)
-accepts one fixed prompt and two token ceilings. The owner tokenizes, checks
+[Text completion](../../crates/nxrt-engine/src/application/completion.rs)
+accepts one fixed prompt, two token ceilings and an optional replacement
+sampling policy. Rust compiles the package or request policy before opening
+the run and owns a fresh selector and RNG per request. The owner tokenizes, checks
 the decoder row budget and opens a fresh cursor per run. A continuing tensor
 decoder consumes only new input IDs. A decoder without matching feedback
 recomputes the prefix. Each snapshot replaces the full decoded text because

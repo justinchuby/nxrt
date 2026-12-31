@@ -204,6 +204,7 @@ graph {
 
 fn prompt(text: &str) -> Completion {
     Completion {
+        selection: Default::default(),
         prompt: text.into(),
         max_prompt_tokens: 128.try_into().unwrap(),
         max_new_tokens: 4.try_into().unwrap(),
@@ -423,6 +424,29 @@ pub async fn exercise() -> Result<()> {
     let mut direct =
         StreamRunner::<Completion>::prepare(move || inspected.prepare_completion(), None)?;
     let reference = collect(direct.start(prompt(&transcript))?)?;
+    let sample = || {
+        let mut call = prompt(&transcript);
+        call.selection.sampling = Some(
+            json!({"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}),
+        );
+        call
+    };
+    let sampled = collect(direct.start(sample())?)?;
+    ensure!(
+        sampled != reference && sampled == collect(direct.start(sample())?)?,
+        "seeded sampling did not replay independently"
+    );
+    ensure!(
+        sampled == ["a a", "a a k", "a a k a", "a a k a k"],
+        "unexpected seeded snapshots {sampled:?}"
+    );
+    let mut invalid = prompt(&transcript);
+    invalid.selection.sampling = Some(json!({"select":"greedy","stages":[{"top_k":2}]}));
+    ensure!(direct.start(invalid).is_err(), "invalid selection accepted");
+    ensure!(
+        collect(direct.start(prompt(&transcript))?)? == reference,
+        "sampling leaked into default request"
+    );
     let long_prompt = "a ".repeat(100);
     let long_reference = collect(direct.start(prompt(&long_prompt))?)?;
     direct.close();
@@ -502,6 +526,10 @@ pub async fn exercise() -> Result<()> {
     let metrics = run.control.clone();
     let generated = collect(run)?;
     ensure!(reference == generated, "text parity failed");
+    ensure!(
+        collect(lm.start(sample()).await?)? == sampled,
+        "hosted seeded generation diverged"
+    );
     let wave = tts.synthesize(generated.last().unwrap().clone()).await?;
     ensure!(
         expected.sample_rate == wave.sample_rate

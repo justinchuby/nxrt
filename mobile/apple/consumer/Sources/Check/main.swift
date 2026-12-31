@@ -528,6 +528,37 @@ func checkInspectedTensors(_ catalog: URL) async throws {
 try await checkInspectedTensors(URL(fileURLWithPath: arguments[3]).deletingLastPathComponent())
 print("NXRT inspected tensors passed")
 
+func checkSampling(_ root: URL) async throws {
+  let model = try await Model.inspect(root)
+  let decoder = try await model.prepareCompletion()
+  func tokens(_ policy: String?) async throws -> [UInt32] {
+    try await decoder.withSnapshots("a", maxPromptTokens: 8, maxNewTokens: 4,
+                                    samplingJSON: policy, queueItems: 1) { snapshots in
+      var result = [UInt32]()
+      for try await step in snapshots {
+        precondition(step.rows == result.count + 1)
+        result.append(step.token)
+      }
+      return result
+    }
+  }
+  let greedy = try await tokens(nil)
+  precondition(greedy == [1, 1, 1, 1])
+  let policy = #"{"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}"#
+  let draw = try await tokens(policy)
+  let replay = try await tokens(policy)
+  print("NXRT seeded tokens", draw)
+  precondition(draw == [0, 1, 0, 1] && draw == replay)
+  do {
+    _ = try await tokens(#"{"select":"greedy","stages":[{"top_k":2}]}"#)
+    preconditionFailure("Invalid sampling policy accepted")
+  } catch is NXRTError {}
+  let restored = try await tokens(nil)
+  precondition(restored == greedy)
+  await model.close()
+}
+try await checkSampling(file.deletingLastPathComponent().appendingPathComponent("tests/completion"))
+
 func checkClassifier(_ native: URL) async throws {
   let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   let fm = FileManager.default

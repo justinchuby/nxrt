@@ -918,14 +918,16 @@ extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepareCompletion(JN
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startCompletion(
-    JNIEnv *env, jobject, jlong model, jbyteArray prompt, jint maxPrompt, jint maxNew, jint items, jint output) {
+    JNIEnv *env, jobject, jlong model, jbyteArray prompt, jbyteArray sampling, jint maxPrompt, jint maxNew, jint items, jint output) {
     return guarded<jlong>(env, [&] {
         if (maxPrompt <= 0 || maxNew <= 0 || items <= 0 || output <= 0)
             throw std::invalid_argument("Use positive completion token and queue limits");
         const auto text = utf8(env, prompt);
         auto holder = std::make_unique<StreamRun>();
+        const auto policy = utf8(env, sampling);
         check(env, nxrt_start_completion(reinterpret_cast<NxrtModel *>(model),
-            reinterpret_cast<const uint8_t *>(text.data()), text.size(), maxPrompt, maxNew, items, output, &holder->run));
+            reinterpret_cast<const uint8_t *>(text.data()), text.size(),
+            reinterpret_cast<const uint8_t *>(policy.data()), policy.size(), maxPrompt, maxNew, items, output, &holder->run));
         check(env, nxrt_stream_waiter(holder->run, &holder->input));
         check(env, nxrt_stream_waiter(holder->run, &holder->output));
         return reinterpret_cast<jlong>(holder.release());
