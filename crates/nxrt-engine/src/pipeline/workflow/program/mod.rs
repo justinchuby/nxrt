@@ -82,6 +82,50 @@ pub struct ProgramRuntime {
 }
 
 impl ProgramRuntime {
+    /// Prepare an in-memory assembly or a reopened selection. Each session
+    /// keeps its own graph and retains the original immutable weight owner.
+    /// State ownership is explicit and shared by logical slot across peers.
+    pub fn from_product(
+        product: &nxrt_model_io::program::Product,
+        resources: &nxrt_session::SessionResources,
+        owners: &Names<nxrt_session::state::StateOwner>,
+        initial: Names<StateValue>,
+        allocator: HostTensorAllocator,
+    ) -> Result<Self> {
+        let checked = product
+            .metadata()
+            .context("program preparation requires a checked declaration")?
+            .declaration();
+        let doc = checked.document();
+        let mut sessions = Names::new();
+        let mut stateful = Names::new();
+        ensure!(
+            owners.keys().all(|k| doc.state.contains_key(k)),
+            "supply owners only for declared slots"
+        );
+        for (key, entry) in product.components() {
+            let Some(Component::Graph { graph, slots }) = doc.components.get(key) else {
+                bail!("components.{key}: missing graph binding, reassemble the selected product")
+            };
+            let ir = entry.component().graph().clone();
+            let weights = entry.weights().clone();
+            if slots.is_empty() {
+                let session = resources
+                    .builder()
+                    .model_graph(ir, weights)
+                    .build()
+                    .with_context(|| format!("prepare components.{key} ({graph})"))?;
+                sessions.insert(graph.clone(), session);
+            } else {
+                let bindings=slots.iter().map(|(name,b)|Ok((b.input.as_str(),owners.get(name).with_context(||format!("components.{key}.slots.{name}: supply a matching state owner"))?.clone()))).collect::<Result<Vec<_>>>()?;
+                let session = InvocationSession::new(ir, weights, resources.clone(), &bindings)
+                    .with_context(|| format!("prepare opaque components.{key} ({graph})"))?;
+                stateful.insert(key.to_owned(), session);
+            }
+        }
+        Self::bind_with_state(checked.clone(), sessions, stateful, initial, allocator)
+    }
+
     /// Session keys are package-relative graph paths. Repeated references share a session.
     pub fn bind(
         document: CheckedDocument,

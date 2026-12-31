@@ -9,6 +9,9 @@ const BUDGET: Budget = Budget {
 };
 
 fn graph(op: &str) -> Result<InferenceSession> {
+    Ok(InferenceSession::from_graph(model_graph(op)?)?)
+}
+fn model_graph(op: &str) -> Result<Graph> {
     let mut g = Graph::new();
     g.set_opset_import(String::new(), 17);
     let f = DataType::Float32;
@@ -42,7 +45,7 @@ fn graph(op: &str) -> Result<InferenceSession> {
         node.attributes.insert("keepdims".into(), Attribute::Int(0));
     }
     g.insert_node(node);
-    Ok(InferenceSession::from_graph(g)?)
+    Ok(g)
 }
 fn runtime(text: &str, entries: &[(&str, &str)]) -> Result<ProgramRuntime> {
     let sessions = entries
@@ -197,5 +200,49 @@ programs:
         "- emit: {output: rows, value: x, mode: append, axis: 1}",
     );
     assert_eq!(run(&first, 0)?.values["rows"].to_vec_f32(), [1., 2.]);
+    Ok(())
+}
+
+#[test]
+fn offline_forecast_uses_the_same_program_as_direct_preparation() -> Result<()> {
+    use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
+    use nxrt_model_io::{ModelFormat, WeightExport, program};
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let product = ModelAssembly::new(
+        "model",
+        ComponentArtifact::from_graph(model_graph("Add")?),
+        weights.clone(),
+    )
+    .component(
+        "summarize",
+        ComponentArtifact::from_graph(model_graph("ReduceSum")?),
+        weights,
+    )?
+    .finish_program(parse(FORECAST, Limits::default())?)?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("selection");
+    program::write(&product, &dir, ModelFormat::Binary, WeightExport::External)?;
+    let reopened = program::open(
+        &dir,
+        "model",
+        Limits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
+    )?;
+    let resources = nxrt_session::ExecutionProviderOrder::new(Arc::new(
+        nxrt_ep_cpu::CpuExecutionProvider::new()?,
+    ))
+    .into();
+    for model in [&product, &reopened] {
+        let mut rt = ProgramRuntime::from_product(
+            model,
+            &resources,
+            &Names::new(),
+            Names::new(),
+            HostTensorAllocator::standalone(),
+        )?;
+        let out = rt.run("forecast", inputs(2, false)?, BUDGET, &|| false)?;
+        assert_eq!(out.values["score"].to_vec_f32(), [7.]);
+        assert_eq!(out.events[1].1.to_vec_f32(), [3., 4.]);
+    }
     Ok(())
 }

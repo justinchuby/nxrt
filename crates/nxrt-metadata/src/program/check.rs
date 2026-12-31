@@ -20,7 +20,7 @@ impl Default for Limits {
 
 /// Structural proof only. Graph signatures, registered capabilities and
 /// live capacity must still be resolved before invoking an entry.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CheckedDocument {
     doc: Document,
     owners: Names<String>,
