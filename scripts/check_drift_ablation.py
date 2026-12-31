@@ -11,10 +11,11 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from ablation_outputs import paired_timings, reference_args
-
 import numpy as np
-from onnx import TensorProto as T, helper as h, save
+from ablation_outputs import paired_timings, reference_args, repeated_timings
+from onnx import TensorProto as T
+from onnx import helper as h
+from onnx import save
 
 # Wire name, source rewrite, physical selector. ProjectedGLU shares SplitGLU's controls.
 RULES = {
@@ -177,7 +178,7 @@ def source_calls():
             c = Case("PackedRows", f"{bits}-{'explicit' if explicit else 'midpoint'}")
             idx = c.feed("indices", [3], T.INT64, [2, 0, 2])
 
-            def rows(name, count):
+            def rows(name, count, *, bits=bits, c=c, idx=idx):
                 size = (count * bits + 7) // 8
                 c.constants.append(h.make_tensor(name, T.UINT8, [3, size], c.rng.randbytes(3 * size), raw=True))
                 data = c.emit("Gather", [name, idx], name + "_rows", [3, size], T.UINT8)
@@ -658,7 +659,7 @@ def measure(args, case, path, route):
         cmd.extend(["--runs", str(args.runs), "--warmup", "5"])
     else:
         cmd.append("--verify-only")
-    if getattr(args, "baseline_bench", None):
+    if getattr(args, "baseline_bench", None) or args.repeat > 1:
         cmd.append("--output-digest")
     for name, values in case.data.items():
         data = path.parent / name
@@ -666,10 +667,12 @@ def measure(args, case, path, route):
         cmd.extend(["--input", f"{name}={data}"])
     env = os.environ.copy()
     env.pop("NXRT_DRIFT_COMPILE_PARTITION", None)
-    run = subprocess.run(cmd, env=env, text=True, capture_output=True)
+    run = subprocess.run(cmd, env=env, text=True, capture_output=True, check=False)
     if run.returncode:
-        raise RuntimeError(f"{run.stderr} {run.stdout}")
+        raise RuntimeError(f"bench exit {run.returncode}: {run.stderr} {run.stdout}")
     active, control, *reloads = map(json.loads, run.stdout.splitlines())
+    if args.runs and active["profile"] != "release":
+        raise RuntimeError("timed Drift evidence requires a release bench")
     if verify:
         if (len(reloads) != 1 or reloads[0]["status"] != "reloaded"
                 or reloads[0]["plan"] != active["plan"] or reloads[0]["outputs"] != len(case.outputs)):
@@ -732,14 +735,14 @@ def measure(args, case, path, route):
 
 
 def check(args, case, path, route):
-    if not getattr(args, "baseline_bench", None):
+    if not getattr(args, "baseline_bench", None) and args.repeat == 1:
         result, _ = measure(args, case, path, route)
     else:
         # Pair within a case to balance order without waiting for a full
         # sweep between builds. Keep enabled and disabled times separate.
         baseline = argparse.Namespace(**vars(args))
         baseline.bench, baseline.library = args.baseline_bench, args.baseline_library
-        sequence = "ABBABAAB"
+        sequence = "ABBABAAB" if args.baseline_bench else "B" * args.repeat
         trials = [measure(baseline if arm == "A" else args, case, path, route)
                   for arm in sequence]
         reference, evidence = trials[0]
@@ -749,7 +752,9 @@ def check(args, case, path, route):
                                    "rule counts or maximum absolute error")
         result = {k: v for k, v in reference.items() if k in
                   ("model", "route", "rule", "max_abs", "reloaded_outputs", "reference_max_abs", "reference_tolerance")}
-        result.update(paired_timings((row for row, _ in trials), sequence, len(case.outputs)))
+        rows = [row for row, _ in trials]
+        result.update(paired_timings(rows, sequence, len(case.outputs)) if args.baseline_bench
+                      else repeated_timings(rows, args.runs, len(case.outputs)))
     print(json.dumps(result), flush=True)
 
 
@@ -827,7 +832,7 @@ def replay_summary(path):
     if pending or len(counts) != 1 or (len(calls), fixtures, len(rows), sum(map(len, rows.values()))) != (15, 32, 19, 40):
         raise ValueError("expected one complete serial replay matrix with a uniform run count")
     for rule, cases in sorted(rows.items()):
-        def triple(col):
+        def triple(col, cases=cases):
             return " / ".join(f"{statistics.median(c[i][col] for c in cases):.1f}" for i in range(3))
 
         ratios = [active[2] / off[2] for active, off, _ in cases]
@@ -849,20 +854,23 @@ if __name__ == "__main__":
     parser.add_argument("--fixtures", type=Path, help="only write the CI host test models")
     parser.add_argument("--bench", help="nxrt-bench built with ablate-drift")
     parser.add_argument("--library", help="Drift plugin built with fusion-ablation")
+    parser.add_argument("--repeat", type=int, default=1, help="fresh bench processes per case")
     parser.add_argument("--runs", type=int, default=0)
     parser.add_argument("--baseline-bench", help="paired comparison baseline nxrt-bench (A)")
     parser.add_argument("--baseline-library", help="paired comparison baseline Drift plugin (A)")
     options = parser.parse_args()
+    if options.repeat < 1 or (options.repeat > 1 and (
+            options.runs <= 0 or options.baseline_bench or options.fixtures or options.replay_log)):
+        parser.error("use positive --repeat with a single timed build and standard cases")
     if options.replay_log:
         if any((options.fixtures, options.bench, options.library, options.runs,
                 options.baseline_bench, options.baseline_library)):
             parser.error("--replay-log reads a saved test log and takes no benchmark options")
         replay_summary(options.replay_log)
         raise SystemExit(0)
-    if options.baseline_bench or options.baseline_library:
-        if not (options.baseline_bench and options.baseline_library and
-                options.runs > 0 and not options.fixtures):
-            parser.error("paired comparison requires both baseline paths and --runs > 0 without --fixtures")
+    if (options.baseline_bench or options.baseline_library) and not (
+            options.baseline_bench and options.baseline_library and options.runs > 0 and not options.fixtures):
+        parser.error("paired comparison requires both baseline paths and --runs > 0 without --fixtures")
     if options.fixtures:
         options.fixtures.mkdir(parents=True, exist_ok=True)
         run_suite(options, options.fixtures)

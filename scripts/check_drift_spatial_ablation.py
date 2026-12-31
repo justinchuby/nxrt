@@ -8,9 +8,9 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-from onnx import helper as h, save
-
-from ablation_outputs import paired_timings, reference_args
+from ablation_outputs import paired_timings, reference_args, repeated_timings
+from onnx import helper as h
+from onnx import save
 
 
 def cases():
@@ -60,7 +60,7 @@ def check(args, root, rule, feeds, mid, output, nodes, init):
         cmd.extend(["--runs", str(args.runs), "--warmup", "5"])
     else:
         cmd.append("--verify-only")
-    if args.baseline_library:
+    if args.baseline_library or args.repeat > 1:
         cmd.append("--output-digest")
     arrays = {}
     for name, shape in feeds.items():
@@ -71,16 +71,18 @@ def check(args, root, rule, feeds, mid, output, nodes, init):
     # Run the public graph independently, before either plugin is loaded.
     cmd.extend(reference_args(proto, arrays, root))
     source = ["::" + node.op_type for node in nodes]
-    order = "ABBA" if args.baseline_library else "B"
+    order = "ABBA" if args.baseline_library else "B" * args.repeat
     trials = [measure(args, args.baseline_library if arm == "A" else args.library,
                       cmd, key, source) for arm in order]
     control, evidence = trials[0]
-    result = dict(model=model.name, rule=key, max_abs=control["max_abs"],
-                  reference_max_abs=control["reference_max_abs"], reloaded_outputs=1)
-    if args.baseline_library:
+    result = {"model": model.name, "rule": key, "max_abs": control["max_abs"],
+                  "reference_max_abs": control["reference_max_abs"], "reloaded_outputs": 1}
+    if args.baseline_library or args.repeat > 1:
         if any(trace != evidence for _, trace in trials[1:]):
             raise RuntimeError(f"{model.name} changed plans, rule counts or numerical errors")
-        result.update(paired_timings((row for row, _ in trials), order, 1))
+        rows = [row for row, _ in trials]
+        result.update(paired_timings(rows, order, 1) if args.baseline_library
+                      else repeated_timings(rows, args.runs, 1))
     elif args.runs:
         if "kernel_cache" in control:
             result["kernel_cache"] = control["kernel_cache"]
@@ -95,8 +97,10 @@ def measure(args, library, cmd, key, source):
     command = [args.bench, "ablate", "--ep", "ml_drift", "--plugin", "--library", library, *cmd]
     run = subprocess.run(command, env=env, text=True, capture_output=True, check=False)
     if run.returncode:
-        raise RuntimeError(f"{key}: {run.stderr} {run.stdout}")
+        raise RuntimeError(f"{key}: bench exit {run.returncode}: {run.stderr} {run.stdout}")
     active, control, replay = map(json.loads, run.stdout.splitlines())
+    if args.runs and active["profile"] != "release":
+        raise RuntimeError("timed Drift evidence requires a release bench")
     rows = active, control, replay
     stats = [row["stats"][key] for row in rows]
     # These are physical choices. Both nodes survive, including on fresh reload.
@@ -118,9 +122,12 @@ if __name__ == "__main__":
     parser.add_argument("--bench", required=True)
     parser.add_argument("--library", required=True, help="Drift plugin built with fusion-ablation")
     parser.add_argument("--baseline-library", help="compare plugin A to --library B in ABBA order")
+    parser.add_argument("--repeat", type=int, default=1, help="fresh bench processes per case")
     parser.add_argument("--runs", type=int, default=0, help="time each arm after verification")
     with tempfile.TemporaryDirectory() as tmp:
         options = parser.parse_args()
+        if options.runs < 0 or options.repeat < 1 or (options.repeat > 1 and (options.runs <= 0 or options.baseline_library)):
+            parser.error("use positive --repeat with a single timed build and standard cases")
         if options.baseline_library and options.runs <= 0:
             parser.error("paired timings require positive --runs")
         for fixture in cases():

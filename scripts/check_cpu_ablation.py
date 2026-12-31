@@ -9,7 +9,12 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-from ablation_outputs import paired_outputs, paired_timings, reference_args
+from ablation_outputs import (
+    paired_outputs,
+    paired_timings,
+    reference_args,
+    repeated_timings,
+)
 from onnx import TensorProto, load, numpy_helper, save
 from onnx import helper as h
 
@@ -464,7 +469,7 @@ def measure(args, inputs, kind, bench, *, siblings=False, workers=None):
         "0",
         *inputs,
     ]
-    if args.baseline_bench:
+    if args.baseline_bench or args.repeat > 1:
         cmd.append("--output-digest")
     if args.runs:
         cmd.extend(["--runs", str(args.runs), "--warmup", "15"])
@@ -505,7 +510,7 @@ def measure(args, inputs, kind, bench, *, siblings=False, workers=None):
 
 
 def check(args, root, kind):
-    order = "ABBA" if args.baseline_bench else "B"
+    order = "ABBA" if args.baseline_bench else "B" * args.repeat
     inputs = case(kind, root, args.projection_pairs)
     # Exercise the long rule even on small ARM runners. The separate
     # selection sweep covers the worker-dependent choice of program.
@@ -522,12 +527,16 @@ def check(args, root, kind):
     if workers is not None:
         row["workers"] = workers
     row["reference_max_abs"] = control["reference_max_abs"]
-    if args.baseline_bench:
+    if args.baseline_bench or args.repeat > 1:
         if any(trace != evidence for _, trace in trials[1:]):
             raise RuntimeError("build profile, plan, rule counts, output count or maximum error changed")
-        row.update(paired_timings((result for result, _ in trials), order, outputs))
-        for key in ("default_startup", "disabled_startup"):
-            row[key] = [result[key] for result, _ in trials]
+        rows = [result for result, _ in trials]
+        if args.baseline_bench:
+            row.update(paired_timings(rows, order, outputs))
+            for key in ("default_startup", "disabled_startup"):
+                row[key] = [result[key] for result in rows]
+        else:
+            row.update(repeated_timings(rows, args.runs, outputs))
     elif args.runs:
         if "kernel_cache" in control:
             row["kernel_cache"] = control["kernel_cache"]
@@ -608,6 +617,7 @@ def reject_bad_references(bench, root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench", required=True)
+    parser.add_argument("--repeat", type=int, default=1, help="fresh bench processes per case")
     parser.add_argument("--runs", type=int, default=0)
     parser.add_argument("--baseline-bench", help="compare baseline A to --bench B in ABBA order")
     parser.add_argument("--projection-pairs", type=int, default=2,
@@ -615,6 +625,9 @@ if __name__ == "__main__":
     parser.add_argument("--q8-selection", action="store_true",
                         help="check AArch64 FP16+dotprod worker selection against a pre-policy baseline")
     options = parser.parse_args()
+    if options.repeat < 1 or (options.repeat > 1 and (
+            options.runs <= 0 or options.baseline_bench or options.q8_selection)):
+        parser.error("use positive --repeat with a single timed build and standard cases")
     if options.runs < 0:
         parser.error("--runs must be nonnegative")
     if options.projection_pairs < 1:
