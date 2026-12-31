@@ -67,6 +67,8 @@ fn nbits_bias_rule(domain: &str) -> RecognitionRule {
 
 /// Immutable admission facts for the proposed output-side Add.
 pub struct ProjectionBias {
+    /// Inspect the producer before moving its bias across a rounding boundary.
+    pub projection: NodeId,
     pub group_index: Option<ValueId>,
     pub bias: ValueId,
     pub result: ValueId,
@@ -138,6 +140,7 @@ pub fn rewrite_matmul_nbits_bias(
                 continue;
             }
             let proposal = ProjectionBias {
+                projection,
                 group_index: p.inputs().get(4).copied().flatten(),
                 bias,
                 result,

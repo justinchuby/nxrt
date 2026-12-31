@@ -165,6 +165,18 @@ fn cuda_graph_passes_respect_policy_and_reload() {
     let mut covered = BTreeSet::new();
     let mut probe = |rule: Fusion, source: Graph, native| {
         assert!(covered.insert(rule.clone()));
+        if [
+            Rules::CudaGateUpSwiGluFusion,
+            Rules::CudaMatMulNBitsBiasFusion,
+            Rules::CudaSkipRmsNormMatMulFusion,
+            Rules::CudaQkvProjectionFusion,
+        ]
+        .contains(&rule)
+        {
+            let mut private = source.clone();
+            private_projections(&mut private, 1);
+            check(rule.clone(), private, native);
+        }
         check(rule, source, native);
     };
     use super::super::half_weight_matmul_tests::{graph_with, matmul_of_transposed_cast};

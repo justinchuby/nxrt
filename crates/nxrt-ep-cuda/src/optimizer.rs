@@ -15,9 +15,37 @@ use crate::CUDA_DOMAIN;
 use crate::kernels::elementwise::{DECOMPOSED_SILU_DTYPES, DECOMPOSED_SILU_OP};
 
 static QUANTIZED_PROJECTION: LazyLock<Pattern> = LazyLock::new(|| {
-    Pattern::parse_native("(args:slots[0:*]) => return com.microsoft.MatMulNBits(...args)")
-        .expect("built-in quantized projection pattern must compile; fix its textual definition")
+    Pattern::parse_native(&format!(
+        "(args:slots[0:*]) => {{
+        y = com.microsoft.MatMulNBits(...args) | {}::MatMulNBits(...args)
+        return y
+    }}",
+        nxrt_ir::RUNTIME_DOMAIN
+    ))
+    .expect("built-in quantized projection pattern must compile; fix its textual definition")
 });
+
+// The affine conversion can request a narrow weight store before the
+// product. CUDA dequantizes inside its GEMV and cannot promise that store.
+pub(crate) fn native_projection_geometry(node: &Node) -> bool {
+    [
+        "weight_prepacked",
+        nxrt_optimizer::quantized_matmul::ROUND_AFFINE_WEIGHTS,
+    ]
+    .iter()
+    .all(|name| node.attr(name).is_none_or(|v| v.as_int() == Some(0)))
+}
+
+// Do not infer a future Native wire revision from the operation name.
+fn supported_projection_revision(graph: &Graph, id: NodeId) -> bool {
+    let node = graph.node(id);
+    node.domain() == MICROSOFT_DOMAIN
+        || (node.domain() == nxrt_ir::RUNTIME_DOMAIN
+            && graph.effective_opset(node) == Some(1)
+            && native_projection_geometry(node)
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact())
+}
 
 static CAST: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::parse_ort("(x) => { out = Cast(x); return out }")
@@ -216,12 +244,13 @@ pub(crate) fn round_sigmoid(n: &Node) -> bool {
 }
 
 static GATE_UP_SWIGLU: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    let private = nxrt_ir::RUNTIME_DOMAIN;
     RecognitionRule::parse(
         "CUDA gate/up SwiGLU",
         &format!(
             "(x, gs:slots[0:*], us:slots[0:*]) => {{
-            gate = com.microsoft.MatMulNBits(x, ...gs)
-            up = com.microsoft.MatMulNBits(x, ...us)
+            gate = com.microsoft.MatMulNBits(x, ...gs) | {private}::MatMulNBits(x, ...gs)
+            up = com.microsoft.MatMulNBits(x, ...us) | {private}::MatMulNBits(x, ...us)
             out = Mul(gate, up) | SwiGLU(gate, up) | {CUDA_DOMAIN}::{SILU_MUL_OP}(gate, up)
             return out
         }}"
@@ -2604,22 +2633,33 @@ impl OptimizationPass for CudaMatMulNBitsBiasFusion {
         "CudaMatMulNBitsBiasFusion"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        rewrite_matmul_nbits_bias(
-            "com.microsoft",
-            None,
-            graph,
-            |g, op| {
-                // Group indices have no fused launch. Capture requires a persistent bank.
-                op.group_index.is_none()
-                    && g.is_constant_initializer(op.bias)
-                    && !StandaloneCudaRewrite::protects_uses_of(g, op.result)
-            },
-            |n| {
-                n.attributes
-                    .insert(MATMUL_NBITS_FOLDED_BIAS_ATTR.into(), Attribute::Int(1));
-            },
-        )
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        // These folds attach CUDA-only rounding or gamma metadata.
+        if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
+        for domain in [MICROSOFT_DOMAIN, nxrt_ir::RUNTIME_DOMAIN] {
+            if graph.opset_import(domain).is_none() {
+                continue;
+            }
+            rewrite_matmul_nbits_bias(
+                domain,
+                None,
+                graph,
+                |g, op| {
+                    // Group indices have no fused launch. Capture requires a persistent bank.
+                    supported_projection_revision(g, op.projection)
+                        && op.group_index.is_none()
+                        && g.is_constant_initializer(op.bias)
+                        && !StandaloneCudaRewrite::protects_uses_of(g, op.result)
+                },
+                |n| {
+                    n.attributes
+                        .insert(MATMUL_NBITS_FOLDED_BIAS_ATTR.into(), Attribute::Int(1));
+                },
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -2854,7 +2894,11 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
         "CudaSkipRmsNormMatMulFusion"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        // These folds attach CUDA-only rounding or gamma metadata.
+        if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
         let projections: std::collections::HashSet<NodeId> = {
             let session = MatchSession::new(graph)?;
             session
@@ -2867,6 +2911,7 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
                 )?
                 .into_iter()
                 .map(|matched| matched.nodes()[0])
+                .filter(|&id| supported_projection_revision(graph, id))
                 .collect()
         };
         let norm_nodes: Vec<NodeId> = graph
@@ -3264,7 +3309,7 @@ impl CudaSkipRmsNormMatMulFusion {
             .ok_or("no producer")?;
         let node = graph.try_node(producer).ok_or("producer missing")?;
         if !projections.contains(&producer) {
-            return Err("producer is not a com.microsoft MatMulNBits");
+            return Err("producer is not a supported MatMulNBits");
         }
         if paired(node) {
             return Err("producer already carries the gate/up SwiGLU fusion");
@@ -3547,12 +3592,17 @@ impl OptimizationPass for CudaGateUpSwiGluFusion {
                 {
                     return Ok(None);
                 }
-                Ok(self.plan_fuse(
-                    graph,
-                    mul_id,
-                    capture_node(matched, "gate")?,
-                    capture_node(matched, "up")?,
-                ))
+                let gate = capture_node(matched, "gate")?;
+                let up = capture_node(matched, "up")?;
+                if graph.node(gate).domain() != graph.node(up).domain()
+                    || !supported_projection_revision(graph, gate)
+                    || !supported_projection_revision(graph, up)
+                    || (matches!(self.0, CudaRewriteTarget::OrtPlugin)
+                        && graph.node(gate).domain() != MICROSOFT_DOMAIN)
+                {
+                    return Ok(None);
+                }
+                Ok(self.plan_fuse(graph, mul_id, gate, up))
             },
             |graph, plan| {
                 // Reuse the `Mul` node's slot (and its already-inferred `[.., N]`
@@ -3951,7 +4001,14 @@ impl CudaQkvProjectionFusion {
         k_mm: NodeId,
         v_mm: NodeId,
     ) -> Option<QkvFusionPlan> {
-        if q_mm == k_mm || q_mm == v_mm || k_mm == v_mm {
+        if q_mm == k_mm
+            || q_mm == v_mm
+            || k_mm == v_mm
+            || [q_mm, k_mm, v_mm].into_iter().any(|id| {
+                !supported_projection_revision(graph, id)
+                    || graph.node(id).domain() != graph.node(q_mm).domain()
+            })
+        {
             return None;
         }
 
@@ -4161,7 +4218,7 @@ impl CudaQkvProjectionFusion {
             fused_inputs.push(Some(zero));
         }
         let mut fused_matmul = Node::new(NodeId(0), "MatMulNBits", fused_inputs, vec![fused_out]);
-        fused_matmul.set_domain(MICROSOFT_DOMAIN);
+        fused_matmul.set_domain(graph.node(q.matmul).domain());
         fused_matmul.version = version;
         fused_matmul.attributes = attributes;
         graph.insert_node(fused_matmul);
@@ -6703,6 +6760,103 @@ mod tests {
         ));
         graph.add_output(out);
         (graph, extra)
+    }
+
+    fn private_projections(graph: &mut Graph, revision: u64) {
+        graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, revision);
+        let ids: Vec<_> = graph
+            .nodes()
+            .iter()
+            .filter_map(|(id, node)| (node.op_type == "MatMulNBits").then_some(id))
+            .collect();
+        assert!(!ids.is_empty());
+        for id in ids {
+            graph.node_mut(id).set_domain(nxrt_ir::RUNTIME_DOMAIN);
+        }
+    }
+
+    #[test]
+    fn native_projection_rewrites_preserve_private_revision_and_reject_unknown_versions() {
+        for revision in [1, 2] {
+            let mut bias = qkv_bias_graph(DataType::Float16, 1152, true);
+            private_projections(&mut bias, revision);
+            let mut rounded = bias.clone();
+            let id = rounded
+                .nodes()
+                .iter()
+                .find(|(_, n)| n.op_type == "MatMulNBits")
+                .unwrap()
+                .0;
+            rounded.node_mut(id).attributes_mut().insert(
+                nxrt_optimizer::quantized_matmul::ROUND_AFFINE_WEIGHTS.into(),
+                Attribute::Int(1),
+            );
+            CudaMatMulNBitsBiasFusion
+                .run(&mut rounded, &PassContext::new())
+                .unwrap();
+            assert_eq!(rounded.num_nodes(), 2);
+            let mut portable = bias.clone();
+            CudaMatMulNBitsBiasFusion
+                .run(&mut portable, &PassContext::new().with_serializable_graph())
+                .unwrap();
+            assert_eq!(portable.num_nodes(), 2);
+            CudaMatMulNBitsBiasFusion
+                .run(&mut bias, &PassContext::new())
+                .unwrap();
+            assert_eq!(bias.num_nodes(), if revision == 1 { 1 } else { 2 });
+            let projection = bias
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "MatMulNBits")
+                .unwrap();
+            assert_eq!(projection.domain(), nxrt_ir::RUNTIME_DOMAIN);
+            assert_eq!(
+                projection.inputs().get(5).is_some_and(Option::is_some),
+                revision == 1
+            );
+
+            let mut pair = standard_gate_up(128, 128, DataType::Float16);
+            private_projections(&mut pair, revision);
+            CudaGateUpSwiGluFusion(CudaRewriteTarget::Standalone)
+                .run(&mut pair, &PassContext::new())
+                .unwrap();
+            assert_eq!(pair.nodes().values().any(native_pair), revision == 1);
+
+            let mut rms =
+                skip_rms_graph(RMSNORM_FUSION_MIN_HIDDEN, RMSNORM_FUSION_MIN_HIDDEN + 256);
+            private_projections(&mut rms, revision);
+            let mut portable = rms.clone();
+            CudaSkipRmsNormMatMulFusion::default()
+                .run(&mut portable, &PassContext::new().with_serializable_graph())
+                .unwrap();
+            assert_eq!(portable.num_nodes(), rms.num_nodes());
+            CudaSkipRmsNormMatMulFusion::default()
+                .run(&mut rms, &PassContext::new())
+                .unwrap();
+            assert_eq!(
+                rms.nodes()
+                    .values()
+                    .any(|n| n.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_some()),
+                revision == 1
+            );
+
+            let mut qkv = qkv_graph(64, 8, 4, 4, true).graph;
+            private_projections(&mut qkv, revision);
+            CudaQkvProjectionFusion
+                .fuse_all(&mut qkv, &PassContext::new())
+                .unwrap();
+            let projections: Vec<_> = qkv
+                .nodes()
+                .values()
+                .filter(|n| n.op_type == "MatMulNBits")
+                .collect();
+            assert_eq!(projections.len(), if revision == 1 { 1 } else { 3 });
+            assert!(
+                projections
+                    .iter()
+                    .all(|n| n.domain() == nxrt_ir::RUNTIME_DOMAIN)
+            );
+        }
     }
 
     #[test]
