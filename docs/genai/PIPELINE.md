@@ -8,8 +8,7 @@ assigns placement; it is never serialized in metadata.
 
 See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the v2 architecture.
 
-The normative contract is
-[INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md).
+See the [inference metadata specification](../../specs/INFERENCE_METADATA.md).
 
 Components perform tensor and policy math. A component may be ONNX, native, or a
 runtime binding; each contract declares an equivalence class

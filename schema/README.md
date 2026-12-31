@@ -6,7 +6,7 @@ file by hand.
 
 See the [workflow design](../docs/architecture/INFERENCE_METADATA.md) for how a host uses these declarations.
 The normative contract these types encode is
-[docs/genai/INFERENCE_METADATA_DECISIONS.md](../docs/genai/INFERENCE_METADATA_DECISIONS.md).
+[specs/INFERENCE_METADATA.md](../specs/INFERENCE_METADATA.md).
 JSON Schema is useful for authoring, but it does not express the semantic
 invariants — row-scope derivability, effect/speculation bounds, state lifetimes,
 cache dependencies. `validate_metadata` is authoritative:

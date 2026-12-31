@@ -1,7 +1,7 @@
 # Hugging Face inference-metadata examples: operational audit
 
 > **Archived.** This page records earlier work. For current guidance see
-> [Inference metadata](../../genai/INFERENCE_METADATA_DECISIONS.md).
+> [Inference metadata](../../../specs/INFERENCE_METADATA.md).
 
 Live static audit completed at `2026-08-27T19:06:51.564789+00:00` against the
 public collection API:

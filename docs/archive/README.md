@@ -71,7 +71,7 @@ Dated benchmark reports and validation receipts stay with their evidence under
 
 | Earlier work | Current reading |
 |---|---|
-| [`HUGGINGFACE_METADATA_EXAMPLES_OPERATIONAL_AUDIT.md`](genai/HUGGINGFACE_METADATA_EXAMPLES_OPERATIONAL_AUDIT.md) | [Inference metadata](../genai/INFERENCE_METADATA_DECISIONS.md) |
+| [`HUGGINGFACE_METADATA_EXAMPLES_OPERATIONAL_AUDIT.md`](genai/HUGGINGFACE_METADATA_EXAMPLES_OPERATIONAL_AUDIT.md) | [Inference metadata](../../specs/INFERENCE_METADATA.md) |
 | [`NATIVE_BATCH_DECODE_2B_IMPL_SCOPING.md`](genai/NATIVE_BATCH_DECODE_2B_IMPL_SCOPING.md) | [Workflow pipeline](../genai/PIPELINE.md) |
 | [`SCHEDULING.md`](genai/SCHEDULING.md) | [Host scheduling](../architecture/decisions/host.md) |
 

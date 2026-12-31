@@ -413,7 +413,7 @@ compatibility keys use `output.row.<position>`, but consumers use the structured
 than parsing those names. Metadata never serializes a row identity — no `row_ids`, no `slot_ids`,
 no `request_epochs`. Under compaction the runtime applies one permutation to every request-aligned
 value and every row-scoped component, and associates output rows with requests through its own API.
-See [INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md#8-batching-varlen-and-paged-attention).
+See [inference metadata specification](../../specs/INFERENCE_METADATA.md#8-batching-varlen-and-paged-attention).
 
 ONNX port contracts may be omitted when the artifact is authoritative. Declare only semantic
 bindings, bounds/overrides, cross-component constraints, or adapter ports that ONNX cannot describe.
@@ -840,7 +840,7 @@ replaces `shared_buffer`: it states whether the graph is correct when past and p
 memory — a property of the graph, not a request to use one buffer — and defaults to `forbidden`.
 Legacy top-level `kv_cache` and `model.runtime_configurable.kv_cache` hints
 are rejected. See
-[INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md#12-state).
+[inference metadata specification](../../specs/INFERENCE_METADATA.md#12-state).
 Bare decoder documents use ordinary functional past/present dataflow; metadata attention family,
 dtype strings, or artifact custom-metadata tags never select shared-buffer execution. Explicit
 low-level ORT shared-buffer and static-cache APIs remain available as generic mechanisms, but are

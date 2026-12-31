@@ -9,8 +9,7 @@ and speculative decoding.
 
 See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the v2 architecture.
 
-For the normative contract, see
-[`INFERENCE_METADATA_DECISIONS.md`](INFERENCE_METADATA_DECISIONS.md).
+See the [inference metadata specification](../../specs/INFERENCE_METADATA.md).
 For the JSON Schema, see
 [`schema/inference_metadata.schema.json`](../../schema/inference_metadata.schema.json).
 

@@ -1,8 +1,8 @@
 # Inference metadata and workflow design
 
-Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T08:10:54-08:00`
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T08:18:34-08:00`
 
-**Current wire contract · `schema_version: v2`** · [Normative details](../genai/INFERENCE_METADATA_DECISIONS.md) · [Authoring guide](../genai/AUTHORING_GUIDE.md) · [Generated schema](../../schema/inference_metadata.schema.json)
+**Current wire contract · `schema_version: v2`** · [Normative details](../../specs/INFERENCE_METADATA.md) · [Authoring guide](../genai/AUTHORING_GUIDE.md) · [Generated schema](../../schema/inference_metadata.schema.json)
 
 Give a host a text encoder, a denoiser and an image decoder. It can load
 all three and still have no idea how many times to invoke the denoiser,
