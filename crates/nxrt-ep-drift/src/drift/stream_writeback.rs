@@ -14,8 +14,8 @@ use nxrt_optimizer::recognition::{capture_node, capture_value};
 use super::builder::{Builder, Tensor, Value};
 use super::graph::{constant_i64, logical_shape, tensor};
 use super::rewrite::{
-    apply_closed_replacements, closed_options, compile_pattern, compile_rule, drift_node,
-    is_drift_op, no_artifacts_or_overload, structural_options,
+    apply_closed_replacements, closed_options, compile_pattern, compile_rule, is_drift_op,
+    no_artifacts_or_overload, structural_options,
 };
 use super::{DRIFT_DOMAIN, Result};
 
@@ -172,11 +172,17 @@ fn recognize(
             source_nodes.pop();
         }
     }
-    let mut replacement = drift_node(add.id(), OP, inputs, vec![output]);
-    replacement.attributes.insert(
-        "order".into(),
-        Attribute::Int(i64::from(original_first) | (i64::from(block_first) << 1)),
-    );
+    let mut replacement = super::graph::stream_calls::UpdatePorts {
+        original,
+        block: inputs[1]?,
+        gates,
+        other: inputs.get(3).copied().flatten(),
+        output,
+        order: i64::from(original_first) | (i64::from(block_first) << 1),
+    }
+    .into_node()
+    .with_inputs(inputs);
+    replacement.set_id(add.id());
     Some(ClosedReplacement {
         source_nodes,
         replacement,
@@ -571,15 +577,14 @@ fn recognize_mix(
         return None;
     }
     let gate_first = mul.inputs()[0] == Some(gate);
-    let mut replacement = drift_node(
-        mean.id(),
-        MIX_OP,
-        vec![Some(projected), Some(input)],
-        vec![output],
-    );
-    replacement
-        .attributes
-        .insert("gate_first".into(), Attribute::Int(i64::from(gate_first)));
+    let mut replacement = super::graph::stream_calls::Mix {
+        projection: projected,
+        input,
+        output,
+        gate_first: i64::from(gate_first),
+    }
+    .into_node();
+    replacement.set_id(mean.id());
     Some((replacement, [sigmoid.id(), mul.id(), reshape.id()]))
 }
 
@@ -1519,25 +1524,16 @@ impl OptimizationPass for FuseProjectionSlices {
                     continue;
                 }
                 claimed.extend(source_nodes.iter().copied());
-                let mut replacement = drift_node(
-                    head.head_div,
-                    PROJECTION_SLICES_OP,
-                    vec![Some(source)],
-                    outputs.to_vec(),
-                );
-                replacement.attributes.insert(
-                    "divisor_bits".into(),
-                    Attribute::Int(i64::from(head.divisor)),
-                );
-                replacement.attributes.insert(
-                    "multiplier_bits".into(),
-                    Attribute::Int(i64::from(multiplier.to_bits())),
-                );
-                if head.swish {
-                    replacement
-                        .attributes
-                        .insert("swish".into(), Attribute::Int(1));
+                let mut replacement = super::graph::stream_calls::Slices {
+                    input: source,
+                    normalized: head.normalized,
+                    gate,
+                    divisor_bits: i64::from(head.divisor),
+                    multiplier_bits: i64::from(multiplier.to_bits()),
+                    swish: i64::from(head.swish),
                 }
+                .into_node();
+                replacement.set_id(head.head_div);
                 replacements.push(ClosedReplacement {
                     source_nodes,
                     replacement,
@@ -1557,23 +1553,29 @@ impl OptimizationPass for FuseProjectionSlices {
 
 pub(super) fn emit_projection_slices(
     builder: &mut Builder,
-    node: &Node,
+    op: super::graph::stream_calls::Slices,
     input: &Value,
     normalized: Tensor,
     gate: Tensor,
 ) -> Result<Vec<Value>> {
-    let divisor = node
-        .attr("divisor_bits")
-        .and_then(|v| v.as_int())
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| super::invalid("paired stream projection requires a divisor"))?;
-    let multiplier = node
-        .attr("multiplier_bits")
-        .and_then(|v| v.as_int())
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| super::invalid("paired stream projection requires a gate multiplier"))?;
-    let slices = normalized.shape()[3] / 4;
-    let low_rank_write = if node.attr("swish").and_then(|v| v.as_int()) == Some(1) {
+    let divisor = op.divisor_bits as u32;
+    let multiplier = op.multiplier_bits as u32;
+    let [1, 1, 1, width] = normalized.shape() else {
+        return Err(super::invalid(
+            "paired stream projection needs one normalized row",
+        ));
+    };
+    if !matches!(input.shape(),[1,1,1,n] if n>=4 && width<=n-4)
+        || width <= 0
+        || width % 4 != 0
+        || gate.shape() != [1, 1, 1, 4]
+    {
+        return Err(super::invalid(
+            "paired stream projection requires an aligned head followed by a full four-element gate",
+        ));
+    }
+    let slices = width / 4;
+    let low_rank_write = if op.swish == 1 {
         r#"
   float4 result;
   {

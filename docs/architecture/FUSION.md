@@ -1529,6 +1529,24 @@ attention inputs. Remaining unsupported mixed graphs still need planning.
 These checks do not establish ablation, speed or cross-device coverage
 for every signature. Serialization and export pruning are test-only.
 
+#### Stream and visibility replay
+
+[Typed stream calls](../../crates/nxrt-ep-drift/src/drift/graph/fixed/streams.rs)
+also cover the source rewrites `StreamProjectionSlices`, `StreamMix`,
+`StreamWriteback` and `IndexVisibility`. Check these contracts before
+considering larger regions. A projection must contain all four gate lanes
+after its normalized head, even if allocation padding would hide a short
+row. The mask stays internal to Drift. An explicit BOOL to FP32 Cast can
+expose it through the floating point graph boundary.
+
+[Combined tests](../../crates/nxrt-ep-drift/src/drift/graph/fixed/streams/tests.rs)
+mutate serialized contracts and execute all four calls on Metal after
+reload. The discovery counter must stay unchanged. The projection test
+in `decoder_block.rs` also serializes the actual winner with Swish and
+compares both outputs to a graph with an observable intermediate.
+The combined fixture tests dispatch and values. Source rule hit counts
+and latency require separate measurements.
+
 #### Spatial controls
 
 `metal_spatial_source_ablation` compiles the same FP32 source with and

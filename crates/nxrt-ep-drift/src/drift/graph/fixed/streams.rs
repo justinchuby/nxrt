@@ -197,8 +197,143 @@ impl nxrt_ep_api::registry::KernelSpec for Update {
         p.valid(g).is_some()
     }
 }
+// These four calls may still join a larger region during source planning.
+// Their standalone and replay contracts must also be complete without it.
+nxrt_ir::define_operator!(pub(in crate::drift) Slices,crate::drift::DRIFT_DOMAIN,"StreamProjectionSlices",1,
+ inputs [input],optional [],outputs [normalized,gate],optional [],
+ attributes [divisor_bits:i64="divisor_bits"=>return None,multiplier_bits:i64="multiplier_bits"=>return None,swish:i64="swish"=>0]);
+nxrt_ir::define_operator!(pub(in crate::drift) Mix,crate::drift::DRIFT_DOMAIN,"StreamMix",1,
+ inputs [projection,input],optional [],outputs [output],optional [],
+ attributes [gate_first:i64="gate_first"=>return None]);
+nxrt_ir::define_operator!(pub(in crate::drift) UpdatePorts,crate::drift::DRIFT_DOMAIN,"StreamWriteback",1,
+ inputs [original,block,gates],optional [other],outputs [output],optional [],
+ attributes [order:i64="order"=>return None]);
+nxrt_ir::define_operator!(pub(in crate::drift) Visibility,crate::drift::DRIFT_DOMAIN,"IndexVisibility",1,
+ inputs [indices],optional [],outputs [mask],optional [],attributes []);
+
+fn activation(g: &Graph, v: ValueId) -> Option<Vec<usize>> {
+    let value = g.try_value(v)?;
+    if value.dtype() != DataType::Float32 {
+        return None;
+    }
+    tensor(g, v).ok()?;
+    logical_shape(g, v).ok()
+}
+
+struct SliceKernel;
+impl nxrt_ep_api::registry::KernelSpec for SliceKernel {
+    type Op<'g> = Slices;
+    type Context = Graph;
+    fn admits(&self, p: &Slices, g: &Graph) -> bool {
+        let Some(div) = divisor(p.divisor_bits) else {
+            return false;
+        };
+        let Ok(mul) = u32::try_from(p.multiplier_bits) else {
+            return false;
+        };
+        if f32::from_bits(div) <= 0.
+            || !f32::from_bits(mul).is_finite()
+            || !matches!(p.swish, 0 | 1)
+            || p.normalized == p.gate
+        {
+            return false;
+        }
+        let row = |id| {
+            let shape = activation(g, id)?;
+            let (&width, prefix) = shape.split_last()?;
+            (prefix.iter().all(|&d| d == 1) && width > 0).then_some(width)
+        };
+        // Lane zero always reads a complete float4 immediately after the head.
+        matches!((row(p.input),row(p.normalized),row(p.gate)),(Some(src),Some(head),Some(4)) if head.is_multiple_of(4) && head.checked_add(4).is_some_and(|end|end<=src))
+    }
+}
+
+struct MixKernel;
+impl nxrt_ep_api::registry::KernelSpec for MixKernel {
+    type Op<'g> = Mix;
+    type Context = Graph;
+    fn admits(&self, p: &Mix, g: &Graph) -> bool {
+        let (Some(input), Some(output)) = (activation(g, p.input), activation(g, p.output)) else {
+            return false;
+        };
+        let (Some((&flat, x)), Some((&width, y))) = (input.split_last(), output.split_last())
+        else {
+            return false;
+        };
+        matches!(p.gate_first, 0 | 1)
+            && x == y
+            && width > 0
+            && width.is_multiple_of(4)
+            && flat.is_multiple_of(width)
+            && (2..=8).contains(&(flat / width))
+            && activation(g, p.projection).as_ref() == Some(&input)
+    }
+}
+
+impl UpdatePorts {
+    fn write(self) -> Write {
+        Write {
+            original: self.original,
+            block: self.block,
+            gates: self.gates,
+            extra: self.other,
+            second: None,
+            output: self.output,
+            raw: None,
+            order: self.order,
+            gate_offset: -1,
+            divisor_bits: 0,
+            multiplier_bits: 0,
+            epsilon: -1.,
+        }
+    }
+}
+struct PlainUpdate;
+impl nxrt_ep_api::registry::KernelSpec for PlainUpdate {
+    type Op<'g> = UpdatePorts;
+    type Context = Graph;
+    fn admits(&self, p: &UpdatePorts, g: &Graph) -> bool {
+        if p.write().valid(g).is_none() {
+            return false;
+        }
+        let shape = g.value(p.output).shape();
+        (2..=4).contains(&shape.len())
+            && g.value(p.original).shape() == shape
+            && [Some(p.block), Some(p.gates), p.other]
+                .into_iter()
+                .flatten()
+                .all(|v| {
+                    let other = g.value(v).shape();
+                    other.len() == shape.len()
+                        && other[..shape.len() - 1] == shape[..shape.len() - 1]
+                })
+    }
+}
+
+struct VisibilityKernel;
+impl nxrt_ep_api::registry::KernelSpec for VisibilityKernel {
+    type Op<'g> = Visibility;
+    type Context = Graph;
+    fn admits(&self, p: &Visibility, g: &Graph) -> bool {
+        g.value(p.indices).dtype() == DataType::Int64
+            && g.value(p.mask).dtype() == DataType::Bool
+            && matches!((logical_shape(g,p.indices).as_deref(),logical_shape(g,p.mask).as_deref()),
+          (Ok([1,rows,count]),Ok([1,out,width])) if rows==out && *rows>0 && *count>0 && count<=width && *width<=crate::drift::visibility::MAX_WIDTH)
+    }
+}
+
 pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
     match n.op_type.as_str() {
+        "StreamProjectionSlices" => {
+            select_typed_node(&[SliceKernel], g, n, g).map(|k| Kernel::Slices(k.op))
+        }
+        "StreamMix" => select_typed_node(&[MixKernel], g, n, g).map(|k| Kernel::Mix(k.op)),
+        "StreamWriteback" => {
+            select_typed_node(&[PlainUpdate], g, n, g).map(|k| Kernel::Write(k.op.write()))
+        }
+        "IndexVisibility" => {
+            select_typed_node(&[VisibilityKernel], g, n, g).map(|k| Kernel::Visibility(k.op))
+        }
         "StreamTail" => select_typed_node(&[Project], g, n, g)?
             .op
             .decode(g)
@@ -207,3 +342,6 @@ pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -70,6 +70,10 @@ Keep logical projection operands in the signature, including the result of
 any external view. Derive physical bank bindings from the executing graph.
 Test both outputs even when the gate precedes the router in the source.
 
+Check intermediate private calls before any larger region consumes them.
+For streams and visibility, validate logical row lengths before packing.
+Keep BOOL masks internal and test their values through an explicit Cast.
+
 For proposals that a larger kernel can absorb, check policy during selection
 and record a change only when emitting the surviving kernel. Test the
 combined schedule and an input split that restores the smaller kernels.

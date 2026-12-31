@@ -100,6 +100,9 @@ impl<'g> Emitter<'g, '_> {
                     }
                     fixed::Kernel::Expert(op) => self.routed_expert(*op),
                     fixed::Kernel::Tail(op) => self.stream_tail(call, op),
+                    fixed::Kernel::Slices(op) => self.projection_slices(op),
+                    fixed::Kernel::Mix(op) => self.stream_mix(op),
+                    fixed::Kernel::Visibility(op) => self.visibility(op),
                     fixed::Kernel::Write(op) => self.writeback(op),
                     fixed::Kernel::Glu(op) => self.split_gate(call, op, selected),
                     fixed::Kernel::Rotary(op) => self.rotary(
@@ -141,12 +144,10 @@ impl<'g> Emitter<'g, '_> {
             Operation::Reserved => Ok(()),
 
             Operation::SampleLogits => self.sample_logits(id),
-            Operation::ProjectionSlices => self.projection_slices(id),
             Operation::CausalConv => self.causal_conv(id),
             Operation::Recurrence => self.recurrence(id, None),
             Operation::Attention(spec) => self.attention(id, *spec, None),
             Operation::ConvPrefix(prefix) => self.conv_prefix(id, prefix),
-            Operation::Visibility => self.visibility(id),
             Operation::View => self.view(id),
             Operation::Layout => self.layout(id),
             Operation::Standard => self.operator(id),

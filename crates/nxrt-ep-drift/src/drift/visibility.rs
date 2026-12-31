@@ -7,13 +7,13 @@ use nxrt_ir::{Attribute, DataType, Graph, Node, ValueId, WeightRef, as_static_sh
 use nxrt_optimizer::recognition::{capture_node, capture_value};
 
 use super::builder::{Builder, Tensor, Value};
-use super::rewrite::{compile_pattern, drift_node, no_artifacts_or_overload, structural_options};
+use super::rewrite::{compile_pattern, no_artifacts_or_overload, structural_options};
 use super::{DRIFT_DOMAIN, Result};
 
 pub(super) const OP: &str = "IndexVisibility";
 pub(super) const MAX_COMPACT_COUNT: usize = 4096;
 const MAX_THREADGROUP_WIDTH: usize = 65_536;
-const MAX_WIDTH: usize = 1_048_576;
+pub(super) const MAX_WIDTH: usize = 1_048_576;
 
 static INDEX_VISIBILITY: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
@@ -136,7 +136,12 @@ fn recognize(graph: &Graph, matched: &Match<'_>) -> Option<Node> {
     if !zero_base {
         return None;
     }
-    let mut replacement = drift_node(out_node.id(), OP, vec![Some(indices)], vec![output]);
+    let mut replacement = super::graph::stream_calls::Visibility {
+        indices,
+        mask: output,
+    }
+    .into_node();
+    replacement.set_id(out_node.id());
     replacement.name.clone_from(&out_node.name);
     Some(replacement)
 }
