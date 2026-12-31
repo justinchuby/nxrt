@@ -160,21 +160,6 @@ pub(super) fn emit(
     subgroup: bool,
     projection_view: Option<[i32; 3]>,
 ) -> Result<Value> {
-    if is_drift_op(node, crate::drift::visibility::OP) {
-        let ([indices], [Some(index_id)]) = (inputs, node.inputs()) else {
-            return Err(unsupported(node, "index visibility requires one tensor"));
-        };
-        if graph.value(*index_id).dtype() != DataType::Int64
-            || graph.value(output).dtype() != DataType::Bool
-        {
-            return Err(unsupported(
-                node,
-                "index visibility requires INT64 indices and BOOL output",
-            ));
-        }
-        return crate::drift::visibility::emit(builder, indices, tensor(graph, output)?)
-            .map_err(|error| unsupported(node, error));
-    }
     if node.domain() == nxrt_ir::RUNTIME_DOMAIN
         && node.op_type == nxrt_optimizer::rank_histogram::OP
         && node.version == Some(1)
@@ -191,80 +176,6 @@ pub(super) fn emit(
             tensor(graph, output)?,
         )
         .map_err(|error| unsupported(node, error));
-    }
-    if is_drift_op(node, crate::drift::stream_writeback::MIX_OP) {
-        let [projection, input] = inputs else {
-            return Err(unsupported(
-                node,
-                "stream mix requires a projection and input",
-            ));
-        };
-        let Some(order @ (0 | 1)) = node.attr("gate_first").and_then(|value| value.as_int()) else {
-            return Err(unsupported(
-                node,
-                "stream mix requires the original multiply order",
-            ));
-        };
-        if node
-            .input_values()
-            .chain([output])
-            .any(|id| graph.value(id).dtype() != DataType::Float32)
-        {
-            return Err(unsupported(node, "stream mix requires FP32 tensors"));
-        }
-        let gate_first = order == 1;
-        return crate::drift::stream_writeback::emit_mix(
-            builder,
-            projection,
-            input,
-            tensor(graph, output)?,
-            gate_first,
-        );
-    }
-    if is_drift_op(node, crate::drift::stream_writeback::OP) {
-        let (original, block, gates, second_block) = match inputs {
-            [original, block, gates] => (original, block, gates, None),
-            [original, block, gates, second] => (original, block, gates, Some(second)),
-            _ => {
-                return Err(unsupported(
-                    node,
-                    "stream writeback requires three or four inputs",
-                ));
-            }
-        };
-        let expected = tensor(graph, output)?;
-        let order = node
-            .attr("order")
-            .and_then(|value| value.as_int())
-            .ok_or_else(|| {
-                unsupported(node, "stream writeback requires the original operand order")
-            })?;
-        let [batch, height, width, channels] = expected.shape();
-        if channels % 16 != 0
-            || original.shape() != expected.shape()
-            || block.shape() != [batch, height, width, channels / 4]
-            || gates.shape() != [batch, height, width, 4]
-            || second_block.is_some_and(|value| value.shape() != block.shape())
-            || node
-                .input_values()
-                .chain([output])
-                .any(|id| graph.value(id).dtype() != DataType::Float32)
-        {
-            return Err(unsupported(
-                node,
-                "stream writeback requires matching FP32 leading coordinates and four aligned streams",
-            ));
-        }
-        return crate::drift::stream_writeback::emit(
-            builder,
-            original,
-            block,
-            gates,
-            second_block,
-            expected,
-            order,
-            None,
-        );
     }
     if half_projection::is_product(graph, node) {
         let projection = half_projection::Projection::parse(graph, node).ok_or_else(|| {

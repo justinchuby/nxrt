@@ -38,31 +38,34 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn projection_slices(&mut self, id: NodeId) -> Result<()> {
-        let graph = self.plan.graph;
-        let node = graph.node(id);
-        let [Some(input)] = node.inputs() else {
-            return Err(unsupported(
-                node,
-                "paired stream projection expects one input",
-            ));
-        };
-        let [Some(normalized), Some(gate)] = node.outputs() else {
-            return Err(unsupported(
-                node,
-                "paired stream projection expects two outputs",
-            ));
-        };
-        let input = bind_value(graph, &mut self.builder, &mut self.inputs.values, *input)?;
+    pub(super) fn stream_mix(&mut self, op: fixed::streams::Mix) -> Result<()> {
+        let g = self.revision.graph();
+        let mut bind = |v| bind_value(g, &mut self.builder, &mut self.inputs.values, v);
+        let projection = bind(op.projection)?;
+        let input = bind(op.input)?;
+        let y = crate::drift::stream_writeback::emit_mix(
+            &mut self.builder,
+            &projection,
+            &input,
+            tensor(g, op.output)?,
+            op.gate_first == 1,
+        )?;
+        self.inputs.values.insert(op.output, y);
+        Ok(())
+    }
+
+    pub(super) fn projection_slices(&mut self, op: fixed::streams::Slices) -> Result<()> {
+        let graph = self.revision.graph();
+        let input = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.input)?;
         let result = crate::drift::stream_writeback::emit_projection_slices(
             &mut self.builder,
-            node,
+            op,
             &input,
-            tensor(graph, *normalized)?,
-            tensor(graph, *gate)?,
+            tensor(graph, op.normalized)?,
+            tensor(graph, op.gate)?,
         )?;
-        self.inputs.values.insert(*normalized, result[0].clone());
-        self.inputs.values.insert(*gate, result[1].clone());
+        self.inputs.values.insert(op.normalized, result[0].clone());
+        self.inputs.values.insert(op.gate, result[1].clone());
         Ok(())
     }
 

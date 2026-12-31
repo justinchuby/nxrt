@@ -49,6 +49,7 @@ pub(crate) use fixed::FuseRotary;
 use fixed::Q8KvPair;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 pub(in crate::drift) use fixed::check_replay;
+pub(super) use fixed::streams as stream_calls;
 pub(crate) use fixed::{FuseDense, FuseRounded};
 pub(crate) use fixed::{FuseElementsPair, FuseTensorPair};
 pub(crate) use fixed::{
@@ -532,6 +533,9 @@ pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
         | "TokenMajorConv"
         | "LinearAttention"
         | "StreamTail"
+        | "StreamWriteback"
+        | "StreamMix"
+        | "StreamProjectionSlices"
         | "Writeback"
         | "SharedDown"
         | "RoutedExpert"

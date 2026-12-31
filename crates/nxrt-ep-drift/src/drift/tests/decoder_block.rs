@@ -9886,6 +9886,8 @@ fn check_projection_slices(device: Option<Device>) -> anyhow::Result<()> {
     let Some(device) = device else {
         return super::assert_single_shader(&graph);
     };
+    #[cfg(feature = "fusion-ablation")]
+    let graph = crate::drift::graph::replay::bound(graph, "StreamProjectionSlices")?;
     let fused = crate::drift::graph::compile(&device, &graph)?;
     let reference = crate::drift::graph::compile(&device, &observable)?;
     let mut values = vec![

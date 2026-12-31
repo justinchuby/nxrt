@@ -11,7 +11,7 @@ pub(super) mod compound;
 mod rounded;
 pub(super) mod sequence;
 pub(super) mod spatial;
-pub(super) mod streams;
+pub(in crate::drift) mod streams;
 pub(crate) use rounded::FuseRounded;
 pub(super) use rounded::Rounded;
 mod elements_pair;
@@ -171,6 +171,9 @@ pub(super) enum Kernel {
     Expert(Box<compound::Expert>),
     Tail(crate::drift::stream_writeback::ProjectionTail),
     Write(streams::Write),
+    Slices(streams::Slices),
+    Mix(streams::Mix),
+    Visibility(streams::Visibility),
     Affine(banks::Table),
     Embedding(banks::Table),
     Scores(banks::Scores),

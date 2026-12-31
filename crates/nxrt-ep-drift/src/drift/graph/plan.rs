@@ -51,8 +51,6 @@ pub(super) enum Operation {
 
     Fixed(NodeId),
     SampleLogits,
-    ProjectionSlices,
-    Visibility,
     ConvPrefix((NodeId, NodeId, ValueId, i32)),
     CausalConv,
     Recurrence,
@@ -158,6 +156,7 @@ impl<'g> Layout<'g> {
 // private call is valid. Verify the remaining views and arithmetic before planning.
 pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
     if (!n.attributes.is_empty()
+        && !(n.op_type == "Cast" && n.attributes.len() == 1 && n.attr("to").is_some())
         && !(n.op_type == "Reshape"
             && n.attributes.len() == 1
             && matches!(n.attr("allowzero")?.as_int()?, 0 | 1)))
@@ -200,6 +199,13 @@ pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
             )
             .ok()?;
             return (dims == logical_shape(graph, *out).ok()?).then_some(());
+        }
+        ("Cast", [Some(x)])
+            if graph.value(*x).dtype() == DataType::Bool
+                && crate::cast::cast_target(n, graph.effective_opset(n)?)
+                    == Some(DataType::Float32) =>
+        {
+            logical_shape(graph, *x).ok()?
         }
         ("Sqrt", [Some(x)]) => shape(*x)?,
         ("Add" | "Div", [Some(x), Some(y)]) => {
@@ -255,6 +261,13 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         .nodes()
         .values()
         .any(|n| n.domain() == crate::drift::DRIFT_DOMAIN)
+    {
+        return Ok(None);
+    }
+    if graph
+        .outputs()
+        .iter()
+        .any(|&id| graph.value(id).dtype() == DataType::Bool)
     {
         return Ok(None);
     }
@@ -341,6 +354,22 @@ pub(super) fn discover<'g>(
     let order = graph
         .topological_order()
         .map_err(|error| invalid(format!("ONNX graph order: {error:?}")))?;
+    // Fusion upgrades can consume an entire stream call. Reject malformed
+    // wire contracts before the upgrade can hide the original ports.
+    for n in graph.nodes().values() {
+        if n.domain() == crate::drift::DRIFT_DOMAIN
+            && matches!(
+                n.op_type.as_str(),
+                "StreamProjectionSlices" | "StreamMix" | "StreamWriteback" | "IndexVisibility"
+            )
+            && fixed::select(graph, n).is_none()
+        {
+            return Err(unsupported(
+                n,
+                "invalid stream revision, attributes or tensor geometry. Rebuild the region from its source graph",
+            ));
+        }
+    }
     let recurrent_layouts = recurrent_boundary_layouts(graph, subgroup)?;
     let flat_cache_layouts = flat_scatter_cache_layouts(graph)?;
     let tail_layouts = crate::drift::tail_state::TailLayouts::recognize(graph)?;
@@ -904,18 +933,12 @@ impl<'g> Discovery<'g> {
         if fixed::select(graph, node).is_some() {
             return Operation::Fixed(id);
         }
-        if self.layout.fused_visibility_bound && is_drift_op(node, crate::drift::visibility::OP) {
-            return Operation::Visibility;
-        }
         if matches!(node.outputs(), [Some(output)] if self.layout.packed_cache_casts.contains_key(output) || self.layout.packed_update_casts.contains_key(output) || self.layout.half_conv_casts.contains_key(output))
         {
             return Operation::Reserved;
         }
         if crate::sample_logits::matches(node) {
             return Operation::SampleLogits;
-        }
-        if is_drift_op(node, crate::drift::stream_writeback::PROJECTION_SLICES_OP) {
-            return Operation::ProjectionSlices;
         }
         if let Some(prefix) = conv_input_prefix(graph, node) {
             return Operation::ConvPrefix(prefix);

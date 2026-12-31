@@ -194,17 +194,18 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn visibility(&mut self, id: NodeId) -> Result<()> {
-        let graph = self.plan.graph;
-        let node = graph.node(id);
+    pub(super) fn visibility(&mut self, op: fixed::streams::Visibility) -> Result<()> {
+        let graph = self.revision.graph();
+        let output = &op.mask;
+        let source = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            op.indices,
+        )?;
         #[cfg(feature = "fusion-ablation")]
         let api = self.api;
         if self.plan.fused_visibility_bound
-            && !self.plan.skipped_views.contains(&id)
-            && is_drift_op(node, crate::drift::visibility::OP)
-            && let ([Some(source)], [Some(output)]) = (node.inputs(), node.outputs())
-            && graph.value(*source).dtype() == DataType::Int64
-            && graph.value(*output).dtype() == DataType::Bool
             && let [1, 1, width] = logical_shape(graph, *output)?.as_slice()
             && (1025..=1_048_576).contains(width)
             && width.is_multiple_of(4)
@@ -225,7 +226,6 @@ impl Emitter<'_, '_> {
             })
             && dispatch!(DriftVisibilityBound, api)
         {
-            let source = bind_value(graph, &mut self.builder, &mut self.inputs.values, *source)?;
             let (mask, limit) = crate::drift::visibility::emit_mask(
                 &mut self.builder,
                 &source,
@@ -238,6 +238,9 @@ impl Emitter<'_, '_> {
                 .insert(*output, limit.expect("visibility emits one limit"));
             return Ok(());
         }
-        self.operator(id)
+        let mask =
+            crate::drift::visibility::emit(&mut self.builder, &source, tensor(graph, *output)?)?;
+        self.inputs.values.insert(*output, mask);
+        Ok(())
     }
 }
