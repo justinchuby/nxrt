@@ -682,6 +682,42 @@ reload or paired digests. CI evaluates these reference graphs and
 checks finite typed shapes during fixture generation. GPU comparisons
 still require the Metal run.
 
+#### MLX encoded weight references
+
+The [MLX checks](../../scripts/check_mlx_ablation.py) read the exact
+source model and input files used by the plugin. ONNX TensorProto
+decodes packed four-bit inputs and float8 formats. For the five
+`gguf:f8_e4m3` fixtures, ONNX 1.24 lacks that format name. The
+reference graph reads the same unscaled bytes as FLOAT8E4M3FN and
+casts them to FP32. The model passed to the plugin remains intact.
+
+Run the portable check with a fresh directory and Python with NumPy
+and ONNX 1.24.0. No plugin is loaded by the host test.
+
+```sh
+export NXRT_MLX_ABLATION_FIXTURES=$(mktemp -d)
+cargo test --locked -p nxrt-ep-mlx --test weight_reference -- --ignored --exact export_weight_references
+python3 scripts/check_mlx_ablation.py --check-host "$NXRT_MLX_ABLATION_FIXTURES"
+```
+
+[Host export](../../crates/nxrt-ep-mlx/tests/weight_reference.rs) and
+[strict Metal replay](../../crates/nxrt-ep-mlx/tests/strict_session.rs)
+share [graph and input generation](../../crates/nxrt-ep-mlx/tests/weight_cases/export.rs).
+The host gate checks all 356 basis-vector results against the CPU
+decoder or the fixture arithmetic. It also evaluates the 19 base
+graphs and checks their finite output signatures. Missing format pairs
+or any numerical disagreement fail the gate.
+
+On virtual Metal, a debug bench based on a35bc3689 with the combined
+provider MLX plugin ran the extended `--strict-session` command above.
+All 356 exported graphs and their input files matched the portable
+export byte for byte. Across 375 cases, 343 enabled and disabled
+outputs matched the independent reference with zero tolerance.
+All 29 packed grouped active outputs also matched. Disabling their
+kernel left DequantizePacked unclaimed, so no disabled result or
+speed ratio exists. Three empty cases checked shape and absence of
+dispatch only. These are fixture results, with no model speed claim.
+
 ### Comparing outputs across builds (#6928)
 
 Two builds can both report zero error against their own disabled paths

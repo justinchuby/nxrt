@@ -275,6 +275,8 @@ fn lookup4_reloads_without_decoder_or_source_graph() -> anyhow::Result<()> {
 
 #[path = "weight_cases/blocks.rs"]
 mod blocks;
+#[path = "weight_cases/export.rs"]
+mod export;
 mod weight_cases;
 
 #[test]
@@ -282,26 +284,12 @@ mod weight_cases;
 fn encoded_consumers_reload_without_weight_producers() -> anyhow::Result<()> {
     use nxrt_loader::{Model, encode_model, load_model_ir_bytes};
     for (op, bank) in weight_cases::cases() {
-        let side = bank.side();
         let bytes = encode_model(&Model::new(&weight_cases::graph(op, true, bank)))?;
         let graph = load_model_ir_bytes(&bytes, &Default::default())?;
         drop(bytes);
         assert_eq!(graph.num_nodes(), 1);
         let mut run = session(graph).with_context(|| format!("reload {op} {bank:?}"))?;
-        let input = if let Some((dtype, bytes, _)) = bank.activation() {
-            Tensor::from_raw(dtype, vec![1, side], &bytes)?
-        } else if op == "PackedGather" {
-            Tensor::from_i64(&[1], &[-1])?
-        } else {
-            let mut data = vec![0f32; side];
-            data[0] = 1.;
-            let shape: &[usize] = if op == "PackedConv" {
-                &[1, side, 1, 1]
-            } else {
-                &[1, side]
-            };
-            Tensor::from_f32(shape, &data)?
-        };
+        let input = export::input(op, bank)?;
         let y = run
             .run(&[("x", &input)])
             .with_context(|| format!("execute {op} {bank:?}"))?;
@@ -309,16 +297,7 @@ fn encoded_consumers_reload_without_weight_producers() -> anyhow::Result<()> {
         assert_eq!(y[0].to_vec_f32(), expected, "{op} {bank:?}");
         // Give nxrt-bench the matching unfused graph, never the private call.
         if let Some(dir) = std::env::var_os("NXRT_MLX_ABLATION_FIXTURES") {
-            use std::io::Write;
-            let tag = match bank {
-                weight_cases::Bank::Gguf(f) => f.name().trim_start_matches("gguf:").to_owned(),
-                weight_cases::Bank::Qdq(t) => format!("{t:?}"),
-                weight_cases::Bank::Dual(x, w) => format!("{x:?}+{w:?}"),
-            };
-            let path = std::path::PathBuf::from(dir).join(format!("{op}--{tag}"));
-            let source = encode_model(&Model::new(&weight_cases::graph(op, false, bank)))?;
-            std::fs::File::create_new(path.with_extension("onnx"))?.write_all(&source)?;
-            std::fs::File::create_new(path.with_extension("bin"))?.write_all(input.as_bytes())?;
+            export::source(&std::path::PathBuf::from(dir), op, bank, &input)?;
         }
     }
     Ok(())

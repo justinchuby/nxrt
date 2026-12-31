@@ -333,10 +333,18 @@ impl Args {
         let golden = self.references(&reference, &expected)?;
         let active_error = self.compare_reference(golden.as_deref(), &expected, "enabled path")?;
         let stats = on.snapshot();
-        println!(
-            "{}",
-            json!({"ep":self.ep,"model":path,"profile":if cfg!(debug_assertions){"debug"}else{"release"},"plan":original,"stats":report(&on),"activation_peak_bytes":reference.activation_memory_plan_stats().map(|p|p.peak_bytes)})
-        );
+        let mut active = json!({
+            "ep":self.ep,"model":path,"profile":if cfg!(debug_assertions){"debug"}else{"release"},
+            "plan":original,"stats":report(&on),
+            "activation_peak_bytes":reference.activation_memory_plan_stats().map(|p|p.peak_bytes)
+        });
+        // A declined control has no output to compare. Keep the independently
+        // qualified active result visible without crediting a timing pair.
+        if let Some(error) = active_error {
+            active["reference_max_abs"] = json!(error);
+        }
+        println!("{active}");
+        drop(active);
         let sweep = self.fusion == "all";
         let mut groups = Vec::new();
         if sweep {

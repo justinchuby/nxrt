@@ -8,7 +8,7 @@ import tempfile
 import sys
 from pathlib import Path
 
-from ablation_outputs import paired_timings
+from ablation_outputs import paired_timings, reference_args
 
 import numpy as np
 import onnx
@@ -131,6 +131,10 @@ def source_cases(args, root):
                NXRT_MLX_ABLATION_FIXTURES=str(root))
     subprocess.run([args.strict_session, "--exact", "encoded_consumers_reload_without_weight_producers",
                     "--ignored", "--test-threads=1"], check=True, env=env, stdout=sys.stderr)
+    yield from bank_cases(root)
+
+
+def bank_cases(root):
     kinds = {"PackedMatMul": "gemm", "PackedGemm": "gemm", "PackedConv": "conv",
              "PackedGather": "gather", "PackedGroupedMatMul": "grouped",
              "QdqGemm": "qdq", "QdqMatMul": "qdq", "QdqGroupedMatMul": "qdq_grouped"}
@@ -143,7 +147,7 @@ def source_cases(args, root):
             types = {tag for tag in tags if "+" not in tag}
             if len(types) != 8 or tags != types | {f"{x}+{w}" for x in types for w in types}:
                 raise RuntimeError(f"Incomplete QDQ cross product for {op}: {tags}")
-        if (packed and len(tags) != 28) or tags != banks.setdefault(packed, tags):
+        if len(paths) != len(tags) or (packed and len(tags) != 28) or tags != banks.setdefault(packed, tags):
             raise RuntimeError(f"Incomplete format coverage for {op}: {tags}")
         for path in paths:
             rule, kernel = CASES[kind]
@@ -162,6 +166,56 @@ def source_cases(args, root):
             yield kind, rule, kernel, path
 
 
+def references(path, feeds, root):
+    """Read the exact model and input bytes supplied to both plugins."""
+    model = onnx.load(path)
+    files = dict(arg.split("=", 1) for arg in feeds[1::2])
+    arrays = {}
+    for port in model.graph.input:
+        tensor = port.type.tensor_type
+        # TensorProto handles packed INT4/UINT4 and float8 input lanes.
+        raw = T(name=port.name, data_type=tensor.elem_type,
+                dims=[dim.dim_value for dim in tensor.shape.dim],
+                raw_data=Path(files[port.name]).read_bytes())
+        arrays[port.name] = numpy_helper.to_array(raw)
+    # ONNX 1.24 does not recognize this GGUF spelling. The fixture has
+    # unscaled E4M3FN bytes, so use a typed initializer and standard Cast.
+    for node in model.graph.node:
+        if node.op_type != "DequantizePacked":
+            continue
+        attrs = {attr.name: h.get_attribute_value(attr) for attr in node.attribute}
+        if attrs["format"] != b"gguf:f8_e4m3":
+            continue
+        bank, = (t for t in model.graph.initializer if t.name == node.input[0])
+        if (bank.data_type != T.UINT8 or len(bank.raw_data) != math.prod(attrs["shape"])
+                or set(attrs) != {"format", "shape"}):
+            raise ValueError(f"{path.name}: expected inline unscaled E4M3FN weights")
+        model.graph.initializer.append(T(name="e4m3fn", data_type=T.FLOAT8E4M3FN,
+                                         dims=attrs["shape"], raw_data=bank.raw_data))
+        node.CopyFrom(h.make_node("Cast", ["e4m3fn"], list(node.output), to=T.FLOAT))
+    return reference_args(model, arrays, root)
+
+
+def check_host(directory):
+    """CI checks the fixture arithmetic independently of Apple device access."""
+    count = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        for _, _, _, path in bank_cases(directory):
+            feeds = ["--input", f"x={path.with_suffix('.bin')}"]
+            flag, pb = references(path, feeds, Path(tmp))
+            if flag != "--reference-output":
+                raise RuntimeError(f"{path.name}: missing independent value")
+            actual = numpy_helper.to_array(T.FromString(Path(pb).read_bytes()))
+            expected = np.fromfile(path.with_suffix(".f32"), dtype="<f4")
+            if actual.dtype != expected.dtype or not np.array_equal(actual.ravel(), expected):
+                raise RuntimeError(f"{path.name}: ONNX output disagrees with the host weight oracle")
+            count += 1
+        for kind in [*CASES, "empty_gather", "empty_conv", "empty_lut4"]:
+            path, feeds = fixture(kind, Path(tmp))
+            references(path, feeds, None)
+    print(f"Validated {count} weight references and {len(CASES) + 3} base graph signatures")
+
+
 def measure(args, kind, rule, kernel, library, label, path, feeds):
     key = "mlx/" + rule
     cmd = [args.bench, "ablate", "--ep", "mlx", "--library", library,
@@ -178,13 +232,15 @@ def measure(args, kind, rule, kernel, library, label, path, feeds):
         active, off = map(json.loads, run.stdout.splitlines())
     except ValueError as exc:
         raise RuntimeError(run.stdout + run.stderr) from exc
+    if active.get("reference_max_abs") != 0:
+        raise RuntimeError(f"{label}: enabled output lacks exact independent parity: {run.stderr}")
     evidence = [(row.get("plan"), row.get("stats", {}).get(key)) for row in (active, off)]
     if kind.startswith("empty_"):
         stat = active["stats"][key]
         if (run.returncode != 1 or off["status"] != "unverified" or off["rules"] != [key]
                 or stat["proposals"] != 1 or stat["changed"] or rule + "/" in str(active["plan"])):
             raise RuntimeError(run.stdout + run.stderr)
-        return {"case": label, "rule": key, "dispatch": False}, evidence
+        return {"case": label, "rule": key, "dispatch": False, "reference_max_abs": {"default": 0}}, evidence
     marker = kernel if kind == "regional" else rule + "/" + kernel
     if marker not in str(active["plan"]) or active["stats"][key]["changed"] != 1:
         raise RuntimeError(run.stdout + run.stderr)
@@ -194,17 +250,20 @@ def measure(args, kind, rule, kernel, library, label, path, feeds):
                 or "did not claim node #0" not in off["reason"]
                 or "(DequantizePacked)" not in off["reason"]):
             raise RuntimeError(run.stdout + run.stderr)
-        return {"case": label, "rule": key, "kernel": kernel, "disabled": "unsupported"}, evidence
+        return {"case": label, "rule": key, "kernel": kernel, "disabled": "unsupported",
+                "reference_max_abs": {"default": 0}}, evidence
     if run.returncode:
         raise RuntimeError(run.stdout + run.stderr)
     if (off["status"] != ("ok" if args.runs else "verified")
             or off["rules"] != [key] or off["observed_rules"] != [key]
+            or off.get("reference_max_abs") != {"default": 0, "disabled": 0}
             or off["max_abs"] != 0
             or ("capture/" if kind == "regional" else rule + "/") in str(off["plan"])
             or [(s["proposals"], s["changed"], s["skipped"])
                 for s in (active["stats"][key], off["stats"][key])] != [(1, 1, 0), (1, 0, 1)]):
         raise RuntimeError(run.stdout)
-    row = {"case": label, "rule": key, "kernel": kernel, "max_abs": off["max_abs"]}
+    row = {"case": label, "rule": key, "kernel": kernel, "max_abs": off["max_abs"],
+           "reference_max_abs": off["reference_max_abs"]}
     if args.runs:
         for metric in ("default_ms", "disabled_ms"):
             value = off[metric]
@@ -223,6 +282,7 @@ def check(args, root, kind, rule, kernel, source=None):
         path, feeds = source, ["--input", f"x={source.with_suffix('.bin')}"]
     else:
         path, feeds = fixture(kind, root)
+    feeds.extend(references(path, feeds, root))
     if not args.baseline_library:
         result, _ = measure(args, kind, rule, kernel, args.library, label, path, feeds)
     else:
@@ -243,12 +303,20 @@ def check(args, root, kind, rule, kernel, source=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bench", required=True)
-    parser.add_argument("--library", required=True)
+    parser.add_argument("--bench")
+    parser.add_argument("--library")
+    parser.add_argument("--check-host", type=Path, help="validate weight_reference exports without Metal")
     parser.add_argument("--runs", type=int, default=0)
     parser.add_argument("--strict-session", help="MLX strict_session test executable for all weight banks")
     parser.add_argument("--baseline-library", help="compare plugin A to --library B in ABBA order")
     args = parser.parse_args()
+    if args.check_host:
+        if args.bench or args.library or args.strict_session or args.runs or args.baseline_library:
+            parser.error("--check-host cannot certify plugin or timing paths, use it alone")
+        check_host(args.check_host)
+        raise SystemExit(0)
+    if not args.bench or not args.library or args.runs < 0:
+        parser.error("supply --bench and --library with a nonnegative run count")
     if args.baseline_library and args.runs <= 0:
         parser.error("paired plugin timings require positive --runs")
     failures = []
