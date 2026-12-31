@@ -34,3 +34,6 @@ publish all ONNX results emitted by the unit. Preserve shared DQ producers
 until all users are accounted for. Record proposals at admission and changes
 only after successful kernel construction. Keep the source rule identity
 independent of the vendor operation name.
+
+Install compiled partition calls in one checked graph transaction.
+Publish the private import only when the resulting graph validates.

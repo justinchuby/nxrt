@@ -5,7 +5,7 @@ mod context;
 use context::validate_context_target;
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -1014,9 +1014,7 @@ impl OptimizationPass for QnnCompilePass {
             groups.push((partition.node_ids.clone(), fused));
         }
 
-        let graph_outputs: HashSet<_> = graph.outputs().iter().copied().collect();
-        graph.ensure_opset_import(QNN_FUSED_DOMAIN, 1);
-        graph.replace_node_groups(groups, &graph_outputs);
+        graph.try_replace_node_groups(groups, Some((QNN_FUSED_DOMAIN, 1)))?;
         Ok(())
     }
 }

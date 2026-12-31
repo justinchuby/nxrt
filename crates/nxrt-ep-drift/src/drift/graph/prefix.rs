@@ -74,8 +74,7 @@ impl OptimizationPass for Fuse {
             groups = projection_regions(g, &order, &positions);
         }
         if !groups.is_empty() {
-            g.ensure_opset_import(crate::drift::DRIFT_DOMAIN, 1);
-            g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
+            g.try_replace_node_groups(groups, Some((crate::drift::DRIFT_DOMAIN, 1)))?;
         }
         Ok(())
     }

@@ -39,10 +39,7 @@ pub fn rewrite_batch(
     prepare(graph, &mut batch)?;
     let count = batch.groups.len();
     if count != 0 {
-        let groups = batch.groups;
-        graph.ensure_opset_import(domain, revision);
-        graph.replace_node_groups(groups, &graph.outputs().iter().copied().collect());
-        graph.validate().map_err(OptimizerError::from)?;
+        graph.try_replace_node_groups(batch.groups, Some((domain, revision)))?;
     }
     Ok(count)
 }

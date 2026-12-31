@@ -37,8 +37,7 @@ impl OptimizationPass for Fuse {
 
     fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
         let replacements = self.closed_replacements(graph)?;
-        apply_closed_replacements(graph, replacements);
-        Ok(())
+        apply_closed_replacements(graph, replacements)
     }
 }
 

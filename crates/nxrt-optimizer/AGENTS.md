@@ -97,8 +97,10 @@ Use `selection::rewrite_batch` for provider-prepared replacements of
 closed groups with one call each. Prepare on the borrowed source graph.
 Keep the operator schema, literal interpretation and device decisions
 in the provider. Check all published ports, including observable anchor
-outputs, before reserving ownership. A preparation error must leave the
-source graph and imports untouched.
+outputs, before reserving ownership. Use the IR transaction
+to publish a batch and its import together.
+Preparation and final validation errors must leave the source intact.
+Keep candidate discovery on a single borrowed revision.
 
 Reject malformed stride ranks even if selection requests no additional
 constraints. Keep offered alternatives local to the borrowed revision.

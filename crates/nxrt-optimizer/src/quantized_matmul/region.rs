@@ -193,9 +193,7 @@ pub(super) fn select(
         }
     }
     if !groups.is_empty() {
-        g.ensure_opset_import(domain, 1);
-        g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
-        g.validate()?;
+        g.try_replace_node_groups(groups, Some((domain, 1)))?;
     }
     Ok(())
 }

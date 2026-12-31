@@ -46,9 +46,7 @@ impl OptimizationPass for GroupedAttentionFusion {
             }
         }
         if !groups.is_empty() {
-            g.ensure_opset_import(self.domain, 1);
-            g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
-            g.validate()?;
+            g.try_replace_node_groups(groups, Some((self.domain, 1)))?;
         }
         Ok(())
     }
