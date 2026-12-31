@@ -246,6 +246,8 @@ pub struct NodeDesc {
     pub outputs: Vec<OutRef>,
     /// Body subgraphs for a control-flow node (If/Scan/Loop). Empty for every ordinary op.
     pub subgraphs: Vec<SubgraphDesc>,
+    /// Process-local dispatch only. Rebind after rewriting a descriptor.
+    pub(crate) binding: Option<crate::registry::Binding>,
     /// Recognized DQ operands for a private quantized kernel, never a public ONNX op.
     pub(crate) qdq: Option<Box<crate::ops::qdq::QuantizedMatMul>>,
     /// Diagnostic provenance only. A pre-lowered call did not run discovery.
@@ -365,6 +367,7 @@ impl NodeDesc {
             #[cfg(feature = "fusion-ablation")]
             lookup_rewrite: false,
             packed_weight: None,
+            binding: None,
             gdn_updates_cols: None,
         }
     }

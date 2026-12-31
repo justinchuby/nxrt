@@ -979,6 +979,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
         let mut call = calls.pop().unwrap();
         assert!(!call.lookup_rewrite);
+        assert!(call.binding.unwrap().current(&call));
         // Bind the fixture on the MLX CPU stream, independently of a host ABI.
         call.inputs[0].source = Src::Intermediate;
         call.outputs[0].external = false;

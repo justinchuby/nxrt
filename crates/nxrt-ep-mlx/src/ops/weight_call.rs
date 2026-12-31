@@ -20,10 +20,10 @@ pub(super) enum Family {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Signature {
+pub(crate) struct Signature {
     pub name: &'static str,
     pub consumer: &'static str,
-    pub family: Family,
+    pub(super) family: Family,
     pub required: usize,
     pub max: usize,
 }
@@ -43,7 +43,7 @@ const fn signature(
         max,
     }
 }
-const OPS: [Signature; 8] = [
+static OPS: [Signature; 8] = [
     signature("PackedMatMul", "MatMul", Packed, 2, 2),
     signature("PackedGemm", "Gemm", Packed, 2, 3),
     signature("PackedGroupedMatMul", "GroupedMatMul", Packed, 3, 4),
@@ -252,27 +252,39 @@ fn claim(node: &NodeView) -> ClaimResult {
     Ok(())
 }
 
-fn selected(node: &NodeDesc) -> Option<Signature> {
+fn family(node: &NodeDesc) -> Option<Family> {
+    match (&node.packed_weight, &node.qdq) {
+        (Some(_), None) => Some(Packed),
+        (None, Some(_)) => Some(Qdq),
+        _ => None,
+    }
+}
+
+impl Signature {
+    pub(crate) fn matches(&self, node: &NodeDesc) -> bool {
+        family(node) == Some(self.family)
+            && match node.domain.as_str() {
+                "" => node.op_type == self.consumer,
+                DOMAIN => node.op_type == self.name && node.since_version == 1,
+                _ => false,
+            }
+    }
+}
+
+fn selected(node: &NodeDesc) -> Option<&'static Signature> {
     if !node.domain.is_empty() {
         return None;
     }
-    let family = match (&node.packed_weight, &node.qdq) {
-        (Some(_), None) => Packed,
-        (None, Some(_)) => Qdq,
-        _ => return None,
-    };
-    OPS.into_iter()
+    let family = family(node)?;
+    OPS.iter()
         .find(|s| s.family == family && s.consumer == node.op_type)
 }
 
-// The provider registration owns dispatch for both representations.
-// This lookup only reads compiled selection, never walks source producers.
 pub(crate) fn selected_name(node: &NodeDesc) -> Option<&'static str> {
     selected(node).map(|s| s.name)
 }
 
-fn lower(node: &NodeDesc) -> Option<NodeDesc> {
-    let spec = selected(node)?;
+fn lower(node: &NodeDesc, spec: &Signature) -> Option<NodeDesc> {
     let mut call = NodeDesc::new(
         spec.name.into(),
         DOMAIN.into(),
@@ -299,19 +311,24 @@ fn lower(node: &NodeDesc) -> Option<NodeDesc> {
 
 /// Compile once, after discovery has finished. Direct calls retain no dense
 /// weight. The original graph keeps its fallback for ordinary live declines.
-pub(crate) fn prepare(node: &mut NodeDesc) -> Result<(), String> {
+pub(crate) fn prepare(node: &mut NodeDesc) -> Result<Option<&'static Signature>, String> {
     let direct = node.domain == DOMAIN;
-    let mut call = if direct {
-        if find(&node.op_type).is_none() {
-            return Ok(());
-        }
-        node.clone()
-    } else if let Some(call) = lower(node) {
-        call
+    let spec = if direct {
+        OPS.iter().find(|s| s.name == node.op_type)
     } else {
-        return Ok(());
+        selected(node)
     };
-    let spec = find(&call.op_type).unwrap();
+    let Some(spec) = spec else { return Ok(None) };
+    let mut call = if direct {
+        node.clone()
+    } else {
+        lower(node, spec).ok_or_else(|| {
+            format!(
+                "{} lost its encoded operands during lowering. Rebuild the source plan",
+                spec.name
+            )
+        })?
+    };
     if call.since_version != 1
         || !spec.arity().contains(&call.inputs.len())
         || call.outputs.len() != 1
@@ -356,12 +373,16 @@ pub(crate) fn prepare(node: &mut NodeDesc) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(Some(spec))
 }
 
 fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<(), MlxError> {
     // A pre-lowered call is mandatory. It has no optional discovery receipt.
-    let spec = selected(node)
+    let spec = node
+        .binding
+        .and_then(|binding| binding.weight(node))
+        .copied()
+        .or_else(|| selected(node).copied())
         .or_else(|| find(&node.op_type))
         .ok_or("unknown MLX private weight call")?;
     let executed = match spec.family {

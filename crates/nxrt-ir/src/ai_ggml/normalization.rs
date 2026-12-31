@@ -21,6 +21,15 @@ impl Kind {
         Self::L2Norm,
     ];
 
+    /// Required v1 slots in wire order, shared by lowering and registration.
+    pub const fn input_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Norm | Self::RmsNorm | Self::GroupNorm | Self::L2Norm => &["X"],
+            Self::RmsNormMul => &["X", "W"],
+            Self::RmsNormBack => &["DY", "X"],
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Norm => "Norm",
@@ -134,14 +143,17 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
     let [Some(output)] = node.outputs.as_slice() else {
         return Err(format!("declare one {} output", spec.kind.name()));
     };
-    let (first, second) = match (spec.kind, node.inputs.as_slice()) {
-        (Kind::RmsNormBack | Kind::RmsNormMul, [Some(first), Some(second)]) => {
-            (*first, Some(*second))
+    let ports = spec.kind.input_names();
+    let (first, second) = match node.inputs.as_slice() {
+        [Some(x)] if ports.len() == 1 => (*x, None),
+        [Some(x), Some(other)] if ports.len() == 2 => (*x, Some(*other)),
+        _ => {
+            return Err(format!(
+                "bind {} inputs {}",
+                spec.kind.name(),
+                ports.join(" and ")
+            ));
         }
-        (Kind::RmsNormBack, _) => return Err("bind RmsNormBack inputs DY and X".into()),
-        (Kind::RmsNormMul, _) => return Err("bind RmsNormMul inputs X and W".into()),
-        (_, [Some(x)]) => (*x, None),
-        _ => return Err(format!("bind one X input for {}", spec.kind.name())),
     };
     let dtype = graph.value(first).dtype();
     let dims = arithmetic::shape(graph, first, "normalization first input")?;

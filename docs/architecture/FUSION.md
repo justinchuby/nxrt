@@ -534,6 +534,64 @@ a rejection test. Family entries need coverage of their members.
 Keep evidence with the owning provider. Shared infrastructure must have no
 private name inventory. Hardware unavailable on the test host remains unverified.
 
+### MLX descriptor binding (P2–P5)
+
+The [plan builder](../../crates/nxrt-ep-mlx/src/plan_builder.rs) resolves
+each node after QDQ, Lookup4 and packed discovery, including nested bodies.
+The [binding](../../crates/nxrt-ep-mlx/src/registry.rs) borrows immutable
+registrations from the provider's `KernelTable`. It holds the original
+entry, selected implementation, optional encoded signature and revision.
+The original entry supplies semantic state. A source MatMul can therefore
+run PackedMatMul and still use its MatMul translation on a legal decline.
+A direct PackedMatMul has only its private implementation and reports
+unsupported geometry. No binding crosses serialization.
+
+The [eight encoded signatures](../../crates/nxrt-ep-mlx/src/ops/weight_call.rs)
+are selected during preparation. A matching binding skips the registry
+scan during translation. A changed op, domain, revision or weight family
+invalidates it. Ad hoc and suffixed alias descriptors retain ordinary
+versioned lookup. The handler still checks live tensor geometry, routing
+and device eligibility. Tests iterate registry entries, change each key,
+drop source graph owners, check reconstructed bindings and run the
+reloaded calls on Metal.
+
+Use the same release bench, MLX build and strict session executable for
+both plugins. Build the baseline A at 0246b3321 and candidate B with
+`cargo build --release --locked -p nxrt-ep-mlx --features fusion-ablation`.
+Run the following with the strict session binary described in the weight
+tests below.
+
+```sh
+tq run python3 scripts/check_mlx_ablation.py --bench "$bench" \
+    --baseline-library "$A/libnxrt_ep_mlx.dylib" \
+    --library "$B/libnxrt_ep_mlx.dylib" --strict-session "$strict" --runs 51
+```
+
+All 375 cases retained their plans and rule counts in ABBA order.
+343 timed cases had zero maximum absolute error between active and
+disabled outputs within each build. The 29 grouped bank controls refused
+disabled execution and three empty cases had no dispatch. Neither class
+contributes timings. Candidate to baseline median time ratios across
+the 343 cases were 1.0005 enabled and 1.0015 disabled. The corresponding
+95th percentiles were 1.0395 and 1.0425.
+Repeat every case exceeding 1.05 in either arm with 151 runs in
+BAABABBA order, comparing medians of four samples per build. Across
+these 17 cases the largest ratios were 1.0285 enabled and 1.0210
+disabled (rounded). These measurements cover short operator fixtures.
+They do not establish a change in full-model throughput or startup cost.
+
+### GGML required operands (P2, P4)
+
+The CPU registry reads the v1 input count from the same ordered roles as
+[normalization](../../crates/nxrt-ir/src/ai_ggml/normalization.rs) and
+[reduction](../../crates/nxrt-ir/src/ai_ggml/reduction.rs) lowering.
+RmsNormMul takes X and W, RmsNormBack takes DY and X, and CountEqual
+takes A and B. The other nine calls take X. For all twelve, the CPU
+registry test checks one through three slots with and without a trailing
+hole. The integration test `ggml_normalization_cpu` executes weighted RMS
+through the session. Run `cargo test -p nxrt-ep-drift --test ggml_projection`
+alongside the CPU and IR library suites.
+
 ### Family layout admission (P2–P4)
 
 [KernelSpec](../../crates/nxrt-ep-api/src/registry.rs) declares

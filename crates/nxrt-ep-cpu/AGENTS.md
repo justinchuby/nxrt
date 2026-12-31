@@ -72,3 +72,7 @@ Keep every CPU private rule in the dynamic inventory comparison in
 `scripts/check_cpu_ablation.py`. Require the active graph to survive
 `--verify-reload` even for rules that materialize weights or lower to
 several standard operators.
+
+Derive fixed GGML normalization and reduction arity from the IR wire
+operands. Exercise the valid slots and missing operands in the registry
+test. A blank call alone cannot detect a missing required weight.
