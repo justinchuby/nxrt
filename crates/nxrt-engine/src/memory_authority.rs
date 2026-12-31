@@ -40,6 +40,8 @@ impl fmt::Display for DeviceCompatibilityDomain {
 /// explicitly retain separate authorities. Cloning never creates a budget.
 #[derive(Debug, Clone)]
 pub struct HostMemoryAuthority {
+    #[cfg(feature = "host-pressure")]
+    queue: Arc<std::sync::OnceLock<nxrt_memory_governor::pressure::WorkspaceQueue>>,
     local: MemoryLedger,
 }
 impl HostMemoryAuthority {
@@ -48,6 +50,8 @@ impl HostMemoryAuthority {
     }
     pub(crate) fn with_pool(host_bytes: u64, disk_bytes: u64, pool: Option<BackingPool>) -> Self {
         Self {
+            #[cfg(feature = "host-pressure")]
+            queue: Default::default(),
             local: MemoryLedger::new(LeaseLedger::with_backing(
                 DeviceKey::HOST,
                 0,
@@ -89,6 +93,12 @@ impl HostMemoryAuthority {
         holder: HolderId,
     ) -> Arc<nxrt_memory_governor::MemoryRequest> {
         self.local.request(tier, bytes, role, holder)
+    }
+    /// Priority queue shared across all workers and hosts in this domain.
+    #[cfg(feature = "host-pressure")]
+    pub fn workspace_queue(&self) -> &nxrt_memory_governor::pressure::WorkspaceQueue {
+        self.queue
+            .get_or_init(|| nxrt_memory_governor::pressure::WorkspaceQueue::new(&self.local))
     }
     pub fn host_limit(&self) -> u64 {
         self.local.ledger().limit(Tier::Host)

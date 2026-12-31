@@ -1,0 +1,45 @@
+# Source: examples/inference_metadata/catalogue/09-cogvideox-text-to-video.yaml
+schema_version: v3
+default: main
+components:
+  text_encoder: {graph: cogvideox/text_encoder.onnx.textproto}
+  denoiser: {graph: cogvideox/denoiser.onnx.textproto}
+  decoder: {graph: cogvideox/decoder.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.latent: {dtype: float32, shape: [batch, 16, frames, latent_height, latent_width]}
+      request.max_iterations: {dtype: int64, shape: [1], default: 20}
+      request.input_ids: {dtype: int64, shape: [batch, prompt_sequence]}
+    outputs:
+      video: {dtype: float32, shape: [batch, 3, frames, height, width]}
+    constants:
+      package.continue: {dtype: bool, shape: [1], fill: true}
+    body:
+    - loop:
+        setup:
+        - invoke:
+            component: text_encoder
+            inputs: {input_ids: request.input_ids}
+            outputs: {encoder_hidden_states: conditioning.text}
+        limit: request.max_iterations
+        while: package.continue
+        index: loop.iteration
+        carry:
+          latent: {initial: request.latent, next: body.latent}
+        body:
+        - invoke:
+            component: denoiser
+            inputs: {sample: latent, step: loop.iteration, encoder_hidden_states: conditioning.text}
+            outputs: {next_sample: body.latent}
+    - invoke:
+        component: decoder
+        inputs: {latent: latent}
+        outputs: {video: decoded.output}
+    - {emit: {output: video, value: decoded.output}}
+interfaces:
+  display:
+    program: main
+    contract: pkg.nxrt.visual@1
+    parameters:
+      video: {output: video, range: negative_one_to_one}

@@ -32,12 +32,80 @@ final class PlaygroundUITests: XCTestCase {
   }
 
   @MainActor
+  func testExploreScenarios() throws {
+    let app = XCUIApplication()
+    app.launch()
+    XCTAssertTrue(app.staticTexts["Choose a scenario"].waitForExistence(timeout: 8))
+    XCTAssertFalse(app.descendants(matching: .any)["digitCanvas"].exists)
+    app.buttons["scenario.captions"].tap()
+    let install = app.buttons["Download Nano"]
+    if !install.waitForExistence(timeout: 5) {
+      try XCTSkipIf(app.buttons["Stream three languages"].exists || app.buttons["raiseModelLimit"].exists, "Preserve installed models.")
+      return XCTFail(app.debugDescription)
+    }
+    XCTAssertFalse(install.isEnabled)
+    app.buttons["raiseModelLimit"].tap()
+    XCTAssertTrue(install.isEnabled)
+    XCTAssertFalse(app.buttons["Download MobileNetV2"].exists)
+    app.navigationBars.buttons.firstMatch.tap()
+    app.buttons["Generate art"].tap()
+    XCTAssertTrue(app.buttons["Download Kolam Kala"].waitForExistence(timeout: 5)
+      || app.buttons["Generate pattern"].exists)
+    XCTAssertFalse(app.buttons["Download Nano"].exists)
+  }
+
+  @MainActor
+  func testExploreInstalledArt() throws {
+    let app = XCUIApplication()
+    app.launch()
+    let art = app.buttons["Generate art"]
+    XCTAssertTrue(art.waitForExistence(timeout: 8))
+    art.tap()
+    let download = app.buttons["Download Kolam Kala"]
+    let generate = app.buttons["Generate pattern"]
+    if !download.waitForExistence(timeout: 4) {
+      try XCTSkipIf(generate.exists, "Preserve existing installs.")
+      return XCTFail(app.debugDescription)
+    }
+    download.tap()
+    XCTAssertTrue(generate.waitForExistence(timeout: 60))
+    generate.tap()
+    let summary = app.staticTexts["patternSummary"]
+    XCTAssertTrue(summary.waitForExistence(timeout: 12))
+    XCTAssertEqual(summary.label, "Seed 1 · 1738 bright pixels")
+    app.navigationBars.buttons.firstMatch.tap()
+    art.tap()
+    XCTAssertTrue(generate.waitForExistence(timeout: 8))
+    XCTAssertFalse(download.exists)
+    app.tabBars.buttons["Models"].tap()
+    let delete = app.buttons["Delete from Models"]
+    let source = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "ai-journey-india/kolam-kala-dcgan")).firstMatch
+    guard app.buttons["Library (1)"].waitForExistence(timeout: 8), source.exists,
+          delete.exists else {
+      return XCTFail("Expected only the newly installed Kolam model. Left the library untouched.")
+    }
+    delete.tap()
+    XCTAssertTrue(app.buttons["Add bundled ReLU"].waitForExistence(timeout: 8))
+    app.tabBars.buttons["Explore"].tap()
+    XCTAssertTrue(download.waitForExistence(timeout: 8))
+  }
+
+  @MainActor
+  private func openDigits(_ app: XCUIApplication) {
+    let digits = app.buttons["Recognize digits"]
+    XCTAssertTrue(app.staticTexts["Choose a scenario"].waitForExistence(timeout: 8))
+    if !digits.isHittable { app.swipeUp() }
+    digits.tap()
+  }
+
+  @MainActor
   func testDigitsDownloadAndRelaunch() throws {
     let app = XCUIApplication()
     app.launch()
+    openDigits(app)
     let install = app.buttons["Download from Hugging Face"]
     if !install.waitForExistence(timeout: 4) {
-      try XCTSkipIf(app.buttons["Delete model"].exists,
+      try XCTSkipIf(app.buttons["Recognize"].exists,
                     "Use a clean simulator so the test never deletes an existing model.")
       return XCTFail("No download or installed model action. " + app.debugDescription)
     }
@@ -48,6 +116,7 @@ final class PlaygroundUITests: XCTestCase {
       if pass == 1 {
         app.terminate()
         app.launch()
+        openDigits(app)
       }
       let board = app.descendants(matching: .any)["digitCanvas"]
       XCTAssertTrue(board.waitForExistence(timeout: 8))
@@ -65,7 +134,9 @@ final class PlaygroundUITests: XCTestCase {
       XCTAssertTrue(prediction.waitForExistence(timeout: 8))
       XCTAssertEqual(prediction.label, "Prediction  1")
     }
+    app.buttons["digitDetails"].tap()
     app.buttons["Delete model"].tap()
+    app.buttons["Remove download"].tap()
     XCTAssertTrue(install.waitForExistence(timeout: 5))
   }
 }
@@ -660,8 +731,9 @@ extension PlaygroundUITests {
       try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installations.")
       return XCTFail(app.debugDescription)
     }
-    app.swipeUp()
-    app.buttons["Add text generation example"].tap()
+    let add = app.buttons["Add text generation example"]
+    for _ in 0..<6 where !add.isHittable { app.swipeUp() }
+    add.tap()
     let inspect = app.buttons["Inspect model"]
     XCTAssertTrue(inspect.waitForExistence(timeout: 5))
     XCTAssertFalse(app.buttons["Generate up to 128 tokens"].exists)
@@ -708,8 +780,8 @@ extension PlaygroundUITests {
       try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installations.")
       return XCTFail(app.debugDescription)
     }
-    app.swipeUp()
     let add = app.buttons["Add bundled .nxrtpackage"]
+    for _ in 0..<6 where !add.isHittable { app.swipeUp() }
     XCTAssertTrue(add.waitForExistence(timeout: 5), app.debugDescription)
     add.tap()
     let inspect = app.buttons["Inspect model"]

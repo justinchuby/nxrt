@@ -57,8 +57,6 @@ else:
     from tiny_graph_workflows import write_stages
 
 import numpy as np
-from onnxscript import ir
-
 from build_tiny_gemma4_vlm import (  # type: ignore
     HIDDEN,
     LM_HEAD,
@@ -70,12 +68,12 @@ from build_tiny_gemma4_vlm import (  # type: ignore
     constant,
     initializer,
     node,
-    save_model,
     tensor_value,
     tiny_pixels,
     write_tokenizer,
-    _textproto_bytes,
 )
+from onnxscript import ir
+from tiny_onnx import save_model, textproto_bytes
 
 
 def build_decoder_cuda_f16(path: Path) -> None:
@@ -169,15 +167,15 @@ def validate_with_ort(output_dir: Path, prompt: list[int], max_new_tokens: int) 
     import onnxruntime as ort
 
     vision = ort.InferenceSession(
-        _textproto_bytes(output_dir / "vision_encoder.onnx.textproto"),
+        textproto_bytes(output_dir / "vision_encoder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     embedding = ort.InferenceSession(
-        _textproto_bytes(output_dir / "embedding.onnx.textproto"),
+        textproto_bytes(output_dir / "embedding.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     decoder = ort.InferenceSession(
-        _textproto_bytes(output_dir / "decoder.onnx.textproto"),
+        textproto_bytes(output_dir / "decoder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
 

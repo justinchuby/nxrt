@@ -1,0 +1,39 @@
+# Source: examples/inference_metadata/catalogue/25-gemma4-26b-a4b-moe-decoder.yaml
+schema_version: v3
+default: main
+components:
+  decoder: {graph: gemma4_26b_a4b/decoder.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.input_ids: {dtype: int64, shape: [batch, sequence]}
+      request.full_key: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      request.full_value: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      request.sliding_key: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+      request.sliding_value: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+    outputs:
+      logits: {dtype: float16, shape: [batch, sequence, vocab]}
+      next_full_key: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      next_full_value: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      next_sliding_key: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+      next_sliding_value: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+    body:
+    - invoke:
+        component: decoder
+        inputs:
+          input_ids: request.input_ids
+          full_key: request.full_key
+          full_value: request.full_value
+          sliding_key: request.sliding_key
+          sliding_value: request.sliding_value
+        outputs:
+          logits: decoder.logits
+          next_full_key: decoder.full_key
+          next_full_value: decoder.full_value
+          next_sliding_key: decoder.sliding_key
+          next_sliding_value: decoder.sliding_value
+    - {emit: {output: logits, value: decoder.logits}}
+    - {emit: {output: next_full_key, value: decoder.full_key}}
+    - {emit: {output: next_full_value, value: decoder.full_value}}
+    - {emit: {output: next_sliding_key, value: decoder.sliding_key}}
+    - {emit: {output: next_sliding_value, value: decoder.sliding_value}}

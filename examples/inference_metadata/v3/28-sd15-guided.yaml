@@ -1,0 +1,122 @@
+# Source: tests/fixtures/comfyui_workflows/txt2img_sd15/inference_metadata.yaml
+schema_version: v3
+default: main
+components:
+  diffusion_schedule: {graph: policies/diffusion_schedule.onnx.textproto}
+  diffusion_timesteps: {graph: policies/diffusion_timesteps.onnx.textproto}
+  latent_row_shape: {graph: policies/latent_row_shape.onnx.textproto}
+  latent_noise: {graph: policies/latent_noise.onnx.textproto}
+  text_encoder: {graph: text_encoder/model.onnx.textproto}
+  continue_predicate: {graph: policies/continue_predicate.onnx.textproto}
+  schedule_lookup: {graph: policies/schedule_lookup.onnx.textproto}
+  model_input: {graph: policies/model_input.onnx.textproto}
+  denoiser: {graph: denoiser/model.onnx.textproto}
+  guidance_combine: {graph: policies/guidance_combine.onnx.textproto}
+  solver_step: {graph: policies/solver_step.onnx.textproto}
+  vae_decoder: {graph: vae_decoder/model.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.input_ids: {dtype: int64, shape: [1, prompt_sequence]}
+      request.max_iterations: {dtype: int64, shape: [1], default: 4}
+      request.seed: {dtype: int64, shape: [1], default: 20260821}
+      request.negative_input_ids: {dtype: int64, shape: [1, prompt_sequence]}
+      request.guidance_scale: {dtype: float32, shape: [1], default: 7.5}
+    outputs:
+      image: {dtype: float32, shape: [1, 3, height, width]}
+      latent: {dtype: float32, shape: [1, channels, latent_height, latent_width]}
+    constants:
+      package.rng_offset: {dtype: int64, shape: [1], fill: 0}
+      package.false: {dtype: bool, shape: [1], fill: false}
+      package.loop_0_active: {dtype: bool, shape: [1], fill: true}
+    body:
+    - loop:
+        setup:
+        - invoke:
+            component: diffusion_schedule
+            inputs: {}
+            outputs: {schedule: diffusion.schedule}
+        - invoke:
+            component: diffusion_timesteps
+            inputs: {}
+            outputs: {schedule: diffusion.timesteps}
+        - invoke:
+            component: latent_row_shape
+            inputs: {}
+            outputs: {shape: diffusion.latent_row_shape}
+        - invoke:
+            component: latent_noise
+            inputs: {seed: request.seed, offset: package.rng_offset, row_shape: diffusion.latent_row_shape}
+            outputs: {noise: diffusion.noise, next_offset: diffusion.rng_offset}
+        - invoke:
+            component: text_encoder
+            inputs: {input_ids: request.input_ids}
+            outputs: {encoder_hidden_states: conditioning.conditional}
+        - invoke:
+            component: text_encoder
+            inputs: {input_ids: request.negative_input_ids}
+            outputs: {encoder_hidden_states: conditioning.unconditional}
+        - invoke:
+            component: continue_predicate
+            inputs: {done: package.false}
+            outputs: {continue: setup.continue}
+        limit: request.max_iterations
+        while: loop_0_active
+        index: loop.iteration
+        carry:
+          latent_state: {initial: diffusion.noise, next: latent.body}
+          loop_0_active: {initial: package.loop_0_active, next: loop.continue}
+        body:
+        - invoke:
+            component: schedule_lookup
+            inputs: {schedule: diffusion.timesteps, step: loop.iteration}
+            outputs: {timestep: diffusion.timestep}
+        - invoke:
+            component: model_input
+            inputs: {sample: latent_state, step: loop.iteration, schedule: diffusion.schedule}
+            outputs: {model_input: diffusion.model_input}
+        - invoke:
+            component: denoiser
+            inputs:
+              sample: diffusion.model_input
+              timestep: diffusion.timestep
+              encoder_hidden_states: conditioning.unconditional
+            outputs: {noise_pred: denoiser.unconditional}
+        - invoke:
+            component: denoiser
+            inputs:
+              sample: diffusion.model_input
+              timestep: diffusion.timestep
+              encoder_hidden_states: conditioning.conditional
+            outputs: {noise_pred: denoiser.conditional}
+        - invoke:
+            component: guidance_combine
+            inputs:
+              unconditional: denoiser.unconditional
+              conditional: denoiser.conditional
+              scale: request.guidance_scale
+            outputs: {estimate: denoiser.estimate}
+        - invoke:
+            component: solver_step
+            inputs:
+              sample: latent_state
+              estimate: denoiser.estimate
+              step: loop.iteration
+              schedule: diffusion.schedule
+            outputs: {next_state: latent.body}
+        - invoke:
+            component: continue_predicate
+            inputs: {done: package.false}
+            outputs: {continue: loop.continue}
+    - invoke:
+        component: vae_decoder
+        inputs: {latent: latent_state}
+        outputs: {image: vae.image}
+    - {emit: {output: image, value: vae.image}}
+    - {emit: {output: latent, value: latent_state}}
+interfaces:
+  display:
+    program: main
+    contract: pkg.nxrt.visual@1
+    parameters:
+      image: {output: image, range: negative_one_to_one}

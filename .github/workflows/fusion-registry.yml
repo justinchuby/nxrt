@@ -39,7 +39,9 @@ jobs:
       CARGO_INCREMENTAL: 0
       RUST_MIN_STACK: 16777216
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Audit pass names and compiler selectors
         run: |
           python3 scripts/check_fusion_registry.py
@@ -101,7 +103,9 @@ jobs:
       CARGO_INCREMENTAL: 0
       RUST_MIN_STACK: 16777216
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Check ANE projection boundaries and host reloads
         shell: bash
         run: |

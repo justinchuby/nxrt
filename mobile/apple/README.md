@@ -34,7 +34,7 @@ the base SDK and exposes `NXRTWorkflow`. Use `--genai` to include both products.
 Omit `--genai` when building the base SDK alone. The script assembles three slices in `Artifacts/CNXRT.xcframework`.
 Build them before opening the local package. Rebuild after Rust or header changes.
 For a physical device, select your signing team and a unique bundle identifier in Xcode.
-Run the PlaygroundDeviceTests scheme. The [Digits tab](../README.md) offers an optional
+Run the PlaygroundDeviceTests scheme. The [Explore → Recognize digits](../README.md) scenario offers an optional
 Hugging Face download. To test the live download, integrity check, offline recognition
 and deletion from SwiftPM, run `NXRT_MNIST_MODEL=download swift test`.
 Set the variable to an absolute path to test using a previously downloaded model.

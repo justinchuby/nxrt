@@ -19,7 +19,10 @@ bash crates/nxrt-ep-mlx/scripts/check_metal.sh
 ```
 
 The installer pins MLX 0.32.4 and mlx-c and applies the [scoped allocator patch](patches/README.md).
-Use an empty prefix on the first run. Keep `libmlx.dylib`, `libmlxc.dylib` and
+The installer verifies SHA-256 before extraction and uses a fresh build directory.
+When overriding `MLX_COMMIT` or `MLXC_COMMIT`, provide the corresponding
+`MLX_SHA256` or `MLXC_SHA256` for the codeload archive. Use an empty prefix
+when upgrading from an installation without archive hashes. Keep `libmlx.dylib`, `libmlxc.dylib` and
 `mlx.metallib` together under `$MLX_PREFIX/lib`. The plugin embeds that library
 search path. Rebuild the plugin when changing SDKs. Mixing a system MLX with
 the patched allocator can invalidate storage ownership.

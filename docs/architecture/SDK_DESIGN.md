@@ -1,6 +1,6 @@
 # One SDK for packaged inference
 
-Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T07:32:08-08:00`
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T09:12:28-08:00`
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
 
@@ -62,13 +62,25 @@ Keep bare graph Session and InvocationSession usable without inference metadata 
 
 ## Three views of one contract
 
-1. **Authored facts.** The importer declares graph components, application inputs, defaults, typed constraints, assets, control flow, state, publication and outputs in [inference metadata](../../crates/nxrt-metadata/src/schema/ir.rs). Existing [task profiles and extensions](../../crates/nxrt-metadata/src/schema/package.rs) give those facts domain meaning. A profile can bind several programs, such as an acoustic encoder and text decoder. Never infer their relationship from names.
+The target [Application Interface Contract](../../specs/inference/INTERFACES.md)
+supports direct program calls, declarative port mappings and independently
+versioned drivers. New tasks should compose these mechanisms. A driver can
+bind several program roles, such as an acoustic encoder and text decoder.
+The current reader uses [v2 profiles](../../crates/nxrt-metadata/src/schema/package.rs).
+
+1. **Authored facts.** A program owns its inputs, defaults, control flow, state and publication. An interface maps its public ports or declares typed driver roles. Never infer their relationship from names.
 2. **Resolved interface.** Rust projects immutable descriptors from those facts and registered drivers. A descriptor answers what the caller can send and receive. Its logical keys need not be tensor names. A driver can expose one PCM input for a pair of tensor programs. Keep the underlying tensor interface independently discoverable when valid. Do not serialize a second copy of the workflow schema.
 3. **Availability now.** Intersect the contract with installed features, EP capabilities, resource policy and requested options. Report supported choices and structured reasons for excluded choices. Inspection can report unknown until preparation. Admission is rechecked at prepare and relevant run boundaries. An estimate reserves no memory.
 
 Discovery reads bounded metadata before allocating weights. Pin the selected package identity and entry through preparation. A remote catalog can advertise likely capabilities before download. Validate the installed package independently. Stale descriptors must trigger reinspection.
 
 ### Descriptor and resolution rules
+
+Use the [same resolved requirements](COMPONENT_RESOLUTION.md) as managed
+and direct execution. Bind [task contracts](../../specs/contracts/README.md)
+at the application boundary. A driver registered for request assembly
+cannot satisfy a tensor step with the same name. Report the missing
+boundary before the first invocation.
 
 | Projection | Minimum information |
 |---|---|

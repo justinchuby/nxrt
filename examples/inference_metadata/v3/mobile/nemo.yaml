@@ -1,0 +1,18 @@
+# Source: mobile/catalog/workflows/nemo/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  nemo: {graph: model.onnx}
+programs:
+  main:
+    inputs:
+      audio_signal: {dtype: float32, shape: [audio_signal_dynamic_axes_1, 80, audio_signal_dynamic_axes_2]}
+      length: {dtype: int64, shape: [length_dynamic_axes_1]}
+    outputs:
+      logprobs: {dtype: float32, shape: [LogSoftmaxlogprobs_dim_0, LogSoftmaxlogprobs_dim_1, 1025]}
+    body:
+    - invoke:
+        component: nemo
+        inputs: {audio_signal: audio_signal, length: length}
+        outputs: {logprobs: r.logprobs}
+    - {emit: {output: logprobs, value: r.logprobs}}

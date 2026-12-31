@@ -1,6 +1,6 @@
 # 5a · From models to applications
 
-Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-31T08:01:32-08:00`
+Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-31T08:46:52-08:00`
 
 A developer ships live captions. Six months later a better recognizer comes
 along. The old model uses an encoder and a decoder. Its replacement uses a
@@ -23,6 +23,16 @@ every phone and still force every app to reimplement resampling, tokenization
 and the rules for turning overlapping windows into text. Moving those rules
 to a reusable driver lets the app keep the decisions it actually owns,
 such as microphone access and when a subtitle should fade.
+
+## How much application code does a new model need?
+
+In the proposed [Application Interface Contract](../../specs/inference/INTERFACES.md),
+a classifier can expose `classify(sample)` by mapping two ports on a
+prediction program. A generic client already understands the tensors.
+Speech transcription may also need a vocabulary, decoding rules and an
+interaction protocol. A versioned driver supplies that interpretation.
+Removing an optional driver should leave independently usable programs
+available. This gives a new task an entry point before it has a dedicated SDK.
 
 ## What can this package do here?
 

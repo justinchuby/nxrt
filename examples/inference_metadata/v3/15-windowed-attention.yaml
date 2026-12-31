@@ -1,0 +1,28 @@
+# Source: examples/inference_metadata/catalogue/15-windowed-attention.yaml
+schema_version: v3
+default: main
+components:
+  non_streaming_local_attention: {graph: windowed/local_attention.onnx.textproto}
+  streaming_attention: {graph: windowed/streaming_attention.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.local_input: {dtype: float16, shape: [batch, window, hidden]}
+      request.stream_input: {dtype: float16, shape: [batch, window, hidden]}
+      request.streaming_cache: {dtype: float16, shape: [batch, heads, window, head_dim]}
+    outputs:
+      local_output: {dtype: float16, shape: [batch, sequence, hidden]}
+      streaming_output: {dtype: float16, shape: [batch, sequence, hidden]}
+      next_streaming_cache: {dtype: float16, shape: [batch, heads, window, head_dim]}
+    body:
+    - invoke:
+        component: non_streaming_local_attention
+        inputs: {input: request.local_input}
+        outputs: {output: local.output}
+    - invoke:
+        component: streaming_attention
+        inputs: {input: request.stream_input, past_window: request.streaming_cache}
+        outputs: {output: stream.output, present_window: stream.cache}
+    - {emit: {output: local_output, value: local.output}}
+    - {emit: {output: streaming_output, value: stream.output}}
+    - {emit: {output: next_streaming_cache, value: stream.cache}}

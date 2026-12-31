@@ -1,0 +1,321 @@
+# Source: examples/inference_metadata/catalogue/26-ace-music-v1-flash.yaml
+schema_version: v3
+default: main
+components:
+  text_tower: {graph: ace_music_v1_flash/text_tower.onnx.textproto}
+  lm_prelude:
+    graph: opaque/lm_prelude.onnx
+    slots:
+      prelude_kv: {input: past_kv, successor: next_kv}
+      prelude_ssm: {input: past_ssm, successor: next_ssm}
+      prelude_conv: {input: past_conv, successor: next_conv}
+  lm_recurrent_block_pass0:
+    graph: opaque/lm_recurrent_block.onnx
+    slots:
+      recur_pass0_kv: {input: past_kv, successor: next_kv}
+      recur_pass0_ssm: {input: past_ssm, successor: next_ssm}
+      recur_pass0_conv: {input: past_conv, successor: next_conv}
+  lm_recurrent_block_pass1:
+    graph: opaque/lm_recurrent_block.onnx
+    slots:
+      recur_pass1_kv: {input: past_kv, successor: next_kv}
+      recur_pass1_ssm: {input: past_ssm, successor: next_ssm}
+      recur_pass1_conv: {input: past_conv, successor: next_conv}
+  lm_coda:
+    graph: opaque/lm_coda.onnx
+    slots:
+      coda_kv: {input: past_kv, successor: next_kv}
+      coda_ssm: {input: past_ssm, successor: next_ssm}
+      coda_conv: {input: past_conv, successor: next_conv}
+  token_policy:
+    host: onnx-genai.token-policy@1.0
+    parameters:
+      tokenizer:
+        algorithm: bpe
+        vocab_size: 280845
+        byte_level: true
+        artifacts:
+        - {location: lm/tokenizer.json, format: hugging_face_json}
+        special_tokens:
+          eos_token_id:
+          - 248044
+          image_token_id: 248056
+          video_token_id: 248057
+          vision_start_token_id: 248053
+  window_gate: {graph: ace_music_v1_flash/window_gate.onnx.textproto}
+  dit_step: {graph: ace_music_v1_flash/dit_step.onnx.textproto}
+  audio_decoder: {graph: ace_music_v1_flash/audio_decoder.onnx.textproto}
+  shallow_lm_prelude:
+    graph: opaque/lm_prelude.onnx
+    slots:
+      shallow_prelude_kv: {input: past_kv, successor: next_kv}
+      shallow_prelude_ssm: {input: past_ssm, successor: next_ssm}
+      shallow_prelude_conv: {input: past_conv, successor: next_conv}
+  shallow_lm_recurrent_block_pass0:
+    graph: opaque/lm_recurrent_block.onnx
+    slots:
+      shallow_recur_pass0_kv: {input: past_kv, successor: next_kv}
+      shallow_recur_pass0_ssm: {input: past_ssm, successor: next_ssm}
+      shallow_recur_pass0_conv: {input: past_conv, successor: next_conv}
+  shallow_lm_coda:
+    graph: opaque/lm_coda.onnx
+    slots:
+      shallow_coda_kv: {input: past_kv, successor: next_kv}
+      shallow_coda_ssm: {input: past_ssm, successor: next_ssm}
+      shallow_coda_conv: {input: past_conv, successor: next_conv}
+programs:
+  main:
+    inputs:
+      request.input_ids: {dtype: int64, shape: [1, sequence]}
+      request.text_cond_ids: {dtype: int64, shape: [1, text_seq]}
+      request.max_iterations: {dtype: int64, shape: [1], default: 15000}
+    outputs:
+      tokens:
+        dtype: int64
+        shape:
+        - 1
+        - published_tokens
+        family: revisions
+        protocol: org.example.chunks@1
+      audio:
+        dtype: float32
+        shape:
+        - 1
+        - 2
+        - published_audio
+        family: revisions
+        protocol: org.example.chunks@1
+    constants:
+      empty.tokens: {dtype: int64, shape: [1, 0], fill: 0}
+      empty.audio: {dtype: float32, shape: [1, 2, 0], fill: 0}
+      package.sequence_capacity: {dtype: int64, shape: [1], fill: 262144}
+      package.dit_steps: {dtype: int64, shape: [1], fill: 16}
+      package.dit_continue: {dtype: bool, shape: [1], fill: true}
+      package.dit_noise_seed: {dtype: bfloat16, shape: [1, 128, 768], fill: 0.0}
+      package.active: {dtype: bool, shape: [1], fill: true}
+      package.done: {dtype: bool, shape: [1], fill: false}
+      package.accepted_len: {dtype: int64, shape: [1], fill: 0}
+      package.window_buffer_init: {dtype: int64, shape: [1, 768], fill: 0}
+      package.window_cursor_init: {dtype: int64, shape: [1], fill: 0}
+    body:
+    - {emit: {output: tokens, value: empty.tokens}}
+    - {emit: {output: audio, value: empty.audio}}
+    - invoke:
+        component: text_tower
+        inputs: {text_ids: request.text_cond_ids}
+        outputs: {text_cond: song.text_cond}
+    - loop:
+        limit: request.max_iterations
+        while: active
+        index: step.index
+        carry:
+          sequence:
+            initial: request.input_ids
+            next: step.token
+            bound: {axis: 1, max: package.sequence_capacity}
+          active: {initial: package.active, next: body.active}
+          done: {initial: package.done, next: body.done}
+          accepted_len: {initial: package.accepted_len, next: body.accepted_len}
+          window_buffer: {initial: package.window_buffer_init, next: step.window_buffer}
+          window_cursor: {initial: package.window_cursor_init, next: step.window_cursor}
+        body:
+        - invoke:
+            component: lm_prelude
+            inputs: {input_ids: sequence}
+            outputs: {hidden: step.prelude_h, init_state: step.init_state}
+        - invoke:
+            component: lm_recurrent_block_pass0
+            inputs: {state_in: step.init_state, prelude_write: step.prelude_h}
+            outputs: {hidden: step.recur0_h}
+        - invoke:
+            component: lm_recurrent_block_pass1
+            inputs: {state_in: step.recur0_h, prelude_write: step.prelude_h}
+            outputs: {hidden: step.recur1_h}
+        - invoke:
+            component: lm_coda
+            inputs: {hidden: step.recur1_h}
+            outputs: {logits: step.logits}
+        - invoke:
+            component: token_policy
+            inputs: {logits: step.logits}
+            outputs:
+              token: step.token
+              active: body.active
+              done: body.done
+              accepted_len: body.accepted_len
+        - branch:
+            when: active
+            then:
+            - {emit: {output: tokens, value: step.token, mode: append, axis: 1}}
+            else: []
+        - invoke:
+            component: window_gate
+            inputs:
+              token: step.token
+              accepted_len: body.accepted_len
+              done: body.done
+              iteration: step.index
+              limit: request.max_iterations
+              buffer_in: window_buffer
+              cursor_in: window_cursor
+            outputs:
+              buffer_out: step.window_buffer
+              cursor_out: step.window_cursor
+              window_ready: step.window_ready
+              valid_frames: step.valid_frames
+              publish_start: step.publish_start
+              publish_end: step.publish_end
+        - branch:
+            when: step.window_ready
+            then:
+            - loop:
+                limit: package.dit_steps
+                while: package.dit_continue
+                index: dit.step_idx
+                carry:
+                  dit_latent: {initial: package.dit_noise_seed, next: dit.next_latent}
+                body:
+                - invoke:
+                    component: dit_step
+                    inputs:
+                      latent_in: dit_latent
+                      music_tokens: step.window_buffer
+                      valid_frames: step.valid_frames
+                      text_cond: song.text_cond
+                      step_index: dit.step_idx
+                    outputs: {latent_out: dit.next_latent}
+            - invoke:
+                component: audio_decoder
+                inputs:
+                  latent: dit_latent
+                  valid_frames: step.valid_frames
+                  publish_start: step.publish_start
+                  publish_end: step.publish_end
+                outputs: {pcm: step.pcm}
+            - {emit: {output: audio, value: step.pcm, mode: append, axis: 2}}
+            else: []
+    - {emit: {output: tokens, mode: finalize}}
+    - {emit: {output: audio, mode: finalize}}
+    publication: provisional_revisions
+  depth_1:
+    inputs:
+      request.input_ids: {dtype: int64, shape: [1, sequence]}
+      request.max_iterations: {dtype: int64, shape: [1], default: 15000}
+    outputs:
+      tokens: {dtype: int64, shape: [1, published_tokens]}
+    constants:
+      empty.tokens: {dtype: int64, shape: [1, 0], fill: 0}
+      package.sequence_capacity: {dtype: int64, shape: [1], fill: 262144}
+      package.active: {dtype: bool, shape: [1], fill: true}
+      package.done: {dtype: bool, shape: [1], fill: false}
+      package.accepted_len: {dtype: int64, shape: [1], fill: 0}
+    body:
+    - {emit: {output: tokens, value: empty.tokens}}
+    - loop:
+        limit: request.max_iterations
+        while: active
+        carry:
+          sequence:
+            initial: request.input_ids
+            next: step.token
+            bound: {axis: 1, max: package.sequence_capacity}
+          active: {initial: package.active, next: body.active}
+          done: {initial: package.done, next: body.done}
+          accepted_len: {initial: package.accepted_len, next: body.accepted_len}
+        body:
+        - invoke:
+            component: shallow_lm_prelude
+            inputs: {input_ids: sequence}
+            outputs: {hidden: step.prelude_h, init_state: step.init_state}
+        - invoke:
+            component: shallow_lm_recurrent_block_pass0
+            inputs: {state_in: step.init_state, prelude_write: step.prelude_h}
+            outputs: {hidden: step.recur0_h}
+        - invoke:
+            component: shallow_lm_coda
+            inputs: {hidden: step.recur0_h}
+            outputs: {logits: step.logits}
+        - invoke:
+            component: token_policy
+            inputs: {logits: step.logits}
+            outputs:
+              token: step.token
+              active: body.active
+              done: body.done
+              accepted_len: body.accepted_len
+        - branch:
+            when: active
+            then:
+            - {emit: {output: tokens, value: step.token, mode: append, axis: 1}}
+            else: []
+state:
+  prelude_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
+  prelude_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
+  prelude_conv: {type: pkg.nxrt.state.History, initial: empty}
+  recur_pass0_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
+  recur_pass0_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
+  recur_pass0_conv: {type: pkg.nxrt.state.History, initial: empty}
+  recur_pass1_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
+  recur_pass1_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
+  recur_pass1_conv: {type: pkg.nxrt.state.History, initial: empty}
+  coda_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
+  coda_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
+  coda_conv: {type: pkg.nxrt.state.History, initial: empty}
+  shallow_prelude_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
+  shallow_prelude_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
+  shallow_prelude_conv: {type: pkg.nxrt.state.History, initial: empty}
+  shallow_recur_pass0_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
+  shallow_recur_pass0_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
+  shallow_recur_pass0_conv: {type: pkg.nxrt.state.History, initial: empty}
+  shallow_coda_kv: {type: pkg.nxrt.state.KVCache, initial: empty}
+  shallow_coda_ssm: {type: pkg.nxrt.state.Recurrent, initial: empty}
+  shallow_coda_conv: {type: pkg.nxrt.state.History, initial: empty}
+groups:
+  prelude_kv:
+    members:
+    - prelude_kv
+    fork: true
+    recover_with:
+    - prelude_ssm
+    - prelude_conv
+    - recur_pass0_kv
+    - recur_pass0_ssm
+    - recur_pass0_conv
+    - recur_pass1_kv
+    - recur_pass1_ssm
+    - recur_pass1_conv
+    - coda_kv
+    - coda_ssm
+    - coda_conv
+  prelude_ssm: {members: [prelude_ssm], fork: true, recover_with: [prelude_kv]}
+  prelude_conv: {members: [prelude_conv], fork: true, recover_with: [prelude_kv]}
+  recur_pass0_kv: {members: [recur_pass0_kv], fork: true, recover_with: [prelude_kv]}
+  recur_pass0_ssm: {members: [recur_pass0_ssm], fork: true, recover_with: [prelude_kv]}
+  recur_pass0_conv: {members: [recur_pass0_conv], fork: true, recover_with: [prelude_kv]}
+  recur_pass1_kv: {members: [recur_pass1_kv], fork: true, recover_with: [prelude_kv]}
+  recur_pass1_ssm: {members: [recur_pass1_ssm], fork: true, recover_with: [prelude_kv]}
+  recur_pass1_conv: {members: [recur_pass1_conv], fork: true, recover_with: [prelude_kv]}
+  coda_kv: {members: [coda_kv], fork: true, recover_with: [prelude_kv]}
+  coda_ssm: {members: [coda_ssm], fork: true, recover_with: [prelude_kv]}
+  coda_conv: {members: [coda_conv], fork: true, recover_with: [prelude_kv]}
+  shallow_prelude_kv: {members: [shallow_prelude_kv]}
+  shallow_prelude_ssm: {members: [shallow_prelude_ssm]}
+  shallow_prelude_conv: {members: [shallow_prelude_conv]}
+  shallow_recur_pass0_kv: {members: [shallow_recur_pass0_kv]}
+  shallow_recur_pass0_ssm: {members: [shallow_recur_pass0_ssm]}
+  shallow_recur_pass0_conv: {members: [shallow_recur_pass0_conv]}
+  shallow_coda_kv: {members: [shallow_coda_kv]}
+  shallow_coda_ssm: {members: [shallow_coda_ssm]}
+  shallow_coda_conv: {members: [shallow_coda_conv]}
+interfaces:
+  listen_main:
+    program: main
+    contract: pkg.nxrt.audio@1
+    parameters:
+      output: audio
+      container: raw
+      encoding: pcm_f32_le
+      sample_rate_hz: 48000
+      channels: 2
+      delivery: streaming
+      prevent_clipping: true

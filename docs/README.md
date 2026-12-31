@@ -13,7 +13,7 @@ cited build and measurement date separately when assessing performance.
 
 - **Run or serve a model** · [CLI](../crates/nxrt-cli/README.md) · [Server and APIs](server/README.md) · [Rust serving](server/RUST_SERVING.md)
 - **Build a model** · [Import, adapters and workflows](genai/README.md) · [State and checkpoints](state/README.md)
-- **Implement the contract** · [Inference metadata specification](../specs/INFERENCE_METADATA.md) · [JSON Schema](../schema/README.md) · [Specifications](../specs/README.md)
+- **Implement the contract** · [Inference metadata target](../specs/INFERENCE_METADATA.md) · [v2 JSON Schema](../schema/README.md) · [Specifications](../specs/README.md) · [Executable protocol checks](../specs/tla/README.md)
 - **Understand the design** · [White paper](whitepaper/README.md) · [Diagrams by scenario](architecture/decisions/README.md#find-a-diagram-by-scenario)
 - **Check a claim** · [Workflow performance](testing/WORKFLOW_PERFORMANCE_CONFORMANCE.md) · [Validation receipts](validation/) · [Historical designs](archive/README.md)
 
@@ -23,6 +23,7 @@ cited build and measurement date separately when assessing performance.
 |---|---|
 | Why architecture matters for agent-driven development | [White paper · Designing for continuous optimization](whitepaper/README.md) |
 | How NXRT handles concrete design trade-offs and failures | [Runtime design decisions](architecture/decisions/README.md) |
+| How a declared requirement becomes a prepared call | [Component resolution](architecture/COMPONENT_RESOLUTION.md) · [Optional contract index](../specs/contracts/README.md) |
 | How a package describes control flow, state and visible results | [Inference metadata and workflow design](architecture/INFERENCE_METADATA.md) |
 | How computation, workflows, scheduling and resources fit together | [Runtime architecture and design principles](architecture/RUNTIME_ARCHITECTURE.md) |
 | When several models compete for memory or compute | [Optional model hosting](architecture/decisions/hosting.md) |
@@ -107,7 +108,7 @@ Read the [plugin ABI](architecture/EP_PLUGIN_ABI.md),
 The [model guide](genai/README.md) connects importers, package formats,
 audio processing, LoRA, token policy and workflows. Start with
 [authoring](genai/AUTHORING_GUIDE.md) or go straight to the
-[metadata contract](../specs/INFERENCE_METADATA.md). See
+[v2 metadata contract](../specs/INFERENCE_METADATA_V2.md). See
 [chained speculation](genai/CHAINED_SPECULATIVE_EVIDENCE.md) for the
 required package evidence.
 

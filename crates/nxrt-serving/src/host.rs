@@ -57,7 +57,24 @@ impl Drop for Preparing {
         self.0.drained.notify_all();
     }
 }
+impl Retire for nxrt_memory_governor::pressure::WorkspaceTicket {
+    fn retire(&self) {
+        self.cancel();
+    }
+}
+
 impl Residents {
+    fn track(&self, entry: Arc<dyn Retire>) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            !state.stopping,
+            "host stopped during preparation, reload on a live host"
+        );
+        state.entries.retain(|entry| entry.strong_count() != 0);
+        state.entries.push(Arc::downgrade(&entry));
+        Ok(())
+    }
+
     pub(crate) fn stop(&self) {
         self.state
             .lock()
@@ -160,6 +177,23 @@ impl Runtime {
     pub fn resources(&self) -> Arc<nxrt_engine::ResourceManager> {
         self.registry.resources()
     }
+    /// Schedule a host workspace reservation. Wait on a blocking worker at a
+    /// safe execution boundary, outside allocator callbacks and registry locks.
+    pub fn request_workspace(
+        &self,
+        bytes: u64,
+        priority: u8,
+    ) -> anyhow::Result<Arc<nxrt_memory_governor::pressure::WorkspaceTicket>> {
+        let host = &self.registry.residents;
+        let _preparing = host.begin()?;
+        let ticket = self
+            .resources()
+            .host_ledger()?
+            .workspace_queue()
+            .request(bytes, priority)?;
+        host.track(ticket.clone())?;
+        Ok(ticket)
+    }
     pub fn inspect_package(
         &self,
         path: impl AsRef<Path>,
@@ -212,14 +246,7 @@ impl Selected {
                 owner: Mutex::new(Some(prepare(self.selection)?)),
                 retiring: AtomicBool::new(false),
             });
-            let mut state = host.state.lock().unwrap_or_else(|e| e.into_inner());
-            ensure!(
-                !state.stopping,
-                "host stopped during preparation, reload on a live host"
-            );
-            state.entries.retain(|entry| entry.strong_count() != 0);
-            let entry: Arc<dyn Retire> = generation.clone();
-            state.entries.push(Arc::downgrade(&entry));
+            host.track(generation.clone())?;
             Ok(Arc::new(ClientInterest {
                 host: self.host,
                 generation,

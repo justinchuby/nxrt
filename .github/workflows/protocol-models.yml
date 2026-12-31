@@ -1,0 +1,65 @@
+name: Protocol models
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/protocol-models.yml
+      - specs/tla/**
+      - specs/INFERENCE_METADATA.md
+      - crates/nxrt-comm/**
+      - crates/nxrt-memory-governor/**
+      - crates/nxrt-protocol-trace/**
+      - crates/nxrt-engine/src/pipeline/**
+      - crates/nxrt-scheduler/**
+      - crates/nxrt-kv/**
+      - crates/nxrt-session/src/state.rs
+      - crates/nxrt-session/src/state/**
+      - crates/nxrt-ep-cuda/src/route_residency.rs
+  schedule:
+    - cron: '17 6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: protocols-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify TLC and check models with negative controls
+        env:
+          JAVA_TOOL_OPTIONS: -Xmx2g
+          TLC_WORKERS: "2"
+        run: |
+          export TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar"
+          export JAVA_BIN="$JAVA_HOME_21_X64/bin/java"
+          curl -fsSL --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$TLA2TOOLS_JAR"
+          echo "31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c  $TLA2TOOLS_JAR" | sha256sum --check
+          specs/tla/check.sh
+
+  conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUST_MIN_STACK: "16777216"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Exercise independent trace checkers and protocol owners
+        run: cargo test --locked --lib --tests -p nxrt-comm -p nxrt-memory-governor -p nxrt-protocol-trace
+      - name: Check state and publication in the workflow implementation
+        run: |
+          set -o pipefail
+          cargo test --locked -p nxrt-engine --lib -- pipeline::workflow::tests pipeline::turn_transaction::tests | tee "$RUNNER_TEMP/turns.log"
+          grep -q 'test pipeline::workflow::tests::' "$RUNNER_TEMP/turns.log"
+          grep -q 'test pipeline::turn_transaction::tests::' "$RUNNER_TEMP/turns.log"

@@ -1,0 +1,61 @@
+schema_version: v3
+default: forecast
+components:
+  model: {graph: graphs/forecast.onnx}
+  summarize: {graph: graphs/summary.onnx}
+functions:
+  org.example.rollout@1:
+    components:
+      advance:
+        inputs:
+          frame: {dtype: float32, shape: [2]}
+        outputs:
+          prediction: {dtype: float32, shape: [2]}
+    inputs:
+      seed: {dtype: float32, shape: [2]}
+      steps: {dtype: int64, shape: []}
+      freeze: {dtype: bool, shape: []}
+    outputs:
+      frames: {dtype: float32, shape: [2], family: events}
+    returns:
+      last: {source: current, type: {dtype: float32, shape: [2]}}
+    body:
+      - loop:
+          setup:
+            - branch:
+                when: freeze
+                then: []
+                else: []
+                results: {count: [0, steps]}
+          limit: count
+          while: true
+          carry:
+            current: {initial: seed, next: predicted}
+          body:
+            - sequence:
+                - invoke:
+                    component: advance
+                    inputs: {frame: current}
+                    outputs: {prediction: predicted}
+                - emit: {output: frames, mode: event, value: predicted}
+programs:
+  forecast:
+    inputs:
+      observation: {dtype: float32, shape: [2]}
+      horizon: {dtype: int64, shape: []}
+      paused: {dtype: bool, shape: [], default: false}
+    outputs:
+      series: {dtype: float32, shape: [2], family: events}
+      score: {dtype: float32, shape: []}
+    body:
+      - call:
+          function: org.example.rollout@1
+          components: {advance: model}
+          inputs: {seed: observation, steps: horizon, freeze: paused}
+          outputs: {frames: series}
+          returns: {last: final_frame}
+      - invoke:
+          component: summarize
+          inputs: {frame: final_frame}
+          outputs: {sum: total}
+      - emit: {output: score, value: total}

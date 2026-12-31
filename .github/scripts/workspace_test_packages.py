@@ -69,6 +69,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
     ),
     "benchmark.yml": (
         "Kernel micro-benchmarks",
+        "Post benchmark report",
     ),
     "ci-full-label.yml": (
         "Start heavy CI",
@@ -95,6 +96,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "Drift iOS ARM64 (cross-build)",
         "Heavy CI gate",
     ),
+    "protocol-models.yml": ("conformance", "models"),
     "fuzz.yml": (
         "IR pattern parser fuzz",
     ),
@@ -121,7 +123,9 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
     ),
     "publish.yml": (
         "Build nxrt (${{ matrix.name }})",
+        "Build nxrt sdist",
         "Build nxrt-server (${{ matrix.platform.name }})",
+        "Build nxrt-server sdist",
         "Publish nxrt CPU wheels to PyPI",
         "Publish nxrt sdist to PyPI",
         "Publish nxrt-server sdist to PyPI",
@@ -228,6 +232,7 @@ PR_TRIGGERED_WORKFLOWS: dict[str, dict[str | None, frozenset[str]]] = {
             {f"{_NOT_PULL_REQUEST} && !inputs.metal_boundaries_only"}
         ),
     },
+    "protocol-models.yml": {},
     "fuzz.yml": {},
     "hostlock.yml": {},
     "miri.yml": {"Miri unsafe-crate soundness": frozenset({_HEAVY_GUARD})},
@@ -615,6 +620,8 @@ def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
             or dep.startswith("nxrt-ep-")
         ):
             return True
+        if dep == "nxrt-bench":
+            return True
         # The application loads GPU providers through the plugin ABI.
         # Permit direct kernel fixtures, but never linked production providers.
         if dep in {"nxrt-ep-amdgpu", "nxrt-ep-cuda", "nxrt-ep-drift", "nxrt-ep-mlx"}:
@@ -668,7 +675,9 @@ def isolated_tool_dependency(package: dict, dep: dict) -> bool:
         return False
     name = dep["name"]
     owner = package["name"]
-    if owner == "nxrt-bench" and name in CONCRETE_EP_PACKAGES:
+    if owner == "nxrt-bench" and package.get("publish") == [] and name in {
+        "nxrt-ep-amdgpu", "nxrt-ep-cuda", "nxrt-ep-drift",
+    }:
         gate = "ablate-" + name.removeprefix("nxrt-ep-")
         activation = name + "/fusion-ablation"
     elif owner == "nxrt-capi" and name == "nxrt-engine":
@@ -3362,6 +3371,7 @@ def _probe_tool_dependency_gates() -> int:
         ]:
             metadata = {"packages": [{
                 "name": owner,
+                "publish": [],
                 "dependencies": [{"name": dep, "kind": None, "optional": optional}],
                 "features": {gate: enabled, **extra},
             }]}

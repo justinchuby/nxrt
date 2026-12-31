@@ -1,6 +1,6 @@
 # 5 · One model, many executions
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:09:45-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:46:52-08:00`
 
 Part II follows **NXRT**, an inference runtime that loads models and
 executes them on CPUs, GPUs and specialized accelerators. It has two roles
@@ -69,13 +69,30 @@ without a new model-family handler. This is what we mean by a
 **self-describing model**.
 
 [Inference metadata](../architecture/INFERENCE_METADATA.md) gives the
-model a contract beyond any individual graph. In a composite package,
-`pipeline.workflow` describes typed inputs and outputs, component calls,
+model a contract beyond any individual graph. A program describes
+typed inputs and outputs, component calls,
 control flow, state carried between steps and the values to publish.
 The [interpreter](../genai/PIPELINE.md) understands a small vocabulary.
 It can invoke a component, sequence calls, branch, loop and emit results.
 Components supply the math, including policy decisions such as how to
 update a latent or test a stopping condition.
+
+### Can a runtime optimize a loop it has never seen?
+
+Suppose a researcher ships a new way to select the next token. A runtime
+knows how to run the decoder efficiently but has no built-in support for
+the new selection rule. Should the researcher wait for the next release?
+
+The proposed [Workflow Function](../../specs/inference/FUNCTIONS.md) ships
+the procedure with the model. One host expands it. Another accelerates the
+decoder and runs the unfamiliar selector as written. A third may replace
+the entire loop after checking the definition and its observable behavior.
+Changing the body without changing its name must never bypass that check.
+
+The body also gives an agent a reference against which to test a new plan.
+Two implementations may return identical text yet disagree about which
+token the history has consumed. Continue the conversation for one more
+turn and that hidden difference becomes visible.
 
 ### Read one iteration
 

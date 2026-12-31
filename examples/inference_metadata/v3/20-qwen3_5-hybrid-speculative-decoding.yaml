@@ -1,0 +1,65 @@
+# Source: examples/inference_metadata/catalogue/20-qwen3_5-hybrid-speculative-decoding.yaml
+schema_version: v3
+components:
+  proposer: {graph: qwen3_5_hybrid/draft_decoder.onnx.textproto}
+  target_decoder: {graph: qwen3_5_hybrid/target_decoder.onnx.textproto}
+programs:
+  propose:
+    inputs:
+      input_ids: {dtype: int64, shape: [batch, sequence]}
+    outputs:
+      draft_tokens: {dtype: int64, shape: [batch, proposal]}
+    body:
+    - invoke:
+        component: proposer
+        inputs: {input_ids: input_ids}
+        outputs: {draft_tokens: result.draft_tokens}
+    - {emit: {output: draft_tokens, value: result.draft_tokens}}
+  verify:
+    inputs:
+      input_ids: {dtype: int64, shape: [batch, proposal]}
+      past_key: {dtype: float16, shape: [batch, kv_heads, sequence, head_dim]}
+      past_value: {dtype: float16, shape: [batch, kv_heads, sequence, head_dim]}
+      linear_state: {dtype: float32, shape: [batch, linear_heads, key_feature, value_feature]}
+      conv_state: {dtype: float16, shape: [batch, channels, kernel_history]}
+    outputs:
+      logits: {dtype: float16, shape: [batch, proposal, vocab]}
+      present_key: {dtype: float16, shape: [batch, kv_heads, next_history, head_dim]}
+      present_value: {dtype: float16, shape: [batch, kv_heads, next_history, head_dim]}
+      next_linear_state: {dtype: float32, shape: [batch, linear_heads, key_feature, value_feature]}
+      next_conv_state: {dtype: float16, shape: [batch, channels, kernel_history]}
+    body:
+    - invoke:
+        component: target_decoder
+        inputs:
+          input_ids: input_ids
+          past_key: past_key
+          past_value: past_value
+          linear_state: linear_state
+          conv_state: conv_state
+        outputs:
+          logits: result.logits
+          present_key: result.present_key
+          present_value: result.present_value
+          next_linear_state: result.next_linear_state
+          next_conv_state: result.next_conv_state
+    - {emit: {output: logits, value: result.logits}}
+    - {emit: {output: present_key, value: result.present_key}}
+    - {emit: {output: present_value, value: result.present_value}}
+    - {emit: {output: next_linear_state, value: result.next_linear_state}}
+    - {emit: {output: next_conv_state, value: result.next_conv_state}}
+interfaces:
+  speculate:
+    programs: {propose: propose, verify: verify}
+    contract: pkg.nxrt.speculation@1
+    parameters:
+      max_proposal_width: 4
+      vocabulary: {kind: identical}
+      selection: greedy
+      alignment: next_token
+      draft: draft_tokens
+      feedback:
+        attention_key: {role: verify, input: past_key, output: present_key}
+        attention_value: {role: verify, input: past_value, output: present_value}
+        linear_accumulator: {role: verify, input: linear_state, output: next_linear_state}
+        causal_conv_history: {role: verify, input: conv_state, output: next_conv_state}

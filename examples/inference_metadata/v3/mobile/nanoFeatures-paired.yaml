@@ -1,0 +1,213 @@
+# Source: mobile/catalog/workflows/nanoFeatures/paired.json
+schema_version: v3
+default: encode
+components:
+  nanoEncoder: {graph: encoder_model_q4.onnx}
+  nanoDecoder: {graph: decoder_model_merged_q4.onnx}
+programs:
+  encode:
+    inputs:
+      input_features: {dtype: float32, shape: [1, frames, 128]}
+    outputs:
+      last_hidden_state: {dtype: float32, shape: [MatMullast_hidden_state_dim_0, encoder_sequence_length, 1024]}
+      word_timestamp_logits:
+        dtype: float32
+        shape:
+        - LogSoftmaxword_timestamp_logits_dim_0
+        - encoder_sequence_length
+        - 14965
+      word_boundary_logits: {dtype: float32, shape: [Transposeword_boundary_logits_dim_0, frames, 2]}
+    body:
+    - invoke:
+        component: nanoEncoder
+        inputs: {input_features: input_features}
+        outputs:
+          last_hidden_state: r.last_hidden_state
+          word_timestamp_logits: r.word_timestamp_logits
+          word_boundary_logits: r.word_boundary_logits
+    - {emit: {output: last_hidden_state, value: r.last_hidden_state}}
+    - {emit: {output: word_timestamp_logits, value: r.word_timestamp_logits}}
+    - {emit: {output: word_boundary_logits, value: r.word_boundary_logits}}
+  decode:
+    inputs:
+      input_ids: {dtype: int64, shape: [1, decoder_sequence_length]}
+      encoder_hidden_states: {dtype: float32, shape: [1, encoder_sequence_length, 1024]}
+      cache0: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache1: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache2: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache3: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache4: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache5: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache6: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache7: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache8: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache9: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache10: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache11: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache12: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache13: {dtype: float32, shape: [1, 4, past_decoder_sequence_length, 128]}
+      cache14: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+      cache15: {dtype: float32, shape: [1, 8, past_encoder_sequence_length, 128]}
+    outputs:
+      logits: {dtype: float32, shape: [MatMullogits_dim_0, MatMullogits_dim_1, 16384]}
+      cache0: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache1: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache2: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache3: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache4: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache5: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache6: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache7: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache8: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache9: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache10: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache11: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache12: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache13: {dtype: float32, shape: [1, 4, present_decoder_sequence_length, 128]}
+      cache14: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+      cache15: {dtype: float32, shape: [1, 8, present_encoder_sequence_length, 128]}
+    body:
+    - invoke:
+        component: nanoDecoder
+        inputs:
+          input_ids: input_ids
+          encoder_hidden_states: encoder_hidden_states
+          past_key_values.0.decoder.key: cache0
+          past_key_values.0.decoder.value: cache1
+          past_key_values.0.encoder.key: cache2
+          past_key_values.0.encoder.value: cache3
+          past_key_values.1.decoder.key: cache4
+          past_key_values.1.decoder.value: cache5
+          past_key_values.1.encoder.key: cache6
+          past_key_values.1.encoder.value: cache7
+          past_key_values.2.decoder.key: cache8
+          past_key_values.2.decoder.value: cache9
+          past_key_values.2.encoder.key: cache10
+          past_key_values.2.encoder.value: cache11
+          past_key_values.3.decoder.key: cache12
+          past_key_values.3.decoder.value: cache13
+          past_key_values.3.encoder.key: cache14
+          past_key_values.3.encoder.value: cache15
+        outputs:
+          logits: r.logits
+          present.0.decoder.key: r.cache0
+          present.0.decoder.value: r.cache1
+          present.0.encoder.key: r.cache2
+          present.0.encoder.value: r.cache3
+          present.1.decoder.key: r.cache4
+          present.1.decoder.value: r.cache5
+          present.1.encoder.key: r.cache6
+          present.1.encoder.value: r.cache7
+          present.2.decoder.key: r.cache8
+          present.2.decoder.value: r.cache9
+          present.2.encoder.key: r.cache10
+          present.2.encoder.value: r.cache11
+          present.3.decoder.key: r.cache12
+          present.3.decoder.value: r.cache13
+          present.3.encoder.key: r.cache14
+          present.3.encoder.value: r.cache15
+    - {emit: {output: logits, value: r.logits}}
+    - {emit: {output: cache0, value: r.cache0}}
+    - {emit: {output: cache1, value: r.cache1}}
+    - {emit: {output: cache2, value: r.cache2}}
+    - {emit: {output: cache3, value: r.cache3}}
+    - {emit: {output: cache4, value: r.cache4}}
+    - {emit: {output: cache5, value: r.cache5}}
+    - {emit: {output: cache6, value: r.cache6}}
+    - {emit: {output: cache7, value: r.cache7}}
+    - {emit: {output: cache8, value: r.cache8}}
+    - {emit: {output: cache9, value: r.cache9}}
+    - {emit: {output: cache10, value: r.cache10}}
+    - {emit: {output: cache11, value: r.cache11}}
+    - {emit: {output: cache12, value: r.cache12}}
+    - {emit: {output: cache13, value: r.cache13}}
+    - {emit: {output: cache14, value: r.cache14}}
+    - {emit: {output: cache15, value: r.cache15}}
+interfaces:
+  encoder_decoder:
+    programs: {encode: encode, decode: decode}
+    contract: pkg.nxrt.speech.encoder_decoder@1
+    parameters:
+      alignment:
+        component: nanoEncoder
+        tokenizer: alignment_tokenizer.json
+        blank: 14964
+        classes: 14965
+        window_frames: 48
+        penalty: 0.05000000074505806
+        min_duration_frames: 6
+      auto_language: 21
+      context_capacity: 4096
+      default_mode: verbatim
+      epoch:
+        feedback:
+          cache0: 2
+          cache1: 2
+          cache10: 2
+          cache11: 2
+          cache12: 2
+          cache13: 2
+          cache14: 2
+          cache15: 2
+          cache2: 2
+          cache3: 2
+          cache4: 2
+          cache5: 2
+          cache6: 2
+          cache7: 2
+          cache8: 2
+          cache9: 2
+      frontend:
+        feature_size: 128
+        sampling_rate: 16000
+        n_fft: 512
+        win_length: 400
+        hop_length: 160
+        preemphasis: 0.9700000286102295
+        max_audio_clip_s: 15
+        overlap_chunk_second: 0
+        analysis: slaney_power_hann_symmetric_zero_centered_log_add_2^-24
+        normalization: per_bin_sample_std_plus_1e-5
+        dither: 0.0
+      languages:
+        ar: 28
+        de: 76
+        el: 77
+        en: 62
+        es: 169
+        fr: 69
+        it: 97
+        ja: 98
+        ko: 110
+        nl: 60
+        pl: 148
+        pt: 149
+        vi: 194
+        zh: 50
+      max_length: 198
+      modes: {clean: 222, verbatim: 221}
+      no_speech: 1
+      prompt_prefix:
+      - 13764
+      - 7
+      - 4
+      - 5
+      subsampling_factor: 8
+  captions:
+    programs: {encode: encode, decode: decode}
+    contract: org.example.utterances@1
+    parameters:
+      recognizer: encoder_decoder
+      segments:
+        version: 1
+        sample_rate: 16000
+        frame_samples: 1600
+        silence_mean_square: 6.25e-06
+        silence_samples: 12800
+        keep_silence_samples: 2400
+        minimum_samples: 4800
+        maximum_samples: 240000
+        draft_samples:
+        - 32000
+        - 80000
+        - 160000

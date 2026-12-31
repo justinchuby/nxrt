@@ -2,7 +2,7 @@
 
 This document records the Mobius producer contract and its measured
 cross-repository evidence. The runtime-wide source of truth is
-the [inference metadata specification](../../specs/INFERENCE_METADATA.md), and the
+the [inference metadata specification](../../specs/INFERENCE_METADATA_V2.md), and the
 general producer surface is
 [`WORKFLOW_POLICY_COMPONENTS.md`](WORKFLOW_POLICY_COMPONENTS.md).
 
