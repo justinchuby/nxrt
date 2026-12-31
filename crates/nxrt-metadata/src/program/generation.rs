@@ -19,11 +19,17 @@ pub struct Generation {
     pub feedback: String,
     pub max_rows: usize,
     pub vocab_size: usize,
+    /// Input embedding rows, when different from the logits width.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_vocab_size: Option<usize>,
     pub stop_ids: Vec<u32>,
     pub sampling: serde_json::Value,
 }
 
 impl Generation {
+    pub fn input_rows(&self) -> usize {
+        self.input_vocab_size.unwrap_or(self.vocab_size)
+    }
     pub fn interface(&self, entry: &str) -> Result<Interface, MetadataError> {
         self.validate()?;
         let parameters =
@@ -59,6 +65,11 @@ impl Generation {
         Ok(b)
     }
     fn validate(&self) -> Result<(), MetadataError> {
+        if !(1..=u32::MAX as usize).contains(&self.input_rows()) {
+            return Err(error(
+                "supply a positive input_vocab_size within the token ID range",
+            ));
+        }
         if self.feedback != "matching_zero"
             || !(1..=i64::MAX as usize).contains(&self.max_rows)
             || !(1..=u32::MAX as usize).contains(&self.vocab_size)
