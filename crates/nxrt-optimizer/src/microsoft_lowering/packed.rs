@@ -165,3 +165,261 @@ pub(super) fn gather(
     ));
     true
 }
+
+impl Builder<'_> {
+    fn ints(&mut self, values: &[usize]) -> ValueId {
+        let v = self
+            .g
+            .create_value(DataType::Int64, vec![Dim::Static(values.len())]);
+        let bytes = values
+            .iter()
+            .flat_map(|&d| (d as i64).to_le_bytes())
+            .collect();
+        self.g.set_initializer(
+            v,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![values.len()], bytes).into(),
+            ),
+        );
+        v
+    }
+    fn matrix(&mut self, v: ValueId, n: usize, k: usize) -> ValueId {
+        let shape = vec![Dim::Static(n), Dim::Static(k)];
+        if self.g.value(v).shape() == shape {
+            return v;
+        }
+        let dims = self.ints(&[n, k]);
+        self.op(
+            "Reshape",
+            &[v, dims],
+            self.g.value(v).dtype(),
+            shape,
+            HashMap::new(),
+        )
+    }
+    fn prefix(&mut self, v: ValueId, k: usize) -> ValueId {
+        let mut shape = self.g.value(v).shape().to_vec();
+        if shape.last() == Some(&Dim::Static(k)) {
+            return v;
+        }
+        *shape.last_mut().unwrap() = Dim::Static(k);
+        let start = self.ints(&[0]);
+        let end = self.ints(&[k]);
+        let axis = self.ints(&[shape.len() - 1]);
+        self.op(
+            "Slice",
+            &[v, start, end, axis],
+            self.g.value(v).dtype(),
+            shape,
+            HashMap::new(),
+        )
+    }
+    fn wide(&mut self, v: ValueId) -> ValueId {
+        if self.g.value(v).dtype() == DataType::Float32 {
+            v
+        } else {
+            emit_cast(self.g, v, DataType::Float32, String::new(), self.emitted)
+        }
+    }
+}
+
+fn matrix_shape(g: &Graph, v: ValueId, n: usize, k: usize) -> bool {
+    g.value(v).shape() == [Dim::Static(n), Dim::Static(k)]
+        || n.checked_mul(k)
+            .is_some_and(|size| g.value(v).shape() == [Dim::Static(size)])
+}
+
+/// The byte layout has a padded last K block per output channel. Decode each
+/// block independently before flattening, so no padding crosses a row boundary.
+pub(super) fn projection(
+    g: &mut Graph,
+    id: NodeId,
+    _: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
+    let node = g.node(id);
+    let ([Some(a), Some(w), Some(s), rest @ ..], [Some(y)]) = (node.inputs(), node.outputs())
+    else {
+        return false;
+    };
+    let (a, w, s, y) = (*a, *w, *s, *y);
+    if rest.len() > 3
+        || node.attributes.iter().any(|(k, v)| {
+            !matches!(
+                k.as_str(),
+                "K" | "N" | "bits" | "block_size" | "accuracy_level" | "weight_prepacked"
+            ) || v.as_int().is_none()
+        })
+    {
+        return false;
+    }
+    let attr = |key: &str, default| {
+        node.attr(key)
+            .and_then(Attribute::as_int)
+            .unwrap_or(default)
+    };
+    let (k, n, bits, block, accuracy) = (
+        attr("K", 0),
+        attr("N", 0),
+        attr("bits", 4),
+        attr("block_size", 0),
+        attr("accuracy_level", 0),
+    );
+    if k <= 0
+        || n <= 0
+        || block < 16
+        || !(block as usize).is_power_of_two()
+        || !matches!(bits, 2 | 4 | 8)
+        || attr("weight_prepacked", 0) != 0
+        || !(0..=4).contains(&accuracy)
+    {
+        return false;
+    }
+    let (k, n, block, lanes) = (k as usize, n as usize, block as usize, 8 / bits as usize);
+    let groups = k.div_ceil(block);
+    let Some(padded) = groups
+        .checked_mul(block)
+        .filter(|&p| p <= i64::MAX as usize)
+    else {
+        return false;
+    };
+    let ty = g.value(a).dtype();
+    let (z, indices, bias) = (
+        rest.first().copied().flatten(),
+        rest.get(1).copied().flatten(),
+        rest.get(2).copied().flatten(),
+    );
+    if !matches!(
+        ty,
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+    ) || g.value(s).dtype() != ty
+        || g.value(w).dtype() != DataType::Uint8
+        || g.value(w).shape()
+            != [
+                Dim::Static(n),
+                Dim::Static(groups),
+                Dim::Static(block / lanes),
+            ]
+        || !matrix_shape(g, s, n, groups)
+        || z.is_some_and(|v| {
+            g.value(v).dtype() != DataType::Uint8 || !matrix_shape(g, v, n, groups.div_ceil(lanes))
+        })
+        || indices.is_some_and(|v| {
+            g.value(v).dtype() != DataType::Int32
+                || !matches!(g.value(v).shape(),[Dim::Static(size)] if *size==k || *size==padded)
+        })
+        || bias.is_some_and(|v| g.value(v).dtype() != ty || g.value(v).shape() != [Dim::Static(n)])
+    {
+        return false;
+    }
+    let name = node.name.clone();
+    // Preserve the author's speed/accuracy policy independently of the
+    // arithmetic graph. Unnamed results conservatively use exact arithmetic.
+    if accuracy != 0
+        && let Some(output) = &g.value(y).name
+        && !output.is_empty()
+    {
+        let key = format!("nxrt.quantization.accuracy_level.{output}");
+        let mut props = g.model_metadata_props.to_vec();
+        props.retain(|p| p.key != key);
+        props.push(nxrt_ir::onnx::StringStringEntryProto {
+            key,
+            value: accuracy.to_string(),
+        });
+        g.model_metadata_props = props.into();
+    }
+    let mut b = Builder { g, emitted };
+    let codes = b.unpack(w, bits, block);
+    let codes = b.matrix(codes, n, padded);
+    let codes = b.prefix(codes, k);
+    let scales = b.matrix(s, n, groups);
+    let mut scales = b.wide(scales);
+    let mut zeros = if let Some(z) = z {
+        let z = b.matrix(z, n, groups.div_ceil(lanes));
+        b.unpack(z, bits, groups)
+    } else {
+        b.midpoint(scales, bits)
+    };
+    let shape = vec![Dim::Static(n), Dim::Static(k)];
+    let effective = if let Some(i) = indices {
+        let i = b.prefix(i, k);
+        // ONNX Gather accepts negative indices. Redirect those to a guaranteed
+        // out-of-bounds sentinel to preserve the source's failure contract.
+        let zero = b.scalar(DataType::Int32, 0i32.to_le_bytes().to_vec());
+        let invalid = b.scalar(DataType::Int32, i32::MAX.to_le_bytes().to_vec());
+        let negative = b.op(
+            "Less",
+            &[i, zero],
+            DataType::Bool,
+            vec![Dim::Static(k)],
+            HashMap::new(),
+        );
+        let idx = b.op(
+            "Where",
+            &[negative, invalid, i],
+            DataType::Int32,
+            vec![Dim::Static(k)],
+            HashMap::new(),
+        );
+        for v in [&mut scales, &mut zeros] {
+            *v = b.op(
+                "Gather",
+                &[*v, idx],
+                b.g.value(*v).dtype(),
+                shape.clone(),
+                HashMap::from([("axis".into(), Attribute::Int(1))]),
+            );
+        }
+        1
+    } else {
+        block
+    };
+    let weights = b.op(
+        "DequantizeLinear",
+        &[codes, scales, zeros],
+        DataType::Float32,
+        shape,
+        HashMap::from([
+            ("axis".into(), Attribute::Int(1)),
+            ("block_size".into(), Attribute::Int(effective as i64)),
+        ]),
+    );
+    let rhs = b.op(
+        "Transpose",
+        &[weights],
+        DataType::Float32,
+        vec![Dim::Static(k), Dim::Static(n)],
+        HashMap::new(),
+    );
+    let lhs = b.wide(a);
+    let mut product = make_default_node(
+        "MatMul",
+        vec![Some(lhs), Some(rhs)],
+        vec![Some(y)],
+        HashMap::new(),
+        name.clone(),
+    );
+    if let Some(bias) = bias {
+        let mm = create_typed_value_like(b.g, y, DataType::Float32);
+        product.set_outputs(vec![Some(mm)]);
+        product.name.clear();
+        b.emitted.insert(b.g.insert_node(product));
+        let bias = b.wide(bias);
+        product = make_default_node(
+            "Add",
+            vec![Some(mm), Some(bias)],
+            vec![Some(y)],
+            HashMap::new(),
+            name.clone(),
+        );
+    }
+    if ty != DataType::Float32 {
+        let result = create_typed_value_like(b.g, y, DataType::Float32);
+        product.set_outputs(vec![Some(result)]);
+        product.name.clear();
+        b.emitted.insert(b.g.insert_node(product));
+        product = cast_node(result, y, ty, name);
+    }
+    b.emitted.insert(b.g.replace_node(id, product));
+    true
+}

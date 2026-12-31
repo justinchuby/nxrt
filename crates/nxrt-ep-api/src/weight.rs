@@ -126,7 +126,9 @@ impl LazyWeightBoundary {
 
     pub fn matches(self, domain: &str, op_type: &str) -> bool {
         let (want_domain, want_op) = self.identity();
-        domain == want_domain && op_type == want_op
+        op_type == want_op
+            && (domain == want_domain
+                || (self == Self::MatMulNBits && domain == nxrt_ir::RUNTIME_DOMAIN))
     }
 
     /// The offload boundary that binds `(domain, op_type)`, if any.

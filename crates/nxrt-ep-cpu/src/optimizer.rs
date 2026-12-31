@@ -19,8 +19,8 @@ static NATIVE_GATE_UP: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "CPU SwiGLU projections",
         "(x, gs:slots[0:*], us:slots[0:*]) => {
-            gate = com.microsoft.MatMulNBits(x, ...gs)
-            up = com.microsoft.MatMulNBits(x, ...us)
+            gate = pkg.nxrt._private.MatMulNBits(x, ...gs)
+            up = pkg.nxrt._private.MatMulNBits(x, ...us)
             out = SwiGLU(gate, up)
             return out
         }",
@@ -33,8 +33,8 @@ static GATE_UP: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "CPU gate/up",
         "(x, gs:slots[0:*], us:slots[0:*]) => {
-            gate = com.microsoft.MatMulNBits(x, ...gs)
-            up = com.microsoft.MatMulNBits(x, ...us)
+            gate = pkg.nxrt._private.MatMulNBits(x, ...gs)
+            up = pkg.nxrt._private.MatMulNBits(x, ...us)
             activation = Swish(gate)
             out = Mul(activation, up) | Mul(up, activation)
             return out
@@ -71,7 +71,7 @@ static SIBLING_PROJECTION: LazyLock<RecognitionRule> = LazyLock::new(|| {
 });
 
 const PROJECTION_FUSION_ENV: &str = "NXRT_PROJECTION_FUSION";
-const MICROSOFT_DOMAIN: &str = "com.microsoft";
+const PACKED_DOMAIN: &str = nxrt_ir::RUNTIME_DOMAIN;
 
 /// CPU-only gate/up `MatMulNBits` fusion.
 ///
@@ -128,6 +128,9 @@ pub(crate) fn cpu_sparse_preparation_passes() -> Vec<Box<dyn OptimizationPass>> 
 
 pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
+        Box::new(nxrt_optimizer::quantized_matmul::BlockProjectionFusion {
+            domain: PACKED_DOMAIN,
+        }),
         Box::new(nxrt_optimizer::ConvFilterFolding),
         Box::new(nxrt_optimizer::standard_fusion::LocalSwish),
         Box::new(crate::storage_attention_fusion::StorageAttentionFusion::new()),
@@ -152,6 +155,7 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
     ));
     passes.push(Box::new(
         nxrt_optimizer::quantized_matmul::AffineMatMulFusion {
+            packed_domain: PACKED_DOMAIN,
             single_row_only: false,
             max_columns: usize::MAX,
             gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
@@ -320,6 +324,7 @@ impl OptimizationPass for MatMulNBitsBiasFusion {
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
         rewrite_matmul_nbits_bias(
+            PACKED_DOMAIN,
             graph,
             |g, _| g.opset_import(CPU_DOMAIN).is_none_or(|v| v == 1),
             |n| {
@@ -350,7 +355,7 @@ impl Projection {
     fn parse(graph: &Graph, node_id: NodeId, ctx: &PassContext) -> Option<Self> {
         let node = graph.try_node(node_id)?;
         if node.op_type != "MatMulNBits"
-            || node.domain() != MICROSOFT_DOMAIN
+            || node.domain() != PACKED_DOMAIN
             || node.outputs().len() != 1
             || !(3..=6).contains(&node.inputs().len())
             || node.inputs().iter().skip(3).any(Option::is_some)
@@ -1400,7 +1405,7 @@ fn rewrite_closed(
 #[cfg(test)]
 mod tests {
     use super::checked_combined_initializer_len;
-    use super::{MICROSOFT_DOMAIN, MatMulNBitsBiasFusion};
+    use super::{MatMulNBitsBiasFusion, PACKED_DOMAIN};
     use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, static_shape};
 
     use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
@@ -1520,7 +1525,7 @@ mod tests {
         assert!(fused.domain().is_empty());
         assert_eq!(fused.version, None);
         assert_eq!(fused.inputs(), vec![Some(x)]);
-        assert!(!graph.opset_imports().contains_key(MICROSOFT_DOMAIN));
+        assert!(!graph.opset_imports().contains_key("com.microsoft"));
     }
 
     #[test]
@@ -1629,7 +1634,7 @@ mod tests {
     fn matmul_bias_graph(bias_shape: &[Dim], swap_add_inputs: bool) -> (Graph, NodeId, ValueId) {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 17);
-        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
+        graph.set_opset_import(PACKED_DOMAIN, 1);
 
         let a = graph.create_named_value("a", DataType::Float32, static_shape([1, K]));
         let weight = graph.create_named_value("w", DataType::Uint8, static_shape([N, 1, K / 2]));
@@ -1646,7 +1651,7 @@ mod tests {
             vec![Some(a), Some(weight), Some(scales)],
             vec![mm_out],
         );
-        mm.set_domain(MICROSOFT_DOMAIN);
+        mm.set_domain(PACKED_DOMAIN);
         mm.attributes.insert("K".into(), Attribute::Int(K as i64));
         mm.attributes.insert("N".into(), Attribute::Int(N as i64));
         mm.attributes.insert("bits".into(), Attribute::Int(4));

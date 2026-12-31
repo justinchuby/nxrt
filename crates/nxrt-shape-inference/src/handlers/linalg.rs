@@ -2161,6 +2161,7 @@ pub fn register(reg: &mut InferenceRegistry) {
         block_fp4_matmul,
     );
     reg.register("com.microsoft", "MatMulNBits", 1, quantized_matmul);
+    reg.register(nxrt_ir::RUNTIME_DOMAIN, "MatMulNBits", 1, quantized_matmul);
     // com.microsoft fused matmul honors transA/transB/transBatch attributes.
     reg.register("com.microsoft", "FusedMatMul", 1, fused_matmul);
     // The optimizer's MatMul+Add(bias) fusion: output shape == MatMul's.

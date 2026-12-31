@@ -2,7 +2,7 @@
 nxrt_optimizer::fusion_rules! {
     Rules, "cpu", [
         LinearAttention, Attention, RotaryEmbedding, LayerNormalization, RmsNormalization,
-        Gelu, Activation, Gate, Projection, LocalSwish, SpecializeGgufFunctions, AffineMatMul,
+        Gelu, Activation, Gate, Projection, LocalSwish, SpecializeGgufFunctions, BlockProjection, AffineMatMul,
         PackedGather, PackedGrouped, PackedMatMul, AffineGather, GroupedMatMulTranspose,
         RoutedMoe, SoftmaxFirstMoe, PackedGroupedArithmeticStamp, SoftmaxFirstMoeExpansion,
         ConvFilterFolding, CompactExpand, ShareExpressions, OpAttention, OpLayerNorm, OpGelu,

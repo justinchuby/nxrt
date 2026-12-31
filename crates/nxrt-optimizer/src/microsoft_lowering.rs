@@ -149,6 +149,15 @@ impl OptimizationPass for MicrosoftDomainLowering {
                 })?;
             }
             let lowered_opset = match op_type.as_str() {
+                "MatMulNBits" => self.try_lower(
+                    graph,
+                    id,
+                    initial_default_opset,
+                    29,
+                    &captured,
+                    &mut emitted,
+                    packed::projection,
+                ),
                 "GatherBlockQuantized" => self.try_lower(
                     graph,
                     id,
@@ -1741,12 +1750,38 @@ fn lower_causal_conv(
     let name = n.name.clone();
     let dtype = g.value(inputs[0].unwrap()).dtype();
     let mut wide = activated && dtype != DataType::Float32;
-    for &v in inputs.iter().chain(&outputs).flatten() {
+    // A named but untyped carry follows the past tensor's storage dtype,
+    // even when its history dimension is only available at execution.
+    let mut inferred = Vec::new();
+    for &v in inputs.iter().flatten() {
         let dt = g.value(v).dtype();
         if !is_standard_compute_float(dt) {
             return false;
         }
         wide |= dt != dtype;
+    }
+    for (slot, &output) in outputs.iter().enumerate() {
+        let Some(v) = output else { continue };
+        let mut dt = g.value(v).dtype();
+        if dt == DataType::Undefined {
+            dt = if slot == 1 {
+                inputs
+                    .get(3)
+                    .copied()
+                    .flatten()
+                    .map_or(dtype, |past| g.value(past).dtype())
+            } else {
+                dtype
+            };
+            inferred.push((v, dt));
+        }
+        if !is_standard_compute_float(dt) {
+            return false;
+        }
+        wide |= dt != dtype;
+    }
+    for (v, dt) in inferred {
+        g.value_mut(v).set_dtype(dt);
     }
     let mut casts = vec![];
     if wide {

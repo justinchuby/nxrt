@@ -1,4 +1,4 @@
-//! Correctness-first `com.microsoft::MatMulNBits` for f32/f16/bf16 activations
+//! Correctness-first `MatMulNBits` for f32/f16/bf16 activations
 //! and block-quantized 2-bit, 4-bit, or 8-bit weights.
 //!
 //! ORT stores `B` as
@@ -9704,7 +9704,7 @@ mod tests {
         block_size: usize,
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let mut inputs = Vec::new();
         for (name, dtype, shape) in [
             ("A", DataType::Float32, a_shape),
@@ -9730,7 +9730,7 @@ mod tests {
             static_shape(output_shape.iter().copied()),
         );
         let mut node = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(n as i64));
         node.attributes.insert("bits".into(), Attribute::Int(4));
@@ -9763,7 +9763,7 @@ mod tests {
     }
     fn governed_dense_node(k: usize, n: usize, bits: usize, block: usize) -> Node {
         let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (name, value) in [("K", k), ("N", n), ("bits", bits), ("block_size", block)] {
             node.attributes
                 .insert(name.into(), Attribute::Int(value as i64));
@@ -12028,7 +12028,7 @@ mod tests {
         let a_t = Owned::f32(&[1, k], &a_vals);
 
         let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(n as i64));
         node.attributes.insert("bits".into(), Attribute::Int(4));
@@ -12621,7 +12621,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (key, value) in [("K", k), ("N", n), ("bits", 4), ("block_size", block_size)] {
             node.attributes
                 .insert(key.into(), Attribute::Int(value as i64));
@@ -19012,7 +19012,7 @@ mod tests {
         let _probe = lock_dispatch_probe();
         let k = 32;
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let a_value = graph.create_named_value("A", DataType::Float32, static_shape([1, k]));
         let b_value = graph.create_named_value("B", DataType::Uint8, static_shape([1, 2, 8]));
         let scales_value =
@@ -19034,7 +19034,7 @@ mod tests {
             ],
             vec![output],
         );
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(1));
         node.attributes.insert("bits".into(), Attribute::Int(4));

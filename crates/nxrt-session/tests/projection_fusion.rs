@@ -254,6 +254,13 @@ fn projection_fusion_matches_unfused_and_concatenates_rows() {
         .values()
         .find(|node| node.op_type == "MatMulNBits")
         .unwrap();
+    assert_eq!(fused_matmul.domain(), nxrt_ir::RUNTIME_DOMAIN);
+    assert_eq!(
+        fused_matmul
+            .attr("accuracy_level")
+            .and_then(nxrt_ir::Attribute::as_int),
+        Some(4)
+    );
     let fused_weight = fused_matmul.inputs()[1].unwrap();
     let fused_scales = fused_matmul.inputs()[2].unwrap();
     let WeightRef::Inline(fused_weight_data) =

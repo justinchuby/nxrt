@@ -1319,3 +1319,123 @@ fn packed_embedding_only_decodes_selected_rows() {
         }
     }
 }
+
+#[test]
+fn packed_projection_preserves_tail_groups_and_bias_rounding() {
+    use nxrt_ir::graph_rewrite::OptimizationPass;
+    // K=19 leaves thirteen garbage codes after each row. Explicit indices
+    // reverse scale groups and the unused padded indices must be ignored.
+    for (bits, indexed, narrow) in [
+        (2usize, false, false),
+        (4, true, false),
+        (8, false, true),
+        (4, false, true),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 21);
+        g.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let ty = if narrow {
+            DataType::Float16
+        } else {
+            DataType::Float32
+        };
+        let a = g.create_named_value("a", ty, static_shape([1, 19]));
+        let w = g.create_named_value("w", DataType::Uint8, static_shape([2, 2, 2 * bits]));
+        let s = g.create_named_value("s", ty, static_shape([4]));
+        let zcols = (2 * bits).div_ceil(8);
+        let z = g.create_named_value("z", DataType::Uint8, static_shape([2 * zcols]));
+        let i = indexed.then(|| g.create_named_value("i", DataType::Int32, static_shape([32])));
+        let bias = g.create_named_value("b", ty, static_shape([2]));
+        let args = vec![Some(a), Some(w), Some(s), Some(z), i, Some(bias)];
+        for &v in args.iter().flatten() {
+            g.add_input(v)
+        }
+        let y = g.create_named_value("y", ty, static_shape([1, 2]));
+        g.add_output(y);
+        g.insert_node(contrib_node(
+            "MatMulNBits",
+            args,
+            vec![Some(y)],
+            HashMap::from([
+                ("K".into(), Attribute::Int(19)),
+                ("N".into(), Attribute::Int(2)),
+                ("block_size".into(), Attribute::Int(16)),
+                ("bits".into(), Attribute::Int(bits as i64)),
+            ]),
+        ));
+        let mut standard = g.clone();
+        nxrt_optimizer::MicrosoftDomainLowering::new()
+            .run(&mut standard, &PassContext::new())
+            .unwrap();
+        assert!(standard.nodes().values().all(Node::is_default_domain));
+        let weight = standard
+            .nodes()
+            .values()
+            .find(|p| p.op_type == "DequantizeLinear")
+            .unwrap()
+            .outputs()[0]
+            .unwrap();
+        standard.add_output(weight);
+        let floats = |shape: &[usize], values: &[f32]| {
+            if narrow {
+                tensor_f16(shape, values)
+            } else {
+                Tensor::from_f32(shape, values).unwrap()
+            }
+        };
+        let a = floats(&[1, 19], &[0.25; 19]);
+        let bytes: Vec<_> = (0..8 * bits).map(|i| (17 * i + 1) as u8).collect();
+        let w = Tensor::from_raw(DataType::Uint8, vec![2, 2, 2 * bits], &bytes).unwrap();
+        let zeros: Vec<_> = (0..2 * zcols).map(|i| (23 * i + 2) as u8).collect();
+        let z = Tensor::from_raw(DataType::Uint8, vec![2 * zcols], &zeros).unwrap();
+        let scales = [0.5, 0.25, 0.125, 0.0625];
+        let s = floats(&[4], &scales);
+        let b = floats(&[2], &[0.5, -1.]);
+        let indices: Vec<_> = (0..32)
+            .flat_map(|j| (if j >= 19 { -1i32 } else { 1 - j / 16 }).to_le_bytes())
+            .collect();
+        let i = Tensor::from_raw(DataType::Int32, vec![32], &indices).unwrap();
+        let mut feeds = vec![("a", &a), ("w", &w), ("s", &s), ("z", &z), ("b", &b)];
+        if indexed {
+            feeds.push(("i", &i))
+        }
+        let code = |data: &[u8], j: usize| {
+            ((data[j * bits / 8] >> (j * bits % 8)) as usize & ((1 << bits) - 1)) as f32
+        };
+        let want = [0, 1].map(|r| {
+            (0..19)
+                .map(|j| {
+                    let group = if indexed { 1 - j / 16 } else { j / 16 };
+                    0.25 * (code(&bytes, r * 32 + j) - code(&zeros[r * zcols..], group))
+                        * scales[r * 2 + group]
+                })
+                .sum::<f32>()
+                + [0.5, -1.][r]
+        });
+        for (graph, fused) in [(standard, false), (g, true)] {
+            let mut session = InferenceSession::from_graph(graph).unwrap();
+            let ops: Vec<_> = session
+                .graph()
+                .nodes()
+                .values()
+                .map(|p| (p.domain(), p.op_type.as_str()))
+                .collect();
+            assert_eq!(
+                ops.contains(&if narrow {
+                    (nxrt_ir::RUNTIME_DOMAIN, "MatMulNBits")
+                } else {
+                    ("pkg.nxrt._private.cpu", "MatMulNBitsBias")
+                }),
+                fused,
+                "{bits} {ops:?}"
+            );
+            let outputs = session.run(&feeds).unwrap();
+            assert_close(
+                "packed projection",
+                &outputs[..1],
+                &[floats(&[1, 2], &want)],
+                0.,
+            );
+        }
+    }
+}

@@ -363,7 +363,7 @@ pub fn input_dtype_constraints_for_op(
         (nxrt_ir::packed_matmul::HALF_OP, nxrt_ir::RUNTIME_DOMAIN) => {
             packed_matmul::HALF_INPUT_DTYPES
         }
-        ("MatMulNBits", "com.microsoft")
+        ("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN)
         | (crate::optimizer::POST_BIAS, crate::optimizer::CPU_DOMAIN) => MATMUL_NBITS_SLOTS,
         ("BlockQuantizedMatMul", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_MATMUL_SLOTS,
         ("BlockQuantizedMultiMatMul", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_MULTI_MATMUL_SLOTS,
@@ -749,7 +749,7 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("SimplifiedLayerNormalization", "") => FLOAT_DTYPES,
         ("LinearAttention", "") | ("CausalConvWithState", "") => FLOAT_COMPUTE_DTYPES,
 
-        ("MatMulNBits", "com.microsoft")
+        ("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN)
         | (crate::optimizer::POST_BIAS, crate::optimizer::CPU_DOMAIN) => MATMUL_NBITS_DTYPES,
         // `moe.rs` widens f16/bf16 to f32, computes, and narrows on the way
         // out, so advertising f32 alone declined every realistic MoE node --
@@ -1559,7 +1559,7 @@ pub(crate) fn build_cpu_registry_with_resources(
         )),
     );
     for key in [
-        OpKey::new("MatMulNBits", "com.microsoft", 1),
+        OpKey::new("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN, 1),
         OpKey::new(crate::optimizer::POST_BIAS, crate::optimizer::CPU_DOMAIN, 1),
     ] {
         rec.register(
@@ -3795,7 +3795,7 @@ mod tests {
     /// `int32` `g_idx` alongside its float activation.
     #[test]
     fn matmul_nbits_advertises_its_quantized_edge_dtypes() {
-        let dtypes = supported_dtypes_for_op("MatMulNBits", "com.microsoft");
+        let dtypes = supported_dtypes_for_op("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN);
         for required in [
             DataType::Float32,
             DataType::Float16,
@@ -4271,7 +4271,10 @@ mod tests {
                 "missing {op} at opset {current}"
             );
         }
-        assert!(reg.lookup("MatMulNBits", "com.microsoft", 1).is_some());
+        assert!(
+            reg.lookup("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN, 1)
+                .is_some()
+        );
         assert!(reg.lookup("QMoE", "com.microsoft", 1).is_some());
         assert_eq!(nxrt_ir::RUNTIME_DOMAIN, "pkg.nxrt._private");
         for key in reg

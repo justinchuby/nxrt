@@ -464,6 +464,9 @@ pub(crate) fn cuda_optimization_passes(
     target: CudaRewriteTarget,
 ) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
+        Box::new(nxrt_optimizer::quantized_matmul::BlockProjectionFusion {
+            domain: "com.microsoft",
+        }),
         // Read half-precision projection weights in place before the constant
         // folds could widen an inline copy of them.
         Box::new(CudaHalfWeightMatMulFusion(target)),
@@ -530,6 +533,7 @@ pub(crate) fn cuda_optimization_passes(
     ));
     passes.push(Box::new(
         nxrt_optimizer::quantized_matmul::AffineMatMulFusion {
+            packed_domain: "com.microsoft",
             single_row_only: true,
             max_columns: device
                 .filter(|caps| {
@@ -2678,6 +2682,7 @@ impl OptimizationPass for CudaMatMulNBitsBiasFusion {
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
         rewrite_matmul_nbits_bias(
+            "com.microsoft",
             graph,
             |g, op| {
                 // Group indices have no fused launch. Capture requires a persistent bank.

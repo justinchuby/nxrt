@@ -77,6 +77,7 @@ when `allow_opset_bump = false`):
 
 | Ingress op (`com.microsoft` opset 1) | Lowered target | Required opset | Guards / exactness notes |
 | --- | --- | --- | --- |
+| `MatMulNBits` | Unpack, Reshape, optional Slice, DequantizeLinear, Transpose, MatMul and optional Add | 29 | UINT8 blocks of 2/4/8-bit weights. Narrow operands widen to FP32 before accumulation. A bias inside the projection precedes the final Cast. Indexed groups use matching Gather on scales and zero points. |
 | `GatherBlockQuantized` | Gather selected rows of codes, scales and optional zero points, then Unpack and DequantizeLinear | 29 | UINT8 rows storing 2/4/8-bit codes, axis 0, blocked on the last axis. CPU recovers `BlockwiseEmbedding` only when indices and row geometry agree and no internal result escapes. |
 | `Gelu(X)` | `ai.onnx::Gelu(X, approximate="none")` | `""` @ 20 | 1-to-1 |
 | `FastGelu(X[, bias])` | `[Add(X, bias) →] ai.onnx::Gelu(·, approximate="tanh")` | `""` @ 20 | 1-to-1 for all float dtypes when `bias` is absent; the biased form requires a last-axis vector. FP16 and BF16 add and activate in FP32 before the final cast. If the widths cannot be proven equal statically, `Shape(X, start=-1)` and `Reshape` enforce equality before `Add`. |
@@ -123,9 +124,20 @@ The parity fixture records direct CPU outputs from `ca7e21eb2` before removal
 of the corresponding registrations. These tests establish numerical behavior
 and graph structure. They do not establish a speedup.
 
-### Legacy CPU gate/up projection fusion
+### Packed projection recovery
 
-For imported graphs that still use `MatMulNBits`, the CPU EP has an
+`BlockProjectionFusion` checks the padded row width, bit order, scale and
+zero-point geometry, group indices, casts and consumer boundaries. The
+standalone CPU pipeline selects `pkg.nxrt._private::MatMulNBits` and reuses
+the original packed bytes. A visible dequantized matrix prevents this
+rewrite. The named output's `nxrt.quantization.accuracy_level.<name>`
+metadata can retain a nonzero source accuracy preference. The default is
+exact arithmetic. A metadata preference cannot supply a missing structural
+proof. CUDA separately selects its existing kernel contract.
+
+### CPU gate/up projection fusion
+
+For recovered packed projections, the CPU EP has an
 opt-in pass (`NXRT_PROJECTION_FUSION=1`) for compatible 4-bit gate/up
 projections that share an activation and feed a SiLU gate followed by a
 multiply. It combines constant packed weights and scales at graph build

@@ -41,6 +41,10 @@ Share private-reader proofs with optimizer selection. Preserve protected
 values and explicit graph outputs. Register alternative packed dot products
 in priority order with a portable scalar fallback.
 
+Run block projection recovery before gate/up merging. Match the private
+packed dot on CPU. Keep a visible dequantized result available to its
+other users. Decode embedding rows after selection, including on fallback.
+
 Keep an imported MatMulNBits bias distinct from a subsequent Add. Lower
 the latter to `pkg.nxrt._private.cpu::MatMulNBitsBias` with the public
 result unchanged. Reproduce the intermediate output conversion before

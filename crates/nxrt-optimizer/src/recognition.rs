@@ -47,18 +47,23 @@ pub static SILU_DECOMPOSITION: LazyLock<RecognitionRule> = LazyLock::new(|| {
 });
 
 /// Quantized projection plus a separate bias; eligibility remains EP-owned.
-pub static MATMUL_NBITS_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
+static PRIVATE_NBITS_BIAS: LazyLock<RecognitionRule> =
+    LazyLock::new(|| nbits_bias_rule(nxrt_ir::RUNTIME_DOMAIN));
+static LEGACY_NBITS_BIAS: LazyLock<RecognitionRule> =
+    LazyLock::new(|| nbits_bias_rule("com.microsoft"));
+fn nbits_bias_rule(domain: &str) -> RecognitionRule {
     RecognitionRule::parse(
         "MatMulNBits bias",
-        "(args:slots[0:*], bias) => {
-            projection = com.microsoft.MatMulNBits(...args)
+        &"(args:slots[0:*], bias) => {
+            projection = DOMAIN.MatMulNBits(...args)
             out = Add(projection, bias) | Add(bias, projection)
             return out
-        }",
+        }"
+        .replace("DOMAIN", domain),
         "out",
     )
     .expect("built-in MatMulNBits bias pattern must compile; fix its textual definition")
-});
+}
 
 /// Immutable admission facts for the proposed output-side Add.
 pub struct ProjectionBias {
@@ -71,12 +76,18 @@ pub struct ProjectionBias {
 /// The provider decides whether its arithmetic and storage are supported.
 /// Optional slots are retained, including asymmetric zero points.
 pub fn rewrite_matmul_nbits_bias(
+    domain: &str,
     graph: &mut Graph,
     admit: impl Fn(&Graph, ProjectionBias) -> bool,
     lower: impl Fn(&mut nxrt_ir::Node),
 ) -> Result<()> {
     use nxrt_ir::{DataType, Dim};
-    let changed = MATMUL_NBITS_BIAS.rewrite(
+    let rule = match domain {
+        nxrt_ir::RUNTIME_DOMAIN => &*PRIVATE_NBITS_BIAS,
+        "com.microsoft" => &*LEGACY_NBITS_BIAS,
+        _ => return Ok(()),
+    };
+    let changed = rule.rewrite(
         graph,
         |g, m| {
             let add = capture_node(m, "out")?;

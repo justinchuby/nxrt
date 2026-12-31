@@ -138,6 +138,7 @@ portable_rules! {
     LocalSwish, "LocalSwish", "standard", ("shared", "Activation");
     Gate, "Gate", "standard";
     Projection, "Projection", "standard";
+    BlockProjection, "BlockProjectionFusion", "packed";
     AffineMatMul, "AffineMatMulFusion", "packed";
     PackedGather, "DequantizePackedGatherFusion", "packed";
     PackedGrouped, "QuantizedGroupedFusion", "packed";
