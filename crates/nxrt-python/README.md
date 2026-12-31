@@ -78,7 +78,7 @@ Native CPU generation requires no installed ORT or MLX Python package.
 so drop-in code and conformance suites are unchanged. For everyday use nxrt adds
 a friendlier surface layered on the same zero-copy core.
 
-**`nxrt.load(path, *, device=None, providers=None, context_limit=None)`** opens
+**`nxrt.load(path, *, device=None, providers=None, context_limit=None, program=None, projection=None)`** opens
 a loose graph as a **callable** `InferenceSession`. For a
 [workflow package](#model-packages-and-application-inputs), it returns a
 `ModelPackage` and accepts an optional KV row limit. `device` is sugar for provider
@@ -328,6 +328,12 @@ print(model.inputs, model.outputs)
 print(model.describe()["exactly_one"])
 result = model.run(inputs)  # one dictionary of logical names and values
 ```
+
+For a v3 package with one graph, use `nxrt.load(path, program="predict")`
+to open a named finite program or `nxrt.load(path, projection="classify")`
+to use its declared aliases. These selectors have separate namespaces.
+Omit both for the package default. A direct projection requires no task
+driver. Event and revision outputs require a publication-aware consumer.
 
 Tensor workflows expose application source names, types, shapes, roles and
 literal defaults. The package interpreter executes its declared Loop and

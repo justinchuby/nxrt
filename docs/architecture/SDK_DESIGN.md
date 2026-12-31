@@ -41,8 +41,18 @@ ApplicationModel                       logical inputs and transforms
         └── component calls            graph sessions → execution providers
 ```
 
-[ApplicationModel](../../crates/nxrt-engine/src/application/mod.rs) binds the
-package interface to an [Engine](../../crates/nxrt-engine/src/engine/model.rs).
+[ApplicationModel](../../crates/nxrt-engine/src/application/mod.rs) binds a
+finite v3 package to the engine's [ProgramRuntime](../../crates/nxrt-engine/src/pipeline/workflow/program/mod.rs).
+`open` uses the default program, including its physical grid interface when
+declared. `open_tensors` selects a named `TensorEntry::Program` or
+`TensorEntry::Projection` directly. A projection can rename input and output
+ports. Both routes execute the same checked plan. Ordered outputs need
+`ProgramRuntime` so that callers can collect each record.
+The finite convenience API permits 65,536 instructions per program call and
+uses the resolved host memory limit. A grid request can have up to 4,096
+steps and 4,096 rows. Use `GridForecast` for explicit bounds and cancellation.
+
+The workflow path binds the package to an [Engine](../../crates/nxrt-engine/src/engine/model.rs).
 One `run(inputs)` can call several graphs or revisit one graph many times.
 The [managed path](../../crates/nxrt-engine/src/managed/workflow.rs) also uses
 the workflow interpreter directly. `ManagedWorkflow` holds the plan and graph

@@ -1,0 +1,151 @@
+//! Materialized public tensor ports shared by finite application consumers.
+use super::{ApplicationIo, Argument, Fields, Input, Inputs, validate_args};
+use crate::pipeline::program::{Budget, ProgramRuntime};
+use anyhow::{Context, Result, bail, ensure};
+use nxrt_metadata::{
+    application::Port,
+    program::{Dim, Dtype, Family, Names, Scalar},
+    schema::{LiteralValue, ScalarValue, SemanticInputRole, TensorDimension, WorkflowInputSource},
+};
+use std::sync::Arc;
+
+fn port(dtype: Dtype, shape: &[Dim]) -> Result<Port> {
+    let dtype = serde_json::to_value(dtype)?;
+    let shape = shape
+        .iter()
+        .map(|dim| {
+            Ok(match dim {
+                Dim::Fixed(n) => TensorDimension::Fixed(
+                    i64::try_from(*n).context("application dimensions must fit int64")?,
+                ),
+                Dim::Symbol(name) => TensorDimension::Symbol(name.clone()),
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Port {
+        dtype: dtype
+            .as_str()
+            .context("expected a v3 tensor dtype name")?
+            .into(),
+        shape,
+    })
+}
+
+/// Programs and projections have independent namespaces.
+pub enum TensorEntry {
+    Program(String),
+    Projection(String),
+}
+
+fn literal(value: &Scalar) -> Result<LiteralValue> {
+    Ok(LiteralValue::Scalar(match value {
+        Scalar::Boolean(b) => ScalarValue::Bool(*b),
+        Scalar::Text(s) => ScalarValue::String(s.clone()),
+        Scalar::Number(n) if n.is_f64() => {
+            ScalarValue::Float(n.as_f64().context("expected a finite scalar")?)
+        }
+        Scalar::Number(n) => {
+            ScalarValue::Integer(n.as_i64().context(
+                "use ProgramRuntime for integer defaults outside the signed 64-bit range",
+            )?)
+        }
+    }))
+}
+
+fn aliases(bindings: Option<&Names<String>>) -> Names<String> {
+    bindings
+        .into_iter()
+        .flatten()
+        .map(|(alias, name)| (name.clone(), alias.clone()))
+        .collect()
+}
+
+pub(super) fn describe(target: &TensorEntry, rt: &ProgramRuntime) -> Result<ApplicationIo> {
+    let package = rt.package();
+    let (entry, view) = match target {
+        TensorEntry::Program(key) => {
+            package.program(key)?;
+            (key, None)
+        }
+        TensorEntry::Projection(key) => {
+            let (view, _) = package.projection(key)?;
+            (
+                view.program
+                    .as_ref()
+                    .context("select a single program projection")?,
+                Some(view),
+            )
+        }
+    };
+    let program = &package.declaration().document().programs[entry];
+    let inputs = aliases(view.and_then(|v| v.inputs.as_ref()));
+    let outputs = aliases(view.and_then(|v| v.outputs.as_ref()));
+    let mut io = ApplicationIo {
+        inputs: Default::default(),
+        outputs: Default::default(),
+        exactly_one: vec![],
+        at_most_one: vec![],
+    };
+    for (name, t) in &program.inputs {
+        let name = inputs.get(name).unwrap_or(name);
+        let default = t
+            .default
+            .as_ref()
+            .map(literal)
+            .transpose()
+            .with_context(|| format!("programs.{entry}.inputs.{name}.default"))?;
+        io.inputs.insert(
+            name.clone(),
+            Input::Tensor {
+                port: port(t.dtype, &t.shape)?,
+                source: WorkflowInputSource::Application { name: name.clone() },
+                required: t.default.is_none(),
+                default,
+                role: SemanticInputRole::Opaque,
+                minimum: None,
+            },
+        );
+    }
+    for (name, t) in &program.outputs {
+        ensure!(
+            t.family == Family::Materialized,
+            "programs.{entry}.outputs.{name}: use ProgramRuntime to preserve ordered publications"
+        );
+        let name = outputs.get(name).unwrap_or(name);
+        io.outputs.insert(name.clone(), port(t.dtype, &t.shape)?);
+    }
+    Ok(io)
+}
+
+pub(super) fn run(
+    rt: &mut ProgramRuntime,
+    entry: &TensorEntry,
+    io: &ApplicationIo,
+    args: Inputs,
+    budget: Budget,
+) -> Result<Fields> {
+    validate_args(io, &args)?;
+    let feeds = args
+        .into_iter()
+        .map(|(key, value)| {
+            let Argument::Tensor(t) = value else {
+                bail!("inputs.{key}: supply a tensor")
+            };
+            Ok((key, t))
+        })
+        .collect::<Result<_>>()?;
+    match entry {
+        TensorEntry::Program(key) => rt.run(key, feeds, budget, &|| false),
+        TensorEntry::Projection(key) => rt.project(key, feeds, budget, &|| false),
+    }?
+    .values
+    .into_iter()
+    .map(|(key, value)| {
+        let tensor = match Arc::try_unwrap(value) {
+            Ok(t) => t,
+            Err(t) => t.try_clone()?,
+        };
+        Ok((key, tensor))
+    })
+    .collect()
+}

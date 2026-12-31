@@ -77,6 +77,39 @@ fn renamed_classification() -> Result<()> {
     );
     Ok(())
 }
+#[test]
+fn finite_model_selects_program_and_projection_by_namespace() -> Result<()> {
+    use crate::application::{ApplicationModel, Argument, TensorEntry};
+    use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
+    use nxrt_model_io::{ModelFormat, WeightExport, program};
+    let product = ModelAssembly::new(
+        "score",
+        ComponentArtifact::from_graph(model_graph("MatMul")?),
+        Arc::new(nxrt_loader::WeightStore::new()),
+    )
+    .finish_program(parse(CLASSIFY, Limits::default())?)?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("classifier");
+    program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+    let open = |entry| ApplicationModel::open_tensors(&path, Default::default(), entry);
+    assert!(open(TensorEntry::Program("classify".into())).is_err());
+    for (target, input, output) in [
+        (TensorEntry::Program("predict".into()), "features", "scores"),
+        (
+            TensorEntry::Projection("classify".into()),
+            "sample",
+            "confidence",
+        ),
+    ] {
+        let mut app = open(target)?;
+        assert!(app.io().inputs.contains_key(input));
+        assert!(app.io().outputs.contains_key(output));
+        let arg = Argument::Tensor(Tensor::from_f32(&[1, 16], &[2.; 16])?);
+        let result = app.run([(input.to_owned(), arg)].into())?;
+        assert_eq!(result[output].to_vec_f32(), [32.; 4]);
+    }
+    Ok(())
+}
 fn forecast() -> Result<ProgramRuntime> {
     runtime(FORECAST, &[("forecast", "Add"), ("summary", "ReduceSum")])
 }
@@ -308,6 +341,19 @@ fn graph_owned_default_survives_overrides_and_reload() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let file = tmp.path().join("test.nxrtpackage");
     program::write(&product, &file, ModelFormat::Binary, WeightExport::External)?;
+    let mut model = crate::application::ApplicationModel::open(&file, Default::default())?;
+    assert_eq!(model.io().inputs.len(), 1);
+    let args = || -> Result<_> {
+        Ok([(
+            "x".into(),
+            crate::application::Argument::Tensor(Tensor::from_f32(&[2], &[1., 2.])?),
+        )]
+        .into())
+    };
+    assert!(model.run(Default::default()).is_err());
+    for _ in 0..2 {
+        assert_eq!(model.run(args()?)?["y"].to_vec_f32(), [11., 22.]);
+    }
     let other = program::open(
         &file,
         "core",

@@ -276,3 +276,101 @@ def test_opaque_history_limits(tmp_path):
         with pytest.raises(ValueError, match=r"KV write.*1\.\.=1 new rows"):
             nxrt.load(archive, context_limit=host)
     np.testing.assert_array_equal(nxrt.load(archive).run(feeds)["mean"], 4)
+
+
+def test_authored_program_and_projection(tmp_path):
+    """Author a new function after loading the extension, with no task plugin."""
+    graph = helper.make_graph(
+        [helper.make_node("Add", ["x", "increment"], ["y"])],
+        "advance",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
+        initializer=[helper.make_tensor("increment", TensorProto.FLOAT, [], [1.0])],
+    )
+    model = helper.make_model(
+        graph, ir_version=10, opset_imports=[helper.make_opsetid("", 17)]
+    )
+    path = tmp_path / "moved.onnx"
+    onnx.save(model, path)
+    vector = {"dtype": "float32", "shape": [2]}
+    function = "org.example.add_one@1"
+
+    def apply(source, result):
+        return {
+            "call": {
+                "function": function,
+                "components": {"worker": "advance"},
+                "inputs": {"source": source},
+                "outputs": {},
+                "returns": {"next": result},
+            }
+        }
+
+    doc = {
+        "schema_version": "v3",
+        "default": "twice",
+        "components": {"advance": {"graph": path.name}},
+        "functions": {
+            function: {
+                "components": {
+                    "worker": {"inputs": {"x": vector}, "outputs": {"y": vector}}
+                },
+                "inputs": {"source": vector},
+                "outputs": {},
+                "returns": {"next": {"source": "added", "type": vector}},
+                "body": [
+                    {
+                        "invoke": {
+                            "component": "worker",
+                            "inputs": {"x": "source"},
+                            "outputs": {"y": "added"},
+                        }
+                    }
+                ],
+            }
+        },
+        "programs": {
+            "twice": {
+                "inputs": {"seed": vector},
+                "outputs": {"answer": vector},
+                "body": [
+                    apply("seed", "intermediate"),
+                    apply("intermediate", "final"),
+                    {"emit": {"output": "answer", "value": "final"}},
+                ],
+            }
+        },
+        "interfaces": {
+            "renamed": {
+                "program": "twice",
+                "inputs": {"start": "seed"},
+                "outputs": {"finish": "answer"},
+            },
+            "extra": {
+                "program": "twice",
+                "contract": "org.example.uninstalled@1",
+                "requirement": "optional",
+            },
+        },
+    }
+    sidecar = tmp_path / "inference_metadata.json"
+    sidecar.write_text(json.dumps(doc))
+    seed = np.array([2, 4], dtype=np.float32)
+    for args in ({}, {"program": "twice"}):
+        runner = nxrt.load(tmp_path, **args)
+        np.testing.assert_array_equal(runner.run({"seed": seed})["answer"], seed + 2)
+    archive = tmp_path / "app.nxrtpackage"
+    with zipfile.ZipFile(archive, "w") as z:
+        for member in (path, sidecar):
+            z.write(member, member.name)
+    runner = nxrt.load(archive, projection="renamed")
+    assert set(runner.inputs) == {"start"} and set(runner.outputs) == {"finish"}
+    np.testing.assert_array_equal(runner.run({"start": seed})["finish"], seed + 2)
+    with pytest.raises(ValueError, match="program or projection"):
+        nxrt.load(tmp_path, program="twice", projection="renamed")
+    with pytest.raises(ValueError, match="loose graphs"):
+        nxrt.load(path, program="twice")
+    doc["interfaces"]["extra"]["requirement"] = "required"
+    sidecar.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="org.example.uninstalled"):
+        nxrt.load(tmp_path, program="twice")

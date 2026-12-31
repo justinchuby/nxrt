@@ -1456,14 +1456,21 @@ fn device_to_providers(device: Option<&str>) -> PyResult<Vec<String>> {
 /// Open a model package with logical inputs, or a loose graph as an InferenceSession.
 /// For packages, context_limit bounds KV history in rows per invocation.
 #[pyfunction]
-#[pyo3(signature = (path, *, device=None, providers=None, context_limit=None))]
+#[pyo3(signature = (path, *, device=None, providers=None, context_limit=None, program=None, projection=None))]
 fn load(
     py: Python<'_>,
     path: &Bound<'_, PyAny>,
     device: Option<String>,
     providers: Option<Vec<String>>,
     context_limit: Option<&Bound<'_, PyAny>>,
+    program: Option<String>,
+    projection: Option<String>,
 ) -> PyResult<Py<PyAny>> {
+    if program.is_some() && projection.is_some() {
+        return Err(PyValueError::new_err(
+            "select either program or projection, not both",
+        ));
+    }
     let providers = match providers {
         Some(p) => p,
         None => device_to_providers(device.as_deref())?,
@@ -1484,8 +1491,16 @@ fn load(
                 "Python model packages currently require the CPU provider",
             ));
         }
-        let model = application::ModelPackage::open(py, root, context_limit)?;
+        let entry = program
+            .map(nxrt_engine::application::TensorEntry::Program)
+            .or_else(|| projection.map(nxrt_engine::application::TensorEntry::Projection));
+        let model = application::ModelPackage::open(py, root, context_limit, entry)?;
         return Ok(Py::new(py, model)?.into_any());
+    }
+    if program.is_some() || projection.is_some() {
+        return Err(PyValueError::new_err(
+            "program and projection require a v3 package with the genai feature, omit them for loose graphs",
+        ));
     }
     if context_limit.is_some() {
         return Err(PyValueError::new_err(
