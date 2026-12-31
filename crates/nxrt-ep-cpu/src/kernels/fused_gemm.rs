@@ -18,8 +18,8 @@
 use nxrt_ep_api::{Kernel, KernelFactory, Result, TensorMut, TensorView};
 use nxrt_ir::Node;
 
-use super::add::broadcast_apply;
 use super::check_arity;
+use super::fused_matmul_bias::{add_projection_bias, direct_bias_output};
 use super::matmul::operation::{DecodeRoutes, OperationPlan, ResultPlan, ResultStorage};
 use super::matmul::{MatMulPrepack, matmul_projection_into};
 use super::relu::relu_in_place;
@@ -82,7 +82,7 @@ impl Kernel for FusedGemmKernel {
         let requirement = if super::matmul::wide::required(inputs, outputs) {
             super::matmul::wide::workspace(inputs, outputs, true)?
         } else {
-            self.operation_plan(inputs)?.requirement()
+            self.operation_plan(inputs, outputs)?.requirement()
         };
         Ok(nxrt_ep_api::WorkspaceExecutionPreparation::Ready(
             requirement,
@@ -124,7 +124,7 @@ impl Kernel for FusedGemmKernel {
 }
 
 impl FusedGemmKernel {
-    fn operation_plan(&self, inputs: &[TensorView]) -> Result<ResultPlan> {
+    fn operation_plan(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<ResultPlan> {
         let geom = super::matmul::matmul_geometry(&inputs[0], &inputs[1])?;
         let phase = OperationPlan::projection(
             &inputs[0],
@@ -135,7 +135,14 @@ impl FusedGemmKernel {
             false,
             false,
         )?;
-        ResultPlan::new(phase, ResultStorage::Workspace(geom.result_len()))
+        // Storage does not change the projection route or either rounding
+        // boundary. Only a disjoint, dense Host f32 destination can be lent.
+        let storage = if direct_bias_output(inputs, &outputs[0]) {
+            ResultStorage::Direct(geom.result_len())
+        } else {
+            ResultStorage::Workspace(geom.result_len())
+        };
+        ResultPlan::new(phase, storage)
     }
     fn run(
         &self,
@@ -148,12 +155,15 @@ impl FusedGemmKernel {
             return super::matmul::wide::matmul("FusedGemm", inputs, outputs, true, workspace);
         }
 
-        let operation_plan = self.operation_plan(inputs)?;
+        let operation_plan = self.operation_plan(inputs, outputs)?;
         // SAFETY: complete exclusive Host loan stays live through every worker.
         let mut result = unsafe { operation_plan.bind(workspace) }?;
         let dtype = outputs[0].dtype;
         let out_shape = outputs[0].shape.to_vec();
-        // SAFETY: this operation always stages before publishing actual Y.
+        // Validate and materialize the final reader before touching Y.
+        let bias = to_dense_f32_widen("FusedGemm", &inputs[2])?;
+        // SAFETY: the live plan proved Y disjoint from A, B and bias for a
+        // channel epilogue. All other layouts stage through the workspace.
         unsafe {
             result.with_output("FusedGemm", &mut outputs[0], |out, execution| {
                 matmul_projection_into(
@@ -166,8 +176,7 @@ impl FusedGemmKernel {
                 )?;
                 let out = out.initialized();
                 round_projection_boundary(out, inputs, dtype);
-                let bias = to_dense_f32_widen("FusedGemm", &inputs[2])?;
-                broadcast_apply(&bias, inputs[2].shape, &out_shape, |i, v| out[i] += v)?;
+                add_projection_bias(out, &out_shape, &bias, inputs[2].shape)?;
                 round_projection_boundary(out, inputs, dtype);
                 relu_in_place(out);
                 Ok(())
@@ -180,6 +189,40 @@ mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
     use crate::kernels::testutil::PreparedTestKernel;
+
+    #[test]
+    fn live_bias_overlap_requires_staging_even_after_a_direct_call() {
+        let kernel = FusedGemmKernel::default();
+        let a = Owned::f32(&[2, 2], &[1., 2., 3., 4.]);
+        let b = Owned::f32(&[2, 2], &[1., 0., 0., 1.]);
+        let bias = Owned::f32(&[2], &[-2., 1.]);
+        let mut y = Owned::zeros_f32(&[2, 2]);
+        let mut output = y.view_mut();
+        let inputs = [a.view(), b.view(), bias.view()];
+        let bytes = |inputs: &[TensorView], output: &TensorMut| {
+            kernel
+                .operation_plan(inputs, std::slice::from_ref(output))
+                .unwrap()
+                .requirement()
+                .capacity
+                .minimum()
+        };
+        let direct = bytes(&inputs, &output);
+        kernel
+            .execute_prepared(&inputs, std::slice::from_mut(&mut output))
+            .unwrap();
+        // Rebind the bias to the first result row [0, 3]. Reusing the
+        // previous destination decision would destroy it before the add.
+        let mut shared = bias.view();
+        shared.data = nxrt_ep_api::DevicePtr(output.data.0);
+        let rebound = [a.view(), b.view(), shared];
+        assert!(bytes(&rebound, &output) >= direct + 16);
+        kernel
+            .execute_prepared(&rebound, std::slice::from_mut(&mut output))
+            .unwrap();
+        assert_eq!(bytes(&inputs, &output), direct);
+        assert_eq!(y.to_f32(), [1., 5., 3., 7.]);
+    }
 
     #[test]
     fn fused_gemm_bf16_matches_widened_f32_reference() {

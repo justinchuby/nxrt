@@ -3414,3 +3414,39 @@ the transition shape resolver. It checks five initializers for the original
 graph and only the zero scalar on reload. This uses a stand-in kernel.
 Actual CUDA graph capture, numerical comparison and timings on device
 remain open.
+
+### P6 CPU projection destination study (#6928)
+
+Source at 43b309f99 plus the
+[projection probe](../../crates/nxrt-session/benches/workspace_loan/projection.rs)
+on both builds. Follow the [release commands](../../crates/nxrt-session/benches/README.md#cpu-projection-destination).
+Apple M5 Ultra (Virtual), macOS arm64, Rust 1.100.1, default features,
+one worker. One default tq reservation, baseline/candidate/candidate/baseline,
+five measured 20 ms or longer windows per arm per process after window zero.
+Exact output checks cover both sides of Relu. Session must reduce the
+three-node source to one FusedGemm. The provider probe takes that same
+call, binds constant W and bias and refines the live workspace requirement.
+
+| FP32 M × K × N | Required bytes before → after | Direct median µs before → after | Session median µs before → after | Session wall range µs before → after |
+| --- | ---: | ---: | ---: | --- |
+| 1 × 64 × 256 | 1024 → 0 | 0.984 → 0.748 | 1.981 → 1.744 | 1.947–2.021 → 1.721–1.773 |
+| 16 × 64 × 256 | 16384 → 0 | 10.774 → 2.200 | 12.384 → 3.479 | 12.319–12.456 → 3.400–3.589 |
+| 1 × 512 × 1024 | 4096 → 0 | 22.149 → 21.313 | 23.475 → 22.332 | 22.863–23.916 → 21.816–22.939 |
+
+Keep the shared channel epilogue and guarded destination. The combined
+change removes the staged FP32 result and general per-element broadcast
+indexing for this case. The larger single-row windows overlap. Cold builds
+ranged from 2.07–5.29 ms before and 2.07–29.90 ms after. First runs ranged
+from 70–570 µs before and 56–3348 µs after. Two processes per revision
+cannot establish a cold-start benefit or a break-even count.
+
+Reproduce correctness with `cargo test -p nxrt-ep-cpu --lib`,
+`cargo test -p nxrt-executor --lib` and
+`cargo test -p nxrt-session --test fused_gemm_parity --test projection_fusion --test standard_fusion_parity --test sibling_projection_merge_parity`.
+The live bias overlap test forces a direct → staged decision on the same
+kernel. Origin canaries exercise aligned and unaligned outputs. Session
+compares fused against disabled execution. Kernel workspace excludes
+output ownership, packs and peak process memory. This probe does not
+measure plan misses, worker coordination or application throughput. The
+remaining Session gap includes output allocation and retirement. It cannot
+justify a second execution path. P7 and P8 remain open.

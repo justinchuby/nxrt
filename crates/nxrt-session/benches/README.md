@@ -199,3 +199,23 @@ For a fixed-route complete-layer comparison, use `--scenario funded-window
 with no prime rows. Both A/B variants change X while preserving the router.
 Compare Cached and estimated-cost forcing with the same eligible set and source
 form; do not compare absolute timings against an alternating-route/subset study.
+
+### CPU projection destination
+
+Use the default shared queue for the projection study. Run the same harness
+on each revision, saving each executable before changing checkouts.
+
+```sh
+cargo build --release -p nxrt-session --bench workspace_loan --message-format=json |
+  jq -r 'select(.target.name == "workspace_loan" and .executable != null) | .executable'
+tq run env RAYON_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "$binary" --projection
+```
+
+Set `binary` to the printed path. Alternate baseline and candidate in ABBA
+order. Discard window zero in **every** process as warmup. The harness
+requires a single FusedGemm and checks both signs against exact FP32
+results before and after timing. Direct execution holds its output and
+any workspace across calls. Session includes fresh results and retirement.
+Compare revisions within each arm. The difference between arms includes
+allocation and binding costs. Report workspace requirements separately
+from peak memory. The single-worker study cannot estimate fork/join cost.
