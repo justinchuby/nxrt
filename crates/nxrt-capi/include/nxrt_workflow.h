@@ -32,6 +32,7 @@ typedef struct NxrtWorkflow NxrtWorkflow;
 typedef struct NxrtStepInfo {
   /*
    1 appends a transducer delta. 2 replaces the complete decoded text.
+   3 delivers one token ID with empty text and rows consumed before selection.
    */
   int32_t operation;
   const uint8_t *text;
@@ -283,14 +284,17 @@ struct NxrtStatus *nxrt_prepare_completion(struct NxrtModel *model);
 
 /*
  Start one independent completion with a fixed UTF-8 prompt.
+ Supply a v3 generation interface on a prepared tensor program to receive
+ token events. Pass null on a prepared snapshot completion model.
  Pass a UTF-8 JSON sampling object to replace the package policy for this
  request, or zero sampling bytes to use the package policy. Include a seed
  in the sampling object for reproducible categorical selection.
  # Safety
- Exclusively borrow the prepared model and writable out slot. Prompt and
+ Borrow the optional NUL-terminated UTF-8 interface name, exclusive model and writable out slot. Prompt and
  nonempty sampling buffers must be readable for their declared byte lengths.
  */
 struct NxrtStatus *nxrt_start_completion(struct NxrtModel *model,
+                                         const char *interface_name,
                                          const uint8_t *prompt,
                                          size_t length,
                                          const uint8_t *sampling,

@@ -1,5 +1,6 @@
 package ai.nxrt.consumer
 
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.Model
@@ -65,6 +66,50 @@ private fun checkProjection(context: Context) {
     }
 }
 
+private fun checkGeneration(context: Context) {
+    val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "generation").toFile()
+    try {
+        for ((asset, name) in listOf("generation.yaml" to "inference_metadata.yaml",
+            "completion/head.onnx.textproto" to "head.onnx.textproto", "completion/text.json" to "text.json")) {
+            context.assets.open(asset).use { input -> root.resolve(name).outputStream().use { input.copyTo(it) } }
+        }
+        ConcurrencyLimiter(1).use { limiter ->
+            Model.inspect(root.path, admission = limiter).use { model ->
+                val (key, view) = model.descriptors.single().generation.entries.single()
+                check(key == "reply" && view.status == "needs_preparation" && view.maxRows == 16L)
+                check(view.inputRows == 3L && view.vocabSize == 3L && view.stopIds == emptyList<Long>())
+                val prepared = model.prepareTensors()
+                val ids = Tensor.longs(longArrayOf(1, 1), longArrayOf(0))
+                fun logits() = prepared.run(mapOf("ids" to ids), listOf("logits")).getValue("logits").toFloatArray()
+                val before = logits()
+                check(before.contentEquals(floatArrayOf(0f, 1f, 0f)))
+                runBlocking {
+                    withTimeout(15_000) {
+                        fun events(policy: String? = null, prompt: String = "a") =
+                            prepared.tokens(prompt, key, 1, 4, queueItems = 1, samplingJson = policy)
+                        check(events().take(1).toList().single().token == 1L)
+                        try {
+                            events(prompt = "a k").toList()
+                            error("Oversized prompt accepted")
+                        } catch (_: NxrtException) {}
+                        val policy = """{"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}"""
+                        val draw = events(policy).toList()
+                        check(draw.mapIndexed { i, event ->
+                            check(!event.stopped && event.consumed == i + 1L)
+                            event.token
+                        } == listOf(0L, 1L, 0L, 1L))
+                        check(events(policy).toList() == draw)
+                        check(events().toList().map { it.token } == listOf(1L, 1L, 1L, 1L))
+                    }
+                }
+                check(logits().contentEquals(before))
+            }
+        }
+    } finally {
+        root.deleteRecursively()
+    }
+}
+
 private fun checkSampling(context: Context) {
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "completion").toFile()
     try {
@@ -101,6 +146,7 @@ private fun checkSampling(context: Context) {
 }
 
 internal fun checkInspectedTensors(context: Context) {
+    checkGeneration(context)
     checkProjection(context)
     checkSampling(context)
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "normalize").toFile()

@@ -375,10 +375,10 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
     std::fs::remove_file(path)?;
     let request = |key: &str| TokenStream {
         interface: key.to_owned(),
-        prompt: vec![1, 0],
+        prompt: crate::application::TokenPrompt::Ids(vec![1, 0]),
         limit: 6,
         selection: Default::default(),
-        step: BUDGET,
+        step: Some(BUDGET),
         output: QueueLimits {
             bytes: std::mem::size_of::<TokenEvent>().try_into().unwrap(),
             items: std::num::NonZeroUsize::MIN,
@@ -493,10 +493,10 @@ fn inspected_finite_owner_interleaves_views_and_token_streams() -> Result<()> {
     for key in ["generate", "sample"] {
         let mut run = worker.start_tokens(TokenStream {
             interface: key.into(),
-            prompt: vec![0],
+            prompt: crate::application::TokenPrompt::Ids(vec![0]),
             limit: 3,
             selection: Default::default(),
-            step: BUDGET,
+            step: Some(BUDGET),
             output: QueueLimits {
                 items: std::num::NonZeroUsize::MIN,
                 bytes: 128.try_into()?,

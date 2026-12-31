@@ -234,6 +234,7 @@ def apple(root, version, suffix):
         if workflow:
             swift.getinfo("sdk/native/tests/classifier.json")
             swift.getinfo("sdk/native/tests/projection.yaml")
+            swift.getinfo("sdk/native/tests/generation.yaml")
             for member in ("inference_metadata.json", "text.json", "head.onnx.textproto"):
                 swift.getinfo(f"sdk/native/tests/completion/{member}")
             for module in ("Model", "Speech", "Utterances"):

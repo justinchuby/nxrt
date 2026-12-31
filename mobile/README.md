@@ -96,6 +96,46 @@ cannot be selected as a direct projection.
 Keep files immutable until close. Reinspect after changing the installation
 or after failed preparation. Keep Kotlin calls on the owning worker thread.
 
+### Generate tokens on a v3 tensor model
+
+Inspect `descriptor.generation` on the owning `nxrt.tensor` program. Each key
+names a generation interface. Check both the program and view for
+`needs_preparation` before selecting it. The raw descriptor includes the
+package sampling policy. The typed view exposes row limits, vocabulary
+sizes and stop IDs. Prepare the program once with `prepareTensors`.
+
+```swift
+let tokens = try await prepared.withTokens("a", interface: "reply",
+    maxPromptTokens: 1, maxNewTokens: 4) { events in
+  var ids: [UInt32] = []
+  for try await event in events { ids.append(event.token) }
+  return ids
+}
+```
+
+```kotlin
+val tokens = prepared.tokens("a", interfaceName = "reply",
+    maxPromptTokens = 1, maxNewTokens = 4).toList().map { it.token }
+```
+
+The [example declaration](native/tests/generation.yaml) uses the graph and
+tokenizer in [completion](native/tests/completion). Install the declaration
+as `inference_metadata.yaml` alongside those two assets. The Rust driver
+encodes the prompt and checks its token count. The last selected ID has
+yet to enter the model, so `consumed` excludes it. A stop ID is delivered
+with `stopped` set. Rendering IDs into text is a separate operation.
+
+The same prepared handle can run tensor calls again once the stream scope
+ends. A call during an active stream fails immediately. Each request gets
+fresh history and a new selector. Pass a complete JSON object via Swift
+`samplingJSON` or Kotlin `samplingJson` to override the package policy for
+one run. The C API takes the interface name after the model argument to
+`nxrt_start_completion`. Read token events with `nxrt_text_next` operation 3
+and release each lease before waiting for more credit. Pass a null name
+for the snapshot completion contract.
+
+### Placement
+
 Pass a placement policy to `Model.inspect` to check feasibility before
 loading graphs. The managed workflow owner uses Native CPU. A strict request
 for another device or exclusive provider returns an unavailable descriptor

@@ -1,0 +1,28 @@
+schema_version: v3
+default: step
+components:
+  head: {graph: head.onnx.textproto}
+programs:
+  step:
+    inputs:
+      ids: {dtype: int64, shape: [1, seq]}
+    outputs:
+      logits: {dtype: float32, shape: [1, seq, 3]}
+    body:
+      - invoke: {component: head, inputs: {X: ids}, outputs: {Y: scores}}
+      - emit: {value: scores, output: logits}
+interfaces:
+  reply:
+    program: step
+    contract: pkg.nxrt.text.generate@1
+    parameters:
+      tokenizer: text.json
+      add_special: false
+      parse_special: false
+      ids: ids
+      logits: logits
+      feedback: matching_zero
+      vocab_size: 3
+      max_rows: 16
+      stop_ids: []
+      sampling: {select: greedy}

@@ -46,6 +46,7 @@ where
 pub struct NxrtStreamRun(pub(super) Stream);
 pub(super) enum Stream {
     Speech(Ports<SpeechRequest>),
+    Tokens(Ports<nxrt_engine::application::TokenStream>),
     Completion(Ports<nxrt_engine::application::completion::Completion>),
     Transducer(Ports<nxrt_engine::transcription::transducer::Request>),
     Preview(Ports<nxrt_engine::application::Preview>),
@@ -56,6 +57,7 @@ impl NxrtStreamRun {
     fn shared(&self) -> Shared {
         match &self.0 {
             Stream::Preview(p) => p.control.clone(),
+            Stream::Tokens(p) => p.control.clone(),
             Stream::Completion(p) => p.control.clone(),
             Stream::Transducer(p) => p.control.clone(),
             Stream::Speech(p) => p.control.clone(),
@@ -134,6 +136,7 @@ pub unsafe extern "C" fn nxrt_stream_finish(run: *const NxrtStreamRun) -> *mut O
             .ok_or_else(|| invalid("start a stream before finishing input"))?;
         match &r.0 {
             Stream::Preview(ports) => ports.finish(),
+            Stream::Tokens(ports) => ports.finish(),
             Stream::Completion(ports) => ports.finish(),
             Stream::Transducer(ports) => ports.finish(),
             Stream::Speech(ports) => ports.finish(),

@@ -943,14 +943,17 @@ interfaces:
     let model = selected.finite().await?;
     let request = |selection| TokenStream {
         interface: "reply".into(),
-        prompt: vec![0],
+        prompt: nxrt_engine::application::TokenPrompt::Text {
+            prompt: "a".into(),
+            max_tokens: std::num::NonZeroUsize::MIN,
+        },
         limit: 4,
         selection,
-        step: Budget {
+        step: Some(Budget {
             instructions: 100,
             events: 0,
             bytes: 4096,
-        },
+        }),
         output: Limits {
             items: std::num::NonZeroUsize::MIN,
             bytes: 128.try_into().unwrap(),

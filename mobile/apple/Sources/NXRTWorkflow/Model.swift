@@ -12,6 +12,19 @@ public final class Model: Sendable {
     public let execution: Execution
     /// Declared ports of a finite tensor program or direct projection.
     public let tensors: TensorPorts?
+    public let generation: [String: GenerationView]
+
+    public struct GenerationView: Decodable, Sendable {
+      public let status: String
+      public let reason: String?
+      public let maxRows, vocabSize, inputRows: Int?
+      public let stopIDs: [UInt32]?
+
+      private enum CodingKeys: String, CodingKey {
+        case status, reason
+        case maxRows = "max_rows", vocabSize = "vocab_size", inputRows = "input_rows", stopIDs = "stop_ids"
+      }
+    }
 
     public struct TensorPorts: Decodable, Sendable {
       public let inputs, outputs: [String: Port]
@@ -58,11 +71,12 @@ public final class Model: Sendable {
     fileprivate let speech: SpeechCapability?
     public let transducer: TransducerCapability?
 
-    private enum Key: String, CodingKey { case entry, contract, version, availability, execution }
+    private enum Key: String, CodingKey { case entry, contract, version, availability, execution, generation }
     private enum Field: String, CodingKey { case io }
 
     public init(from decoder: Decoder) throws {
       let data = try decoder.container(keyedBy: Key.self)
+      generation = try data.decodeIfPresent([String: GenerationView].self, forKey: .generation) ?? [:]
       entry = try data.decodeIfPresent(String.self, forKey: .entry)
       contract = try data.decode(String.self, forKey: .contract)
       version = try data.decode(UInt32.self, forKey: .version)
@@ -194,7 +208,7 @@ public final class Model: Sendable {
 
 /// Retains its originating model. Closing either handle ends the shared scope.
 public struct TensorModel: Sendable {
-  fileprivate let model: Model
+  let model: Model
 
   /// Select a direct projection of this program for one call, or use its prepared ports.
   public func run(_ inputs: [String: Tensor], outputs: [String],

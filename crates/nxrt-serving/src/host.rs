@@ -342,22 +342,7 @@ impl PreparedModel {
         outputs: Vec<String>,
     ) -> Result<Vec<TensorPacket>> {
         self.0
-            .with(move |worker| {
-                worker.call(move |model| {
-                    let inputs = inputs
-                        .iter()
-                        .map(|(name, packet)| (name.as_str(), packet.tensor()))
-                        .collect::<Vec<_>>();
-                    let outputs = outputs.iter().map(String::as_str).collect::<Vec<_>>();
-                    match projection {
-                        Some(key) => model.run_projection(&key, &inputs, &outputs),
-                        None => model.run(&inputs, &outputs),
-                    }?
-                    .iter()
-                    .map(TensorPacket::copy)
-                    .collect()
-                })
-            })
+            .with(move |worker| worker.run_tensors(projection, inputs, outputs))
             .await
     }
     pub async fn transcribe(&self, pcm: TensorPacket, rate: u32) -> Result<String> {
