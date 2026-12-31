@@ -1,4 +1,5 @@
 //! Optional managed workflow ABI. One worker owns a sequence and its tensors.
+pub mod speech;
 use super::state::{create, inputs, invalid, text};
 use super::{OrtErrorCode, OrtSessionOptions, OrtStatus, OrtValue, admission, guard};
 use nxrt_engine::application::{InspectedModel, TensorModel};
@@ -224,6 +225,7 @@ pub struct NxrtModel {
 enum ModelState {
     Inspected(Box<InspectedModel>),
     Prepared(Box<TensorModel>),
+    Speech(Box<nxrt_engine::transcription::paired::SpeechOwner>),
     Failed,
 }
 impl NamedRun for NxrtModel {

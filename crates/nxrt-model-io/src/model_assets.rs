@@ -846,6 +846,20 @@ impl InspectedPackage {
         self,
         entrypoint: Option<&str>,
     ) -> Result<(crate::PipelineAssets, crate::PackageSource)> {
+        let (mut programs, source) = self.select_group(&[entrypoint])?;
+        Ok((programs.pop().expect("one selected workflow"), source))
+    }
+
+    /// Recheck the same declaration once and admit related programs from one source.
+    pub fn select_group(
+        self,
+        entrypoints: &[Option<&str>],
+    ) -> Result<(Vec<crate::PipelineAssets>, crate::PackageSource)> {
+        if entrypoints.is_empty() {
+            return Err(ModelIoError::InvalidArgument(
+                "select at least one package workflow".into(),
+            ));
+        }
         if self.source.archive.is_none() {
             let name = self.source.metadata_name()?;
             if self.source.artifact(name, "inference metadata")? != self.metadata_path
@@ -861,8 +875,7 @@ impl InspectedPackage {
                 )));
             }
         }
-        let (mut programs, source) = self.load(&[entrypoint])?;
-        Ok((programs.pop().expect("one selected workflow"), source))
+        self.load(entrypoints)
     }
 
     fn load(

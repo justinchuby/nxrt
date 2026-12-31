@@ -41,6 +41,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return handle
     }
 
+    fun prepareSpeech(): SpeechModel {
+        SpeechNative.prepare(live())
+        return SpeechModel(::live)
+    }
+
     fun prepareTensors(entry: String? = null): TensorModel {
         ModelNative.prepare(live(), entry?.utf8("Workflow entry"))
         return TensorModel(::live)

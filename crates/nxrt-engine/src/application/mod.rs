@@ -2,7 +2,9 @@
 //! Package-owned transforms can reuse their request-local staging buffers
 //! between invocations. The workflow retains its own Loop and Carry semantics.
 mod discovery;
-pub use discovery::{Availability, Descriptor, InspectedModel, Selection, TensorModel};
+pub use discovery::{
+    Availability, Descriptor, InspectedModel, Interface, Selection, SpeechInterface, TensorModel,
+};
 mod grid;
 pub mod transport;
 use crate::{

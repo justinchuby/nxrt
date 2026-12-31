@@ -56,6 +56,48 @@ materialized results. Prepare once per inspection. Each run starts fresh.
 Keep files immutable until close. Reinspect after changing the installation
 or after failed preparation. Keep Kotlin calls on the owning worker thread.
 
+## Stream paired speech
+
+The GenAI distribution exposes `pkg.nxrt.speech.encoder_decoder` version 1.
+Inspect the speech descriptor for its sample rate, window and overlap sizes,
+languages and modes. Use a new inspection for a different prepared interface.
+Feed contiguous normalized mono float samples at that rate. Set the window
+limit to at least the advertised window size. Split packets to fit the input
+byte budget and bound the capture source separately.
+
+```swift
+let speech = try await model.prepareSpeech()
+var options = SpeechModel.Options(sampleRate: rate, maxWindowSamples: windowSamples)
+options.timing = true
+try await speech.withCaptions(packets, options: options) { captions in
+  for try await window in captions { print(window.coverage, window.transcript) }
+}
+```
+
+```kotlin
+val speech = model.prepareSpeech()
+val options = SpeechOptions(rate, windowSamples, timing = true)
+speech.captions(packets, options).collect { window ->
+    println("${window.coverageStart}..${window.endExclusive} ${window.transcript}")
+}
+```
+
+Collect the Kotlin flow on the model worker. Use one run at a time. Ending
+the source flushes the tail. Leaving the Swift scope or cancelling collection
+cancels unfinished work. Use a cancellation-aware source. Each transcript
+covers all context, including overlap. Display windows independently.
+Only coverage intervals partition the stream. Timing uses absolute, half-open
+sample ranges starting from the configured origin.
+
+For opt-in simulator tests, stage the paired Nano test package as
+`speech.nxrtpackage` beside `en.pcm`, `zh.pcm` and `ja.pcm` from the importer
+speech run fixtures (16 kHz mono signed 16-bit samples divided by 32768,
+stored as little-endian float32). Set `NXRT_SPEECH_FIXTURES` to this directory
+for Swift's `speechWindows`. For Android use the instrumentation target's
+`cache/speech` directory and pass `-e speech true -e class ai.nxrt.SpeechTest`.
+The Android test passed with an 8 GiB emulator. The default host admission
+limit on a 3 GiB emulator rejected the encoder activation allocation.
+
 ## Run a workflow
 
 The optional GenAI distribution exposes `Workflow` in Swift and Kotlin.

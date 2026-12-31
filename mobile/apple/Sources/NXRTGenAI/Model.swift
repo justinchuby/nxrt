@@ -20,7 +20,7 @@ public final class Model: Sendable {
   public let descriptors: [Descriptor]
   /// Complete Rust projection, including logical keys, constraints and defaults.
   public let descriptorData: Data
-  fileprivate let worker: Worker
+  let worker: Worker
 
   private init(worker: Worker, data: Data) throws {
     self.worker = worker

@@ -1025,6 +1025,21 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
             assert!(delivered);
         }
     }
+    let expected_languages = model.languages().map(str::to_owned).collect::<Vec<_>>();
+    drop(model);
+    let inspected = nxrt_engine::application::InspectedModel::inspect(&path, Default::default())?;
+    let descriptors: serde_json::Value = serde_json::from_str(&inspected.describe_json()?)?;
+    let speech = descriptors
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["contract"] == nxrt_metadata::transcription::paired::ID)
+        .unwrap();
+    let io = &speech["availability"]["io"];
+    assert_eq!(io["languages"], json!(expected_languages));
+    assert_eq!(io["delivery"], "windowed");
+    let mut model = inspected.prepare_speech()?;
+    assert_eq!(io["sample_rate"], model.profile().frontend.sampling_rate);
     // Long silence exercises first delivery before EOF and the overlap-only
     // prefix of the final partial window without requiring word alignment.
     let frontend = &model.profile().frontend;
@@ -1075,5 +1090,56 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
         assert_eq!(Some(w.stop), cursor.stop());
         assert_eq!(w.transcript, model.text(&cursor)?);
     }
+    drop(model);
+    use nxrt_engine::application::transport::{Delivery, Limits};
+    use nxrt_engine::transcription::paired::{SpeechOwner, SpeechRequest, SpeechStatus};
+    let inspected = nxrt_engine::application::InspectedModel::inspect(&path, Default::default())?;
+    let mut owner = SpeechOwner::prepare(inspected, None)?;
+    let limits = Limits {
+        items: 1.try_into()?,
+        bytes: (size * 4).try_into()?,
+    };
+    let make_request = || SpeechRequest {
+        origin: 0,
+        sample_rate: rate,
+        language: None,
+        mode: None,
+        timing: false,
+        max_window_samples: options.max_window_samples,
+        input: limits,
+        output: limits,
+    };
+    let mut bad = make_request();
+    bad.sample_rate = 0;
+    assert!(owner.start(bad).is_err());
+    let mut run = owner.start(make_request())?;
+    assert!(
+        owner
+            .start(make_request())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("busy")
+    );
+    run.control.cancel();
+    loop {
+        let epoch = run.control.epoch();
+        match run.output.try_next() {
+            Delivery::Pending => run.control.wait(epoch),
+            Delivery::Terminal(outcome) => {
+                assert!(matches!(outcome.status, SpeechStatus::Cancelled));
+                break;
+            }
+            _ => panic!("cancelled before input"),
+        }
+    }
+    let run = owner.start(make_request())?;
+    owner.close();
+    owner.close();
+    assert!(matches!(
+        run.control.outcome().unwrap().status,
+        SpeechStatus::Cancelled
+    ));
+    assert!(owner.start(make_request()).is_err());
     Ok(())
 }

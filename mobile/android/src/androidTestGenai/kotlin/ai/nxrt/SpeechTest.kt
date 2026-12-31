@@ -1,0 +1,52 @@
+package ai.nxrt
+
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.single
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+
+class SpeechTest {
+    @Test
+    fun captions() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("speech") == "true")
+        val root = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "speech")
+        runBlocking {
+            Model.inspect(File(root, "speech.nxrtpackage").path).use { model ->
+                val speech = model.prepareSpeech()
+                val options = SpeechOptions(16000, 560000, origin = 12345, timing = true, queueItems = 1)
+                val idle = launch {
+                    speech.captions(flow { awaitCancellation() }, options).single()
+                }
+                yield()
+                idle.cancelAndJoin()
+                for ((locale, phrase, first) in listOf(
+                    Triple("en", "yellow lamps", 18585L),
+                    Triple("zh", "研究", 17465L),
+                    Triple("ja", "看板", 41785L)
+                )) {
+                    val bytes = File(root, "$locale.pcm").readBytes()
+                    val input = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                    val window = speech.captions(flow {
+                        while (input.hasRemaining()) {
+                            val chunk = FloatArray(minOf(input.remaining(), 272))
+                            input.get(chunk)
+                            emit(chunk)
+                        }
+                    }, options).single()
+                    check(phrase in window.transcript && window.stop == CaptionWindow.Stop.END)
+                    check(window.coverageStart == options.origin && window.endExclusive == options.origin + bytes.size / 4)
+                    check(window.units!!.first().start == first)
+                }
+            }
+        }
+    }
+}

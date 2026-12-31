@@ -717,6 +717,132 @@ Java_ai_nxrt_TextNative_release(JNIEnv *, jobject, jlong handle) {
 #include <onnx_genai.h>
 #include <nxrt_workflow.h>
 
+namespace {
+struct SpeechRun {
+    NxrtSpeechRun *run = nullptr;
+    NxrtSpeechWait *input = nullptr, *output = nullptr;
+    ~SpeechRun() {
+        nxrt_release_speech_run(run);
+        nxrt_release_speech_waiter(input);
+        nxrt_release_speech_waiter(output);
+    }
+};
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_prepare(JNIEnv *env, jobject, jlong model) {
+    guarded<int>(env, [&] {
+        check(env, nxrt_prepare_speech(reinterpret_cast<NxrtModel *>(model)));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_SpeechNative_start(
+    JNIEnv *env, jobject, jlong model, jlong origin, jint rate, jbyteArray language, jbyteArray mode,
+    jboolean timing, jint samples, jint items, jint input, jint output) {
+    return guarded<jlong>(env, [&] {
+        if (origin < 0 || rate <= 0 || samples <= 0 || items <= 0 || input <= 0 || output <= 0)
+            throw std::invalid_argument("Invalid speech sample clock or queue limits");
+        const auto lang = language ? utf8(env, language) : std::string();
+        const auto style = mode ? utf8(env, mode) : std::string();
+        const NxrtSpeechOptions options = {
+            static_cast<uint64_t>(origin), static_cast<uint32_t>(rate),
+            language ? lang.c_str() : nullptr, mode ? style.c_str() : nullptr, timing,
+            static_cast<size_t>(samples), static_cast<size_t>(items), static_cast<size_t>(input),
+            static_cast<size_t>(items), static_cast<size_t>(output)
+        };
+        auto holder = std::make_unique<SpeechRun>();
+        check(env, nxrt_start_speech(reinterpret_cast<NxrtModel *>(model), &options, &holder->run));
+        check(env, nxrt_speech_waiter(holder->run, &holder->input));
+        check(env, nxrt_speech_waiter(holder->run, &holder->output));
+        return reinterpret_cast<jlong>(holder.release());
+    });
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_ai_nxrt_SpeechNative_send(
+    JNIEnv *env, jobject, jlong ptr, jlong position, jfloatArray pcm) {
+    return guarded<jboolean>(env, [&] {
+        auto &r = *reinterpret_cast<SpeechRun *>(ptr);
+        const auto n = env->GetArrayLength(required(pcm));
+        for (;;) {
+            int32_t status = 0;
+            auto data = required(env->GetFloatArrayElements(pcm, nullptr));
+            auto error = nxrt_speech_send(r.run, position, data, n, &status);
+            env->ReleaseFloatArrayElements(pcm, data, JNI_ABORT);
+            check(env, error);
+            if (status != 0) return status == 1;
+            check(env, nxrt_speech_wait(r.input));
+        }
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_finish(JNIEnv *env, jobject, jlong ptr) {
+    guarded<int>(env, [&] {
+        check(env, nxrt_speech_finish(reinterpret_cast<SpeechRun *>(ptr)->run));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_cancel(JNIEnv *env, jobject, jlong ptr) {
+    guarded<int>(env, [&] {
+        check(env, nxrt_speech_cancel(reinterpret_cast<SpeechRun *>(ptr)->output));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_SpeechNative_next(JNIEnv *env, jobject, jlong ptr) {
+    return guarded<jlong>(env, [&]() -> jlong {
+        auto &r = *reinterpret_cast<SpeechRun *>(ptr);
+        for (;;) {
+            NxrtCaption *caption = nullptr;
+            int32_t status = 0;
+            check(env, nxrt_speech_next(r.run, &caption, &status));
+            if (caption) return reinterpret_cast<jlong>(caption);
+            if (status != 0) return status == 3 ? -1 : 0;
+            check(env, nxrt_speech_wait(r.output));
+        }
+    });
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL Java_ai_nxrt_SpeechNative_info(JNIEnv *env, jobject, jlong ptr) {
+    return guarded<jlongArray>(env, [&] {
+        NxrtCaptionInfo info{};
+        check(env, nxrt_caption_info(reinterpret_cast<NxrtCaption *>(ptr), &info));
+        const jlong values[] = {static_cast<jlong>(info.context_start), static_cast<jlong>(info.coverage_start),
+            static_cast<jlong>(info.end), info.sample_rate, info.stop, info.has_timing ? arraySize(info.units) : -1};
+        auto array = required(env->NewLongArray(6));
+        env->SetLongArrayRegion(array, 0, 6, values);
+        checked(env);
+        return array;
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_SpeechNative_text(
+    JNIEnv *env, jobject, jlong ptr, jint index, jlongArray range) {
+    return guarded<jbyteArray>(env, [&] {
+        auto caption = reinterpret_cast<NxrtCaption *>(ptr);
+        if (index == -1) {
+            NxrtCaptionInfo info{};
+            check(env, nxrt_caption_info(caption, &info));
+            return bytes(env, info.text, info.text_len);
+        }
+        uint64_t start, end;
+        const uint8_t *text = nullptr;
+        size_t length = 0;
+        check(env, nxrt_caption_unit(caption, index, &start, &end, &text, &length));
+        const jlong offsets[] = {static_cast<jlong>(start), static_cast<jlong>(end)};
+        env->SetLongArrayRegion(required(range), 0, 2, offsets);
+        checked(env);
+        return bytes(env, text, length);
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_release(JNIEnv *, jobject, jlong ptr) {
+    nxrt_release_caption(reinterpret_cast<NxrtCaption *>(ptr));
+}
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_close(JNIEnv *, jobject, jlong ptr) {
+    delete reinterpret_cast<SpeechRun *>(ptr);
+}
+
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_ModelNative_inspect(
     JNIEnv *env, jobject, jbyteArray path, jlong limit, jlong host) {
     return guarded<jlong>(env, [&] {

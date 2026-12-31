@@ -1,10 +1,34 @@
 //! Model-independent discovery. A finite tensor interface does not prove
 //! incremental input, even for recurrent graphs or symbolic time axes.
 use super::{ApplicationIo, ApplicationSession, EngineConfig, PreparedWorkflowPackage, interface};
+use crate::transcription::paired::{SpeechContract, SpeechModel};
 use anyhow::{Context, Result, bail, ensure};
+use nxrt_metadata::transcription::paired;
 use nxrt_metadata::{SlotInitializer, WorkflowOutputFamily};
 use nxrt_model_io::InspectedPackage;
 use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Interface {
+    Application(ApplicationIo),
+    Speech(SpeechInterface),
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpeechInterface {
+    pub decoder: String,
+    pub languages: Vec<String>,
+    pub modes: Vec<String>,
+    pub default_mode: String,
+    pub sample_rate: u32,
+    pub window_samples: usize,
+    pub overlap_samples: usize,
+    pub required_capacity: usize,
+    pub delivery: &'static str,
+    pub timing: &'static str,
+}
+
 use std::path::Path;
 
 #[derive(Debug, Serialize)]
@@ -12,7 +36,7 @@ use std::path::Path;
 pub enum Availability {
     /// The workflow contract fits. Graphs, placement and memory remain unchecked.
     NeedsPreparation {
-        io: ApplicationIo,
+        io: Interface,
     },
     Unavailable {
         field: String,
@@ -86,7 +110,9 @@ impl InspectedModel {
                 }
             } else {
                 match interface(workflow, program) {
-                    Ok(io) => Availability::NeedsPreparation { io },
+                    Ok(io) => Availability::NeedsPreparation {
+                        io: Interface::Application(io),
+                    },
                     Err(e) => Availability::Unavailable {
                         field: "application".into(),
                         reason: format!("{e:#}"),
@@ -100,6 +126,38 @@ impl InspectedModel {
                 } else {
                     "nxrt.tensor"
                 },
+                version: 1,
+                availability,
+            });
+        }
+        if metadata.extensions.contains_key(paired::ID) {
+            let availability = match SpeechContract::read(metadata) {
+                Ok(contract) => {
+                    let p = contract.profile;
+                    let rate = p.frontend.sampling_rate as usize;
+                    Availability::NeedsPreparation {
+                        io: Interface::Speech(SpeechInterface {
+                            required_capacity: p.required_capacity(),
+                            decoder: p.decode_program,
+                            languages: p.languages.into_keys().collect(),
+                            modes: p.modes.into_keys().collect(),
+                            default_mode: p.default_mode,
+                            sample_rate: p.frontend.sampling_rate,
+                            window_samples: p.frontend.max_audio_clip_s * rate,
+                            overlap_samples: p.frontend.overlap_chunk_second * rate,
+                            delivery: "windowed",
+                            timing: "aligned_units_in_source_samples",
+                        }),
+                    }
+                }
+                Err(e) => Availability::Unavailable {
+                    field: format!("extensions.{}", paired::ID),
+                    reason: format!("{e:#}"),
+                },
+            };
+            descriptors.push(Descriptor {
+                entry: None,
+                contract: paired::ID,
                 version: 1,
                 availability,
             });
@@ -140,25 +198,27 @@ impl InspectedModel {
             .copied()
             .filter(|(_, d)| matches!(d.availability, Availability::NeedsPreparation { .. }))
             .collect::<Vec<_>>();
-        let index = match compatible.as_slice() {
-            [] => bail!(
+        let defaults = compatible
+            .iter()
+            .copied()
+            .filter(|(_, d)| d.entry.is_none())
+            .collect::<Vec<_>>();
+        let index = match (compatible.as_slice(), defaults.as_slice()) {
+            ([], _) => bail!(
                 "no compatible workflow: {:?}",
                 candidates
                     .iter()
-                    .map(|(_, d)| (&d.entry, &d.availability))
+                    .map(|(_, d)| (&d.entry, d.contract, &d.availability))
                     .collect::<Vec<_>>()
             ),
-            [(i, _)] => *i,
-            many => many
-                .iter()
-                .find(|(_, d)| d.entry.is_none())
-                .map(|(i, _)| *i)
-                .with_context(|| {
-                    format!(
-                        "ambiguous workflow, select an explicit entry from {:?}",
-                        many.iter().map(|(_, d)| &d.entry).collect::<Vec<_>>()
-                    )
-                })?,
+            ([(i, _)], _) | (_, [(i, _)]) => *i,
+            _ => bail!(
+                "ambiguous workflow, select an explicit entry and contract from {:?}",
+                compatible
+                    .iter()
+                    .map(|(_, d)| (&d.entry, d.contract, d.version))
+                    .collect::<Vec<_>>()
+            ),
         };
         Ok(Selection { model: self, index })
     }
@@ -169,7 +229,32 @@ impl Selection {
         &self.model.descriptors[self.index]
     }
 
-    pub fn prepare(self) -> Result<ApplicationSession> {
+    pub fn prepare_speech(self) -> Result<SpeechModel> {
+        ensure!(
+            self.descriptor().contract == paired::ID,
+            "select the paired speech interface before preparing speech"
+        );
+        let contract = SpeechContract::read(self.model.package.metadata())?;
+        let capacity = contract
+            .profile
+            .required_capacity()
+            .try_into()
+            .context("speech history needs positive capacity")?;
+        let (options, _governor) =
+            crate::managed::ManagedLoadOptions::for_host(&self.model.config, capacity)?;
+        contract.bind(self.model.package, options)
+    }
+
+    pub fn prepare_application(self) -> Result<ApplicationSession> {
+        ensure!(
+            matches!(
+                self.descriptor().availability,
+                Availability::NeedsPreparation {
+                    io: Interface::Application(_)
+                }
+            ),
+            "select a finite application or use prepare_speech for paired audio"
+        );
         let entry = self.descriptor().entry.clone();
         let program = self
             .model
@@ -197,11 +282,16 @@ impl InspectedModel {
             .context("serialize inspected application interfaces")
     }
 
+    pub fn prepare_speech(self) -> Result<SpeechModel> {
+        self.resolve(None, Some((paired::ID, 1)))?.prepare_speech()
+    }
+
     /// Resolve only the finite tensor contract. Transform-specific fields and
     /// streaming inputs require their own driver.
     pub fn prepare_tensors(self, entry: Option<&str>) -> Result<TensorModel> {
         Ok(TensorModel(
-            self.resolve(entry, Some(("nxrt.tensor", 1)))?.prepare()?,
+            self.resolve(entry, Some(("nxrt.tensor", 1)))?
+                .prepare_application()?,
         ))
     }
 }

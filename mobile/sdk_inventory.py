@@ -130,6 +130,7 @@ def android(root, version):
                 ("genai", "GenerationNative"),
                 ("genai", "WorkflowNative"),
                 ("genai", "ModelNative"),
+                ("genai", "SpeechNative"),
             ):
                 if feature in features:
                     expected.append(binding)
