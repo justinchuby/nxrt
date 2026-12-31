@@ -39,3 +39,8 @@ a log normalizer. Prove graph visibility and scheduling before replacement.
 Share private-reader proofs with optimizer selection. Preserve protected
 values and explicit graph outputs. Register alternative packed dot products
 in priority order with a portable scalar fallback.
+
+Keep an imported MatMulNBits bias distinct from a subsequent Add. Lower
+the latter to `pkg.nxrt._private.cpu::MatMulNBitsBias` with the public
+result unchanged. Reproduce the intermediate output conversion before
+addition and include the packed bank in the NBits retention estimate.

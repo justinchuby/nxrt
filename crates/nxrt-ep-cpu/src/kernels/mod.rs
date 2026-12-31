@@ -364,7 +364,8 @@ pub fn input_dtype_constraints_for_op(
         (nxrt_ir::packed_matmul::HALF_OP, nxrt_ir::RUNTIME_DOMAIN) => {
             packed_matmul::HALF_INPUT_DTYPES
         }
-        ("MatMulNBits", "com.microsoft") => MATMUL_NBITS_SLOTS,
+        ("MatMulNBits", "com.microsoft")
+        | (crate::optimizer::POST_BIAS, crate::optimizer::CPU_DOMAIN) => MATMUL_NBITS_SLOTS,
         ("BlockQuantizedMatMul", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_MATMUL_SLOTS,
         ("BlockQuantizedMultiMatMul", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_MULTI_MATMUL_SLOTS,
         ("BlockQuantizedSwiGLU", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_SWIGLU_SLOTS,
@@ -758,7 +759,8 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("SimplifiedLayerNormalization", "") => FLOAT_DTYPES,
         ("LinearAttention", "") | ("CausalConvWithState", "") => FLOAT_COMPUTE_DTYPES,
 
-        ("MatMulNBits", "com.microsoft") => MATMUL_NBITS_DTYPES,
+        ("MatMulNBits", "com.microsoft")
+        | (crate::optimizer::POST_BIAS, crate::optimizer::CPU_DOMAIN) => MATMUL_NBITS_DTYPES,
         // `moe.rs` widens f16/bf16 to f32, computes, and narrows on the way
         // out, so advertising f32 alone declined every realistic MoE node --
         // production mixtures are exported in half precision. `QMoE` is f32 in
@@ -1566,14 +1568,19 @@ pub(crate) fn build_cpu_registry_with_resources(
             backend,
         )),
     );
-    rec.register(
+    for key in [
         OpKey::new("MatMulNBits", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(matmul_nbits::MatMulNBitsFactory::new(
-            resources.clone(),
-            backend,
-        )),
-    );
+        OpKey::new(crate::optimizer::POST_BIAS, crate::optimizer::CPU_DOMAIN, 1),
+    ] {
+        rec.register(
+            key,
+            nxrt_ep_api::WorkspacePlanning::Metadata,
+            Box::new(matmul_nbits::MatMulNBitsFactory::new(
+                resources.clone(),
+                backend,
+            )),
+        );
+    }
     rec.register(
         OpKey::new("BlockQuantizedMatMul", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,

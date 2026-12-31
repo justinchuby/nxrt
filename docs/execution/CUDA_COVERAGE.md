@@ -457,6 +457,10 @@ record what each wave landed and are not a statement about today.
 
 <!-- CUDA_CPU_ONLY_GAPS_START -->
 
+- `pkg.nxrt._private.cpu::MatMulNBitsBias` encodes the CPU projection
+  store followed by a broadcast Add. CUDA selects its own post-round
+  epilogue on an eligible source graph and does not consume CPU plans.
+
 - `ai.onnx.ml::CategoryMapper` maps between integers and managed strings.
   Keep this operation on a provider supporting string tensors.
 - Deliberately CPU-only (managed host strings): `ai.onnx::RegexFullMatch`,

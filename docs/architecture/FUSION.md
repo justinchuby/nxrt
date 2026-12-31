@@ -573,3 +573,36 @@ change. Two checks narrow the claim.
   checked admission after reload for packed linear and SwiGLU, including
   rejection of a malformed epsilon and an overridable scale. It does not
   measure device execution or cover every rotary and attention variant.
+
+### CPU and CUDA MatMulNBits bias
+
+[Shared selection and rewrite](../../crates/nxrt-optimizer/src/recognition.rs)
+preserve the Add output ID and name, require a single private edge and
+check compatible shapes, dtypes and optional slots. Each provider supplies
+its own admission and lowering. The pass runs only by provider request.
+
+- [CPU](../../crates/nxrt-ep-cpu/src/optimizer.rs) emits a revision 1
+  `pkg.nxrt._private.cpu::MatMulNBitsBias`. The
+  [kernel](../../crates/nxrt-ep-cpu/src/kernels/matmul_nbits.rs) defers
+  folded bias until after the projection store conversion. An authored
+  bias keeps its original arithmetic. The packed weight uses the existing
+  NBits retention estimator.
+- [CUDA](../../crates/nxrt-ep-cuda/src/optimizer.rs) retains its existing
+  private launch annotation and downstream protection. Asymmetric zero
+  points survive. Group indices and overridable biases are declined.
+
+Run `cargo test --locked --lib -p nxrt-ep-cpu -p nxrt-ep-cuda --features fusion-ablation -- optimizer:: folded_bias_observes_the_narrow_projection_store dense_nbits_refusal_preserves_lower_precision_and_bias`.
+The 21 CPU and 115 CUDA host tests passed. The two post-bias ablations
+check change and skip counts. CPU checks wire reload and kernel creation.
+A separate CPU kernel test distinguishes the FP16 and BF16 half-ULP
+cancellation results for authored and folded bias. No CUDA hardware or
+latency claim follows from these tests.
+
+`cargo test --locked -p nxrt-session --test projection_fusion` passed all
+six tests. The biased gate ran against a reference with an exposed projection
+that forces the Add to survive. Native outputs matched byte for byte. The
+two projections remain separate in both cases. The full diagnostic library
+runs passed 3007 CPU tests (34 ignored), 953 CUDA host tests (67 ignored)
+and 215 optimizer tests. The first run caught the missing CPU cache
+classification and CUDA coverage entry. The counts are from the reruns
+after fixing each issue.

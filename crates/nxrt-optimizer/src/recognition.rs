@@ -60,6 +60,97 @@ pub static MATMUL_NBITS_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in MatMulNBits bias pattern must compile; fix its textual definition")
 });
 
+/// Immutable admission facts for the proposed output-side Add.
+pub struct ProjectionBias {
+    pub group_index: Option<ValueId>,
+    pub bias: ValueId,
+    pub result: ValueId,
+}
+
+/// Fuse an output-side vector add without replacing its public result.
+/// The provider decides whether its arithmetic and storage are supported.
+/// Optional slots are retained, including asymmetric zero points.
+pub fn rewrite_matmul_nbits_bias(
+    graph: &mut Graph,
+    admit: impl Fn(&Graph, ProjectionBias) -> bool,
+    lower: impl Fn(&mut nxrt_ir::Node),
+) -> Result<()> {
+    use nxrt_ir::{DataType, Dim};
+    let changed = MATMUL_NBITS_BIAS.rewrite(
+        graph,
+        |g, m| {
+            let add = capture_node(m, "out")?;
+            let projection = capture_node(m, "projection")?;
+            let mid = capture_value(m, "projection")?;
+            let bias = capture_value(m, "bias")?;
+            let result = capture_value(m, "out")?;
+            let a = g.node(add);
+            let p = g.node(projection);
+            if crate::selection::private_use(g, mid).map(|(id, _)| id) != Some(add)
+                || !a.attributes.is_empty()
+                || !a.overload.is_empty()
+                || !p.overload.is_empty()
+                || a.has_runtime_artifact()
+                || p.has_runtime_artifact()
+                || !matches!(g.effective_opset(a), Some(7..=29))
+                || g.effective_opset(p) != Some(1)
+                || !matches!(p.inputs(), [Some(_), Some(_), Some(_), ..])
+                || p.inputs().len() > 6
+                || p.inputs().get(5).is_some_and(Option::is_some)
+                || p.outputs() != [Some(mid)]
+                || a.outputs() != [Some(result)]
+            {
+                return Ok(None);
+            }
+            let ty = g.value(mid).dtype();
+            let Some(n) = p
+                .attr("N")
+                .and_then(|a| a.as_int())
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                return Ok(None);
+            };
+            if n == 0
+                || !matches!(
+                    ty,
+                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
+                )
+                || g.value(bias).dtype() != ty
+                || g.value(result).dtype() != ty
+                || g.value(bias).shape() != [Dim::Static(n)]
+                || g.value(mid).shape().last() != Some(&Dim::Static(n))
+                || g.value(result).shape() != g.value(mid).shape()
+            {
+                return Ok(None);
+            }
+            let proposal = ProjectionBias {
+                group_index: p.inputs().get(4).copied().flatten(),
+                bias,
+                result,
+            };
+            Ok(admit(g, proposal).then_some((add, projection, mid, bias, result)))
+        },
+        |g, (add, projection, mid, bias, result)| {
+            let mut fused = g.node(projection).clone();
+            fused.resize_inputs(6, None);
+            fused.set_input(5, Some(bias));
+            fused.set_outputs(vec![Some(result)]);
+            lower(&mut fused);
+            if fused.domain() != g.node(projection).domain() {
+                g.ensure_opset_import(fused.domain(), 1);
+            }
+            g.set_node_outputs(add, vec![]);
+            g.remove_node(add);
+            g.replace_node(projection, fused);
+            g.gc_value_if_orphan(mid);
+        },
+    )?;
+    if changed {
+        graph.validate().map_err(OptimizerError::from)?;
+    }
+    Ok(())
+}
+
 pub fn capture_value(
     matched: &Match<'_>,
     name: &str,

@@ -8,7 +8,7 @@ use nxrt_ir::{
 #[cfg(not(feature = "fusion-ablation"))]
 use nxrt_optimizer::OpFusion;
 use nxrt_optimizer::RecognitionRule;
-use nxrt_optimizer::recognition::{MATMUL_NBITS_BIAS, capture_node, capture_value};
+use nxrt_optimizer::recognition::{capture_node, capture_value, rewrite_matmul_nbits_bias};
 use std::sync::LazyLock;
 
 static NATIVE_GATE_UP: LazyLock<RecognitionRule> = LazyLock::new(|| {
@@ -194,9 +194,7 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
     if sibling_merge.enabled() {
         passes.push(Box::new(sibling_merge));
     }
-    // Always-on, byte-identical bias fold: `Add(MatMulNBits, [N]-bias)` becomes
-    // the `MatMulNBits` optional bias input, which the kernel adds inside the
-    // native GEMV epilogue instead of paying for a standalone element-wise `Add`.
+    // Use a private epilogue that preserves the intermediate store before Add.
     passes.push(Box::new(MatMulNBitsBiasFusion::new()));
     // Always-on Conv+BatchNormalization(+Relu) fold: pushes the inference-time BN
     // affine transform back into the Conv weight/bias and folds a trailing Relu
@@ -286,15 +284,9 @@ fn is_silu_like_activation(node: &Node) -> bool {
 ///
 /// Recognizes the generic pattern `Add(MatMulNBits(A, ...), bias)` where `bias`
 /// is a rank-1 `[N]` tensor broadcast over the `MatMulNBits` output's last (`N`)
-/// dimension, and rewrites it to `MatMulNBits(A, ..., bias)` using the op's
-/// optional bias input (ONNX contrib input index 5). The kernel adds the bias
-/// inside the native GEMV epilogue, so the result is byte-identical to running the
-/// `MatMul` and `Add` separately while eliminating a full-tensor read/write and a
-/// separate kernel launch per decode step (RULE 2.1).
-///
-/// The match is purely structural — it never inspects model identity, and it
-/// falls back cleanly (no rewrite) whenever the shapes, dtypes, or fan-out do
-/// not fit the pattern.
+/// dimension, and rewrites it to the private `MatMulNBitsBias` with the
+/// bias at index 5. The kernel preserves the original
+/// projection store before adding the broadcast vector.
 pub struct MatMulNBitsBiasFusion;
 
 impl MatMulNBitsBiasFusion {
@@ -309,98 +301,24 @@ impl Default for MatMulNBitsBiasFusion {
     }
 }
 
+pub(crate) const CPU_DOMAIN: &str = "pkg.nxrt._private.cpu";
+pub(crate) const POST_BIAS: &str = "MatMulNBitsBias";
+
 impl OptimizationPass for MatMulNBitsBiasFusion {
     fn name(&self) -> &str {
         "CpuMatMulNBitsBiasFusion"
     }
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        let changed = MATMUL_NBITS_BIAS.rewrite(
+        rewrite_matmul_nbits_bias(
             graph,
-            |graph, matched| {
-                let add_id = capture_node(matched, "out")?;
-                let matmul_output = capture_value(matched, "projection")?;
-                let matmul_id = capture_node(matched, "projection")?;
-                let bias = capture_value(matched, "bias")?;
-                let add_output = capture_value(matched, "out")?;
-                Ok(
-                    MatMulNBitsBias::eligible(graph, add_id, matmul_id, matmul_output, bias)
-                        .then_some(MatMulNBitsBias {
-                            matmul_id,
-                            add_id,
-                            matmul_output,
-                            add_output,
-                            bias,
-                        }),
-                )
+            |g, _| g.opset_import(CPU_DOMAIN).is_none_or(|v| v == 1),
+            |n| {
+                n.set_domain(CPU_DOMAIN);
+                n.op_type = POST_BIAS.into();
+                n.version = Some(1);
             },
-            |graph, fusion| fusion.apply(graph),
-        )?;
-
-        if changed {
-            graph.validate().map_err(OptimizerError::from)?;
-        }
-        Ok(())
-    }
-}
-
-struct MatMulNBitsBias {
-    matmul_id: NodeId,
-    add_id: NodeId,
-    matmul_output: ValueId,
-    add_output: ValueId,
-    bias: ValueId,
-}
-
-impl MatMulNBitsBias {
-    fn eligible(
-        graph: &Graph,
-        add_id: NodeId,
-        matmul_id: NodeId,
-        matmul_output: ValueId,
-        bias: ValueId,
-    ) -> bool {
-        let matmul = graph.node(matmul_id);
-        if matmul_output == bias {
-            return false;
-        }
-        // A bias input (contrib index 5) already present means nothing to fold.
-        if matmul.inputs().get(5).copied().flatten().is_some() {
-            return false;
-        }
-        // The intermediate MatMulNBits result must be private to this Add so it
-        // can be dropped once the bias is folded in.
-        nxrt_optimizer::selection::private_reader(graph, matmul_output) == Some(add_id)
-            && match graph.value(matmul_output).shape().last() {
-                Some(&Dim::Static(n)) => Self::bias_is_row_vector(graph, bias, n),
-                _ => false,
-            }
-    }
-
-    /// The bias must be a rank-1 `[N]` float tensor so it broadcasts over the
-    /// `MatMulNBits` output's last dimension exactly as the kernel's bias add.
-    fn bias_is_row_vector(graph: &Graph, bias: ValueId, n: usize) -> bool {
-        let value = graph.value(bias);
-        matches!(
-            value.dtype(),
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16
-        ) && value.shape() == [Dim::Static(n)]
-    }
-
-    fn apply(self, graph: &mut Graph) {
-        let mut fused = graph.node(self.matmul_id).clone();
-        // Grow the input list to the contrib bias slot, leaving the optional
-        // zero_points / g_idx slots disconnected when the source op omitted them.
-        if fused.inputs().len() < 6 {
-            fused.resize_inputs(6, None);
-        }
-        fused.set_input(5, Some(self.bias));
-        graph.replace_node(self.matmul_id, fused);
-
-        // Route the Add's consumers (and any graph-output slot) onto the fused
-        // MatMulNBits output, then drop the now-dead Add and its output value.
-        graph.replace_all_uses(self.add_output, self.matmul_output);
-        graph.remove_node(self.add_id);
+        )
     }
 }
 
@@ -1501,7 +1419,7 @@ mod tests {
         );
     }
 
-    const K: usize = 8;
+    const K: usize = 32;
     const N: usize = 4;
 
     fn silu_decomposition_graph(opset: u64, extra_sigmoid_consumer: bool) -> (Graph, ValueId) {
@@ -1664,7 +1582,7 @@ mod tests {
         graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
         let a = graph.create_named_value("a", DataType::Float32, static_shape([1, K]));
-        let weight = graph.create_named_value("w", DataType::Uint8, static_shape([N, 1, 4]));
+        let weight = graph.create_named_value("w", DataType::Uint8, static_shape([N, 1, K / 2]));
         let scales = graph.create_named_value("s", DataType::Float32, static_shape([N, 1]));
         let bias = graph.create_named_value("bias", DataType::Float32, bias_shape.to_vec());
         for value in [a, weight, scales, bias] {
@@ -1716,10 +1634,12 @@ mod tests {
     #[test]
     fn folds_bias_add_into_matmul_nbits() {
         let (mut graph, mm_id, bias) = matmul_bias_graph(&static_shape([N]), false);
+        let result = graph.outputs()[0];
+        let original = graph.node(mm_id).outputs()[0].unwrap();
         run_pass(&mut graph);
 
         assert_eq!(count(&graph, "Add"), 0, "standalone Add should be folded");
-        assert_eq!(count(&graph, "MatMulNBits"), 1);
+        assert_eq!(count(&graph, super::POST_BIAS), 1);
         let mm = graph.node(mm_id);
         assert_eq!(mm.inputs().len(), 6, "bias occupies contrib input slot 5");
         assert_eq!(mm.inputs()[3], None);
@@ -1730,7 +1650,70 @@ mod tests {
             graph.outputs(),
             vec![mm.outputs()[0].expect("MatMul output must be present")]
         );
+        assert_eq!(graph.outputs(), [result]);
+        assert!(graph.try_value(original).is_none());
+        let wire = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+        drop(graph);
+        let graph = nxrt_loader::load_model_ir_bytes(&wire, &Default::default()).unwrap();
+        let result = graph.outputs()[0];
+        assert_eq!(graph.value(result).name.as_deref(), Some("y"));
+        let n = graph.node(graph.value(result).producer().unwrap());
+        assert_eq!(n.domain(), super::CPU_DOMAIN);
+        assert_eq!(n.op_type, super::POST_BIAS);
+        assert_eq!(graph.effective_opset(n), Some(1));
+        use nxrt_ep_api::ExecutionProvider;
+        let cpu = crate::CpuExecutionProvider::new().unwrap();
+        cpu.get_kernel(
+            n,
+            &[
+                vec![1, K],
+                vec![N, 1, K / 2],
+                vec![N, 1],
+                vec![],
+                vec![],
+                vec![N],
+            ],
+            1,
+        )
+        .unwrap();
+        assert_eq!(n.inputs()[3..5], [None, None]);
         assert!(graph.validate().is_ok());
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn cpu_post_bias_respects_ablation_and_existing_domains() {
+        use nxrt_ep_api::ExecutionProvider;
+        use nxrt_optimizer::ablation::Ablation;
+        let rule = crate::fusion::Rules::CpuMatMulNBitsBiasFusion;
+        for (enabled, revision) in [(true, 1), (true, 2), (false, 1)] {
+            let (mut graph, _, _) = matmul_bias_graph(&static_shape([N]), false);
+            graph.set_opset_import(super::CPU_DOMAIN, revision);
+            let result = graph.outputs()[0];
+            let mut policy = Ablation::default().observed();
+            if !enabled {
+                policy = policy.without_exact([rule.clone()]);
+            }
+            let provider = crate::CpuExecutionProvider::new()
+                .unwrap()
+                .with_ablation(policy.clone());
+            for pass in provider
+                .custom_passes()
+                .into_iter()
+                .filter(|p| p.name() == "CpuMatMulNBitsBiasFusion")
+            {
+                pass.run(&mut graph, &PassContext::new()).unwrap();
+            }
+            let counts = &policy.snapshot()[&rule];
+            let fused = enabled && revision == 1;
+            assert_eq!(
+                (counts.changed, counts.skipped),
+                (usize::from(fused), usize::from(!enabled))
+            );
+            assert_eq!(count(&graph, super::POST_BIAS), usize::from(fused));
+            assert_eq!(graph.outputs(), [result]);
+            assert_eq!(graph.opset_import(super::CPU_DOMAIN), Some(revision));
+        }
     }
 
     #[test]

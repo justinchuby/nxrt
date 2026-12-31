@@ -139,7 +139,7 @@ fn model_bytes(scenario: &str) -> Vec<u8> {
     };
     let gate = projection("gate", 1, [0.25, 0.125]);
     let up = projection("up", 5, [0.5, 0.375]);
-    let input = if scenario == "bias" {
+    let input = if matches!(scenario, "bias" | "exposed_bias") {
         let bias = initializer(
             &mut g,
             "gate_bias",
@@ -160,7 +160,7 @@ fn model_bytes(scenario: &str) -> Vec<u8> {
     let output = op(&mut g, "Y", "Mul", &[activation, up]);
     g.add_output(output);
     match scenario {
-        "escape" => g.add_output(gate),
+        "escape" | "exposed_bias" => g.add_output(gate),
         "extra_consumer" => {
             let copy = op(&mut g, "gate_external_consumer", "Identity", &[gate]);
             g.add_output(copy);
@@ -320,12 +320,21 @@ fn projection_fusion_skips_bias_zero_point_and_escaping_outputs() {
     let _lock = env_lock();
     for scenario in ["bias", "zero_point", "escape"] {
         let bytes = model_bytes(scenario);
-        let session = build(&bytes, true);
-        assert_eq!(
-            count(session.graph(), "MatMulNBits"),
-            2,
-            "{scenario} must not fuse"
-        );
+        let mut session = build(&bytes, true);
+        // The two projections stay separate. A private Add may still be
+        // absorbed independently into the gate's post-store epilogue.
+        let biased = usize::from(scenario == "bias");
+        assert_eq!(count(session.graph(), "MatMulNBits"), 2 - biased);
+        assert_eq!(count(session.graph(), "MatMulNBitsBias"), biased);
+        if scenario == "bias" {
+            let mut reference = build(&model_bytes("exposed_bias"), false);
+            assert_eq!(count(reference.graph(), "Add"), 1);
+            assert_eq!(count(reference.graph(), "MatMulNBits"), 2);
+            let x = random_input();
+            let expected = reference.run(&[("X", &x)]).unwrap();
+            let actual = session.run(&[("X", &x)]).unwrap();
+            assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+        }
         assert_eq!(
             count(session.graph(), "Split"),
             0,

@@ -11333,6 +11333,7 @@ mod weight_cache_accounting {
             // packed cache, #1619/#1628). They never call the f32/f16
             // weight-transpose caches this predictor covers.
             "MatMulNBits"
+            | crate::optimizer::POST_BIAS
             | "MatMulInteger"
             | "QLinearMatMul"
             | "DynamicQuantizeMatMul"
