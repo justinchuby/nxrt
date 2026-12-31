@@ -288,7 +288,9 @@ fn encoded_consumers_reload_without_weight_producers() -> anyhow::Result<()> {
         drop(bytes);
         assert_eq!(graph.num_nodes(), 1);
         let mut run = session(graph).with_context(|| format!("reload {op} {bank:?}"))?;
-        let input = if op == "PackedGather" {
+        let input = if let Some((dtype, bytes, _)) = bank.activation() {
+            Tensor::from_raw(dtype, vec![1, side], &bytes)?
+        } else if op == "PackedGather" {
             Tensor::from_i64(&[1], &[-1])?
         } else {
             let mut data = vec![0f32; side];
@@ -311,6 +313,7 @@ fn encoded_consumers_reload_without_weight_producers() -> anyhow::Result<()> {
             let tag = match bank {
                 weight_cases::Bank::Gguf(f) => f.name().trim_start_matches("gguf:").to_owned(),
                 weight_cases::Bank::Qdq(t) => format!("{t:?}"),
+                weight_cases::Bank::Dual(x, w) => format!("{x:?}+{w:?}"),
             };
             let path = std::path::PathBuf::from(dir).join(format!("{op}--{tag}"));
             let source = encode_model(&Model::new(&weight_cases::graph(op, false, bank)))?;

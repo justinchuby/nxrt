@@ -36,6 +36,10 @@ Use optimizer selection proofs for deferred packed edges. Preserve the exact
 input slot, capture and external-output checks and require a common compiled
 span before suppressing any producer.
 
+Preserve both QDQ operands when replaying a selected product. Decode each
+FP8 encoding independently and keep FP8 out of integer accumulation. Check
+the full activation and weight type cross product in the strict session.
+
 Count a weight proposal only after proving the consumer signature. Keep
 producer reads through private certificates visible to scheduling, pruning
 and nested capture checks. Use the engine's lexical capture traversal so

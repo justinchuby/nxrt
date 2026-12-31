@@ -20,6 +20,7 @@ use nxrt_ir::dequantize_packed::Format;
 pub enum Bank {
     Gguf(Format),
     Qdq(DataType),
+    Dual(DataType, DataType),
 }
 
 pub fn cases() -> impl Iterator<Item = (&'static str, Bank)> {
@@ -40,16 +41,52 @@ pub fn cases() -> impl Iterator<Item = (&'static str, Bank)> {
             .copied()
             .map(Bank::Gguf)
             .chain(quant.into_iter().map(Bank::Qdq))
+            .chain(
+                quant
+                    .into_iter()
+                    .flat_map(move |x| quant.into_iter().map(move |w| Bank::Dual(x, w))),
+            )
             .filter(move |b| matches!(b, Bank::Gguf(_)) == op.starts_with("Packed"))
             .map(move |b| (op, b))
     })
 }
 
 impl Bank {
+    /// Encode the basis vector with scale 1/2. Use nonzero integer zero
+    /// points and independent FP8 biases so swapping decoder formats fails.
+    pub fn activation(self) -> Option<(DataType, Vec<u8>, u8)> {
+        use DataType::*;
+        let Self::Dual(x, _) = self else { return None };
+        let mut bytes = vec![0; self.side()];
+        let zero = match x {
+            Int4 | Uint4 => {
+                bytes = vec![0x11; self.side() / 2];
+                bytes[0] = if x == Int4 { 0x1f } else { 0x13 };
+                1
+            }
+            Int8 | Uint8 => {
+                bytes.fill(1);
+                bytes[0] = if x == Int8 { 0xff } else { 3 };
+                1
+            }
+            _ => {
+                bytes[0] = match x {
+                    Float8E4M3FN => 0xc4,
+                    Float8E5M2 => 0xc2,
+                    Float8E4M3FNUZ => 0xcc,
+                    Float8E5M2FNUZ => 0xc6,
+                    _ => unreachable!(),
+                };
+                0
+            }
+        };
+        Some((x, bytes, zero))
+    }
+
     pub fn side(self) -> usize {
         match self {
             Self::Gguf(f) => f.block().0.max(32),
-            Self::Qdq(_) => 32,
+            Self::Qdq(_) | Self::Dual(..) => 32,
         }
     }
     fn payload(self) -> (DataType, Vec<u8>, u8) {
@@ -83,7 +120,7 @@ impl Bank {
                 }
                 (DataType::Uint8, payload, 0)
             }
-            Self::Qdq(dtype) => {
+            Self::Qdq(dtype) | Self::Dual(_, dtype) => {
                 let codes = (0..count)
                     .map(|i| ((i / side * 3 + i % side * 5 + i / (side * side)) % 16) as u8);
                 let (bytes, zero) = match dtype {
@@ -91,7 +128,9 @@ impl Bank {
                         let lanes = codes.collect::<Vec<_>>();
                         (lanes.chunks_exact(2).map(|p| p[0] | p[1] << 4).collect(), 1)
                     }
-                    DataType::Int8 | DataType::Uint8 => (codes.collect(), 1),
+                    DataType::Int8 | DataType::Uint8 => {
+                        (codes.map(|q| q.wrapping_sub(8)).collect(), 1)
+                    }
                     _ => (codes.map(|q| 0x30 + q + (q % 2) * 128).collect(), 0),
                 };
                 (dtype, bytes, zero)
@@ -130,7 +169,9 @@ pub fn graph(op: &str, direct: bool, encoding: Bank) -> Graph {
     };
     let x = g.create_named_value(
         "x",
-        if gather {
+        if let Bank::Dual(dtype, _) = encoding {
+            dtype
+        } else if gather {
             DataType::Int64
         } else {
             DataType::Float32
@@ -161,7 +202,7 @@ pub fn graph(op: &str, direct: bool, encoding: Bank) -> Graph {
     }
     let format = match encoding {
         Bank::Gguf(f) => f.name(),
-        Bank::Qdq(_) => "",
+        Bank::Qdq(_) | Bank::Dual(..) => "",
     };
     let w = if packed {
         init("bank", dtype, vec![bytes.len()], bytes)
@@ -172,6 +213,17 @@ pub fn graph(op: &str, direct: bool, encoding: Bank) -> Graph {
     if gather {
         args.swap(0, 1);
     }
+    let activation = encoding.activation().map(|(dtype, _, zero)| {
+        [
+            Some(init(
+                "x_scale",
+                DataType::Float32,
+                vec![],
+                0.5f32.to_le_bytes().to_vec(),
+            )),
+            Some(init("x_zero", dtype, vec![], vec![zero])),
+        ]
+    });
     let mut params = Vec::new();
     if !packed {
         params.push(Some(init(
@@ -183,7 +235,9 @@ pub fn graph(op: &str, direct: bool, encoding: Bank) -> Graph {
         params.push(Some(init("zero", dtype, vec![], vec![zero])));
         if direct {
             args.extend(&params);
-            if !transpose {
+            if let Some(ports) = activation {
+                args.extend(ports);
+            } else if !transpose {
                 args.extend([None, None]);
             }
         }
@@ -285,9 +339,19 @@ pub fn graph(op: &str, direct: bool, encoding: Bank) -> Graph {
         } else {
             decoded
         };
+        if let Some([scale, zero]) = activation {
+            let a = g.create_named_value("activation", DataType::Float32, static_shape([1, side]));
+            g.insert_node(Node::new(
+                NodeId(2),
+                "DequantizeLinear",
+                vec![Some(x), scale, zero],
+                vec![a],
+            ));
+            args[0] = Some(a);
+        }
         args[usize::from(!gather)] = Some(weight);
         Node::new(
-            NodeId(2),
+            NodeId(if activation.is_some() { 3 } else { 2 }),
             op.trim_start_matches("Packed").trim_start_matches("Qdq"),
             args,
             vec![y],
@@ -330,7 +394,7 @@ pub fn expected(op: &str, bank: Bank) -> anyhow::Result<Vec<f32>> {
             let bytes = Tensor::from_raw(dtype, vec![payload.len()], &payload)?;
             cpu.run(&[("bytes", &bytes)])?[0].to_vec_f32()
         }
-        Bank::Qdq(dtype) => (0..2 * side * side)
+        Bank::Qdq(dtype) | Bank::Dual(_, dtype) => (0..2 * side * side)
             .map(|i| {
                 let b = payload[if matches!(dtype, DataType::Int4 | DataType::Uint4) {
                     i / 2
@@ -340,7 +404,8 @@ pub fn expected(op: &str, bank: Bank) -> anyhow::Result<Vec<f32>> {
                 let q = match dtype {
                     DataType::Int4 => ((b << (4 * (1 - i % 2))) as i8 >> 4) as f32,
                     DataType::Uint4 => ((b >> (4 * (i % 2))) & 15) as f32,
-                    DataType::Int8 | DataType::Uint8 => b as f32,
+                    DataType::Int8 => (b as i8) as f32,
+                    DataType::Uint8 => b as f32,
                     _ => {
                         let (mantissa, bias) = match dtype {
                             DataType::Float8E4M3FN => (3, 7),
@@ -359,13 +424,25 @@ pub fn expected(op: &str, bank: Bank) -> anyhow::Result<Vec<f32>> {
             })
             .collect(),
     };
+    let amplitude = match bank {
+        Bank::Dual(DataType::Int4 | DataType::Int8, _) => -1.,
+        Bank::Dual(DataType::Uint4 | DataType::Uint8, _) => 1.,
+        Bank::Dual(_, _) => -1.5,
+        _ => 1.,
+    };
     let values = if op.ends_with("GroupedMatMul") {
-        [&dense[side * side..side * side + side], &dense[..side]].concat()
+        [&dense[side * side..side * side + side], &dense[..side]]
+            .concat()
+            .into_iter()
+            .map(|v| amplitude * v)
+            .collect()
     } else if op == "PackedGather" {
         dense[side * (side - 1)..side * side].to_vec()
     } else {
         let bias = if op.ends_with("Gemm") { 2. } else { 0. };
-        (0..side).map(|i| dense[i * side] + bias).collect()
+        (0..side)
+            .map(|i| amplitude * dense[i * side] + bias)
+            .collect()
     };
     Ok(values)
 }

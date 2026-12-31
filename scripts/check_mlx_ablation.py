@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -126,7 +127,7 @@ def source_cases(args, root):
     env = dict(os.environ, NXRT_MLX_PLUGIN_PATH=str(Path(args.library).resolve()),
                NXRT_MLX_ABLATION_FIXTURES=str(root))
     subprocess.run([args.strict_session, "--exact", "encoded_consumers_reload_without_weight_producers",
-                    "--ignored", "--test-threads=1"], check=True, env=env, stdout=subprocess.DEVNULL)
+                    "--ignored", "--test-threads=1"], check=True, env=env, stdout=sys.stderr)
     kinds = {"PackedMatMul": "gemm", "PackedGemm": "gemm", "PackedConv": "conv",
              "PackedGather": "gather", "PackedGroupedMatMul": "grouped",
              "QdqGemm": "qdq", "QdqMatMul": "qdq", "QdqGroupedMatMul": "qdq_grouped"}
@@ -135,12 +136,23 @@ def source_cases(args, root):
         paths = sorted(root.glob(op + "--*.onnx"))
         tags = {path.stem.split("--")[1] for path in paths}
         packed = op.startswith("Packed")
-        if len(tags) != (28 if packed else 8) or tags != banks.setdefault(packed, tags):
+        if not packed:
+            types = {tag for tag in tags if "+" not in tag}
+            if len(types) != 8 or tags != types | {f"{x}+{w}" for x in types for w in types}:
+                raise RuntimeError(f"Incomplete QDQ cross product for {op}: {tags}")
+        if (packed and len(tags) != 28) or tags != banks.setdefault(packed, tags):
             raise RuntimeError(f"Incomplete format coverage for {op}: {tags}")
         for path in paths:
             rule, kernel = CASES[kind]
             tag = path.stem.split("--")[1]
-            if tag.startswith("Float8"):
+            if "+" in tag:
+                if "Float8" in tag:
+                    kernel = "mlx_qdq_fp8_matmul"
+                elif any(t in ("Int4", "Uint4") for t in tag.split("+")):
+                    kernel = "mlx_qdq_packed4_integer_matmul"
+                else:
+                    kernel = "mlx_qdq_integer_matmul"
+            elif tag.startswith("Float8"):
                 kernel = "mlx_fp8_gemv_n" if kind == "qdq_grouped" else "mlx_fp8_gemv_k"
             elif tag in ("Int4", "Uint4"):
                 kernel = "mlx_qdq_packed4_matmul"

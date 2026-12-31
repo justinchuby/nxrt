@@ -1994,8 +1994,9 @@ tq run env NXRT_MLX_PLUGIN_PATH="$PWD/target/release/libnxrt_ep_mlx.dylib" cargo
   includes signed and unsigned 4/8-bit integers and four FLOAT8 variants.
   The packed reader requires layout v1 and float32 activation arithmetic.
   Explicit integer activation contracts must go to a capable provider.
-  These fixtures verify individual operators. Mixed partition export and
-  every combination of quantized activations remain outside this check.
+  Each QDQ operator also runs all 64 pairs of activation and weight
+  formats. These fixtures verify individual operators. Mixed partition
+  export and arbitrary parameter shapes remain outside this check.
 
 Run the same fixtures through the dynamic plugin with source fusion enabled
 and disabled. The script needs Python with NumPy and ONNX. Use a matching
@@ -2008,7 +2009,7 @@ tq run python3 scripts/check_mlx_ablation.py --bench target/release/nxrt-bench \
   --library "$PWD/target/release/libnxrt_ep_mlx.dylib" --strict-session "$strict" --runs 51
 ```
 
-The Apple Silicon run produced 183 results including the 19 existing
+The weight-only Apple Silicon run produced 183 results including the 19 existing
 controls. Among the 164 additional cases, 136 had exact output parity.
 All 28 packed grouped cases showed a real kernel dispatch and a refusal
 with fusion disabled. Their correctness evidence comes from the separate
@@ -2019,6 +2020,23 @@ PackedGather, 0.956 for QdqMatMul, 0.955 for QdqGemm and 0.931 for
 QdqGroupedMatMul. Thirteen individual pairs were slower with fusion,
 up to 4.7% for PackedGemm IQ1_M. These small one-hot fixtures measure
 dispatch and arithmetic together. Model throughput remains unverified.
+
+The expanded gate checks 375 results. It adds 192 dual-quantized products.
+The private call binds the X and W codes separately, including their scales
+and optional zero points. Each FP8 operand uses its own scalar decoder.
+Only integral pairs may use the bounded integer reduction. The ordinary
+weight-only FP8 GEMV retains its vector reader. The dual path uses a
+SIMD reduction with FP32 products and accumulation. Its consumer does
+not require a dense activation from an upstream node.
+
+All 192 dual cases showed exact enabled/disabled parity for the scaled
+basis input and agreed with the independent oracle on reload. Signed
+integer activations use −1, unsigned activations use +1 and FP8 uses
+−1.5. The weight bytes span both sides of the INT8 sign boundary.
+Median enabled/disabled ratios across pairs were 0.930 for MatMul, 0.934
+for Gemm and 0.901 for GroupedMatMul. These are small static fixtures with
+scalar scales. They do not establish a speedup against the prior release
+or prove that every source graph elides its dequantization producers.
 
 ### QNN QDQ region selection and evidence
 

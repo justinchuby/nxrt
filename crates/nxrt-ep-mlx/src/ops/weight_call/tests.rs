@@ -84,41 +84,62 @@ fn all_weight_selections_run_after_source_destruction() -> anyhow::Result<()> {
             &crate::resources::OperationResources::UNMANAGED,
         );
         let input = call.inputs.iter_mut().find(|v| v.name == "x").unwrap();
-        input.source = Src::Intermediate;
         call.outputs[0].external = false;
-        let mut data = vec![0f32; side];
-        data[0] = 1.;
-        let idx = [-1i64];
-        let (x, otype) = if op == "PackedGather" {
-            (
-                ctx.from_host_i64(&idx, &[1]),
-                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
-            )
-        } else {
-            let side = side as i32;
-            let shape: &[i32] = if op == "PackedConv" {
-                &[1, side, 1, 1]
-            } else {
-                &[1, side]
+        if let Some((dtype, bytes, _)) = bank.activation() {
+            // Packed inputs retain their logical dtype and shape across replay.
+            let owned = std::sync::Arc::new(crate::host_bytes::HostBytes::from(bytes));
+            let init = crate::engine::InitData {
+                data: owned.as_ptr().cast(),
+                shape: vec![1, side as i64],
+                dtype: dtype as _,
+                count: side,
+                owned: Some(owned),
             };
-            (
-                ctx.from_host(
-                    data.as_ptr().cast(),
-                    shape,
-                    crate::sys::mlx::mlx_dtype__MLX_FLOAT32,
-                ),
-                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-            )
-        };
-        ctx.bind(
-            &OutRef {
-                name: "x".into(),
-                external: false,
-                ctx_index: 0,
-                otype,
-            },
-            x,
-        );
+            // Bind both the logical port and its decoded QDQ operand. This
+            // standalone context has no ORT kernel context to service a feed.
+            call.visit_runtime_dependencies_mut(&mut |port| {
+                if port.name == "x" {
+                    port.source = Src::Initializer;
+                    port.init = Some(init.clone());
+                }
+            });
+        } else {
+            input.source = Src::Intermediate;
+
+            let mut data = vec![0f32; side];
+            data[0] = 1.;
+            let idx = [-1i64];
+            let (x, otype) = if op == "PackedGather" {
+                (
+                    ctx.from_host_i64(&idx, &[1]),
+                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                )
+            } else {
+                let side = side as i32;
+                let shape: &[i32] = if op == "PackedConv" {
+                    &[1, side, 1, 1]
+                } else {
+                    &[1, side]
+                };
+                (
+                    ctx.from_host(
+                        data.as_ptr().cast(),
+                        shape,
+                        crate::sys::mlx::mlx_dtype__MLX_FLOAT32,
+                    ),
+                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                )
+            };
+            ctx.bind(
+                &OutRef {
+                    name: "x".into(),
+                    external: false,
+                    ctx_index: 0,
+                    otype,
+                },
+                x,
+            );
+        }
         crate::registry::translate(&mut ctx, &call).unwrap_or_else(|e| panic!("{op}: {e}"));
         let mut out = TensorRef::absent();
         out.source = Src::Intermediate;
