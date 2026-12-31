@@ -15,10 +15,12 @@ case $(uname) in
 esac
 
 lifecycle() {
+    cargo rustc --locked -p nxrt-capi --features workflow --lib --crate-type cdylib
     cargo build --locked -p nxrt-genai-capi
     bash scripts/conformance/foreign.sh "$lib"
-    "$python" scripts/conformance/lifecycle.py "$lib/${prefix}nxrt_genai_capi.$ext"
+    "$python" scripts/conformance/lifecycle.py "$lib/${prefix}nxrt_capi.$ext"
     cargo test --locked -p nxrt-genai-capi --lib
+    cargo test --locked -p nxrt-capi --features workflow --lib workflow::decoder
     cargo test --locked -p nxrt-serving --test runtime
     cargo test --locked -p nxrt-serving --lib -- worker::tests:: health::tests::
     cargo test --locked -p nxrt-memory-api --test deferred_release

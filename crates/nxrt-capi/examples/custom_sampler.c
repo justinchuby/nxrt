@@ -1,19 +1,19 @@
 /*
  * custom_sampler.c — plug a C-side sampler into nxrt.
  *
- * Build (after `cargo build -p nxrt-genai-capi --release`):
+ * Build (after `cargo rustc -p nxrt-capi --features workflow --lib --crate-type cdylib --release`):
  *
  *   Linux/macOS:
  *     cc custom_sampler.c -I../include -L../../../target/release \
- *        -lnxrt_genai_capi -o custom_sampler
+ *        -lnxrt_capi -o custom_sampler
  *   Windows (MSVC):
  *     cl custom_sampler.c /I..\include ^
- *        ..\..\..\target\release\nxrt_genai_capi.dll.lib
+ *        ..\..\..\target\release\nxrt_capi.dll.lib
  *
  * Run:
  *   ./custom_sampler /path/to/model_dir "Hello, world"
  */
-#include "onnx_genai.h"
+#include "nxrt_workflow.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -45,32 +45,26 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  OgeEngine *engine = oge_engine_load(argv[1]);
-  if (!engine) {
-    fprintf(stderr, "load failed: %s\n", oge_last_error());
+  NxrtModel *model = NULL;
+  NxrtGeneratedText *text = NULL;
+  NxrtSampler *sampler = NULL;
+  NxrtSamplerVTable table = {NULL, argmax_sample, "c_argmax", NULL};
+  NxrtStatus *error = nxrt_open_decoder(argv[1], &model);
+  if (!error) error = nxrt_create_sampler(table, &sampler);
+  /* Consumes sampler even if the turn fails. */
+  if (!error) error = nxrt_generate_decoder(model, argv[2], 8, sampler, &text);
+  nxrt_release_workflow_model(model);
+  const uint8_t *bytes = NULL;
+  size_t length = 0;
+  if (!error) error = nxrt_generated_text_bytes(text, &bytes, &length);
+  if (error) {
+    fprintf(stderr, "generation failed: %s\n", nxrt_get_error_message(error));
+    nxrt_release_status(error);
+    nxrt_release_generated_text(text);
     return 1;
   }
-
-  OgeSamplerVTable vtable = {0};
-  vtable.sample = argmax_sample;
-  vtable.name = "c_argmax";
-  OgeSampler *sampler = oge_sampler_new(vtable);
-  if (!sampler) {
-    fprintf(stderr, "sampler creation failed: %s\n", oge_last_error());
-    oge_engine_free(engine);
-    return 1;
-  }
-
-  /* Consumes `sampler`. */
-  char *text = oge_engine_generate_with_sampler(engine, argv[2], 64, sampler);
-  if (!text) {
-    fprintf(stderr, "generate failed: %s\n", oge_last_error());
-    oge_engine_free(engine);
-    return 1;
-  }
-
-  printf("%s\n", text);
-  oge_string_free(text);
-  oge_engine_free(engine);
+  fwrite(bytes, 1, length, stdout);
+  putchar('\n');
+  nxrt_release_generated_text(text);
   return 0;
 }

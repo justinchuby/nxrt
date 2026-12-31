@@ -13,13 +13,12 @@ bash scripts/conformance/run.sh lifecycle
 bash scripts/conformance/run.sh ep
 ```
 
-The lifecycle suite loads the public GenAI library from C, C++ and Python.
-It checks failure followed by reuse, sampler ownership transfer, final release
-on another thread, explicit close, garbage collection and strings outliving
-the engine. Native single-session currently rejects custom sampling. The C
-and C++ drivers check that specific rejection, destructor count and recovery
-with normal generation. The Rust adapter tests exercise positive sampler
-callbacks. Public Rust serving tests cover dropped streams, cancellation,
+The lifecycle suite loads Workflow from C, C++ and Python and compares its
+collected text with the mobile callback binding. It checks queue cancellation,
+retry, sampler transfer, release on another thread, explicit close, garbage
+collection and results outliving the decoder. Rust tests inject an invalid
+token on the second step, check destruction and retry on the same owner.
+Public Rust serving tests cover dropped streams, cancellation,
 worker initialization and shutdown. The memory tests exercise concurrent
 release, queue rejection, quarantine and device loss.
 

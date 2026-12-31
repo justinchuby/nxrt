@@ -1,4 +1,4 @@
-"""Run the public C ABI from Python, including delayed finalization."""
+"""Run Workflow generation from Python, including delayed finalization."""
 
 import ctypes as ffi
 import gc
@@ -11,57 +11,61 @@ import weakref
 def main(library: str) -> None:
     api = ffi.CDLL(str(Path(library).resolve()))
     pointer = ffi.c_void_p
-    api.oge_engine_load.argtypes = [ffi.c_char_p]
-    api.oge_engine_load.restype = pointer
-    api.oge_engine_generate.argtypes = [pointer, ffi.c_char_p, ffi.c_size_t]
-    # Preserve the original allocation for oge_string_free.
-    api.oge_engine_generate.restype = pointer
-    api.oge_last_error.argtypes = []
-    api.oge_last_error.restype = ffi.c_char_p
-    for release in (api.oge_engine_free, api.oge_string_free):
+    output = ffi.POINTER(pointer)
+    api.nxrt_open_decoder.argtypes = [ffi.c_char_p, output]
+    api.nxrt_generate_decoder.argtypes = [pointer, ffi.c_char_p, ffi.c_size_t, pointer, output]
+    api.nxrt_generated_text_bytes.argtypes = [pointer, output, ffi.POINTER(ffi.c_size_t)]
+    for call in (api.nxrt_open_decoder, api.nxrt_generate_decoder, api.nxrt_generated_text_bytes):
+        call.restype = pointer
+    api.nxrt_get_error_message.argtypes = [pointer]
+    api.nxrt_get_error_message.restype = ffi.c_char_p
+    for release in (api.nxrt_release_workflow_model, api.nxrt_release_generated_text, api.nxrt_release_status):
         release.argtypes = [pointer]
         release.restype = None
 
-    class Engine:
+    def check(status):
+        if status:
+            try:
+                raise RuntimeError(api.nxrt_get_error_message(status).decode("utf-8"))
+            finally:
+                api.nxrt_release_status(status)
+
+    class Model:
         def __init__(self, path: Path):
-            self.handle = api.oge_engine_load(os.fsencode(path))
-            if not self.handle:
-                raise RuntimeError(api.oge_last_error())
-            self.close = weakref.finalize(self, api.oge_engine_free, self.handle)
+            self.handle = pointer()
+            check(api.nxrt_open_decoder(os.fsencode(path), ffi.byref(self.handle)))
+            self.close = weakref.finalize(self, api.nxrt_release_workflow_model, self.handle)
 
     fixture = Path("tests/fixtures/tiny-llm")
     for explicit in (True, False, True, False):
         try:
-            Engine(fixture / "missing")
+            Model(fixture / "missing")
         except RuntimeError as error:
             assert error.args[0]
         else:
             raise AssertionError("missing model accepted")
-        engine = Engine(fixture)
-        assert not api.oge_engine_generate(engine.handle, None, 1)
-        assert api.oge_last_error()
-        result = api.oge_engine_generate(engine.handle, b"a", 2)
-        assert result, api.oge_last_error()
+        model = Model(fixture)
+        result = pointer()
         try:
-            finalizer = engine.close
+            check(api.nxrt_generate_decoder(model.handle, None, 1, None, ffi.byref(result)))
+        except RuntimeError as error:
+            assert error.args[0] and not result
+        else:
+            raise AssertionError("null prompt accepted")
+        check(api.nxrt_generate_decoder(model.handle, b"a", 2, None, ffi.byref(result)))
+        try:
+            finalizer = model.close
             if explicit:
                 finalizer()
-            del engine
+            del model
             gc.collect()
             assert not finalizer.alive
-            ffi.string_at(result).decode("utf-8")
+            data, size = pointer(), ffi.c_size_t()
+            check(api.nxrt_generated_text_bytes(result, ffi.byref(data), ffi.byref(size)))
+            assert ffi.string_at(data, size.value).decode("utf-8")
         finally:
-            api.oge_string_free(result)
+            api.nxrt_release_generated_text(result)
 
 
 if __name__ == "__main__":
-    if os.name == "nt":
-        # CPython's default Windows stack can be too small for debug builds.
-        import threading
-        from concurrent.futures import ThreadPoolExecutor
-
-        threading.stack_size(16 * 1024 * 1024)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(main, sys.argv[1]).result()
-    else:
-        main(sys.argv[1])
+    main(sys.argv[1])

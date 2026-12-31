@@ -10,7 +10,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Does not own
 - Reference execution. Keep ORT selection and distribution outside the Native binding.
-- Generation algorithms, model loading logic, or business rules beyond C ABI marshaling and foreign sampler callbacks.
+- Generation algorithms, model loading logic, or business rules beyond C ABI marshaling and token callbacks.
 
 ## Dependency boundary
 - Top-level surface; depends downward on `nxrt-engine` and GenAI policy crates.
