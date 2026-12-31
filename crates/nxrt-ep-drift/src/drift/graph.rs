@@ -698,4 +698,6 @@ use execution::*;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_fixed_cache;
+#[cfg(test)]
 use tests::{group_graph, run_static_metal, run_typed_metal};

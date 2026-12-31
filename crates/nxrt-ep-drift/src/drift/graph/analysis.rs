@@ -458,8 +458,43 @@ pub(super) fn pair_ordered_matmuls(
     Ok(paired)
 }
 
-// ScatterElements already operates on dense words. Keep an exported cache
-// in that layout when its only consumer can index the same dense storage.
+// Only the K/V ports know how to read a flat cache. Optional mask holes
+// and nonpad_kv_seqlen do not change those ports. Appending past state or
+// returning present state requires a different layout contract.
+fn attention_reader(graph: &Graph, node: &Node) -> bool {
+    !node.has_runtime_artifact()
+        && node.overload.is_empty()
+        && (crate::attention::AttentionSpec::parse(node, graph.effective_opset(node).unwrap_or(0))
+            .is_some()
+            || matches!(fixed::select(graph, node), Some(fixed::Kernel::Sparse(_))))
+}
+
+fn flat_attention_port(graph: &Graph, node: &Node, slot: u32) -> bool {
+    matches!(slot, 1 | 2)
+        && node.inputs().iter().skip(4).take(2).all(Option::is_none)
+        && matches!(node.outputs(), [Some(_)])
+        && attention_reader(graph, node)
+}
+
+// Share the symbolic alias decision with the concrete wire planner. An
+// ordinary FP32 BHWC input cannot share its span with a writable output.
+pub(super) fn flat_attention_cache(graph: &Graph, output: ValueId) -> bool {
+    let uses = graph.uses(output);
+    let Some(&(reader, _)) = uses.first() else {
+        return false;
+    };
+    let node = graph.node(reader);
+    uses.iter()
+        .all(|&(id, slot)| id == reader && flat_attention_port(graph, node, slot))
+        && node
+            .inputs()
+            .first()
+            .copied()
+            .flatten()
+            .and_then(|query| graph.value(query).tensor_shape())
+            .is_some_and(|shape| shape.len() == 4)
+}
+
 // Keep ONNX Attention's FP32 K/V signature while reading the original F16
 // cache directly. Only elide casts whose results are private to these reads.
 pub(super) fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
@@ -494,15 +529,11 @@ pub(super) fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId>
         let uses = graph.uses(*output);
         (!uses.is_empty() && uses.iter().all(|(id, slot)| {
             let node = graph.node(*id);
-            let private_read = if empty_past {
-                matches!(slot, 4 | 5)
+            if empty_past {
+                matches!(slot, 4 | 5) && attention_reader(graph, node)
             } else {
-                matches!(slot, 1 | 2)
-                    && node.inputs().iter().skip(4).take(2).all(Option::is_none)
-                    && matches!(node.outputs(), [Some(_)])
-            };
-            private_read && (crate::attention::AttentionSpec::parse(node, graph.effective_opset(node).unwrap_or(0)).is_some()
-            || matches!(fixed::select(graph,node),Some(fixed::Kernel::Sparse(_))))
+                flat_attention_port(graph, node, *slot)
+            }
         })).then_some((*output, *input))
     }).collect()
 }
@@ -547,20 +578,7 @@ pub(super) fn flat_scatter_cache_layouts(graph: &Graph) -> Result<HashMap<ValueI
         };
         let supported = match (shape.as_slice(), axis) {
             ([1, _, _, channels], Some(2)) => {
-                let [Some(query), Some(key), Some(value), Some(mask)] = consumer.inputs() else {
-                    continue;
-                };
-                channels.is_multiple_of(4)
-                    && (*output == *key || *output == *value)
-                    && *output != *query
-                    && *output != *mask
-                    && consumer.outputs().len() == 1
-                    && crate::attention::AttentionSpec::parse(
-                        consumer,
-                        graph.effective_opset(consumer).unwrap_or(0),
-                    )
-                    .is_some()
-                    && logical_shape(graph, *query)?.len() == 4
+                channels.is_multiple_of(4) && flat_attention_cache(graph, *output)
             }
             ([1, _, channels], Some(1)) => {
                 channels.is_multiple_of(4)

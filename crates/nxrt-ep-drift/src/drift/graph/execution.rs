@@ -92,6 +92,13 @@ pub(super) fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, Val
         {
             continue;
         }
+        // Packed caches already have a flat storage descriptor. FP32 needs
+        // a proven flat reader before the runtime can lend us the same buffer.
+        if dtype == DataType::Float32
+            && (shape[0].as_static() != Some(1) || !flat_attention_cache(graph, out_id))
+        {
+            continue;
+        }
         // Trace `indices` back through shape/slice view ops to its root graph input.
         let mut cur = *indices;
         for _ in 0..6 {

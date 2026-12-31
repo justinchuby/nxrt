@@ -194,3 +194,8 @@ For terminal reductions, scans and normalization, share geometry and
 attribute decoders with emission. Preserve ordinary producers for possible
 source fusion. Add new terminal families to the host port tests, independent
 Metal reference and `check_drift_ablation.py --terminal-math` together.
+
+Keep FP32 cache alias admission and flat wire selection on the same
+Attention port proof. Check every use of the cache, including repeated
+ports on one node. Exercise the exact same scratch addresses for prefill
+and decode with optional masks and external KV lengths.

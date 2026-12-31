@@ -605,7 +605,7 @@ on an unprepared StepWorkspace. No result is attributed to that route.
 ```sh
 cargo build --locked --release -p nxrt-bench --features checkpoint,ablate-drift \
     --example native_checkpoint_probe
-export RAYON_NUM_THREADS=4 ONNX_GENAI_CPU_DECODE_THREADS=4
+export RAYON_NUM_THREADS=4
 export OMP_NUM_THREADS=4 VECLIB_MAXIMUM_THREADS=4 RUST_MIN_STACK=16777216
 tq run "$B/examples/native_checkpoint_probe" --plugin "$LIB" "$EP" "$RESOURCES" \
     "$MODEL" "$OUT/run" 51539607552 16 100 200 300 >"$OUT/stdout"
@@ -634,11 +634,58 @@ each EP. Both builds failed the independent numerical comparison.
 
 In separate diagnostic runs put `--kv-storage float32` before `--plugin`.
 MLX produced 74 and 86 with maximum errors 2.771761 and 2.491521.
-Both Drift builds rejected overlapping dispatch buffers before completing
+Before the reader fix below, both Drift builds rejected overlapping dispatch buffers before completing
 prefill with FP32 KV. With default storage and `--fixed-attention` instead,
 both MLX rows matched the original MLX bytes, including the first token
 disagreement. The causes remain open. Do not infer model throughput or
 reference parity from the within-provider comparison.
+
+### Drift fixed-cache reader contract
+
+The [layout analysis](../../crates/nxrt-ep-drift/src/drift/graph/analysis.rs)
+checks every use of each flat FP32 cache. A single reader must consume
+it only at K or V, with no past append and one result. Parse Attention
+at the actual opset. An omitted mask, an empty mask slot or external
+`nonpad_kv_seqlen` can all be legal. A cache reused as a different
+argument of the same node still disqualifies that cache.
+
+[Symbolic alias admission](../../crates/nxrt-ep-drift/src/drift/graph/execution.rs)
+uses the same reader proof before offering an FP32 in-place binding.
+Otherwise the ordinary BHWC input could remain live against the exact same
+output span. Keep the backend disjointness check. The concrete compiler
+still checks the actual backing, dimensions, axis and index geometry
+before omitting the old input port. Packed K/V keep their dense word
+descriptors.
+
+Run the [host matrix and Metal test](../../crates/nxrt-ep-drift/src/drift/graph/tests_fixed_cache.rs)
+with the Metal backend selected as above.
+
+```sh
+cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation tests_fixed_cache
+tq run cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation \
+    tests_fixed_cache -- --ignored --test-threads=1
+```
+
+The registered Metal case uses two independent 4 KiB scratch owners for
+paired TensorScatter. It writes three rows, then one more on the same
+addresses. It checks every K/V word, including the unused suffix, and
+compares the causal output with uniform prefix means. The host cases
+cover unsupported versions, extra readers, past append and aliasing the
+cache through a query, mask or length slot. The existing ScatterElements
+test covers a four-input masked reader.
+
+Repeat the checkpoint procedure above with `--kv-storage float32` before
+`--plugin`. After this change Drift completed the same 5,166-node partition
+that previously failed the span check. The two greedy IDs were 74 and 220.
+All 496,640 values passed at the original tolerances, with maximum absolute
+errors of 0.00003433 and 0.00002789. With default FP16 KV the 5,206-node
+partition and both raw rows were byte-identical to the preceding build.
+Its numerical discrepancies remain open. These runs do not measure speed.
+
+With FP32 KV and `--rollback-check`, accepting zero or one of two draft
+tokens gave the same cursor as clean execution (5 and 6 respectively).
+For each case, both continuation rows matched clean replay bitwise across
+496,640 finite logits.
 
 ### Drift terminal math and Native admission (P2–P5)
 
