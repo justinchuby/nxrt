@@ -13,15 +13,19 @@ const OP: &str = "GatherBlockQuantized";
 pub(super) struct Gather {
     dimensions: [i32; 9],
     shapes: Vec<Vec<usize>>,
-    output: Vec<usize>,
+    pub(super) output: Vec<usize>,
     zeros: bool,
 }
 
 impl Gather {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
-        if node.domain() != "com.microsoft"
-            || node.op_type != OP
-            || opset < 1
+        if node.domain() != "com.microsoft" || node.op_type != OP {
+            return None;
+        }
+        Self::geometry(node, opset, shapes)
+    }
+    pub(super) fn geometry(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if opset < 1
             || !matches!(node.outputs(), [Some(_)])
             || !matches!(
                 node.inputs(),

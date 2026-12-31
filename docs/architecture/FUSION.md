@@ -565,6 +565,52 @@ KiB twice for B. Process peaks in order were 30179328, 30146560,
 fixtures. These samples cannot isolate retained allocator bytes or
 establish an RSS saving from removing the intermediate.
 
+### Combined provider controls (#6928)
+
+Combine #6976, #6978, #6987, #6982 and #6991 on eb29d25ec.
+Use the virtual Apple host above and the Metal backend at a575efa02.
+Build the release bench with `--no-default-features --features ablate-drift`
+and each plugin with `--features fusion-ablation`. Set
+`NXRT_ML_DRIFT_BACKEND_LIBRARY` to the Metal library. Set Rayon,
+Accelerate and OpenMP thread limits to one. Run under the default queue
+with the release directory in `B`.
+
+```sh
+tq run python3 scripts/check_cpu_ablation.py --bench "$B/nxrt-bench"
+tq run python3 scripts/check_drift_ablation.py --bench "$B/nxrt-bench" --library "$B/libnxrt_ep_drift.dylib"
+tq run python3 scripts/check_mlx_ablation.py --bench "$B/nxrt-bench" --library "$B/libnxrt_ep_mlx.dylib"
+tq run python3 scripts/check_drift_spatial_ablation.py --bench "$B/nxrt-bench" --library "$B/libnxrt_ep_drift.dylib" --runs 151
+```
+
+CPU passed 16 controls with 21 reloaded outputs (max absolute
+difference 7.75e-7). Drift passed 161 controls and reloaded 89 outputs
+(max 9.54e-7). The original 51 models have three routes each. The two
+distance and six packed-row models require a single private call as the
+complete active plan. They have no separate physical selector. Disabling
+the source rule must remove the call, while replay with the rule disabled
+must retain it. Both distance variants stayed within 2.99e-8. All six
+packed-row controls were exact with repeated indices, a partial final
+block, 2/4/8-bit data and either implicit or explicit zero points.
+The host registry job generates the same 59 fixtures and tests selection
+after reload without a device.
+
+MLX passed 19 controls across seven rules. For the extended sweep build
+`cargo test -p nxrt-ep-mlx --features fusion-ablation --test strict_session --no-run`
+and append `--strict-session` with that executable to the MLX command.
+The encoded-consumer reload test passed. Including its source banks
+gave 375 cases. All 343 numerical comparisons were exact. The other
+cases checked 29 unsupported disabled grouped implementations and
+three empty operations with no dispatch.
+
+Repeat the spatial command five times. Enabled / disabled median times
+in µs across processes were 339 / 342 for ResizeConv, 295 / 282 for
+channels-last Conv, 307 / 300 for channels-last ConvTranspose and
+316 / 321 for GroupSwish. A 15-run ConvTranspose pilot showed 888 / 384.
+The longer repeats ranged over 285–356 / 286–354. All four ranges
+overlapped between arms. These controls verify placement and arithmetic
+on small images. They do not establish a speedup or measure a full
+image generation pipeline.
+
 ### Implementing a contraction
 
 Use [typed views](../../crates/nxrt-ir/src/operator.rs) for fixed signatures
@@ -620,8 +666,9 @@ aggregate suite cannot substitute for a missing rule-level check.
 
 Generate the inventory from each provider's own declarations with
 `scripts.check_fusion_registry.audit()`. Include imported portable passes.
-At baseline the counts of local and total entries respectively are AMDGPU
-8/17, ANE 3/3, CPU 11/45, CUDA 22/38, Drift 67/85, MLX 8/22 and QNN 11/11.
+With the combined #6928 controls the counts of local and total entries are
+AMDGPU 8/17, ANE 3/3, CPU 16/53, CUDA 22/41, Drift 87/105, MLX 8/22
+and QNN 11/11.
 These are inventory counts only. For each entry distinguish a semantic rewrite,
 physical selection, required conversion, cleanup or diagnostic family. Link
 the observed enabled and disabled paths for optional work. Required work needs
@@ -979,7 +1026,7 @@ enabled / disabled). Both retained all 13 outputs on reload with zero
 maximum absolute error between arms. The different graphs do different
 work. These timings measure the Snake toggle, not a chain replay speedup.
 
-Repeat the 51 shared fixtures with the saved 0246b3321 release as A.
+Use `--partitioned-only` to repeat the 51 shared fixtures with the saved 0246b3321 release as A.
 All 1,224 trials matched plans, target counters and within-build errors.
 408 reloads checked 648 outputs within builds. The medians of enabled
 candidate to baseline ratios across fixtures were 1.0000 (rewrite),
@@ -1029,7 +1076,7 @@ release directories A (d1acdb842) and B (candidate). With the same
 `NXRT_ML_DRIFT_BACKEND_LIBRARY` for both builds, run
 
 ```sh
-tq run python3 scripts/check_drift_ablation.py --runs 51 \
+tq run python3 scripts/check_drift_ablation.py --partitioned-only --runs 51 \
     --baseline-bench "$A/nxrt-bench" --baseline-library "$A/libnxrt_ep_drift.dylib" \
     --bench "$B/nxrt-bench" --library "$B/libnxrt_ep_drift.dylib"
 ```
@@ -2278,6 +2325,8 @@ contraction, including when the port is a result.
 
 | Source control and call | Serialized contract | Reconstruction |
 | --- | --- | --- |
+| DriftPairwiseDistance → [PairwiseDistance](../../crates/nxrt-ep-drift/src/operators/pairwise_distance.rs) | FP32 [M,D] and [N,D] → [M,N]. The euclidean bit distinguishes ReduceL2 from ReduceSumSquare. | Require matching feature dimensions, Unsqueeze axes 1/0, Sub in operand order, reduction axis 2 and keepdims=0. Revalidate concrete widths on every rebind. |
+| DriftPackedRows → [PackedRows](../../crates/nxrt-ep-drift/src/operators/packed_rows.rs) | UINT8 table, INT32/INT64 indices, FP32 scales, optional packed zero points → FP32 rows. Preserve bits, block_size and quantize_axis. | Static graph kernel. Require identical indices, exact scalar counts, contiguous ports and either packed zero points or the exact expanded midpoint. Replay checks logical row width even for scalar indices. |
 | DriftGroupNormSwish → [GroupNormSwish](../../crates/nxrt-ep-drift/src/operators/layer_normalization.rs) | X, optional residual, scale, bias → Y. Retain the GroupNormalization attributes, norm_opset and Swish alpha. Residual modes 0, 1 and 2 mean absent, dense and per-channel. | Check affine convention, residual geometry, homogeneous FP16 or BF16 and output shape. Require Metal subgroups and tensor operations for BF16. |
 | DriftIndexedAttention → [IndexedAttention](../../crates/nxrt-ep-drift/src/operators/attention/indexed.rs) | Q, K pool, V pool, optional mask, optional row bounds, optional lengths, live table → context and optional log normalizer. Carry attention_opset, context Attention attributes and four flags has_mask, has_bounds, has_lengths and repeat_key. | Reconstruct logical time from table columns and page size. Derive physical bindings from current ports and check mask broadcasting, signed bounds and output geometry. A one-column short mask and an explicitly repeated key have distinct semantics. Oversized scores and log normalizers require an eligible streaming kernel. |
 | DriftComputePrefix → [ComputePrefix](../../crates/nxrt-ep-drift/src/drift/graph/prefix.rs) | A physical partition with an ONNX graph attribute named body. Formal inputs and outputs are positional. | Reapply inherited imports when needed, check types, shapes and body admission, and compile the partition. Inner value IDs need not equal outer IDs. The body intentionally retains computation for specialization. |
@@ -3441,6 +3490,37 @@ selection after reload. For device execution run
 on CUDA. Check the rounded reciprocal against the two launches and
 the BF16 normalization result against the independent golden. GPU
 execution, timing and end-to-end model parity remain unverified here.
+
+### P8 strict placement and resident rows (#6928)
+
+Use the built plugin and matching backend from the Drift workflow.
+Set `NXRT_ML_DRIFT_TEST_DEVICE=metal`, `NXRT_ML_DRIFT_TEST_PLUGIN` and
+`NXRT_ML_DRIFT_BACKEND_LIBRARY`. Run the strict_session integration binary
+through the default tq queue with
+`--ignored --exact strict_recurrent_admission strict_packed_rows --test-threads=1`.
+The Apple virtual Metal device passed both checks. The packed fixture
+compares signed row IDs, partial groups, implicit and explicit zeros,
+and retains three initializers or two when the table is a runtime input.
+The broader strict_session test passed MatMulNBits with K=17 and
+2/4/8-bit weights, mode-2 visible attention scores with four padding layouts
+and symbolic KV lengths 2, 3, 2. It also exercised the verified ONNAX
+pullbacks with nonfinite seeds, invalid external lengths, FP32 distance
+subnormals, empty matrices and FP64 arithmetic on CPU. These checks
+exercise the default Metal configuration. Other backends need their own runs.
+The subword Expand and Slice paths use shared host storage. These are
+correctness and residency observations, without a timing or GPU-only claim.
+
+Run `cargo test -p nxrt-ep-drift --lib --features fusion-ablation packed_rows`
+for the byte-preserving disabled control, changed count, escaping row
+rejection and ONNX reload. Run the nxrt-session microsoft_lowering_parity
+and executor tests for contiguous head grouping and omitted carries.
+The full default Metal `strict_session` passed with CPU fallback disabled
+for strict probes and explicit fallback for mixed-placement probes.
+Run `cargo test -p nxrt-ep-drift --lib --features fusion-ablation pairwise_distance`
+to check the independent distance control and wire replay. Boundary length
+guards cover direct graph inputs. They do not validate graph-produced lengths.
+Host ANE tests passed on the virtual machine. Device creation reported
+no Neural Engine, so NPU execution and timing remain open.
 
 ### CUDA fixed-pair recorded attention
 

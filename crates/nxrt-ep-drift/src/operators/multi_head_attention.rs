@@ -12,7 +12,8 @@ pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain() == "com.microsoft" && node.op_type == "MultiHeadAttention" && opset == 1
 }
 
-struct Attributes {
+#[derive(Clone, Copy)]
+pub(super) struct Attributes {
     heads: usize,
     causal: bool,
     filter: f32,
@@ -124,6 +125,7 @@ pub(super) fn admits(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataTy
 
 pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Box<dyn Kernel> {
     Box::new(Dispatch {
+        scores: None,
         node: node.clone(),
         backend,
         compiled: Mutex::new(None),
@@ -131,19 +133,67 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Box<dyn Kernel> {
 }
 
 struct Dispatch {
+    scores: Option<Attributes>,
     node: Node,
     backend: Arc<Backend>,
     compiled: Mutex<Option<(MultiHeadAttention, Arc<MultiHeadAttentionKernel>)>>,
 }
 
+impl Dispatch {
+    fn plan(&self, shapes: &[Vec<usize>], dtypes: &[DataType]) -> Option<MultiHeadAttention> {
+        if let Some(attrs) = self.scores {
+            if shapes.len() != 3
+                || shapes.iter().any(|s| s.len() != 3)
+                || dtypes != [DataType::Float32; 3]
+            {
+                return None;
+            }
+            MultiHeadAttention::geometry(&self.node, attrs, shapes, dtypes, true)
+        } else {
+            MultiHeadAttention::parse(&self.node, 1, shapes, dtypes)
+        }
+    }
+}
+
 impl Kernel for Dispatch {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.scores.is_some()
+    }
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if self.scores.is_none() {
+            return Ok(None);
+        }
+        let shapes = inputs.iter().map(|x| x.shape.to_vec()).collect::<Vec<_>>();
+        let types = inputs
+            .iter()
+            .map(|x| {
+                if x.present {
+                    x.dtype
+                } else {
+                    DataType::Undefined
+                }
+            })
+            .collect::<Vec<_>>();
+        self.plan(&shapes, &types)
+            .and_then(|p| p.outputs.into_iter().collect::<Option<Vec<_>>>())
+            .map(Some)
+            .ok_or_else(|| {
+                EpError::KernelFailed(
+                    "Attention mode 2 requires compatible dense FP32 Q/K/V shapes".into(),
+                )
+            })
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let shapes = inputs
             .iter()
             .map(|view| view.shape.to_vec())
             .collect::<Vec<_>>();
         let dtypes = inputs.iter().map(|view| view.dtype).collect::<Vec<_>>();
-        let plan = MultiHeadAttention::parse(&self.node, 1, &shapes, &dtypes).ok_or_else(|| {
+        let plan = self.plan(&shapes,&dtypes).ok_or_else(|| {
             EpError::KernelFailed(format!(
                 "ML Drift MultiHeadAttention requires FP32 Q/K/V with compatible head and cache geometry and an optional INT32/INT64 padding mask, got shapes {shapes:?} and dtypes {dtypes:?}"
             ))
@@ -170,10 +220,30 @@ impl Kernel for Dispatch {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct MultiHeadAttention {
+    standard: bool,
     geometry: [i32; 16],
     mask: Option<[i32; 4]>,
     inputs: Vec<Option<(Vec<usize>, DataType)>>,
     outputs: Vec<Option<Vec<usize>>>,
+}
+
+pub(super) enum VisibleScores {
+    Static(MultiHeadAttention),
+    Rebind(Attributes),
+}
+
+impl VisibleScores {
+    pub(super) fn prepare(self, node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
+        match self {
+            Self::Static(plan) => Ok(Box::new(plan.compile(backend)?)),
+            Self::Rebind(attrs) => Ok(Box::new(Dispatch {
+                node: node.clone(),
+                backend,
+                scores: Some(attrs),
+                compiled: Mutex::new(None),
+            })),
+        }
+    }
 }
 
 impl MultiHeadAttention {
@@ -183,15 +253,105 @@ impl MultiHeadAttention {
         shapes: &[Vec<usize>],
         dtypes: &[DataType],
     ) -> Option<Self> {
+        let attrs = Attributes::from_node(node, opset)?;
+        Self::geometry(node, attrs, shapes, dtypes, false)
+    }
+
+    // Standard Attention mode 2 exposes masked scores before softmax. The
+    // native primitive has two additional input slots for projection bias
+    // and integer padding. Map metadata only, keeping the ONNX graph intact.
+    pub(super) fn scores(graph: &nxrt_ir::Graph, node: &Node, opset: u64) -> Option<VisibleScores> {
+        if !node.is_default_domain()
+            || node.op_type != "Attention"
+            || !(23..=29).contains(&opset)
+            || node.has_runtime_artifact()
+            || !node.overload.is_empty()
+            || !matches!(node.outputs(), [Some(_), Some(_), Some(_), Some(_)])
+            || !matches!(
+                node.inputs(),
+                [Some(_), Some(_), Some(_)]
+                    | [Some(_), Some(_), Some(_), Some(_)]
+                    | [Some(_), Some(_), Some(_), Some(_), Some(_), Some(_)]
+            )
+            || !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, node)
+            || node.attr("qk_matmul_output_mode")?.as_int()? != 2
+            || node.attributes.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "q_num_heads" | "kv_num_heads" | "scale" | "qk_matmul_output_mode"
+                )
+            })
+        {
+            return None;
+        }
+        let heads = usize::try_from(node.attr("q_num_heads")?.as_int()?).ok()?;
+        if heads == 0 || node.attr("kv_num_heads")?.as_int()? != heads as i64 {
+            return None;
+        }
+        let scale = if let Some(s) = node.attr("scale") {
+            let x = s.as_float()?;
+            if !x.is_finite() || x <= 0. {
+                return None;
+            }
+            x
+        } else {
+            0.
+        };
+        let shape = |v| nxrt_ir::as_static_shape(graph.value(v).tensor_shape()?);
+        if node
+            .input_values()
+            .chain(node.output_values())
+            .any(|v| graph.value(v).dtype() != DataType::Float32)
+        {
+            return None;
+        }
+        let attrs = Attributes {
+            heads,
+            scale,
+            causal: false,
+            filter: 0.,
+        };
+        let Some(shapes) = node.input_values().map(shape).collect::<Option<Vec<_>>>() else {
+            if node.inputs().len() == 3
+                && node
+                    .input_values()
+                    .all(|v| graph.value(v).shape().len() == 3)
+                && node
+                    .output_values()
+                    .zip([3, 4, 4, 4])
+                    .all(|(v, r)| graph.value(v).shape().len() == r)
+            {
+                return Some(VisibleScores::Rebind(attrs));
+            }
+            return None;
+        };
+        if shapes[1].len() != 3 || shapes[2].len() != 3 {
+            return None;
+        }
+        let plan = Self::geometry(node, attrs, &shapes, &[DataType::Float32; 6], true)?;
+        for (v, expected) in node.output_values().zip(&plan.outputs) {
+            if &shape(v)? != expected.as_ref()? {
+                return None;
+            }
+        }
+        Some(VisibleScores::Static(plan))
+    }
+
+    fn geometry(
+        node: &Node,
+        attrs: Attributes,
+        shapes: &[Vec<usize>],
+        dtypes: &[DataType],
+        standard: bool,
+    ) -> Option<Self> {
         let Attributes {
             heads,
             causal,
             filter,
             mut scale,
-        } = Attributes::from_node(node, opset)?;
-        let has = |slot| node.inputs().get(slot).is_some_and(Option::is_some);
+        } = attrs;
 
-        let inputs = node
+        let mut inputs = node
             .inputs()
             .iter()
             .enumerate()
@@ -200,12 +360,16 @@ impl MultiHeadAttention {
                     return Some(None);
                 }
                 let dtype = *dtypes.get(slot)?;
-                if !supports_dtype(slot, dtype) {
+                if !standard && !supports_dtype(slot, dtype) {
                     return None;
                 }
                 Some(Some((shapes.get(slot)?.clone(), dtype)))
             })
             .collect::<Option<Vec<_>>>()?;
+        if standard {
+            inputs.splice(3..3, [None, None]);
+        }
+        let has = |slot| inputs.get(slot).is_some_and(Option::is_some);
         let shape = |slot: usize| Some(inputs.get(slot)?.as_ref()?.0.as_slice());
         let [batch, queries, hidden] = *shape(0)? else {
             return None;
@@ -322,6 +486,7 @@ impl MultiHeadAttention {
             scale = 1.0 / (depth as f32).sqrt();
         }
         Some(Self {
+            standard,
             geometry: [
                 batch as i32,
                 heads as i32,
@@ -351,8 +516,10 @@ impl MultiHeadAttention {
             &backend.builder_api,
             self.geometry,
             self.mask,
+            self.standard,
         )?;
         Ok(MultiHeadAttentionKernel {
+            standard: self.standard,
             graph: DeviceGraph { handle, backend },
             inputs: self.inputs.clone(),
             outputs: self.outputs.clone(),
@@ -361,6 +528,7 @@ impl MultiHeadAttention {
 }
 
 struct MultiHeadAttentionKernel {
+    standard: bool,
     graph: DeviceGraph,
     inputs: Vec<Option<(Vec<usize>, DataType)>>,
     outputs: Vec<Option<Vec<usize>>>,
@@ -378,7 +546,12 @@ impl Kernel for MultiHeadAttentionKernel {
             let Some((shape, dtype)) = spec else {
                 continue;
             };
-            let view = inputs.get(slot).ok_or_else(|| invalid(slot, "input"))?;
+            let port = if self.standard && slot >= 5 {
+                slot - 2
+            } else {
+                slot
+            };
+            let view = inputs.get(port).ok_or_else(|| invalid(port, "input"))?;
             if view.is_absent()
                 || view.dtype != *dtype
                 || view.shape != shape
@@ -426,4 +599,39 @@ impl Kernel for MultiHeadAttentionKernel {
         }
         Ok(())
     }
+}
+
+#[test]
+fn visible_scores_require_the_masked_stage_and_exact_port_geometry() {
+    use nxrt_ir::{Attribute, Graph, NodeId, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let mut value = |shape: Vec<usize>| g.create_value(DataType::Float32, static_shape(shape));
+    let q = value(vec![1, 2, 4]);
+    let k = value(vec![1, 3, 4]);
+    let v = value(vec![1, 3, 6]);
+    let y = value(vec![1, 2, 6]);
+    let pk = value(vec![1, 2, 3, 2]);
+    let pv = value(vec![1, 2, 3, 3]);
+    let scores = value(vec![1, 2, 2, 3]);
+    let mut n = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v)],
+        vec![y, pk, pv, scores],
+    );
+    for key in ["q_num_heads", "kv_num_heads", "qk_matmul_output_mode"] {
+        n.attributes.insert(key.into(), Attribute::Int(2));
+    }
+    assert!(matches!(
+        MultiHeadAttention::scores(&g, &n, 29),
+        Some(VisibleScores::Static(_))
+    ));
+    for key in ["qk_matmul_output_mode", "kv_num_heads", "is_causal"] {
+        let mut other = n.clone();
+        other.attributes.insert(key.into(), Attribute::Int(1));
+        assert!(MultiHeadAttention::scores(&g, &other, 29).is_none());
+    }
+    n.set_outputs(vec![Some(y), Some(pk), Some(pv), Some(pk)]);
+    assert!(MultiHeadAttention::scores(&g, &n, 29).is_none());
 }

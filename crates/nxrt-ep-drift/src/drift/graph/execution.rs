@@ -894,6 +894,77 @@ pub(super) fn prune_empty_branches(
         pruned.replace_node(node_id, updated);
     }
 
+    // Empty token batches have no recurrent updates. Once empty boundary
+    // outputs are retired, the only live result can be the unchanged state.
+    // Check the concrete contract before pruning its Q/K/V producers.
+    let mut carries = Vec::new();
+    for (id, node) in pruned.nodes().iter() {
+        let version = pruned.effective_opset(node).unwrap_or(0);
+        if !node.is_default_domain() || !crate::linear_attention::matches(node, version) {
+            continue;
+        }
+        let Some(past) = node.inputs().get(3).copied().flatten() else {
+            continue;
+        };
+        let Some(state) = node.outputs().get(1).copied().flatten() else {
+            continue;
+        };
+        if node.outputs().iter().enumerate().any(|(slot, value)| {
+            slot != 1
+                && value.is_some_and(|v| {
+                    !is_empty_value(v)
+                        || !pruned.uses(v).is_empty()
+                        || pruned.outputs().contains(&v)
+                })
+        }) || pruned.value(state).dtype() != pruned.value(past).dtype()
+            || pruned.value(state).tensor_shape() != pruned.value(past).tensor_shape()
+        {
+            continue;
+        }
+        let Some(query) = node.inputs().first().copied().flatten() else {
+            continue;
+        };
+        if pruned
+            .value(query)
+            .shape()
+            .get(1)
+            .and_then(|d| d.as_static())
+            != Some(0)
+        {
+            continue;
+        }
+        let Ok(spec) = crate::linear_attention::Spec::parse(node, version) else {
+            continue;
+        };
+        if node.inputs().iter().flatten().any(|&v| {
+            pruned
+                .value(v)
+                .tensor_shape()
+                .and_then(|s| nxrt_ir::as_static_shape(s))
+                .is_none()
+        }) {
+            continue;
+        }
+        let mut shapes = Vec::new();
+        let mut dtypes = Vec::new();
+        for slot in node.inputs() {
+            if let Some(v) = slot {
+                let value = pruned.value(*v);
+                shapes.push(value.shape().to_vec());
+                dtypes.push(value.dtype());
+            } else {
+                shapes.push(Vec::new());
+                dtypes.push(DataType::Undefined);
+            }
+        }
+        if spec.validate(&shapes, &dtypes).is_ok() {
+            carries.push((id, Node::new(id, "Identity", vec![Some(past)], vec![state])));
+        }
+    }
+    for (id, carry) in carries {
+        pruned.replace_node(id, carry);
+    }
+
     // Backward reachability DCE from `pruned.outputs()`.
     let mut producer: HashMap<ValueId, NodeId> = HashMap::new();
     for (node_id, node) in pruned.nodes().iter() {
@@ -1026,6 +1097,39 @@ pub(super) fn prepare_with_filters(
             active_outputs = (0..output_shapes.len()).collect();
             (graph, aliased_outputs)
         };
+    // A graph specialization fixes physical K capacity, never the live
+    // per-batch lengths. Check each external vector once before submission,
+    // even when many layers share it, and use the tightest capacity.
+    let mut length_limits = std::collections::BTreeMap::<usize, usize>::new();
+    for node in compile_target
+        .nodes()
+        .values()
+        .filter(|n| n.is_default_domain() && n.op_type == "Attention")
+    {
+        let Some(lengths) = node.inputs().get(6).copied().flatten() else {
+            continue;
+        };
+        let Some(slot) = compile_target.inputs().iter().position(|&v| v == lengths) else {
+            continue;
+        };
+        let key = node
+            .inputs()
+            .get(1)
+            .copied()
+            .flatten()
+            .ok_or_else(|| invalid("missing Attention key"))?;
+        let capacity = match logical_shape(compile_target, key)?.as_slice() {
+            [_, time, _] | [_, _, time, _] => *time,
+            _ => return Err(invalid("Attention key must have rank 3 or 4")),
+        };
+        if compile_target.value(lengths).dtype() != DataType::Int64 {
+            return Err(invalid("Attention lengths must be INT64"));
+        }
+        length_limits
+            .entry(slot)
+            .and_modify(|n| *n = (*n).min(capacity))
+            .or_insert(capacity);
+    }
     let (executable, index_status, bindings, row_bindings) = compile_graph(
         shifted_filters,
         &device,
@@ -1207,6 +1311,7 @@ pub(super) fn prepare_with_filters(
         weight_inputs,
         state_pairs,
         index_status,
+        length_limits: length_limits.into_iter().collect(),
         execution: Mutex::new(GraphExecution {
             history: HashMap::new(),
             device,
@@ -1267,6 +1372,7 @@ pub(super) struct GraphKernel {
     pub(super) weight_inputs: Vec<bool>,
     pub(super) state_pairs: Vec<StatePair>,
     pub(super) index_status: GraphIndexStatus,
+    length_limits: Vec<(usize, usize)>,
     pub(super) execution: Mutex<GraphExecution>,
 }
 
@@ -1548,6 +1654,17 @@ impl Kernel for GraphKernel {
                         || (input.data.0 as usize).checked_add(bytes).is_none()))
             {
                 input.validate()?;
+            }
+        }
+        for &(slot, limit) in &self.length_limits {
+            let bytes = nxrt_ep_api::tensor::host::dense_bytes(&inputs[slot])?;
+            for (index, word) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                let length = i64::from_ne_bytes(*word);
+                if !matches!(usize::try_from(length),Ok(n) if n<=limit) {
+                    return Err(invalid(format!(
+                        "ML Drift Attention nonpad_kv_seqlen[{index}]={length} must be in 0..={limit}"
+                    )));
+                }
             }
         }
         for (slot, ((output, (dtype, shape)), &bytes)) in outputs

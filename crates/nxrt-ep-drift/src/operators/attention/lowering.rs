@@ -3732,6 +3732,7 @@ pub(crate) fn compile_multi_head(
     api: &Api,
     d: [i32; 16],
     mask_shape: Option<[i32; 4]>,
+    split_scale: bool,
 ) -> Result<crate::drift::HostExecutable> {
     use crate::lowering_binary::ElementwiseOperation;
     let [
@@ -3846,7 +3847,7 @@ pub(crate) fn compile_multi_head(
             causal_offset: past,
             scale: f32::from_bits(scale as u32),
             softcap: 0.0,
-            split_scale: false,
+            split_scale,
             window: -1,
             padding,
             finite_causal_fill: true,

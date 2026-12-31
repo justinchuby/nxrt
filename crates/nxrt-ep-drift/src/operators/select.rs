@@ -87,6 +87,18 @@ impl SelectOp {
 
     pub(super) fn supports_types(self, types: &[DataType]) -> bool {
         types == self.inputs()
+            || matches!(
+                (self, types),
+                (
+                    Self::Where,
+                    [DataType::Bool, DataType::Float16, DataType::Float16]
+                        | [DataType::Bool, DataType::BFloat16, DataType::BFloat16]
+                ) | (
+                    Self::Equal,
+                    [DataType::Float16, DataType::Float16]
+                        | [DataType::BFloat16, DataType::BFloat16]
+                )
+            )
             || (cfg!(target_endian = "little")
                 && match self {
                     Self::Where => matches!(
@@ -310,7 +322,13 @@ impl Kernel for DynamicSelect {
                 "ML Drift comparison or Where received unsupported input dtypes {types:?}; bind operands supported by this provider"
             )));
         }
-        if compact_predicate(output.checked_numel()) {
+        // The word shader cannot load a half-word from an arbitrary origin.
+        // Compare in the declared dtype and select the original bytes.
+        if compact_predicate(output.checked_numel())
+            || types
+                .iter()
+                .any(|t| matches!(t, DataType::Float16 | DataType::BFloat16))
+        {
             return self.select.host_operation().execute(inputs, output);
         }
         let dtype = if self.select == SelectOp::Where {

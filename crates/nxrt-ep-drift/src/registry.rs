@@ -9,6 +9,9 @@ use nxrt_ir::Graph;
 /// A successful graph lookup carries the validated arguments into preparation.
 /// Both callbacks resolve against their current graph, including after rewrites.
 pub(super) enum GraphOp<'a> {
+    PairwiseDistance(matrix_ops::Spec),
+    VisibleScores(Box<multi_head_attention::VisibleScores>),
+    PackedRows(Box<gather_block_quantized::Gather>),
     Indexed(Box<attention::indexed::Plan>),
     Prefix(Box<std::borrow::Cow<'a, Graph>>),
     Standalone,
@@ -39,6 +42,15 @@ impl<'a> GraphOp<'a> {
         // same capability checks at claim and construction, before lowering.
         if node.domain() == drift::DRIFT_DOMAIN {
             match node.op_type.as_str() {
+                pairwise_distance::OP => {
+                    return pairwise_distance::decode(graph, node, opset)
+                        .map(Self::PairwiseDistance);
+                }
+                packed_rows::OP => {
+                    return Some(Self::PackedRows(Box::new(packed_rows::decode(
+                        graph, node, opset,
+                    )?)));
+                }
                 attention::indexed::OP => {
                     if opset != 1 {
                         return None;
@@ -79,6 +91,9 @@ impl<'a> GraphOp<'a> {
                 }
                 _ => {}
             }
+        }
+        if let Some(plan) = multi_head_attention::MultiHeadAttention::scores(graph, node, opset) {
+            return Some(Self::VisibleScores(Box::new(plan)));
         }
         if region::is_region(node) {
             return Some(Self::Region);
@@ -171,6 +186,9 @@ impl<'a> GraphOp<'a> {
         let backend = &provider.backend;
         let (graph, node) = (request.graph, request.node);
         match self {
+            Self::PairwiseDistance(spec) => Ok(spec.prepare(Arc::clone(backend))),
+            Self::VisibleScores(plan) => plan.prepare(node, Arc::clone(backend)),
+            Self::PackedRows(spec) => spec.compile(backend),
             Self::Indexed(plan) => plan.prepare(Arc::clone(backend)),
             Self::Prefix(body) => {
                 provider.prepare_graph(&body, request.execution_resources, request.scope)

@@ -44,7 +44,11 @@ fn compatible_bounds(node: &Node, rank: usize, shapes: &[Shape]) -> bool {
 fn supported_type(dtype: DataType) -> bool {
     matches!(
         dtype,
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        DataType::Float32
+            | DataType::Float16
+            | DataType::BFloat16
+            | DataType::Uint8
+            | DataType::Int32
     ) || (cfg!(target_endian = "little") && dtype == DataType::Int64)
 }
 
@@ -200,11 +204,13 @@ impl Kernel for SliceKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        if inputs
-            .first()
-            .is_some_and(|x| matches!(x.dtype, DataType::Float16 | DataType::BFloat16))
-        {
-            // A half-word view can begin or end inside a GPU word. Preserve
+        if inputs.first().is_some_and(|x| {
+            matches!(
+                x.dtype,
+                DataType::Float16 | DataType::BFloat16 | DataType::Uint8 | DataType::Int32
+            )
+        }) {
+            // Packed codes and group indices need exact integer copies. Preserve
             // payload bits and copy only the selected runs on shared storage.
             // SAFETY: Kernel execution supplies live, initialized inputs and
             // writable outputs. The helper checks host access and overlap.
@@ -411,6 +417,8 @@ mod tests {
         let mut shapes = [vec![sym, one], vec![sym], vec![one], vec![one], vec![sym]];
         let mut types = [DataType::Int64; 5];
         for dtype in [
+            DataType::Uint8,
+            DataType::Int32,
             DataType::Float16,
             DataType::BFloat16,
             DataType::Float32,

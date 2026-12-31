@@ -526,7 +526,7 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 /// Require a complete, non-aliased boundary so the plugin input order is exact.
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
-        "TensorScatter" => fixed::narrow_tensor_scatter(graph, node),
+        "TensorScatter" => fixed::standalone_tensor_scatter(graph, node),
         // Products have a dedicated standalone implementation in GraphOp::resolve.
         _ if node.domain() == crate::drift::DRIFT_DOMAIN => !matches!(
             fixed::select(graph, node),

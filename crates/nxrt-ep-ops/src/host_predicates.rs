@@ -101,7 +101,11 @@ impl HostPredicate {
                 if left.dtype == right.dtype
                     && matches!(
                         left.dtype,
-                        DataType::Float32 | DataType::Int32 | DataType::Int64
+                        DataType::Float32
+                            | DataType::Float16
+                            | DataType::BFloat16
+                            | DataType::Int32
+                            | DataType::Int64
                     ) =>
             {
                 Some(DataType::Bool)
@@ -206,6 +210,14 @@ impl HostPredicate {
         }
         match self {
             Self::Compare(cmp) => match dtype {
+                DataType::Float16 => cmp.apply(
+                    half::f16::from_ne_bytes(word(left)),
+                    half::f16::from_ne_bytes(word(right)),
+                ),
+                DataType::BFloat16 => cmp.apply(
+                    half::bf16::from_ne_bytes(word(left)),
+                    half::bf16::from_ne_bytes(word(right)),
+                ),
                 DataType::Float32 => cmp.apply(
                     f32::from_ne_bytes(word(left)),
                     f32::from_ne_bytes(word(right)),

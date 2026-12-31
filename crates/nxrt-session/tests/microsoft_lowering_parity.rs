@@ -1091,6 +1091,58 @@ fn simplified_norm_stash_type_10_does_not_overflow_fp32_inputs() {
 }
 
 #[test]
+fn packed_keys_are_grouped_by_contiguous_state_heads() {
+    for query in [1, 2, 4] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 17);
+        g.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let q = g.create_named_value("q", DataType::Float32, static_shape([1, 1, query]));
+        let k = g.create_named_value("k", DataType::Float32, static_shape([1, 1, 2]));
+        let v = g.create_named_value("v", DataType::Float32, static_shape([1, 1, 4]));
+        let past = g.create_named_value("past", DataType::Float32, static_shape([1, 4, 1, 1]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 1, 4]));
+        let state = g.create_named_value("state", DataType::Float32, static_shape([1, 4, 1, 1]));
+        for val in [q, k, v, past] {
+            g.add_input(val);
+        }
+        g.add_output(y);
+        g.add_output(state);
+        g.insert_node(contrib_node(
+            "LinearAttention",
+            vec![Some(q), Some(k), Some(v), Some(past)],
+            vec![Some(y), Some(state)],
+            HashMap::from([
+                ("q_num_heads".into(), Attribute::Int(query as i64)),
+                ("kv_num_heads".into(), Attribute::Int(4)),
+                ("update_rule".into(), Attribute::String("linear".into())),
+            ]),
+        ));
+        let mut session = InferenceSession::from_graph(g).unwrap();
+        assert_eq!(count_msft(session.graph()), 0);
+        if query == 2 {
+            assert!(
+                !session
+                    .graph()
+                    .nodes()
+                    .iter()
+                    .any(|(_, n)| n.op_type == "Tile")
+            );
+        }
+        let q = Tensor::from_f32(&[1, 1, query], &vec![1.; query]).unwrap();
+        let k = Tensor::from_f32(&[1, 1, 2], &[2., 3.]).unwrap();
+        let v = Tensor::from_f32(&[1, 1, 4], &[1.; 4]).unwrap();
+        let past = Tensor::from_f32(&[1, 4, 1, 1], &[0.; 4]).unwrap();
+        let outputs = session
+            .run(&[("q", &q), ("k", &k), ("v", &v), ("past", &past)])
+            .unwrap();
+        assert_eq!(outputs.len(), 2);
+        for output in outputs {
+            assert_eq!(to_f64_vec(&output), [2., 2., 3., 3.]);
+        }
+    }
+}
+
+#[test]
 fn linear_attention_v_num_heads_mismatch_preserves_legacy_state_geometry() {
     // Legacy com.microsoft::LinearAttention ignores positive v_num_heads != kv_num_heads
     // (keeping state head count == kv_num_heads = 2), whereas opset-29 would change
