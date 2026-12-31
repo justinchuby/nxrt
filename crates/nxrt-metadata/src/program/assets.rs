@@ -9,6 +9,22 @@ struct Tokenizer {
     tokenizer: String,
 }
 #[derive(Deserialize)]
+struct Tokens {
+    tokens: String,
+}
+#[derive(Deserialize)]
+struct Characters {
+    vocabulary: String,
+}
+#[derive(Deserialize)]
+struct Classifier {
+    labels: Option<Labels>,
+}
+#[derive(Deserialize)]
+struct Labels {
+    path: String,
+}
+#[derive(Deserialize)]
 struct Speech {
     alignment: Option<Tokenizer>,
 }
@@ -73,6 +89,23 @@ pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
                     decode::<Tokenizer>(p, &field)?.tokenizer,
                     format!("{field}.tokenizer"),
                 )?;
+            }
+            Some("pkg.nxrt.speech.ctc@1" | "pkg.nxrt.speech.transducer@1") => {
+                add(
+                    decode::<Tokens>(p, &field)?.tokens,
+                    format!("{field}.tokens"),
+                )?;
+            }
+            Some("pkg.nxrt.synthesis.characters@1") => {
+                add(
+                    decode::<Characters>(p, &field)?.vocabulary,
+                    format!("{field}.vocabulary"),
+                )?;
+            }
+            Some("pkg.nxrt.classification@1") => {
+                if let Some(labels) = decode::<Classifier>(p, &field)?.labels {
+                    add(labels.path, format!("{field}.labels.path"))?;
+                }
             }
             Some("pkg.nxrt.speech.encoder_decoder@1") => {
                 if let Some(alignment) = decode::<Speech>(p, &field)?.alignment {

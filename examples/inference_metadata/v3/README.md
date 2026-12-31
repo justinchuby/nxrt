@@ -188,7 +188,7 @@ A reference probe never counts as a native run.
 | 18 | Two Native indexed writes and batched versus independent rows | Real decoder weights |
 | 28 | Native guided image and latent match the reference arrays | Real checkpoint and converter parity |
 | 30 | Native tensor feedback, three PCM windows, final-window rejection and retry | Opaque storage and real-time playback remain untested |
-| All Mobile documents | Structure, plus two frontend windows for Starling | Staged model assets, target drivers and per-stream clock and cancellation checks |
+| Mobile documents | Structure, plus Native Starling, NeMo, Nano and RGB frontends | Staged model assets, target drivers and per-stream clock and cancellation checks |
 
 The [tool](../../../specs/contracts/examples/tools.yaml) and
 [packed decision](../../../specs/contracts/examples/decision.yaml)

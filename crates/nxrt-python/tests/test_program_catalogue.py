@@ -6,8 +6,10 @@ from zipfile import ZipFile
 
 import numpy as np
 import nxrt
+import pytest
 from google.protobuf import text_format
-from onnx import TensorProto, helper
+from onnx import ModelProto, TensorProto, helper
+from onnx.reference import ReferenceEvaluator
 
 CATALOGUE = Path(__file__).resolve().parents[3] / "examples/inference_metadata/v3"
 
@@ -96,3 +98,38 @@ def test_guided_image_and_latent(tmp_path):
         for name in ("image", "latent"):
             expected = np.asarray(ref[name]).reshape(ref[name + "_shape"])
             np.testing.assert_allclose(result[name], expected, rtol=0, atol=ref["tolerance"])
+
+
+@pytest.mark.parametrize(
+    ("entry", "source"),
+    [
+        ("starlingFeatures", "starling_features"),
+        ("nanoFeatures", "cohere_features"),
+        ("nemoFeatures", "nemo_features"),
+        ("normalize", "mobilenet_input"),
+    ],
+)
+def test_frontend(tmp_path, entry, source):
+    path = tmp_path / "frontend.nxrtpackage"
+    graph = CATALOGUE.parents[2] / f"mobile/catalog/{source}.onnx.textproto"
+    with ZipFile(path, "w") as z:
+        z.write(CATALOGUE / "mobile" / f"{entry}.yaml", "inference_metadata.yaml")
+        z.write(graph, "model.onnx.textproto")
+    run = nxrt.load(path, program="main")
+    oracle = ReferenceEvaluator(text_format.Parse(graph.read_text(), ModelProto()))
+    if entry == "normalize":
+        cases = [{"rgb": np.arange(224 * 224 * 3, dtype=np.uint8).reshape(1, 224, 224, 3)}]
+    else:
+        pcm = (0.1 * np.sin(np.arange(12560) * 0.05)).astype(np.float32)
+        if entry == "starlingFeatures":
+            cases = [{"pcm": pcm[i : i + 7440]} for i in (0, 5120)]
+        else:
+            cases = [{"pcm": pcm[None, :n]} for n in (8000, 12560)]
+    for feeds in cases:
+        actual = run.run(feeds)
+        expected = oracle.run(None, feeds)
+        assert actual.keys() == set(oracle.output_names)
+        for key, target in zip(oracle.output_names, expected, strict=True):
+            assert actual[key].dtype == target.dtype
+            assert np.isfinite(actual[key]).all()
+            np.testing.assert_allclose(actual[key], target, rtol=1e-4, atol=1e-4)
