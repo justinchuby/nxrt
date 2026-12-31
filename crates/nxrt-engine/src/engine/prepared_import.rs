@@ -1360,20 +1360,15 @@ impl PreparedImport {
             .unwrap_or_default();
         let companion_group = selection_mmproj
             .map(|selection| {
-                let group = nxrt_loader::AdmittedGgufGroup::from_sources(
+                let group = super::gguf_sources::index_group(
                     &companion_sources,
-                    policy.max_shards.get(),
-                    policy.header_bytes.get(),
-                    || {
-                        control
-                            .check(ModelLoadPhase::ResolveModel)
-                            .map_err(|e| Box::new(e) as nxrt_loader::SourceCheckError)
-                    },
+                    selection,
+                    policy,
+                    control,
                 )
                 .with_context(|| {
                     format!("index mmproj companion {}", selection.anchor().display())
                 })?;
-                super::gguf_sources::validate_source_order(selection, &group)?;
                 // Explicit windowed workers resolve their own checked role.
                 // Automatic admission still refuses unsupported legacy audio.
                 let frontend = (windowed_peak_kv_bytes.is_none() && single_window_audio.is_none())
@@ -1452,17 +1447,7 @@ impl PreparedImport {
         }
         let sources =
             super::gguf_sources::admit(selection, &mapping, policy, control, "source.gguf")?;
-        let group = nxrt_loader::AdmittedGgufGroup::from_sources(
-            &sources,
-            policy.max_shards.get(),
-            policy.header_bytes.get(),
-            || {
-                control
-                    .check(ModelLoadPhase::ResolveModel)
-                    .map_err(|e| Box::new(e) as nxrt_loader::SourceCheckError)
-            },
-        )?;
-        super::gguf_sources::validate_source_order(selection, &group)?;
+        let group = super::gguf_sources::index_group(&sources, selection, policy, control)?;
         let index = &group.index().index;
         let source = &sources[group.index().source_order[0]];
         let root = source
@@ -1481,8 +1466,7 @@ impl PreparedImport {
             Ok(())
         };
         checkpoint(ModelLoadPhase::ResolveModel)?;
-        let asset = super::gguf_sources::tokenizer_asset(&group);
-        let tokenizer_product = asset.load_from_gguf_source(source)?;
+        let (asset, tokenizer_product) = super::gguf_sources::tokenizer(&group)?;
         let windowed_delimiters = windowed_peak_kv_bytes
             .map(|_| {
                 crate::multimodal::windowed_image::ImagePromptTokens::from_decoder(
@@ -1559,14 +1543,12 @@ impl PreparedImport {
         } else {
             nxrt_metadata::SequenceInputKind::TokenIds
         };
-        let options = gguf::BuildOptions {
+        let options = super::gguf_sources::build_options(
+            policy,
+            &config.onnx_load_limits,
             sequence_source,
-            context_limit: config.context_limit,
-            max_layers: config.onnx_load_limits.expanded_nodes.get(),
-            max_tensors: policy.max_fact_values.get(),
-            max_nodes: config.onnx_load_limits.expanded_nodes.get(),
-            max_inline_bytes: policy.graph_bytes.get(),
-        };
+            config.context_limit,
+        );
         let windowed_audio_recipe = single_window_audio
             .map(|limit| {
                 use onnx_gguf_importer::audio_mmproj::Qwen2aWindowRecipe;
@@ -1646,19 +1628,14 @@ impl PreparedImport {
         // ones. Omit that input at construction, without changing history
         // retention. Device replay, ragged lanes and explicit plugin port
         // specializations still need their declared validity binding.
-        use nxrt_mobius::models::decoder::AppendHistory;
         const KEY_MASK: &str = "attention_mask";
         let bound_mask = matches!(&device, crate::NativeDecodeDevice::Plugin { dimension_overrides, .. }
             if dimension_overrides.iter().any(|(name, _, _)| name == KEY_MASK));
-        let history = if sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
-            && module.supports_attention_mask()
-        {
-            AppendHistory::Full {
-                mask_input: (!device.uses_host_step_inputs() || bound_mask).then_some(KEY_MASK),
-            }
-        } else {
-            AppendHistory::AllowLocal
-        };
+        let history = super::gguf_sources::generation_history(
+            &module,
+            sequence_source,
+            (!device.uses_host_step_inputs() || bound_mask).then_some(KEY_MASK),
+        );
         ensure!(
             explicit_cuda.is_none()
                 || (!module.is_non_causal_encoder()
@@ -1944,18 +1921,7 @@ impl PreparedImport {
         let target_verification = module.dense_target_verification();
         drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;
-        let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
-        let embedding_rows = product.input_vocab;
-        let output_rows = product.output_vocab;
-        ensure!(
-            tokenizer.contiguous_token_id_prefix_len() >= output_rows
-                && tokenizer
-                    .maximum_token_id()
-                    .is_some_and(|id| u64::from(id) < embedding_rows as u64),
-            "GGUF tokenizer inventory has {tokenizer_vocab} entries/{} contiguous output IDs and maximum input ID {:?}, input embeddings have {embedding_rows} rows and logits have {output_rows}; cover every generated output ID and provide embedding rows for all actual tokenizer IDs (sparse input-only IDs are permitted)",
-            tokenizer.contiguous_token_id_prefix_len(),
-            tokenizer.maximum_token_id()
-        );
+        let tokenizer_vocab = super::gguf_sources::validate_vocabulary(&tokenizer, &product)?;
 
         // Hosted workflows seal the typed graph and metadata together.
         if config.mmproj.is_some() {
@@ -1963,11 +1929,17 @@ impl PreparedImport {
                 .map_err(anyhow::Error::msg)?;
         }
         let mut facts = product.metadata_facts();
-        if let Some(verification) = target_verification {
+        // Keep explicit sequential verification for dense topologies.
+        if let Some(verification) = target_verification.or_else(|| {
+            config
+                .mmproj
+                .is_none()
+                .then_some(nxrt_metadata::TargetVerification::PrefixEquivalent)
+        }) {
             facts
                 .model
                 .as_mut()
-                .context("constructed dense decoder is missing model capability facts")?
+                .context("constructed decoder is missing model capability facts")?
                 .target_verification = verification;
         }
         // This sealed product already owns the actual header-derived tokenizer.
@@ -2005,13 +1977,6 @@ impl PreparedImport {
         let metadata = if config.mmproj.is_some() {
             facts
         } else {
-            // Direct GGUF causal decoders (dense & hybrid Qwen4/LFM3/etc.) are
-            // strictly causal and prefix-equivalent for batched verification.
-            facts
-                .model
-                .as_mut()
-                .context("built decoder lost its model capabilities")?
-                .target_verification = nxrt_metadata::TargetVerification::PrefixEquivalent;
             let declaration = nxrt_mobius::metadata::declare_decoder_metadata(
                 product.decoder_abi(),
                 0,

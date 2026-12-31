@@ -695,6 +695,46 @@ fn bare_gguf_raw_scored_vocabulary_runs_same_source_native_decoder_and_token_eve
     cache_oracle(&mut engine, &expected);
 }
 
+fn package_token(prepared: &PreparedModel, path: &std::path::Path, prompt: &[u32]) -> u32 {
+    use crate::engine::{GgufExport, GgufTarget, import_gguf_decoder};
+    use crate::pipeline::program::{Budget, TextGenerator};
+    let GgufExport::Programs(product) = import_gguf_decoder(
+        path,
+        prepared.import().unwrap().mapping.clone(),
+        GgufTarget::Package("decoder.onnx"),
+    )
+    .unwrap() else {
+        panic!("expected a program")
+    };
+    let mut generator = TextGenerator::from_product(
+        &product,
+        "generate",
+        &nxrt_session::ExecutionProviderOrder::new(Arc::new(
+            nxrt_session::CpuExecutionProvider::new().unwrap(),
+        ))
+        .into(),
+        nxrt_session::HostTensorAllocator::standalone(),
+    )
+    .unwrap();
+    let result = generator
+        .generate(
+            prompt,
+            1,
+            Default::default(),
+            crate::ProcessorAllocationScope::standalone(1 << 22),
+            Budget {
+                bytes: 1 << 22,
+                instructions: 100,
+                events: 0,
+            },
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(result.consumed, prompt.len());
+    assert_eq!(result.selected.len(), 1);
+    result.selected[0]
+}
+
 #[test]
 fn bare_gguf_input_only_token_id_uses_embedding_capacity_not_output_width() {
     let mut fixture = oracle::Fixture::with_vocab(12, vec![2, 4, 6], 259);
@@ -728,6 +768,11 @@ fn bare_gguf_input_only_token_id_uses_embedding_capacity_not_output_width() {
         engine.metadata.model.as_ref().unwrap().vocab_size,
         Some(258)
     );
+    let portable = package_token(
+        engine._prepared_model.as_ref().unwrap(),
+        &path,
+        &[258, 100, 101],
+    );
     let expected = fixture.reference(&[258, 100, 101], 1.0, 1);
     let logits = engine
         .native_decode_session_mut()
@@ -735,6 +780,10 @@ fn bare_gguf_input_only_token_id_uses_embedding_capacity_not_output_width() {
         .decode(&[258, 100, 101], 0)
         .unwrap();
     assert_eq!(logits.get(0).unwrap().len(), 258);
+    assert_eq!(
+        portable,
+        crate::sampling::sample_greedy(logits.get(2).unwrap())
+    );
     near(
         &logits.iter().flatten().copied().collect::<Vec<_>>(),
         &expected["logits"],
@@ -838,6 +887,16 @@ fn bare_gguf_sparse_input_only_id_is_valid_even_above_tokenizer_entry_count() {
     encoded.extend(tokenizer.as_bytes());
     let source = tempfile::tempdir().unwrap();
 
+    let invalid = source.path().join("out-of-range.gguf");
+    std::fs::write(
+        &invalid,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container_overriding_fact(
+            "tokenizer.huggingface.json",
+            8,
+            encoded.clone(),
+        ),
+    )
+    .unwrap();
     let path = source.path().join("sparse.gguf");
     std::fs::write(
         &path,
@@ -861,6 +920,24 @@ fn bare_gguf_sparse_input_only_id_is_valid_even_above_tokenizer_entry_count() {
     assert_eq!(tokenizer.maximum_token_id(), Some(12));
     assert_eq!(tokenizer.encode("only").unwrap(), [12]);
     assert_eq!(tokenizer.decode(&[12]).unwrap(), "only");
+    let prepared = engine._prepared_model.as_ref().unwrap();
+    let portable = package_token(prepared, &path, &[12, 1, 3]);
+    let mapping = prepared.import().unwrap().mapping.clone();
+    for error in [
+        Engine::from_dir(&invalid, config()).err().unwrap(),
+        crate::engine::import_gguf_decoder(
+            &invalid,
+            mapping,
+            crate::engine::GgufTarget::Package("decoder.onnx"),
+        )
+        .err()
+        .unwrap(),
+    ] {
+        assert!(
+            format!("{error:#}").contains("maximum input ID Some(12)"),
+            "{error:#}"
+        );
+    }
     let expected = fixture.reference(&[12, 1, 3], 1.0, 1);
     let logits = engine
         .native_decode_session_mut()
@@ -872,6 +949,10 @@ fn bare_gguf_sparse_input_only_id_is_valid_even_above_tokenizer_entry_count() {
         &logits.iter().flatten().copied().collect::<Vec<_>>(),
         &expected["logits"],
         "sparse input-only row logits",
+    );
+    assert_eq!(
+        portable,
+        crate::sampling::sample_greedy(logits.get(2).unwrap())
     );
     drop(logits);
     cache_oracle(&mut engine, &expected);
@@ -3848,6 +3929,7 @@ fn split_gguf_metadata_only_zero_exact_and_discovered_engine_worker_use_original
         prepared.import().unwrap().identity,
         discovered.import().unwrap().identity
     );
+    let portable = package_token(&discovered, &paths[1], &[1, 3, 2]);
     drop(discovered);
     for path in &paths {
         std::fs::remove_file(path).unwrap()
@@ -3865,6 +3947,10 @@ fn split_gguf_metadata_only_zero_exact_and_discovered_engine_worker_use_original
             &actual.iter().flatten().copied().collect::<Vec<_>>(),
             &expected["logits"],
             "split original logits",
+        );
+        assert_eq!(
+            portable,
+            crate::sampling::sample_greedy(actual.get(2).unwrap())
         );
         drop(actual);
         cache_oracle(engine, &expected);
@@ -3938,6 +4024,7 @@ fn quantized_split_nonzero_discovery_native_workers_bind_original_64byte_payload
         prepared.import().unwrap().identity,
         discovered.import().unwrap().identity
     );
+    let portable = package_token(&discovered, &paths[1], &[1, 3, 2]);
     drop(discovered);
     for path in &paths {
         std::fs::remove_file(path).unwrap()
@@ -3955,6 +4042,10 @@ fn quantized_split_nonzero_discovery_native_workers_bind_original_64byte_payload
             &actual.iter().flatten().copied().collect::<Vec<_>>(),
             &expected["logits"],
             "split original logits",
+        );
+        assert_eq!(
+            portable,
+            crate::sampling::sample_greedy(actual.get(2).unwrap())
         );
         drop(actual);
         cache_oracle(engine, &expected);

@@ -5,9 +5,50 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_model_io::gguf_source::GgufSourceSelection;
 use std::{path::Path, sync::Arc};
 
-pub(super) fn tokenizer_asset(
+/// Validate the complete split set, including a metadata-only member zero,
+/// under the same construction limits and cancellation checkpoints.
+pub(super) fn index_group<'a>(
+    sources: &'a [AdmittedWeightSource],
+    selection: &GgufSourceSelection,
+    policy: &super::GgufImportPolicy,
+    control: &crate::ModelLoadControl,
+) -> anyhow::Result<nxrt_loader::AdmittedGgufGroup<'a>> {
+    let group = nxrt_loader::AdmittedGgufGroup::from_sources(
+        sources,
+        policy.max_shards.get(),
+        policy.header_bytes.get(),
+        || {
+            control
+                .check(crate::ModelLoadPhase::ResolveModel)
+                .map_err(|e| Box::new(e) as nxrt_loader::SourceCheckError)
+        },
+    )?;
+    validate_source_order(selection, &group)?;
+    Ok(group)
+}
+
+pub(super) fn build_options(
+    policy: &super::GgufImportPolicy,
+    limits: &nxrt_loader::OnnxLoadLimits,
+    sequence_source: nxrt_metadata::SequenceInputKind,
+    context_limit: Option<std::num::NonZeroUsize>,
+) -> onnx_gguf_importer::BuildOptions {
+    onnx_gguf_importer::BuildOptions {
+        sequence_source,
+        context_limit,
+        max_layers: limits.expanded_nodes.get(),
+        max_tensors: policy.max_fact_values.get(),
+        max_nodes: limits.expanded_nodes.get(),
+        max_inline_bytes: policy.graph_bytes.get(),
+    }
+}
+
+pub(super) fn tokenizer(
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
-) -> nxrt_model_io::TokenizerAsset {
+) -> anyhow::Result<(
+    nxrt_model_io::TokenizerAsset,
+    nxrt_model_io::PreparedGgufTokenizer,
+)> {
     use nxrt_metadata::TokenizerArtifactFormat;
     let source = &group.sources()[group.index().source_order[0]];
     let format = if group
@@ -20,9 +61,46 @@ pub(super) fn tokenizer_asset(
     } else {
         TokenizerArtifactFormat::GgufVocabulary
     };
-    nxrt_model_io::TokenizerAsset {
+    let asset = nxrt_model_io::TokenizerAsset {
         path: source.source().path().to_owned(),
         format,
+    };
+    let prepared = asset.load_from_gguf_source(source)?;
+    Ok((asset, prepared))
+}
+
+pub(super) fn validate_vocabulary(
+    tokenizer: &nxrt_model_io::Tokenizer,
+    product: &nxrt_mobius::models::decoder::BuiltModel,
+) -> anyhow::Result<usize> {
+    let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
+    let embedding_rows = product.input_vocab;
+    let output_rows = product.output_vocab;
+    ensure!(
+        tokenizer.contiguous_token_id_prefix_len() >= output_rows
+            && tokenizer
+                .maximum_token_id()
+                .is_some_and(|id| u64::from(id) < embedding_rows as u64),
+        "GGUF tokenizer inventory has {tokenizer_vocab} entries/{} contiguous output IDs and maximum input ID {:?}, input embeddings have {embedding_rows} rows and logits have {output_rows}; cover every generated output ID and provide embedding rows for all actual tokenizer IDs (sparse input-only IDs are permitted)",
+        tokenizer.contiguous_token_id_prefix_len(),
+        tokenizer.maximum_token_id()
+    );
+
+    Ok(tokenizer_vocab)
+}
+
+/// A growing generation history retains every append row independently
+/// of whether the execution provider needs an explicit key mask.
+pub(super) fn generation_history<'a>(
+    module: &onnx_gguf_importer::ResolvedDecoder,
+    source: nxrt_metadata::SequenceInputKind,
+    mask_input: Option<&'a str>,
+) -> nxrt_mobius::models::decoder::AppendHistory<'a> {
+    use nxrt_mobius::models::decoder::AppendHistory;
+    if source == nxrt_metadata::SequenceInputKind::TokenIds && module.supports_attention_mask() {
+        AppendHistory::Full { mask_input }
+    } else {
+        AppendHistory::AllowLocal
     }
 }
 
@@ -46,37 +124,45 @@ pub fn import_gguf_decoder(
     let policy = super::GgufImportPolicy::default();
     let limits = nxrt_loader::OnnxLoadLimits::default();
     let selection = GgufSourceSelection::Discover(path.to_owned());
-    let sources = admit(
-        &selection,
-        &mapping,
+    let control = crate::ModelLoadControl::uncancelled();
+    let sources = admit(&selection, &mapping, &policy, &control, "source.gguf")?;
+    let group = index_group(&sources, &selection, &policy, &control)?;
+    let options = build_options(
         &policy,
-        &crate::ModelLoadControl::uncancelled(),
-        "source.gguf",
-    )?;
-    let group = nxrt_loader::AdmittedGgufGroup::from_sources(
-        &sources,
-        policy.max_shards.get(),
-        policy.header_bytes.get(),
-        || Ok(()),
-    )?;
-    validate_source_order(&selection, &group)?;
-    let mut decoder = onnx_gguf_importer::build(
-        &group,
-        onnx_gguf_importer::BuildOptions {
-            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-            context_limit: None,
-            max_layers: limits.expanded_nodes.get(),
-            max_tensors: policy.max_fact_values.get(),
-            max_nodes: limits.expanded_nodes.get(),
-            max_inline_bytes: policy.graph_bytes.get(),
-        },
-    )
+        &limits,
+        nxrt_metadata::SequenceInputKind::TokenIds,
+        None,
+    );
+    let module = onnx_gguf_importer::resolve(&group, options, None)
+        .context("resolve original GGUF semantic roles")?;
+    let graph_limits = nxrt_mobius::builder::Limits {
+        max_nodes: options.max_nodes,
+        max_inline_bytes: options.max_inline_bytes,
+    };
+    let generation = matches!(target, GgufTarget::Package(_));
+    let mut decoder = if generation {
+        ensure!(
+            !module.is_non_causal_encoder() && module.decision_config().is_none(),
+            "select the matching encoder or decision program, or use -o for a bare graph"
+        );
+        module.build_with_history_and_hybrid_extras(
+            options.sequence_source,
+            graph_limits,
+            None,
+            generation_history(&module, options.sequence_source, None),
+            None,
+            false,
+            false,
+            Default::default(),
+        )
+    } else {
+        module.build(options.sequence_source, graph_limits)
+    }
     .context("build a standalone GGUF decoder for ONNX export")?;
-    let assets = if matches!(target, GgufTarget::Package(_)) {
-        let source = &sources[group.index().source_order[0]];
-        let t = tokenizer_asset(&group)
-            .load_from_gguf_source(source)
+    let assets = if generation {
+        let (_, t) = tokenizer(&group)
             .context("package generation requires the GGUF tokenizer, use -o for a bare graph")?;
+        validate_vocabulary(&t.tokenizer, &decoder)?;
         ensure!(
             t.tokenizer.canonical_serialized_bytes() <= policy.metadata_bytes.get() as u64,
             "tokenizer exceeds the metadata byte budget"
@@ -251,7 +337,7 @@ pub(crate) fn admit(
 /// Discovery constructs members in canonical filename order. The group's single
 /// complete header pass already proves the actual split ordering; do not parse
 /// every header again just to derive the same fact.
-pub(super) fn validate_source_order(
+fn validate_source_order(
     selection: &GgufSourceSelection,
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
 ) -> anyhow::Result<()> {

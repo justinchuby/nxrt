@@ -69,6 +69,13 @@ pub fn generation_tokenizer(
             .is_some_and(|&id| (id as usize) < binding.vocab_size),
         "tokenizer {path} has no defined output IDs within vocab_size"
     );
+    ensure!(
+        ids.ids()
+            .last()
+            .is_none_or(|&id| (id as usize) < binding.input_rows()),
+        "tokenizer {path} contains an ID outside {} input embedding rows",
+        binding.input_rows()
+    );
     for &id in &binding.stop_ids {
         ensure!(
             ids.contains(id) && (id as usize) < binding.vocab_size,

@@ -231,7 +231,7 @@ impl TextGenerator {
             b.max_rows
         );
         ensure!(
-            prompt.iter().all(|&id| (id as usize) < b.vocab_size
+            prompt.iter().all(|&id| (id as usize) < b.input_rows()
                 && self.tokenizer.token_id_inventory().contains(id)),
             "prompt contains an undefined token"
         );

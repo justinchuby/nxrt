@@ -20,6 +20,10 @@ are explicit Booleans. `max_rows` is a positive bound. Resolve the actual
 token ID set before admitting inputs or selected outputs. Require positive
 `vocab_size` and a `stop_ids` list of distinct valid IDs. Match these
 against the tokenizer and output vocabulary. Reject inconsistent assets.
+When input embeddings and logits have different widths, declare
+`input_vocab_size` as the number of embedding rows. Otherwise it defaults
+to `vocab_size`. Every tokenizer ID must fit the input table. An input-only
+ID can appear in a prompt but cannot be selected from logits or stop generation.
 
 `feedback: matching_zero` requires unambiguous input/output pairs by exact
 name, compatible dtypes and valid initial zero extents. Validate each

@@ -110,6 +110,8 @@ pub fn decoder_product<W: InitializerResolver>(
             feedback: "matching_zero".into(),
             max_rows: model.max_sequence_length,
             vocab_size: model.output_vocab,
+            input_vocab_size: (model.input_vocab != model.output_vocab)
+                .then_some(model.input_vocab),
             stop_ids: assets.stop_ids,
             sampling: assets.sampling,
         };
