@@ -362,6 +362,14 @@ fn disabled_generation_keeps_direct_and_projected_calls_on_one_model() -> Result
         let message = format!("{:#}", error.expect("reject an unversioned driver"));
         assert!(message.contains("pkg.nxrt.text.generate") && message.contains("@revision"));
     }
+    InspectedModel::inspect(&archive, Default::default())?.check_text_generation()?;
+    let error = InspectedModel::inspect(&archive, disabled())?
+        .check_text_generation()
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains(generation::CONTRACT),
+        "{error:#}"
+    );
     let inspection = InspectedModel::inspect(&archive, disabled())?;
     let selected = inspection.resolve(None, None)?;
     assert!(

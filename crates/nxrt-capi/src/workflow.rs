@@ -308,6 +308,60 @@ impl NamedRun for NxrtModel {
     }
 }
 
+/// Unverified archive directory facts. Declared bytes do not predict resident memory.
+#[repr(C)]
+pub struct NxrtPackagePreview {
+    pub entries: usize,
+    pub declared_bytes: u64,
+    pub has_manifest: u8,
+    pub metadata_documents: usize,
+}
+
+/// Inspect an exact archive suffix of at most 256 KiB. Load the complete
+/// verified package before trusting these claims.
+/// # Safety
+/// Borrow len readable tail bytes and a disjoint writable out slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_preview_package(
+    tail: *const u8,
+    len: usize,
+    total: u64,
+    out: *mut NxrtPackagePreview,
+) -> *mut OrtStatus {
+    guard(|| {
+        if !(1..=256 * 1024).contains(&len) || total < len as u64 {
+            return Err(invalid(
+                "provide a suffix of 1 to 262144 bytes within the package length",
+            ));
+        }
+        // SAFETY: caller grants the stated input and disjoint output borrows.
+        let (bytes, out) = unsafe { (inputs(tail, len)?, out.as_mut()) };
+        let out = out.ok_or_else(|| invalid("provide a package preview output slot"))?;
+        let p = nxrt_engine::PackagePreview::from_tail(bytes, total).map_err(failed)?;
+        *out = NxrtPackagePreview {
+            entries: p.entries,
+            declared_bytes: p.declared_bytes,
+            has_manifest: p.has_manifest.into(),
+            metadata_documents: p.metadata_documents,
+        };
+        Ok(())
+    })
+}
+
+/// Check a local package's default text generation entry without creating sessions.
+/// # Safety
+/// Borrow a NUL-terminated UTF-8 path for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_check_text_generation(path: *const c_char) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: the caller supplies a borrowed C string.
+        let path = unsafe { text(path)? };
+        InspectedModel::inspect(Path::new(path), Default::default())
+            .and_then(InspectedModel::check_text_generation)
+            .map_err(failed)
+    })
+}
+
 /// Read bounded local workflow declarations without opening graphs or weights.
 /// Resolve the session device request against the managed owner. Descriptors
 /// expose strict exclusions, permitted fallback and workflow I/O estimates.

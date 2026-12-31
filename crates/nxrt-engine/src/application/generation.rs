@@ -83,7 +83,76 @@ pub(crate) fn support(view: &Interface, programs: &Names<Program>) -> Outcome<()
         .map_err(|e| Issue::Unavailable(format!("{e:#}")))
 }
 
+/// Validate an eligible generation interface on the default entry. A sibling
+/// with an unavailable optional driver does not disqualify a usable entry.
+pub(super) fn check_product(product: &Product, entry: &str) -> Result<()> {
+    let resolved = product
+        .metadata()
+        .context("package needs a checked declaration")?;
+    let doc = resolved.declaration().document();
+    let mut assets = GenerationAssets::for_program(product, doc, entry);
+    let mut failures = Vec::new();
+    let mut usable = false;
+    for (key, view) in &doc.interfaces {
+        if view.program.as_deref() != Some(entry) || view.contract.as_deref() != Some(CONTRACT) {
+            continue;
+        }
+        let mut check = || -> Result<()> {
+            let binding = Binding::resolve(resolved, entry, key)?;
+            assets.tokenizer(&binding.ports)?;
+            if let Some(chat) = &binding.ports.chat {
+                nxrt_model_io::program::generation_template(chat, &assets.sources)?;
+            }
+            Ok(())
+        };
+        match check() {
+            Ok(()) => usable = true,
+            Err(error) if view.requirement == Requirement::Required => {
+                return Err(error).with_context(|| format!("interfaces.{key} is required"));
+            }
+            Err(error) => failures.push(format!("interfaces.{key}: {error:#}")),
+        }
+    }
+    if usable {
+        return Ok(());
+    }
+    ensure!(
+        !failures.is_empty(),
+        "declare a {CONTRACT} interface on the default program {entry:?}"
+    );
+    bail!(
+        "no usable generation interface for {entry:?}: {}",
+        failures.join(", ")
+    )
+}
+
 impl Binding {
+    fn resolve(resolved: &ResolvedPackage, entry: &str, key: &str) -> Result<Self> {
+        let doc = resolved.declaration().document();
+        let view = doc
+            .interfaces
+            .get(key)
+            .with_context(|| format!("unknown interface {key}"))?;
+        ensure!(
+            view.program.as_deref() == Some(entry),
+            "interfaces.{key}: select a generation interface for program {entry}"
+        );
+        resolved.interfaces()[key].as_ref().map_err(Clone::clone)?;
+        let binding =
+            Binding::new(view, &doc.programs).with_context(|| format!("interfaces.{key}"))?;
+        for id in &resolved.program(&binding.entry)?.components {
+            let (name, sig) = &resolved.components()[id.0];
+            let sig = sig.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            ensure!(
+                matches!(doc.components[name], Component::Graph { .. })
+                    && sig.effects.is_empty()
+                    && sig.state_inputs.is_empty(),
+                "components.{name}: generation requires tensor-only graphs without effects"
+            );
+        }
+        Ok(binding)
+    }
+
     fn new(view: &Interface, programs: &Names<Program>) -> Result<Self> {
         let b = Generation::decode(view)?;
         let entry = view.program.as_ref().context("supply a logits program")?;
@@ -280,28 +349,7 @@ impl super::ApplicationModel {
         };
         let runtime = &mut owner.runtime;
         let resolved = runtime.package();
-        let doc = resolved.declaration().document();
-        let view = doc
-            .interfaces
-            .get(key)
-            .with_context(|| format!("unknown interface {key}"))?;
-        ensure!(
-            view.program.as_ref() == Some(entry),
-            "interfaces.{key}: select a generation interface for program {entry}"
-        );
-        resolved.interfaces()[key].as_ref().map_err(Clone::clone)?;
-        let binding =
-            Binding::new(view, &doc.programs).with_context(|| format!("interfaces.{key}"))?;
-        for id in &resolved.program(&binding.entry)?.components {
-            let (name, sig) = &resolved.components()[id.0];
-            let sig = sig.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
-            ensure!(
-                matches!(doc.components[name], Component::Graph { .. })
-                    && sig.effects.is_empty()
-                    && sig.state_inputs.is_empty(),
-                "components.{name}: generation requires tensor-only graphs without effects"
-            );
-        }
+        let binding = Binding::resolve(resolved, entry, key)?;
         let tokenizer = owner.generation.tokenizer(&binding.ports)?;
         Ok(TextGenerator {
             sources: &owner.generation.sources,

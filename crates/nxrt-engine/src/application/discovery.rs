@@ -113,6 +113,41 @@ pub struct Selection {
 }
 
 impl InspectedModel {
+    /// Validate the default entry and its generation assets for installation.
+    /// This consumes the pinned inspection and builds no sessions or kernels.
+    pub fn check_text_generation(self) -> Result<()> {
+        match self.package {
+            Source::Workflow(package) => {
+                PreparedWorkflowPackage::from_inspection(*package, None, self.config)?
+                    .check_text_generation()
+            }
+            Source::Program(inspection) => {
+                let entry = inspection
+                    .declaration()
+                    .document()
+                    .default
+                    .clone()
+                    .context("declare a default logits program for text generation")?;
+                let descriptor = self
+                    .descriptors
+                    .iter()
+                    .find(|d| d.contract == "nxrt.tensor" && d.entry.as_ref() == Some(&entry))
+                    .with_context(|| {
+                        format!("missing tensor descriptor for default program {entry:?}")
+                    })?;
+                if let Availability::Unavailable { field, reason } = &descriptor.availability {
+                    bail!("{field}: {reason}");
+                }
+                ensure!(
+                    !descriptor.generation.is_empty(),
+                    "declare a generation interface on default program {entry:?}"
+                );
+                let assembly = ApplicationModel::assemble_program(*inspection, self.config)?;
+                super::generation::check_product(&assembly.product, &entry)
+            }
+        }
+    }
+
     pub fn inspect(path: &Path, config: EngineConfig) -> Result<Self> {
         Self::inspect_with(path, config, &super::TensorRegistry::default())
     }

@@ -3,7 +3,6 @@ import CryptoKit
 import NXRT
 import NXRTHub
 import NXRTWorkflow
-import NXRTGenAI
 import PlaygroundKit
 import NXRTModelSource
 @testable import Playground

@@ -1,8 +1,23 @@
 package ai.nxrt
 
 import java.io.Closeable
+import java.io.File
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+
+/** Directory claims only. Load the verified package before trusting its contents. */
+class PackagePreview private constructor(
+    val entries: Long, val declaredBytes: ULong, val hasManifest: Boolean, val metadataDocuments: Long
+) {
+    companion object {
+        fun fromTail(tail: ByteArray, totalBytes: Long): PackagePreview {
+            require(tail.size in 1..262144 && totalBytes >= tail.size) { "Invalid package preview size" }
+            val raw = nativeBinding(ModelNative).previewPackage(tail, totalBytes)
+            return PackagePreview(raw[0], raw[1].toULong(), raw[2] != 0L, raw[3])
+        }
+    }
+}
 
 /** Inspect, prepare, run and close on one worker. Each call starts with fresh state. */
 class Model private constructor(private var handle: Long, val descriptorJson: String) : Closeable {
@@ -102,6 +117,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     }
 
     companion object {
+        /** Checks the default text generation entry without binding sessions or testing device support. */
+        suspend fun checkTextGeneration(file: File) = withContext(kotlinx.coroutines.Dispatchers.IO) {
+            nativeBinding(ModelNative).checkTextGeneration(file.absolutePath.utf8("Model path"))
+        }
+
         fun inspect(path: String, maxLoadBytes: Long? = null, admission: ConcurrencyLimiter? = null,
                     placement: PlacementPolicy = PlacementPolicy.Automatic,
                     disabledDrivers: Set<String> = emptySet()): Model {
@@ -231,6 +251,8 @@ class TensorModel internal constructor(private val live: () -> Long) {
 }
 
 private object ModelNative {
+    external fun previewPackage(tail: ByteArray, totalBytes: Long): LongArray
+    external fun checkTextGeneration(path: ByteArray)
     external fun inspect(path: ByteArray, limit: Long, host: Long, device: ByteArray?, fallback: Boolean, disabledDrivers: Array<ByteArray>): Long
     external fun descriptors(handle: Long): ByteArray
     external fun prepare(handle: Long, entry: ByteArray?, contract: ByteArray, version: Int)

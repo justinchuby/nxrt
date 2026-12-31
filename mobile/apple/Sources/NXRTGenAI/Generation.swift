@@ -36,26 +36,6 @@ private func failure(_ operation: String) -> NXRTError {
   NXRTError(operation + " failed: " + (oge_last_error().map { String(cString: $0) } ?? "unknown engine error"))
 }
 
-/// Directory claims only. Load the verified package before trusting its contents.
-public struct PackagePreview: Sendable {
-  public let entries: Int
-  public let declaredBytes: UInt64
-  public let hasManifest: Bool
-  public let metadataDocuments: Int
-
-  public init(tail: Data, totalBytes: UInt64) throws {
-    var info = OgePackagePreview()
-    let ok = tail.withUnsafeBytes { bytes in
-      oge_preview_package(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, totalBytes, &info)
-    }
-    guard ok == 1 else { throw failure("Inspecting package directory") }
-    entries = info.entries
-    declaredBytes = info.declared_bytes
-    hasManifest = info.has_manifest != 0
-    metadataDocuments = info.metadata_documents
-  }
-}
-
 /// A text decoder or a managed .nxrtpackage with a default text generation workflow.
 public final class GenerationModel: Sendable {
   private let worker = Worker()
@@ -69,13 +49,6 @@ public final class GenerationModel: Sendable {
       throw NXRTError("Download the decoder or package first and pass a local URL without NUL bytes.")
     }
     return path
-  }
-
-  /// Checks the default managed workflow without binding sessions or testing device support.
-  public static func checkTextGeneration(_ url: URL) async throws {
-    let path = try localPath(url)
-    guard oge_check_text_generation(path) == 1 else { throw failure("Checking text generation") }
-    try Task.checkCancellation()
   }
 
   public static func load(_ url: URL) async throws -> GenerationModel {

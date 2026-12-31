@@ -6,6 +6,7 @@ import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.Model
+import ai.nxrt.PackagePreview
 import ai.nxrt.PreviewDecision
 import ai.nxrt.Publication.Kind
 import ai.nxrt.Publication.Operation
@@ -71,10 +72,22 @@ private fun checkProjection(context: Context) {
 private fun checkGeneration(context: Context) {
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "generation").toFile()
     try {
+        val bytes = context.assets.open("generation.nxrtpackage").use { it.readBytes() }
+        val preview = PackagePreview.fromTail(bytes, bytes.size.toLong())
+        check(!preview.hasManifest && preview.metadataDocuments == 1L && preview.declaredBytes > 0uL)
+        try {
+            PackagePreview.fromTail(bytes, bytes.size + 1L)
+            error("Accepted an inconsistent directory offset")
+        } catch (_: NxrtException) {}
+        val archive = root.resolve("generation.nxrtpackage")
+        archive.writeBytes(bytes)
+        runBlocking { Model.checkTextGeneration(archive) }
+        check(archive.delete())
         for ((asset, name) in listOf("generation.yaml" to "inference_metadata.yaml", "dialog.jinja" to "dialog.jinja",
             "completion/head.onnx.textproto" to "head.onnx.textproto", "completion/text.json" to "text.json")) {
             context.assets.open(asset).use { input -> root.resolve(name).outputStream().use { input.copyTo(it) } }
         }
+        runBlocking { Model.checkTextGeneration(root) }
         ConcurrencyLimiter(1).use { limiter ->
             Model.inspect(root.path, admission = limiter).use { model ->
                 val (key, view) = model.descriptors.single { it.contract == "nxrt.tensor" }.generation.entries.single()
@@ -161,6 +174,13 @@ private fun checkGeneration(context: Context) {
                 model.prepareTensors()
                 error("Prepared without a required driver")
             } catch (_: NxrtException) {}
+        }
+        check(root.resolve("dialog.jinja").delete())
+        try {
+            runBlocking { Model.checkTextGeneration(root) }
+            error("Accepted a missing chat template")
+        } catch (failure: NxrtException) {
+            check(failure.message.orEmpty().contains("dialog.jinja"))
         }
     } finally {
         root.deleteRecursively()

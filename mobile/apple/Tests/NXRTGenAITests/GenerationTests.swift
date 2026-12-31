@@ -78,9 +78,9 @@ func managedArchiveCancellationAndEOS() async throws {
     #expect(preview.declaredBytes > 0)
     #expect(throws: NXRTError.self) { try PackagePreview(tail: bytes, totalBytes: UInt64(bytes.count + 1)) }
   }
-  try await GenerationModel.checkTextGeneration(package)
+  try await Model.checkTextGeneration(package)
   await #expect(throws: NXRTError.self) {
-    try await GenerationModel.checkTextGeneration(package.deletingLastPathComponent().appendingPathComponent("external.nxrtpackage"))
+    try await Model.checkTextGeneration(package.deletingLastPathComponent().appendingPathComponent("external.nxrtpackage"))
   }
   let model = try await GenerationModel.load(package)
   await #expect(throws: NXRTError.self) { try await collect(model.chat([])) }
