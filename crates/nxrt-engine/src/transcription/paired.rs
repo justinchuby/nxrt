@@ -1,6 +1,9 @@
 //! Clip-conditioned speech inference. Audio snapshots can serve multiple
 //! independent prompts. A text cursor cannot swap its mask or acoustic memory.
+mod pump;
 mod timing;
+pub use pump::{PcmPacket, SpeechEndpoints, SpeechOutcome, SpeechStatus};
+mod window;
 use crate::managed::{
     ManagedEntrypoint, ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState,
 };
@@ -9,6 +12,7 @@ use nxrt_metadata::transcription::paired::{self, Alignment, Profile};
 use nxrt_model_io::{DataType, Tokenizer, Value};
 use std::path::Path;
 pub use timing::TimedUnit;
+pub use window::{CaptionWindow, SampleUnit, SpeechOptions, SpeechStream};
 /// Reusable executors for one loaded package.
 pub struct SpeechModel {
     encoder: ManagedWorkflow,

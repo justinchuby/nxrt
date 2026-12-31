@@ -927,6 +927,153 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
         assert_eq!(model.text(&c)?, text);
         let mut replay = model.start(&audio, None, None)?;
         assert_eq!(model.step(&mut replay)?, c.tokens().first().copied());
+        let options = nxrt_engine::transcription::paired::SpeechOptions {
+            language: None,
+            mode: None,
+            timing: true,
+            max_window_samples: (model.profile().frontend.max_audio_clip_s
+                * wav.sample_rate as usize)
+                .try_into()?,
+        };
+        let origin = 12345;
+        assert!(model.stream(origin, 0, options).is_err());
+        assert!(
+            model
+                .stream(
+                    origin,
+                    wav.sample_rate,
+                    nxrt_engine::transcription::paired::SpeechOptions {
+                        language: Some("unknown"),
+                        ..options
+                    }
+                )
+                .is_err()
+        );
+        use nxrt_engine::application::transport::{Delivery, Limits};
+        use nxrt_engine::transcription::paired::{PcmPacket, SpeechStatus};
+        let limits = Limits {
+            items: 1.try_into()?,
+            bytes: (wav.samples.len() * 4).try_into()?,
+        };
+        let stream = model.stream(origin, wav.sample_rate, options)?;
+        let mut run = stream.endpoints(limits, limits);
+        run.control.cancel();
+        stream.drive(run.worker);
+        assert!(
+            matches!(run.reader.try_next(),Delivery::Terminal(s) if matches!(s.status,SpeechStatus::Cancelled) && s.published_end.is_none())
+        );
+
+        let stream = model.stream(origin, wav.sample_rate, options)?;
+        let mut run = stream.endpoints(limits, limits);
+        run.sender
+            .try_send(PcmPacket {
+                offset: origin,
+                samples: wav.samples.to_vec().into_boxed_slice(),
+            })
+            .unwrap();
+        run.sender.finish();
+        stream.drive(run.worker);
+        assert!(
+            matches!(run.reader.try_next(),Delivery::Publication(p) if p.transcript==text && Some(p.stop)==c.stop())
+        );
+        assert!(
+            matches!(run.reader.try_next(),Delivery::Terminal(s) if matches!(s.status,SpeechStatus::Completed) && s.published_end==Some(origin+wav.samples.len() as u64))
+        );
+        assert!(matches!(run.reader.try_next(), Delivery::End));
+        for widths in [
+            &[16][..],
+            &[272],
+            &[1600],
+            &[7, 131, 10, 1001, 911, 993],
+            &[wav.samples.len()],
+        ] {
+            let mut stream = model.stream(origin, wav.sample_rate, options)?;
+            let mut offset = 0;
+            for &width in widths.iter().cycle() {
+                let end = wav.samples.len().min(offset + width);
+                stream.push(
+                    origin + offset as u64,
+                    &wav.samples[offset..end],
+                    || Ok(()),
+                    |_| anyhow::bail!("short clip emitted before EOF"),
+                )?;
+                offset = end;
+                if end == wav.samples.len() {
+                    break;
+                }
+            }
+            let mut delivered = false;
+            stream.finish(
+                || Ok(()),
+                |caption| {
+                    delivered = true;
+                    assert_eq!(caption.transcript, text);
+                    assert_eq!(Some(caption.stop), c.stop());
+                    assert_eq!(caption.coverage, origin..origin + wav.samples.len() as u64);
+                    let units = caption.units.unwrap();
+                    assert_eq!(units.len(), times.len());
+                    for (unit, time) in units.iter().zip(&times) {
+                        assert_eq!(unit.text, time.text);
+                        assert_eq!(
+                            unit.samples,
+                            origin + time.samples.start as u64..origin + time.samples.end as u64
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
+            assert!(delivered);
+        }
+    }
+    // Long silence exercises first delivery before EOF and the overlap-only
+    // prefix of the final partial window without requiring word alignment.
+    let frontend = &model.profile().frontend;
+    let rate = frontend.sampling_rate;
+    let size = frontend.max_audio_clip_s * rate as usize;
+    let overlap = frontend.overlap_chunk_second * rate as usize;
+    let tail = rate as usize;
+    let silence = vec![0.; size + tail];
+    let options = nxrt_engine::transcription::paired::SpeechOptions {
+        language: None,
+        mode: None,
+        timing: false,
+        max_window_samples: size.try_into()?,
+    };
+    let mut stream = model.stream(0, rate, options)?;
+    let mut windows = Vec::new();
+    stream.push(
+        0,
+        &silence,
+        || Ok(()),
+        |w| {
+            windows.push(w);
+            Ok(())
+        },
+    )?;
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].coverage, 0..size as u64);
+    stream.finish(
+        || Ok(()),
+        |w| {
+            windows.push(w);
+            Ok(())
+        },
+    )?;
+    assert_eq!(windows.len(), 2);
+    assert_eq!(
+        windows[1].context,
+        (size - overlap) as u64..silence.len() as u64
+    );
+    assert_eq!(windows[1].coverage, size as u64..silence.len() as u64);
+    for w in windows {
+        assert!(w.units.is_none());
+        let encoded = model.encode(
+            &silence[w.context.start as usize..w.context.end as usize],
+            rate,
+        )?;
+        let cursor = model.transcribe(&encoded, None, None)?;
+        assert_eq!(Some(w.stop), cursor.stop());
+        assert_eq!(w.transcript, model.text(&cursor)?);
     }
     Ok(())
 }

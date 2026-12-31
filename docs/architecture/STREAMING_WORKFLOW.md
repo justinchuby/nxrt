@@ -2,6 +2,30 @@
 
 Design proposal · companion to [the SDK design](SDK_DESIGN.md). Names in examples are proposed APIs. First ship the portable semantics in Rust. Bind them to Swift and Kotlin without requiring a mobile event loop in the engine.
 
+## Rust implementation status
+
+The [application transport](../../crates/nxrt-engine/src/application/transport.rs)
+has independent input and output credit. Take an epoch before trying an operation
+and wait on that epoch only after observing pending work or backpressure.
+Drop a lease to return its credit. Finish the sender to drain. Dropping an
+unfinished sender or the reader requests cancellation.
+
+[Paired speech](../../crates/nxrt-engine/src/transcription/paired/window.rs)
+offers windowed recognition through `SpeechModel::stream`. Supply contiguous
+normalized mono samples at the declared frontend rate and a source sample
+origin. Choose the maximum permitted window size before starting capture.
+Use `push` and consuming `finish` on the owner thread or use `endpoints`
+and `drive` with independent source and reader tasks. Each full window
+runs before EOF. Finish flushes new samples once and rejects a tail shorter
+than two feature frames including context. An empty source emits no windows.
+
+Each transcript and its optional aligned units describe the **whole context**.
+Display these as separate window results. Concatenating them would repeat
+overlapping speech. Only `coverage` advances the source clock. The terminal
+`published_end` records the last accepted result and does not permit replay.
+This API leaves continuous resampling and reconciliation of overlapping text
+for a higher-level caption driver.
+
 ## Start with a microphone
 
 A recorder sends 20 ms buffers. A recognizer needs context spanning many buffers. It may revise a phrase several times before assigning word times. A slow view updates twice per second. A user stops speaking, then closes the screen. Which data must survive?
