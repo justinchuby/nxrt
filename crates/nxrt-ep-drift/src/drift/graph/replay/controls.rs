@@ -36,69 +36,15 @@ fn controls(call: &str) -> Vec<(Fusion, usize)> {
     vec![(rule, 1)]
 }
 
-// The existing host adapter passes raw words to the backend. Rebuild each
-// physical port from its logical slot and byte range on *each* compilation.
-// In particular a disabled packed projection can use different bindings.
-pub(super) fn execute(
-    g: &Graph,
-    exe: &Executable,
-    status: &GraphIndexStatus,
-    bindings: &[InputBinding],
-    feeds: &[&[u8]],
-) -> anyhow::Result<Vec<Vec<f32>>> {
-    if feeds.is_empty() {
-        assert!(
-            g.inputs()
-                .iter()
-                .all(|&id| g.value(id).dtype() == DataType::Float32)
-        );
-    } else {
-        assert_eq!(feeds.len(), g.inputs().len());
-    }
-    let mut data = bindings
-        .iter()
-        .map(|(slot, bytes)| {
-            assert_eq!(bytes.start % 4, 0);
-            assert_eq!(bytes.end % 4, 0);
-            if feeds.is_empty() {
-                (bytes.start / 4..bytes.end / 4)
-                    .map(|i| (((i + slot * 3) % 19) as f32 - 9.) / 32.)
-                    .collect::<Vec<_>>()
-            } else {
-                feeds[*slot][bytes.clone()]
-                    .chunks_exact(4)
-                    .map(|word| f32::from_ne_bytes(word.try_into().unwrap()))
-                    .collect()
-            }
-        })
-        .collect::<Vec<_>>();
-    let first = data.len();
-    assert_eq!(
-        exe.outputs.len(),
-        g.outputs().len() + usize::from(status.checked)
-    );
-    assert!(!exe.outputs.is_empty());
-    data.extend(exe.outputs.iter().map(|t| vec![f32::NAN; t.bytes / 4]));
-    let inputs = (0..first).collect::<Vec<_>>();
-    let ids = (first..data.len()).collect::<Vec<_>>();
-    crate::drift::tests::decoder_block::host_run(exe, &mut data, &inputs, &ids)?;
-    // Checked gathers and expert routing append a private status word.
-    // Apply the runtime validator before comparing any public result.
-    if status.checked {
-        assert!(status.tensor_scatter_inputs.is_empty());
-        let flag = data.pop().unwrap();
-        assert_eq!(flag.len(), 1);
-        status.validate(&flag[0].to_ne_bytes(), &[])?;
-    }
-    Ok(data.split_off(first))
-}
+mod timing;
+use timing::Trial;
 
 pub(super) fn compare(
     g: &Graph,
     call: &str,
     arm: &str,
     expected: &[Vec<f32>],
-    actual: Vec<Vec<f32>>,
+    actual: &[Vec<f32>],
 ) {
     assert_eq!(expected.len(), actual.len());
     for (port, (x, y)) in expected.iter().zip(actual).enumerate() {
@@ -109,7 +55,7 @@ pub(super) fn compare(
             continue;
         }
         assert_eq!(g.value(g.outputs()[port]).dtype(), DataType::Float32);
-        for (i, (&a, b)) in x.iter().zip(y).enumerate() {
+        for (i, (&a, &b)) in x.iter().zip(y).enumerate() {
             if call == "PackedRhsScores" && a == f32::NEG_INFINITY {
                 assert_eq!(b, a, "{call} {arm} mask at {i}");
                 continue;
@@ -135,6 +81,7 @@ pub(super) fn check(
     limit: usize,
     feeds: &[&[u8]],
 ) -> anyhow::Result<Option<Vec<Vec<f32>>>> {
+    let runs = timing::runs();
     let run = |disabled: Option<Fusion>| -> anyhow::Result<_> {
         let policy = Ablation::default()
             .with_registry(Rules::RULES)
@@ -143,20 +90,14 @@ pub(super) fn check(
         let mut api = api.clone();
         api.ablation = policy.clone();
         let device = Device::open_device(api, 0)?;
-        let (exe, status, bindings, rows) =
-            compile_graph(&|_| false, &device, g, limit, &[], None)?;
+        let trial = Trial::compile(&device, g, limit, feeds, call)?;
         assert_eq!(policy.partitions().len(), 1, "{call}");
-        let outputs = if matches!(call, "AffineProjection" | "AffineEmbedding") {
-            None
-        } else {
-            assert!(rows.is_empty());
-            Some(execute(g, &exe, &status, &bindings, feeds)?)
-        };
-        Ok((policy, outputs))
+        Ok((policy, trial))
     };
-    let (on, expected) = run(None)?;
+    let (on, mut active) = run(None)?;
+    let expected = active.as_ref().map(|t| t.results().to_vec());
     for (rule, hits) in controls(call) {
-        let (off, actual) = run(Some(rule.clone()))?;
+        let (off, mut disabled) = run(Some(rule.clone()))?;
         let a = on.snapshot().remove(&rule).unwrap_or_default();
         let b = off.snapshot().remove(&rule).unwrap_or_default();
         let proposals = if rule.descriptor().2 == "private" {
@@ -186,8 +127,32 @@ pub(super) fn check(
             assert_ne!(on.partitions(), off.partitions(), "{call} {:?}", rule.key());
         }
         if let Some(values) = &expected {
-            compare(g, call, rule.key().1, values, actual.unwrap());
+            let active = active.as_mut().unwrap();
+            let disabled = disabled.as_mut().unwrap();
+            compare(g, call, rule.key().1, values, disabled.results());
+            if let Some(runs) = runs {
+                timing::measure(g, call, rule.key().1, values, runs, active, Some(disabled))?;
+            }
         }
     }
     Ok(expected)
+}
+
+pub(super) fn reload(
+    device: &Device,
+    g: &Graph,
+    call: &str,
+    limit: usize,
+    feeds: &[&[u8]],
+    baseline: Option<Vec<Vec<f32>>>,
+) -> anyhow::Result<()> {
+    let trial = Trial::compile(device, g, limit, feeds, call)?;
+    if let Some(values) = baseline {
+        let mut trial = trial.unwrap();
+        compare(g, call, "reload", &values, trial.results());
+        if let Some(runs) = timing::runs() {
+            timing::measure(g, call, "reload", &values, runs, &mut trial, None)?;
+        }
+    }
+    Ok(())
 }

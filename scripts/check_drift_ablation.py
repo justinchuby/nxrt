@@ -592,9 +592,50 @@ def run_suite(args, root):
         raise SystemExit("\n".join(failures))
 
 
+def replay_summary(path):
+    """Summarize a serial Rust replay run. Reuse each reload only within its fixture."""
+    text = path.read_text()
+    if "test result: ok. 29 passed; 0 failed" not in text:
+        raise ValueError("expected the complete 29-test replay list")
+    rows, pending, calls, counts = {}, {}, set(), set()
+    fixtures = 0
+    for line in text.splitlines():
+        if "drift-replay-ns " not in line:
+            continue
+        call, rule, arm, runs, compile_ns, first, median, p95 = line.split("drift-replay-ns ")[1].split()
+        counts.add(int(runs))
+        sample = tuple(int(v) / 1000 for v in (compile_ns, first, median, p95))
+        if min(sample) <= 0 or sample[2] > sample[3] or int(runs) < 1:
+            raise ValueError(f"invalid timing for {call}/{rule}")
+        if arm != "reload":
+            if arm not in ("enabled", "disabled") or arm in pending.get((call, rule), {}):
+                raise ValueError(f"invalid or repeated arm for {call}/{rule}")
+            pending.setdefault((call, rule), {})[arm] = sample
+            continue
+        if rule != "reload" or not pending:
+            raise ValueError(f"unpaired reload for {call}")
+        for (source, key), pair in pending.items():
+            if source != call or set(pair) != {"enabled", "disabled"}:
+                raise ValueError(f"incomplete pair for {source}/{key}")
+            rows.setdefault(key, []).append((pair["enabled"], pair["disabled"], sample))
+        pending.clear()
+        calls.add(call)
+        fixtures += 1
+    if pending or len(counts) != 1 or (len(calls), fixtures, len(rows), sum(map(len, rows.values()))) != (15, 32, 19, 40):
+        raise ValueError("expected one complete serial replay matrix with a uniform run count")
+    for rule, cases in sorted(rows.items()):
+        def triple(col):
+            return " / ".join(f"{statistics.median(c[i][col] for c in cases):.1f}" for i in range(3))
+
+        ratios = [active[2] / off[2] for active, off, _ in cases]
+        print(f"| {rule} | {len(cases)} | {triple(0)} | {triple(1)} | {triple(2)} | "
+              f"{min(ratios):.2f}–{max(ratios):.2f} |")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     family = parser.add_mutually_exclusive_group()
+    family.add_argument("--replay-log", type=Path, help="summarize a complete serial Metal replay timing log")
     family.add_argument("--immutable-calls", action="store_true",
                         help="check private reductions and gates with fixed parameter inputs")
     family.add_argument("--terminal-math", action="store_true",
@@ -606,6 +647,12 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-bench", help="paired comparison baseline nxrt-bench (A)")
     parser.add_argument("--baseline-library", help="paired comparison baseline Drift plugin (A)")
     options = parser.parse_args()
+    if options.replay_log:
+        if any((options.fixtures, options.bench, options.library, options.runs,
+                options.baseline_bench, options.baseline_library)):
+            parser.error("--replay-log reads a saved test log and takes no benchmark options")
+        replay_summary(options.replay_log)
+        raise SystemExit(0)
     if options.baseline_bench or options.baseline_library:
         if not (options.baseline_bench and options.baseline_library and
                 options.runs > 0 and not options.fixtures):

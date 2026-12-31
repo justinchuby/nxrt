@@ -79,13 +79,7 @@ pub(in crate::drift) fn bound_with_inputs(
     // Exercise the actual compiler entry. Fixture execution below uses a
     // different device and can also exercise lazy binding or row validation.
     let before = plan::DISCOVERIES.with(|n| n.get());
-    let (exe, status, bindings, rows) =
-        compile_graph(&|_| false, &device, &graph, limit, &[], None)?;
-    if let Some(baseline) = baseline {
-        assert!(rows.is_empty());
-        let actual = controls::execute(&graph, &exe, &status, &bindings, feeds)?;
-        controls::compare(&graph, expected, "reload", &baseline, actual);
-    }
+    controls::reload(&device, &graph, expected, limit, feeds, baseline)?;
     anyhow::ensure!(
         plan::DISCOVERIES.with(|n| n.get()) == before,
         "rediscovered {expected} after deserialization: {ops:?}"
