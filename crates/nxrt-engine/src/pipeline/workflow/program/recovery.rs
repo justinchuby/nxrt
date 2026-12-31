@@ -14,11 +14,28 @@ impl BranchState {
     }
 }
 impl ProgramRuntime {
+    fn recovery_value<'a>(&self, slots: &'a StateSlots, key: &str) -> Result<&'a StateValue> {
+        let input = self.state.inputs.get(key).with_context(|| {
+            format!("state.{key}: prepare the entire recovery group before taking a cut")
+        })?;
+        let value = slots
+            .get(key)
+            .with_context(|| format!("state.{key}: supply a complete recovery snapshot"))?;
+        input.validate(value).with_context(|| {
+            format!("state.{key}: incompatible recovery value, use the original owner and schema")
+        })?;
+        Ok(value)
+    }
     fn cut(&self, root: &str, fork: bool) -> Result<Checkpoint> {
         let scope = self.resolved.declaration().recovery_slots(root, fork)?;
+        let slots = self
+            .state
+            .slots
+            .as_deref()
+            .context("bind the recovery group before checkpointing")?;
         let values = scope
             .into_iter()
-            .map(|k| Ok((k, self.state(k)?.clone())))
+            .map(|k| Ok((k, self.recovery_value(slots, k)?.clone())))
             .collect::<Result<Vec<_>>>()?;
         Ok(Checkpoint {
             owner: self.owner.clone(),
@@ -41,16 +58,16 @@ impl ProgramRuntime {
             .resolved
             .declaration()
             .recovery_slots(&snapshot.root, false)?;
-        let mut next = vec![];
-        for k in self.resolved.declaration().document().state.keys() {
-            let value = if closure.contains(k.as_str()) {
-                snapshot.slots.get(k)?
-            } else if let Ok(t) = self.state(k) {
-                t
-            } else {
-                continue;
-            };
-            next.push((k.as_str(), value.clone()));
+        // Stage every participant before swapping the committed bundle. A
+        // missing dependency must fail even if it has no prepared consumer.
+        let mut next = Vec::with_capacity(self.state.inputs.len());
+        for key in &closure {
+            next.push((*key, self.recovery_value(&snapshot.slots, key)?.clone()));
+        }
+        for key in self.state.inputs.keys() {
+            if !closure.contains(key.as_str()) {
+                next.push((key.as_str(), self.state(key)?.clone()));
+            }
         }
         self.state.slots = Some(Arc::new(StateSlots::new(&next)?));
         Ok(())

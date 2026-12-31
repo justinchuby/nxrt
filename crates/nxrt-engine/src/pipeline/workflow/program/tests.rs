@@ -1,6 +1,7 @@
 use super::*;
 mod completion;
 mod host;
+mod recovery_groups;
 use nxrt_ir::{Attribute, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 const FORECAST: &str = include_str!("../../../../../../specs/inference/examples/forecast.yaml");
 const CLASSIFY: &str = include_str!("../../../../../../specs/inference/examples/classify.yaml");
