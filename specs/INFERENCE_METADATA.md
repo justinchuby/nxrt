@@ -2,11 +2,13 @@
 
 **Target contract · v3** · [Architecture](../docs/architecture/INFERENCE_METADATA.md) · [Workflow Functions](inference/FUNCTIONS.md) · [Application Interface Contract](inference/INTERFACES.md)
 
-This is a breaking design for the next reader. The shipped parser,
-[generated schema](../schema/README.md) and authoring tools implement
-[v2](INFERENCE_METADATA_V2.md). They must reject v3 until implemented.
-The YAML examples are metadata fixtures. Supply matching graph test
-doubles for execution. No weights or graph binaries are bundled.
+The [Rust program reader](../crates/nxrt-metadata/src/program/mod.rs)
+checks v3 declarations, lexical scopes, bindings and expansion budgets.
+Use the same checks on programmatic declarations with `Document::check`.
+This step does not prove graph signatures, available capabilities or execution.
+The package entry points, [published schema](../schema/README.md) and
+importers still target [v2](INFERENCE_METADATA_V2.md) during cutover.
+The YAML examples supply metadata only. Supply matching graphs for execution.
 
 A package describes a computation a compatible host can execute offline.
 The test of portability is whether a new composition of supported operations

@@ -5,7 +5,10 @@
 These are target documents for the next reader. Each first line identifies the source
 in the repository. Resolve artifact paths in the corresponding model package.
 The YAML files do not redistribute weights, drivers or generated opaque graphs.
-The current v2 CLI must reject them.
+The current v2 CLI must reject them. Run `bazelisk test //:nxrt-metadata-test-programs`
+to check the v3 declarations against the Rust schema, validate lexical scope
+and compare typed documents after a JSON round trip. Signature resolution,
+execution and parity require separate evidence.
 
 The 27 numbered catalogue entries, three integration fixtures and 21 Mobile
 workflows give 51 documents and 63 peer programs. This covers the maintained
