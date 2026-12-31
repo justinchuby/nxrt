@@ -46,13 +46,14 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
    operations as standalone CUDA `Add` and `Gelu`; directly dispatched contrib
    GELU retains its existing arithmetic.
 
-4. **Phased retirement of legacy EP-side `com.microsoft` kernels.**
-   Existing EP kernels for non-trivial contrib ops (`MatMulNBits`,
-   `GroupQueryAttention`, `PagedAttention`, `QMoE`,
-   etc.) remain supported while models still carry them and are phased out only
-   once equivalent standard-ONNX lowering plus EP-side fusion achieves verified
-   numerical parity with no performance regression. Lowerable ops are lowered
-   immediately before EP handoff.
+4. **CPU has no contrib registrations.**
+   The Native CPU registry and the descriptors exported by the raw ORT
+   plugin both exclude every `com.microsoft` key. Source models enter through
+   Native session preparation. An unmodified ORT host can assign a source
+   operator to its own implementation. Provider-specific kernels produced
+   during Native compilation stay out of ORT's capability list. Unsupported
+   variants can remain unclaimed. The source shape handlers still describe
+   legacy files. CUDA separately opts into recovery for its existing kernels.
 
 ## 2. Pre-EP Lowering Table (`MicrosoftDomainLowering`)
 
@@ -77,6 +78,8 @@ when `allow_opset_bump = false`):
 
 | Ingress op (`com.microsoft` opset 1) | Lowered target | Required opset | Guards / exactness notes |
 | --- | --- | --- | --- |
+| `GroupQueryAttention` | Reshape, Transpose, optional RotaryEmbedding, TensorScatter, Where, Attention | 29 | Separate or packed QKV with known head width. Keep physical capacity separate from valid lengths. A head sink adds a zero K/V row and an additive score outside the causal window. |
+| `MoE`, `QMoE` | TopK, Gather, optional Unpack and DequantizeLinear, MatMul, activation, weighted ReduceSum | 29 | Select experts before decoding the banks. Support floating banks and blockwise integer weights with 1, 2, 4 or 8 bits. Preserve explicit aggregation and optional normalization. |
 | `MultiHeadAttention`, `Attention` | Attention, optional QKV projection, Slice, additive mask and cache plane operations | 29 | CPU uses the standard attention kernel. Narrow inputs widen to FP32. Raw padding masks apply the configured additive penalty. Projected caches split and rejoin along axis zero. |
 | `PackedMultiHeadAttention` | Range over cumulative lengths, Equal segment mask, Attention | 29 | Separate token-major Q/K/V without bias. Offsets describe the padded input layout. The packed output depends only on cumulative lengths. CPU recovers PackedVarlenAttention when the mask is private. An observed mask requires quadratic space. |
 | `MatMulNBits` | Unpack, Reshape, optional Slice, DequantizeLinear, Transpose, MatMul and optional Add | 29 | UINT8 blocks of 2/4/8-bit weights. Narrow operands widen to FP32 before accumulation. A bias inside the projection precedes the final Cast. Indexed groups use matching Gather on scales and zero points. |
@@ -112,6 +115,17 @@ shared shape contracts. A failed proof leaves the standard expression intact.
 The distance rule avoids materializing the broadcast difference when its
 intermediates have no other readers. The FP64 LU implementation now serves
 `pkg.torch.aten::linalg_inv`.
+
+`GroupedAttentionFusion` derives candidate ports from standard attention
+and checks them against a fresh expansion containing only shapes and small
+constants. The proof checks shared values, folded static extents, attributes,
+and published K/V. Selection rejects unaccounted readers. A visible attention
+mask therefore keeps the portable calculation. The Native cache planner
+recognizes the recovered GQA port contract for capacity and alias checks.
+`SelectedExpertsFusion` requires a single routing decision across all
+gathered projections. A visible TopK output prevents absorption. The CPU
+targets are `SelectedExperts` and `SelectedQuantizedExperts`. The latter
+retains the lazy expert-bank delivery contract.
 
 CPU residual calls use dense output slots. Two outputs always mean the
 normalized value and residual sum. Three outputs carry both statistics,

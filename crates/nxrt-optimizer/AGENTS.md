@@ -54,3 +54,8 @@ Generate body calls with `Selection::rewrite_calls`. Keep the returned batch
 tied to the originating selection, including binding-time extensions. Consume
 it with `finish` before publishing the rewritten graph. Reject duplicate,
 consumed and unknown anchors before touching the destination arena.
+
+Keep source-domain expansion independent of provider registration. Test the
+portable graph without recovery. Provider-selected recovery must prove the
+actual standard operators, attributes, constant values and exposed results
+even when a graph was authored without the source operator.

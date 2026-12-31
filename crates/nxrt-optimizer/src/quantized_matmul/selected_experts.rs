@@ -381,7 +381,14 @@ impl Region<'_> {
             let [_, _, D(h)] = g.value(x).shape() else {
                 return None;
             };
-            self.ints(dims, &[usize::MAX, *h])?;
+            if !self
+                .constant(dims, Int64, &[D(2)])?
+                .iter()
+                .copied()
+                .eq([-1, *h as i64].into_iter().flat_map(i64::to_le_bytes))
+            {
+                return None;
+            }
             if let Some(s) = self.op(shape, "Shape", 0) {
                 if s.inputs() != [Some(x)] {
                     return None;

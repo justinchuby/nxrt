@@ -174,7 +174,7 @@ use DataType::{Float32, Int64};
 use Dim::Static as D;
 
 impl Builder<'_> {
-    fn slice_channels(&mut self, x: ValueId, start: usize, len: usize) -> ValueId {
+    pub(super) fn slice_channels(&mut self, x: ValueId, start: usize, len: usize) -> ValueId {
         let mut shape = self.g.value(x).shape().to_vec();
         let axis = self.ints(&[shape.len() - 1]);
         *shape.last_mut().unwrap() = D(len);
@@ -202,7 +202,7 @@ impl Builder<'_> {
             HashMap::new(),
         )
     }
-    fn flatten_heads(&mut self, x: ValueId, width: usize) -> ValueId {
+    pub(super) fn flatten_heads(&mut self, x: ValueId, width: usize) -> ValueId {
         let shape = self.g.value(x).shape();
         let (b, h, t, d) = (shape[0], shape[1], shape[2], shape[3]);
         let x = self.op(
@@ -221,7 +221,7 @@ impl Builder<'_> {
             HashMap::new(),
         )
     }
-    fn extent(&mut self, x: ValueId, axis: usize) -> ValueId {
+    pub(super) fn extent(&mut self, x: ValueId, axis: usize) -> ValueId {
         let rank = self.g.value(x).shape().len();
         let shape = self.op("Shape", &[x], Int64, vec![D(rank)], HashMap::new());
         let index = self.scalar(Int64, (axis as i64).to_le_bytes().to_vec());
@@ -239,7 +239,7 @@ impl Builder<'_> {
             )
         })
     }
-    fn ending(&mut self, x: ValueId, y: ValueId, ty: DataType) {
+    pub(super) fn ending(&mut self, x: ValueId, y: ValueId, ty: DataType) {
         let op = if ty == Float32 {
             make_default_node(
                 "Identity",

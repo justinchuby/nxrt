@@ -32,6 +32,7 @@ mod builder;
 use builder::Builder;
 mod attention;
 pub(crate) mod experts;
+pub(crate) mod grouped;
 mod packed;
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
 /// Opset 13 covers FP32/FP16/BF16/FP64 `Add`, `Mul`, `MatMul`, `Relu`,
@@ -153,6 +154,15 @@ impl OptimizationPass for MicrosoftDomainLowering {
                 })?;
             }
             let lowered_opset = match op_type.as_str() {
+                "GroupQueryAttention" => self.try_lower(
+                    graph,
+                    id,
+                    initial_default_opset,
+                    29,
+                    &captured,
+                    &mut emitted,
+                    grouped::lower,
+                ),
                 "MoE" | "QMoE" => self.try_lower(
                     graph,
                     id,

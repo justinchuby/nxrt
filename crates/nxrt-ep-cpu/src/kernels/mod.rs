@@ -108,7 +108,7 @@ static FLOAT_DTYPES: &[DataType] = &[
 /// Fail-closed default: only f32.
 static F32_ONLY: &[DataType] = &[DataType::Float32];
 
-/// Every dtype that appears on a `com.microsoft::MatMulNBits` edge.
+/// Every dtype used by a recovered block projection.
 ///
 /// This op is block-quantized, so it is *inherently* mixed-dtype: `A`, `scales`,
 /// the optional `bias` and `Y` are float, `B` and the optional `zero_points` are
@@ -364,7 +364,7 @@ pub fn input_dtype_constraints_for_op(
         ("MatMulInteger", "") => INTEGER_SLOTS,
         ("QLinearMatMul", "") => QLINEAR_MATMUL_SLOTS,
         ("RotaryEmbedding", "") => ONNX_ROTARY_SLOTS,
-        ("GroupQueryAttention", "com.microsoft") => GQA_SLOTS,
+        ("GroupQueryAttention", nxrt_ir::RUNTIME_DOMAIN) => GQA_SLOTS,
         ("SelectedQuantizedExperts", nxrt_ir::RUNTIME_DOMAIN) => QMOE_SLOTS,
         ("DFT", "") => DFT_SLOTS,
         ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => WINDOW_SLOTS,
@@ -722,11 +722,11 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("DFT", "") => DFT_DTYPES,
         ("STFT", "") => STFT_DTYPES,
 
-        // com.microsoft contrib ops.
+        // Native results of provider-selected standard subgraphs.
         ("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN)
         | ("FusedGemm", nxrt_ir::RUNTIME_DOMAIN)
         | ("FusedAttention", nxrt_ir::RUNTIME_DOMAIN)
-        | ("GroupQueryAttention", "com.microsoft")
+        | ("GroupQueryAttention", nxrt_ir::RUNTIME_DOMAIN)
         | ("ResidualLayerNormalization", nxrt_ir::RUNTIME_DOMAIN)
         | ("ResidualRmsNormalization", nxrt_ir::RUNTIME_DOMAIN)
         | ("BlockwiseEmbedding", nxrt_ir::RUNTIME_DOMAIN) => FLOAT_DTYPES,
@@ -1694,8 +1694,8 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_attention::FusedAttentionFactory::new(backend)),
     );
-    rec.register(
-        OpKey::new("GroupQueryAttention", "com.microsoft", 1),
+    rec.register_native_only(
+        OpKey::new("GroupQueryAttention", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(group_query_attention::GroupQueryAttentionFactory),
     );
@@ -4305,9 +4305,10 @@ mod tests {
             reg.lookup("CompressedSparseAttention", nxrt_ir::RUNTIME_DOMAIN, 1)
                 .is_some()
         );
+        assert!(reg.keys().all(|k| k.domain != "com.microsoft"));
         assert!(reg.lookup("Conv", "", 29).is_some());
         assert!(
-            reg.lookup("GroupQueryAttention", "com.microsoft", 1)
+            reg.lookup("GroupQueryAttention", nxrt_ir::RUNTIME_DOMAIN, 1)
                 .is_some()
         );
         assert!(

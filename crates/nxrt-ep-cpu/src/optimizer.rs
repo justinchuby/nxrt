@@ -129,6 +129,9 @@ pub(crate) fn cpu_sparse_preparation_passes() -> Vec<Box<dyn OptimizationPass>> 
 
 pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
+        Box::new(nxrt_optimizer::grouped_attention::GroupedAttentionFusion {
+            domain: nxrt_ir::RUNTIME_DOMAIN,
+        }),
         Box::new(nxrt_optimizer::quantized_matmul::SelectedExpertsFusion {
             domain: nxrt_ir::RUNTIME_DOMAIN,
             floating: Some("SelectedExperts"),

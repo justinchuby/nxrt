@@ -6297,12 +6297,6 @@ const ASSIGNMENT_FIXTURES: &[(&str, &str)] = &[
     ("transpose_assignment_f32", "Transpose"),
     ("kv_concat_assignment_f32", "Concat"),
     ("kv_scatternd_assignment_f32", "ScatterND"),
-    ("gqa_assignment_f32", "GroupQueryAttention"),
-    // `position_ids` is GQA's optional input *9*. Leaving that slot off the
-    // per-slot dtype table sent a `do_rotary` node with explicit int64
-    // positions to ORT even after the `seqlens_k` / `total_sequence_length`
-    // slots were fixed, so it gets its own row rather than being assumed.
-    ("gqa_rotary_pos_assignment_f32", "GroupQueryAttention"),
     ("trilu_assignment_f32", "Trilu"),
     ("scatter_elements_assignment_f32", "ScatterElements"),
 ];
@@ -9804,58 +9798,107 @@ fn plugin_path_ab_vs_plain_ort() {
     }
 }
 
-/// float32 `com.microsoft::RotaryEmbedding` and `GroupQueryAttention` execute
-/// on *this* EP and agree with ORT's own CPU kernels.
-///
-/// Assignment alone is not the guarantee the policy asks for: a node can be
-/// claimed and then compute the wrong thing, which is strictly worse than the
-/// deferral it replaced. These two ops are the ones that were being handed to
-/// ORT until the per-slot dtype tables landed, so they are the two that most
-/// need their arithmetic checked against the implementation they displaced.
-///
-/// The baseline is a second session over the *same* model file with our EP
-/// simply not appended, so ORT resolves both nodes to its own contrib CPU
-/// kernels. Same bytes in, so any difference is ours.
+/// The raw plugin leaves source-domain schemas to ORT. Run the same
+/// legacy file via Native, including cache outputs and explicit positions.
 #[test]
-fn rope_and_gqa_execute_on_our_ep_and_match_ort_numerics() {
+fn native_grouped_attention_matches_ort() {
+    use nxrt_ir::DataType;
+    use nxrt_session::{InferenceSession, Tensor};
     let _lock = lock_ort_ep();
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-
-    for (fixture, op) in [("gqa_assignment_f32", "GroupQueryAttention")] {
-        let model_path = PathBuf::from(manifest_dir)
+    for fixture in ["gqa_assignment_f32", "gqa_rotary_pos_assignment_f32"] {
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("tests/fixtures/{fixture}/model.onnx.textproto"));
         let reg = format!("cpu_ep_num_{fixture}");
-
         let Some((_lib, api, env, opts, session)) =
-            (unsafe { conformance_setup(&reg, &model_path, true) })
+            (unsafe { conformance_setup(&reg, &model_path, false) })
         else {
-            eprintln!("*** SKIPPED: {fixture} numerics — ORT or EP cdylib not found ***");
             return;
         };
-
+        let mut native = InferenceSession::load(&model_path).unwrap();
+        let graph = native.graph();
+        assert!(
+            graph.nodes().values().any(
+                |p| p.domain() == nxrt_ir::RUNTIME_DOMAIN && p.op_type == "GroupQueryAttention"
+            ),
+            "{fixture}"
+        );
+        // Own the storage until both runs finish and ORT releases the views.
+        let mut seed = 3u32;
+        let mut payloads: Vec<_> = graph
+            .inputs()
+            .iter()
+            .map(|&id| {
+                let v = graph.value(id);
+                let name = v.name.clone().unwrap();
+                let shape = nxrt_ir::as_static_shape(v.shape()).unwrap();
+                let (bytes, kind) = match name.as_str() {
+                    "seqlens_k" => (
+                        1023i32.to_le_bytes().to_vec(),
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                    ),
+                    "total_sequence_length" => (
+                        1024i32.to_le_bytes().to_vec(),
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                    ),
+                    "position_ids" => (
+                        1023i64.to_le_bytes().to_vec(),
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                    ),
+                    _ => (
+                        (0..shape.iter().product::<usize>())
+                            .flat_map(|_| {
+                                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                ((seed >> 8) as f32 / (1u32 << 23) as f32 - 1.).to_le_bytes()
+                            })
+                            .collect(),
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    ),
+                };
+                let tensor = Tensor::from_raw(v.dtype(), shape, &bytes).unwrap();
+                (name, tensor, bytes, kind)
+            })
+            .collect();
         unsafe {
-            let info = query_ep_assignment(api, session);
             assert!(
-                info.ops_on_our_ep().contains(&op),
-                "{fixture}: '{op}' must execute here, not on ORT's CPU EP; got {:?}",
-                info.assignments
+                !query_ep_assignment(api, session)
+                    .ops_on_our_ep()
+                    .contains(&"GroupQueryAttention")
             );
-
-            let (names, mut inputs, output_names) = attention_fixture_inputs(api, fixture);
-            let ours = run_and_collect_f32(api, session, &names, &inputs, &output_names);
-
-            // Same model, same bytes, but ORT resolves the node itself.
-            let mut base_opts: *mut ort::OrtSessionOptions = ptr::null_mut();
-            let status = ((*api).CreateSessionOptions.unwrap())(&mut base_opts);
-            check_status(api, status, "CreateSessionOptions(baseline)");
-            let mut base_session: *mut ort::OrtSession = ptr::null_mut();
-            let status =
-                ort_session::create_session(api, env, base_opts, &model_path, &mut base_session);
-            check_status(api, status, "CreateSession(baseline)");
-            let theirs = run_and_collect_f32(api, base_session, &names, &inputs, &output_names);
-            ((*api).ReleaseSession.unwrap())(base_session);
-            ((*api).ReleaseSessionOptions.unwrap())(base_opts);
-
+            let mut inputs: Vec<_> = payloads
+                .iter_mut()
+                .map(|(_, t, b, k)| {
+                    make_raw_tensor(
+                        api,
+                        b,
+                        &t.shape.iter().map(|&v| v as i64).collect::<Vec<_>>(),
+                        *k,
+                    )
+                })
+                .collect();
+            let feeds: Vec<_> = payloads
+                .iter()
+                .map(|(name, t, _, _)| (name.as_str(), t))
+                .collect();
+            let names: Vec<_> = feeds.iter().map(|a| a.0).collect();
+            let ours: Vec<Vec<f32>> = native
+                .run(&feeds)
+                .unwrap()
+                .iter()
+                .map(|v| {
+                    assert_eq!(v.dtype, DataType::Float32);
+                    v.as_bytes()
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                        .collect()
+                })
+                .collect();
+            let theirs = run_and_collect_f32(
+                api,
+                session,
+                &names,
+                &inputs,
+                &["output", "present_key", "present_value"],
+            );
             assert_eq!(ours.len(), theirs.len(), "{fixture}: output count differs");
             for (idx, (a, b)) in ours.iter().zip(theirs.iter()).enumerate() {
                 assert_eq!(
@@ -9895,95 +9938,6 @@ fn rope_and_gqa_execute_on_our_ep_and_match_ort_numerics() {
                 ((*api).ReleaseValue.unwrap())(v);
             }
             conformance_teardown(api, env, opts, session, &reg);
-        }
-    }
-}
-
-/// Deterministic inputs for the attention fixtures, in each model's slot order.
-///
-/// The tensors are leaked rather than returned by value because ORT borrows the
-/// caller's buffers: `CreateTensorWithDataAsOrtValue` does not copy, so the
-/// backing storage has to outlive every `Run` that reads it.
-unsafe fn attention_fixture_inputs(
-    api: *const ort::OrtApi,
-    fixture: &str,
-) -> (
-    Vec<&'static str>,
-    Vec<*mut ort::OrtValue>,
-    Vec<&'static str>,
-) {
-    // A cheap deterministic spread in [-1, 1) that is not periodic in the head
-    // dimension, so a transposed or mis-strided read cannot look correct.
-    let fill = |n: usize, seed: u32| -> &'static mut [f32] {
-        let mut s = seed | 1;
-        let v: Vec<f32> = (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                ((s >> 8) as f32 / (1u32 << 23) as f32) - 1.0
-            })
-            .collect();
-        Box::leak(v.into_boxed_slice())
-    };
-    unsafe {
-        match fixture {
-            "rotary_assignment_f32" => {
-                let (b, s, h, d) = (1i64, 1i64, 32i64, 128i64);
-                let x = make_float_tensor(api, fill((b * s * h * d) as usize, 7), &[b, s, h * d]);
-                let pos = Box::leak(vec![17i64].into_boxed_slice());
-                let pos_bytes = std::slice::from_raw_parts_mut(
-                    pos.as_mut_ptr().cast::<u8>(),
-                    std::mem::size_of_val(pos),
-                );
-                let pos_v = make_raw_tensor(
-                    api,
-                    pos_bytes,
-                    &[b, s],
-                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
-                );
-                let cos = make_float_tensor(api, fill((2048 * d / 2) as usize, 11), &[2048, d / 2]);
-                let sin = make_float_tensor(api, fill((2048 * d / 2) as usize, 13), &[2048, d / 2]);
-                (
-                    vec!["input", "position_ids", "cos_cache", "sin_cache"],
-                    vec![x, pos_v, cos, sin],
-                    vec!["output"],
-                )
-            }
-            "gqa_assignment_f32" => {
-                let (b, s, h, kv, d, p) = (1i64, 1i64, 32i64, 8i64, 128i64, 1023i64);
-                let q = make_float_tensor(api, fill((b * s * h * d) as usize, 3), &[b, s, h * d]);
-                let k = make_float_tensor(api, fill((b * s * kv * d) as usize, 5), &[b, s, kv * d]);
-                let v = make_float_tensor(api, fill((b * s * kv * d) as usize, 9), &[b, s, kv * d]);
-                let pk =
-                    make_float_tensor(api, fill((b * kv * p * d) as usize, 21), &[b, kv, p, d]);
-                let pv =
-                    make_float_tensor(api, fill((b * kv * p * d) as usize, 23), &[b, kv, p, d]);
-                // seqlens_k is the *past* length (ORT adds the new token), and
-                // total_sequence_length must equal max(seqlens_k) + 1.
-                // Leaked for the same reason as the float buffers: ORT keeps a
-                // pointer into them for the life of the value, so a temporary
-                // would dangle by the time `Run` reads it.
-                let seqlens =
-                    make_int32_tensor(api, Box::leak(vec![p as i32].into_boxed_slice()), &[b]);
-                let total = make_int32_tensor(
-                    api,
-                    Box::leak(vec![(p + 1) as i32].into_boxed_slice()),
-                    &[1],
-                );
-                (
-                    vec![
-                        "query",
-                        "key",
-                        "value",
-                        "past_key",
-                        "past_value",
-                        "seqlens_k",
-                        "total_sequence_length",
-                    ],
-                    vec![q, k, v, pk, pv, seqlens, total],
-                    vec!["output", "present_key", "present_value"],
-                )
-            }
-            other => panic!("attention_fixture_inputs: no inputs defined for {other}"),
         }
     }
 }
@@ -10044,52 +9998,18 @@ unsafe fn run_and_collect_f32(
     }
 }
 
-/// Configurations these kernels cannot compute, each declined at *claim* time
-/// with the session still loading.
-///
-/// Every row is a **capability** answer rather than a performance one, and each
-/// mirrors a rejection its kernel factory raises. The mirroring is what matters:
-///
-///   * decline at claim time  → ORT runs it, model works, we owe a kernel;
-///   * claim and fail in the factory → `CreateSession` dies and **no fallback
-///     recovers**, because ORT has already compiled the node onto this EP.
-///
-/// Making these ops reachable at all is what created the second possibility, so
-/// this test pins the first. ORT's CPU EP runs all three configurations below,
-/// which is why claiming-then-failing would take a model that works today and
-/// make it unloadable.
-///
-/// | fixture | limit | where the factory raises it |
-/// |---|---|---|
-/// | `qmoe_columnwise_f32` | `block_size` absent → column-wise quantization | `qmoe.rs` |
-/// | `moe_sparse_mixer_f32` | `use_sparse_mixer=1` (Phi-3.5-MoE / GRIN-MoE) | `moe.rs` |
-/// | `gqa_smooth_softmax_f32` | `smooth_softmax=1` (attention sink) | `group_query_attention.rs` |
-///
-/// They are deliberately *not* in `ASSIGNMENT_FIXTURES`: they are the documented
-/// exceptions, and each should stop being one as soon as its kernel exists.
+/// The plugin must defer raw contrib nodes even when their attributes
+/// also prevent Native from expanding them into a supported standard graph.
 #[test]
-fn factory_only_capability_limits_are_declined_at_claim_time() {
-    const CASES: &[(&str, &str, &str)] = &[
-        (
-            "qmoe_columnwise_f32",
-            "QMoE",
-            "`qmoe::unsupported_reason` (column-wise quantization)",
-        ),
-        (
-            "moe_sparse_mixer_f32",
-            "MoE",
-            "`moe::unsupported_reason` (use_sparse_mixer=1)",
-        ),
-        (
-            "gqa_smooth_softmax_f32",
-            "GroupQueryAttention",
-            "`group_query_attention::unsupported_reason` (smooth_softmax=1)",
-        ),
+fn unsupported_source_variants_stay_with_ort() {
+    const CASES: &[(&str, &str)] = &[
+        ("qmoe_columnwise_f32", "QMoE"),
+        ("moe_sparse_mixer_f32", "MoE"),
+        ("gqa_smooth_softmax_f32", "GroupQueryAttention"),
     ];
-
     let _lock = lock_ort_ep();
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    for (fixture, op, guard) in CASES {
+    for (fixture, op) in CASES {
         let model_path = PathBuf::from(manifest_dir)
             .join(format!("tests/fixtures/{fixture}/model.onnx.textproto"));
         let reg = format!("cpu_ep_claim_time_{fixture}");
@@ -10107,9 +10027,7 @@ fn factory_only_capability_limits_are_declined_at_claim_time() {
             let ours = info.ops_on_our_ep();
             assert!(
                 !ours.contains(op),
-                "{fixture}: {op} was claimed, but the kernel factory rejects this \
-                 configuration, which kills the session outright rather than falling back. \
-                 Decline it in {guard}, or implement the missing path. Got: {:?}",
+                "{fixture}: raw source op {op} unexpectedly claimed. Assignments {:?}",
                 info.assignments
             );
             eprintln!(
@@ -10132,7 +10050,7 @@ fn factory_only_capability_limits_are_declined_at_claim_time() {
 /// Integer inputs are excluded on purpose: `seqlens_k`, `total_sequence_length`
 /// and `position_ids` carry *semantics*, and filling them with noise would
 /// produce a kernel error rather than a measurement. Those fixtures are covered
-/// by `rope_and_gqa_execute_on_our_ep_and_match_ort_numerics`, which supplies
+/// by `native_grouped_attention_matches_ort`, which supplies
 /// real values.
 ///
 /// # Safety
@@ -10494,12 +10412,12 @@ fn every_assigned_node_is_also_executed_by_this_ep() {
     );
     // A fixture whose inputs carry semantics (int32 `seqlens_k`, int64
     // `position_ids`) cannot be filled with noise; those are driven with real
-    // values by `rope_and_gqa_execute_on_our_ep_and_match_ort_numerics`.
+    // values by `native_grouped_attention_matches_ort`.
     eprintln!(
         "\n✅ every_assigned_node_is_also_executed_by_this_ep: {driven} fixtures executed here \
          ({baselines} of them also proved a no-EP baseline leaves the counter at zero; \
          {} have no ORT CPU kernel at all: {no_ort_kernel:?}). {} needed semantic inputs and are \
-         covered by rope_and_gqa_execute_on_our_ep_and_match_ort_numerics: {skipped:?}",
+         covered by native_grouped_attention_matches_ort: {skipped:?}",
         no_ort_kernel.len(),
         skipped.len()
     );
@@ -11096,12 +11014,14 @@ fn layernorm_workspace_tracks_dynamic_shapes_and_all_outputs_through_real_plugin
     let _lock = lock_ort_ep();
     let name = "layernorm_workspace";
     let model = r#"ir_version: 10
-opset_import: [{ version: 17 }, { domain: "com.microsoft" version: 1 }]
+opset_import: [{ version: 17 }]
 graph {
  name: "layernorm_workspace"
  node: [
   { input: ["X","scale","beta"] output: ["first","first_mean","first_inv"] op_type: "LayerNormalization" },
-  { input: ["first","skip","scale","beta","bias"] output: ["Y","mean","inv","sum"] op_type: "SkipLayerNormalization" domain: "com.microsoft" attribute: [{ name: "epsilon" f: 0.00001 type: FLOAT }] }
+  { input: ["first","skip"] output: ["residual"] op_type: "Add" },
+  { input: ["residual","bias"] output: ["sum"] op_type: "Add" },
+  { input: ["sum","scale","beta"] output: ["Y","mean","inv"] op_type: "LayerNormalization" attribute: [{ name: "epsilon" f: 0.00001 type: FLOAT }] }
  ]
  input: [
   { name: "X" type { tensor_type { elem_type: 1 shape { dim: [{dim_param:"rows"},{dim_param:"width"}] } } } },
@@ -11130,7 +11050,7 @@ graph {
         let assignment = query_ep_assignment(api, session);
         assert_eq!(
             assignment.ops_on_our_ep(),
-            ["LayerNormalization", "SkipLayerNormalization"],
+            ["LayerNormalization", "Add", "Add", "LayerNormalization"],
             "{:?}",
             assignment.assignments
         );

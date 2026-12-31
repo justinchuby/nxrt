@@ -365,7 +365,7 @@ pub(super) fn lower(
     let x = b.wide(s.data);
     let mut flat = x;
     if b.g.value(x).shape().len() == 3 {
-        let dims = b.ints(&[usize::MAX, s.up.input]);
+        let dims = b.signed_ints([-1, s.up.input as i64].into_iter());
         flat = b.op(
             "Reshape",
             &[x, dims],

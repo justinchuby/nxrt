@@ -804,7 +804,7 @@ impl NativeDecodeSession {
             // schema declares the input position carrying key-sequence lengths.
             // Add future attention schemas here when their native kernel lands.
             let key_sequence_lengths_index = match (node.domain(), node.op_type.as_str()) {
-                ("com.microsoft", "GroupQueryAttention") => 5,
+                ("com.microsoft" | nxrt_ir::RUNTIME_DOMAIN, "GroupQueryAttention") => 5,
                 _ => continue,
             };
             let Some(value_id) = node

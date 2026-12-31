@@ -49,3 +49,9 @@ Keep an imported MatMulNBits bias distinct from a subsequent Add. Lower
 the latter to `pkg.nxrt._private.cpu::MatMulNBitsBias` with the public
 result unchanged. Reproduce the intermediate output conversion before
 addition and include the packed bank in the NBits retention estimate.
+
+Keep every `com.microsoft` key out of the CPU registry and plugin descriptors.
+Exercise source files through Native ingress. Let CPU opt into standard
+pattern recovery and register its private results with `register_native_only`.
+Test observed intermediates as well as the fused case. Preserve cache alias
+checks and lazy weight delivery when replacing a kernel boundary.

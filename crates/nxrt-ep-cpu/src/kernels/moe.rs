@@ -1,4 +1,4 @@
-//! Floating-point reference kernel for ORT 1.27 `com.microsoft::MoE`.
+//! CPU floating-point projections over selected expert banks.
 //!
 //! The positional inputs are:
 //! `input`, `router_probs`, `fc1_experts_weights`, `fc1_experts_bias?`,

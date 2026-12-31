@@ -33,18 +33,17 @@ impl Builder<'_> {
         out
     }
     pub(super) fn ints(&mut self, values: &[usize]) -> ValueId {
+        self.signed_ints(values.iter().map(|&d| d as i64))
+    }
+    pub(super) fn signed_ints(&mut self, values: impl ExactSizeIterator<Item = i64>) -> ValueId {
+        let count = values.len();
         let v = self
             .g
-            .create_value(DataType::Int64, vec![Dim::Static(values.len())]);
-        let bytes = values
-            .iter()
-            .flat_map(|&d| (d as i64).to_le_bytes())
-            .collect();
+            .create_value(DataType::Int64, vec![Dim::Static(count)]);
+        let bytes = values.flat_map(i64::to_le_bytes).collect();
         self.g.set_initializer(
             v,
-            WeightRef::Inline(
-                TensorData::from_raw(DataType::Int64, vec![values.len()], bytes).into(),
-            ),
+            WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![count], bytes).into()),
         );
         v
     }

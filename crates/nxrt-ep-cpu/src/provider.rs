@@ -3257,7 +3257,7 @@ mod tests {
             ),
             (
                 "GroupQueryAttention",
-                "com.microsoft",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("smooth_softmax", Attribute::Int(1)),
                 &[
@@ -3267,7 +3267,7 @@ mod tests {
             ),
             (
                 "GroupQueryAttention",
-                "com.microsoft",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("qk_output", Attribute::Int(1)),
                 &[
@@ -3277,7 +3277,7 @@ mod tests {
             ),
             (
                 "GroupQueryAttention",
-                "com.microsoft",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("kv_cache_bit_width", Attribute::Int(8)),
                 &[

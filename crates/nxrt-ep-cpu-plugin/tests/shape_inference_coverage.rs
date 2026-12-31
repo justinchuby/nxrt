@@ -720,24 +720,7 @@ fn plugin_registry_revisions_match_advertised_descriptors() {
     // Ingress owns the decompositions. A raw ORT host must not see these
     // compatibility names or the replacements created after CPU selection.
     for d in &descriptors {
-        assert!(
-            !(d.domain == "com.microsoft"
-                && matches!(
-                    d.op_type.as_str(),
-                    "FastGelu"
-                        | "QuickGelu"
-                        | "BiasGelu"
-                        | "Gelu"
-                        | "Silu"
-                        | "LayerNormalization"
-                        | "SkipLayerNormalization"
-                        | "SkipSimplifiedLayerNormalization"
-                        | "SimplifiedLayerNormalization"
-                        | "CausalConvWithState"
-                        | "GatherBlockQuantized"
-                        | "MatMulNBits"
-                ))
-        );
+        assert_ne!(d.domain, "com.microsoft");
         assert!(
             !(d.domain == nxrt_ir::RUNTIME_DOMAIN
                 && matches!(
@@ -746,6 +729,9 @@ fn plugin_registry_revisions_match_advertised_descriptors() {
                         | "ResidualLayerNormalization"
                         | "GuardedSwish"
                         | "BlockwiseEmbedding"
+                        | "GroupQueryAttention"
+                        | "SelectedExperts"
+                        | "SelectedQuantizedExperts"
                 ))
         );
     }

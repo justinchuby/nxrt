@@ -1,4 +1,4 @@
-//! Correctness-first ORT 1.27 `com.microsoft::QMoE` CPU kernel.
+//! CPU block-quantized projections over selected expert banks.
 //!
 //! Integer expert weights use ORT's expert-major layout
 //! `[experts, out_features, in_features / pack_size]`, where
@@ -2913,8 +2913,12 @@ mod tests {
                     Some((DataType::Uint8, &[E, H, H])),
                     Some((DataType::Float32, &[E, H, 1])),
                 ];
-                let (graph, node) =
-                    model_node("QMoE", &shapes, &[rows, H], &attributes(8, 16, 2, true));
+                let (graph, node) = model_node(
+                    "SelectedQuantizedExperts",
+                    &shapes,
+                    &[rows, H],
+                    &attributes(8, 16, 2, true),
+                );
                 let kernel = test_kernel(&graph, node);
                 let input = Owned::f32(&[rows, H], &pseudo_random_values(rows * H, 71));
                 // Sparse, noncontiguous groups as well as a full-row skew are covered.
@@ -3102,7 +3106,12 @@ mod tests {
             Some((DataType::Uint8, &[4, 16, 16])),
             Some((DataType::Float32, &[4, 16, 1])),
         ];
-        let (graph, node) = model_node("QMoE", &shapes, &[3, 16], &attributes(8, 16, 2, true));
+        let (graph, node) = model_node(
+            "SelectedQuantizedExperts",
+            &shapes,
+            &[3, 16],
+            &attributes(8, 16, 2, true),
+        );
         let kernel = test_kernel(&graph, node);
         let x = Owned::f32(&[rows, hidden], &vec![1.; rows * hidden]);
         let router = Owned::f32(&[rows, experts], &vec![0.; rows * experts]);
@@ -3313,7 +3322,12 @@ mod tests {
             Some((DataType::Uint8, &[E, H, H])),
             Some((DataType::Float32, &[E, H, 1])),
         ];
-        let (graph, node) = model_node("QMoE", &shapes, &[ROWS, H], &attributes(8, 16, 2, true));
+        let (graph, node) = model_node(
+            "SelectedQuantizedExperts",
+            &shapes,
+            &[ROWS, H],
+            &attributes(8, 16, 2, true),
+        );
         let kernel = kernel(&graph, node).unwrap();
         let values = pseudo_random_values(ROWS * H, 71);
         let input = Owned::f32(&[ROWS, H], &values);
@@ -3394,7 +3408,12 @@ mod tests {
 
     #[test]
     fn contribution_and_composite_bounds_reject_overflow_without_allocating() {
-        let (graph, node) = model_node("QMoE", &[], &[1, 16], &attributes(4, 16, 1, false));
+        let (graph, node) = model_node(
+            "SelectedQuantizedExperts",
+            &[],
+            &[1, 16],
+            &attributes(4, 16, 1, false),
+        );
         let mut kernel = QMoEKernel {
             layer_id: 0,
             attributes: quantized_moe_attributes(graph.node(node)).unwrap().0,
@@ -3496,7 +3515,12 @@ mod tests {
                 None,
                 Some((DataType::Float32, &[R, E])),
             ];
-            let (graph, node) = model_node("QMoE", &shapes, &[R, H], &attributes(4, 16, k, false));
+            let (graph, node) = model_node(
+                "SelectedQuantizedExperts",
+                &shapes,
+                &[R, H],
+                &attributes(4, 16, k, false),
+            );
             let kernel = kernel(&graph, node).unwrap();
             let mut inputs = vec![TensorView::absent(DataType::Float32); 15];
             for (i, v) in [
@@ -3726,7 +3750,12 @@ mod tests {
                 Some((DataType::Uint8, &[E, H, I / 2])),
                 Some((DataType::Float32, &[E, H, I / 16])),
             ];
-            let (graph, node) = model_node("QMoE", &shapes, &[R, H], &attributes(4, 16, 2, true));
+            let (graph, node) = model_node(
+                "SelectedQuantizedExperts",
+                &shapes,
+                &[R, H],
+                &attributes(4, 16, 2, true),
+            );
             let mut kernel = constructor
                 .install(|| QMoEKernel::new(graph.node(node), cache))
                 .unwrap();
@@ -4217,16 +4246,7 @@ mod tests {
             DataType::Float32,
             static_shape(output_shape.iter().copied()),
         );
-        let mut node = Node::new(
-            NodeId(0),
-            if op == "MoE" {
-                "SelectedExperts"
-            } else {
-                "SelectedQuantizedExperts"
-            },
-            inputs,
-            vec![output],
-        );
+        let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
         node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (name, value) in attrs {
             node.attributes.insert((*name).into(), value.clone());
@@ -4291,7 +4311,7 @@ mod tests {
             Some((DataType::Float32, &[1, 16, 1])),
         ];
         let attrs = attributes(4, 16, 1, false);
-        let (graph, node) = model_node("QMoE", &inputs, &[1, 16], &attrs);
+        let (graph, node) = model_node("SelectedQuantizedExperts", &inputs, &[1, 16], &attrs);
         test_kernel(&graph, node)
     }
 
@@ -4793,7 +4813,7 @@ mod tests {
         let fc2_scale_strides = [(hidden * blocks_fc2) as i64, blocks_fc2 as i64, 1];
 
         let (graph, node) = model_node(
-            "QMoE",
+            "SelectedQuantizedExperts",
             &[
                 Some((DataType::Float32, &[rows, hidden][..])),
                 Some((DataType::Float32, &[rows, experts])),
@@ -5581,8 +5601,12 @@ mod tests {
                 Attribute::Int(i64::from(normalize)),
             ),
         ];
-        let (float_graph, float_node) =
-            model_node("MoE", &float_shapes, &[rows, hidden], &float_attrs);
+        let (float_graph, float_node) = model_node(
+            "SelectedExperts",
+            &float_shapes,
+            &[rows, hidden],
+            &float_attrs,
+        );
         let x = Owned::f32(&[rows, hidden], &input);
         let router_tensor = Owned::f32(&[rows, experts], &router);
         let fc1_float = Owned::f32(&[experts, inter, hidden], &fc1.dequantized);
@@ -5649,7 +5673,12 @@ mod tests {
             affine.then_some((DataType::Uint8, &fc2_zero_point_shape[..])),
         ];
         let q_attrs = attributes(bits, block_size, k, normalize);
-        let (q_graph, q_node) = model_node("QMoE", &q_shapes, &[rows, hidden], &q_attrs);
+        let (q_graph, q_node) = model_node(
+            "SelectedQuantizedExperts",
+            &q_shapes,
+            &[rows, hidden],
+            &q_attrs,
+        );
         let fc1_packed = Owned::u8(&[experts, inter, hidden / pack_size], &fc1.packed);
         let fc1_scales = Owned::f32(&[experts, inter, hidden_blocks], &fc1.scales);
         let fc2_packed = Owned::u8(&[experts, hidden, inter / pack_size], &fc2.packed);
@@ -5740,7 +5769,8 @@ mod tests {
                         .unwrap()
                         .1 = Attribute::String(activation.as_bytes().to_vec());
                     attrs.push(("swiglu_fusion", Attribute::Int(fusion)));
-                    let (graph, node) = model_node("QMoE", &[], &[2, H], &attrs);
+                    let (graph, node) =
+                        model_node("SelectedQuantizedExperts", &[], &[2, H], &attrs);
                     let attrs = quantized_moe_attributes(graph.node(node)).unwrap().0;
                     let fc1_size = attrs.checked_fc1_size(I, "test QMoE").unwrap();
                     let dims = [(fc1_size, H), (H, I), (I, H)];
@@ -7938,7 +7968,12 @@ mod tests {
             ("activation_beta", Attribute::Float(beta)),
             ("swiglu_limit", Attribute::Float(limit)),
         ];
-        let (q_graph, q_node) = model_node("QMoE", &q_shapes, &[1, HIDDEN], &q_attrs);
+        let (q_graph, q_node) = model_node(
+            "SelectedQuantizedExperts",
+            &q_shapes,
+            &[1, HIDDEN],
+            &q_attrs,
+        );
         let x = Owned::f32(&[1, HIDDEN], &input);
         let router_tensor = Owned::f32(&[1, EXPERTS], &router);
         let fc1_packed = Owned::u8(&[EXPERTS, INTER, HIDDEN], &fc1.packed);
@@ -8069,7 +8104,7 @@ mod tests {
                 ("swiglu_fusion", Attribute::Int(1)),
             ];
             attrs.push((name, Attribute::Float(value)));
-            let (graph, node) = model_node("QMoE", &inputs, &[1, 16], &attrs);
+            let (graph, node) = model_node("SelectedQuantizedExperts", &inputs, &[1, 16], &attrs);
             let error = kernel(&graph, node)
                 .err()
                 .unwrap_or_else(|| panic!("{name}={value} must be rejected"));
@@ -8093,7 +8128,7 @@ mod tests {
         ];
         for bits in [3, 5] {
             let attrs = attributes(bits, 16, 1, false);
-            let (graph, node) = model_node("QMoE", &inputs, &[1, 16], &attrs);
+            let (graph, node) = model_node("SelectedQuantizedExperts", &inputs, &[1, 16], &attrs);
             match kernel(&graph, node) {
                 Err(EpError::KernelFailed(message)) => {
                     assert!(message.contains("expert_weight_bits must be one of {1, 2, 4, 8}"));
@@ -8117,7 +8152,7 @@ mod tests {
             Some((DataType::Float32, &[2, 16, 2])),
         ];
         let attrs = attributes(4, 8, 1, false);
-        let (graph, node) = model_node("QMoE", &inputs, &[1, 16], &attrs);
+        let (graph, node) = model_node("SelectedQuantizedExperts", &inputs, &[1, 16], &attrs);
         let failure = match kernel(&graph, node) {
             Ok(_) => panic!("unsupported block_size unexpectedly produced a kernel"),
             Err(error) => error.to_string(),
@@ -8267,7 +8302,7 @@ mod tests {
         const H: usize = 16;
         const E: usize = 4;
         let attrs = attributes(4, 16, 2, true);
-        let (graph, node) = model_node("QMoE", &[], &[2, H], &attrs);
+        let (graph, node) = model_node("SelectedQuantizedExperts", &[], &[2, H], &attrs);
         let first = quantize(E, H, H, 4, 16, false);
         let down = quantize(E, H, H, 4, 16, false);
         let x = Owned::f32(&[2, H], &pseudo_random_values(2 * H, 13));

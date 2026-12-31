@@ -907,6 +907,13 @@ fn gqa_cache_graph(past_capacity: usize) -> Graph {
 fn run_gqa_decode(past_capacity: usize) -> Vec<Tensor> {
     let mut session =
         InferenceSession::from_graph(gqa_cache_graph(past_capacity)).expect("build GQA session");
+    assert!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .any(|p| p.domain() == nxrt_ir::RUNTIME_DOMAIN && p.op_type == "GroupQueryAttention")
+    );
     let query = Tensor::from_f32(&[1, 1, 8], &[1.0; 8]).unwrap();
     let key = Tensor::from_f32(&[1, 1, 4], &[0.5; 4]).unwrap();
     let value = Tensor::from_f32(&[1, 1, 4], &[2.0; 4]).unwrap();

@@ -1664,11 +1664,7 @@ fn routed_banks_select_before_unpack_and_preserve_ties() {
             .run(&mut standard, &PassContext::new())
             .unwrap();
         assert!(standard.nodes().values().all(Node::is_default_domain));
-        for unpack in standard
-            .nodes()
-            .values()
-            .filter(|p| p.op_type == "Unpack")
-        {
+        for unpack in standard.nodes().values().filter(|p| p.op_type == "Unpack") {
             let producer = standard
                 .value(unpack.inputs()[0].unwrap())
                 .producer()
@@ -1705,5 +1701,82 @@ fn routed_banks_select_before_unpack_and_preserve_ties() {
             let want = Tensor::from_f32(&[2, 16], &[[2.5; 16], [6.5; 16]].concat()).unwrap();
             assert_close("routed experts", &outputs[..1], &[want], 0.);
         }
+    }
+}
+
+#[test]
+fn packed_grouped_attention_preserves_sinks_and_declines_visible_scores() {
+    use nxrt_ir::graph_rewrite::OptimizationPass;
+    let mut g = Graph::new();
+    g.set_opset_import("", 21);
+    g.set_opset_import(MICROSOFT_DOMAIN, 1);
+    let mut arg = |name, ty, dims: &[usize]| {
+        let x = g.create_named_value(name, ty, static_shape(dims.iter().copied()));
+        g.add_input(x);
+        x
+    };
+    let x = arg("x", DataType::Float32, &[1, 2, 8]);
+    let lengths = arg("lengths", DataType::Int32, &[1]);
+    let total = arg("total", DataType::Int32, &[]);
+    let sink = arg("sink", DataType::Float32, &[2]);
+    let y = g.create_named_value("y", DataType::Float32, static_shape([1, 2, 4]));
+    g.add_output(y);
+    let mut args = vec![None; 12];
+    args[0] = Some(x);
+    args[5] = Some(lengths);
+    args[6] = Some(total);
+    args[11] = Some(sink);
+    g.insert_node(contrib_node(
+        "GroupQueryAttention",
+        args,
+        vec![Some(y)],
+        HashMap::from([
+            ("num_heads".into(), Attribute::Int(2)),
+            ("kv_num_heads".into(), Attribute::Int(1)),
+            ("local_window_size".into(), Attribute::Int(1)),
+        ]),
+    ));
+    let mut standard = g.clone();
+    nxrt_optimizer::MicrosoftDomainLowering::new()
+        .run(&mut standard, &PassContext::new())
+        .unwrap();
+    assert!(standard.nodes().values().all(Node::is_default_domain));
+    let scores = standard
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Attention")
+        .unwrap()
+        .inputs()[3]
+        .unwrap();
+    standard.add_output(scores);
+    let x = Tensor::from_f32(
+        &[1, 2, 8],
+        &[
+            0., 0., 0., 0., 0., 0., 2., 4., 0., 0., 0., 0., 0., 0., 6., 8.,
+        ],
+    )
+    .unwrap();
+    let lengths = Tensor::from_raw(DataType::Int32, vec![1], &1i32.to_le_bytes()).unwrap();
+    let total = Tensor::from_raw(DataType::Int32, vec![], &2i32.to_le_bytes()).unwrap();
+    let sink = Tensor::from_f32(&[2], &[0., 3f32.ln()]).unwrap();
+    for (graph, fused) in [(standard, false), (g, true)] {
+        let mut session = InferenceSession::from_graph(graph).unwrap();
+        let ops: Vec<_> = session
+            .graph()
+            .nodes()
+            .values()
+            .map(|n| n.op_type.as_str())
+            .collect();
+        assert_eq!(ops.contains(&"GroupQueryAttention"), fused, "{ops:?}");
+        let out = session
+            .run(&[
+                ("x", &x),
+                ("lengths", &lengths),
+                ("total", &total),
+                ("sink", &sink),
+            ])
+            .unwrap();
+        let want = Tensor::from_f32(&[1, 2, 4], &[1., 2., 0.5, 1., 3., 4., 1.5, 2.]).unwrap();
+        assert_close("one token window with sink", &out[..1], &[want], 1e-6);
     }
 }
