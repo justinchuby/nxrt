@@ -136,3 +136,15 @@ execution, including the committed state observed by a later reader.
 A decoder is one instance. The same call mechanism can bind a solver and
 denoiser or call a [forecast function](examples/forecast.yaml). No function identifier is
 mandatory for a core reader to optimize.
+
+The [native program runtime](../../crates/nxrt-engine/src/pipeline/workflow/program/mod.rs)
+offers three dispatch strategies. `Reference` interprets the expanded block,
+`Reuse` retains simultaneous carry scratch across trips and `Specialize`
+also dispatches a matching pair of calls followed by one event directly.
+It checks the entire loop body and keeps the actual calls and the same
+cancellation boundaries. An extra event selects the general path.
+
+Run the CPU fixture with
+`cargo test -p nxrt-engine --lib measure_steady_state_turns -- --ignored --nocapture`.
+The probe reports end-to-end turn latency after warmup, including input
+construction and output inspection. It excludes checkpoint restoration.

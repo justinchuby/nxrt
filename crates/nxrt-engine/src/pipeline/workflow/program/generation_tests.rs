@@ -115,31 +115,37 @@ fn history(rt: &ProgramRuntime) -> Result<Vec<f32>> {
 }
 #[test]
 fn generate_publishes_consumed_history_only() -> Result<()> {
-    for (n, tokens, past) in [
-        (0, vec![], vec![]),
-        (1, vec![8], vec![7.]),
-        (3, vec![8, 9], vec![7., 8.]),
-    ] {
-        let mut rt = generate(SOURCE)?;
-        assert_eq!(turn(&mut rt, 7, n, &|| false)?, tokens);
-        assert_eq!(history(&rt)?, past);
+    for strategy in [Strategy::Reference, Strategy::Reuse, Strategy::Specialize] {
+        for (n, tokens, past) in [
+            (0, vec![], vec![]),
+            (1, vec![8], vec![7.]),
+            (3, vec![8, 9], vec![7., 8.]),
+        ] {
+            let mut rt = generate(SOURCE)?;
+            rt.set_strategy(strategy);
+            assert_eq!(turn(&mut rt, 7, n, &|| false)?, tokens);
+            assert_eq!(history(&rt)?, past);
+        }
     }
     Ok(())
 }
 #[test]
 fn abort_after_second_candidate_and_retry() -> Result<()> {
-    let mut rt = generate(SOURCE)?;
-    let polls = std::cell::Cell::new(0);
-    let error = turn(&mut rt, 7, 3, &|| {
-        polls.set(polls.get() + 1);
-        polls.get() == 9
-    })
-    .unwrap_err();
-    assert!(format!("{error:#}").contains("cancelled"));
-    assert!(history(&rt)?.is_empty());
-    assert_eq!(turn(&mut rt, 7, 3, &|| false)?, [8, 9]);
-    assert_eq!(turn(&mut rt, 9, 1, &|| false)?, [10]);
-    assert_eq!(history(&rt)?, [7., 8., 9.]);
+    for strategy in [Strategy::Reference, Strategy::Reuse, Strategy::Specialize] {
+        let mut rt = generate(SOURCE)?;
+        rt.set_strategy(strategy);
+        let polls = std::cell::Cell::new(0);
+        let error = turn(&mut rt, 7, 3, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() == 9
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("cancelled"));
+        assert!(history(&rt)?.is_empty());
+        assert_eq!(turn(&mut rt, 7, 3, &|| false)?, [8, 9]);
+        assert_eq!(turn(&mut rt, 9, 1, &|| false)?, [10]);
+        assert_eq!(history(&rt)?, [7., 8., 9.]);
+    }
     Ok(())
 }
 
@@ -187,5 +193,63 @@ fn branch_isolation_and_owner_checked_restore() -> Result<()> {
     assert_eq!(history(&rt)?, [7.]);
     let no_fork = generate(&SOURCE.replace("fork: true", "fork: false"))?;
     assert!(no_fork.fork("history").is_err());
+    Ok(())
+}
+#[test]
+fn policies_preserve_body_changes_and_renaming() -> Result<()> {
+    let emit = "            - emit: {output: stream, mode: event, value: chosen}";
+    let extra = SOURCE.replace(emit, &format!("{emit}\n{emit}"));
+    assert_ne!(SOURCE, extra);
+    for strategy in [Strategy::Reference, Strategy::Reuse, Strategy::Specialize] {
+        for (source, expected) in [
+            (&extra, vec![8, 8, 9, 9]),
+            (
+                &SOURCE.replace("org.example.generate@1", "org.example.unknown@9"),
+                vec![8, 9],
+            ),
+        ] {
+            let mut rt = generate(source)?;
+            rt.set_strategy(strategy);
+            let [Instruction::Loop { body, .. }] =
+                rt.package().program("generate")?.body.as_slice()
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                specialize::Pair::select(body, strategy).is_some(),
+                strategy == Strategy::Specialize && expected.len() == 2
+            );
+            assert_eq!(turn(&mut rt, 7, 3, &|| false)?, expected);
+            assert_eq!(history(&rt)?, [7., 8.]);
+        }
+    }
+    Ok(())
+}
+#[test]
+#[ignore = "explicit timing probe, no latency assertion"]
+fn measure_steady_state_turns() -> Result<()> {
+    let mut rt = generate(SOURCE)?;
+    let pin = rt.checkpoint("history")?;
+    for strategy in [Strategy::Reference, Strategy::Reuse, Strategy::Specialize] {
+        rt.set_strategy(strategy);
+        let mut samples = vec![];
+        for n in 0..110 {
+            rt.restore(&pin)?;
+            let start = std::time::Instant::now();
+            let result = turn(&mut rt, 7, 3, &|| false)?;
+            let elapsed = start.elapsed();
+            assert_eq!(result, [8, 9]);
+            if n >= 10 {
+                samples.push(elapsed);
+            }
+        }
+        samples.sort();
+        eprintln!(
+            "{strategy:?} CPU two-token turns n={} p50={:?} p95={:?}",
+            samples.len(),
+            samples[49],
+            samples[94]
+        );
+    }
     Ok(())
 }

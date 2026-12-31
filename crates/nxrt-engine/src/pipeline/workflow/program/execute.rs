@@ -14,6 +14,7 @@ pub(super) struct Frame<'a> {
     outputs: Vec<Option<Arc<Tensor>>>,
     events: Vec<(usize, Arc<Tensor>)>,
     calls: Vec<usize>,
+    pub(super) strategy: Strategy,
     pub(super) candidate: Option<Arc<StateSlots>>,
 }
 impl<'a> Frame<'a> {
@@ -40,6 +41,7 @@ impl<'a> Frame<'a> {
             outputs: vec![None; plan.outputs.len()],
             events: vec![],
             calls: vec![0; bindings.len()],
+            strategy: Strategy::default(),
         }
     }
     fn live(&self) -> Result<()> {
@@ -49,14 +51,14 @@ impl<'a> Frame<'a> {
         );
         Ok(())
     }
-    fn tick(&mut self) -> Result<()> {
+    pub(super) fn tick(&mut self) -> Result<()> {
         self.live()?;
         self.budget.instructions = self.budget.instructions.checked_sub(1).context(
             "program instruction budget exhausted, lower the limit or increase the budget",
         )?;
         Ok(())
     }
-    fn get(&self, r: Register) -> Result<&Arc<Tensor>> {
+    pub(super) fn get(&self, r: Register) -> Result<&Arc<Tensor>> {
         self.registers[r.0]
             .as_ref()
             .with_context(|| format!("missing register {}, check value availability", r.0))
@@ -153,7 +155,7 @@ impl<'a> Frame<'a> {
             invocations: std::mem::take(&mut self.calls),
         })
     }
-    fn invoke(
+    pub(super) fn invoke(
         &mut self,
         id: ComponentIndex,
         inputs: &[Register],
@@ -201,13 +203,25 @@ impl<'a> Frame<'a> {
         }
         Ok(())
     }
+    pub(super) fn event(&mut self, output: usize, value: Arc<Tensor>) -> Result<()> {
+        self.budget.events = self
+            .budget
+            .events
+            .checked_sub(1)
+            .context("event budget exhausted, shorten the turn or increase capacity")?;
+        self.events.push((output, value));
+        Ok(())
+    }
     fn carry(
         &mut self,
         edges: &[CarryEdge],
         initial: bool,
         maxima: &[Option<usize>],
+        pending: &mut Vec<(Register, Arc<Tensor>)>,
     ) -> Result<()> {
-        let mut pending = Vec::with_capacity(edges.len());
+        if self.strategy == Strategy::Reference {
+            *pending = Vec::with_capacity(edges.len());
+        }
         for (edge, max) in edges.iter().zip(maxima) {
             let t = self
                 .get(if initial { edge.initial } else { edge.next })?
@@ -224,7 +238,7 @@ impl<'a> Frame<'a> {
             }
             pending.push((edge.dest, t));
         }
-        for (r, t) in pending {
+        for (r, t) in pending.drain(..) {
             self.set(r, t)?;
         }
         Ok(())
@@ -269,7 +283,9 @@ impl<'a> Frame<'a> {
                         .iter()
                         .map(|c| c.bound.map(|(_, r)| count(self.get(r)?)).transpose())
                         .collect::<Result<Vec<_>>>()?;
-                    self.carry(carry, true, &maxima)?;
+                    let mut pending = Vec::new();
+                    let pair = specialize::Pair::select(body, self.strategy);
+                    self.carry(carry, true, &maxima, &mut pending)?;
                     for i in 0..n {
                         if !predicate(self.get(*condition)?)? {
                             break;
@@ -282,8 +298,12 @@ impl<'a> Frame<'a> {
                                 Arc::new(self.allocator.from_i64(&[1], &[i64::try_from(i)?])?),
                             )?;
                         }
-                        self.block(body)?;
-                        self.carry(carry, false, &maxima)?;
+                        if let Some(pair) = &pair {
+                            pair.run(self)?;
+                        } else {
+                            self.block(body)?;
+                        }
+                        self.carry(carry, false, &maxima, &mut pending)?;
                     }
                 }
                 Instruction::Emit {
@@ -297,12 +317,7 @@ impl<'a> Frame<'a> {
                         .get(value.context("revision requires an installed protocol")?)?
                         .clone();
                     match mode {
-                        Mode::Event => {
-                            self.budget.events = self.budget.events.checked_sub(1).context(
-                                "event budget exhausted, shorten the turn or increase capacity",
-                            )?;
-                            self.events.push((*output, value));
-                        }
+                        Mode::Event => self.event(*output, value)?,
                         Mode::Replace => self.outputs[*output] = Some(value),
                         Mode::Append => {
                             let axis = axis.context("append requires an axis")?;
