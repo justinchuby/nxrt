@@ -25794,7 +25794,7 @@ fn strict_session() -> anyhow::Result<()> {
         vec![Some(cond), Some(x), Some(left)],
         vec![output],
     ));
-    let fused_selection = selection.clone();
+    let private_predicate_selection = selection.clone();
     selection.add_output(mask);
     let mut cast = Node::new(NodeId(2), "Cast", vec![Some(cond)], vec![mask]);
     cast.attributes
@@ -25813,13 +25813,17 @@ fn strict_session() -> anyhow::Result<()> {
         actual[..3] == [-9., 3., 4.] && actual[3].is_nan(),
         "strict FP32 Equal/Where selection mismatch"
     );
-    let fused = build(fused_selection)?.run(&[("left", &left), ("right", &right), ("x", &x)])?;
-    let fused = fused[0].to_vec_f32();
+    let single = build(private_predicate_selection)?.run(&[
+        ("left", &left),
+        ("right", &right),
+        ("x", &x),
+    ])?;
+    let single = single[0].to_vec_f32();
     anyhow::ensure!(
-        fused[..3] == actual[..3] && fused[3].is_nan(),
-        "strict fused FP32 Equal/Where selection mismatch"
+        single[..3] == actual[..3] && single[3].is_nan(),
+        "strict single-consumer FP32 Equal/Where selection mismatch"
     );
-    println!("PASS: strict broadcast FP32 Equal/Where with fused and shared predicates");
+    println!("PASS: strict broadcast FP32 Equal/Where with single-consumer and shared predicates");
 
     let mut index_select = Graph::new();
     index_select.set_opset_import(String::new(), 18);

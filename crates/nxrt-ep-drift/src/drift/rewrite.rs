@@ -47,10 +47,11 @@ pub(super) fn no_artifacts_or_overload(graph: &Graph, matched: &Match<'_>) -> bo
 }
 
 /// Check whether `node` is a version-1 operator in `pkg.nxrt._private.drift`.
-pub(crate) fn is_drift_op(node: &Node, op: &str) -> bool {
+pub(crate) fn private_v1(node: &Node, op: &str, opset: u64) -> bool {
     node.domain() == DRIFT_DOMAIN
         && node.op_type == op
-        && node.version == Some(1)
+        && opset == 1
+        && node.local_opset().is_none_or(|v| v == 1)
         && node.overload.is_empty()
         && !node.has_runtime_artifact()
 }
@@ -58,12 +59,8 @@ pub(crate) fn is_drift_op(node: &Node, op: &str) -> bool {
 /// These kernels bind dense buffers. Check the provisional replacement
 /// before deleting any producers and repeat the proof on the decoded graph.
 pub(crate) fn dense_call(graph: &Graph, node: &Node, op: &str) -> bool {
-    node.domain() == DRIFT_DOMAIN
-        && node.op_type == op
-        && graph.effective_opset(node) == Some(1)
+    private_v1(node, op, graph.effective_opset(node).unwrap_or_default())
         && graph.opset_import(DRIFT_DOMAIN).is_none_or(|v| v == 1)
-        && node.overload.is_empty()
-        && !node.has_runtime_artifact()
         && nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, node)
 }
 

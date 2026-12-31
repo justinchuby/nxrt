@@ -27,7 +27,8 @@ pub(super) enum GraphOp<'a> {
     SigmoidMul(usize),
     NarrowBinary(u32),
     SignedUnary(bitwise::SignedUnary),
-    CastView,
+    CompareSelect(region::CompareSelect),
+    CastView(Vec<usize>),
     Region,
 }
 
@@ -42,6 +43,12 @@ impl<'a> GraphOp<'a> {
         // same capability checks at claim and construction, before lowering.
         if node.domain() == drift::DRIFT_DOMAIN {
             match node.op_type.as_str() {
+                region::COMPARE_SELECT => {
+                    if opset != 1 {
+                        return None;
+                    }
+                    return region::CompareSelect::decode(graph, node).map(Self::CompareSelect);
+                }
                 pairwise_distance::OP => {
                     return pairwise_distance::decode(graph, node, opset)
                         .map(Self::PairwiseDistance);
@@ -98,8 +105,10 @@ impl<'a> GraphOp<'a> {
         if region::is_region(node, opset) {
             return Some(Self::Region);
         }
-        if region::is_cast_view(node) {
-            return Some(Self::CastView);
+        if opset == 1
+            && let Some(output) = region::cast_view_shape(graph, node)
+        {
+            return Some(Self::CastView(output));
         }
         if drift::graph::standalone_graph_op(graph, node) && device().supports_whole_graph() {
             return Some(Self::Standalone);
@@ -222,32 +231,9 @@ impl<'a> GraphOp<'a> {
                 code,
                 2,
             )),
+            Self::CompareSelect(spec) => spec.prepare(backend, shapes),
             Self::Region => region::compile(backend, graph, node, shapes),
-            Self::CastView => {
-                let [Some(input)] = node.inputs() else {
-                    return Err(EpError::KernelFailed(
-                        "ML Drift cast view requires one INT64 input".into(),
-                    ));
-                };
-                let [Some(output)] = node.outputs() else {
-                    return Err(EpError::KernelFailed(
-                        "ML Drift cast view requires one FP32 output".into(),
-                    ));
-                };
-                let source = graph.value(*input);
-                let result = graph.value(*output);
-                let output_shape = as_static_shape(result.shape()).ok_or_else(|| {
-                    EpError::KernelFailed(
-                        "ML Drift cast view requires a static output shape".into(),
-                    )
-                })?;
-                if source.dtype() != DataType::Int64 || result.dtype() != DataType::Float32 {
-                    return Err(EpError::KernelFailed(
-                        "ML Drift cast view requires INT64 to FP32".into(),
-                    ));
-                }
-                CastF32Kernel::compile(backend, shapes, output_shape)
-            }
+            Self::CastView(output) => CastF32Kernel::compile(backend, shapes, output),
         }
     }
 }
@@ -683,6 +669,71 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the --region-calls ONNX fixtures"]
+    fn region_call_matrix() -> anyhow::Result<()> {
+        use crate::drift::rewrite::{controlled, reload};
+        use nxrt_ir::graph_rewrite::OptimizationPass;
+        let root = std::path::PathBuf::from(std::env::var("NXRT_DRIFT_TEST_MODELS")?);
+        for (name, pass) in [
+            (
+                "CastInt64View-insert",
+                &region::FuseCastViews as &dyn OptimizationPass,
+            ),
+            ("CompareSelect-repeated-port", &region::FuseCompareSelect),
+            ("Region-repeated-port", &region::FuseCompareSelect),
+            ("SigmoidMul-0", &elementwise::FuseSigmoidMul),
+            ("SigmoidMul-1", &elementwise::FuseSigmoidMul),
+            ("HalfConv-fp16", &region::HalfConvFusion),
+            ("HalfConv-bf16", &region::HalfConvFusion),
+        ] {
+            let bytes = std::fs::read(root.join(format!("{name}.onnx")))?;
+            let mut g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+            controlled(pass, &mut g);
+            if name.starts_with("Region-") {
+                g = reload(g);
+                controlled(&region::FuseRegions, &mut g);
+            }
+            let mut g = reload(g);
+            assert_eq!(g.num_nodes(), 1, "{name}");
+            let n = g.nodes().values().next().unwrap().clone();
+            assert_eq!(n.op_type, name.split_once('-').unwrap().0);
+            assert!(n.local_opset().is_none());
+            let accepts = |g: &Graph, n: &Node| {
+                let version = g.effective_opset(n).unwrap();
+                if n.op_type == "HalfConv" {
+                    let inputs = n.input_values().map(|v| g.value(v)).collect::<Vec<_>>();
+                    let shapes = inputs
+                        .iter()
+                        .map(|v| v.shape().to_vec())
+                        .collect::<Vec<_>>();
+                    let types = inputs.iter().map(|v| v.dtype()).collect::<Vec<_>>();
+                    return region::supports_half_conv(n, version, &shapes, &types);
+                }
+                GraphOp::resolve(g, n, version, || {
+                    panic!("unexpected partition probe for {name}")
+                })
+                .is_some()
+            };
+            assert!(accepts(&g, &n), "{name}");
+            let mut bad = n.clone();
+            bad.overload = "foreign".into();
+            assert!(!accepts(&g, &bad), "{name}");
+            if matches!(
+                n.op_type.as_str(),
+                "CastInt64View" | "CompareSelect" | "SigmoidMul"
+            ) {
+                let wrong = g.create_value(DataType::Float32, static_shape([3, 2]));
+                let mut bad = n.clone();
+                bad.set_output(0, Some(wrong));
+                assert!(!accepts(&g, &bad), "{name}");
+            }
+            g.set_opset_import(drift::DRIFT_DOMAIN, 2);
+            assert!(!accepts(&g, &n), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn private_graph_dispatch_requires_valid_geometry_before_preparation() {
         for (dtype, width, valid) in [
             (DataType::Float32, 4, true),
@@ -708,6 +759,8 @@ mod tests {
             );
             let mut gate = op.clone();
             gate.op_type = elementwise::SIGMOID_MUL.into();
+            let gate_out = graph.create_value(dtype, static_shape([2, 4]));
+            gate.set_output(0, Some(gate_out));
             gate.attributes.clear();
             gate.attributes
                 .insert("sigmoid_slot".into(), Attribute::Int(1));

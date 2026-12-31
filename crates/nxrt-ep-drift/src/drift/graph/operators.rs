@@ -245,7 +245,9 @@ pub(super) fn emit(
 ) -> Result<Value> {
     if node.domain() == nxrt_ir::RUNTIME_DOMAIN
         && node.op_type == nxrt_optimizer::rank_histogram::OP
-        && node.version == Some(1)
+        && graph.effective_opset(node) == Some(1)
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
     {
         let ([counts, ranks], [Some(c), Some(r)]) = (inputs, node.inputs()) else {
             return Err(unsupported(node, "rank lookup requires counts and ranks"));

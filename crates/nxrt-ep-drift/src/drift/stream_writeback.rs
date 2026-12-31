@@ -14,7 +14,7 @@ use nxrt_optimizer::recognition::{capture_node, capture_value};
 use super::builder::{Builder, Tensor, Value};
 use super::graph::{constant_i64, logical_shape, tensor};
 use super::rewrite::{
-    apply_closed_replacements, closed_options, compile_pattern, compile_rule, is_drift_op,
+    apply_closed_replacements, closed_options, compile_pattern, compile_rule, dense_call,
     no_artifacts_or_overload, structural_options,
 };
 use super::{DRIFT_DOMAIN, Result};
@@ -669,7 +669,7 @@ pub(super) fn projection_tail(
     use nxrt_ir::packed_matmul::{HALF_OP, half_metadata};
     let mut skipped = Vec::new();
     let replacement;
-    let (node, consumer) = if is_drift_op(node, MIX_OP) {
+    let (node, consumer) = if dense_call(graph, node, MIX_OP) {
         (node, node.id())
     } else {
         let mut found = None;
@@ -694,7 +694,7 @@ pub(super) fn projection_tail(
     }
     let projection = graph.node(graph.value(*projected).producer()?);
     if projection.domain() != RUNTIME_DOMAIN
-        || projection.version != Some(1)
+        || graph.effective_opset(projection) != Some(1)
         || projection.has_runtime_artifact()
         || !projection.overload.is_empty()
         || projection.outputs() != [Some(*projected)]

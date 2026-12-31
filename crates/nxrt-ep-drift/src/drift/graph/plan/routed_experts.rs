@@ -44,7 +44,7 @@ impl Discovery<'_> {
             let mut matched_sd = Vec::new();
             for &wb_id in &self.order {
                 let wb = graph.node(wb_id);
-                if !is_drift_op(wb, crate::drift::stream_writeback::OP) {
+                if !dense_call(graph, wb, crate::drift::stream_writeback::OP) {
                     continue;
                 }
                 let [Some(_orig), Some(b0), Some(_gates), Some(b1)] = wb.inputs() else {

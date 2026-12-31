@@ -658,15 +658,15 @@ maximum reference error 9.54e-7. Earlier constant-scale fixtures
 have different inputs and cannot be paired with these results.
 
 Run the [Drift check](../../scripts/check_drift_ablation.py) above
-three times, first without a filter, then with `--immutable-calls`
-and `--terminal-math`. The independent graph expands SumSquares,
+without a filter, then with each of `--immutable-calls`,
+`--terminal-math` and `--region-calls`. The independent graph expands SumSquares,
 PermutedGate and Snake to standard operators. For projection pairs
 it accumulates the long FP32 products in FP64. For narrow projections
 and gates it computes Gemm and the gate in FP32, rounding back after
 each operator. This prevents overflow of the intermediate FP16
 exponential in the reference. The actual model on disk stays unchanged.
 
-On virtual Metal with ONNX 1.24.0, the three suites passed 161, 5
+On virtual Metal with ONNX 1.24.0, the original three suites passed 161, 5
 and 2 controls with 89, 5 and 26 reloaded outputs respectively.
 All narrow projection and split gate controls required exact agreement
 between enabled and disabled outputs. Independent comparisons for
@@ -1072,6 +1072,55 @@ On Apple Silicon all 18 model, prefix and provider combinations passed.
 The maximum absolute error was 2.325e-6 against independent prefill
 and 1.431e-6 against CPU continuation. Drift compiled one partition
 per case and MLX compiled one or three.
+
+### Drift region controls and standalone dispatch (P2–P5)
+
+The provider registers CastInt64View, CompareSelect and Region formation
+separately, in that order. Disabling the outer pass leaves CompareSelect
+executable through one typed four-port instruction. Repeated values retain
+their original slots. Disabling only CompareSelect preserves Equal and Where
+in the same fixture. The two enabled plans both end in Region v1, so the
+enabled graph alone cannot establish which rule ran.
+
+The [host matrix](../../crates/nxrt-ep-drift/src/registry.rs) checks disabled
+source bytes, enabled rule counts and actual ONNX reload without node-local
+version hints. It checks incompatible imports, overloads and stale output
+geometry. The [workflow](../../.github/workflows/fusion-registry.yml) runs
+the seven fixtures separately from the 59 source cases. On Metal use the
+same backend and bench as the terminal math procedure below.
+
+```sh
+tq run python3 scripts/check_drift_ablation.py --region-calls --runs 51 \
+    --bench "$B/nxrt-bench" --library "$B/libnxrt_ep_drift.dylib"
+```
+
+The matrix includes an INT64 view cast, both controls on a repeated-port
+comparison, both operand orders of rank-five SigmoidMul and 3D Conv with
+FP16 and BF16 filters. Lower-rank Sigmoid and Mul may already belong to
+a Region. A missing target change must fail the specialized test.
+
+An isolated six-element comparison took 0.411 ms with a Metal submission
+and 0.044 ms with Drift's two compact host kernels in the initial debug
+run. The source pass now leaves isolated compact pairs on the existing
+host path. It uses the expanded output size and the same budget as
+DynamicSelect. Connected pairs remain eligible for a larger region.
+Both repeated-port controls use 33 × 33 results above the host threshold.
+
+On Apple Silicon with a fresh Metal archive, all seven debug bench
+cases reloaded one output each. Each pair agreed exactly. The maximum
+absolute difference from the ONNX reference was below 7.46e-9. These
+51-run medians measure each control on synthetic inputs. A release
+comparison against the previous build remains separate.
+
+| Fixture | Enabled ms | Disabled ms |
+| --- | ---: | ---: |
+| CastInt64View-insert | 0.410 | 0.455 |
+| Region-repeated-port | 0.433 | 0.438 |
+| CompareSelect-repeated-port | 0.446 | 0.882 |
+| SigmoidMul-0 | 0.398 | 0.802 |
+| SigmoidMul-1 | 0.394 | 0.797 |
+| HalfConv-fp16 | 0.406 | 0.832 |
+| HalfConv-bf16 | 0.407 | 0.837 |
 
 ### Drift terminal math and Native admission (P2–P5)
 
