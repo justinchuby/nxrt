@@ -83,21 +83,39 @@ func runCatalogStages() async throws {
   _ = try await run("mnli", ["logits"], text)
   text["token_type_ids"] = nil
   text["position_ids"] = try Tensor(int64: [0, 1, 2], shape: [1, 3])
-  let tiny = try await open("tiny", execution: .feedback)
-  #expect(try await tiny.workflow.info(token: 50256).stop)
-  #expect(try await tiny.workflow.info().vocabulary == 50257)
-  let original = text
-  let first = try await tiny.run(text, outputs: ["logits"])
-  #expect(try await tiny.workflow.info().feedbackBytes == 3 * 4096)
-  text["attention_mask"] = try Tensor(int64: Array(repeating: 1, count: 6), shape: [1, 6])
-  text["position_ids"] = try Tensor(int64: [3, 4, 5], shape: [1, 3])
-  _ = try await tiny.run(text, outputs: ["logits"])
-  #expect(try await tiny.workflow.info().feedbackBytes == 6 * 4096)
-  try await tiny.workflow.reset()
-  #expect(try await tiny.workflow.info().feedbackBytes == 0)
-  let replay = try await tiny.run(original, outputs: ["logits"])
-  #expect(first["logits"]?.bytes == replay["logits"]?.bytes)
-  await tiny.close()
+  let folder = root.appendingPathComponent("tiny")
+  let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+  let graph = try #require(files.first { $0.pathExtension == "onnx" })
+  for index in 0..<16 { text["cache\(index)"] = zeros([1, 16, 0, 4]) }
+  let inputs = text
+  try await Stage.withModel("tiny", graph, metadataRoot: workflowDocuments,
+                            sidecar: (folder.appendingPathComponent("text.json"), "text.json")) { model in
+    let view = try #require(model.descriptors.first { $0.contract == "nxrt.tensor" }?.generation["generate"])
+    #expect(view.stopIDs == [50256])
+    #expect(view.vocabSize == 50257)
+    let prepared = try await model.prepareTensors()
+    func logits() async throws -> Data {
+      let outputs = try await prepared.run(inputs, outputs: ["logits"])
+      return try #require(outputs["logits"]).bytes
+    }
+    func generate() async throws -> [UInt32] {
+      try await prepared.withTokens("Once upon a time", interface: "generate",
+                                    maxPromptTokens: 4, maxNewTokens: 3) { events in
+        var tokens = [UInt32]()
+        for try await event in events {
+          #expect(event.consumed == tokens.count + 4)
+          #expect(event.feedbackBytes == event.consumed * 4096)
+          tokens.append(event.token)
+        }
+        #expect(tokens.count == 3)
+        return tokens
+      }
+    }
+    let first = try await logits()
+    let tokens = try await generate()
+    #expect(try await generate() == tokens)
+    #expect(try await logits() == first)
+  }
   let pcm = ["pcm": zeros([1, 16000])]
   let audio = try await run("nemoFeatures", ["audio_signal", "length"], pcm)
   _ = try await run("nemo", ["logprobs"], audio)

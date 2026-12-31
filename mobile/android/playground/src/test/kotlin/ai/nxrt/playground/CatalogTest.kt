@@ -2,6 +2,8 @@ package ai.nxrt.playground
 
 import ai.nxrt.Tensor
 import java.io.File
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -66,18 +68,28 @@ class CatalogTest {
         val root = System.getenv("NXRT_CATALOG_ROOT")
         assumeTrue(root != null)
         val model = File(root, "tiny").listFiles()!!.single { it.extension == "onnx" }
-        Stage.open("tiny", model.path, execution = Stage.Execution.FEEDBACK).use { stage ->
-            assertTrue(stage.workflow.info(50256).stop)
-            assertEquals(50257, stage.workflow.info().vocabulary)
+        Stage.withModel("tiny", model, sidecar = File(root, "tiny/text.json") to "text.json") { packageModel ->
+            val view = packageModel.descriptors.single { it.contract == "nxrt.tensor" }.generation.getValue("generate")
+            assertEquals(listOf(50256L), view.stopIds)
+            assertEquals(50257L, view.vocabSize)
+            val prepared = packageModel.prepareTensors()
             val token = Tensor.longs(longArrayOf(1, 1), longArrayOf(1))
             val position = Tensor.longs(longArrayOf(1, 1), longArrayOf(0))
-            fun step() = stage.run(mapOf("input_ids" to token, "position_ids" to position,
-                "attention_mask" to token), listOf("logits")).getValue("logits").data
-            val first = step()
-            assertEquals(4096L, stage.workflow.info().feedbackBytes)
-            stage.workflow.reset()
-            assertEquals(0L, stage.workflow.info().feedbackBytes)
-            assertArrayEquals(first, step())
+            val inputs = mapOf("input_ids" to token, "position_ids" to position, "attention_mask" to token) +
+                (0 until 16).associate { "cache$it" to Tensor.floats(longArrayOf(1, 16, 0, 4), FloatArray(0)) }
+            fun logits() = prepared.run(inputs, listOf("logits")).getValue("logits").data
+            fun generate() = runBlocking {
+                val events = prepared.tokens("Once upon a time", "generate", 4, 3).toList()
+                assertEquals(3, events.size)
+                events.mapIndexed { index, event ->
+                    assertEquals(4L + index, event.consumed)
+                    assertEquals(event.consumed * 4096, event.feedbackBytes)
+                    event.token
+                }
+            }
+            val first = logits()
+            assertEquals(generate(), generate())
+            assertArrayEquals(first, logits())
         }
     }
 }
