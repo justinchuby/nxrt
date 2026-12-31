@@ -9,6 +9,7 @@ pub use discovery::{
     TensorModel,
 };
 mod grid;
+pub mod synthesis;
 pub mod transport;
 use crate::{
     Engine, EngineConfig, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,

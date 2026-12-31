@@ -105,12 +105,16 @@ def android(root, version):
                 if "hub" in features:
                     wrappers.add("HubSelection")
                 if "genai" in features:
-                    wrappers.update({"Workflow", "Model", "Utterances", "ClassificationModel"})
+                    wrappers.update(
+                        {"Workflow", "Model", "Utterances", "ClassificationModel", "ForegroundModel", "Synthesizer"}
+                    )
                 with zipfile.ZipFile(root / (base + "-sources.jar")) as sources:
                     for wrapper in wrappers:
                         jar.getinfo(f"ai/nxrt/{wrapper}.class")
                         source = {
                             "ClassificationModel": "Model",
+                            "ForegroundModel": "Model",
+                            "Synthesizer": "Model",
                             "LocalFileSource": "ModelSource",
                             "StagingPolicy": "ModelSource",
                         }.get(wrapper, wrapper)

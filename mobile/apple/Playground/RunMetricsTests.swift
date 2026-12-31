@@ -41,28 +41,23 @@ final class RunMetricsTests: XCTestCase {
   }
 
   func testSpeechSynthesis() throws {
-    let vocab: [String: Int64] = ["k": 0, "a": 26, " ": 19]
-    XCTAssertEqual(try Synthesis.ids(" K, a!", table: vocab), [0, 0, 0, 19, 0, 26, 0])
-    for input in ["", "!!!", "A2", "你好", String(repeating: "a", count: 101)] {
-      XCTAssertThrowsError(try Synthesis.ids(input, table: vocab))
-    }
-    let clip = try SpeechClip(Tensor([-1.2, 0.5, 1.2], shape: [1, 3]))
+    let clip = try SpeechClip(Tensor([-1.2, 0.5, 1.2], shape: [1, 3]), rate: 16000)
     XCTAssertEqual(clip.samples, [-32767, 16383, 32767])
     XCTAssertEqual(Array(clip.wav.suffix(6)), [1, 128, 255, 63, 255, 127])
-    let second = try SpeechClip(Tensor(Array(repeating: 0.1, count: 16000), shape: [1, 16000]))
+    let second = try SpeechClip(Tensor(Array(repeating: 0.1, count: 22050), shape: [1, 22050]), rate: 22050)
     let player = try AVAudioPlayer(data: second.wav)
     XCTAssertEqual(player.numberOfChannels, 1)
-    XCTAssertEqual(player.format.sampleRate, 16000)
+    XCTAssertEqual(player.format.sampleRate, 22050)
     XCTAssertEqual(player.duration, 1.0, accuracy: 0.00001)
     for values: [Float] in [[0], [.nan], [.infinity]] {
-      XCTAssertThrowsError(try SpeechClip(Tensor(values, shape: [1, 1])))
+      XCTAssertThrowsError(try SpeechClip(Tensor(values, shape: [1, 1]), rate: 16000))
     }
-    XCTAssertThrowsError(try SpeechClip(Tensor([1], shape: [1])))
+    XCTAssertThrowsError(try SpeechClip(Tensor([1], shape: [1]), rate: 16000))
   }
 
   @MainActor
   func testSpeechPlayback() async throws {
-    let clip = try SpeechClip(Tensor(Array(repeating: 0.01, count: 16000), shape: [1, 16000]))
+    let clip = try SpeechClip(Tensor(Array(repeating: 0.01, count: 16000), shape: [1, 16000]), rate: 16000)
     let playback = Task { try await clip.play(volume: 0) }
     try await Task.sleep(for: .milliseconds(150))
     playback.cancel()

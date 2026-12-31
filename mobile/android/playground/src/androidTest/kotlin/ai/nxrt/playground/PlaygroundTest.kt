@@ -130,7 +130,12 @@ class PlaygroundTest {
             val text = mapOf("input_ids" to ids(1, 2, 3), "attention_mask" to ids(1, 1, 1))
             val logits = run("mnli", text + ("token_type_ids" to ids(0, 0, 1)), "logits")
             check(logits.shape.contentEquals(longArrayOf(1, 3)))
-            check(voicePcm(run("mms", text, "waveform", execution = Stage.Execution.PRIVATE_NODES)).isNotEmpty())
+            val waveform = Stage.withModel("mms", File(root, "mms.onnx"), admission = host,
+                sidecar = File(root, "vocab.json") to "vocab.json") {
+                it.prepareSynthesis().synthesize("HelLo, world!")
+            }
+            check(waveform.sampleRate == 16000)
+            check(voicePcm(waveform.samples, waveform.sampleRate).isNotEmpty())
         }
     }
 

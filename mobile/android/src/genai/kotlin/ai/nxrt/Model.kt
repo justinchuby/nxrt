@@ -59,6 +59,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return SpeechModel(::live)
     }
 
+    fun prepareSynthesis() = Synthesizer(prepareTensors(contract = "pkg.nxrt.synthesis.characters"))
+
     fun prepareForeground() = ForegroundModel(prepareTensors(contract = "pkg.nxrt.foreground"))
 
     fun prepareClassifier() = ClassificationModel(prepareTensors(contract = "pkg.nxrt.classification"))
@@ -114,4 +116,18 @@ class ClassificationModel internal constructor(private val tensors: TensorModel)
 /** Maps an RGB8 canvas to one aligned plane of foreground probabilities. */
 class ForegroundModel internal constructor(private val tensors: TensorModel) {
     fun segment(rgb: Tensor) = tensors.run(mapOf("rgb" to rgb), listOf("mask")).getValue("mask")
+}
+
+/** One complete mono float32 prediction at its source sample rate. */
+class Waveform internal constructor(val samples: Tensor, val sampleRate: Int)
+
+class Synthesizer internal constructor(private val tensors: TensorModel) {
+    fun synthesize(text: String): Waveform {
+        val bytes = text.encodeToByteArray(throwOnInvalidSequence = true)
+        val input = Tensor(2, longArrayOf(bytes.size.toLong()), bytes)
+        val result = tensors.run(mapOf("text" to input), listOf("samples", "sample_rate"))
+        val rate = result.getValue("sample_rate").toLongArray().single()
+        check(rate in 1..Int.MAX_VALUE.toLong()) { "Unsupported waveform sample rate." }
+        return Waveform(result.getValue("samples"), rate.toInt())
+    }
 }

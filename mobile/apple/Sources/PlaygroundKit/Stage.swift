@@ -51,10 +51,10 @@ public final class Stage: Sendable {
 
   public static func withModel<T: Sendable>(
     _ name: String, _ graph: URL, maxLoadBytes: Int? = nil,
-    admission: HostAdmission? = nil, metadataRoot: URL? = nil,
+    admission: HostAdmission? = nil, metadataRoot: URL? = nil, sidecar: (URL, String)? = nil,
     _ body: @Sendable (Model) async throws -> T
   ) async throws -> T {
-    let directory = try stage(name, graph, metadataRoot, nil)
+    let directory = try stage(name, graph, metadataRoot, sidecar)
     defer { try? FileManager.default.removeItem(at: directory) }
     let model = try await Model.inspect(directory, maxLoadBytes: maxLoadBytes, admission: admission)
     do {

@@ -57,15 +57,16 @@ Keep files immutable until close. Reinspect after changing the installation
 or after failed preparation. Keep Kotlin calls on the owning worker thread.
 
 Playground selects execution explicitly. Independent stages use the prepared
-tensor model. Graphs with private node state (such as random sampling in MMS)
-use a dedicated Workflow session. Stages carrying declared outputs to the
+tensor model. The synthesis driver opens the directory interpreter when the
+contract declares private node state such as random sampling. Stages carrying declared outputs to the
 next call opt into feedback. A preparation error always reaches the caller.
 
 To exercise the six real catalog graphs on simulators, verify each file
 against the byte count and SHA-256 in `catalog/<name>.json` and copy it as
 `catalog/<name>.onnx` under the Playground app cache (`Library/Caches` on iOS,
 `cache` on Android). Use `mnist`, `mobilenet`, `u2netp`, `kolam`, `mnli` and
-`mms`. Run `DownloadTests/testCatalogTensors` on the iOS simulator and
+`mms`. Verify the additional [character vocabulary](catalog/mms_vocab.json)
+and copy it as `catalog/vocab.json`. Run `DownloadTests/testCatalogTensors` on the iOS simulator and
 `-e catalog true -e class ai.nxrt.playground.PlaygroundTest#catalogTensors`
 on the Android emulator. The tests validate waveform samples without playback.
 
@@ -116,6 +117,35 @@ The dynamic contract `pkg.nxrt.foreground` version 1 takes `rgb` of shape
 `[1, height, width, 3]` and returns `mask` of shape
 `[1, 1, height, width]`. Rust checks the declared dimensions during inspection
 and validates alignment and the probability range on every call.
+
+## Synthesize a sentence
+
+The [character synthesis contract](catalog/workflows/mms/inference_metadata.json)
+binds a UTF-8 phrase to a JSON vocabulary, interleaved blanks, a validity
+mask and a mono waveform. Include `vocab.json` and the pinned ONNX model
+in the directory. Inspect the declared alphabet, separators, byte limit
+and sample rate before offering the voice.
+
+```swift
+let voice = try await model.prepareSynthesis()
+let audio = try await voice.synthesize("Hello, world!")
+let samples = try audio.samples.floats()
+```
+
+```kotlin
+val voice = model.prepareSynthesis()
+val audio = voice.synthesize("Hello, world!")
+val samples = audio.samples.toFloatArray()
+```
+
+Use `audio.sampleRate` for playback. The dynamic contract
+`pkg.nxrt.synthesis.characters` version 1 accepts `text` as a rank-one uint8
+UTF-8 vector and returns `samples` as a complete float32 row plus an optional
+`sample_rate` int64 vector of length one. A failed call returns no playable
+audio. The host chooses duration, audibility and output device policies.
+This is sentence-level generation. Keep the returned samples for exact replay
+when the graph samples randomly. The private-node executor needs a directory.
+Use the ordinary package executor for graphs without private node state.
 
 ## Stream paired speech
 

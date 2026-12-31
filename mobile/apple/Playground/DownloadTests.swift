@@ -127,8 +127,14 @@ final class DownloadTests: XCTestCase {
     pair["token_type_ids"] = try ids([0, 0, 1])
     let logits = try await run("mnli", pair, "logits")
     XCTAssertEqual(logits.shape, [1, 3])
-    let waveform = try await run("mms", text, "waveform", execution: .privateNodes)
-    XCTAssertFalse(try SpeechClip(waveform).samples.isEmpty)
+    let voice = root.appendingPathComponent("mms.onnx")
+    let vocabulary = root.appendingPathComponent("vocab.json")
+    let waveform = try await Stage.withModel("mms", voice, admission: host, sidecar: (vocabulary, "vocab.json")) { model in
+      let synthesizer = try await model.prepareSynthesis()
+      return try await synthesizer.synthesize("HelLo, world!")
+    }
+    XCTAssertEqual(waveform.sampleRate, 16000)
+    XCTAssertFalse(try SpeechClip(waveform.samples, rate: waveform.sampleRate).samples.isEmpty)
   }
 
   @MainActor

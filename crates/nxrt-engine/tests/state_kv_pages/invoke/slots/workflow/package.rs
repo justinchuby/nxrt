@@ -2352,3 +2352,73 @@ graph {
     );
     Ok(())
 }
+
+#[test]
+fn character_synthesis_is_bound_before_running() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, synthesis};
+    use nxrt_session::Tensor;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join("voice.onnx.textproto"),
+        r#"
+ir_version: 11
+opset_import { version: 29 }
+graph {
+ name:"trace"
+ input {name:"tokens" type {tensor_type {elem_type:7 shape {dim {dim_value:1} dim {dim_param:"seq"}}}}}
+ input {name:"mask" type {tensor_type {elem_type:7 shape {dim {dim_value:1} dim {dim_param:"seq"}}}}}
+ node {input:"tokens" input:"mask" output:"valid" op_type:"Mul"}
+ node {input:"valid" output:"wave" op_type:"Cast" attribute {name:"to" type:INT i:1}}
+ output {name:"wave" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_param:"seq"}}}}}
+}"#,
+    )?;
+    let input = |name: &str| json!({"source":{"kind":"application","name":name},"role":{"kind":"opaque"},"contract":{"dtype":"int64","shape":[1,"seq"]}});
+    let mut doc = json!({
+      "schema_version":"v2",
+      "extensions":{(synthesis::ID):{"version":"1","requirement":"ignorable","config":{
+        "ids":"ids","mask":"valid","waveform":"pcm","sample_rate":22050,
+        "alphabet":"ka","lowercase_ascii":true,"separators":" ,!","blank":4,
+        "vocabulary":"symbols.json","max_utf8_bytes":10,"private_nodes":true
+      }}},
+      "pipeline":{"workflow":{
+        "publication_mode":"commit_only",
+        "inputs":{"ids":input("ids"),"valid":input("valid")},
+        "outputs":{"pcm":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},"contract":{"dtype":"float32","shape":[1,"seq"]}}},
+        "components":{"speaker":{"implementation":{"kind":"onnx","artifact":"voice.onnx.textproto"}}},
+        "steps":[{"kind":"invoke","component":"speaker","inputs":{"tokens":"ids","mask":"valid"},"outputs":{"wave":"result"}},
+            {"kind":"emit","output":"pcm","value":"result","mode":"replace"}]
+      }}
+    });
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    save(root, &doc)?;
+    assert!(inspect()?.prepare_synthesis().is_err());
+    fs::write(root.join("symbols.json"), r#"{"k":0,"a":26," ":19}"#)?;
+    let mut typed = inspect()?.prepare_synthesis()?;
+    for text in ["", "!!!", "K2", "你好", "aaaaaaaaaaa"] {
+        assert!(typed.synthesize(text).is_err());
+    }
+    let text = " K, a!";
+    let wave = typed.synthesize(text)?;
+    assert_eq!(wave.sample_rate, 22050);
+    assert_eq!(
+        wave.samples.try_as_slice_f32().unwrap(),
+        [4., 0., 4., 19., 4., 26., 4.]
+    );
+    assert_eq!(
+        typed.synthesize("a")?.samples.try_as_slice_f32().unwrap(),
+        [4., 26., 4.]
+    );
+    let old = inspect()?;
+    doc["extensions"][synthesis::ID]["config"]["private_nodes"] = json!(false);
+    save(root, &doc)?;
+    assert!(old.prepare_synthesis().is_err());
+    let mut dynamic = inspect()?
+        .resolve(None, Some((synthesis::ID, 1)))?
+        .prepare_finite()?;
+    let bytes = Tensor::from_raw(nxrt_ir::DataType::Uint8, vec![text.len()], text.as_bytes())?;
+    let values = dynamic.run(&[("text", &bytes)], &["sample_rate", "samples"])?;
+    assert_eq!(values[0].to_vec_i64(), [22050]);
+    assert_eq!(values[1].as_bytes(), wave.samples.as_bytes());
+    Ok(())
+}
