@@ -363,9 +363,6 @@ const DECLINED: &[(&str, &str)] = &[
 
     // ── 2. Internal ops emitted by our own fusion passes. They are created
     //       after capability, so they are never candidates at capability time.
-    ("com.microsoft", "FusedAttention"),
-    ("com.microsoft", "FusedGemm"),
-    ("com.microsoft", "FusedMatMulBias"),
     ("pkg.nxrt._private", "CompressedSparseAttention"),
     ("pkg.nxrt._private", "IndexShare"),
     ("pkg.nxrt._private", "PackedVarlenAttention"),
@@ -673,13 +670,6 @@ fn no_activation_or_norm_op_is_left_to_ort() {
         ("", "Atanh"),
         ("", "LayerNormalization"),
         ("", "RMSNormalization"),
-        ("com.microsoft", "FastGelu"),
-        ("com.microsoft", "QuickGelu"),
-        ("com.microsoft", "BiasGelu"),
-        ("com.microsoft", "Silu"),
-        ("com.microsoft", "SkipLayerNormalization"),
-        ("com.microsoft", "SkipSimplifiedLayerNormalization"),
-        ("com.microsoft", "SimplifiedLayerNormalization"),
     ];
 
     let registered = registered_ops();
@@ -727,6 +717,24 @@ fn plugin_registry_revisions_match_advertised_descriptors() {
     use std::collections::BTreeSet;
 
     let (registry, descriptors) = build_cpu_registry_with_descriptors().unwrap();
+    // Ingress owns the decompositions. A raw ORT host must not see these
+    // compatibility names or the replacements created after CPU selection.
+    for d in &descriptors {
+        assert_ne!(d.domain, "com.microsoft");
+        assert!(
+            !(d.domain == nxrt_ir::RUNTIME_DOMAIN
+                && matches!(
+                    d.op_type.as_str(),
+                    "MatMulNBits"
+                        | "ResidualLayerNormalization"
+                        | "GuardedSwish"
+                        | "BlockwiseEmbedding"
+                        | "GroupQueryAttention"
+                        | "SelectedExperts"
+                        | "SelectedQuantizedExperts"
+                ))
+        );
+    }
     let advertised: BTreeSet<_> = descriptors
         .iter()
         .map(|d| (d.domain.as_str(), d.op_type.as_str(), d.since_version))
@@ -791,14 +799,6 @@ fn activation_and_norm_ops_clear_every_capability_filter() {
         ("", "InstanceNormalization"),
         ("", "GroupNormalization"),
         ("", "LpNormalization"),
-        ("com.microsoft", "FastGelu"),
-        ("com.microsoft", "QuickGelu"),
-        ("com.microsoft", "BiasGelu"),
-        ("com.microsoft", "Gelu"),
-        ("com.microsoft", "Silu"),
-        ("com.microsoft", "SkipLayerNormalization"),
-        ("com.microsoft", "SkipSimplifiedLayerNormalization"),
-        ("com.microsoft", "SimplifiedLayerNormalization"),
     ];
 
     let (registry, descriptors) = build_cpu_registry_with_descriptors().unwrap();

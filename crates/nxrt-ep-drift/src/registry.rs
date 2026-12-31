@@ -12,7 +12,7 @@ pub(super) enum GraphOp<'a> {
     Indexed(&'a attention::indexed::Plan),
     Prefix(&'a Graph),
     Standalone,
-    PrivateMatMul,
+    PrivateMatMul(fused_matmul::DenseProduct),
     OnnxMatrixProduct,
     Reduction(reduction::Reduction),
     DilatedConv,
@@ -50,8 +50,10 @@ impl<'a> GraphOp<'a> {
         if drift::graph::standalone_graph_op(graph, node) && supports_whole_graph() {
             return Some(Self::Standalone);
         }
-        if opset == 1 && fused_matmul::claims_private(graph, node) {
-            return Some(Self::PrivateMatMul);
+        if opset == 1
+            && let Some(kernel) = fused_matmul::private_kernel(graph, node)
+        {
+            return Some(Self::PrivateMatMul(kernel));
         }
         if fused_matmul::claims_onnx_matrix_product(graph, node) {
             return Some(Self::OnnxMatrixProduct);
@@ -112,7 +114,7 @@ impl<'a> GraphOp<'a> {
             Self::Standalone => {
                 drift::graph::prepare_graph_op(backend.primitive_api.clone(), graph, node)
             }
-            Self::PrivateMatMul => fused_matmul::prepare(node, Arc::clone(backend)),
+            Self::PrivateMatMul(kernel) => Ok(kernel.prepare(Arc::clone(backend))),
             Self::OnnxMatrixProduct => Ok(fused_matmul::prepare_onnx(Arc::clone(backend))),
             Self::Reduction(spec) => spec.compile(Arc::clone(backend), shapes),
             Self::DilatedConv => {
@@ -618,7 +620,7 @@ mod tests {
             assert_eq!(
                 matches!(
                     GraphOp::resolve(&graph, &op, 1, no_probe),
-                    Some(GraphOp::PrivateMatMul)
+                    Some(GraphOp::PrivateMatMul(_))
                 ),
                 valid
             );

@@ -1200,11 +1200,8 @@ impl ExecutionProvider for CpuExecutionProvider {
         if let Some(reason) = self.direct_revision_error(op, opset) {
             return KernelMatch::unsupported(reason);
         }
-        // Keyed on (op_type, domain, opset) via the registry — the single source
-        // of truth for "is this operator version supported". This
-        // accepts standard default-domain (`""`/`ai.onnx`) ops and any contrib
-        // ops (e.g. fused `com.microsoft` ops) the registry knows, without a
-        // hardcoded op/domain whitelist.
+        // Use the registry for both standard and private operators. Legacy
+        // source names must have been expanded before provider selection.
         let domain = if op.domain().is_empty() {
             "ai.onnx"
         } else {
@@ -3235,29 +3232,29 @@ mod tests {
         );
         let cases: &[FactoryRejection] = &[
             (
-                "MoE",
-                "com.microsoft",
+                "SelectedExperts",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("use_sparse_mixer", Attribute::Int(1)),
                 &[],
             ),
             (
-                "QMoE",
-                "com.microsoft",
+                "SelectedQuantizedExperts",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("block_size", Attribute::Int(0)),
                 &[],
             ),
             (
-                "QMoE",
-                "com.microsoft",
+                "SelectedQuantizedExperts",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("expert_weight_bits", Attribute::Int(3)),
                 &[("block_size", Attribute::Int(32))],
             ),
             (
                 "GroupQueryAttention",
-                "com.microsoft",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("smooth_softmax", Attribute::Int(1)),
                 &[
@@ -3267,7 +3264,7 @@ mod tests {
             ),
             (
                 "GroupQueryAttention",
-                "com.microsoft",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("qk_output", Attribute::Int(1)),
                 &[
@@ -3277,27 +3274,13 @@ mod tests {
             ),
             (
                 "GroupQueryAttention",
-                "com.microsoft",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("kv_cache_bit_width", Attribute::Int(8)),
                 &[
                     ("num_heads", Attribute::Int(4)),
                     ("kv_num_heads", Attribute::Int(2)),
                 ],
-            ),
-            (
-                "Attention",
-                "com.microsoft",
-                1,
-                ("do_rotary", Attribute::Int(1)),
-                &[("num_heads", Attribute::Int(4))],
-            ),
-            (
-                "Attention",
-                "com.microsoft",
-                1,
-                ("past_present_share_buffer", Attribute::Int(1)),
-                &[("num_heads", Attribute::Int(4))],
             ),
             (
                 "Attention",
@@ -3318,13 +3301,6 @@ mod tests {
                 "ai.onnx",
                 25,
                 ("right_window_size", Attribute::Int(-2)),
-                &[],
-            ),
-            (
-                "MultiHeadAttention",
-                "com.microsoft",
-                1,
-                ("num_heads", Attribute::Int(0)),
                 &[],
             ),
         ];
@@ -3352,61 +3328,6 @@ mod tests {
                  `supports_op`."
             );
         }
-
-        // `PackedMultiHeadAttention` needs a fully-formed node rather than a
-        // table row. Its claim-time check inspects inputs, shapes and dtypes
-        // before it reaches the attribute mirror, so an attribute-only node
-        // declines for the *wrong* reason and the assertion would pass even
-        // with the mirror deleted — which is exactly what review demonstrated.
-        // Hence the explicit reason match.
-        let mut graph = Graph::new();
-        let value = |graph: &mut Graph, name: &str, dtype| {
-            Some(graph.create_named_value(name.to_string(), dtype, static_shape([])))
-        };
-        let inputs = vec![
-            value(&mut graph, "query", DataType::Float32),
-            value(&mut graph, "key", DataType::Float32),
-            value(&mut graph, "value", DataType::Float32),
-            None,
-            value(&mut graph, "token_offset", DataType::Int32),
-            value(&mut graph, "cumulative_sequence_length", DataType::Int32),
-        ];
-        let output =
-            graph.create_named_value("output".to_string(), DataType::Float32, static_shape([]));
-        let mut node = Node::new(NodeId(0), "PackedMultiHeadAttention", inputs, vec![output]);
-        node.set_domain("com.microsoft");
-        node.attributes
-            .insert("num_heads".into(), Attribute::Int(2));
-        node.attributes
-            .insert("scale".into(), Attribute::Float(f32::INFINITY));
-        let shapes = [
-            static_shape([4, 8]),
-            static_shape([4, 8]),
-            static_shape([4, 8]),
-            static_shape([]),
-            static_shape([1, 4]),
-            static_shape([2]),
-        ];
-        let dtypes = [
-            DataType::Float32,
-            DataType::Float32,
-            DataType::Float32,
-            DataType::Float32,
-            DataType::Int32,
-            DataType::Int32,
-        ];
-        assert!(
-            ep.get_kernel(&node, &[], 1).is_err(),
-            "PackedMultiHeadAttention with a non-finite scale is expected to be a factory \
-             rejection"
-        );
-        let claim = ep.supports_op(&node, 1, &shapes, &dtypes, &[]);
-        let reason = claim.reason().unwrap_or_default().to_string();
-        assert!(
-            reason.contains("scale must be finite"),
-            "PackedMultiHeadAttention's attribute mirror was not reached; the node declined \
-             for `{reason}` instead, so this case would not catch the mirror being removed"
-        );
     }
 
     #[test]
@@ -4106,34 +4027,49 @@ mod tests {
     }
 
     #[test]
-    fn supports_fused_contrib_domain_layernorm() {
+    fn ingress_only_nodes_have_no_cpu_kernel() {
         let ep = CpuExecutionProvider::new().unwrap();
-        // The optimizer emits fused LayerNormalization in `com.microsoft`; the
-        // EP must accept it (bound to the same kernel as the standard op).
-        let mut fused = Node::new(nxrt_ir::NodeId(0), "LayerNormalization", vec![], vec![]);
-        fused.set_domain("com.microsoft");
-        assert!(ep.supports_op(&fused, 1, &[], &[], &[]).is_supported());
-        assert!(ep.get_kernel(&fused, &[], 1).is_ok());
+        for op in [
+            "RotaryEmbedding",
+            "CDist",
+            "Inverse",
+            "LayerNormalization",
+            "FusedGemm",
+            "FusedMatMulBias",
+            "FusedAttention",
+            "Gelu",
+            "BiasGelu",
+            "FastGelu",
+            "QuickGelu",
+            "Silu",
+        ] {
+            let mut node = Node::new(nxrt_ir::NodeId(0), op, vec![], vec![]);
+            node.set_domain("com.microsoft");
+            assert!(
+                !ep.supports_op(&node, 1, &[], &[], &[]).is_supported(),
+                "{op}"
+            );
+            assert!(ep.get_kernel(&node, &[], 1).is_err(), "{op}");
+        }
 
-        // The fused `FusedMatMulBias` (MatMul+Add) now has a contrib-domain
+        // The fused `FusedMatMulBias` (MatMul+Add) now has a CPU-private
         // kernel, so it is supported and instantiable.
         let mut fmb = Node::new(nxrt_ir::NodeId(1), "FusedMatMulBias", vec![], vec![]);
-        fmb.set_domain("com.microsoft");
+        fmb.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fmb, 1, &[], &[], &[]).is_supported());
         assert!(ep.get_kernel(&fmb, &[], 1).is_ok());
 
-        // The fused `FusedGemm` (MatMul+Add+Relu) now has a contrib-domain
+        // The fused `FusedGemm` (MatMul+Add+Relu) now has a CPU-private
         // kernel too, so it is supported and instantiable.
         let mut fg = Node::new(nxrt_ir::NodeId(2), "FusedGemm", vec![], vec![]);
-        fg.set_domain("com.microsoft");
+        fg.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fg, 1, &[], &[], &[]).is_supported());
         assert!(ep.get_kernel(&fg, &[], 1).is_ok());
 
-        // The fused `FusedAttention` (SDPA core) is supported in the contrib
-        // domain; its factory needs the synthesized `scale` attribute to
+        // The fused `FusedAttention` (SDPA core) is supported in the CPU domain; its factory needs the synthesized `scale` attribute to
         // instantiate.
         let mut fa = Node::new(nxrt_ir::NodeId(4), "FusedAttention", vec![], vec![]);
-        fa.set_domain("com.microsoft");
+        fa.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fa, 1, &[], &[], &[]).is_supported());
         fa.attributes
             .insert("scale".to_string(), nxrt_ir::Attribute::Float(0.5));

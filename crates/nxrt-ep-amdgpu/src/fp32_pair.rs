@@ -1,13 +1,16 @@
-use std::{ffi::c_void, sync::Arc};
-
+#[cfg(target_os = "linux")]
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
+use nxrt_ep_api::{EpError, Result};
+#[cfg(target_os = "linux")]
 use nxrt_ep_api::{
-    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    Kernel, TensorMetadata, TensorMut, TensorView,
     device_recording::{DeviceRecording, DeviceRecordingKernel},
 };
-use nxrt_ir::{DataType, DeviceId, Shape, TensorLayout, Value};
-
-use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
-
+#[cfg(target_os = "linux")]
+use nxrt_ir::DeviceId;
+use nxrt_ir::{DataType, Shape, TensorLayout, Value};
+#[cfg(target_os = "linux")]
+use std::{ffi::c_void, sync::Arc};
 const THREADS: u32 = 256;
 
 pub(crate) fn unsupported(op: &str, reason: impl std::fmt::Display) -> EpError {
@@ -86,6 +89,7 @@ fn geometry(op: &str, shape: &[usize]) -> Result<(u64, u32)> {
     Ok((elements as u64, blocks as u32))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct Fp32Pair {
     pub(crate) op: &'static str,
     pub(crate) kernel: Arc<HipKernel>,
@@ -93,6 +97,7 @@ pub(crate) struct Fp32Pair {
     pub(crate) retained: Option<(GraphApi, usize)>,
 }
 
+#[cfg(target_os = "linux")]
 impl Fp32Pair {
     pub(crate) fn replay_width(&self) -> Option<usize> {
         self.retained
@@ -115,6 +120,7 @@ impl Fp32Pair {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Kernel for Fp32Pair {
     fn supports_metadata_output_shapes(&self) -> bool {
         true
@@ -159,6 +165,7 @@ impl Kernel for Fp32Pair {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DeviceRecordingKernel for Fp32Pair {
     fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
         let (api, _) = self
@@ -184,6 +191,7 @@ impl DeviceRecordingKernel for Fp32Pair {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Fp32Pair {
     fn execute_bound(
         &self,

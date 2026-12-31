@@ -221,7 +221,6 @@ pub struct HardSigmoidFactory;
 pub struct SeluFactory;
 pub struct ThresholdedReluFactory;
 pub struct SwishFactory;
-pub struct SiluFactory;
 pub struct CeluFactory;
 pub struct Celu28Factory;
 pub struct MishFactory;
@@ -414,14 +413,6 @@ impl KernelFactory for MishFactory {
     fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(ActivationKernel {
             activation: Activation::Mish,
-        }))
-    }
-}
-
-impl KernelFactory for SiluFactory {
-    fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(ActivationKernel {
-            activation: Activation::Silu,
         }))
     }
 }

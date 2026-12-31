@@ -30,13 +30,13 @@ impl Discovery<'_> {
                 node,
                 &self.layout.skipped_views,
             ) {
-                if !admit!(
-                    DriftPackedSwiGlu,
-                    api,
-                    self.layout.selection,
-                    self.layout.skipped_views,
-                    node.id(),
-                    [pair.gate_proj, pair.up_proj].into_iter().chain(pair.swish)
+                if !self.layout.selection.commit(
+                    selection::Candidate::new(
+                        node.id(),
+                        [pair.gate_proj, pair.up_proj].into_iter().chain(pair.swish),
+                    ),
+                    &mut self.layout.skipped_views,
+                    || enabled!(DriftPackedSwiGlu, api),
                 ) {
                     continue;
                 }

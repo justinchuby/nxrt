@@ -43,6 +43,9 @@ mod scatter_pairs;
 pub(crate) use half_attention::dense_float_source;
 use nxrt_optimizer::selection;
 mod admission;
+mod fixed;
+pub(crate) use fixed::FuseProjectionPair;
+pub(crate) use plan::FuseGatedRms;
 mod half_causal;
 mod half_layer;
 mod half_layout;
@@ -325,18 +328,23 @@ fn compile_graph(
     let api = &stage;
     #[cfg(not(feature = "fusion-ablation"))]
     let api = device.api();
-    let expanded = emission::private::reopen(graph)?;
-    let prepared = prepare::prepare(api, &device_info, subgroup, expanded.as_ref())?;
-    let graph = prepared.as_ref();
-
-    let plan = plan::discover(
-        graph,
-        &device_info,
-        subgroup,
-        aliased_outputs,
-        #[cfg(feature = "fusion-ablation")]
-        api,
-    )?;
+    let expanded;
+    let prepared;
+    let plan = if let Some(lowered) = plan::lowered(graph, subgroup)? {
+        lowered
+    } else {
+        expanded = emission::private::reopen(graph)?;
+        prepared = prepare::prepare(api, &device_info, subgroup, expanded.as_ref())?;
+        plan::discover(
+            prepared.as_ref(),
+            &device_info,
+            subgroup,
+            aliased_outputs,
+            #[cfg(feature = "fusion-ablation")]
+            api,
+        )?
+    };
+    let graph = plan.layout.graph;
     let mut builder = device.builder()?;
     let inputs = bindings::bind(
         &plan.layout,
@@ -552,6 +560,8 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 /// Require a complete, non-aliased boundary so the plugin input order is exact.
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
+        "GatedRMS" => matches!(fixed::select(graph, node), Some(fixed::Kernel::Gated(_))),
+        "ProjectionPair" => matches!(fixed::select(graph, node), Some(fixed::Kernel::Pair(_))),
         "Gemm" => half_projection::Projection::parse(graph, node).is_some(),
         "Attention" => half_attention::admits(graph, node),
         "RotaryEmbedding" => half_layout::indexed_rotary(graph, node),

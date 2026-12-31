@@ -1,4 +1,4 @@
-//! Correctness-first `com.microsoft::MatMulNBits` for f32/f16/bf16 activations
+//! Correctness-first `MatMulNBits` for f32/f16/bf16 activations
 //! and block-quantized 2-bit, 4-bit, or 8-bit weights.
 //!
 //! ORT stores `B` as
@@ -323,6 +323,7 @@ pub struct MatMulNBitsKernel {
     bits: usize,
     block_size: usize,
     accuracy_level: i64,
+    post_store_bias: bool,
     round_affine_weights: bool,
     /// Structural FLOPs (`2*rows*N*K`) when the activation's leading dims were
     /// static at build time; `None` otherwise (issue #995 — never fabricated).
@@ -1030,6 +1031,10 @@ impl MatMulNBitsFactory {
     }
 }
 
+fn is_post_bias(node: &Node) -> bool {
+    node.domain() == crate::optimizer::CPU_DOMAIN && node.op_type == crate::optimizer::POST_BIAS
+}
+
 impl KernelFactory for MatMulNBitsFactory {
     fn weight_delivery(&self, node: &Node) -> nxrt_ep_api::NodeWeightDelivery {
         nxrt_ep_api::NodeWeightDelivery::Independent(
@@ -1048,6 +1053,17 @@ impl KernelFactory for MatMulNBitsFactory {
     }
 
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        if is_post_bias(node)
+            && (!matches!(node.inputs(), [Some(_), Some(_), Some(_), _, _, Some(_)])
+                || !matches!(node.outputs(), [Some(_)])
+                || node.version.is_some_and(|v| v != 1)
+                || !node.overload.is_empty()
+                || node.has_runtime_artifact())
+        {
+            return Err(error(
+                "invalid private MatMulNBitsBias signature; supply revision 1 with six slots, bias at input 5 and one result",
+            ));
+        }
         let k = required_positive_attr(node, "K")?;
         let n = required_positive_attr(node, "N")?;
         let bits = optional_int_attr(node, "bits")?.unwrap_or(4);
@@ -1092,6 +1108,7 @@ impl KernelFactory for MatMulNBitsFactory {
             bits: bits as usize,
             block_size,
             accuracy_level,
+            post_store_bias: is_post_bias(node),
             round_affine_weights: node
                 .attr(nxrt_optimizer::quantized_matmul::ROUND_AFFINE_WEIGHTS)
                 .and_then(|attr| attr.as_int())
@@ -1448,6 +1465,28 @@ impl MatMulNBitsKernel {
                 output_lane.initialized_prefix(prepared.output_elements)?,
             )
         };
+        // Reproduce the removed output store before a folded Add. Keep the
+        // bias out of borrowed GEMV/GEMM accumulators on that path. Reuse the
+        // existing FP32 staging lane, including for half and bfloat outputs.
+        let finish = |result: &mut [f32], pending: Option<&[f32]>, output: &mut TensorMut| {
+            if let Some(values) = pending {
+                for row in result.chunks_exact_mut(self.n) {
+                    for (v, b) in row.iter_mut().zip(values) {
+                        let stored = match (self.post_store_bias, output.dtype) {
+                            (true, DataType::Float16) => half::f16::from_f32(*v).to_f32(),
+                            (true, DataType::BFloat16) => half::bf16::from_f32(*v).to_f32(),
+                            _ => *v,
+                        };
+                        *v = stored + b;
+                    }
+                }
+            }
+            if direct_result {
+                Ok(())
+            } else {
+                write_compute_f32(output, result)
+            }
+        };
         if self.round_affine_weights {
             // A standalone DequantizeLinear rounds each weight before MatMul;
             // the factored block dot cannot replace that rounding boundary.
@@ -1458,19 +1497,7 @@ impl MatMulNBitsKernel {
                 activations,
                 &mut result_slot,
             )?;
-            let result = result_slot.initialized();
-            if let Some(bias) = bias {
-                for row in result.chunks_exact_mut(self.n) {
-                    for (value, bias) in row.iter_mut().zip(bias) {
-                        *value += bias;
-                    }
-                }
-            }
-            return if direct_result {
-                Ok(())
-            } else {
-                write_compute_f32(&mut outputs[0], result)
-            };
+            return finish(result_slot.initialized(), bias, &mut outputs[0]);
         }
         let dot_kernel = selected_dot_kernel();
         if let Some(BorrowedInt4 {
@@ -1479,6 +1506,11 @@ impl MatMulNBitsKernel {
             zero_points: borrowed_zero_points,
         }) = prepared.borrowed_int4
         {
+            let (bias, post) = if self.post_store_bias {
+                (None, bias)
+            } else {
+                (bias, None)
+            };
             // Gate on *symmetry* explicitly, not on "a zero_points input happens
             // to exist". Symmetric int4 (no zero_points) has the implicit
             // midpoint 8 and is mathematically simpler than the asymmetric case,
@@ -1507,11 +1539,7 @@ impl MatMulNBitsKernel {
                 plan.run(activations, bias, result, &mut decoded_lane)?;
                 #[cfg(test)]
                 INT4_PREFILL_GEBP_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
-                return if direct_result {
-                    Ok(())
-                } else {
-                    write_compute_f32(&mut outputs[0], result)
-                };
+                return finish(result, post, &mut outputs[0]);
             }
             let result = result_slot.initialized();
             // `m == 1` is what makes the deferral provable rather than hopeful.
@@ -1579,11 +1607,7 @@ impl MatMulNBitsKernel {
             } else {
                 with_decode_pool(run_borrowed_int4)
             }?;
-            return if direct_result {
-                Ok(())
-            } else {
-                write_compute_f32(&mut outputs[0], result)
-            };
+            return finish(result, post, &mut outputs[0]);
         }
 
         if self.bits == 2 && group_indices.is_none() {
@@ -1961,19 +1985,7 @@ impl MatMulNBitsKernel {
                 }
             }
         }
-        let result = result_slot.initialized();
-        if let Some(bias) = bias {
-            for row in result.chunks_exact_mut(self.n) {
-                for (value, bias) in row.iter_mut().zip(bias) {
-                    *value += bias;
-                }
-            }
-        }
-        if direct_result {
-            Ok(())
-        } else {
-            write_compute_f32(&mut outputs[0], result)
-        }
+        finish(result_slot.initialized(), bias, &mut outputs[0])
     }
 }
 
@@ -2838,7 +2850,9 @@ pub fn planned_nbits_node_retained_bytes(
 pub fn planned_nbits_retained_bytes(graph: &Graph) -> u64 {
     let mut total = 0_u64;
     for node in graph.nodes().values() {
-        if !LazyWeightBoundary::MatMulNBits.matches(node.domain(), &node.op_type) {
+        if !is_post_bias(node)
+            && !LazyWeightBoundary::MatMulNBits.matches(node.domain(), &node.op_type)
+        {
             continue;
         }
         // Only constant weights are cached; a non-constant B input rebuilds a
@@ -9690,7 +9704,7 @@ mod tests {
         block_size: usize,
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let mut inputs = Vec::new();
         for (name, dtype, shape) in [
             ("A", DataType::Float32, a_shape),
@@ -9716,7 +9730,7 @@ mod tests {
             static_shape(output_shape.iter().copied()),
         );
         let mut node = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(n as i64));
         node.attributes.insert("bits".into(), Attribute::Int(4));
@@ -9749,7 +9763,7 @@ mod tests {
     }
     fn governed_dense_node(k: usize, n: usize, bits: usize, block: usize) -> Node {
         let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (name, value) in [("K", k), ("N", n), ("bits", bits), ("block_size", block)] {
             node.attributes
                 .insert(name.into(), Attribute::Int(value as i64));
@@ -9963,6 +9977,71 @@ mod tests {
             }
         }
         eprintln!("NBits dense/row grouped affine maximum absolute f64-oracle error: {max_error}");
+    }
+
+    #[test]
+    fn folded_bias_observes_the_narrow_projection_store() {
+        let _probe = lock_dispatch_probe();
+        let b = Owned::u8(&[1, 1, 16], &[0x99; 16]);
+        for (dtype, tiny) in [
+            (DataType::Float16, 0.00048828125),
+            (DataType::BFloat16, 0.00390625),
+        ] {
+            let make = |shape: &[usize], values: &[f32]| {
+                if dtype == DataType::Float16 {
+                    Owned::f16(shape, values)
+                } else {
+                    Owned::bf16(shape, values)
+                }
+            };
+            let mut data = [0.; 32];
+            data[0] = 1.;
+            data[1] = tiny;
+            let a = make(&[1, 32], &data);
+            let scales = make(&[1, 1], &[1.]);
+            let bias = make(&[1], &[-1.]);
+            for folded in [false, true] {
+                let (_, resources) = governed_dense_resources(128, 128);
+                let mut n = governed_dense_node(32, 1, 4, 32);
+                if folded {
+                    n.set_domain(crate::optimizer::CPU_DOMAIN);
+                    n.op_type = crate::optimizer::POST_BIAS.into();
+                    n.set_inputs(vec![
+                        Some(nxrt_ir::ValueId(0)),
+                        Some(nxrt_ir::ValueId(1)),
+                        Some(nxrt_ir::ValueId(2)),
+                        None,
+                        None,
+                        Some(nxrt_ir::ValueId(3)),
+                    ]);
+                    n.set_outputs(vec![Some(nxrt_ir::ValueId(4))]);
+                }
+                let kernel = MatMulNBitsFactory::new(
+                    resources,
+                    crate::backend::CpuBackend::from_env().unwrap(),
+                )
+                .create(&n, &[])
+                .unwrap();
+                let mut y = make(&[1, 1], &[7.]);
+                kernel
+                    .execute_prepared(
+                        &[
+                            a.view(),
+                            b.view(),
+                            scales.view(),
+                            TensorView::absent(DataType::Uint8),
+                            TensorView::absent(DataType::Int32),
+                            bias.view(),
+                        ],
+                        &mut [y.view_mut()],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    y.bytes,
+                    make(&[1, 1], &[if folded { 0. } else { tiny }]).bytes
+                );
+            }
+        }
     }
 
     #[test]
@@ -11884,6 +11963,7 @@ mod tests {
             bits: 4,
             block_size,
             accuracy_level: 0,
+            post_store_bias: false,
             round_affine_weights: false,
             flops: None,
             constant_inputs: [false; 5],
@@ -11948,7 +12028,7 @@ mod tests {
         let a_t = Owned::f32(&[1, k], &a_vals);
 
         let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(n as i64));
         node.attributes.insert("bits".into(), Attribute::Int(4));
@@ -12541,7 +12621,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (key, value) in [("K", k), ("N", n), ("bits", 4), ("block_size", block_size)] {
             node.attributes
                 .insert(key.into(), Attribute::Int(value as i64));
@@ -18932,7 +19012,7 @@ mod tests {
         let _probe = lock_dispatch_probe();
         let k = 32;
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let a_value = graph.create_named_value("A", DataType::Float32, static_shape([1, k]));
         let b_value = graph.create_named_value("B", DataType::Uint8, static_shape([1, 2, 8]));
         let scales_value =
@@ -18954,7 +19034,7 @@ mod tests {
             ],
             vec![output],
         );
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(1));
         node.attributes.insert("bits".into(), Attribute::Int(4));

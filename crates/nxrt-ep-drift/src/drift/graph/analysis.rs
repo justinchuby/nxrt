@@ -225,6 +225,21 @@ pub(super) fn direct_matmul_source(
     let [1, 1, columns, rhs_inner] = tensor(graph, *right).ok()?.shape() else {
         return None;
     };
+    // Do not consume a transpose if the physical call would be declined
+    // later (including an explicitly strided output).
+    let candidate = crate::fused_matmul::TransposedProduct {
+        left: *left,
+        right: *right,
+        output: *output,
+        trans_b: 1,
+    };
+    if !nxrt_ep_api::registry::KernelSpec::admits(
+        &crate::fused_matmul::DenseProduct,
+        &candidate,
+        graph,
+    ) {
+        return None;
+    }
     const SHORT_PREFILL_ROWS: i32 = 16;
     (rows <= SHORT_PREFILL_ROWS
         && inner == rhs_inner
@@ -294,15 +309,35 @@ fn column_projection(graph: &Graph, node: &Node) -> Option<(ValueId, ProjectionP
     ))
 }
 
+// Static matrix views can share the original binding. Shape inference
+// supplies the logical matrix shape and the backing must cover it exactly.
+pub(super) fn projection_input(g: &Graph, rhs: ValueId) -> Option<ValueId> {
+    let input = if let Some(id) = g.value(rhs).producer() {
+        let n = g.node(id);
+        let [Some(data), Some(shape)] = n.inputs() else {
+            return None;
+        };
+        if !n.is_default_domain()
+            || n.op_type != "Reshape"
+            || !n.overload.is_empty()
+            || n.has_runtime_artifact()
+            || !g.is_constant_initializer(*shape)
+        {
+            return None;
+        }
+        *data
+    } else {
+        rhs
+    };
+    (g.inputs().contains(&input)
+        && g.value(input).dtype() == DataType::Float32
+        && tensor(g, input).ok()?.bytes == tensor(g, rhs).ok()?.bytes)
+        .then_some(input)
+}
+
 pub(super) fn pair_ordered_matmuls(
-    mut accept: impl FnMut(
-        NodeId,
-        NodeId,
-        NodeId,
-        ValueId,
-        ValueId,
-        &mut std::collections::HashSet<NodeId>,
-    ) -> bool,
+    selection: &mut selection::Selection<'_>,
+    mut enabled: impl FnMut(fixed::ProjectionPair) -> bool,
     graph: &Graph,
     order: &[NodeId],
     separate: &mut HashMap<NodeId, ValueId>,
@@ -324,32 +359,11 @@ pub(super) fn pair_ordered_matmuls(
         };
         let left = node.inputs()[0].expect("validated MatMul input");
         let output = node.outputs()[0].expect("validated MatMul output");
-        // Both matrices must be ready at the first projection. A static
-        // reshape of a graph input preserves its dense storage order.
-        let weights = if let Some(producer) = graph.value(right).producer() {
-            let reshape = graph.node(producer);
-            let [Some(data), Some(shape)] = reshape.inputs() else {
-                continue;
-            };
-            if !reshape.is_default_domain()
-                || reshape.op_type != "Reshape"
-                || !reshape.overload.is_empty()
-                || reshape.has_runtime_artifact()
-                || !graph.is_constant_initializer(*shape)
-            {
-                continue;
-            }
-            *data
-        } else {
-            right
+        // Both banks must be available before the first projection.
+        let Some(weights) = projection_input(graph, right) else {
+            continue;
         };
-        if !graph.inputs().contains(&weights) || graph.value(weights).dtype() != DataType::Float32 {
-            continue;
-        }
         let layout = tensor(graph, right)?;
-        if tensor(graph, weights)?.bytes != layout.bytes {
-            continue;
-        }
         by_activation.entry(left).or_default().push((
             id,
             ProjectionPort {
@@ -401,19 +415,40 @@ pub(super) fn pair_ordered_matmuls(
         {
             continue;
         }
-        if !accept(*first, *second, *sigmoid, wide.output, *output, skipped) {
+        let ports = [
+            *wide,
+            ProjectionPort {
+                output: *output,
+                ..*gate
+            },
+        ];
+        let x = graph.node(*first).inputs()[0].expect("validated projection");
+        let op = fixed::ProjectionPair::from_ports(x, ports);
+        // A fixed pair defines both outputs. A dead branch is absent
+        // from the visible boundary and cannot be contracted.
+        if !op.admitted(graph)
+            || [op.scores, op.gate]
+                .into_iter()
+                .any(|v| !selection.exposed(v) && graph.consumers(v).is_empty())
+        {
             continue;
         }
-        paired.insert(
-            *first,
-            [
-                *wide,
-                ProjectionPort {
-                    output: *output,
-                    ..*gate
-                },
-            ],
-        );
+        let transposes = [*first, *second].into_iter().filter_map(|id| {
+            let rhs = graph.node(id).inputs()[1]?;
+            graph
+                .value(rhs)
+                .producer()
+                .filter(|&id| graph.node(id).op_type == "Transpose")
+        });
+        if !selection.commit(
+            selection::Candidate::new(*first, [*second, *sigmoid].into_iter().chain(transposes))
+                .publish([op.scores, op.gate]),
+            skipped,
+            || enabled(op),
+        ) {
+            continue;
+        }
+        paired.insert(*first, ports);
         separate.remove(first);
         separate.remove(second);
     }

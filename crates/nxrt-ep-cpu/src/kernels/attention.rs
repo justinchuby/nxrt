@@ -4,7 +4,7 @@
 //! (`past_key`/`past_value` → `present_key`/`present_value`).
 //!
 //! This is the *standard* ONNX operator, distinct from the private
-//! `com.microsoft::FusedAttention` fusion node (see [`super::fused_attention`]),
+//! `pkg.nxrt._private::FusedAttention` fusion node (see [`super::fused_attention`]),
 //! which only reproduces the plain `MatMul → scale → [+mask] → Softmax →
 //! MatMul` core the optimizer fuses. Standard `Attention` is a richer op: it
 //! reshapes 3D `(batch, seq, hidden)` inputs into heads, supports GQA/MQA head

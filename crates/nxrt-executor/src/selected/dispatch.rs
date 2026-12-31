@@ -1611,7 +1611,8 @@ impl Executor {
             // unnecessary and, in eager decode, the dominant blocking-D2H launch
             // cost. Skip materializing them; `dynamic_output_shapes` sizes present
             // from the past-KV capacity when the total value is absent.
-            let is_gqa = node.domain() == "com.microsoft" && node.op_type == "GroupQueryAttention";
+            let is_gqa = matches!(node.domain(), "com.microsoft" | nxrt_ir::RUNTIME_DOMAIN)
+                && node.op_type == "GroupQueryAttention";
             // Only skip the shape-input read-backs when the present-KV outputs are
             // externally (persistently) bound: their bound buffer shape is the
             // authoritative fixed physical capacity, aliased in-place to past-KV,

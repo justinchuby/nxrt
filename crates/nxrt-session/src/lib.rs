@@ -2616,25 +2616,57 @@ fn lower_ingress(
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     allow_opset_bump: bool,
 ) -> Result<()> {
-    if !graph
+    use nxrt_ir::Attribute;
+    // Lower the parent first so any opset bump pins the original operators
+    // in nested scopes before those scopes introduce newer operators.
+    if graph
         .nodes()
         .values()
         .any(|n| n.domain() == "com.microsoft" && n.op_type != "EPContext")
-        || graph.validate().is_err()
+        && graph.validate().is_ok()
     {
-        return Ok(());
+        let pass = nxrt_optimizer::MicrosoftDomainLowering::with_config(
+            nxrt_optimizer::MicrosoftDomainLoweringConfig {
+                allow_opset_bump,
+                ..Default::default()
+            },
+        );
+        let ctx = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
+            std::sync::Arc::new(nxrt_executor::WeightStoreInitializerResolver(
+                weights.clone(),
+            )),
+        );
+        nxrt_optimizer::run_passes(graph, &[Box::new(pass)], &ctx)?;
     }
-    let pass = nxrt_optimizer::MicrosoftDomainLowering::with_config(
-        nxrt_optimizer::MicrosoftDomainLoweringConfig {
-            allow_opset_bump,
-            ..Default::default()
-        },
-    );
-    let ctx =
-        nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(std::sync::Arc::new(
-            nxrt_executor::WeightStoreInitializerResolver(weights.clone()),
-        ));
-    nxrt_optimizer::run_passes(graph, &[Box::new(pass)], &ctx)?;
+    // A model with only standard control flow at its root can still have
+    // legacy operators in its branches. Both forms of graph storage occur
+    // before provider preparation. Avoid taking mutable handles on leaf nodes.
+    for child in graph.subgraph_values_mut() {
+        lower_ingress(child, weights, allow_opset_bump)?;
+    }
+    let owners: Vec<_> = graph
+        .nodes()
+        .iter()
+        .filter_map(|(id, n)| {
+            n.attributes
+                .values()
+                .any(|a| matches!(a, Attribute::Graph(_) | Attribute::Graphs(_)))
+                .then_some(id)
+        })
+        .collect();
+    for id in owners {
+        for attr in graph.node_mut(id).attributes_mut().values_mut() {
+            match attr {
+                Attribute::Graph(child) => lower_ingress(child, weights, allow_opset_bump)?,
+                Attribute::Graphs(children) => {
+                    for child in children {
+                        lower_ingress(child, weights, allow_opset_bump)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(())
 }
 

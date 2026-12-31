@@ -19,10 +19,10 @@ pub(super) struct TokenMajorConv {
     pub(super) out: ValueId,
     pub(super) valid_present: Option<(ValueId, ValueId)>,
 }
-pub(super) type PermutedGate = (ValueId, ValueId, ValueId, [i32; 3], Vec<NodeId>);
 
 mod combine_projections;
 mod gates;
+pub(crate) use gates::FuseGatedRms;
 mod linear_attention;
 mod pair_quantized;
 mod projections;
@@ -50,6 +50,7 @@ pub(super) struct Step {
 pub(super) enum Operation {
     Reserved,
     Private(Box<Call>),
+    Fixed(NodeId),
     SampleLogits,
     ProjectionSlices,
     Visibility,
@@ -102,6 +103,167 @@ struct Discovery<'g> {
     state: state_updates::Candidates,
     terminal: terminal_regions::Candidates,
 }
+impl<'g> Layout<'g> {
+    fn new(graph: &'g Graph, order: &[NodeId], subgroup: bool) -> Result<Self> {
+        let selection = selection::Selection::new(graph, order);
+        let matcher = MatchSession::new(graph)
+            .map_err(|error| invalid(format!("indexing Drift whole-graph IR patterns: {error}")))?;
+        Ok(Self {
+            l2_sources: Default::default(),
+            fused_visibility_bound: Default::default(),
+            matcher,
+            recurrent_layouts: Default::default(),
+            flat_cache_layouts: Default::default(),
+            tail_layouts: Default::default(),
+            packed_cache_casts: Default::default(),
+            packed_update_casts: Default::default(),
+            half_conv_casts: Default::default(),
+            in_place_scatter_outputs: Default::default(),
+            gate_views: Default::default(),
+            skipped_views: Default::default(),
+            selection,
+            conv_norm_pairs: Default::default(),
+            ordered_weight_layouts: Default::default(),
+            bounded_decode_keys: Default::default(),
+            parallel_mask_bounds: Default::default(),
+            aliased_inputs: Default::default(),
+            graph,
+            subgroup,
+        })
+    }
+}
+
+// A decoded graph can contain malformed standard nodes even if every
+// private call is valid. Verify the remaining views and arithmetic before planning.
+fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
+    if (!n.attributes.is_empty()
+        && !(n.op_type == "Reshape"
+            && n.attributes.len() == 1
+            && matches!(n.attr("allowzero")?.as_int()?, 0 | 1)))
+        || !n.overload.is_empty()
+        || n.has_runtime_artifact()
+        || graph.effective_opset(n)? < 14
+    {
+        return None;
+    }
+    let shape = |id| {
+        (graph.try_value(id)?.dtype() == DataType::Float32)
+            .then(|| logical_shape(graph, id).ok())?
+    };
+    let [Some(out)] = n.outputs() else {
+        return None;
+    };
+    let expected = match (n.op_type.as_str(), n.inputs()) {
+        ("Reshape", [Some(x), Some(target)]) if graph.is_constant_initializer(*target) => {
+            let dims = constant_i64(graph, n, 1).ok()?;
+            if graph.try_value(*target)?.dtype() != DataType::Int64
+                || logical_shape(graph, *target).ok()? != [dims.len()]
+            {
+                return None;
+            }
+            nxrt_ir::shape_transform::reshape(
+                &shape(*x)?,
+                &dims,
+                n.attr("allowzero").and_then(|a| a.as_int()) == Some(1),
+            )
+            .ok()?
+        }
+        ("Sqrt", [Some(x)]) => shape(*x)?,
+        ("Add" | "Div", [Some(x), Some(y)]) => {
+            nxrt_ir::broadcast_shapes(&shape(*x)?, &shape(*y)?).ok()?
+        }
+        _ => return None,
+    };
+    (expected == shape(*out)?).then_some(())
+}
+
+// INT64 axes and reshape targets may be Constant nodes. The typed
+// consumer validates their payload. Omit a dispatch only for parameters
+// with no observable result and no other readers.
+fn fixed_parameter(g: &Graph, n: &Node) -> bool {
+    let [Some(id)] = n.outputs() else {
+        return false;
+    };
+    n.is_default_domain()
+        && n.op_type == "Constant"
+        && n.inputs().is_empty()
+        && n.overload.is_empty()
+        && !n.has_runtime_artifact()
+        && g.effective_opset(n).is_some_and(|v| v >= 13)
+        && n.attributes.len() == 1
+        && g.try_value(*id)
+            .is_some_and(|v| v.dtype() == DataType::Int64)
+        && !selection::observable(g, *id)
+        && !g.consumers(*id).is_empty()
+        && g.consumers(*id)
+            .iter()
+            .all(|&user| match fixed::select(g, g.node(user)) {
+                Some(fixed::Kernel::SumSquares(op)) => op.axes == *id,
+                Some(fixed::Kernel::Permuted(op)) => op.target == *id || op.flat == Some(*id),
+                _ => false,
+            })
+}
+
+/// Replay typed calls and simple uncontracted arithmetic. Other standard
+/// nodes still need layout planning and source discovery. Never bypass
+/// discovery for a plain standard graph.
+pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPlan<'_>>> {
+    if !graph
+        .nodes()
+        .values()
+        .any(|n| n.domain() == crate::drift::DRIFT_DOMAIN)
+    {
+        return Ok(None);
+    }
+    let mut pairs = Vec::new();
+    let mut parameters = HashSet::new();
+    for n in graph.nodes().values() {
+        if fixed_parameter(graph, n) {
+            parameters.insert(n.id());
+        } else if n.is_default_domain() {
+            if replay_standard(graph, n).is_none() {
+                return Ok(None);
+            }
+        } else {
+            match fixed::select(graph, n) {
+                Some(fixed::Kernel::Pair(op)) => pairs.push(op),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+    let order = graph
+        .topological_order()
+        .map_err(|e| invalid(format!("Invalid lowered graph order: {e:?}")))?;
+    let mut layout = Layout::new(graph, &order, subgroup)?;
+    for op in pairs {
+        layout.pair_layout(op.ports(graph)?)?;
+    }
+    let steps = order
+        .into_iter()
+        .filter(|id| !parameters.contains(id))
+        .map(|anchor| Step {
+            anchor,
+            op: if graph.node(anchor).is_default_domain() {
+                Operation::Standard
+            } else {
+                Operation::Fixed(anchor)
+            },
+        })
+        .collect();
+    let program = super::emission::private::Revision::borrowed(&layout.selection)?;
+    Ok(Some(LoweringPlan {
+        layout,
+        steps,
+        program,
+    }))
+}
+
+#[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+thread_local! {
+    pub(super) static DISCOVERIES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+
 pub(super) fn discover<'g>(
     graph: &'g Graph,
     device_info: &ffi::NxrtDriftDeviceInfo,
@@ -109,6 +271,8 @@ pub(super) fn discover<'g>(
     aliased_outputs: &[bool],
     #[cfg(feature = "fusion-ablation")] api: &Api,
 ) -> Result<LoweringPlan<'g>> {
+    #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+    DISCOVERIES.with(|n| n.set(n.get() + 1));
     if graph
         .outputs()
         .iter()
@@ -121,8 +285,6 @@ pub(super) fn discover<'g>(
     let order = graph
         .topological_order()
         .map_err(|error| invalid(format!("ONNX graph order: {error:?}")))?;
-    let matcher = MatchSession::new(graph)
-        .map_err(|error| invalid(format!("indexing Drift whole-graph IR patterns: {error}")))?;
     let recurrent_layouts = recurrent_boundary_layouts(graph, subgroup)?;
     let flat_cache_layouts = flat_scatter_cache_layouts(graph)?;
     let tail_layouts = crate::drift::tail_state::TailLayouts::recognize(graph)?;
@@ -260,32 +422,19 @@ pub(super) fn discover<'g>(
         }
     }
     let gate_views = recurrent_gate_transposes(graph)?;
-    let skipped_views = std::collections::HashSet::new();
-    let selection = selection::Selection::new(graph, &order);
+    let mut layout = Layout::new(graph, &order, subgroup)?;
+    layout.recurrent_layouts = recurrent_layouts;
+    layout.flat_cache_layouts = flat_cache_layouts;
+    layout.tail_layouts = tail_layouts;
+    layout.packed_cache_casts = packed_cache_casts;
+    layout.packed_update_casts = packed_update_casts;
+    layout.half_conv_casts = half_conv_casts;
+    layout.in_place_scatter_outputs = in_place_scatter_outputs;
+    layout.gate_views = gate_views;
+    layout.aliased_inputs = aliased_inputs;
     let mut plan = Discovery {
         order,
-        layout: Layout {
-            l2_sources: Default::default(),
-            fused_visibility_bound: Default::default(),
-            matcher,
-            recurrent_layouts,
-            flat_cache_layouts,
-            tail_layouts,
-            packed_cache_casts,
-            packed_update_casts,
-            half_conv_casts,
-            in_place_scatter_outputs,
-            gate_views,
-            skipped_views,
-            selection,
-            conv_norm_pairs: Default::default(),
-            ordered_weight_layouts: Default::default(),
-            bounded_decode_keys: Default::default(),
-            parallel_mask_bounds: Default::default(),
-            aliased_inputs,
-            graph,
-            subgroup,
-        },
+        layout,
         projection: Default::default(),
         gate: Default::default(),
         quantized: Default::default(),
@@ -343,7 +492,7 @@ impl<'g> Discovery<'g> {
             .projection
             .l2_normalizations
             .values()
-            .copied()
+            .map(|op| op.x)
             .collect();
         let positions = self.layout.selection.schedule();
         let order = std::mem::take(&mut self.order);
@@ -393,10 +542,33 @@ impl<'g> Discovery<'g> {
             Proof::SharedDown,
         );
         schedule.place(&mut self.projection.direct_filters, Proof::Filter);
-        schedule.place(&mut self.gate.permuted_gates, Proof::PermutedGate);
-        schedule.place(&mut self.projection.paired_matmuls, Proof::PairedProjection);
+        let mut signatures = HashMap::new();
+        for (&id, &op) in &self.gate.permuted_gates {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
+        for (&id, &ports) in &self.projection.paired_matmuls {
+            let x = self.layout.graph.node(id).inputs()[0].expect("validated projection input");
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::ProjectionPair::from_ports(x, ports).into_node(),
+            );
+        }
         schedule.place(&mut self.projection.packed_rhs_matmuls, Proof::PackedRhs);
-        schedule.place(&mut self.projection.direct_matmuls, Proof::DirectMatMul);
+        for (&id, &right) in &self.projection.direct_matmuls {
+            let n = self.layout.graph.node(id);
+            schedule.fixed(
+                &mut signatures,
+                id,
+                crate::fused_matmul::TransposedProduct {
+                    left: n.inputs()[0].expect("admitted projection input"),
+                    right,
+                    output: n.outputs()[0].expect("admitted projection output"),
+                    trans_b: 1,
+                }
+                .into_node(),
+            );
+        }
         schedule.place(
             &mut self.terminal.biased_projections,
             Proof::BiasedProjection,
@@ -421,9 +593,17 @@ impl<'g> Discovery<'g> {
         schedule.place(&mut self.gate.packed_swiglu_pairs, Proof::PackedSwiGlu);
         schedule.place(&mut self.quantized.q8_gated_projs, Proof::GatedProjection);
         schedule.place(&mut self.quantized.q8_input_gated_projs, Proof::InputGate);
-        schedule.place(&mut self.gate.gated_norms, Proof::GatedNorm);
-        schedule.place(&mut self.projection.snakes, Proof::Snake);
-        schedule.place(&mut self.projection.l2_normalizations, Proof::L2Norm);
+        for (&id, m) in &self.gate.gated_norms {
+            let op = fixed::GatedNorm::from_match(self.layout.graph, m)
+                .ok_or_else(|| invalid("gated RMS lost its admitted layout"))?;
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
+        for (id, op) in self.projection.snakes.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
+        for (id, op) in self.projection.l2_normalizations.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
 
         let mut steps: Vec<_> = order
             .into_iter()
@@ -433,19 +613,16 @@ impl<'g> Discovery<'g> {
                     || self.layout.skipped_views.contains(&anchor)
                 {
                     Operation::Reserved
-                } else if let Some(proof) = proposal {
-                    Operation::Private(proof.lower(anchor))
+                } else if let Some(op) = proposal {
+                    op
                 } else {
                     self.classify(anchor)
                 };
                 Step { anchor, op }
             })
             .collect();
-        let program = super::emission::private::materialize(
-            self.layout.graph,
-            &self.layout.selection,
-            &mut steps,
-        )?;
+        let program =
+            super::emission::private::materialize(&self.layout.selection, &mut steps, signatures)?;
         Ok(LoweringPlan {
             program,
             steps,
@@ -456,6 +633,9 @@ impl<'g> Discovery<'g> {
     fn classify(&mut self, id: NodeId) -> Operation {
         let graph = self.layout.graph;
         let node = graph.node(id);
+        if fixed::select(graph, node).is_some() {
+            return Operation::Fixed(id);
+        }
         if self.layout.fused_visibility_bound && is_drift_op(node, crate::drift::visibility::OP) {
             return Operation::Visibility;
         }
@@ -531,11 +711,18 @@ impl<'g> Discovery<'g> {
 
 struct Schedule<'a> {
     positions: &'a HashMap<NodeId, usize>,
-    proposals: &'a mut [Option<Box<Proof>>],
+    proposals: &'a mut [Option<Operation>],
 }
 impl Schedule<'_> {
+    fn fixed(&mut self, calls: &mut HashMap<NodeId, Node>, id: NodeId, node: Node) {
+        self.proposals[self.positions[&id]].get_or_insert_with(|| {
+            calls.insert(id, node);
+            Operation::Fixed(id)
+        });
+    }
     fn install(&mut self, id: NodeId, proof: Proof) {
-        self.proposals[self.positions[&id]].get_or_insert_with(|| Box::new(proof));
+        self.proposals[self.positions[&id]]
+            .get_or_insert_with(|| Operation::Private(proof.lower(id)));
     }
     fn place<T>(&mut self, table: &mut HashMap<NodeId, T>, proposal: fn(T) -> Proof) {
         for (id, choice) in table.drain() {
@@ -558,18 +745,16 @@ mod tests {
             positions: &positions,
             proposals: &mut proposals,
         };
-        schedule.install(ids[2], Proof::L2Norm(ValueId(5)));
+        schedule.install(ids[2], Proof::Filter(ValueId(5)));
         let mut candidates = HashMap::from([(ids[0], ValueId(9)), (ids[2], ValueId(7))]);
-        schedule.place(&mut candidates, Proof::DirectMatMul);
+        schedule.place(&mut candidates, Proof::Filter);
         assert!(candidates.is_empty());
-        assert!(matches!(
-            proposals[0].as_deref(),
-            Some(Proof::DirectMatMul(ValueId(9)))
-        ));
+        assert!(
+            matches!(&proposals[0],Some(Operation::Private(c)) if matches!(c.decision(),(id,Proof::Filter(ValueId(9))) if id==ids[0]))
+        );
         assert!(proposals[1].is_none());
-        assert!(matches!(
-            proposals[2].as_deref(),
-            Some(Proof::L2Norm(ValueId(5)))
-        ));
+        assert!(
+            matches!(&proposals[2],Some(Operation::Private(c)) if matches!(c.decision(),(id,Proof::Filter(ValueId(5))) if id==ids[2]))
+        );
     }
 }

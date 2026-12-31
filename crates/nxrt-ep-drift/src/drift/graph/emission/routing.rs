@@ -167,11 +167,17 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn permuted_gate(
-        &mut self,
-        (source, data, output, [groups, channels, width], _): PermutedGate,
-    ) -> Result<()> {
-        let graph = self.plan.graph;
+    pub(super) fn permuted_gate(&mut self, op: fixed::PermutedGate, selected: bool) -> Result<()> {
+        let graph = self.revision.graph();
+        let fixed::PermutedGate {
+            source,
+            data,
+            output,
+            ..
+        } = op;
+        let [groups, channels, width] = op
+            .geometry(graph)
+            .ok_or_else(|| invalid("invalid permuted gate geometry"))?;
         let data = bind_value(graph, &mut self.builder, &mut self.inputs.values, data)?;
         let gate = bind_value(graph, &mut self.builder, &mut self.inputs.values, source)?
             .storage_view()?;
@@ -179,6 +185,19 @@ impl Emitter<'_, '_> {
         let heads = groups * channels;
         let internal = Tensor::new([1, 1, heads, width], Scalar::F32)?;
         let data = self.builder.reshape(&data, internal.shape())?;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        if !selected && !enabled!(DriftPermutedGate, api) {
+            let grouped = self.builder.reshape(&gate, [1, groups, channels, width])?;
+            let swapped = self.builder.transpose(&grouped, [0, 2, 1, 3])?;
+            let view = self.builder.reshape(&swapped, internal.shape())?;
+            let activated = self.builder.unary(Unary::Sigmoid, &view)?;
+            let result = self.builder.binary(Binary::Mul, &data, &activated)?;
+            self.inputs
+                .values
+                .insert(output, self.builder.reshape(&result, wire.shape())?);
+            return Ok(());
+        }
         let (gate, gate_read) = match gate.shape() {
             [1, 1, 1, words] if heads.checked_mul(width) == Some(words) => (
                 gate,
@@ -208,6 +227,7 @@ MAIN_FUNCTION($0) {{
 }}
 "#
         );
+        committed!(DriftPermutedGate, api);
         // SAFETY: the permutation is a bijection over the validated head axes.
         let result = unsafe {
             self.builder.shader(

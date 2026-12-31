@@ -123,14 +123,28 @@ pub(super) fn unwrap_private_channel_slice(
             let [Some(inner), Some(shape_val)] = node.inputs() else {
                 return None;
             };
-            if !graph.is_constant_initializer(*shape_val) {
+            let dims = constant_i64(graph, node, 1).ok()?;
+            if !graph.is_constant_initializer(*shape_val)
+                || graph.value(*inner).dtype() != DataType::Float32
+                || nxrt_ir::shape_transform::reshape(
+                    &logical_shape(graph, *inner).ok()?,
+                    &dims,
+                    false,
+                )
+                .ok()?
+                    != logical_shape(graph, val).ok()?
+            {
                 return None;
             }
             to_skip.push(node.id());
             val = *inner;
             continue;
         }
-        if node.op_type != "Slice" {
+        if node.op_type != "Slice"
+            || !node.attributes.is_empty()
+            || !(4..=5).contains(&node.inputs().len())
+            || graph.effective_opset(node)? < 10
+        {
             return None;
         }
         let src = node.inputs().first().copied().flatten()?;
@@ -157,6 +171,11 @@ pub(super) fn unwrap_private_channel_slice(
             || (*end - *start) as usize != expected_len
             || (*end as usize) > src_shape[rank - 1]
         {
+            return None;
+        }
+        let mut expected = src_shape;
+        expected[rank - 1] = expected_len;
+        if logical_shape(graph, val).ok()? != expected {
             return None;
         }
         to_skip.push(node.id());
@@ -1072,7 +1091,7 @@ pub(super) fn permuted_sigmoid_gate(
     graph: &Graph,
     matcher: &MatchSession<'_>,
     mul: &Node,
-) -> Option<(ValueId, ValueId, ValueId, [i32; 3], Vec<NodeId>)> {
+) -> Option<(fixed::PermutedGate, Vec<NodeId>)> {
     if !mul.is_default_domain() || mul.op_type != "Mul" || !mul.attributes.is_empty() {
         return None;
     }
@@ -1099,9 +1118,7 @@ pub(super) fn permuted_sigmoid_gate(
                 HeadView::Flat => capture_value(&matched, "flat")?,
                 HeadView::Grouped => view,
             };
-            let Some((source, geometry @ [groups, channels, width])) =
-                head_view(graph, input, layout)
-            else {
+            let Some((source, [groups, channels, width])) = head_view(graph, input, layout) else {
                 return Ok(true);
             };
             let Some(elements) = groups
@@ -1130,7 +1147,20 @@ pub(super) fn permuted_sigmoid_gate(
             if matches!(layout, HeadView::Flat) {
                 skipped.push(capture_node(&matched, "flat")?);
             }
-            found = Some((source, data, output, geometry, skipped));
+            let op = fixed::PermutedGate {
+                source,
+                data,
+                output,
+                target: r2_shape,
+                flat: match layout {
+                    HeadView::Flat => Some(capture_value(&matched, "r1_shape")?),
+                    HeadView::Grouped => None,
+                },
+            };
+            if op.geometry(graph).is_none() {
+                return Ok(true);
+            }
+            found = Some((op, skipped));
             Ok(false)
         });
         if found.is_some() {

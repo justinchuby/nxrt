@@ -1,4 +1,4 @@
-//! CPU GELU for standard ONNX and the exact-only ORT contrib entry point.
+//! CPU GELU for standard ONNX.
 
 use std::borrow::Cow;
 use std::mem::MaybeUninit;
@@ -59,16 +59,6 @@ pub struct GeluKernel {
     /// Output element count if statically known at build time; `None` otherwise
     /// (never fabricated).
     flops: Option<u64>,
-}
-
-/// Exact-only contrib contract (no attributes).
-pub struct GeluFactory;
-
-impl KernelFactory for GeluFactory {
-    fn create(&self, _node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let flops = input_shapes.first().map(|s| super::flops::numel(s));
-        Ok(Box::new(GeluKernel { tanh: false, flops }))
-    }
 }
 
 /// Standard ONNX contract, reading the `approximate` attribute.

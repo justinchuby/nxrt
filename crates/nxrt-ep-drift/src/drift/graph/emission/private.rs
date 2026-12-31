@@ -1,6 +1,6 @@
-//! Each private call defines its computation in an ONNX graph attribute.
-//! Each instruction has real SSA ports and a topologically ordered body.
-//! The proof is compiler-owned and cannot be supplied by an imported node.
+//! Batch fixed-schema operators with positional graph definitions.
+//! Fixed calls are decoded from the new revision. Only the remaining
+//! body-based calls carry compiler-local discovery data.
 use super::*;
 use crate::drift::{packed_rhs_matmul as packed, rotary_layout::RotaryLayout};
 use nxrt_ir::operator::{BodyCall, BodyKind};
@@ -43,6 +43,9 @@ macro_rules! operators {
             }
         }
         impl Call {
+            #[cfg(test)]
+            pub(in super::super) fn decision(&self) -> (NodeId,&Proof) { (self.node,&self.proof) }
+
             pub(super) fn emit(self, anchor: NodeId, emitter: &mut Emitter<'_, '_>) -> Result<()> {
                 let Self { node, proof } = self;
                 let implementation = emitter.revision.resolve(node)?;
@@ -59,16 +62,22 @@ macro_rules! operators {
     };
 }
 
-/// Track which part of the original selection has already been contracted.
-/// Late binding can extend one winner, never steal another winner's nodes.
-/// Always regenerate its body from the source to keep the definition flat.
-pub(in super::super) struct Revision<'g> {
-    graph: std::borrow::Cow<'g, Graph>,
-    contracted: HashMap<NodeId, (NodeId, Vec<NodeId>)>,
-}
-impl Revision<'_> {
+pub(in super::super) struct Revision<'g>(selection::RewrittenCalls<'g>);
+impl<'g> Revision<'g> {
+    pub(in super::super) fn borrowed(selection: &selection::Selection<'g>) -> Result<Self> {
+        selection
+            .rewrite_calls::<Kind>([])
+            .map(Self)
+            .map_err(|error| invalid(format!("Invalid lowered program: {error}")))
+    }
+    pub(in super::super) fn graph(&self) -> &Graph {
+        self.0.graph()
+    }
+    pub(super) fn selected(&self, anchor: NodeId) -> bool {
+        self.0.call(anchor).is_some()
+    }
     fn resolve(&self, id: NodeId) -> Result<Kind> {
-        nxrt_ep_api::registry::select_typed(REGISTRATIONS, &self.graph, id, &())
+        nxrt_ep_api::registry::select_typed(REGISTRATIONS, self.0.graph(), id, &())
             .map(|choice| *choice.implementation)
             .ok_or_else(|| {
                 invalid(format!(
@@ -83,35 +92,23 @@ impl Revision<'_> {
         anchor: NodeId,
         kind: Kind,
     ) -> Result<()> {
-        let region = selection.replacement(anchor, kind).map_err(|e| {
-            invalid(format!(
-                "Cannot extend Drift {} at {anchor:?}: {e}",
-                kind.name()
-            ))
-        })?;
-        let mut members = region.source_nodes.clone();
-        if let Some((prior, old)) = self.contracted.get(&anchor) {
-            members.retain(|id| !old.contains(id));
-            members.push(*prior);
-        }
-        let graph = self.graph.to_mut();
-        graph.ensure_opset_import(Kind::DOMAIN, Kind::VERSION as u64);
-        let outputs = graph.outputs().iter().copied().collect();
-        let id = graph.replace_node_groups(vec![(members, region.replacement)], &outputs)[0];
+        let id = self
+            .0
+            .extend(selection, anchor, kind)
+            .map_err(|e| invalid(e.to_string()))?;
         if self.resolve(id)? != kind {
             return Err(invalid(format!(
                 "Invalid Drift {} at {anchor:?}. Check the bound region signature.",
                 kind.name()
             )));
         }
-        self.contracted.insert(anchor, (id, region.source_nodes));
         Ok(())
     }
-    pub(super) fn validate(&self) -> Result<()> {
-        if !self.contracted.is_empty() {
-            self.graph.validate().map_err(|errors|invalid(format!("Drift private ONNX contraction produced an invalid graph: {errors:?}. Check the region ports.")))?;
-        }
-        Ok(())
+    pub(super) fn finish(self) -> Result<()> {
+        self.0
+            .finish()
+            .map(|_| ())
+            .map_err(|e| invalid(format!("Invalid Drift region ports after binding: {e}")))
     }
 }
 
@@ -119,36 +116,48 @@ impl Revision<'_> {
 /// regions. The original revision owns the patterns and physical proofs.
 /// Only this derived graph may issue a private call.
 pub(in super::super) fn materialize<'g>(
-    graph: &'g Graph,
-    selection: &selection::Selection<'_>,
+    selection: &selection::Selection<'g>,
     steps: &mut [plan::Step],
+    mut fixed: HashMap<NodeId, Node>,
 ) -> Result<Revision<'g>> {
-    let mut groups = Vec::new();
-    let mut calls = Vec::new();
+    let calls = steps.iter().filter_map(|step| match &step.op {
+        Operation::Private(call) => Some((step.anchor, call.proof.kind())),
+        _ => None,
+    });
+    let revision = selection
+        .rewrite_specialized(
+            calls,
+            |_| {
+                steps
+                    .iter()
+                    .filter_map(|step| {
+                        let Operation::Fixed(id) = step.op else {
+                            return None;
+                        };
+                        Some((id, fixed.remove(&id)?))
+                    })
+                    .collect::<Vec<_>>()
+            },
+            fixed::encoded_parameter,
+        )
+        .map_err(|e| {
+            invalid(format!(
+                "Cannot rewrite Drift calls. Check the selected boundaries: {e}"
+            ))
+        })?;
     for step in steps {
+        if let Operation::Fixed(id) = &mut step.op
+            && let Some(call) = revision.call(step.anchor)
+        {
+            *id = call;
+        }
         if let Operation::Private(call) = &mut step.op {
-            let region = selection
-                .replacement(step.anchor, call.proof.kind())
-                .map_err(|e| unsupported(graph.node(step.anchor), e))?;
-            calls.push((step.anchor, call, region.source_nodes.clone()));
-            groups.push((region.source_nodes, region.replacement));
+            call.node = revision
+                .call(step.anchor)
+                .expect("each submitted call has a replacement");
         }
     }
-    let mut revision = Revision {
-        graph: std::borrow::Cow::Borrowed(graph),
-        contracted: HashMap::new(),
-    };
-    if !groups.is_empty() {
-        let lowered = revision.graph.to_mut();
-        lowered.ensure_opset_import(Kind::DOMAIN, Kind::VERSION as u64);
-        let outputs = lowered.outputs().iter().copied().collect();
-        let ids = lowered.replace_node_groups(groups, &outputs);
-        for ((anchor, call, source), id) in calls.into_iter().zip(ids) {
-            call.node = id;
-            revision.contracted.insert(anchor, (id, source));
-        }
-    }
-    Ok(revision)
+    Ok(Revision(revision))
 }
 
 /// A private graph can be compiled on another device or after a rewrite.
@@ -184,10 +193,7 @@ operators! {
     RoutedExpert((RouterProjection, Option<(Q8ScalarGate, usize)>)) => |ep, id, (router, down)| ep.routed_expert(id, router, down);
     SharedDown((Q8ScalarGate, usize)) => |ep, id, down| ep.emit_operator(id, None, Some(down));
     Filter(ValueId) => |ep, id, filter| ep.emit_operator(id, Some(filter), None);
-    PermutedGate(PermutedGate) => |ep, _id, value| ep.permuted_gate(value);
-    PairedProjection([ProjectionPort; 2]) => |ep, id, value| ep.paired_projection(id, value);
     PackedRhs((packed::Match, Option<ValueId>, Option<packed::MaskedScores>)) => |ep, id, value| ep.packed_rhs(id, value);
-    DirectMatMul(ValueId) => |ep, id, value| ep.direct_mat_mul(id, value);
     BiasedProjection(half_projection::Biased) => |ep, _id, value| ep.biased_projection(value);
     SplitGate(math29::split::Gate) => |ep, _id, value| ep.split_gate(value);
     FlatPair(flat_swiglu::Pair) => |ep, id, value| ep.flat_pair(id, value);
@@ -203,9 +209,6 @@ operators! {
     PackedSwiGlu(PackedSwiGluPair) => |ep, _id, value| ep.packed_swi_glu(value);
     GatedProjection(Q8ScalarGate) => |ep, _id, value| ep.gated_projection(value);
     InputGate(Q8VectorInputGate) => |ep, id, value| ep.input_gate(id, value);
-    GatedNorm(GatedRms) => |ep, id, value| ep.gated_norm(id, value);
-    Snake(snake::Snake) => |ep, _id, value| ep.snake(value);
-    L2Norm(ValueId) => |ep, id, value| ep.l2_norm(id, value);
     TokenMajorConv(plan::TokenMajorConv) => |ep, id, token| ep.causal_conv(id, Some(token));
     LinearAttention(plan::Recurrence) => |ep, id, payload| ep.recurrence(id, payload);
     SparseAttention((crate::attention::AttentionSpec,(ValueId,usize))) => |ep, id, (spec, sparse)| ep.attention(id, spec, Some(sparse));
@@ -247,11 +250,51 @@ mod tests {
             ));
             let mut steps = [plan::Step {
                 anchor: sum,
-                op: Operation::Private(Proof::L2Norm(x).lower(sum)),
+                op: Operation::Private(Proof::Filter(x).lower(sum)),
             }];
-            let revision = materialize(&g, &selection, &mut steps)?;
-            revision.validate()?;
-            let lowered = revision.graph;
+            assert!(
+                selection
+                    .rewrite_calls([(sum, Kind::Filter), (sum, Kind::Filter)])
+                    .is_err()
+            );
+            assert!(selection.rewrite_calls([(mul, Kind::Filter)]).is_err());
+            assert!(
+                selection
+                    .rewrite_calls([(NodeId(u32::MAX), Kind::Filter)])
+                    .is_err()
+            );
+            let fixed = |input| {
+                crate::fused_matmul::TransposedProduct {
+                    left: input,
+                    right: input,
+                    output: y,
+                    trans_b: 1,
+                }
+                .into_node()
+            };
+            // A private intermediate cannot leak into a replacement.
+            assert!(
+                selection
+                    .rewrite_mixed::<Kind, _>([], |_| [(sum, fixed(square))])
+                    .is_err()
+            );
+            // Body and fixed rewrites share one ownership check.
+            assert!(
+                selection
+                    .rewrite_mixed([(sum, Kind::Filter)], |_| [(sum, fixed(x))])
+                    .is_err()
+            );
+            g.validate().unwrap();
+            let mut revision = materialize(&selection, &mut steps, HashMap::new())?;
+            let other = g.clone();
+            let mut unrelated = selection::Selection::new(&other, &[mul, sum]);
+            assert!(unrelated.commit(
+                selection::Candidate::new(sum, [mul]),
+                &mut Default::default(),
+                || true
+            ));
+            assert!(revision.upgrade(&unrelated, sum, Kind::Filter).is_err());
+            let lowered = revision.0.finish()?;
             assert_eq!(lowered.nodes().len(), 1);
             assert_eq!(g.nodes().len(), 2);
             encode_model(&Model::new(&lowered))?
@@ -260,16 +303,16 @@ mod tests {
         let mut g = load_model_ir_bytes(&bytes, &Default::default())?;
         let id = g.nodes().keys().next().unwrap();
         let call = BodyCall::<Kind>::decode(&g, g.node(id)).expect("decode private body");
-        assert_eq!(call.kind, Kind::L2Norm);
+        assert_eq!(call.kind, Kind::Filter);
         assert_eq!(call.body.inputs().len(), 1);
         assert_eq!(call.body.nodes().len(), 2);
         let mut fresh = nxrt_ep_api::registry::KernelTable::default();
         fresh.register(Kind::FlatNorm);
         assert!(fresh.resolve(&g, id, &()).is_none());
-        fresh.register(Kind::L2Norm);
+        fresh.register(Kind::Filter);
         assert_eq!(
             *fresh.resolve(&g, id, &()).unwrap().implementation,
-            Kind::L2Norm
+            Kind::Filter
         );
         let other = g.create_named_value("other", DataType::Float32, static_shape([2]));
         g.add_input(other);

@@ -147,6 +147,91 @@ pub struct Region {
     pub outputs: Vec<ValueId>,
 }
 
+/// Result ports stay in the outer arena. The new node IDs belong only to
+/// the returned graph. Callers must build fresh indexes on that graph.
+pub struct RewrittenCalls<'g> {
+    schedule: std::rc::Rc<HashMap<NodeId, usize>>,
+    extended: bool,
+    graph: std::borrow::Cow<'g, Graph>,
+    /// Source anchor to inserted call and the original members it replaced.
+    contracted: HashMap<NodeId, (NodeId, Vec<NodeId>)>,
+}
+
+impl<'g> RewrittenCalls<'g> {
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+    /// The initial batch is checked when produced. Revalidate once after
+    /// all subsequent upgrades, including when consuming a compiled graph.
+    pub fn finish(self) -> nxrt_ir::Result<std::borrow::Cow<'g, Graph>> {
+        if self.extended {
+            self.graph
+                .validate()
+                .map_err(nxrt_ir::IrError::GraphInvalid)?;
+        }
+        Ok(self.graph)
+    }
+    pub fn call(&self, anchor: NodeId) -> Option<NodeId> {
+        self.contracted.get(&anchor).map(|entry| entry.0)
+    }
+
+    /// Extend one winner after a binding-dependent ownership check. The
+    /// source identity matters even if two graphs have identical arena IDs.
+    /// Only the original selection can supply the flat definition. Reject
+    /// shrinking an existing group or stealing another installed call.
+    pub fn extend<K: nxrt_ir::operator::BodyKind>(
+        &mut self,
+        selection: &Selection<'_>,
+        anchor: NodeId,
+        kind: K,
+    ) -> nxrt_ir::Result<NodeId> {
+        let fail = |reason: &str| nxrt_ir::IrError::GraphExtraction {
+            reason: format!(
+                "cannot extend {} at {anchor:?}: {reason}. Use the originating selection or rebuild the batch",
+                kind.name()
+            ),
+        };
+        if !std::rc::Rc::ptr_eq(&self.schedule, &selection.positions)
+            || !selection.regions.contains_key(&anchor)
+            || selection.owner.contains_key(&anchor)
+        {
+            return Err(fail("foreign revision or unselected anchor"));
+        }
+        let region = selection.replacement(anchor, kind)?;
+        let mut members = region.source_nodes.clone();
+        if let Some((prior, old)) = self.contracted.get(&anchor) {
+            if !old.iter().all(|id| members.contains(id)) {
+                return Err(fail("contraction lost members"));
+            }
+            members.retain(|id| !old.contains(id));
+            members.push(*prior);
+        }
+        if self.contracted.iter().any(|(other, (_, old))| {
+            *other != anchor && old.iter().any(|id| region.source_nodes.contains(id))
+        }) {
+            return Err(fail("overlapping installed calls"));
+        }
+        let version = u64::try_from(K::VERSION)
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| fail("invalid opset"))?;
+        if self
+            .graph
+            .opset_import(K::DOMAIN)
+            .is_some_and(|v| v != version)
+        {
+            return Err(fail("conflicting opset"));
+        }
+        let graph = self.graph.to_mut();
+        graph.ensure_opset_import(K::DOMAIN, version);
+        let outputs = graph.outputs().iter().copied().collect();
+        let id = graph.replace_node_groups(vec![(members, region.replacement)], &outputs)[0];
+        self.extended = true;
+        self.contracted.insert(anchor, (id, region.source_nodes));
+        Ok(id)
+    }
+}
+
 /// Reservations for a single immutable graph in caller-supplied topological order.
 pub struct Selection<'a> {
     graph: &'a Graph,
@@ -253,9 +338,175 @@ impl<'a> Selection<'a> {
         }
     }
 
+    /// Generate and commit a batch against this exact borrowed revision.
+    /// No detached edits or target graph are accepted. Check overlap before
+    /// invoking the arena primitive, whose preconditions otherwise panic.
+    /// Failed validation drops the scratch graph and leaves the source intact.
+    pub fn rewrite_calls<K: nxrt_ir::operator::BodyKind>(
+        &self,
+        calls: impl IntoIterator<Item = (NodeId, K)>,
+    ) -> nxrt_ir::Result<RewrittenCalls<'a>> {
+        self.rewrite_mixed(calls, |_| std::iter::empty())
+    }
+
+    /// Construct fixed signatures on this source revision alongside body
+    /// calls. Check both sets together so neither can consume the other's
+    /// nodes. Fixed schemas may reorder or repeat inputs, but must preserve
+    /// the selected boundary and declare the same private domain and opset.
+    /// Output slots follow the fixed schema, independent of producer order.
+    /// Each visible ValueId must still have exactly one defining slot.
+    pub fn rewrite_mixed<
+        K: nxrt_ir::operator::BodyKind,
+        I: IntoIterator<Item = (NodeId, nxrt_ir::Node)>,
+    >(
+        &self,
+        calls: impl IntoIterator<Item = (NodeId, K)>,
+        fixed: impl FnOnce(&Graph) -> I,
+    ) -> nxrt_ir::Result<RewrittenCalls<'a>> {
+        self.rewrite_specialized(calls, fixed, |_, _, _| false)
+    }
+
+    /// Like `rewrite_mixed`, with an explicit proof for each parameter
+    /// encoded by a fixed schema (for example, static view dimensions).
+    /// The provider must attest every use inside the selected region.
+    /// Dynamic ports and overridable defaults can never be omitted.
+    pub fn rewrite_specialized<
+        K: nxrt_ir::operator::BodyKind,
+        I: IntoIterator<Item = (NodeId, nxrt_ir::Node)>,
+    >(
+        &self,
+        calls: impl IntoIterator<Item = (NodeId, K)>,
+        fixed: impl FnOnce(&Graph) -> I,
+        encoded: impl Fn(&nxrt_ir::Node, &nxrt_ir::Node, usize) -> bool,
+    ) -> nxrt_ir::Result<RewrittenCalls<'a>> {
+        use nxrt_ir::IrError;
+        let mut claimed = HashSet::new();
+        let mut groups = Vec::new();
+        let mut sources = Vec::new();
+        let fail = |anchor, why: &str| IrError::GraphExtraction {
+            reason: format!(
+                "cannot rewrite {anchor:?} in {}: {why}. Recheck the selected boundary and opset",
+                K::DOMAIN
+            ),
+        };
+        let check = |anchor| {
+            if self.graph.try_node(anchor).is_none()
+                || !self.positions.contains_key(&anchor)
+                || self.owner.contains_key(&anchor)
+            {
+                return Err(fail(anchor, "missing or consumed anchor"));
+            }
+            Ok(())
+        };
+        let bodies = calls.into_iter().map(|(anchor, kind)| {
+            check(anchor)?;
+            Ok((anchor, self.replacement(anchor, kind)?))
+        });
+        let signatures = fixed(self.graph).into_iter().map(|(anchor, node)| {
+            check(anchor)?;
+            let boundary = self.region(anchor);
+            let retained_or_encoded = |&v: &ValueId| {
+                if node.input_values().any(|slot| slot == v) {
+                    return true;
+                }
+                let immutable = self.graph.is_constant_initializer(v)
+                    || (!self.graph.inputs().contains(&v)
+                        && self.graph.value(v).producer().is_some_and(|p| {
+                            let c = self.graph.node(p);
+                            c.is_default_domain()
+                                && c.op_type == "Constant"
+                                && c.overload.is_empty()
+                                && !c.has_runtime_artifact()
+                                && c.inputs().is_empty()
+                                && c.outputs() == [Some(v)]
+                                && c.attributes.len() == 1
+                        }));
+                if !immutable {
+                    return false;
+                }
+                let mut found = false;
+                for &(user, slot) in &self.graph.uses(v) {
+                    if boundary.body.contains(&user) {
+                        if !encoded(&node, self.graph.node(user), slot as usize) {
+                            return false;
+                        }
+                        found = true;
+                    }
+                }
+                found
+            };
+            if node.domain() != K::DOMAIN
+                || node.version != Some(K::VERSION)
+                || node.has_runtime_artifact()
+                || !node.overload.is_empty()
+                || node.input_values().any(|v| !boundary.inputs.contains(&v))
+                || !boundary.inputs.iter().all(retained_or_encoded)
+                || node.output_values().count() != boundary.outputs.len()
+                || boundary
+                    .outputs
+                    .iter()
+                    .any(|v| !node.output_values().any(|slot| slot == *v))
+            {
+                return Err(fail(anchor, "fixed signature changed the interface"));
+            }
+            Ok((
+                anchor,
+                nxrt_ir::graph_rewrite::ClosedReplacement {
+                    source_nodes: boundary.body,
+                    replacement: node,
+                },
+            ))
+        });
+        for edit in bodies.chain(signatures) {
+            let (anchor, region) = edit?;
+            for &id in &region.source_nodes {
+                if !claimed.insert(id) {
+                    return Err(fail(anchor, "overlapping calls"));
+                }
+            }
+            sources.push((anchor, region.source_nodes.clone()));
+            groups.push((region.source_nodes, region.replacement));
+        }
+        let mut graph = std::borrow::Cow::Borrowed(self.graph);
+        let mut contracted = HashMap::new();
+        if !groups.is_empty() {
+            let version = u64::try_from(K::VERSION)
+                .ok()
+                .filter(|v| *v > 0)
+                .ok_or_else(|| IrError::GraphExtraction {
+                    reason: format!(
+                        "{} calls need a positive opset, got {}",
+                        K::DOMAIN,
+                        K::VERSION
+                    ),
+                })?;
+            let next = graph.to_mut();
+            if *next.ensure_opset_import(K::DOMAIN, version) != version {
+                return Err(IrError::GraphExtraction {
+                    reason: format!(
+                        "convert the existing {} import to opset {version} before rewriting",
+                        K::DOMAIN
+                    ),
+                });
+            }
+            let outputs = next.outputs().iter().copied().collect();
+            let inserted = next.replace_node_groups(groups, &outputs);
+            next.validate().map_err(IrError::GraphInvalid)?;
+            for ((anchor, source), call) in sources.into_iter().zip(inserted) {
+                contracted.insert(anchor, (call, source));
+            }
+        }
+        Ok(RewrittenCalls {
+            schedule: self.schedule(),
+            extended: false,
+            graph,
+            contracted,
+        })
+    }
+
     /// Capture the computation, including reconstructed dependencies, in
     /// an independent arena. Only consumed nodes leave the parent graph.
-    pub fn replacement<K: nxrt_ir::operator::BodyKind>(
+    fn replacement<K: nxrt_ir::operator::BodyKind>(
         &self,
         anchor: NodeId,
         kind: K,
@@ -474,6 +725,80 @@ pub fn combine<A, B>(
 mod tests {
     use super::*;
     use nxrt_ir::{DataType, Node, static_shape};
+    #[test]
+    fn fixed_ports_preserve_value_identity_in_schema_order() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Family;
+        impl nxrt_ir::operator::BodyKind for Family {
+            const DOMAIN: &'static str = "test.provider";
+            const VERSION: i64 = 1;
+            fn name(self) -> &'static str {
+                "Pair"
+            }
+            fn parse(name: &str) -> Option<Self> {
+                (name == "Pair").then_some(Self)
+            }
+        }
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, a, b] = [2, 1, 1].map(|len| g.create_value(DataType::Float32, static_shape([len])));
+        g.add_input(x);
+        let mut split = Node::new(NodeId(0), "Split", vec![Some(x)], vec![a, b]);
+        split
+            .attributes
+            .insert("num_outputs".into(), nxrt_ir::Attribute::Int(2));
+        let id = g.insert_node(split);
+        g.add_output(a);
+        g.add_output(b);
+        let sel = Selection::new(&g, &[id]);
+        let rewrite = |outputs| {
+            sel.rewrite_mixed::<Family, _>([], |_| {
+                let mut n = Node::new(NodeId(0), "Pair", vec![Some(x)], outputs);
+                n.set_domain("test.provider");
+                n.version = Some(1);
+                [(id, n)]
+            })
+        };
+        for invalid in [vec![b, b], vec![a], vec![a, x], vec![b, a, b]] {
+            assert!(rewrite(invalid).is_err());
+        }
+        let omit = |_: &Graph| {
+            let mut n = Node::new(NodeId(0), "Pair", vec![], vec![a, b]);
+            n.set_domain("test.provider");
+            n.version = Some(1);
+            [(id, n)]
+        };
+        assert!(
+            sel.rewrite_specialized::<Family, _>([], omit, |_, _, _| true)
+                .is_err()
+        );
+        let next = rewrite(vec![b, a]).unwrap();
+        assert_eq!(next.graph().outputs(), &[a, b]);
+        assert_eq!(
+            next.graph().nodes().values().next().unwrap().outputs(),
+            &[Some(b), Some(a)]
+        );
+        let mut defaults = g.clone();
+        defaults.set_initializer(
+            x,
+            nxrt_ir::WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8]).into(),
+            ),
+        );
+        let specialize = |graph: &Graph, allowed: bool| {
+            let sel = Selection::new(graph, &[id]);
+            assert!(sel.rewrite_mixed::<Family, _>([], omit).is_err());
+            sel.rewrite_specialized::<Family, _>([], omit, |_, n, slot| {
+                allowed && n.id() == id && slot == 0
+            })
+            .is_ok()
+        };
+        assert!(!specialize(&defaults, true));
+        defaults.set_inputs(vec![]);
+        assert!(!specialize(&defaults, false));
+        assert!(specialize(&defaults, true));
+    }
+
     #[test]
     fn repeated_slots_have_one_reader_but_no_exclusive_edge() {
         let mut g = Graph::new();

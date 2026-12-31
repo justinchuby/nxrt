@@ -1464,6 +1464,12 @@ impl ExecutionProvider for DriftProvider {
         }
         if self.backend.builder_api.supports_subgroup() {
             passes.push(Box::new(region::HalfConvFusion));
+            // Keep both sibling products visible until the compound
+            // projection has had a chance to claim them.
+            if whole_partition_enabled() && self.backend.supports_whole_graph() {
+                passes.push(Box::new(drift::graph::FuseProjectionPair));
+                passes.push(Box::new(drift::graph::FuseGatedRms));
+            }
             passes.push(Box::new(drift::transpose_matmul::Fuse));
         }
         // Let compound consumers see the standard gate. A distinct-input

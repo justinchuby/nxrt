@@ -1,0 +1,469 @@
+//! Round trip the actual winning schedule, not a hand-written private node.
+use super::*;
+use crate::drift::tests::decoder_block::{host_run, snake_graph};
+use nxrt_ir::{TensorData, static_shape};
+use nxrt_optimizer::ablation::{Ablation, Fusion};
+fn check_provider(
+    g: &Graph,
+    rule: Fusion,
+    name: &str,
+    disabled: impl Fn(&[&str]),
+) -> anyhow::Result<()> {
+    let path =
+        std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).expect("Metal library"));
+
+    for (policy, enabled) in [
+        (Ablation::default(), true),
+        (Ablation::default().without_exact([rule.clone()]), false),
+    ] {
+        let policy = policy.observed();
+        // SAFETY: the same operator-supplied Metal library as check_replay.
+        let provider =
+            unsafe { crate::open_provider_with_ablation(&path, "metal", policy.clone())? };
+        let mut candidate = g.clone();
+        for pass in provider.custom_passes() {
+            pass.run(&mut candidate, &PassContext::new())?;
+        }
+        candidate.validate().unwrap();
+        let counts = policy.snapshot().remove(&rule).unwrap_or_default();
+        assert_eq!(
+            (counts.changed, counts.skipped),
+            (usize::from(enabled), usize::from(!enabled))
+        );
+        let ops: Vec<_> = candidate
+            .nodes()
+            .values()
+            .map(|n| n.op_type.as_str())
+            .collect();
+        if enabled {
+            assert_eq!(ops, [name]);
+        } else {
+            disabled(&ops);
+        }
+    }
+    Ok(())
+}
+
+fn check_replay(
+    source: Graph,
+    rule: Fusion,
+    name: &str,
+    execute: impl Fn(&Executable) -> anyhow::Result<()>,
+) -> anyhow::Result<Graph> {
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the built Metal backend"))?;
+    // SAFETY: the backend is supplied by the operator for this hardware test.
+    let base = unsafe { Device::open(std::path::Path::new(&path), 0)? };
+
+    let bytes = {
+        let selected = plan::discover(&source, &base.info()?, true, &[], base.api())?;
+        let lowered = selected.program.graph();
+        let mut calls = lowered
+            .nodes()
+            .values()
+            .filter(|n| n.domain() == crate::drift::DRIFT_DOMAIN);
+        let op = calls.next().expect("missing private winner");
+        assert_eq!(op.op_type, name);
+        assert!(op.attr("body").is_none() && lowered.subgraphs().is_empty());
+        assert!(calls.next().is_none());
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(lowered))?
+    };
+    drop(source);
+    let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    assert!(admits_source(&graph));
+    let run = |policy: Ablation, enabled: bool| -> anyhow::Result<_> {
+        let mut api = base.api().clone();
+        api.ablation = policy.observed();
+        let device = Device::open_device(api, 0)?;
+        let before = plan::DISCOVERIES.with(|v| v.get());
+        let exe = compile(&device, &graph)?;
+        assert_eq!(plan::DISCOVERIES.with(|v| v.get()), before);
+        execute(&exe)?;
+        let report = &device.api().ablation;
+        let counts = report.snapshot().remove(&rule).unwrap_or_default();
+        assert_eq!(
+            (counts.changed, counts.skipped),
+            (usize::from(enabled), usize::from(!enabled))
+        );
+        Ok(report.partitions())
+    };
+    let on = run(Ablation::default(), true)?;
+    let off = run(Ablation::default().without_exact([rule.clone()]), false)?;
+    assert_eq!((on.len(), off.len()), (1, 1));
+    assert_ne!(on, off);
+
+    Ok(graph)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_snake_runs_both_kernels_without_discovery() -> anyhow::Result<()> {
+    let mut graph = check_replay(
+        snake_graph(2),
+        crate::fusion::Rules::DriftSnake,
+        "Snake",
+        |exe| {
+            let mut values = vec![
+                (0..60).map(|i| (i as f32 - 15.) * 0.25).collect(),
+                vec![1., 2., 3., 4., 5.],
+                vec![0.1, 0.2, 0.3, 0.4, 0.5],
+                vec![f32::NAN; 60],
+            ];
+            host_run(exe, &mut values, &[0, 1, 2], &[3])?;
+            for i in 0..60 {
+                let x = values[0][i];
+                let sine = (x * values[1][i % 5]).sin();
+                let want = x + sine * sine * values[2][i % 5];
+                assert!((values[3][i] - want).abs() < 2e-6);
+            }
+
+            Ok(())
+        },
+    )?;
+    let id = graph.nodes().keys().next().unwrap();
+    graph
+        .node_mut(id)
+        .attributes_mut()
+        .insert("gain".into(), nxrt_ir::Attribute::Int(1));
+    assert!(!admits_source(&graph));
+    assert!(plan::lowered(&graph, true)?.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_sum_squares_preserves_normalization() -> anyhow::Result<()> {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let mut value = |width| g.create_value(DataType::Float32, static_shape([1, 1, 3, width]));
+    let [x, square, sum, shifted, norm, y] = [128, 128, 1, 1, 1, 128].map(&mut value);
+    let axes = g.create_value(DataType::Int64, static_shape([1]));
+    let epsilon = g.create_value(DataType::Float32, static_shape([]));
+    g.set_initializer(
+        axes,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], (-1i64).to_le_bytes().to_vec()).into(),
+        ),
+    );
+    g.set_initializer(
+        epsilon,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], 0.25f32.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    g.add_input(x);
+    g.add_output(y);
+    for (op, inputs, out) in [
+        ("Mul", vec![x, x], square),
+        ("ReduceSum", vec![square, axes], sum),
+        ("Add", vec![sum, epsilon], shifted),
+        ("Sqrt", vec![shifted], norm),
+        ("Div", vec![x, norm], y),
+    ] {
+        g.insert_node(Node::new(
+            NodeId(0),
+            op,
+            inputs.into_iter().map(Some).collect(),
+            vec![out],
+        ));
+    }
+    let mut g = check_replay(
+        g,
+        crate::fusion::Rules::DriftL2Square,
+        "SumSquares",
+        |exe| {
+            let mut v = vec![
+                (0..384)
+                    .map(|i| if i < 128 { 0. } else { (i % 17) as f32 - 6. })
+                    .collect(),
+                vec![f32::NAN; 384],
+            ];
+            host_run(exe, &mut v, &[0], &[1])?;
+            for (x, y) in v[0].chunks_exact(128).zip(v[1].chunks_exact(128)) {
+                let norm = (x.iter().map(|v| v * v).sum::<f32>() + 0.25).sqrt();
+                assert!(x.iter().zip(y).all(|(&x, &y)| (x / norm - y).abs() < 1e-6));
+            }
+            Ok(())
+        },
+    )?;
+    let axes = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "SumSquares")
+        .unwrap()
+        .inputs()[1]
+        .unwrap();
+    g.set_initializer(
+        axes,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], 2i64.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    assert!(plan::lowered(&g, true)?.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_projection_pair_keeps_both_outputs() -> anyhow::Result<()> {
+    for (rows, k, n, column) in [(1, 32, 4, true), (3, 8, 5, false), (2, 8, 4, false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let mut v = |shape| g.create_value(DataType::Float32, static_shape(shape));
+        let x = v([rows, k]);
+        let w = v([n, k]);
+        let gate = v(if column { [k, 1] } else { [1, k] });
+        let raw = v([rows, 1]);
+        let probability = v([rows, 1]);
+        let wt = v([k, n]);
+        let scores = v([rows, n]);
+        let bank = if rows == 2 {
+            let flat = v([1, n * k]);
+            let shape = g.create_value(DataType::Int64, static_shape([2]));
+            g.set_initializer(
+                shape,
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Int64,
+                        vec![2],
+                        [n as i64, -1]
+                            .into_iter()
+                            .flat_map(i64::to_le_bytes)
+                            .collect(),
+                    )
+                    .into(),
+                ),
+            );
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Reshape",
+                vec![Some(flat), Some(shape)],
+                vec![w],
+            ));
+            flat
+        } else {
+            w
+        };
+        for input in [x, bank, gate] {
+            g.add_input(input);
+        }
+        // Publish the gate first, independently of private output order.
+        g.add_output(probability);
+        g.add_output(scores);
+        let gate_rhs = if column {
+            gate
+        } else {
+            let gt = g.create_value(DataType::Float32, static_shape([k, 1]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Transpose",
+                vec![Some(gate)],
+                vec![gt],
+            ));
+            gt
+        };
+        for (name, ins, out) in [
+            ("MatMul", vec![x, gate_rhs], raw),
+            ("Sigmoid", vec![raw], probability),
+            ("Transpose", vec![w], wt),
+            ("MatMul", vec![x, wt], scores),
+        ] {
+            g.insert_node(Node::new(
+                NodeId(0),
+                name,
+                ins.into_iter().map(Some).collect(),
+                vec![out],
+            ));
+        }
+        // Exercise the provider pass order as well as compiler selection.
+        // An earlier singleton pass used to consume both transposes here.
+        if rows == 3 {
+            check_provider(
+                &g,
+                crate::fusion::Rules::DriftProjectionPair,
+                "ProjectionPair",
+                |ops| {
+                    assert_eq!(ops.iter().filter(|&&op| op == "FusedMatMul").count(), 2);
+                },
+            )?;
+        }
+        let graph = check_replay(
+            g,
+            crate::fusion::Rules::DriftOrderedMatMuls,
+            "ProjectionPair",
+            |exe| {
+                let data = |len: usize, offset: usize| {
+                    (0..len)
+                        .map(|i| ((i + offset) % 13) as f32 / 8. - 0.75)
+                        .collect()
+                };
+                let mut values = vec![
+                    data(rows * k, 0),
+                    data(n * k, 4),
+                    data(k, 7),
+                    vec![f32::NAN; rows],
+                    vec![f32::NAN; rows * n],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2], &[3, 4])?;
+                for (r, row) in values[0].chunks_exact(k).enumerate() {
+                    let dot = |w: &[f32]| row.iter().zip(w).map(|(a, b)| a * b).sum::<f32>();
+                    let p = 1. / (1. + (-dot(&values[2])).exp());
+                    assert!((p - values[3][r]).abs() < 2e-6);
+                    for (c, weight) in values[1].chunks_exact(k).enumerate() {
+                        assert!((dot(weight) - values[4][r * n + c]).abs() < 1e-6);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let call = graph
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "ProjectionPair")
+            .unwrap();
+        assert_eq!(
+            call.outputs(),
+            &[Some(graph.outputs()[1]), Some(graph.outputs()[0])]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_permuted_gate_checks_both_views() -> anyhow::Result<()> {
+    for flat in [false, true] {
+        let (mut g, _) = super::super::tests::grouped_gate_graph(flat);
+        if flat {
+            let id = g
+                .nodes()
+                .values()
+                .find(|n| {
+                    n.op_type == "Reshape" && g.value(n.outputs()[0].unwrap()).shape().len() == 3
+                })
+                .unwrap()
+                .inputs()[1]
+                .unwrap();
+            g.remove_initializer(id);
+            let mut c = Node::new(NodeId(0), "Constant", vec![], vec![id]);
+            c.attributes.insert(
+                "value_ints".into(),
+                nxrt_ir::Attribute::Ints(vec![1, 1, -1]),
+            );
+            g.insert_node(c);
+        }
+        let graph = check_replay(
+            g,
+            crate::fusion::Rules::DriftPermutedGate,
+            "PermutedGate",
+            |exe| {
+                let mut v = vec![
+                    (0..48).map(|i| (i as f32 - 24.) / 7.).collect(),
+                    (0..48).map(|i| ((i * 7 % 17) as f32 - 8.) / 3.).collect(),
+                    vec![f32::NAN; 48],
+                ];
+                host_run(exe, &mut v, &[0, 1], &[2])?;
+                for i in 0..48 {
+                    let head = i / 8;
+                    let src = ((head % 2) * 3 + head / 2) * 8 + i % 8;
+                    let expected = v[1][i] / (1. + (-v[0][src]).exp());
+                    assert!((v[2][i] - expected).abs() < 2e-6);
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            graph
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "PermutedGate")
+                .unwrap()
+                .input_values()
+                .count(),
+            3 + usize::from(flat)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_gated_rms_preserves_head_order_and_range() -> anyhow::Result<()> {
+    use crate::drift::tests::decoder_block::{permuted_rms_graph, plain_rms_gate_graph};
+    for (plain, flat, sliced) in [
+        (true, false, false),
+        (false, false, false),
+        (false, true, true),
+        (false, false, true),
+    ] {
+        let (heads, width, prefix, eps) = if plain {
+            (2, 128, 0, 1e-5f32)
+        } else {
+            (6, 8, if sliced { 16 } else { 0 }, 0.03125)
+        };
+        let source = if plain {
+            plain_rms_gate_graph().0
+        } else {
+            permuted_rms_graph(flat, sliced, prefix, eps)
+        };
+        check_provider(
+            &source,
+            crate::fusion::Rules::DriftGatedRmsFusion,
+            "GatedRMS",
+            |ops| {
+                assert!(!ops.contains(&"GatedRMS"));
+                assert!(ops.contains(&"RMSNormalization"));
+            },
+        )?;
+        let mut graph = check_replay(
+            source,
+            crate::fusion::Rules::DriftGatedRms,
+            "GatedRMS",
+            |exe| {
+                let n = heads * width;
+                let mut v = vec![
+                    (0..n).map(|i| ((i * 7 % 23) as f32 - 11.) * 0.12).collect(),
+                    (0..width).map(|i| 0.25 + (i % 11) as f32 * 0.1).collect(),
+                    (0..prefix + n)
+                        .map(|i| {
+                            if i < prefix {
+                                99.
+                            } else {
+                                ((i * 5 % 29) as f32 - 14.) * 0.1
+                            }
+                        })
+                        .collect(),
+                    vec![f32::NAN; n],
+                ];
+                host_run(exe, &mut v, &[0, 1, 2], &[3])?;
+                for (head, row) in v[0].chunks_exact(width).enumerate() {
+                    let denom =
+                        (row.iter().map(|x| x * x).sum::<f32>() / width as f32 + eps).sqrt();
+                    let src = if plain {
+                        head
+                    } else {
+                        (head % 2) * 3 + head / 2
+                    };
+                    for (c, &x) in row.iter().enumerate() {
+                        let gate = v[2][prefix + src * width + c];
+                        let want = x / denom * v[1][c] / (1. + (-gate).exp());
+                        assert!((v[3][head * width + c] - want).abs() < 1e-5);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let id = graph.nodes().keys().next().unwrap();
+        assert_eq!(graph.num_nodes(), 1);
+        let n = graph.node(id);
+        assert_eq!(n.inputs().len(), 3);
+        assert_eq!(n.attr("offset").unwrap().as_int(), Some(prefix as i64));
+        assert_eq!(n.attr("epsilon").unwrap().as_float(), Some(eps));
+        graph
+            .node_mut(id)
+            .attributes_mut()
+            .insert("offset".into(), nxrt_ir::Attribute::Int(prefix as i64 + 4));
+        assert!(plan::lowered(&graph, true)?.is_none());
+    }
+    Ok(())
+}

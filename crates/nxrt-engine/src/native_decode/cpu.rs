@@ -1563,7 +1563,7 @@ pub(crate) fn all_pasts_consumed_by_gqa(
             ));
         };
         let node = graph.node(consumer_id);
-        if node.domain() != "com.microsoft"
+        if !matches!(node.domain(), "com.microsoft" | nxrt_ir::RUNTIME_DOMAIN)
             || node.op_type != "GroupQueryAttention"
             || !matches!(slot, 3 | 4)
         {

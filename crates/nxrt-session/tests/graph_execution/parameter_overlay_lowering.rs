@@ -714,7 +714,8 @@ fn generated_parameter_overlay_preserves_inactive_half_bias_fusion_bits() {
             .graph()
             .nodes()
             .iter()
-            .any(|(_, node)| node.domain() == "com.microsoft" && node.op_type == "FusedMatMulBias"),
+            .any(|(_, node)| node.domain() == "pkg.nxrt._private"
+                && node.op_type == "FusedMatMulBias"),
         "the control must really compile the unmodified half projection/bias fusion"
     );
     let activation =

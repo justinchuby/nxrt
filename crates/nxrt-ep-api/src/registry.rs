@@ -129,8 +129,20 @@ pub fn select_typed<'k, 'g, T: KernelSpec>(
     id: nxrt_ir::NodeId,
     context: &T::Context,
 ) -> Option<SelectedKernel<'k, 'g, T>> {
+    select_typed_node(entries, graph, graph.try_node(id)?, context)
+}
+
+/// Evaluate the actual proposed replacement before it enters the arena.
+/// Its provisional ID can still name a different source operator. Schemas
+/// requiring graph-owned attributes may reject detached proposals.
+pub fn select_typed_node<'k, 'g, T: KernelSpec>(
+    entries: &'k [T],
+    graph: &'g nxrt_ir::Graph,
+    node: &'g nxrt_ir::Node,
+    context: &T::Context,
+) -> Option<SelectedKernel<'k, 'g, T>> {
     use nxrt_ir::operator::Operator;
-    let op = T::Op::decode(graph, graph.try_node(id)?)?;
+    let op = T::Op::decode(graph, node)?;
     let selected = select_kernel(entries, |k| k.admits(&op, context))?;
     Some(SelectedKernel {
         implementation: selected.implementation,

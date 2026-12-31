@@ -5924,215 +5924,100 @@ fn f32_to_f16_bits(x: f32) -> u16 {
     sign | out
 }
 
-/// float16 `com.microsoft::FastGelu` must reach this EP as **one** node.
-///
-/// History, because the two failure modes are easy to confuse:
-///
-/// 1. ORT has no float16 kernel for `com.microsoft::FastGelu`, so if the node
-///    is not claimed ORT inlines the contrib function body
-///    (`Identity`/`Mul`/`Add`/`Tanh`/…). The routing preference then defers the
-///    float16 `Tanh` inside that body, splitting the remainder into a partition
-///    where `_inlfunc_FastGelu_X_bias` is both an output of our fused subgraph
-///    and an input to three later `Mul`s. `build_subgraph_routing` cannot route
-///    that shape, and failing at Compile is *not* a graceful decline — ORT
-///    surfaces it as `FAIL : Compile: multi-node subgraph has unroutable
-///    graph`, turning a model that used to load into one that does not. The
-///    claim-time routing filter in `ep.rs` catches such partitions while
-///    declining is still free (unit-tested there by
-///    `claim_with_internally_reused_subgraph_output_is_unroutable`).
-/// 2. Surviving that is not the same as being *fast*. Claiming the inlined
-///    fragments measured 0.10-0.24x of plain ORT. The node only reaches this EP
-///    whole once `ShapeInference::for_node` knows the contrib activations are
-///    shape-preserving — without that arm the fail-closed shape filter in
-///    `ep_get_capability_inner` silently drops the claim no matter what
-///    `supports_op` and `claim_preference` say.
-///
-/// So this test asserts the strong property that subsumes both: the session
-/// builds, `FastGelu` is on our EP, and none of the inlining artefacts exist.
+// An ORT host has no Native ingress. Exercise legacy files through the
+// session API, and keep the plugin assignment suite on its public schemas.
 #[test]
-fn float16_fastgelu_is_claimed_as_a_single_node() {
-    let _lock = lock_ort_ep();
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let model_path = PathBuf::from(manifest_dir)
-        .join("tests/fixtures/fastgelu_assignment_f16/model.onnx.textproto");
-
-    let Some((_lib, api, env, opts, session)) =
-        (unsafe { conformance_setup("cpu_ep_fastgelu_f16", &model_path, false) })
-    else {
-        eprintln!(
-            "*** SKIPPED: float16_fastgelu_is_claimed_as_a_single_node — \
-             ORT or EP cdylib not found ***"
-        );
-        return;
+fn legacy_files_use_native_ingress() {
+    use nxrt_ir::DataType;
+    use nxrt_session::{InferenceSession, Tensor};
+    let values = [-4f32, -2., -1., -0.5, 0., 0.25, 1., 3.];
+    let half = |shape: Vec<usize>, v: &[f32]| {
+        Tensor::from_raw(
+            DataType::Float16,
+            shape,
+            &v.iter()
+                .flat_map(|&x| f32_to_f16_bits(x).to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
     };
-
-    unsafe {
-        let info = query_ep_assignment(api, session);
-        let ours = info.ops_on_our_ep();
-        eprintln!(
-            "  [fastgelu_f16] ours={ours:?}, others={:?}",
-            info.ops_not_on_our_ep()
-        );
+    let x = half(vec![1, 8], &values);
+    let b = half(vec![8], &[0.25; 8]);
+    for fixture in [
+        "fastgelu_assignment_f16",
+        "quickgelu_assignment_f16",
+        "biasgelu_assignment_f16",
+        "fastgelu_assignment_f32",
+        "mha_assignment_f32",
+        "packed_mha_assignment_f32",
+        "moe_assignment_f32",
+        "moe_assignment_f16",
+        "qmoe_assignment_f32",
+        "msft_attention_assignment_f32",
+        "rotary_assignment_f32",
+        "skip_layer_norm_output_sum",
+        "skip_layer_norm_no_beta_bias",
+        "skip_layer_norm_f16_absent_output",
+        "skip_layer_norm_bf16_absent_output",
+        "add_skip_layer_norm_mul",
+    ] {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/{fixture}/model.onnx.textproto"));
+        let mut session = InferenceSession::load(file).unwrap_or_else(|e| panic!("{fixture}: {e}"));
         assert!(
-            ours.contains(&"FastGelu"),
-            "float16 com.microsoft::FastGelu must be claimed whole — ORT has no float16 \
-             kernel for it, so anything else means the node was inlined and we claimed \
-             the pieces at ~0.12x; got: {:?}",
-            info.assignments
+            session
+                .graph()
+                .nodes()
+                .values()
+                .all(|n| n.domain() != "com.microsoft"),
+            "{fixture}"
         );
-        // The inlining signature. None of these op types exist in the fixture,
-        // so their absence is what proves the whole-node claim held.
-        for artefact in ["Identity", "Cast", "Mul", "Add", "Tanh"] {
+        if fixture.contains("moe_assignment") {
+            let graph = session.graph();
+            let inputs: Vec<_> = graph
+                .inputs()
+                .iter()
+                .map(|&id| {
+                    let v = graph.value(id);
+                    (
+                        v.name.clone().unwrap(),
+                        Tensor::zeros(v.dtype(), nxrt_ir::as_static_shape(v.shape()).unwrap())
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            let feeds: Vec<_> = inputs.iter().map(|(name, t)| (name.as_str(), t)).collect();
+            let outputs = session
+                .run(&feeds)
+                .unwrap_or_else(|e| panic!("{fixture}: {e}"));
+            assert!(outputs[0].as_bytes().iter().all(|&b| b == 0));
+            continue;
+        }
+        if !fixture.ends_with("assignment_f16") {
+            continue;
+        }
+        let mut feeds = vec![("X", &x)];
+        if fixture.starts_with("bias") {
+            feeds.push(("B", &b))
+        }
+        let outputs = session.run(&feeds).unwrap();
+        assert_eq!(outputs[0].as_bytes().len(), 16);
+        for (raw, v) in outputs[0].as_bytes().chunks_exact(2).zip(values) {
+            let got = f16_bits_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+            let want = if fixture.starts_with("quick") {
+                v / (1. + (-1.702 * v).exp())
+            } else if fixture.starts_with("bias") {
+                let v = v + 0.25;
+                0.5 * v * (1. + erf_reference(v / std::f32::consts::SQRT_2))
+            } else {
+                0.5 * v * (1. + (0.7978846 * (v + 0.044715 * v * v * v)).tanh())
+            };
             assert!(
-                !ours.contains(&artefact) && !info.ops_not_on_our_ep().contains(&artefact),
-                "float16 FastGelu was inlined into its function body ('{artefact}' appeared) \
-                 — the whole-node claim did not hold; got: {:?}",
-                info.assignments
+                (got - want).abs() <= 0.003,
+                "{fixture}: {v} gave {got}, expected {want}"
             );
         }
-
-        let xs: [f32; 8] = [-4.0, -1.5, -0.5, 0.0, 0.5, 1.5, 3.0, 6.0];
-        let mut x_data: [u16; 8] = std::array::from_fn(|i| f32_to_f16_bits(xs[i]));
-        let shape: [i64; 2] = [1, 8];
-        let x_val = make_float16_tensor(api, &mut x_data, &shape);
-
-        let input_names = [c"X".as_ptr()];
-        let output_names = [c"Z".as_ptr()];
-        let inputs: [*const ort::OrtValue; 1] = [x_val];
-        let mut output: *mut ort::OrtValue = ptr::null_mut();
-
-        let status = ((*api).Run.unwrap())(
-            session,
-            ptr::null(),
-            input_names.as_ptr(),
-            inputs.as_ptr(),
-            1,
-            output_names.as_ptr(),
-            1,
-            &mut output,
-        );
-        check_status(api, status, "Run(float16 FastGelu)");
-        assert!(!output.is_null());
-
-        let mut data_ptr: *mut std::ffi::c_void = ptr::null_mut();
-        let status = ((*api).GetTensorMutableData.unwrap())(output, &mut data_ptr);
-        check_status(api, status, "GetTensorMutableData(float16 FastGelu)");
-        let result = std::slice::from_raw_parts(data_ptr as *const u16, 8);
-
-        for (i, &x) in xs.iter().enumerate() {
-            let inner = 0.797_884_6_f32 * (x + 0.044_715 * x * x * x);
-            let want = 0.5 * x * (1.0 + inner.tanh());
-            let got = f16_bits_to_f32(result[i]);
-            assert!(
-                (got - want).abs() <= 2e-2 * want.abs().max(1.0),
-                "FastGelu(f16) output[{i}] for x={x}: got {got}, want {want}"
-            );
-        }
-
-        ((*api).ReleaseValue.unwrap())(output);
-        ((*api).ReleaseValue.unwrap())(x_val);
-        conformance_teardown(api, env, opts, session, "cpu_ep_fastgelu_f16");
     }
-    eprintln!("\n✅ float16_fastgelu_is_claimed_as_a_single_node: PASSED");
-}
-
-/// float16 `com.microsoft::QuickGelu` must be claimed as one node — the
-/// knowingly-sub-1.0 assignment in this family, and therefore the one most in
-/// need of a falsifier.
-///
-/// Claimed, we run this at 1.06x (512 elements) falling to 0.81x (1M). That is
-/// below ORT-alone, and normally the policy would decline. It does not here
-/// because the deferred alternative is not 1.0x: ORT inlines the function into
-/// `Cast`/`Sigmoid`/`Cast`/`Mul`, this EP claims *two* fragments of the body,
-/// and the session measures **0.093-0.220x**. Claiming is the better of two
-/// losing options, exactly as for float16 exact `Gelu`.
-///
-/// What this test pins is that the node reaches us *whole*. ORT inlines
-/// `QuickGelu` when no EP claims it, into `Cast`/`Sigmoid`/`Cast`/`Mul`, and a
-/// fragmented arrival would mean we are executing the function body piecewise
-/// instead of as one kernel — a real performance difference that the assignment
-/// list alone would not reveal, since the fragments are ops we also claim.
-#[test]
-fn float16_quickgelu_is_claimed_as_a_single_node() {
-    let _lock = lock_ort_ep();
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let model_path = PathBuf::from(manifest_dir)
-        .join("tests/fixtures/quickgelu_assignment_f16/model.onnx.textproto");
-
-    let Some((_lib, api, env, opts, session)) =
-        (unsafe { conformance_setup("cpu_ep_quickgelu_f16", &model_path, false) })
-    else {
-        eprintln!(
-            "*** SKIPPED: float16_quickgelu_is_claimed_as_a_single_node — \
-             ORT or EP cdylib not found ***"
-        );
-        return;
-    };
-
-    unsafe {
-        let info = query_ep_assignment(api, session);
-        let ours = info.ops_on_our_ep();
-        eprintln!(
-            "  [quickgelu_f16] ours={ours:?}, others={:?}",
-            info.ops_not_on_our_ep()
-        );
-        assert!(
-            ours.contains(&"QuickGelu"),
-            "float16 com.microsoft::QuickGelu must be claimed whole — deferring makes ORT \
-             inline it and we end up owning two fragments at ~0.10x; got: {:?}",
-            info.assignments
-        );
-        for artefact in ["Cast", "Sigmoid", "Mul"] {
-            assert!(
-                !ours.contains(&artefact) && !info.ops_not_on_our_ep().contains(&artefact),
-                "float16 QuickGelu was inlined into its function body ('{artefact}' appeared) \
-                 — the whole-node claim did not hold; got: {:?}",
-                info.assignments
-            );
-        }
-
-        let xs: [f32; 8] = [-4.0, -1.5, -0.5, 0.0, 0.5, 1.5, 3.0, 6.0];
-        let mut x_data: [u16; 8] = std::array::from_fn(|i| f32_to_f16_bits(xs[i]));
-        let shape: [i64; 2] = [1, 8];
-        let x_val = make_float16_tensor(api, &mut x_data, &shape);
-
-        let input_names = [c"X".as_ptr()];
-        let output_names = [c"Z".as_ptr()];
-        let inputs: [*const ort::OrtValue; 1] = [x_val];
-        let mut output: *mut ort::OrtValue = ptr::null_mut();
-
-        let status = ((*api).Run.unwrap())(
-            session,
-            ptr::null(),
-            input_names.as_ptr(),
-            inputs.as_ptr(),
-            1,
-            output_names.as_ptr(),
-            1,
-            &mut output,
-        );
-        check_status(api, status, "Run(float16 QuickGelu)");
-        assert!(!output.is_null());
-
-        let mut data_ptr: *mut std::ffi::c_void = ptr::null_mut();
-        let status = ((*api).GetTensorMutableData.unwrap())(output, &mut data_ptr);
-        check_status(api, status, "GetTensorMutableData(float16 QuickGelu)");
-        let result = std::slice::from_raw_parts(data_ptr as *const u16, 8);
-
-        for (i, &x) in xs.iter().enumerate() {
-            let want = x / (1.0 + (-1.702_f32 * x).exp());
-            let got = f16_bits_to_f32(result[i]);
-            assert!(
-                (got - want).abs() <= 2e-2 * want.abs().max(1.0),
-                "QuickGelu(f16) output[{i}] for x={x}: got {got}, want {want}"
-            );
-        }
-
-        ((*api).ReleaseValue.unwrap())(output);
-        ((*api).ReleaseValue.unwrap())(x_val);
-        conformance_teardown(api, env, opts, session, "cpu_ep_quickgelu_f16");
-    }
-    eprintln!("\n✅ float16_quickgelu_is_claimed_as_a_single_node: PASSED");
 }
 
 /// Abramowitz & Stegun 7.1.26 — accurate to ~1.5e-7, far tighter than the
@@ -6385,10 +6270,6 @@ const ASSIGNMENT_FIXTURES: &[(&str, &str)] = &[
     ("sign_assignment_f32_dynamic", "Sign"),
     ("sign_assignment_f16_large", "Sign"),
     ("round_assignment_f16_above", "Round"),
-    ("fastgelu_assignment_f32", "FastGelu"),
-    ("fastgelu_assignment_f16", "FastGelu"),
-    ("quickgelu_assignment_f16", "QuickGelu"),
-    ("biasgelu_assignment_f16", "BiasGelu"),
     ("gelu_assignment_f16_small", "Gelu"),
     ("gelu_assignment_f16_large", "Gelu"),
     // `PRelu` and `GroupNormalization` are the ops the dtype filter was
@@ -6412,42 +6293,10 @@ const ASSIGNMENT_FIXTURES: &[(&str, &str)] = &[
     // this EP is for, so until these rows existed the architectural rule was
     // unproven for exactly the operators the rule was written about.
     //
-    // Five of these could not have passed before: `com.microsoft::Attention`,
-    // `MoE`, `PackedMultiHeadAttention`, `ScatterND` and `Trilu` had no entry
-    // in the plugin's `ShapeInference` table, so `GetCapability`'s fail-closed
-    // filter dropped the claim and ORT's CPU EP ran them -- silently, and
-    // regardless of what `supports_op` said.
     ("softmax_assignment_f32", "Softmax"),
     ("transpose_assignment_f32", "Transpose"),
     ("kv_concat_assignment_f32", "Concat"),
     ("kv_scatternd_assignment_f32", "ScatterND"),
-    // float32 `RotaryEmbedding` was deferred to ORT by #1078 on a 12/12
-    // losing grid. That deferral is withdrawn: this row is the falsifier that
-    // fails if it is ever reintroduced.
-    ("rotary_assignment_f32", "RotaryEmbedding"),
-    ("mha_assignment_f32", "MultiHeadAttention"),
-    ("gqa_assignment_f32", "GroupQueryAttention"),
-    // `position_ids` is GQA's optional input *9*. Leaving that slot off the
-    // per-slot dtype table sent a `do_rotary` node with explicit int64
-    // positions to ORT even after the `seqlens_k` / `total_sequence_length`
-    // slots were fixed, so it gets its own row rather than being assumed.
-    ("gqa_rotary_pos_assignment_f32", "GroupQueryAttention"),
-    ("msft_attention_assignment_f32", "Attention"),
-    ("moe_assignment_f32", "MoE"),
-    // f32 alone was not coverage: production mixtures are exported in half
-    // precision, and `MoE` advertised f32 only while its kernel widens f16 and
-    // bf16 to f32 and narrows on the way out. This row is the falsifier.
-    ("moe_assignment_f16", "MoE"),
-    // ORT has no CPU kernel for PackedMultiHeadAttention, so for that one the
-    // shape-table decline bought a *load failure* rather than a slower run; it
-    // does have CPU kernels for MoE and QMoE, so for those it was simply us not
-    // running an op we implement. Each was rescued here and each needs its own real
-    // session to prove it, because the pure-Rust inventory test builds
-    // synthetic nodes and never opens one -- it cannot see a dtype-filter or
-    // kernel-factory rejection, which are exactly the layers that were
-    // silently declining GQA and RoPE.
-    ("qmoe_assignment_f32", "QMoE"),
-    ("packed_mha_assignment_f32", "PackedMultiHeadAttention"),
     ("trilu_assignment_f32", "Trilu"),
     ("scatter_elements_assignment_f32", "ScatterElements"),
 ];
@@ -6567,102 +6416,6 @@ fn every_fixture_loads_with_cpu_fallback_disabled() {
     eprintln!("\n✅ every_fixture_loads_with_cpu_fallback_disabled: {checked} fixtures PASSED");
 }
 
-/// float16 `com.microsoft::BiasGelu` now runs on *this* EP, and produces the
-/// right numbers.
-///
-/// This op used to be deferred: ORT keeps `BiasGelu` whole instead of inlining
-/// it, and its cast-wrapped float32 kernel was faster than ours. Under the rule
-/// that this EP does not hand work to ORT's CPU EP, we execute it — which makes
-/// verifying our own arithmetic strictly more important than it was when ORT
-/// was the one computing it.
-///
-/// `BiasGelu` is the *exact* erf formulation, not the tanh approximation, so
-/// the reference is `0.5v(1 + erf(v/√2))` over `v = x + b` and the tolerance is
-/// float16's, not float32's.
-#[test]
-fn float16_biasgelu_runs_on_our_ep_with_correct_numerics() {
-    let _lock = lock_ort_ep();
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let model_path = PathBuf::from(manifest_dir)
-        .join("tests/fixtures/biasgelu_assignment_f16/model.onnx.textproto");
-
-    let Some((_lib, api, env, opts, session)) =
-        (unsafe { conformance_setup("cpu_ep_biasgelu_f16", &model_path, false) })
-    else {
-        eprintln!(
-            "*** SKIPPED: float16_biasgelu_runs_on_our_ep_with_correct_numerics — \
-             ORT or EP cdylib not found ***"
-        );
-        return;
-    };
-
-    unsafe {
-        let info = query_ep_assignment(api, session);
-        let ours = info.ops_on_our_ep();
-        let theirs = info.ops_not_on_our_ep();
-        eprintln!("  [biasgelu_f16] ours={ours:?}, others={theirs:?}");
-        assert!(
-            ours.contains(&"BiasGelu"),
-            "float16 BiasGelu must run on this EP, not be handed to ORT; got: {:?}",
-            info.assignments
-        );
-        assert!(
-            !theirs.contains(&"BiasGelu"),
-            "float16 BiasGelu was left to ORT's CPU EP; got: {:?}",
-            info.assignments
-        );
-
-        let xs: [f32; 8] = [-4.0, -1.5, -0.5, 0.0, 0.5, 1.5, 3.0, 6.0];
-        let bs: [f32; 8] = [0.5, -0.25, 0.0, 1.0, -1.0, 0.125, 0.75, -0.5];
-        let mut x_data: [u16; 8] = std::array::from_fn(|i| f32_to_f16_bits(xs[i]));
-        let mut b_data: [u16; 8] = std::array::from_fn(|i| f32_to_f16_bits(bs[i]));
-        let x_shape: [i64; 2] = [1, 8];
-        let b_shape: [i64; 1] = [8];
-        let x_val = make_float16_tensor(api, &mut x_data, &x_shape);
-        let b_val = make_float16_tensor(api, &mut b_data, &b_shape);
-
-        let input_names = [c"X".as_ptr(), c"B".as_ptr()];
-        let output_names = [c"Z".as_ptr()];
-        let inputs: [*const ort::OrtValue; 2] = [x_val, b_val];
-        let mut output: *mut ort::OrtValue = ptr::null_mut();
-
-        let status = ((*api).Run.unwrap())(
-            session,
-            ptr::null(),
-            input_names.as_ptr(),
-            inputs.as_ptr(),
-            2,
-            output_names.as_ptr(),
-            1,
-            &mut output,
-        );
-        check_status(api, status, "Run(float16 BiasGelu)");
-        assert!(!output.is_null());
-
-        let mut data_ptr: *mut std::ffi::c_void = ptr::null_mut();
-        let status = ((*api).GetTensorMutableData.unwrap())(output, &mut data_ptr);
-        check_status(api, status, "GetTensorMutableData(float16 BiasGelu)");
-        let result = std::slice::from_raw_parts(data_ptr as *const u16, 8);
-
-        for i in 0..8 {
-            let v = f16_bits_to_f32(x_data[i]) + f16_bits_to_f32(b_data[i]);
-            let want = 0.5 * v * (1.0 + erf_reference(v / std::f32::consts::SQRT_2));
-            let got = f16_bits_to_f32(result[i]);
-            assert!(
-                (got - want).abs() <= 2e-2 * want.abs().max(1.0),
-                "BiasGelu(f16) output[{i}] for x={}, b={}: got {got}, want {want}",
-                xs[i],
-                bs[i]
-            );
-        }
-
-        ((*api).ReleaseValue.unwrap())(output);
-        ((*api).ReleaseValue.unwrap())(b_val);
-        ((*api).ReleaseValue.unwrap())(x_val);
-        conformance_teardown(api, env, opts, session, "cpu_ep_biasgelu_f16");
-    }
-    eprintln!("\n✅ float16_biasgelu_runs_on_our_ep_with_correct_numerics: PASSED");
-}
 // ─── Matmul-family assignment falsifiers ─────────────────────────────────────
 //
 // The activation sweep above covers the elementwise ops. This section covers
@@ -7547,7 +7300,10 @@ fn no_matmul_family_node_escapes_to_the_ort_cpu_ep() {
     let _lock = lock_ort_ep();
     let mut checked = 0usize;
     let mut sensitive = 0usize;
-    for case in matmul_family_cases() {
+    for case in matmul_family_cases()
+        .into_iter()
+        .filter(|case| case.op != "MatMulNBits")
+    {
         let path = write_generated_model(case.name, &case.model);
         let reg = format!("cpu_ep_mm_{}", case.name);
         let Some((_lib, api, env, opts, session)) =
@@ -7735,12 +7491,9 @@ fn no_matmul_family_node_escapes_to_the_ort_cpu_ep() {
         checked += 1;
     }
     if checked > 0 {
-        assert_eq!(
-            checked, 10,
-            "every generated matmul case must have been run"
-        );
+        assert_eq!(checked, 6, "every generated matmul case must have been run");
         assert!(
-            sensitive >= 5,
+            sensitive >= 4,
             "only {sensitive} of {checked} cases changed their result when the activation \
              rotated, so the stale-cache half of this test is mostly vacuous"
         );
@@ -8648,13 +8401,6 @@ opset_import: [{{ version: 17 }}, {{ domain: "com.microsoft" version: 1 }}]
 /// No output comparison can see any of that, which is why the EP exports a
 /// counter and this test reads it from the very cdylib ORT loaded.
 ///
-/// The cases are chosen to move the counter in opposite directions:
-/// symmetric `nbits4_decode` has two initializers (`B`, `scales`),
-/// asymmetric `nbits8_prefill` has three (`zero_points` as well), and
-/// `matmul_f32_decode` declares both operands as graph inputs so it must
-/// report nothing. A wiring that marks everything constant passes the first
-/// two assertions and fails the third — and would be a real bug, not merely a
-/// slower one, because a prepack of an activation must never outlive the call.
 /// ONNX Runtime's own copy of this library must not build the persistent SPMD
 /// decode pool.
 ///
@@ -8686,7 +8432,7 @@ fn the_plugin_ep_disables_the_decode_pool_in_ort() {
 
     let case = matmul_family_cases()
         .into_iter()
-        .find(|c| c.name == "nbits4_decode")
+        .find(|c| c.name == "matmul_f32_decode")
         .expect("case present");
     let path = write_generated_model(case.name, &case.model);
     let reg = "cpu_ep_decode_pool_optout";
@@ -8731,8 +8477,8 @@ fn constant_weights_are_reported_to_kernels_as_constant() {
             .expect("nxrt_ep_reset_constant_weight_inputs not exported");
 
     for (name, expected) in [
-        ("nbits4_decode", 2usize),
-        ("nbits8_prefill", 3usize),
+        ("qlinear_i8", 7usize),
+        ("qlinear_u8", 7usize),
         ("matmul_f32_decode", 0usize),
     ] {
         let case = matmul_family_cases()
@@ -8853,61 +8599,127 @@ opset_import: [{{ version: 17 }}, {{ domain: "com.microsoft" version: 1 }}]
     (case, other_b)
 }
 
-/// An initializer the caller may override is **not** a constant weight, and
-/// overriding it must change the answer.
-///
-/// Two independent falsifiers, because either one alone is weak: the counter
-/// pins the classification (it reads 2 if membership is keyed on
-/// `Graph_GetInitializers` names alone), and the numeric check pins the
-/// consequence — a session-lifetime prepack of the default would return run
-/// one's answer for run two, which ORT, used here as the oracle, does not.
+fn run_native_nbits(
+    session: &mut nxrt_session::InferenceSession,
+    case: &MatmulFamilyCase,
+) -> Vec<f32> {
+    use nxrt_ir::DataType;
+    let inputs = case
+        .inputs
+        .iter()
+        .map(|input| {
+            let ty = match input.elem {
+                ELEM_F32 => DataType::Float32,
+                ELEM_F16 => DataType::Float16,
+                ELEM_U8 => DataType::Uint8,
+                _ => panic!("unexpected NBits input"),
+            };
+            nxrt_session::Tensor::from_raw(
+                ty,
+                input.dims.iter().map(|&d| d as usize).collect(),
+                &input.data,
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let feeds = case
+        .inputs
+        .iter()
+        .zip(&inputs)
+        .map(|(spec, t)| (spec.name, t))
+        .collect::<Vec<_>>();
+    let out = session.run(&feeds).unwrap();
+    if case.output_elem == ELEM_F32 {
+        out[0].to_vec_f32()
+    } else {
+        out[0]
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|b| f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
+            .collect()
+    }
+}
+
+/// A generated packed model enters Native as a contrib op. Compare its
+/// recovered projection to ORT's unmodified model on two activation payloads.
+#[test]
+fn nbits_native_ingress_preserves_projection_and_weight_reuse() {
+    let _lock = lock_ort_ep();
+    let mut checked = 0;
+    for case in matmul_family_cases()
+        .into_iter()
+        .filter(|c| c.op == "MatMulNBits")
+    {
+        let path = write_generated_model(case.name, &case.model);
+        let mut session = nxrt_session::InferenceSession::load(&path).unwrap();
+        assert!(
+            session
+                .graph()
+                .nodes()
+                .values()
+                .any(|n| n.domain() == nxrt_ir::RUNTIME_DOMAIN && n.op_type == "MatMulNBits")
+        );
+        let mut rotated = case.clone();
+        let stride = if case.output_elem == ELEM_F32 { 4 } else { 2 };
+        rotated.inputs[0].data.rotate_left(stride);
+        let first = run_native_nbits(&mut session, &case);
+        let second = run_native_nbits(&mut session, &rotated);
+        assert_ne!(first, second);
+        checked += 1;
+        let reg = format!("cpu_ep_oracle_{}", case.name);
+        if let Some((_lib, api, env, opts, baseline)) =
+            unsafe { conformance_setup(&reg, &path, false) }
+        {
+            unsafe {
+                assert!(
+                    !query_ep_assignment(api, baseline)
+                        .ops_on_our_ep()
+                        .contains(&"MatMulNBits")
+                );
+                for (input, ours) in [(&case, first), (&rotated, second)] {
+                    let want = run_generated_case(api, baseline, input, "nbits ORT");
+                    assert_eq!(want.len(), ours.len());
+                    assert!(
+                        ours.iter()
+                            .zip(want)
+                            .all(|(a, b)| (a - b).abs() <= case.tolerance),
+                        "{}",
+                        case.name
+                    );
+                }
+                conformance_teardown(api, env, opts, baseline, &reg);
+            }
+        }
+    }
+    assert_eq!(checked, 4);
+}
+
 #[test]
 fn an_overridable_initializer_is_not_treated_as_a_constant_weight() {
     let _lock = lock_ort_ep();
-    let ep_path = match find_ep_cdylib() {
-        Some(p) => p,
-        None => {
-            if std::env::var("NXRT_REQUIRE_ORT_TESTS").as_deref() == Ok("1") {
-                panic!("NXRT_REQUIRE_ORT_TESTS=1 but the EP cdylib is missing");
-            }
-            eprintln!("*** SKIPPED: EP cdylib not found ***");
-            return;
-        }
-    };
-    let ep_lib = unsafe { libloading::Library::new(&ep_path) }.expect("dlopen EP cdylib");
-    let read: libloading::Symbol<'_, unsafe extern "C" fn() -> usize> =
-        unsafe { ep_lib.get(b"nxrt_ep_constant_weight_inputs") }
-            .expect("nxrt_ep_constant_weight_inputs not exported");
-    let reset: libloading::Symbol<'_, unsafe extern "C" fn()> =
-        unsafe { ep_lib.get(b"nxrt_ep_reset_constant_weight_inputs") }
-            .expect("nxrt_ep_reset_constant_weight_inputs not exported");
-
     let (case, other_b) = overridable_nbits_case();
     let mut overridden = case.clone();
     overridden.inputs[1].data = other_b;
     let path = write_generated_model(case.name, &case.model);
-    let reg = "cpu_ep_overridable_init";
-    unsafe { reset() };
-    let Some((_lib, api, env, opts, session)) = (unsafe { conformance_setup(reg, &path, true) })
-    else {
-        eprintln!("*** SKIPPED: ORT not found ***");
-        return;
-    };
-    let observed = unsafe { read() };
-    let ours_default = unsafe { run_generated_case(api, session, &case, "overridable/default") };
-    let ours_other = unsafe { run_generated_case(api, session, &overridden, "overridable/other") };
-    unsafe { conformance_teardown(api, env, opts, session, reg) };
-
-    assert_eq!(
-        observed, 0,
-        "an initializer that is also a graph input may be replaced on any Run, \
-         but this EP reported {observed} of them as constant weights"
-    );
+    let mut session = nxrt_session::InferenceSession::load(&path).unwrap();
+    for name in ["B", "scales"] {
+        let g = session.graph();
+        let id = *g
+            .inputs()
+            .iter()
+            .find(|&&id| g.value(id).name.as_deref() == Some(name))
+            .unwrap();
+        assert!(!g.is_constant_initializer(id));
+    }
+    let ours_default = run_native_nbits(&mut session, &case);
+    let ours_other = run_native_nbits(&mut session, &overridden);
+    assert_ne!(ours_default, ours_other);
+    assert_eq!(run_native_nbits(&mut session, &case), ours_default);
 
     // ORT as the oracle: same model, same two payloads, its own CPU EP.
     let (ort_default, ort_other) = {
         let Some((_lib2, api2, env2, opts2, session2)) =
-            (unsafe { conformance_setup("cpu_ep_overridable_oracle", &path, true) })
+            (unsafe { conformance_setup("cpu_ep_overridable_oracle", &path, false) })
         else {
             eprintln!("*** SKIPPED: ORT not found for the oracle run ***");
             return;
@@ -9663,26 +9475,6 @@ fn unary_bench_cases() -> Vec<MatmulFamilyCase> {
             1e-4,
         ),
         unary_case(
-            "bench_quickgelu_f32_1m",
-            "QuickGelu",
-            "com.microsoft",
-            ELEM_F32,
-            M1,
-            17,
-            false,
-            1e-4,
-        ),
-        unary_case(
-            "bench_fastgelu_f32_1m",
-            "FastGelu",
-            "com.microsoft",
-            ELEM_F32,
-            M1,
-            17,
-            false,
-            1e-4,
-        ),
-        unary_case(
             "bench_tanh_f16_1m",
             "Tanh",
             "",
@@ -9736,11 +9528,6 @@ fn matmul_bench_cases() -> Vec<MatmulFamilyCase> {
             2048,
             5e-2,
         ),
-        nbits_case("bench_nbits4_m1", 1, 2048, 2048, 4, 32, ELEM_F32, true),
-        nbits_case("bench_nbits4_m128", 128, 2048, 2048, 4, 32, ELEM_F32, true),
-        nbits_case("bench_nbits4_f16_m1", 1, 2048, 2048, 4, 32, ELEM_F16, true),
-        nbits_case("bench_nbits8_m1", 1, 2048, 2048, 8, 32, ELEM_F32, true),
-        nbits_case("bench_nbits8_m256", 256, 2048, 2048, 8, 32, ELEM_F32, true),
         qlinear_case("bench_qlinear_u8_m1", 1, 2048, 2048, false),
         qlinear_case("bench_qlinear_u8_m128", 128, 2048, 2048, false),
         qlinear_case("bench_qlinear_i8_m1", 1, 2048, 2048, true),
@@ -10011,61 +9798,107 @@ fn plugin_path_ab_vs_plain_ort() {
     }
 }
 
-/// float32 `com.microsoft::RotaryEmbedding` and `GroupQueryAttention` execute
-/// on *this* EP and agree with ORT's own CPU kernels.
-///
-/// Assignment alone is not the guarantee the policy asks for: a node can be
-/// claimed and then compute the wrong thing, which is strictly worse than the
-/// deferral it replaced. These two ops are the ones that were being handed to
-/// ORT until the per-slot dtype tables landed, so they are the two that most
-/// need their arithmetic checked against the implementation they displaced.
-///
-/// The baseline is a second session over the *same* model file with our EP
-/// simply not appended, so ORT resolves both nodes to its own contrib CPU
-/// kernels. Same bytes in, so any difference is ours.
+/// The raw plugin leaves source-domain schemas to ORT. Run the same
+/// legacy file via Native, including cache outputs and explicit positions.
 #[test]
-fn rope_and_gqa_execute_on_our_ep_and_match_ort_numerics() {
+fn native_grouped_attention_matches_ort() {
+    use nxrt_ir::DataType;
+    use nxrt_session::{InferenceSession, Tensor};
     let _lock = lock_ort_ep();
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-
-    for (fixture, op) in [
-        ("rotary_assignment_f32", "RotaryEmbedding"),
-        ("gqa_assignment_f32", "GroupQueryAttention"),
-    ] {
-        let model_path = PathBuf::from(manifest_dir)
+    for fixture in ["gqa_assignment_f32", "gqa_rotary_pos_assignment_f32"] {
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("tests/fixtures/{fixture}/model.onnx.textproto"));
         let reg = format!("cpu_ep_num_{fixture}");
-
         let Some((_lib, api, env, opts, session)) =
-            (unsafe { conformance_setup(&reg, &model_path, true) })
+            (unsafe { conformance_setup(&reg, &model_path, false) })
         else {
-            eprintln!("*** SKIPPED: {fixture} numerics — ORT or EP cdylib not found ***");
             return;
         };
-
+        let mut native = InferenceSession::load(&model_path).unwrap();
+        let graph = native.graph();
+        assert!(
+            graph.nodes().values().any(
+                |p| p.domain() == nxrt_ir::RUNTIME_DOMAIN && p.op_type == "GroupQueryAttention"
+            ),
+            "{fixture}"
+        );
+        // Own the storage until both runs finish and ORT releases the views.
+        let mut seed = 3u32;
+        let mut payloads: Vec<_> = graph
+            .inputs()
+            .iter()
+            .map(|&id| {
+                let v = graph.value(id);
+                let name = v.name.clone().unwrap();
+                let shape = nxrt_ir::as_static_shape(v.shape()).unwrap();
+                let (bytes, kind) = match name.as_str() {
+                    "seqlens_k" => (
+                        1023i32.to_le_bytes().to_vec(),
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                    ),
+                    "total_sequence_length" => (
+                        1024i32.to_le_bytes().to_vec(),
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                    ),
+                    "position_ids" => (
+                        1023i64.to_le_bytes().to_vec(),
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                    ),
+                    _ => (
+                        (0..shape.iter().product::<usize>())
+                            .flat_map(|_| {
+                                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                ((seed >> 8) as f32 / (1u32 << 23) as f32 - 1.).to_le_bytes()
+                            })
+                            .collect(),
+                        ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    ),
+                };
+                let tensor = Tensor::from_raw(v.dtype(), shape, &bytes).unwrap();
+                (name, tensor, bytes, kind)
+            })
+            .collect();
         unsafe {
-            let info = query_ep_assignment(api, session);
             assert!(
-                info.ops_on_our_ep().contains(&op),
-                "{fixture}: '{op}' must execute here, not on ORT's CPU EP; got {:?}",
-                info.assignments
+                !query_ep_assignment(api, session)
+                    .ops_on_our_ep()
+                    .contains(&"GroupQueryAttention")
             );
-
-            let (names, mut inputs, output_names) = attention_fixture_inputs(api, fixture);
-            let ours = run_and_collect_f32(api, session, &names, &inputs, &output_names);
-
-            // Same model, same bytes, but ORT resolves the node itself.
-            let mut base_opts: *mut ort::OrtSessionOptions = ptr::null_mut();
-            let status = ((*api).CreateSessionOptions.unwrap())(&mut base_opts);
-            check_status(api, status, "CreateSessionOptions(baseline)");
-            let mut base_session: *mut ort::OrtSession = ptr::null_mut();
-            let status =
-                ort_session::create_session(api, env, base_opts, &model_path, &mut base_session);
-            check_status(api, status, "CreateSession(baseline)");
-            let theirs = run_and_collect_f32(api, base_session, &names, &inputs, &output_names);
-            ((*api).ReleaseSession.unwrap())(base_session);
-            ((*api).ReleaseSessionOptions.unwrap())(base_opts);
-
+            let mut inputs: Vec<_> = payloads
+                .iter_mut()
+                .map(|(_, t, b, k)| {
+                    make_raw_tensor(
+                        api,
+                        b,
+                        &t.shape.iter().map(|&v| v as i64).collect::<Vec<_>>(),
+                        *k,
+                    )
+                })
+                .collect();
+            let feeds: Vec<_> = payloads
+                .iter()
+                .map(|(name, t, _, _)| (name.as_str(), t))
+                .collect();
+            let names: Vec<_> = feeds.iter().map(|a| a.0).collect();
+            let ours: Vec<Vec<f32>> = native
+                .run(&feeds)
+                .unwrap()
+                .iter()
+                .map(|v| {
+                    assert_eq!(v.dtype, DataType::Float32);
+                    v.as_bytes()
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                        .collect()
+                })
+                .collect();
+            let theirs = run_and_collect_f32(
+                api,
+                session,
+                &names,
+                &inputs,
+                &["output", "present_key", "present_value"],
+            );
             assert_eq!(ours.len(), theirs.len(), "{fixture}: output count differs");
             for (idx, (a, b)) in ours.iter().zip(theirs.iter()).enumerate() {
                 assert_eq!(
@@ -10105,95 +9938,6 @@ fn rope_and_gqa_execute_on_our_ep_and_match_ort_numerics() {
                 ((*api).ReleaseValue.unwrap())(v);
             }
             conformance_teardown(api, env, opts, session, &reg);
-        }
-    }
-}
-
-/// Deterministic inputs for the attention fixtures, in each model's slot order.
-///
-/// The tensors are leaked rather than returned by value because ORT borrows the
-/// caller's buffers: `CreateTensorWithDataAsOrtValue` does not copy, so the
-/// backing storage has to outlive every `Run` that reads it.
-unsafe fn attention_fixture_inputs(
-    api: *const ort::OrtApi,
-    fixture: &str,
-) -> (
-    Vec<&'static str>,
-    Vec<*mut ort::OrtValue>,
-    Vec<&'static str>,
-) {
-    // A cheap deterministic spread in [-1, 1) that is not periodic in the head
-    // dimension, so a transposed or mis-strided read cannot look correct.
-    let fill = |n: usize, seed: u32| -> &'static mut [f32] {
-        let mut s = seed | 1;
-        let v: Vec<f32> = (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                ((s >> 8) as f32 / (1u32 << 23) as f32) - 1.0
-            })
-            .collect();
-        Box::leak(v.into_boxed_slice())
-    };
-    unsafe {
-        match fixture {
-            "rotary_assignment_f32" => {
-                let (b, s, h, d) = (1i64, 1i64, 32i64, 128i64);
-                let x = make_float_tensor(api, fill((b * s * h * d) as usize, 7), &[b, s, h * d]);
-                let pos = Box::leak(vec![17i64].into_boxed_slice());
-                let pos_bytes = std::slice::from_raw_parts_mut(
-                    pos.as_mut_ptr().cast::<u8>(),
-                    std::mem::size_of_val(pos),
-                );
-                let pos_v = make_raw_tensor(
-                    api,
-                    pos_bytes,
-                    &[b, s],
-                    ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
-                );
-                let cos = make_float_tensor(api, fill((2048 * d / 2) as usize, 11), &[2048, d / 2]);
-                let sin = make_float_tensor(api, fill((2048 * d / 2) as usize, 13), &[2048, d / 2]);
-                (
-                    vec!["input", "position_ids", "cos_cache", "sin_cache"],
-                    vec![x, pos_v, cos, sin],
-                    vec!["output"],
-                )
-            }
-            "gqa_assignment_f32" => {
-                let (b, s, h, kv, d, p) = (1i64, 1i64, 32i64, 8i64, 128i64, 1023i64);
-                let q = make_float_tensor(api, fill((b * s * h * d) as usize, 3), &[b, s, h * d]);
-                let k = make_float_tensor(api, fill((b * s * kv * d) as usize, 5), &[b, s, kv * d]);
-                let v = make_float_tensor(api, fill((b * s * kv * d) as usize, 9), &[b, s, kv * d]);
-                let pk =
-                    make_float_tensor(api, fill((b * kv * p * d) as usize, 21), &[b, kv, p, d]);
-                let pv =
-                    make_float_tensor(api, fill((b * kv * p * d) as usize, 23), &[b, kv, p, d]);
-                // seqlens_k is the *past* length (ORT adds the new token), and
-                // total_sequence_length must equal max(seqlens_k) + 1.
-                // Leaked for the same reason as the float buffers: ORT keeps a
-                // pointer into them for the life of the value, so a temporary
-                // would dangle by the time `Run` reads it.
-                let seqlens =
-                    make_int32_tensor(api, Box::leak(vec![p as i32].into_boxed_slice()), &[b]);
-                let total = make_int32_tensor(
-                    api,
-                    Box::leak(vec![(p + 1) as i32].into_boxed_slice()),
-                    &[1],
-                );
-                (
-                    vec![
-                        "query",
-                        "key",
-                        "value",
-                        "past_key",
-                        "past_value",
-                        "seqlens_k",
-                        "total_sequence_length",
-                    ],
-                    vec![q, k, v, pk, pv, seqlens, total],
-                    vec!["output", "present_key", "present_value"],
-                )
-            }
-            other => panic!("attention_fixture_inputs: no inputs defined for {other}"),
         }
     }
 }
@@ -10254,52 +9998,18 @@ unsafe fn run_and_collect_f32(
     }
 }
 
-/// Configurations these kernels cannot compute, each declined at *claim* time
-/// with the session still loading.
-///
-/// Every row is a **capability** answer rather than a performance one, and each
-/// mirrors a rejection its kernel factory raises. The mirroring is what matters:
-///
-///   * decline at claim time  → ORT runs it, model works, we owe a kernel;
-///   * claim and fail in the factory → `CreateSession` dies and **no fallback
-///     recovers**, because ORT has already compiled the node onto this EP.
-///
-/// Making these ops reachable at all is what created the second possibility, so
-/// this test pins the first. ORT's CPU EP runs all three configurations below,
-/// which is why claiming-then-failing would take a model that works today and
-/// make it unloadable.
-///
-/// | fixture | limit | where the factory raises it |
-/// |---|---|---|
-/// | `qmoe_columnwise_f32` | `block_size` absent → column-wise quantization | `qmoe.rs` |
-/// | `moe_sparse_mixer_f32` | `use_sparse_mixer=1` (Phi-3.5-MoE / GRIN-MoE) | `moe.rs` |
-/// | `gqa_smooth_softmax_f32` | `smooth_softmax=1` (attention sink) | `group_query_attention.rs` |
-///
-/// They are deliberately *not* in `ASSIGNMENT_FIXTURES`: they are the documented
-/// exceptions, and each should stop being one as soon as its kernel exists.
+/// The plugin must defer raw contrib nodes even when their attributes
+/// also prevent Native from expanding them into a supported standard graph.
 #[test]
-fn factory_only_capability_limits_are_declined_at_claim_time() {
-    const CASES: &[(&str, &str, &str)] = &[
-        (
-            "qmoe_columnwise_f32",
-            "QMoE",
-            "`qmoe::unsupported_reason` (column-wise quantization)",
-        ),
-        (
-            "moe_sparse_mixer_f32",
-            "MoE",
-            "`moe::unsupported_reason` (use_sparse_mixer=1)",
-        ),
-        (
-            "gqa_smooth_softmax_f32",
-            "GroupQueryAttention",
-            "`group_query_attention::unsupported_reason` (smooth_softmax=1)",
-        ),
+fn unsupported_source_variants_stay_with_ort() {
+    const CASES: &[(&str, &str)] = &[
+        ("qmoe_columnwise_f32", "QMoE"),
+        ("moe_sparse_mixer_f32", "MoE"),
+        ("gqa_smooth_softmax_f32", "GroupQueryAttention"),
     ];
-
     let _lock = lock_ort_ep();
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    for (fixture, op, guard) in CASES {
+    for (fixture, op) in CASES {
         let model_path = PathBuf::from(manifest_dir)
             .join(format!("tests/fixtures/{fixture}/model.onnx.textproto"));
         let reg = format!("cpu_ep_claim_time_{fixture}");
@@ -10317,9 +10027,7 @@ fn factory_only_capability_limits_are_declined_at_claim_time() {
             let ours = info.ops_on_our_ep();
             assert!(
                 !ours.contains(op),
-                "{fixture}: {op} was claimed, but the kernel factory rejects this \
-                 configuration, which kills the session outright rather than falling back. \
-                 Decline it in {guard}, or implement the missing path. Got: {:?}",
+                "{fixture}: raw source op {op} unexpectedly claimed. Assignments {:?}",
                 info.assignments
             );
             eprintln!(
@@ -10342,7 +10050,7 @@ fn factory_only_capability_limits_are_declined_at_claim_time() {
 /// Integer inputs are excluded on purpose: `seqlens_k`, `total_sequence_length`
 /// and `position_ids` carry *semantics*, and filling them with noise would
 /// produce a kernel error rather than a measurement. Those fixtures are covered
-/// by `rope_and_gqa_execute_on_our_ep_and_match_ort_numerics`, which supplies
+/// by `native_grouped_attention_matches_ort`, which supplies
 /// real values.
 ///
 /// # Safety
@@ -10704,12 +10412,12 @@ fn every_assigned_node_is_also_executed_by_this_ep() {
     );
     // A fixture whose inputs carry semantics (int32 `seqlens_k`, int64
     // `position_ids`) cannot be filled with noise; those are driven with real
-    // values by `rope_and_gqa_execute_on_our_ep_and_match_ort_numerics`.
+    // values by `native_grouped_attention_matches_ort`.
     eprintln!(
         "\n✅ every_assigned_node_is_also_executed_by_this_ep: {driven} fixtures executed here \
          ({baselines} of them also proved a no-EP baseline leaves the counter at zero; \
          {} have no ORT CPU kernel at all: {no_ort_kernel:?}). {} needed semantic inputs and are \
-         covered by rope_and_gqa_execute_on_our_ep_and_match_ort_numerics: {skipped:?}",
+         covered by native_grouped_attention_matches_ort: {skipped:?}",
         no_ort_kernel.len(),
         skipped.len()
     );
@@ -11306,12 +11014,14 @@ fn layernorm_workspace_tracks_dynamic_shapes_and_all_outputs_through_real_plugin
     let _lock = lock_ort_ep();
     let name = "layernorm_workspace";
     let model = r#"ir_version: 10
-opset_import: [{ version: 17 }, { domain: "com.microsoft" version: 1 }]
+opset_import: [{ version: 17 }]
 graph {
  name: "layernorm_workspace"
  node: [
   { input: ["X","scale","beta"] output: ["first","first_mean","first_inv"] op_type: "LayerNormalization" },
-  { input: ["first","skip","scale","beta","bias"] output: ["Y","mean","inv","sum"] op_type: "SkipLayerNormalization" domain: "com.microsoft" attribute: [{ name: "epsilon" f: 0.00001 type: FLOAT }] }
+  { input: ["first","skip"] output: ["residual"] op_type: "Add" },
+  { input: ["residual","bias"] output: ["sum"] op_type: "Add" },
+  { input: ["sum","scale","beta"] output: ["Y","mean","inv"] op_type: "LayerNormalization" attribute: [{ name: "epsilon" f: 0.00001 type: FLOAT }] }
  ]
  input: [
   { name: "X" type { tensor_type { elem_type: 1 shape { dim: [{dim_param:"rows"},{dim_param:"width"}] } } } },
@@ -11340,7 +11050,7 @@ graph {
         let assignment = query_ep_assignment(api, session);
         assert_eq!(
             assignment.ops_on_our_ep(),
-            ["LayerNormalization", "SkipLayerNormalization"],
+            ["LayerNormalization", "Add", "Add", "LayerNormalization"],
             "{:?}",
             assignment.assignments
         );

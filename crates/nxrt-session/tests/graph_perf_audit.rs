@@ -274,7 +274,7 @@ fn graph_partition_performance_audit() {
             || {
                 let mut graph = chain_graph(nodes, "Relu");
                 let start = Instant::now();
-                OpFusion::new()
+                OpFusion::new("pkg.nxrt._private")
                     .run(&mut graph, &PassContext::new())
                     .unwrap();
                 assert_eq!(graph.num_nodes(), nodes);
@@ -288,7 +288,7 @@ fn graph_partition_performance_audit() {
             || {
                 let mut graph = fusion_pair_graph(nodes);
                 let start = Instant::now();
-                OpFusion::new()
+                OpFusion::new("pkg.nxrt._private")
                     .run(&mut graph, &PassContext::new())
                     .unwrap();
                 assert_eq!(graph.num_nodes(), nodes / 2);

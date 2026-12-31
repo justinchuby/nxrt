@@ -1,4 +1,4 @@
-//! `com.microsoft::GroupQueryAttention` — optimized CPU GQA kernel.
+//! CPU grouped attention selected from standard cache and attention operations.
 //!
 //! Implements unpacked Q/K/V and packed QKV inputs, BNSH KV caches, causal and
 //! local-window masking, rotary embedding, score softcap, and the learned
@@ -2533,7 +2533,7 @@ mod tests {
 
     fn kernel(attrs: &[(&str, Attribute)]) -> Box<dyn Kernel> {
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let inputs = [
             ("query", DataType::Float32, vec![1, 1, 8]),
             ("key", DataType::Float32, vec![1, 1, 4]),
@@ -2552,7 +2552,7 @@ mod tests {
         .collect();
         let output = graph.create_named_value("output", DataType::Float32, static_shape([1, 1, 8]));
         let mut node = Node::new(NodeId(0), "GroupQueryAttention", inputs, vec![output]);
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (name, value) in attrs {
             node.attributes.insert((*name).into(), value.clone());
         }

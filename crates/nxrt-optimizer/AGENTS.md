@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Require the provider to supply the target domain for nonstandard fusion outputs. Preserve standard operator identities where possible. Ingress must preserve accumulation, optional output slots and version constraints independently of optional fusion.
 - Supply composable rule sets and typed match results. Keep diagnostics optional and preserve mandatory preparation under every selection.
 - Verify broadcast targets from exact dataflow or static extents. Keep state writers and their index tensors explicit. Preserve private attention scales, rotary signs and normalization constants unless their values and use boundaries prove the standard replacement.
 - Own read-only expression recognition shared with the Mobius authoring audit. Keep rewrite decisions, scope and scheduling separate from matching. Run compound fusions before sharing expressions that would change reader counts.
@@ -49,3 +50,20 @@ score kernels, or allocate backend objects here.
 Use `private_use` for a single slot and `private_reader` for a whole reader.
 Freeze region ports on the selected revision. Drop selections and layout
 alternatives before changing a graph and recompute them on the new revision.
+Generate body calls with `Selection::rewrite_calls`. Keep the returned batch
+tied to the originating selection, including binding-time extensions. Consume
+it with `finish` before publishing the rewritten graph. Reject duplicate,
+consumed and unknown anchors before touching the destination arena.
+
+Keep source-domain expansion independent of provider registration. Test the
+portable graph without recovery. Provider-selected recovery must prove the
+actual standard operators, attributes, constant values and exposed results
+even when a graph was authored without the source operator.
+
+For fixed multi-output signatures, preserve every visible ValueId exactly once
+in schema order. Keep graph output order independent of private port order.
+Test reordered producers and reject missing, duplicated or foreign outputs.
+
+Keep `rewrite_mixed` strict. Use `rewrite_specialized` only to encode
+validated immutable operands in the fixed operator semantics. Check every
+omitted use within the region. Never specialize an overridable default.

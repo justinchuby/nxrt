@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Recover imported operators from standard ONNX in the provider pipeline. Keep shared shape contracts in the runtime domain and use the same target domains in production and ablation builds. Never register another Microsoft-domain CPU kernel.
 - Run expression sharing only after standalone compute fusions have inspected original reader counts. Preserve private projection and state contracts.
 - Compile the closed FP32 causal convolution profile over borrowed history spans. Share tensor convolution arithmetic and leave raw prefix retention to the caller.
 - Compile the closed FP32 KV row profile for standalone Native use. Read a committed input or staged successor through borrowed rows and leave publication to the caller.
@@ -39,3 +40,18 @@ a log normalizer. Prove graph visibility and scheduling before replacement.
 Share private-reader proofs with optimizer selection. Preserve protected
 values and explicit graph outputs. Register alternative packed dot products
 in priority order with a portable scalar fallback.
+
+Run block projection recovery before gate/up merging. Match the private
+packed dot on CPU. Keep a visible dequantized result available to its
+other users. Decode embedding rows after selection, including on fallback.
+
+Keep an imported MatMulNBits bias distinct from a subsequent Add. Lower
+the latter to `pkg.nxrt._private.cpu::MatMulNBitsBias` with the public
+result unchanged. Reproduce the intermediate output conversion before
+addition and include the packed bank in the NBits retention estimate.
+
+Keep every `com.microsoft` key out of the CPU registry and plugin descriptors.
+Exercise source files through Native ingress. Let CPU opt into standard
+pattern recovery and register its private results with `register_native_only`.
+Test observed intermediates as well as the fused case. Preserve cache alias
+checks and lazy weight delivery when replacing a kernel boundary.

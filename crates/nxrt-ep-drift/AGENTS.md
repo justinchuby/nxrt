@@ -55,3 +55,24 @@ Register semantic contractions in `drift/graph/emission/private.rs` or
 provide a fixed private schema. Keep operands and definitions in ONNX. On
 reopen, rederive device facts and ownership. Late upgrades must update the
 independent body. Never persist a match, storage view or source arena ID.
+Exercise the same selection and rewrite API in tests and production. A wire
+round trip through expansion proves fallback only. For direct lowering, drop
+the producing graph and match state and assert that semantic discovery never
+runs when executing the serialized private call on a supported device.
+
+Register fixed calls in `drift/graph/fixed.rs` and schedule their full ONNX
+signatures with `Schedule::fixed`. Recheck typed admission at dispatch.
+Ablating a serialized call must execute its semantics without running source
+discovery again. Test the actual serialized winner under both policies.
+Keep logical projection operands in the signature, including the result of
+any external view. Derive physical bank bindings from the executing graph.
+Test both outputs even when the gate precedes the router in the source.
+
+For proposals that a larger kernel can absorb, check policy during selection
+and record a change only when emitting the surviving kernel. Test the
+combined schedule and an input split that restores the smaller kernels.
+
+Express slice positions in logical elements in private schemas. Check the
+complete interval before converting to shader units. Share candidate
+validation between provider passes and the whole-graph compiler. Preserve
+larger attention readouts when selecting gated normalization.

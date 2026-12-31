@@ -29,3 +29,9 @@ selections from opaque vendor compiler decisions.
 Use optimizer selection for private recurrent edges. Check layout
 constraints on the current graph and recheck physical bindings on replay.
 Use ordered admission for pointwise fast paths.
+
+Use `closed::select` for fixed multi-node Device replacements. Emit typed
+ports and scalar attributes for ResidualRms and SwishMul. Validate the
+live graph after reload and the actual operand order before replay.
+Count closed proposals separately from applied rewrites. Keep standard
+single-node SwiGLU on its native admission path.

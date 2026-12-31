@@ -32,6 +32,7 @@ fn pattern(g: &Graph, y: &nxrt_ir::ValueId) -> Option<Pattern> {
     let k = shape.last()?.as_static()?;
     if g.value(*x).dtype() != DataType::Float32
         || g.value(*y).dtype() != DataType::Float32
+        || norm.has_runtime_artifact()
         || !norm.is_default_domain()
         || norm.op_type != "RMSNormalization"
         || !norm.overload.is_empty()
@@ -76,15 +77,14 @@ pub(super) fn after(
     n: &Node,
     raw: nxrt_ir::ValueId,
 ) -> Option<(nxrt_ir::ValueId, Pattern)> {
-    let [consumer] = g.consumers(raw)[..] else {
+    let (consumer, 0) = nxrt_optimizer::selection::private_use(g, raw)? else {
         return None;
     };
     let [Some(y)] = g.node(consumer).outputs() else {
         return None;
     };
     let p = pattern(g, y)?;
-    (p.x == raw && !g.outputs().contains(&raw) && n.attr("N")?.as_int()? == p.k as i64)
-        .then_some((*y, p))
+    (p.x == raw && n.attr("N")?.as_int()? == p.k as i64).then_some((*y, p))
 }
 
 pub(super) fn fold(g: &Graph, n: &Node) -> Option<(Node, nxrt_ir::NodeId)> {
@@ -684,6 +684,19 @@ mod tests {
                     assert_eq!(fused.attr(POST).unwrap().as_float(), Some(0.25));
                     assert_eq!(fused.outputs(), [Some(sum)]);
                     assert_eq!(fused.op_type, if linear { residual::LINEAR } else { OP });
+                    assert!(profile.candidate(&g, fused));
+                    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap();
+                    let loaded =
+                        nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+                    let output = loaded.outputs()[0];
+                    let node = loaded.node(loaded.value(output).producer().unwrap());
+                    assert!(profile.candidate(&loaded, node));
+                    let mut invalid = node.clone();
+                    invalid.attributes.insert(POST.into(), Attribute::Int(1));
+                    assert!(!profile.candidate(&loaded, &invalid));
+                    let mut overridable = loaded.clone();
+                    overridable.add_input(node.inputs().last().copied().flatten().unwrap());
+                    assert!(!profile.candidate(&overridable, overridable.node(node.id())));
                     let region = Region::from_graph(&g, fused, 128).unwrap();
                     assert_eq!(region.staged_width(fused), if linear { 32 } else { 0 });
                     let plain = residual::plain(fused);

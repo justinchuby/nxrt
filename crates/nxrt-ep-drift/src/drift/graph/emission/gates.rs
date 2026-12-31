@@ -1,6 +1,9 @@
 use super::*;
 impl Emitter<'_, '_> {
     pub(super) fn packed_swi_glu(&mut self, pair: PackedSwiGluPair) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        committed!(DriftPackedSwiGlu, api);
         let graph = self.plan.graph;
         let input_shape = logical_shape(graph, pair.activation)?;
         let output_shape = logical_shape(graph, pair.output)?;
@@ -114,18 +117,24 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn gated_norm(&mut self, id: NodeId, fusion: GatedRms) -> Result<()> {
-        let graph = self.plan.graph;
+    pub(super) fn gated_norm(
+        &mut self,
+        id: NodeId,
+        fusion: fixed::GatedNorm,
+        selected: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let graph = self.revision.graph();
         let node = graph.node(id);
-        let norm = graph.node(fusion.norm);
         let shape = logical_shape(graph, fusion.input)?;
         let scale_shape = logical_shape(graph, fusion.scale)?;
-        let spec = crate::layer_normalization::Spec::rms(
-            norm,
-            graph.effective_opset(norm).unwrap_or(0),
-            shape.len(),
-        )
-        .expect("matched RMSNormalization");
+        let layout = fusion
+            .layout(graph)
+            .ok_or_else(|| unsupported(node, "invalid gated RMS layout"))?;
+        let spec =
+            crate::layer_normalization::Spec::last_axis_fp32_rms(shape.len(), fusion.epsilon)
+                .ok_or_else(|| unsupported(node, "invalid gated RMS attributes"))?;
         let wire = aligned_wire(&scale_shape, &shape)
             .ok_or_else(|| unsupported(node, "gated RMS scale exceeds BHWC limits"))?;
         let input = bind_value(
@@ -147,7 +156,53 @@ impl Emitter<'_, '_> {
             &mut self.inputs.values,
             fusion.gate,
         )?;
-        let (gate, gate_read) = if let Some([groups, channels, width]) = fusion.permuted {
+        if !self.plan.subgroup
+            || !crate::drift::builder::supports_x(self.device_info, 32)
+            || !(selected || enabled!(DriftGatedRms, api))
+        {
+            let gate = match layout {
+                fixed::GateLayout::Direct => gate,
+                fixed::GateLayout::Permuted {
+                    groups,
+                    channels,
+                    width,
+                    offset,
+                } => {
+                    let gate = if matches!(gate.shape(), [1, 1, 1, _]) {
+                        self.builder.slice(
+                            &gate,
+                            [0, 0, 0, offset],
+                            [1, 1, 1, offset + groups * channels * width],
+                            [1; 4],
+                        )?
+                    } else {
+                        gate
+                    };
+                    let grouped = self.builder.reshape(&gate, [1, groups, channels, width])?;
+                    let swapped = self.builder.transpose(&grouped, [0, 2, 1, 3])?;
+                    self.builder.reshape(&swapped, input.shape())?
+                }
+            };
+            let norm = spec.emit_graph_rms(
+                &mut self.builder,
+                &input,
+                &scale,
+                &retained_axes(&shape),
+                self.plan.subgroup,
+            )?;
+            let sigmoid = self.builder.unary(Unary::Sigmoid, &gate)?;
+            let out = self.builder.binary(Binary::Mul, &norm, &sigmoid)?;
+            self.inputs.values.insert(fusion.output, out);
+            return Ok(());
+        }
+        committed!(DriftGatedRms, api);
+        let (gate, gate_read) = if let fixed::GateLayout::Permuted {
+            groups,
+            channels,
+            width,
+            offset,
+        } = layout
+        {
             let heads = groups * channels;
             let layout = [1, 1, heads, width];
             if input.shape() != layout {
@@ -157,7 +212,7 @@ impl Emitter<'_, '_> {
                 ));
             }
             let gate = gate.storage_view()?;
-            let slice_off = fusion.gate_slice_offset;
+            let slice_off = offset / 4;
             let (gate, read) = match gate.shape() {
                 [1, 1, 1, words]
                     if heads
@@ -213,25 +268,43 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn snake(&mut self, fusion: snake::Snake) -> Result<()> {
-        let graph = self.plan.graph;
-        let [x, a, b] = fusion
-            .inputs
+    pub(super) fn snake(&mut self, op: snake::Snake, selected: bool) -> Result<()> {
+        let graph = self.revision.graph();
+        let [x, a, b] = [op.x, op.alpha, op.gain]
             .map(|v| bind_value(graph, &mut self.builder, &mut self.inputs.values, v));
-        let result = snake::emit(
-            &mut self.builder,
-            [x?, a?, b?],
-            tensor(graph, fusion.output)?,
-        )?;
-        self.inputs.values.insert(fusion.output, result);
+        let (x, a, b) = (x?, a?, b?);
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let result = if selected || dispatch!(DriftSnake, api) {
+            snake::emit(&mut self.builder, [x, a, b], tensor(graph, op.output)?)?
+        } else {
+            let phase = self.builder.binary(Binary::Mul, &x, &a)?;
+            let wave = self.builder.unary(Unary::Sin, &phase)?;
+            let square = self.builder.binary(Binary::Mul, &wave, &wave)?;
+            let scaled = self.builder.binary(Binary::Mul, &square, &b)?;
+            self.builder.binary(Binary::Add, &x, &scaled)?
+        };
+        self.inputs.values.insert(op.output, result);
         Ok(())
     }
 
-    pub(super) fn l2_norm(&mut self, id: NodeId, x: ValueId) -> Result<()> {
-        let graph = self.plan.graph;
-        let node = graph.node(id);
-        let x = bind_value(graph, &mut self.builder, &mut self.inputs.values, x)?;
-        let output = node.output_values().next().expect("normalized output");
+    pub(super) fn sum_squares(&mut self, op: fixed::SumSquares, selected: bool) -> Result<()> {
+        let graph = self.revision.graph();
+        let x = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.x)?;
+        let output = op.sum;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        if !self.plan.subgroup
+            || !crate::drift::builder::supports_x(self.device_info, 32)
+            || !(selected || dispatch!(DriftL2Square, api))
+        {
+            let square = self.builder.binary(Binary::Mul, &x, &x)?;
+            let result =
+                self.builder
+                    .reduce(crate::drift::builder::Reduction::Sum, &square, 1 << 3)?;
+            self.inputs.values.insert(output, result);
+            return Ok(());
+        }
         let target = tensor(graph, output)?;
         let heads = target.shape()[2] as u32;
         // SAFETY: one group computes a complete head of 32 aligned vectors.

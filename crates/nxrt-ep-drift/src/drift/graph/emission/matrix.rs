@@ -3,11 +3,13 @@ impl Emitter<'_, '_> {
     pub(super) fn paired_projection(
         &mut self,
         id: NodeId,
-        [wide, gate]: [ProjectionPort; 2],
+        op: fixed::ProjectionPair,
+        selected: bool,
     ) -> Result<()> {
-        let graph = self.plan.graph;
+        let graph = self.revision.graph();
         let node = graph.node(id);
-        let left = node.inputs()[0].expect("validated MatMul left input");
+        let [wide, gate] = op.ports(graph)?;
+        let left = op.x;
         let left = bind_value(graph, &mut self.builder, &mut self.inputs.values, left)?;
         let right = bind_value(
             graph,
@@ -21,6 +23,24 @@ impl Emitter<'_, '_> {
             &mut self.inputs.values,
             gate.weights,
         )?;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        if !self.plan.subgroup
+            || !crate::drift::builder::supports_x(self.device_info, 32)
+            || !(selected || enabled!(DriftOrderedMatMuls, api))
+        {
+            let right = self.builder.reshape(&right, wide.layout.shape())?;
+            let transposed = self.builder.transpose(&right, [0, 1, 3, 2])?;
+            let scores = self.builder.matmul(&left, &transposed)?;
+            let scalar = self.builder.reshape(&scalar, gate.layout.shape())?;
+            let column = self.builder.transpose(&scalar, [0, 1, 3, 2])?;
+            let logits = self.builder.matmul(&left, &column)?;
+            let probability = self.builder.unary(Unary::Sigmoid, &logits)?;
+            self.inputs.values.insert(op.scores, scores);
+            self.inputs.values.insert(op.gate, probability);
+            return Ok(());
+        }
+        committed!(DriftOrderedMatMuls, api);
         let flat = self.plan.ordered_weight_layouts.contains_key(&wide.weights);
         let right = if flat {
             right.storage_view()?
@@ -115,15 +135,45 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn direct_mat_mul(&mut self, id: NodeId, right: ValueId) -> Result<()> {
-        let graph = self.plan.graph;
+    pub(super) fn direct_mat_mul(
+        &mut self,
+        id: NodeId,
+        op: crate::fused_matmul::TransposedProduct,
+        already_selected: bool,
+    ) -> Result<()> {
+        let graph = self.revision.graph();
         let node = graph.node(id);
-        let left = node.inputs()[0].expect("validated MatMul left input");
-        let output = node.outputs()[0].expect("validated MatMul output");
-        let left = bind_value(graph, &mut self.builder, &mut self.inputs.values, left)?;
-        let right = bind_value(graph, &mut self.builder, &mut self.inputs.values, right)?;
+        let left = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.left)?;
+        let right = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.right)?;
+        let output = op.output;
         let target = tensor(graph, output)?;
         let columns = target.shape()[3] as u32;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        enum Product {
+            OrderedTiles,
+            General,
+        }
+        let choice = nxrt_ep_api::registry::select_kernel(
+            &[Product::OrderedTiles, Product::General],
+            |kernel| match kernel {
+                Product::OrderedTiles => {
+                    self.plan.subgroup
+                        && crate::drift::builder::supports_x(self.device_info, 32)
+                        && matches!(left.shape(),[1,1,1,k] if k>0 && k<=i32::MAX-128)
+                        && matches!(right.shape(),[1,1,n,_] if n>0)
+                        && (already_selected || dispatch!(DriftDirectMatMul, api))
+                }
+                Product::General => true,
+            },
+        )
+        .expect("general product is always registered");
+        if matches!(choice.implementation, Product::General) {
+            let transposed = self.builder.transpose(&right, [0, 1, 3, 2])?;
+            let product = self.builder.matmul(&left, &transposed)?;
+            self.inputs.values.insert(output, product);
+            return Ok(());
+        }
         // SAFETY: each 32-lane group writes one disjoint output slice and
         // the shader bounds both inputs by their matching inner extent.
         let result = unsafe {

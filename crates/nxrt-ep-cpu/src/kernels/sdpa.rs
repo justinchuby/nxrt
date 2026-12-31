@@ -3238,9 +3238,7 @@ mod tests {
 
     /// The *dispatcher* (not the vectorised body called directly) must stay
     /// within tolerance of the scalar oracle for batched, grouped, causal and
-    /// softcapped shapes. This is the entry point `Attention`,
-    /// `MultiHeadAttention`, `com.microsoft.Attention` and `VarLenAttention`
-    /// actually call, so it is what production numerics depend on.
+    /// softcapped shapes. This covers the production dispatch path.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn sdpa_dispatch_matches_scalar_oracle_across_shapes() {

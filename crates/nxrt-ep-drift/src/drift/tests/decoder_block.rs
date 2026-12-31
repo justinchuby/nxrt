@@ -112,7 +112,7 @@ fn block(width: i32, history: i32) -> (Vec<Shape>, Vec<Step>) {
     (inputs, steps)
 }
 
-fn host_run(
+pub(in crate::drift) fn host_run(
     executable: &Executable,
     values: &mut [Vec<f32>],
     input: &[usize],
@@ -5815,6 +5815,13 @@ fn linear_attention_fuses_gated_rms() -> anyhow::Result<()> {
     check_la_gated_rms(None)
 }
 
+#[cfg(feature = "fusion-ablation")]
+fn observe_fusions(device: &Device) -> anyhow::Result<Device> {
+    let mut api = device.api().clone();
+    api.ablation = nxrt_optimizer::ablation::Ablation::default().observed();
+    Ok(Device::open_device(api, 0)?)
+}
+
 fn check_la_gated_rms(device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
@@ -5921,10 +5928,30 @@ fn check_la_gated_rms(device: Option<Device>) -> anyhow::Result<()> {
     g.add_output(out);
     g.add_output(present);
 
+    // The provider rewrite must leave this candidate for the larger
+    // linear-attention kernel, including through its static view.
+    let mut candidate = g.clone();
+    nxrt_ir::graph_rewrite::OptimizationPass::run(
+        &crate::drift::graph::FuseGatedRms,
+        &mut candidate,
+        &nxrt_ir::graph_rewrite::PassContext::new(),
+    )?;
+    assert_eq!(candidate.num_nodes(), g.num_nodes());
+
     let Some(device) = device else {
         return super::assert_single_shader(&g);
     };
+    #[cfg(feature = "fusion-ablation")]
+    let device = observe_fusions(&device)?;
     let exec = crate::drift::graph::compile(&device, &g)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let counts = device.api().ablation.snapshot();
+        let rms = &counts[&Rules::DriftGatedRms];
+        assert_eq!((rms.proposals, rms.changed), (1, 0));
+        assert_eq!(counts[&Rules::DriftLaGatedRms].changed, 1);
+    }
     let qv: Vec<f32> = (0..qh * dk)
         .map(|i| ((i * 3 % 11) as f32 - 5.0) * 0.1)
         .collect();
@@ -6685,6 +6712,8 @@ fn check_swiglu_router(
         assert_eq!(ports, [(3, 1), (3, 2)]);
         return Ok(());
     };
+    #[cfg(feature = "fusion-ablation")]
+    let device = observe_fusions(&device)?;
     let bx = shared(&device, &x_in)?;
     let mut bwg = device.allocate(p_gate.len(), true)?;
     bwg.host_bytes()?.copy_from_slice(&p_gate);
@@ -6720,11 +6749,28 @@ fn check_swiglu_router(
         Ok((sw, rt, sc))
     };
     let (mut o_sw, mut o_rt, mut o_sc) = run(&g)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let counts = device.api().ablation.snapshot();
+        assert_eq!(counts[&Rules::DriftSwiGluRouter].changed, 1);
+        for rule in [Rules::DriftOrderedMatMuls, Rules::DriftPackedSwiGlu] {
+            let member = &counts[&rule];
+            assert_eq!((member.proposals, member.changed), (1, 0));
+        }
+    }
     // First isolate SwiGLU, leaving the two projections paired. Then
     // isolate the scalar gate as well to exercise all three schedules.
     for outputs in [&[rt_out, sc_raw][..], &[sc_raw][..]] {
         separate(&mut g, outputs);
         let (mut ref_sw, mut ref_rt, mut ref_sc) = run(&g)?;
+        #[cfg(feature = "fusion-ablation")]
+        {
+            use crate::fusion::Rules;
+            let counts = device.api().ablation.snapshot();
+            assert_eq!(counts[&Rules::DriftOrderedMatMuls].changed, 1);
+            assert_eq!(counts[&Rules::DriftPackedSwiGlu].changed, 3 - outputs.len());
+        }
         assert_eq!(o_sw.host_bytes()?, ref_sw.host_bytes()?, "SwiGLU");
         if !transpose {
             assert_eq!(o_rt.host_bytes()?, ref_rt.host_bytes()?, "router");
@@ -7384,26 +7430,23 @@ fn sliced_gated_rms_fuses_both_head_views() -> anyhow::Result<()> {
     check_sliced_permuted_gated_rms(false, None)
 }
 
-fn check_sliced_permuted_gated_rms(flatten: bool, device: Option<Device>) -> anyhow::Result<()> {
+pub(in crate::drift) fn permuted_rms_graph(
+    flatten: bool,
+    slice: bool,
+    prefix: usize,
+    eps: f32,
+) -> nxrt_ir::Graph {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
-
-    let groups = 2usize;
-    let channels = 3usize;
+    let (groups, channels, width) = (2usize, 3usize, 8usize);
     let heads = groups * channels;
-    let width = 8usize;
     let total = heads * width;
-    let prefix = 16usize;
     let full = prefix + total;
-    let eps = 1e-5_f32;
-
     let mut graph = ir();
     graph.set_opset_import(String::new(), 29);
     let x = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
     let scale = graph.create_value(DataType::Float32, static_shape([width]));
     let packed = graph.create_value(DataType::Float32, static_shape([1, 1, full]));
-    for id in [x, scale, packed] {
-        graph.add_input(id);
-    }
+
     let c_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -7443,18 +7486,25 @@ fn check_sliced_permuted_gated_rms(flatten: bool, device: Option<Device>) -> any
     let out = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
     graph.add_output(out);
 
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "Slice",
-        vec![Some(packed), Some(s_start), Some(s_end), Some(s_axis)],
-        vec![sliced],
-    ));
-    graph.insert_node(Node::new(
-        NodeId(1),
-        "Reshape",
-        vec![Some(sliced), Some(sh_5d)],
-        vec![v5d],
-    ));
+    graph.add_input(x);
+    graph.add_input(scale);
+    if slice {
+        graph.add_input(packed);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Slice",
+            vec![Some(packed), Some(s_start), Some(s_end), Some(s_axis)],
+            vec![sliced],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Reshape",
+            vec![Some(sliced), Some(sh_5d)],
+            vec![v5d],
+        ));
+    } else {
+        graph.add_input(v5d);
+    }
     let mut tnode = Node::new(NodeId(2), "Transpose", vec![Some(v5d)], vec![tr]);
     tnode
         .attributes
@@ -7496,10 +7546,35 @@ fn check_sliced_permuted_gated_rms(flatten: bool, device: Option<Device>) -> any
         vec![out],
     ));
 
+    graph
+}
+
+fn check_sliced_permuted_gated_rms(flatten: bool, device: Option<Device>) -> anyhow::Result<()> {
+    let groups = 2usize;
+    let channels = 3usize;
+    let heads = groups * channels;
+    let width = 8usize;
+    let total = heads * width;
+    let prefix = 16usize;
+    let full = prefix + total;
+    let eps = 0.03125_f32;
+
+    let graph = permuted_rms_graph(flatten, true, prefix, eps);
     let Some(device) = device else {
         return super::assert_single_shader(&graph);
     };
+    #[cfg(feature = "fusion-ablation")]
+    let device = observe_fusions(&device)?;
     let executable = crate::drift::graph::compile(&device, &graph)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let report = device.api().ablation.snapshot();
+        let gate = &report[&Rules::DriftPermutedGate];
+        // The gate is a candidate, but the RMS upgrade owns the only shader.
+        assert_eq!((gate.proposals, gate.changed), (1, 0));
+        assert_eq!(report[&Rules::DriftGatedRms].changed, 1);
+    }
     let x_vals: Vec<f32> = (0..total)
         .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.1)
         .collect();
@@ -9050,12 +9125,8 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires the primitive Drift Metal backend"]
-fn metal_v5_whole_graph_gated_rms_matches_observable_intermediate() -> anyhow::Result<()> {
+pub(in crate::drift) fn plain_rms_gate_graph() -> (nxrt_ir::Graph, nxrt_ir::ValueId) {
     use nxrt_ir::{DataType, Node, NodeId, static_shape};
-
-    let device = metal_device()?;
     let mut graph = ir();
     graph.set_opset_import(String::new(), 29);
     let shape = static_shape([1, 1, 2, 128]);
@@ -9081,6 +9152,14 @@ fn metal_v5_whole_graph_gated_rms_matches_observable_intermediate() -> anyhow::R
         ));
     }
     graph.add_output(output);
+    (graph, normalized)
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_gated_rms_matches_observable_intermediate() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let (mut graph, normalized) = plain_rms_gate_graph();
     let fused = crate::drift::graph::compile(&device, &graph)?;
     graph.add_output(normalized);
     let reference = crate::drift::graph::compile(&device, &graph)?;
@@ -14764,7 +14843,7 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
     Ok(())
 }
 
-fn snake_graph(batch: i32) -> nxrt_ir::Graph {
+pub(in crate::drift) fn snake_graph(batch: i32) -> nxrt_ir::Graph {
     snake_with_scales(batch, 1)
 }
 

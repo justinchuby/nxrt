@@ -203,15 +203,10 @@ fn constant_b_numel(node: &Node, graph: &Graph) -> Option<(u64, DataType)> {
 /// Per-node contribution to [`weight_transpose_cache_predicted_bytes`]. Mirrors
 /// exactly the kernel call sites documented there.
 fn node_weight_transpose_cache_bytes(node: &Node, graph: &Graph) -> u64 {
-    // Domain gate. `Gemm`/`MatMul` are default-domain ops; `FusedMatMulBias` is
-    // emitted by the optimizer's `MatMul + Add` fusion into the *contrib*
-    // domain (`optimizer.rs`, `MICROSOFT_DOMAIN`) and its kernel is registered
-    // there (`kernels/mod.rs`). A blanket `!node.is_default_domain()` bail
-    // therefore silently zeroed every fused projection -- the node this
-    // predictor most needs to account for after #1702 was the one node it
-    // could never see. Each op below states the domain it actually ships in.
-    let contrib = node.domain() == "com.microsoft";
-    if !node.is_default_domain() && !contrib {
+    // Include CPU-private fused projections when predicting cache demand.
+    // Counting only standard MatMul and Gemm misses weights after recovery.
+    let private = node.domain() == nxrt_ir::RUNTIME_DOMAIN;
+    if !node.is_default_domain() && !private {
         return 0;
     }
     // All platforms: `Gemm` with `transB != 0` transposes a constant `B[N,K]`
@@ -244,16 +239,16 @@ fn node_weight_transpose_cache_bytes(node: &Node, graph: &Graph) -> u64 {
     // Fused MatMul+bias+Relu reaches the shared dense-f32 compute path.
     // On Apple its optional f32 transpose is a 4-byte output even when the
     // original source needs widening. Same-half execution can retain less.
-    if node.op_type == "FusedGemm" && contrib {
+    if node.op_type == "FusedGemm" && private {
         return if cfg!(any(target_os = "macos", target_os = "ios")) {
             constant_b_numel(node, graph).map_or(0, |(elements, _)| elements.saturating_mul(4))
         } else {
             0
         };
     }
-    // `MatMul` ships in the default domain, `FusedMatMulBias` in contrib.
+    // `MatMul` ships in the default domain, `FusedMatMulBias` in private.
     if (node.op_type == "MatMul" && node.is_default_domain())
-        || (node.op_type == "FusedMatMulBias" && contrib)
+        || (node.op_type == "FusedMatMulBias" && private)
     {
         let Some((numel, dtype)) = constant_b_numel(node, graph) else {
             return 0;
@@ -310,7 +305,9 @@ fn node_matmul_dense_cache_bytes(node: &Node, graph: &Graph) -> u64 {
     // cover the same resource-bearing family, including both fused forms.
     let uses_dense_prepack = match node.domain() {
         "" | "ai.onnx" => matches!(node.op_type.as_str(), "MatMul" | "Gemm"),
-        "com.microsoft" => matches!(node.op_type.as_str(), "FusedMatMulBias" | "FusedGemm"),
+        nxrt_ir::RUNTIME_DOMAIN => {
+            matches!(node.op_type.as_str(), "FusedMatMulBias" | "FusedGemm")
+        }
         _ => false,
     };
     if !uses_dense_prepack {
@@ -4525,7 +4522,7 @@ mod tests {
             let provider = crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                node.set_domain("com.microsoft");
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
             let mut kernel = provider
                 .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 29)
@@ -4892,7 +4889,7 @@ mod tests {
                 assert_eq!(provider.backend(), CpuBackend::Accelerate);
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if fused {
-                    node.set_domain("com.microsoft");
+                    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
                 if gemm {
                     node.attributes.insert("transB".into(), Attribute::Int(1));
@@ -4998,7 +4995,7 @@ mod tests {
             let provider = crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if fused {
-                node.set_domain("com.microsoft");
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
             let mut kernel =
                 mixed_projection_kernel(&provider, &resources, &node, &[vec![1, 3], vec![3, 2]])
@@ -5207,7 +5204,7 @@ mod tests {
             assert_eq!(provider.backend(), CpuBackend::Accelerate);
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if fused {
-                node.set_domain("com.microsoft");
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
             if gemm {
                 node.attributes.insert("transB".into(), Attribute::Int(1));
@@ -5492,7 +5489,7 @@ mod tests {
             assert_eq!(provider.backend(), CpuBackend::Accelerate);
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if op == "FusedMatMulBias" {
-                node.set_domain("com.microsoft");
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
             let mut kernel = provider
                 .get_kernel(&node, &[vec![1, 5], vec![5, 7]], 29)
@@ -5762,7 +5759,7 @@ mod tests {
                     crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                    node.set_domain("com.microsoft");
+                    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
                 let (m, k, n) = if slot == 0 { (2, 3, 2) } else { (2, 2, 3) };
                 let a = Owned::f64(&[m, k], &vec![1.; m * k]);
@@ -5867,7 +5864,7 @@ mod tests {
                     crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                    node.set_domain("com.microsoft");
+                    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
                 let (a_shape, b_shape, next_a, next_b) = if constant_slot == 0 {
                     ([2, 3], [3, 4], [2, 3], [3, 1])
@@ -6330,7 +6327,7 @@ mod tests {
             let mut node = graph.nodes_mut().next().unwrap();
             node.set_op_type(op);
             node.set_domain(if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                "com.microsoft"
+                nxrt_ir::RUNTIME_DOMAIN
             } else {
                 ""
             });
@@ -6794,7 +6791,7 @@ mod tests {
                     crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                    node.set_domain("com.microsoft");
+                    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 }
                 let mut kernel = mixed_projection_kernel(
                     &provider,
@@ -6910,11 +6907,11 @@ mod tests {
     }
 
     /// Mutation guard: `FusedMatMulBias` ships in the optimizer's
-    /// `com.microsoft` domain, never the default domain. A predictor gated on
+    /// `pkg.nxrt._private` domain, never the default domain. A predictor gated on
     /// `node.is_default_domain()` alone silently zeros every fused node here —
     /// the exact defect #1702 fixed in `node_weight_transpose_cache_bytes` but
     /// which this predictor still carried until this test caught it. `MatMul`
-    /// (default domain) and `FusedMatMulBias` (`com.microsoft`) with identical
+    /// (default domain) and `FusedMatMulBias` (`pkg.nxrt._private`) with identical
     /// geometry must be budgeted identically.
     #[test]
     fn fused_matmul_bias_dense_cache_is_budgeted_in_its_shipping_domain() {
@@ -6939,7 +6936,7 @@ mod tests {
             vec![Some(a), Some(b), Some(bias)],
             vec![y],
         );
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         graph.insert_node(node);
         graph.add_output(y);
         graph.set_initializer(
@@ -6953,7 +6950,7 @@ mod tests {
         assert_eq!(
             fused_bytes, matmul_bytes,
             "FusedMatMulBias must be budgeted exactly like MatMul in its \
-             shipping (`com.microsoft`) domain -- a 0 here means the domain \
+             shipping (`pkg.nxrt._private`) domain -- a 0 here means the domain \
              gate silently excludes every fused node again"
         );
     }
@@ -7147,7 +7144,7 @@ mod tests {
         for (op, domain) in [
             ("MatMul", ""),
             ("MatMul", "ai.onnx"),
-            ("FusedMatMulBias", "com.microsoft"),
+            ("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN),
         ] {
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             node.set_domain(domain);
@@ -11333,6 +11330,7 @@ mod weight_cache_accounting {
             // packed cache, #1619/#1628). They never call the f32/f16
             // weight-transpose caches this predictor covers.
             "MatMulNBits"
+            | crate::optimizer::POST_BIAS
             | "MatMulInteger"
             | "QLinearMatMul"
             | "DynamicQuantizeMatMul"
@@ -11342,7 +11340,7 @@ mod weight_cache_accounting {
             | "BlockQuantizedSwiGLU"
             | "BlockQuantizedShortConv"
             | "BlockQuantizedMoE"
-            | "GatherBlockQuantized" => {
+            | "BlockwiseEmbedding" => {
                 NoWeightCache("owns a separately governed packed-weight cache")
             }
 
@@ -11371,8 +11369,8 @@ mod weight_cache_accounting {
             "RNN" | "GRU" | "LSTM" => {
                 NoWeightCache("W/R weights and any transformed staging remain execution-local")
             }
-            "CDist" | "Inverse" => {
-                NoWeightCache("distance and inversion scratch is local to each execution")
+            "PairwiseDistance" | "PairwiseSquaredDistance" => {
+                NoWeightCache("distance scratch is local to each execution")
             }
             "linalg_inv"
             | "linalg_cholesky_ex"
@@ -11429,13 +11427,11 @@ mod weight_cache_accounting {
             // (Q·K^T, ·V), whose operands are not graph-constant, so no
             // constant weight ever reaches a transpose cache.
             "FusedAttention"
-            | "MultiHeadAttention"
             | "GroupQueryAttention"
             | "Attention"
             | "SparseAttention"
-            | "MoE"
-            | "QMoE"
-            | "PackedMultiHeadAttention"
+            | "SelectedExperts"
+            | "SelectedQuantizedExperts"
             | "PackedVarlenAttention"
             | "VarlenAttention"
             | "LinearAttention"
@@ -11492,7 +11488,7 @@ mod weight_cache_accounting {
             "Atanh",
             "AveragePool",
             "BatchNormalization",
-            "BiasGelu",
+            "ChannelGelu",
             "BiasSplitGelu",
             "BitShift",
             "BitwiseAnd",
@@ -11534,7 +11530,7 @@ mod weight_cache_accounting {
             "Exp",
             "Expand",
             "EyeLike",
-            "FastGelu",
+            "ChannelTanhGelu",
             "Flatten",
             "Floor",
             "Gather",
@@ -11601,7 +11597,7 @@ mod weight_cache_accounting {
             "QLinearSigmoid",
             "QLinearSoftmax",
             "QuantizeLinear",
-            "QuickGelu",
+            "GuardedSwish",
             "RMSNormalization",
             "RandomNormal",
             "RandomNormalLike",
@@ -11639,8 +11635,8 @@ mod weight_cache_accounting {
             "Sinh",
             "Size",
             "Skip",
-            "SkipLayerNormalization",
-            "SkipSimplifiedLayerNormalization",
+            "ResidualLayerNormalization",
+            "ResidualRmsNormalization",
             "Slice",
             "Softmax",
             "SoftmaxCrossEntropyLoss",
@@ -11809,7 +11805,7 @@ mod weight_cache_accounting {
     /// So this checks **both** predictors, and it takes the domain from
     /// `OpRegistry::keys()` rather than from a literal. That is the whole
     /// point: the registry is the only place that knows an op ships in
-    /// `com.microsoft`, so a predictor that gates on the wrong domain is
+    /// `pkg.nxrt._private`, so a predictor that gates on the wrong domain is
     /// caught by construction instead of by someone remembering. A third
     /// weight-scaled predictor added later gets covered by adding one line
     /// here, and until then its absence is at least visible in one place.
@@ -11827,7 +11823,7 @@ mod weight_cache_accounting {
             }
             // Built with the domain the registry says this op ships in. A
             // predictor gated on `is_default_domain()` returns 0 here for any
-            // contrib-domain op while still looking correct in a test that
+            // private-domain op while still looking correct in a test that
             // hardcodes `domain = ""`.
             let graph = transpose_weight_graph(&key.op_type, &key.domain, k, n);
             let node = graph.nodes().values().next().expect("single-node graph");
@@ -11886,11 +11882,11 @@ mod weight_cache_accounting {
         // are the same code path. That equality is the invariant, so the test
         // does not need to know which target it is on.
         let matmul = bytes("MatMul", "");
-        // The *shipping* domain: the optimizer emits the fusion into contrib,
+        // The *shipping* domain: the optimizer emits the fusion into private,
         // and the predictor's blanket non-default-domain bail used to zero it
         // there even once the op name was accepted. Passing "" here would make
         // this test pass against a predictor that is dead in production.
-        let fused = bytes("FusedMatMulBias", "com.microsoft");
+        let fused = bytes("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN);
         assert_eq!(
             fused, matmul,
             "since #1702 `FusedMatMulBias` routes through the *same* \
@@ -11918,7 +11914,7 @@ mod weight_cache_accounting {
             vec![Some(a), Some(b)],
             vec![y],
         );
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         graph.insert_node(node);
         graph.add_output(y);
         // No `set_initializer`: `B` stays an activation.

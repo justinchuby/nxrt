@@ -453,3 +453,391 @@ supports static slices and dynamic tables. For example, a typed family decodes
 the call once and tests each implementation against its device context.
 A provider with a descriptor stream can use the same ordered probes after
 its own decoding. Count work only after successful emission.
+
+## Acceptance plan after #6859
+
+The baseline is a5a7306fe. Registration, an enum tag and a serializable
+fallback graph alone do not establish independent lowering. Leave an item open
+until its production call site, executable check and observed result are linked.
+Record the tested revision, feature set, backend and skipped cases. A passing
+aggregate suite cannot substitute for a missing rule-level check.
+
+| Stage | Required proof | Baseline gap |
+| --- | --- | --- |
+| P0 | Decode fixed and variadic signatures with slots, defaults, revisions, dtype and checked layout constraints. Test malformed and round-tripped calls. | Typed views exist but most private calls only check the boundary. |
+| P1 | Rewrite closed disjoint regions transactionally. Reject stale matches after mutation. Test shared readers, capture, aliasing and changed layout alternatives. | A borrowed analysis alone cannot invalidate detached replacements. |
+| P2 | Resolve typed calls against layout and device facts. Test competing kernels, rejection, fallback and construction failure. | A tag comparison with unit context cannot select a physical variant. |
+| P3 | Lower every Drift semantic family before emission. Serialize the result, destroy the source and proof cache, reload and execute without invoking semantic discovery. Compare outputs and dispatch. | The first implementation expands bodies and matches again. |
+| P4 | Apply the same semantic contract to first-party EP fusions. Keep physical choices local and test them against conflicting candidates and unsupported hardware. | Shared helpers alone do not demonstrate adoption. |
+| P5 | Verify active and inactive controls, numerical parity, plan evidence, compile cost and warm execution against the same base. Check documentation and review the merged diff. | Existing fixture measurements do not cover every family. |
+
+### Provider coverage
+
+Generate the inventory from each provider's own declarations with
+`scripts.check_fusion_registry.audit()`. Include imported portable passes.
+At baseline the counts of local and total entries respectively are AMDGPU
+8/17, ANE 3/3, CPU 11/45, CUDA 22/38, Drift 67/85, MLX 8/22 and QNN 11/11.
+These are inventory counts only. For each entry distinguish a semantic rewrite,
+physical selection, required conversion, cleanup or diagnostic family. Link
+the observed enabled and disabled paths for optional work. Required work needs
+a rejection test. Family entries need coverage of their members.
+
+Keep evidence with the owning provider. Shared infrastructure must have no
+private name inventory. Hardware unavailable on the test host remains unverified.
+
+### Evidence for the first P1 change
+
+On the patch based on a5a7306fe, [Selection](../../crates/nxrt-optimizer/src/selection.rs)
+owns call construction and rejects duplicate, unknown and consumed anchors.
+Only the originating schedule can extend the batch. The Drift
+[wire test](../../crates/nxrt-ep-drift/src/drift/graph/emission/private.rs)
+checks these rejections, including a cloned graph with identical IDs, then
+serializes the unaffected result. The [projection control](../../crates/nxrt-ep-drift/src/drift/graph/tests.rs)
+uses the same batch API.
+
+- `cargo test --locked --lib -p nxrt-optimizer -p nxrt-ep-drift --features fusion-ablation`
+  passed 215 optimizer and 315 Drift tests.
+- With the Metal backend selected, `tq run cargo test --locked --lib -p nxrt-ep-drift --features fusion-ablation -- --ignored --test-threads=1 drift::graph:: metal_v5_whole_graph metal_direct_projection_reports_only_emitted_work`
+  selects the 119 passing hardware tests. The local run used the prebuilt
+  test executable with these filters under tq.
+- This evidence covers source ownership and the existing fallback. Direct
+  reload without semantic discovery remains open.
+
+### Drift TransposeMatMulFusion evidence
+
+[The rewrite and tests](../../crates/nxrt-ep-drift/src/drift/transpose_matmul.rs)
+use the same [typed dense kernel](../../crates/nxrt-ep-drift/src/operators/fused_matmul.rs)
+as graph admission. The input graph may still have a MatMul at the proposed
+call ID. Probe the proposed node itself before committing. The host test
+rejects a strided RHS both before and after rewriting. The existing graph
+dispatch control also checks wrong dtype and incompatible inner dimensions.
+
+Run `tq run cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation metal_reloaded_projection_dispatches_without_discovery -- --ignored`
+with the native Metal backend selected. On Apple Silicon the test passed
+with output [1, 5, 7] for the reloaded fixed-schema operator. A whole-graph
+probe would panic. The whole-graph test below exercises a separate compiler entry.
+
+### DriftDirectMatMul whole-graph evidence
+
+[Selection](../../crates/nxrt-ep-drift/src/drift/graph/plan.rs) emits the
+same fixed FusedMatMul schema. [Mixed rewrites](../../crates/nxrt-optimizer/src/selection.rs)
+retain the other body calls in one transaction. The all-fixed compiler
+entry does not run semantic discovery. Mixed graphs may still discover
+patterns in the remaining standard nodes.
+
+Run the above Metal command with filter
+`metal_direct_projection_reports_only_emitted_work`. It passed after ONNX
+reload with the selector enabled and disabled. The single-row case checks
+zero discovery calls and the four-row control exercises standard discovery.
+Both check the compiled plan, diagnostic counts and output values. The
+119-test hardware selection above passed again, as did the 215 optimizer
+and 315 Drift host tests. No latency conclusion follows from these checks.
+
+### ANE activated projection pair
+
+[The private schema and selector](../../crates/nxrt-ep-ane/src/prefill/chain.rs)
+retain the packed attributes, optional bias and FP16 down bank. Revision 1
+requires static contiguous tensors and constant banks. Selection checks
+the closed region before mutation. The graph does not carry a Rust Region.
+[Admission tests](../../crates/nxrt-ep-ane/src/prefill/admission.rs)
+exercise enabled and disabled registration, encode and reload, claim and
+typed selection. They reject exposed intermediates, missing activation,
+insufficient program budget, incompatible versions, overridable weights
+and strided down banks.
+
+- `tq run cargo test --locked -p nxrt-ep-ane --lib --features fusion-ablation -- --test-threads=2`
+  passed 280 tests with 126 ignored on macOS. The local run queued the
+  prebuilt test executable. The enabled pass recorded one change and the
+  disabled pass one skip.
+- `tq run cargo test --locked -p nxrt-ep-ane --lib --features fusion-ablation reloaded_pair_matches_unfused_ane -- --ignored`
+  requires a physical ANE. Both this test and the existing
+  `half_prefill_uses_transposed_initializer_with_blockwise_enabled`
+  control failed device detection on the virtual Mac. Numerical agreement,
+  device dispatch counts and latency remain unverified.
+
+### ANE packed projection boundaries
+
+The [typed boundary selector](../../crates/nxrt-ep-ane/src/prefill/residual.rs)
+preserves the runtime domain consumed by shape inference. Auxiliary slots
+are checked before extracting the plain projection. Projection-to-RMS and
+residual edges must be private at input slots zero and one respectively.
+
+The same macOS command above passed 281 tests with 126 ignored after this
+change. Two checks narrow the claim.
+
+- `reloaded_boundary_matches_disabled_host_path` observed one change or
+  one skip, reloaded both graphs and executed the one-row Host fallback.
+  All 32 elements equaled the known projection plus the varying residual.
+  No ANE dispatch was expected or observed.
+- [`fold_post_rms_only_across_private_results`](../../crates/nxrt-ep-ane/src/prefill/norm.rs)
+  checked admission after reload for packed linear and SwiGLU, including
+  rejection of a malformed epsilon and an overridable scale. It does not
+  measure device execution or cover every rotary and attention variant.
+
+### CPU and CUDA MatMulNBits bias
+
+[Shared selection and rewrite](../../crates/nxrt-optimizer/src/recognition.rs)
+preserve the Add output ID and name, require a single private edge and
+check compatible shapes, dtypes and optional slots. Each provider supplies
+its own admission and lowering. The pass runs only by provider request.
+
+- [CPU](../../crates/nxrt-ep-cpu/src/optimizer.rs) emits a revision 1
+  `pkg.nxrt._private.cpu::MatMulNBitsBias`. The
+  [kernel](../../crates/nxrt-ep-cpu/src/kernels/matmul_nbits.rs) defers
+  folded bias until after the projection store conversion. An authored
+  bias keeps its original arithmetic. The packed weight uses the existing
+  NBits retention estimator.
+- [CUDA](../../crates/nxrt-ep-cuda/src/optimizer.rs) retains its existing
+  private launch annotation and downstream protection. Asymmetric zero
+  points survive. Group indices and overridable biases are declined.
+
+Run `cargo test --locked --lib -p nxrt-ep-cpu -p nxrt-ep-cuda --features fusion-ablation -- optimizer:: folded_bias_observes_the_narrow_projection_store dense_nbits_refusal_preserves_lower_precision_and_bias`.
+The 21 CPU and 115 CUDA host tests passed. The two post-bias ablations
+check change and skip counts. CPU checks wire reload and kernel creation.
+A separate CPU kernel test distinguishes the FP16 and BF16 half-ULP
+cancellation results for authored and folded bias. No CUDA hardware or
+latency claim follows from these tests.
+
+`cargo test --locked -p nxrt-session --test projection_fusion` passed all
+six tests. The biased gate ran against a reference with an exposed projection
+that forces the Add to survive. Native outputs matched byte for byte. The
+two projections remain separate in both cases. The full diagnostic library
+runs passed 3007 CPU tests (34 ignored), 953 CUDA host tests (67 ignored)
+and 215 optimizer tests. The first run caught the missing CPU cache
+classification and CUDA coverage entry. The counts are from the reruns
+after fixing each issue.
+
+### AMDGPU residual RMS and Swish product
+
+[Closed selection](../../crates/nxrt-ep-amdgpu/src/closed.rs) reserves
+multi-node regions with explicit result ports. The plugin validates the
+partition again. The two revision 1 calls no longer carry a Rust artifact.
+
+- [ResidualRms](../../crates/nxrt-ep-amdgpu/src/residual_rms.rs) fixes
+  last-axis FP32 normalization. The wire test drops the original graph,
+  restores both live results in the correct order, reads a nondefault
+  epsilon and rejects malformed epsilon, shapes and revisions.
+- [SwishMul](../../crates/nxrt-ep-amdgpu/src/swiglu.rs) decodes the
+  ordered gate and multiplier for both source Mul orders. A stale replay
+  binding with swapped operands is rejected. Standard single-node SwiGLU
+  has a direct replay path. The adapter requires at least two members,
+  so the pass no longer reports a one-node proposal it cannot apply.
+
+On Apple Silicon, `cargo test --locked -p nxrt-ep-amdgpu --lib` and the
+same command with `--features fusion-ablation` each passed eight tests.
+The diagnostic cases observe one Device proposal or one skip per rule,
+with zero applied changes during proposal generation. The Linux path
+passed `cargo clippy --locked -p nxrt-ep-amdgpu --tests --features fusion-ablation --target x86_64-unknown-linux-gnu -- -D warnings`.
+These checks leave HIP execution, actual captured launches, numerical
+agreement and performance open.
+
+### Drift fixed Snake and projection dispatch
+
+The fixed program path in `drift/graph/fixed.rs` checks the typed call on
+its actual revision. `Schedule::fixed` submits the complete signatures to
+the same Selection batch as the remaining body definitions. A reloaded
+`pkg.nxrt._private.drift::Snake(x, alpha, gain) -> y` requires contiguous
+FP32 tensors and matching channel broadcast geometry. Its disabled kernel
+uses separate multiply, sine, square, scale and residual operations.
+
+Run `cargo test -p nxrt-ep-drift --lib --features fusion-ablation` and,
+with the Metal backend configured, rerun with
+`-- --ignored --test-threads=1 metal_reloaded_snake metal_snake_activation metal_direct_projection_reports_only_emitted_work metal_reloaded_projection_dispatches_without_discovery`.
+The four Metal tests passed locally. The Snake wire test drops the producing
+graph, checks zero discovery calls, distinct plans and exact hit/skip counts,
+and compares both executions against a scalar oracle on two batches with
+five-channel tails. An extra attribute rejects the call. The source test also
+publishes the intermediate sine. This establishes replay and dispatch, with
+no latency claim.
+
+### Drift SumSquares replay
+
+The L2 pattern owns only the square and reduction. Its fixed call
+`pkg.nxrt._private.drift::SumSquares(x, axes) -> sum` accepts contiguous
+FP32 [1, 1, H, 128] input and [1, 1, H, 1] output with an immutable INT64
+axis of 3 or -1. Epsilon addition, square root and division remain visible
+standard nodes. Replay checks their ports, dtypes and broadcast shapes.
+Disabling DriftL2Square selects multiply and reduction primitives.
+
+Run the host test `replay_checks_reduction_axis_and_arithmetic_ports` and
+the ignored Metal test `metal_reloaded_sum_squares_preserves_normalization`
+with the same feature and backend as above. Both passed locally. The
+Metal test reloads the selected program, checks enabled and disabled plans
+without discovery and compares three heads (including an all-zero head)
+to an FP32 reference within 1e-6. These checks cover this specific
+geometry and do not measure latency.
+
+### Drift ProjectionPair
+
+`pkg.nxrt._private.drift::ProjectionPair(x, router, gate_weights) -> (scores, gate)`
+computes the product with the transposed router and a sigmoid of the dot
+product with the gate vector. The router has shape [N, K]. A [1, K] gate
+row supports 1–16 activation rows. The direct [K, 1] variant requires one
+activation row, K divisible by 32 and N divisible by four. Both paths
+require contiguous FP32 values and at least four router columns.
+
+Selection preserves the graph interface by ValueId even when producer
+order and schema order differ. A static Reshape remains a logical operand.
+The executing graph supplies the physical backing and the shader can read
+flat aligned rows. Without the subgroup kernel, two products and a sigmoid
+implement the same signature.
+
+Run `cargo test -p nxrt-optimizer --lib fixed_ports_preserve` and the
+Drift host test `paired_projection_reuses_only_a_private_column`. On Metal
+use the fusion-ablation build with
+`-- --ignored --test-threads=1 metal_reloaded_projection_pair metal_v5_paired_projection`.
+The wire fixture publishes the gate first and checks both results against
+scalar references in three cases, covering a column, a row with five
+router outputs, and a reshaped bank. The same serialized winner runs with
+and without the fused kernel. Neither execution may rediscover the source.
+
+#### Provider ordering and release measurements
+
+Run `DriftProjectionPair` ahead of `TransposeMatMulFusion`. On the parent
+5a4f995c5 the two standalone products consumed both transposes. Disabling
+only the singleton rewrite let regional fusion take over. Neither path
+hit `DriftOrderedMatMuls`. The provider now uses the same Selection and
+geometry checks as the graph compiler. Disabling the pair rewrite restores
+two singleton products. Disabling just the compiler rule retains the pair
+and emits separate matrix products and a sigmoid.
+
+To reproduce, build `cargo build --release -p nxrt-bench --no-default-features
+--features ablate-drift --bin nxrt-bench`. Use a static opset 29 FP32 graph
+with inputs x [M,2048], w [128,2048], g [1,2048] in that order. Transpose w,
+multiply x by the result, transpose g, multiply x by that result and apply
+Sigmoid to the second product. Publish the sigmoid first and the first
+product second. Supply intermediate shapes. Use the default benchmark
+inputs and repeat for M=1 and M=8.
+
+```sh
+tq run nxrt-bench ablate --ep drift --library "$METAL" --model "$MODEL" \
+  --fusion drift/DriftProjectionPair --exact --warmup 15 --runs 151
+tq run nxrt-bench ablate --ep drift --library "$METAL" --model "$MODEL" \
+  --fusion drift/DriftOrderedMatMuls --exact --verify-only
+```
+
+Apple Silicon Metal measurements in microseconds per session run, median
+of four run medians per build. The interleaved order was ABBABAAB. A was
+5a4f995c5 with TransposeMatMulFusion as its ablation target. B included
+the earlier pair pass. The third column of measurements uses B's paired
+control within each run.
+
+| M | A default | B default | B pair rewrite off |
+|---|---:|---:|---:|
+| 1 | 793.23 | 305.48 | 794.65 |
+| 8 | 1185.52 | 336.23 | 1120.17 |
+
+Both B rules reported one change by default and one skip under their
+respective exact controls. Both comparisons had maximum absolute error
+zero. This measures only the described subgraphs on this machine.
+
+For an independent correctness check, use Python `random.Random(6859)`
+to generate little-endian FP32 uniform samples in [-0.25, 0.25] in order
+w, g, x for one row, x for eight rows. Pass the files via `--input` with
+`--exact --verify-only`. At M=1 and 8, maximum absolute errors were
+6.86e-7 and 1.67e-6 for the rewrite and 1.20e-6 and 1.67e-6 for kernel
+selection (rounded up). Both passed the default tolerances. The random
+results do not establish bitwise agreement.
+
+### Drift permuted sigmoid gate
+
+`pkg.nxrt._private.drift::PermutedGate(source, data, target, flat?) -> output`
+swaps group and channel axes of [1,1,G,C,W], applies the optional flat
+reshape followed by the target reshape, and multiplies the sigmoid by
+data. W must be positive and divisible by four. G and C must each be at
+least two. The shape operands are immutable INT64 vectors. A Constant
+used exclusively as a validated parameter needs no GPU dispatch. Replay
+keeps observable constants out of that shortcut.
+
+The gate can be absorbed into a larger gated RMS operation. Count the
+proposal during selection and the change only at emission. Disabling
+the standalone gate selects transpose, view, sigmoid and multiply primitives.
+Check `folded_gate_requires_private_views` and
+`replay_checks_reduction_axis_and_arithmetic_ports` on the host. With the
+Metal backend and fusion-ablation feature, run
+`-- --ignored --test-threads=1 metal_reloaded_permuted_gate metal_v5_whole_graph_sliced_permuted_gated_rms`.
+The latter checks one proposed gate, zero emitted gate kernels and one
+gated RMS change. The GatedRMS wire checks below cover replay of the larger operation.
+
+### Compound dispatch accounting
+
+An enabled proposal may lose its dispatch to a larger kernel. In the
+fusion-ablation build, run the ignored Metal tests
+`metal_v5_whole_graph_q8_half_pair_and_la_gated_rms` and
+`metal_v5_whole_graph_swiglu_router_and_rotary_pair`. Both passed locally.
+The first checks that linear attention absorbs gated RMS without counting
+a standalone RMS dispatch. The second checks the combined router and
+then separates the input edges while binding identical bytes. A standalone
+SwiGLU appears after the first split. The ordered projection pair appears
+only while the router and scalar gate still share an activation. Counts
+for these compiler rules refer to emitted operations. Graph pass changes
+are measured separately.
+
+### Drift GatedRMS
+
+`pkg.nxrt._private.drift::GatedRMS(input, scale, gate) -> output` computes
+last-axis FP32 RMS normalization followed by multiplication with the
+sigmoid of the gate. It preserves the intermediate FP32 rounding points.
+The attributes are epsilon (default 1e-5), groups and offset (default 0).
+With groups zero the gate has the activation shape and offset must be zero.
+With G groups and H heads, C = H / G and output head h reads source head
+(h mod G) × C + floor(h / G). The source is either [1,1,G,C,W] or a flat
+bank starting at offset **elements**. The implementation checks range
+and alignment before converting to float4 indices.
+
+The provider and whole-graph planner share `gated_candidate`. The provider
+leaves linear-attention readouts available for their compound kernel.
+`Selection::rewrite_specialized` permits a validated constant parameter
+to disappear only when the provider identifies every use inside the
+region as encoded. This call handles static Slice and Reshape parameters.
+The ordinary mixed rewrite still requires all inputs. The typed call
+needs neither source nodes nor a saved body for its fallback.
+
+Run `fixed_ports_preserve_value_identity_in_schema_order` in nxrt-optimizer
+and `gated_rms_provider_preserves_observable_views_and_checks_layout` in
+nxrt-ep-drift. In the Metal fusion-ablation build run
+`-- --ignored --test-threads=1 metal_reloaded_gated_rms metal_v5_whole_graph_sliced_permuted_gated_rms metal_v5_whole_graph_q8_half_pair_and_la_gated_rms`.
+The wire test covers direct, grouped and two sliced layouts. It rejects
+an out-of-range offset and compares both policies to a scalar oracle after
+dropping the source. The attention test checks the earlier pass leaves the
+larger candidate intact.
+
+#### Release evidence
+
+Build nxrt-bench as in ProjectionPair. Use FP32 inputs x [1,1,32,128],
+scale [128] and g. Apply Sigmoid to the prepared gate, RMSNormalization
+to x with axis -1 and epsilon 1e-5, then multiply the results. Use opset
+29 with static intermediate shapes. The direct gate has the shape of x.
+For grouped storage transpose [1,1,4,8,128] with permutation [0,1,3,2,4]
+and reshape to x's shape. For sliced storage take [4096,8192) on the
+last axis of [1,1,8192] and reshape to grouped storage first. Use
+constant INT64 vectors for all view parameters.
+
+```sh
+tq run nxrt-bench ablate --ep drift --library "$METAL" --model "$MODEL" \
+  --fusion drift/DriftGatedRmsFusion --exact --warmup 15 --runs 151
+tq run nxrt-bench ablate --ep drift --library "$METAL" --model "$MODEL" \
+  --fusion drift/DriftGatedRms --exact --verify-only
+```
+
+On Apple Silicon Metal, A was the saved aa526dd07 release and B included
+the typed gate and provider rewrite. The runs used ABBABAAB under one tq
+lock. A used MLDriftFuseSigmoidMul for direct inputs and MLDriftFuseRegions
+for both other cases as exact ablation targets. Values are medians of four
+run medians in microseconds per synthetic session call.
+
+| Gate | A default | B default | B rewrite off |
+|---|---:|---:|---:|
+| Direct | 594.50 | 276.12 | 596.65 |
+| Grouped | 858.85 | 281.38 | 864.85 |
+| Sliced | 1115.25 | 274.52 | 1130.21 |
+
+All three default plans changed both rules once. Turning off the rewrite
+restored the earlier graph. Turning off the kernel retained GatedRMS and
+dispatched separate primitives. The maximum absolute error against the
+rewrite control was below 6e-8 for default inputs and 9.54e-7 for random
+inputs. The kernel controls matched exactly for these inputs. To reproduce
+the random check, use Python random.Random(6859) for 4096, 128 and 8192
+uniform samples in [-3,3] in input order, written as little-endian FP32
+via `--input`. Use the first 4096 gate values for direct and grouped cases.
+These timings do not measure model throughput.

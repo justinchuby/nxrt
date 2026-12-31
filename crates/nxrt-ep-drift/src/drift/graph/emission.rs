@@ -65,7 +65,7 @@ pub(super) fn lower(
     emitter.finish()
 }
 pub(super) mod private;
-use plan::{Operation, PermutedGate, Writeback};
+use plan::{Operation, Writeback};
 impl Emitter<'_, '_> {
     fn emit(&mut self, step: plan::Step) -> Result<()> {
         let id = step.anchor;
@@ -75,6 +75,21 @@ impl Emitter<'_, '_> {
             return Ok(());
         }
         match step.op {
+            Operation::Fixed(call) => {
+                let g = self.revision.graph();
+                let node = g.node(call);
+                let selected = self.revision.selected(id);
+                match fixed::select(g, node).ok_or_else(|| {
+                    unsupported(node, "invalid fixed signature or unsupported tensor layout")
+                })? {
+                    fixed::Kernel::Product(op) => self.direct_mat_mul(call, op, selected),
+                    fixed::Kernel::Pair(op) => self.paired_projection(call, op, selected),
+                    fixed::Kernel::Gated(op) => self.gated_norm(call, op, selected),
+                    fixed::Kernel::Permuted(op) => self.permuted_gate(op, selected),
+                    fixed::Kernel::Snake(op) => self.snake(op, selected),
+                    fixed::Kernel::SumSquares(op) => self.sum_squares(op, selected),
+                }
+            }
             Operation::Reserved => Ok(()),
             Operation::Private(call) => call.emit(id, self),
             Operation::SampleLogits => self.sample_logits(id),
@@ -119,8 +134,8 @@ impl Emitter<'_, '_> {
     }
 
     fn finish(self) -> Result<Program> {
-        self.revision.validate()?;
         let Self {
+            revision,
             plan,
             inputs,
             mut builder,
@@ -128,6 +143,7 @@ impl Emitter<'_, '_> {
             device_info,
             ..
         } = self;
+        revision.finish()?;
         let plan::Layout {
             graph,
             tail_layouts,

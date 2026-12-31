@@ -1,0 +1,303 @@
+//! Fixed signatures are the complete executable contract. Decode again
+//! on the selected revision so replay and initial compilation use the same
+//! admission checks. Dispatch never consults a discovery payload.
+use super::*;
+use crate::fused_matmul::{DenseProduct, TransposedProduct};
+use nxrt_ep_api::registry::select_typed_node;
+mod gated_rms;
+pub(super) use gated_rms::{GateLayout, GatedNorm, encoded_parameter};
+mod permuted_gate;
+pub(super) use permuted_gate::PermutedGate;
+pub(super) enum Kernel {
+    Gated(GatedNorm),
+    Permuted(PermutedGate),
+    Product(TransposedProduct),
+    Pair(ProjectionPair),
+    Snake(snake::Snake),
+    SumSquares(SumSquares),
+}
+pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
+    if n.domain() != crate::drift::DRIFT_DOMAIN {
+        return None;
+    }
+    match n.op_type.as_str() {
+        crate::fused_matmul::OP => {
+            select_typed_node(&[DenseProduct], graph, n, graph).map(|k| Kernel::Product(k.op))
+        }
+        "GatedRMS" => {
+            select_typed_node(&[gated_rms::Normalize], graph, n, graph).map(|k| Kernel::Gated(k.op))
+        }
+        "ProjectionPair" => {
+            select_typed_node(&[PairedProduct], graph, n, graph).map(|k| Kernel::Pair(k.op))
+        }
+        "PermutedGate" => select_typed_node(&[permuted_gate::Permuted], graph, n, graph)
+            .map(|k| Kernel::Permuted(k.op)),
+        "Snake" => {
+            select_typed_node(&[snake::Broadcast], graph, n, graph).map(|k| Kernel::Snake(k.op))
+        }
+        "SumSquares" => {
+            select_typed_node(&[HeadReduction], graph, n, graph).map(|k| Kernel::SumSquares(k.op))
+        }
+        _ => None,
+    }
+}
+
+// The region owns only Mul and ReduceSum. Its consumer still owns epsilon,
+// square root and division. Retain axes as an ordinary immutable input.
+nxrt_ir::define_operator!(pub(super) SumSquares,crate::drift::DRIFT_DOMAIN,"SumSquares",1,
+    inputs [x,axes], optional [], outputs [sum], optional [], attributes []);
+
+impl SumSquares {
+    pub(super) fn admitted(&self, g: &Graph) -> bool {
+        nxrt_ep_api::registry::KernelSpec::admits(&HeadReduction, self, g)
+    }
+}
+struct HeadReduction;
+impl nxrt_ep_api::registry::KernelSpec for HeadReduction {
+    type Op<'g> = SumSquares;
+    type Context = Graph;
+    fn admits(&self, op: &SumSquares, g: &Graph) -> bool {
+        let layout = nxrt_optimizer::layout::LayoutAnalysis::new(g);
+        if [op.x, op.sum].into_iter().any(|v| {
+            g.try_value(v)
+                .is_none_or(|x| x.dtype() != DataType::Float32)
+                || layout
+                    .select(v, &[nxrt_ir::LayoutConstraint::Contiguous])
+                    .is_none()
+        }) || g
+            .try_value(op.axes)
+            .is_none_or(|x| x.dtype() != DataType::Int64 || x.shape() != [nxrt_ir::Dim::Static(1)])
+            || !constant_i64(g, &op.into_node(), 1)
+                .is_ok_and(|axes| matches!(axes.as_slice(), [-1] | [3]))
+        {
+            return false;
+        }
+        let Ok(shape) = logical_shape(g, op.x) else {
+            return false;
+        };
+        let [1, 1, heads, 128] = *shape.as_slice() else {
+            return false;
+        };
+        heads > 0
+            && heads <= u32::MAX as usize / 32
+            && logical_shape(g, op.sum).is_ok_and(|s| s == [1, 1, heads, 1])
+    }
+}
+
+#[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+mod tests;
+
+#[test]
+fn replay_checks_reduction_axis_and_arithmetic_ports() -> anyhow::Result<()> {
+    use nxrt_ir::{TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    g.set_opset_import(crate::drift::DRIFT_DOMAIN, 1);
+    let x = g.create_value(DataType::Float32, static_shape([1, 1, 3, 128]));
+    let sum = g.create_value(DataType::Float32, static_shape([1, 1, 3, 1]));
+    let y = g.create_value(DataType::Float32, static_shape([1, 1, 3, 128]));
+    let axes = g.create_value(DataType::Int64, static_shape([1]));
+    let axis = |a: i64| {
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], a.to_le_bytes().to_vec()).into(),
+        )
+    };
+    g.set_initializer(axes, axis(3));
+    g.add_input(x);
+    g.add_output(y);
+    g.insert_node(SumSquares { x, axes, sum }.into_node());
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Div",
+        vec![Some(x), Some(sum)],
+        vec![y],
+    ));
+    assert!(plan::lowered(&g, true)?.is_some());
+    g.set_initializer(axes, axis(2));
+    assert!(plan::lowered(&g, true)?.is_none());
+    g.set_initializer(axes, axis(-1));
+    assert!(plan::lowered(&g, true)?.is_some());
+    g.remove_initializer(axes);
+    let mut constant = Node::new(NodeId(0), "Constant", vec![], vec![axes]);
+    constant
+        .attributes
+        .insert("value_ints".into(), nxrt_ir::Attribute::Ints(vec![-1]));
+    g.insert_node(constant);
+    assert!(plan::lowered(&g, true)?.is_some());
+    let mut exposed = g.clone();
+    exposed.add_output(axes);
+    assert!(plan::lowered(&exposed, true)?.is_none());
+    let bad = g
+        .nodes()
+        .keys()
+        .find(|&id| g.node(id).op_type == "Div")
+        .unwrap();
+    g.node_mut(bad).set_op_type("Sqrt");
+    assert!(plan::lowered(&g, true)?.is_none());
+    Ok(())
+}
+
+// The gate is sigmoid(x @ gate_weights.T). A dense [K,1] gate bank
+// represents the same vector as [1,K] and needs no transpose.
+nxrt_ir::define_operator!(pub(super) ProjectionPair,crate::drift::DRIFT_DOMAIN,"ProjectionPair",1,
+    inputs [x,router,gate_weights], optional [], outputs [scores,gate], optional [], attributes []);
+
+impl ProjectionPair {
+    pub(super) fn from_ports(x: ValueId, [wide, gate]: [ProjectionPort; 2]) -> Self {
+        let logical = |port: ProjectionPort| match port.rhs {
+            ProjectionRhs::Transposed(rhs) => rhs,
+            ProjectionRhs::Column => port.weights,
+        };
+        Self {
+            x,
+            router: logical(wide),
+            gate_weights: logical(gate),
+            scores: wide.output,
+            gate: gate.output,
+        }
+    }
+
+    // Reconstruct physical ports from the logical matrices. A static
+    // Reshape may remain outside the contracted region. Its backing is
+    // already bound even when its view is scheduled after the first use.
+    pub(super) fn ports(&self, g: &Graph) -> Result<[ProjectionPort; 2]> {
+        let port = |rhs, output, column| -> Result<ProjectionPort> {
+            let layout = tensor(g, rhs)?;
+            if column {
+                let [_, _, k, _] = layout.shape();
+                return Ok(ProjectionPort {
+                    weights: rhs,
+                    rhs: ProjectionRhs::Column,
+                    layout: Tensor::new([1, 1, 1, k], Scalar::F32)?,
+                    output,
+                });
+            }
+            let weights = projection_input(g, rhs).unwrap_or(rhs);
+            Ok(ProjectionPort {
+                weights,
+                rhs: ProjectionRhs::Transposed(rhs),
+                layout,
+                output,
+            })
+        };
+        Ok([
+            port(self.router, self.scores, false)?,
+            port(self.gate_weights, self.gate, self.column(g))?,
+        ])
+    }
+
+    fn column(&self, g: &Graph) -> bool {
+        matches!(
+            g.value(self.gate_weights).shape(),
+            [_, nxrt_ir::Dim::Static(1)]
+        ) && g.value(self.gate_weights).shape()[0] != nxrt_ir::Dim::Static(1)
+    }
+
+    pub(super) fn admitted(&self, g: &Graph) -> bool {
+        nxrt_ep_api::registry::KernelSpec::admits(&PairedProduct, self, g)
+    }
+}
+
+struct PairedProduct;
+impl nxrt_ep_api::registry::KernelSpec for PairedProduct {
+    type Op<'g> = ProjectionPair;
+    type Context = Graph;
+    fn admits(&self, op: &ProjectionPair, g: &Graph) -> bool {
+        let layout = nxrt_optimizer::layout::LayoutAnalysis::new(g);
+        if [op.x, op.router, op.gate_weights, op.scores, op.gate]
+            .into_iter()
+            .any(|id| {
+                g.try_value(id)
+                    .is_none_or(|v| v.dtype() != DataType::Float32)
+                    || layout
+                        .select(id, &[nxrt_ir::LayoutConstraint::Contiguous])
+                        .is_none()
+                    || tensor(g, id).is_err()
+            })
+        {
+            return false;
+        }
+        let [Ok(mut x), Ok(router), Ok(weights), Ok(scores), Ok(gate)] =
+            [op.x, op.router, op.gate_weights, op.scores, op.gate].map(|id| logical_shape(g, id))
+        else {
+            return false;
+        };
+        let [columns, inner] = *router.as_slice() else {
+            return false;
+        };
+        let [batch @ .., rows, k] = x.as_slice() else {
+            return false;
+        };
+        if batch.iter().any(|&d| d != 1)
+            || !(1..=16).contains(rows)
+            || *k != inner
+            || inner == 0
+            || inner > i32::MAX as usize - 128
+            || columns < 4
+            || !(weights == [1, inner]
+                || (weights == [inner, 1] && *rows == 1 && inner % 32 == 0 && columns % 4 == 0))
+        {
+            return false;
+        }
+        x.pop();
+        scores.strip_suffix(&[columns]) == Some(x.as_slice())
+            && gate.strip_suffix(&[1]) == Some(x.as_slice())
+    }
+}
+
+// Claim the same closed region before single-product provider passes.
+// The compiler still owns device selection and the independent kernel
+// switch, including when a serialized call bypasses this rewrite.
+pub(crate) struct FuseProjectionPair;
+impl OptimizationPass for FuseProjectionPair {
+    fn name(&self) -> &str {
+        "DriftProjectionPair"
+    }
+    fn run(&self, g: &mut Graph, _: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
+        if !g.nodes().values().any(|n| n.op_type == "Sigmoid") {
+            return Ok(());
+        }
+        let mut separate: HashMap<_, _> = g
+            .nodes()
+            .values()
+            .filter_map(|n| {
+                let (id, w, _) = direct_matmul_source(g, n)?;
+                Some((id, w))
+            })
+            .collect();
+        if separate.is_empty() {
+            return Ok(());
+        }
+        let Ok(order) = g.topological_order() else {
+            return Ok(());
+        };
+        let mut selection = selection::Selection::new(g, &order);
+        let Ok(pairs) = pair_ordered_matmuls(
+            &mut selection,
+            |op| {
+                // Isolated graph kernels bind each input once.
+                op.x != op.router && op.x != op.gate_weights && op.router != op.gate_weights
+            },
+            g,
+            &order,
+            &mut separate,
+            &mut Default::default(),
+        ) else {
+            return Ok(());
+        };
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let calls = order.iter().filter_map(|&id| {
+            let &ports = pairs.get(&id)?;
+            let x = g.node(id).inputs()[0]?;
+            Some((id, ProjectionPair::from_ports(x, ports).into_node()))
+        });
+        let next = selection
+            .rewrite_mixed::<emission::private::Kind, _>([], |_| calls)?
+            .finish()?
+            .into_owned();
+        *g = next;
+        Ok(())
+    }
+}

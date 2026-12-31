@@ -158,23 +158,54 @@ fn metal_direct_projection_reports_only_emitted_work() -> anyhow::Result<()> {
             vec![Some(x), Some(t)],
             vec![y],
         ));
-        // Reopening a private call must honor the new device policy. Even
-        // a valid two-node body cannot force the single-row specialization.
-        let order = g.topological_order().unwrap();
-        let mut picked = selection::Selection::new(&g, &order);
-        assert!(picked.commit(
-            selection::Candidate::new(order[1], [order[0]]),
-            &mut Default::default(),
-            || true
-        ));
-        let region = picked.replacement(order[1], emission::private::Kind::DirectMatMul)?;
-        g.ensure_opset_import(crate::drift::DRIFT_DOMAIN, 1);
-        g.replace_node_groups(vec![(region.source_nodes, region.replacement)], &[y].into());
+        // Serialize the actual selected program, then release the graph
+        // and all compiler state before exercising both device policies.
+        let bytes = {
+            let info = base.info()?;
+            let selected = plan::discover(&g, &info, true, &[], base.api())?;
+            let lowered = selected.program.graph();
+            if rows == 1 {
+                assert_eq!(lowered.num_nodes(), 1);
+                let call = lowered.node(lowered.value(y).producer().unwrap());
+                assert_eq!(call.op_type, "FusedMatMul");
+                assert!(call.attr("body").is_none());
+                assert_eq!(call.inputs(), [Some(x), Some(w)]);
+            } else {
+                assert_eq!(lowered.num_nodes(), 2);
+            }
+            nxrt_loader::encode_model(&nxrt_loader::Model::new(lowered))?
+        };
+        drop(g);
+        let g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
         let run = |policy: Ablation| -> anyhow::Result<_> {
             let mut api = base.api().clone();
             api.ablation = policy.observed();
             let device = Device::open_device(api, 0)?;
-            let _executable = compile(&device, &g)?;
+            let before = plan::DISCOVERIES.with(|v| v.get());
+            let executable = compile(&device, &g)?;
+            assert_eq!(
+                plan::DISCOVERIES.with(|v| v.get()) - before,
+                usize::from(rows != 1)
+            );
+            let input = device.allocate(rows * 64 * 4, true)?;
+            let weight = device.allocate(32 * 64 * 4, true)?;
+            let output = device.allocate(rows * 32 * 4, true)?;
+            let a = input.span(0..rows * 64 * 4)?;
+            let b = weight.span(0..32 * 64 * 4)?;
+            let y = output.span(0..rows * 32 * 4)?;
+            let encode = |n: usize, f: fn(usize) -> f32| {
+                (0..n).flat_map(|i| f(i).to_le_bytes()).collect::<Vec<_>>()
+            };
+            a.write(&encode(rows * 64, |i| (i % 64 + 1) as f32))?;
+            b.write(&encode(32 * 64, |i| f32::from(i % 64 == i / 64)))?;
+            device.execute(&[Dispatch {
+                executable: &executable,
+                inputs: &[a, b],
+                outputs: &[y],
+            }])?;
+            let mut out = vec![0; rows * 32 * 4];
+            y.read(&mut out)?;
+            assert_eq!(out, encode(rows * 32, |i| (i % 32 + 1) as f32));
             let report = &device.api().ablation;
             let counts = report.snapshot().remove(&rule).unwrap_or_default();
             Ok((counts, report.partitions()))
@@ -231,7 +262,8 @@ fn paired_projection_reuses_only_a_private_column() {
     let pairs = |g: &Graph| {
         let (id, weight, _) = direct_matmul_source(g, g.node(NodeId(2))).unwrap();
         pair_ordered_matmuls(
-            |_, _, _, _, _, _| true,
+            &mut selection::Selection::new(g, &[NodeId(0), NodeId(1), NodeId(2), NodeId(3)]),
+            |_| true,
             g,
             &[NodeId(0), NodeId(1), NodeId(2), NodeId(3)],
             &mut HashMap::from([(id, weight)]),
@@ -240,10 +272,37 @@ fn paired_projection_reuses_only_a_private_column() {
         .unwrap()
     };
     let [router, scalar] = pairs(&graph)[&NodeId(0)];
+    let op = fixed::ProjectionPair::from_ports(x, [router, scalar]);
+    assert!(op.admitted(&graph));
+    assert!(
+        !fixed::ProjectionPair {
+            gate: scores,
+            scores: gate,
+            ..op
+        }
+        .admitted(&graph)
+    );
+    assert!(
+        !fixed::ProjectionPair {
+            gate_weights: wide,
+            ..op
+        }
+        .admitted(&graph)
+    );
     assert_eq!(router.output, scores);
     assert_eq!(scalar.output, gate);
     assert_eq!(scalar.weights, column);
     assert_eq!(scalar.layout.shape(), [1, 1, 1, 32]);
+    let mut lowered = graph.clone();
+    FuseProjectionPair
+        .run(&mut lowered, &PassContext::new())
+        .unwrap();
+    lowered.validate().unwrap();
+    assert_eq!(lowered.num_nodes(), 1);
+    let call = lowered.nodes().values().next().unwrap();
+    assert!(standalone_graph_op(&lowered, call));
+    assert_eq!(call.outputs(), &[Some(scores), Some(gate)]);
+    assert_eq!(lowered.outputs(), &[gate, scores]);
     let mut prefill = graph.clone();
     for (id, cols) in [(x, 32), (raw, 1), (gate, 1), (scores, 4)] {
         prefill.value_mut(id).set_shape(static_shape([3, cols]));
@@ -278,8 +337,7 @@ fn inference_admission_rejects_legacy_masks_nonspatial_stats_and_training() {
     assert!(!admits_float_operator(&g, &norm, 15));
 }
 
-#[test]
-fn folded_gate_requires_private_views() {
+pub(super) fn grouped_gate_graph(flatten: bool) -> (Graph, ValueId) {
     use nxrt_ir::{Attribute, TensorData, static_shape};
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 29);
@@ -310,25 +368,85 @@ fn folded_gate_requires_private_views() {
         .attributes
         .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
     graph.insert_node(transpose);
+    let intermediate = if flatten {
+        let flat = graph.create_value(DataType::Float32, static_shape([1, 1, 48]));
+        let dims = graph.create_value(DataType::Int64, static_shape([3]));
+        graph.set_initializer(
+            dims,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Int64,
+                    vec![3],
+                    [1_i64, 1, -1]
+                        .into_iter()
+                        .flat_map(i64::to_le_bytes)
+                        .collect(),
+                )
+                .into(),
+            ),
+        );
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(tr), Some(dims)],
+            vec![flat],
+        ));
+        flat
+    } else {
+        tr
+    };
     graph.insert_node(Node::new(
-        NodeId(1),
+        NodeId(0),
         "Reshape",
-        vec![Some(tr), Some(shape)],
+        vec![Some(intermediate), Some(shape)],
         vec![view],
     ));
-    graph.insert_node(Node::new(NodeId(2), "Sigmoid", vec![Some(view)], vec![sig]));
+    graph.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(view)], vec![sig]));
     graph.insert_node(Node::new(
-        NodeId(3),
+        NodeId(0),
         "Mul",
         vec![Some(sig), Some(data)],
         vec![out],
     ));
-    let matches = |g: &Graph| {
-        permuted_sigmoid_gate(g, &MatchSession::new(g).unwrap(), g.node(NodeId(3))).is_some()
-    };
-    assert!(matches(&graph));
-    graph.add_output(tr);
-    assert!(!matches(&graph));
+    (graph, tr)
+}
+
+#[test]
+fn folded_gate_requires_private_views() {
+    for flat in [false, true] {
+        let (mut graph, tr) = grouped_gate_graph(flat);
+        let root = graph.value(graph.outputs()[0]).producer().unwrap();
+        let matches = |g: &Graph| {
+            permuted_sigmoid_gate(g, &MatchSession::new(g).unwrap(), g.node(root)).is_some()
+        };
+        assert!(matches(&graph));
+        let mut bad = graph.clone();
+        let reshape = bad
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Reshape")
+            .unwrap();
+        let shape = reshape.inputs()[1].unwrap();
+        let dims = if flat {
+            vec![1_i64, 2, 24]
+        } else {
+            vec![1_i64, 1, 8, 6]
+        };
+        bad.set_initializer(
+            shape,
+            WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(
+                    DataType::Int64,
+                    vec![dims.len()],
+                    dims.into_iter().flat_map(i64::to_le_bytes).collect(),
+                )
+                .into(),
+            ),
+        );
+        assert!(!matches(&bad));
+        graph.add_output(tr);
+        assert!(!matches(&graph));
+    }
 }
 
 #[test]
@@ -4513,4 +4631,61 @@ fn check_bfloat_filter(shape: [usize; 4], shifted: bool) -> anyhow::Result<()> {
         assert_eq!(*actual, expected);
     }
     Ok(())
+}
+
+#[test]
+fn gated_rms_provider_preserves_observable_views_and_checks_layout() {
+    use nxrt_ir::static_shape;
+    for flat in [true, false] {
+        let (mut g, transposed) = grouped_gate_graph(flat);
+        let x = g.inputs()[1];
+        let scale = g.create_value(DataType::Float32, static_shape([8]));
+        g.add_input(scale);
+        let rms = g.create_value(DataType::Float32, static_shape([1, 1, 6, 8]));
+        let mul = g.value(g.outputs()[0]).producer().unwrap();
+        g.replace_input(mul, 1, Some(rms));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "RMSNormalization",
+            vec![Some(x), Some(scale)],
+            vec![rms],
+        ));
+        let rewrite = |graph: &mut Graph| {
+            FuseGatedRms.run(graph, &PassContext::new()).unwrap();
+            graph.validate().unwrap();
+        };
+        let mut exposed = g.clone();
+        exposed.add_output(rms);
+        rewrite(&mut exposed);
+        assert_eq!(exposed.num_nodes(), g.num_nodes());
+        let mut shared = g.clone();
+        shared.add_output(transposed);
+        rewrite(&mut shared);
+        assert!(shared.value(transposed).producer().is_some());
+        assert!(shared.outputs().contains(&transposed));
+        rewrite(&mut g);
+        assert_eq!(g.num_nodes(), 1);
+        let id = g.nodes().keys().next().unwrap();
+        assert!(standalone_graph_op(&g, g.node(id)));
+        let Some(fixed::Kernel::Gated(op)) = fixed::select(&g, g.node(id)) else {
+            panic!("expected gated RMS")
+        };
+        for bad in [
+            fixed::GatedNorm { groups: 3, ..op },
+            fixed::GatedNorm { offset: -4, ..op },
+            fixed::GatedNorm {
+                epsilon: f32::NAN,
+                ..op
+            },
+            fixed::GatedNorm {
+                groups: i64::MAX,
+                ..op
+            },
+        ] {
+            assert!(bad.layout(&g).is_none());
+        }
+        g.value_mut(op.gate)
+            .set_layout(nxrt_ir::TensorLayout::strided(vec![48, 48, 8, 16, 1]));
+        assert!(!standalone_graph_op(&g, g.node(id)));
+    }
 }

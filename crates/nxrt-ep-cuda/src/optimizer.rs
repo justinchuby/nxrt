@@ -4,7 +4,7 @@ use nxrt_ir::{
 };
 use nxrt_optimizer::RecognitionRule;
 use nxrt_optimizer::recognition::{
-    MATMUL_NBITS_BIAS, SILU_DECOMPOSITION, capture_node, capture_value,
+    SILU_DECOMPOSITION, capture_node, capture_value, rewrite_matmul_nbits_bias,
 };
 
 use nxrt_ir::graph_rewrite::Result as OptimizerResult;
@@ -464,6 +464,17 @@ pub(crate) fn cuda_optimization_passes(
     target: CudaRewriteTarget,
 ) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
+        Box::new(nxrt_optimizer::grouped_attention::GroupedAttentionFusion {
+            domain: "com.microsoft",
+        }),
+        Box::new(nxrt_optimizer::quantized_matmul::SelectedExpertsFusion {
+            domain: "com.microsoft",
+            floating: None,
+            packed: "QMoE",
+        }),
+        Box::new(nxrt_optimizer::quantized_matmul::BlockProjectionFusion {
+            domain: "com.microsoft",
+        }),
         // Read half-precision projection weights in place before the constant
         // folds could widen an inline copy of them.
         Box::new(CudaHalfWeightMatMulFusion(target)),
@@ -530,6 +541,7 @@ pub(crate) fn cuda_optimization_passes(
     ));
     passes.push(Box::new(
         nxrt_optimizer::quantized_matmul::AffineMatMulFusion {
+            packed_domain: "com.microsoft",
             single_row_only: true,
             max_columns: device
                 .filter(|caps| {
@@ -2661,9 +2673,8 @@ impl OptimizationPass for CudaDropIdentityCast {
     }
 }
 
-///
-/// Only the exact QKV-style decode pattern is fused: a `MatMulNBits` with no
-/// zero-points / group-index / existing bias, whose sole consumer is a plain
+/// Match a `MatMulNBits` with optional zero points and no group index or
+/// existing bias. Its sole consumer must be a plain
 /// two-input `Add` against a 1-D initializer bias of shape `[N]` and matching
 /// element type. The fused node keeps its standard `MatMulNBits` op type (so
 /// ordinary shape inference and non-CUDA fallback are unaffected) and gains the
@@ -2678,161 +2689,20 @@ impl OptimizationPass for CudaMatMulNBitsBiasFusion {
     }
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        let changed = MATMUL_NBITS_BIAS.rewrite(
+        rewrite_matmul_nbits_bias(
+            "com.microsoft",
             graph,
-            |graph, matched| {
-                let add_id = capture_node(matched, "out")?;
-                if !graph.node(add_id).attributes.is_empty() {
-                    return Ok(None);
-                }
-                Ok(self.plan_fold(
-                    graph,
-                    add_id,
-                    capture_node(matched, "projection")?,
-                    capture_value(matched, "projection")?,
-                    capture_value(matched, "bias")?,
-                ))
+            |g, op| {
+                // Group indices have no fused launch. Capture requires a persistent bank.
+                op.group_index.is_none()
+                    && g.is_constant_initializer(op.bias)
+                    && !StandaloneCudaRewrite::protects_uses_of(g, op.result)
             },
-            |graph, plan| {
-                // Rewire `add_out`'s consumers (and any graph-output slot) onto the
-                // MatMulNBits output, drop the now-dead Add, then rebuild the
-                // MatMulNBits node with the bias slot populated. Ordering keeps the
-                // arena free of dangling values at every step. The surviving value
-                // inherits the Add output's name so downstream/output binding by
-                // name is unaffected.
-                let downstream_name = graph.value(plan.add_out).name.clone();
-                graph.replace_all_uses(plan.add_out, plan.matmul_out);
-                graph.remove_node(plan.add_id);
-                if downstream_name.is_some() {
-                    graph.value_mut(plan.matmul_out).set_name(downstream_name);
-                }
-
-                let mut fused = graph.node(plan.matmul_id).clone();
-                fused.set_inputs(vec![
-                    plan.matmul_inputs[0],
-                    plan.matmul_inputs[1],
-                    plan.matmul_inputs[2],
-                    // Zero-points, when the source node had them. The folded bias is
-                    // an output-side epilogue and does not interact with dequant, so
-                    // this input passes straight through.
-                    plan.matmul_inputs[3],
-                    // Group index: the fold declines any node that has one, so this
-                    // slot is always empty here.
-                    None,
-                    Some(plan.bias),
-                ]);
-                fused
-                    .attributes
+            |n| {
+                n.attributes
                     .insert(MATMUL_NBITS_FOLDED_BIAS_ATTR.into(), Attribute::Int(1));
-                graph.replace_node(plan.matmul_id, fused);
             },
-        )?;
-
-        if changed {
-            graph.validate().map_err(OptimizerError::from)?;
-        }
-        Ok(())
-    }
-}
-
-struct BiasFoldPlan {
-    add_id: NodeId,
-    matmul_id: NodeId,
-    matmul_inputs: [Option<ValueId>; 4],
-    matmul_out: ValueId,
-    add_out: ValueId,
-    bias: ValueId,
-}
-
-impl CudaMatMulNBitsBiasFusion {
-    fn plan_fold(
-        &self,
-        graph: &Graph,
-        add_id: NodeId,
-        matmul_id: NodeId,
-        matmul_out: ValueId,
-        bias: ValueId,
-    ) -> Option<BiasFoldPlan> {
-        let add = graph.try_node(add_id)?;
-        let add_out = add.outputs()[0]?;
-        if StandaloneCudaRewrite::protects_uses_of(graph, add_out) {
-            return None;
-        }
-
-        // The GEMV output must feed only this Add and must not escape as a
-        // graph output (folding would otherwise drop an observable value).
-        nxrt_optimizer::selection::private_reader(graph, matmul_out)?;
-
-        let matmul = graph.node(matmul_id);
-        // The folded bias is an output-side epilogue — the kernel reproduces
-        // `fp16(fp16(acc) + bias)` after the GEMV completes (see
-        // `fold_bias_post_round`) — so it is orthogonal to how the weights were
-        // dequantized. Zero-points are therefore fine; what must be absent is a
-        // group index (input 4, which the fused entry does not thread through)
-        // and a pre-existing bias (input 5, which this fold would double-apply).
-        //
-        // This gate used to require exactly the A/B/scales form, which silently
-        // excluded every asymmetrically-quantized model. On qwen2.5-0.5B that
-        // left 72 QKV bias `Add`s running as separate kernels at ~24% of decode
-        // time, each costing about as much as the int4 GEMV it followed.
-        const MATMUL_NBITS_ZERO_POINTS_INPUT: usize = 3;
-        const MATMUL_NBITS_GROUP_INDEX_INPUT: usize = 4;
-        if matmul.inputs().len() > MATMUL_NBITS_GROUP_INDEX_INPUT
-            && matmul
-                .inputs()
-                .iter()
-                .skip(MATMUL_NBITS_GROUP_INDEX_INPUT)
-                .any(Option::is_some)
-        {
-            return None;
-        }
-        if matmul.inputs().first().copied().flatten().is_none()
-            || matmul.inputs().get(1).copied().flatten().is_none()
-            || matmul.inputs().get(2).copied().flatten().is_none()
-        {
-            return None;
-        }
-        let zero_points = matmul
-            .inputs()
-            .get(MATMUL_NBITS_ZERO_POINTS_INPUT)
-            .copied()
-            .flatten();
-        let n = matmul.attr("N").and_then(Attribute::as_int)? as usize;
-
-        // Bias must be a persistent 1-D `[N]` initializer whose element type
-        // matches the GEMV output, so the fused node is capture-safe and the
-        // epilogue add is well-typed.
-        if !graph.initializers().contains_key(&bias) {
-            return None;
-        }
-        let bias_value = graph.value(bias);
-        let out_value = graph.value(matmul_out);
-        if bias_value.dtype() != out_value.dtype()
-            || !matches!(
-                bias_value.dtype(),
-                DataType::Float16 | DataType::Float32 | DataType::BFloat16
-            )
-        {
-            return None;
-        }
-        let bias_dims = nxrt_ir::as_static_shape(bias_value.shape())?;
-        if bias_dims != [n] {
-            return None;
-        }
-
-        Some(BiasFoldPlan {
-            add_id,
-            matmul_id,
-            matmul_inputs: [
-                matmul.inputs()[0],
-                matmul.inputs()[1],
-                matmul.inputs()[2],
-                zero_points,
-            ],
-            matmul_out,
-            add_out,
-            bias,
-        })
+        )
     }
 }
 
@@ -6783,6 +6653,56 @@ mod tests {
         assert_eq!(graph.outputs(), vec![out]);
         assert_eq!(graph.value(out).name.as_deref(), Some("out"));
         assert!(graph.validate().is_ok());
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn cuda_post_bias_respects_ablation() {
+        use nxrt_optimizer::ablation::Ablation;
+        let rule = crate::fusion::Rules::CudaMatMulNBitsBiasFusion;
+        for enabled in [false, true] {
+            let mut graph = qkv_bias_graph(DataType::Float16, 32, true);
+            let result = graph.outputs()[0];
+            let mut policy = Ablation::default()
+                .observed()
+                .with_registry(crate::fusion::Rules::RULES);
+            if !enabled {
+                policy = policy.without_exact([rule.clone()]);
+            }
+            let mut passes = cuda_optimization_passes(None, CudaRewriteTarget::Standalone);
+            policy.register(&mut passes);
+            for pass in passes
+                .into_iter()
+                .filter(|p| p.name() == "CudaMatMulNBitsBiasFusion")
+            {
+                pass.run(&mut graph, &PassContext::new()).unwrap();
+            }
+            let counts = &policy.snapshot()[&rule];
+            assert_eq!(
+                (counts.changed, counts.skipped),
+                (usize::from(enabled), usize::from(!enabled))
+            );
+            assert_eq!(graph.outputs(), [result]);
+            let n = graph.node(graph.value(result).producer().unwrap());
+            assert_eq!(n.attr(MATMUL_NBITS_FOLDED_BIAS_ATTR).is_some(), enabled);
+        }
+    }
+
+    #[test]
+    fn respects_overridable_bias() {
+        let mut graph = qkv_bias_graph(DataType::Float16, 32, true);
+        let bias = graph
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Add")
+            .unwrap()
+            .inputs()[1]
+            .unwrap();
+        graph.add_input(bias);
+        CudaMatMulNBitsBiasFusion
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert!(graph.nodes().values().any(|n| n.op_type == "Add"));
     }
 
     #[test]
