@@ -1774,101 +1774,11 @@ impl ExecutionProvider for DriftProvider {
             };
         }
         if let Some(entry) = registry::MetadataOp::resolve(node, opset) {
-            return entry.supports(shapes, dtypes);
-        }
-        if sample_logits::matches(node) {
-            if self.backend.name != "metal" {
-                return KernelMatch::unsupported("ML Drift SampleLogits requires Metal");
-            }
-            return if sample_logits::admit(shapes, dtypes) {
-                KernelMatch::Supported {
-                    workspace_planning: WorkspacePlanning::Metadata,
-                    cost: nxrt_ep_api::Cost::ZERO,
-                    required_input_layouts: Some(vec![
-                        TensorLayout::contiguous();
-                        node.inputs().len()
-                    ]),
-                    output_layouts: vec![TensorLayout::contiguous()],
-                }
-            } else {
-                KernelMatch::unsupported(
-                    "SampleLogits requires single-row FP32 logits and [6] FP32 params",
-                )
-            };
-        }
-        if region::is_half_conv(node, opset) {
-            if !self.backend.builder_api.supports_subgroup() {
-                return KernelMatch::unsupported(
-                    "ML Drift HalfConv requires subgroup Metal support",
-                );
-            }
-            return if region::supports_half_conv(node, opset, shapes, dtypes) {
-                KernelMatch::Supported {
-                    workspace_planning: WorkspacePlanning::Metadata,
-                    cost: nxrt_ep_api::Cost::ZERO,
-                    required_input_layouts: Some(vec![
-                        TensorLayout::contiguous();
-                        node.inputs().len()
-                    ]),
-                    output_layouts: vec![TensorLayout::contiguous()],
-                }
-            } else {
-                KernelMatch::unsupported(
-                    "ML Drift HalfConv requires rank-5 FP32 activation and word-aligned BF16/FP16 Conv3d weights",
-                )
-            };
-        }
-        if packed_matmul::parallel::matches(node) {
-            if self.backend.name != "metal" {
-                return KernelMatch::unsupported("ML Drift parallel PackedMatMul requires Metal");
-            }
-            return match packed_matmul::parallel::admit(node, shapes, dtypes) {
-                Ok(()) => KernelMatch::Supported {
-                    workspace_planning: WorkspacePlanning::Metadata,
-                    cost: nxrt_ep_api::Cost::ZERO,
-                    required_input_layouts: Some(vec![
-                        TensorLayout::contiguous();
-                        node.inputs().len()
-                    ]),
-                    output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
-                },
-                Err(error) => KernelMatch::unsupported(error.to_string()),
-            };
-        }
-        let gguf_projection = nxrt_ep_ops::gguf::specialize_packed_mul_mat(node);
-        let packed_node = gguf_projection.as_ref().unwrap_or(node);
-        if packed_matmul::matches_at(packed_node, opset) {
-            if self.backend.name != "metal" {
-                return KernelMatch::unsupported("ML Drift packed MatMul requires Metal");
-            }
-            return match packed_matmul::admit(packed_node, shapes, dtypes) {
-                Ok(()) => contiguous_matmul(),
-                Err(error) => KernelMatch::unsupported(error.to_string()),
-            };
-        }
-        let gguf_mlp = nxrt_ep_ops::gguf::specialize_packed_expert_mlp(node)
-            .or_else(|| nxrt_ep_ops::gguf::specialize_packed_routed(node));
-        let expert_node = gguf_mlp.as_ref().unwrap_or(node);
-        if gguf_mlp.is_some() && shapes.first().is_none_or(|shape| shape.len() != 2) {
-            return KernelMatch::unsupported(
-                "pkg.gguf canonical expert projection requires rank-two activation",
+            return entry.supports(
+                registry::Target::from(self.backend.as_ref()),
+                shapes,
+                dtypes,
             );
-        }
-        if packed_grouped::matches(expert_node) {
-            if self.backend.name != "metal" {
-                return KernelMatch::unsupported(
-                    "ML Drift packed grouped projections require Metal",
-                );
-            }
-            return match packed_grouped::admit(expert_node, shapes, dtypes) {
-                Ok(()) => KernelMatch::Supported {
-                    workspace_planning: WorkspacePlanning::Metadata,
-                    cost: nxrt_ep_api::Cost::ZERO,
-                    required_input_layouts: Some(vec![TensorLayout::contiguous(); shapes.len()]),
-                    output_layouts: vec![TensorLayout::contiguous()],
-                },
-                Err(error) => KernelMatch::unsupported(error.to_string()),
-            };
         }
         let gguf_get_rows = nxrt_ep_ops::gguf::specialize_packed_get_rows(node);
         let gather_node = gguf_get_rows.as_ref().unwrap_or(node);
@@ -2661,37 +2571,6 @@ impl ExecutionProvider for DriftProvider {
         }
         if range::matches(node, opset, shapes) {
             return Ok(range::prepare(Arc::clone(&self.backend)));
-        }
-        if sample_logits::matches(node) {
-            return sample_logits::prepare(node, Arc::clone(&self.backend));
-        }
-        if region::is_half_conv(node, opset) {
-            let backend = Arc::clone(&self.backend);
-            let node = node.clone();
-            let mapped: &'static [usize] = if backend.supports_mapped_run() {
-                &[1]
-            } else {
-                &[]
-            };
-            return Ok(runtime_geometry::prepare_mapped(
-                "HalfConv",
-                mapped,
-                move |shapes| region::compile_half_conv3d(&node, &backend, shapes),
-            ));
-        }
-        if packed_matmul::parallel::matches(node) {
-            return packed_matmul::parallel::prepare(node, Arc::clone(&self.backend));
-        }
-        let gguf_projection = nxrt_ep_ops::gguf::specialize_packed_mul_mat(node);
-        let packed_node = gguf_projection.as_ref().unwrap_or(node);
-        if packed_matmul::matches_at(packed_node, opset) {
-            return packed_matmul::prepare(packed_node, Arc::clone(&self.backend));
-        }
-        let gguf_mlp = nxrt_ep_ops::gguf::specialize_packed_expert_mlp(node)
-            .or_else(|| nxrt_ep_ops::gguf::specialize_packed_routed(node));
-        let expert_node = gguf_mlp.as_ref().unwrap_or(node);
-        if packed_grouped::matches(expert_node) {
-            return packed_grouped::prepare(expert_node, Arc::clone(&self.backend));
         }
         let gguf_get_rows = nxrt_ep_ops::gguf::specialize_packed_get_rows(node);
         let gather_node = gguf_get_rows.as_ref().unwrap_or(node);

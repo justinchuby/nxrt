@@ -143,7 +143,7 @@ pub(in crate::drift::graph) fn mixed_pairs(
             || g.effective_opset(n) != Some(1)
             || !n.overload.is_empty()
             || n.has_runtime_artifact()
-            || !crate::packed_matmul::accepts_graph(n)
+            || !crate::packed_matmul::accepts_graph_at(n, g.effective_opset(n).unwrap_or_default())
         {
             continue;
         }

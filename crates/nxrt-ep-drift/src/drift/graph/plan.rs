@@ -301,10 +301,59 @@ fn fixed_parameter(g: &Graph, n: &Node) -> bool {
         })
 }
 
+// A single runtime call has no adjacent source fusion to discover. Keep
+// multi-node projection groups in discovery for shared bank and gate plans.
+// Emission still verifies the actual weight spans and output geometry.
+fn runtime_step(graph: &Graph, node: &Node, subgroup: bool) -> Option<Operation> {
+    if node.domain() != nxrt_ir::RUNTIME_DOMAIN
+        || !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, node)
+    {
+        return None;
+    }
+    if subgroup && crate::sample_logits::accepts_graph(graph, node) {
+        return Some(Operation::SampleLogits);
+    }
+    let version = graph.effective_opset(node)?;
+    let admit = if crate::packed_matmul::accepts_graph_at(node, version) {
+        crate::packed_matmul::admit
+    } else if crate::packed_grouped::accepts_graph_at(node, version) {
+        crate::packed_grouped::admit
+    } else {
+        return None;
+    };
+    let [Some(y)] = node.outputs() else {
+        return None;
+    };
+    if graph.try_value(*y)?.tensor_dtype()? != DataType::Float32 {
+        return None;
+    }
+    let mut shapes = Vec::new();
+    let mut types = Vec::new();
+    for id in node.input_values() {
+        let v = graph.try_value(id)?;
+        shapes.push(v.tensor_shape()?.to_vec());
+        types.push(v.tensor_dtype()?);
+    }
+    admit(node, &shapes, &types).ok()?;
+    Some(Operation::Standard)
+}
+
 /// Replay typed calls, simple arithmetic, validated cache reads and state convolution. Other standard
 /// nodes still need layout planning and source discovery. Never bypass
 /// discovery for a plain standard graph.
 pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPlan<'_>>> {
+    if graph.num_nodes() == 1
+        && let Some((anchor, node)) = graph.nodes().iter().next()
+        && let Some(op) = runtime_step(graph, node, subgroup)
+    {
+        let layout = Layout::new(graph, &[anchor], subgroup)?;
+        let program = super::emission::private::Revision::borrowed(&layout.selection)?;
+        return Ok(Some(LoweringPlan {
+            layout,
+            steps: vec![Step { anchor, op }],
+            program,
+        }));
+    }
     if !graph
         .nodes()
         .values()
@@ -339,6 +388,7 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         return Ok(None);
     }
     let packed = packed_attention_casts(graph);
+    let mut samplers = HashSet::new();
     let mut convs = HashSet::new();
     let mut pairs = Vec::new();
     let mut parameters = HashSet::new();
@@ -346,6 +396,8 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         if fixed_parameter(graph, n) || matches!(n.outputs(), [Some(id)] if packed.contains_key(id))
         {
             parameters.insert(n.id());
+        } else if subgroup && crate::sample_logits::accepts_graph(graph, n) {
+            samplers.insert(n.id());
         } else if n.overload.is_empty()
             && !n.has_runtime_artifact()
             && crate::causal_conv::admits_standard(n, graph)
@@ -378,7 +430,9 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         .filter(|id| !parameters.contains(id))
         .map(|anchor| Step {
             anchor,
-            op: if convs.contains(&anchor) {
+            op: if samplers.contains(&anchor) {
+                Operation::SampleLogits
+            } else if convs.contains(&anchor) {
                 Operation::CausalConv
             } else if graph.node(anchor).is_default_domain() {
                 Operation::Standard
@@ -1004,7 +1058,7 @@ impl<'g> Discovery<'g> {
         {
             return Operation::Reserved;
         }
-        if crate::sample_logits::matches(node) {
+        if crate::sample_logits::accepts_graph(graph, node) {
             return Operation::SampleLogits;
         }
         if let Some(prefix) = conv_input_prefix(graph, node) {

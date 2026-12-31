@@ -89,7 +89,11 @@ impl Discovery<'_> {
                         continue;
                     }
                     let pg = graph.node(pg_id);
-                    if !crate::packed_grouped::accepts_graph(pg) || pg.inputs().len() != 6 {
+                    if !crate::packed_grouped::accepts_graph_at(
+                        pg,
+                        graph.effective_opset(pg).unwrap_or_default(),
+                    ) || pg.inputs().len() != 6
+                    {
                         continue;
                     }
                     let Ok(act_shape) = logical_shape(graph, pg.inputs()[0].unwrap()) else {
@@ -203,8 +207,10 @@ impl Discovery<'_> {
                     continue;
                 }
                 let pg_node = graph.node(pg_id);
-                if !crate::packed_grouped::accepts_graph(pg_node)
-                    || pg_node.inputs().len() != 6
+                if !crate::packed_grouped::accepts_graph_at(
+                    pg_node,
+                    graph.effective_opset(pg_node).unwrap_or_default(),
+                ) || pg_node.inputs().len() != 6
                     || pg_node.outputs().len() != 1
                 {
                     continue;

@@ -16,28 +16,51 @@ use nxrt_ir::{
 use crate::drift::builder::{Builder, Scalar, Tensor, Value};
 
 const PASS1_GROUPS: u32 = 64;
-const WG_THREADS: u32 = 256;
+pub(crate) const WG_THREADS: u32 = 256;
 const TOPK_SLOTS: usize = MAX_FAST_TOP_K; // 64
 const TOPK_BUF: usize = TOPK_SLOTS * 2; // 128
 
-pub(crate) fn matches(node: &Node) -> bool {
-    node.domain() == RUNTIME_DOMAIN && node.op_type == sample_logits::OP && node.version == Some(1)
+pub(crate) fn matches(node: &Node, version: u64) -> bool {
+    node.op_type == sample_logits::OP
+        && crate::registry::runtime_v1(node, version)
+        && node.attributes.is_empty()
+        && matches!(node.inputs(), [Some(_), Some(_)])
+        && matches!(node.outputs(), [Some(_)])
+}
+
+fn valid(logits: &[usize], params: &[usize]) -> bool {
+    // Pass one rounds each chunk up to four lanes and uses signed offsets.
+    sample_logits::single_row_vocab(logits)
+        .is_some_and(|v| v <= i32::MAX as usize - (PASS1_GROUPS * 4 + WG_THREADS * 4) as usize)
+        && params == [PARAMS_LEN]
 }
 
 pub(crate) fn admit(shapes: &[Shape], dtypes: &[DataType]) -> bool {
     let [logits_shape, params_shape] = shapes else {
         return false;
     };
-    if dtypes != [DataType::Float32, DataType::Float32] {
+    dtypes == [DataType::Float32, DataType::Float32]
+        && as_static_shape(logits_shape)
+            .zip(as_static_shape(params_shape))
+            .is_some_and(|(l, p)| valid(&l, &p))
+}
+
+pub(crate) fn accepts_graph(g: &nxrt_ir::Graph, n: &Node) -> bool {
+    if !matches(n, g.effective_opset(n).unwrap_or_default())
+        || !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, n)
+    {
         return false;
     }
-    let (Some(logits_dims), Some(params_dims)) =
-        (as_static_shape(logits_shape), as_static_shape(params_shape))
-    else {
+    let ([Some(x), Some(p)], [Some(y)]) = (n.inputs(), n.outputs()) else {
         return false;
     };
-    sample_logits::single_row_vocab(&logits_dims).is_some_and(|v| i32::try_from(v).is_ok())
-        && params_dims == [PARAMS_LEN]
+    let (x, p, y) = (g.value(*x), g.value(*p), g.value(*y));
+    y.dtype() == DataType::Int32
+        && as_static_shape(y.shape()).as_deref() == Some(&[RESULT_LEN])
+        && admit(
+            &[x.shape().to_vec(), p.shape().to_vec()],
+            &[x.dtype(), p.dtype()],
+        )
 }
 
 pub(crate) fn emit_graph(
@@ -529,22 +552,30 @@ impl Kernel for SampleLogitsKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let [logits, _params] = inputs else {
+        let [logits, params] = inputs else {
             return Err(EpError::KernelFailed(
                 "SampleLogits expects 2 inputs: logits and params".into(),
             ));
         };
-        let [_out] = outputs else {
+        let [out] = outputs else {
             return Err(EpError::KernelFailed(
                 "SampleLogits expects 1 output: result".into(),
             ));
         };
-        let _vocab = sample_logits::single_row_vocab(logits.shape).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "SampleLogits requires single-row logits shape, got {:?}",
-                logits.shape
-            ))
-        })?;
+        if logits.dtype != DataType::Float32
+            || params.dtype != DataType::Float32
+            || out.dtype != DataType::Int32
+            || !valid(logits.shape, params.shape)
+            || out.shape != [RESULT_LEN]
+            || !logits.is_contiguous()
+            || !params.is_contiguous()
+            || !out.is_contiguous()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "SampleLogits requires contiguous single-row FP32 logits, FP32 [{PARAMS_LEN}] params and INT32 [{RESULT_LEN}] output. Got {:?} {:?}, {:?} {:?}, {:?} {:?}",
+                logits.dtype, logits.shape, params.dtype, params.shape, out.dtype, out.shape
+            )));
+        }
         let mut guard = self
             .compiled
             .lock()
@@ -575,7 +606,7 @@ impl Kernel for SampleLogitsKernel {
                 vec![r_id],
             );
             n.set_domain(RUNTIME_DOMAIN);
-            n.version = Some(1);
+
             g.insert_node(n);
             let kernel = crate::drift::graph::prepare(self.backend.primitive_api.clone(), &g)?;
             *guard = Some((logits.shape.to_vec(), kernel));

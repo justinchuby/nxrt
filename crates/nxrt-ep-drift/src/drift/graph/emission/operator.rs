@@ -157,7 +157,10 @@ impl Emitter<'_, '_> {
                 )
                 .map_err(|error| unsupported(node, error))?,
             )
-        } else if crate::packed_grouped::accepts_graph(node) {
+        } else if crate::packed_grouped::accepts_graph_at(
+            node,
+            graph.effective_opset(node).unwrap_or_default(),
+        ) {
             if graph.value(*output).dtype() != DataType::Float32 {
                 return Err(unsupported(node, "packed projection requires FLOAT output"));
             }

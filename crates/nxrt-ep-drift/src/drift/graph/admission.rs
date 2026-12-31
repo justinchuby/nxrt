@@ -788,8 +788,8 @@ pub(super) fn admits_source_node<'g>(
             return supports_whole_graph();
         }
         return crate::packed_codecs::is_dequantize_gather(effective, version)
-            || crate::packed_matmul::accepts_graph(effective)
-            || crate::packed_grouped::accepts_graph(effective);
+            || crate::packed_matmul::accepts_graph_at(effective, version)
+            || crate::packed_grouped::accepts_graph_at(effective, version);
     }
     // Constant tuples are views. Batched row indices use the checked gather shader.
     if effective.op_type == "GatherND" {
@@ -1199,8 +1199,8 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             );
         }
         crate::attention::AttentionSpec::parse(effective, version).is_some()
-            || crate::packed_matmul::accepts_graph(effective)
-            || crate::packed_grouped::accepts_graph(effective)
+            || crate::packed_matmul::accepts_graph_at(effective, version)
+            || crate::packed_grouped::accepts_graph_at(effective, version)
             || graph_indexed_scatter(graph, effective, version)
             || crate::scatter::is_tensor_scatter(effective, version)
             || crate::causal_conv::matches(effective, version)

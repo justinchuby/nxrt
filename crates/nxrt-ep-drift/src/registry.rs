@@ -239,14 +239,68 @@ impl<'a> GraphOp<'a> {
 }
 
 // These kernels validate symbolic shapes and only need rank at preparation.
-// Shape-specialized kernels, backend-dependent routes and graph rewrites have
-// different contracts and are selected separately.
+// Device facts come from the backend opened for this session.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Target {
+    metal: bool,
+    subgroup: bool,
+    max_x: u32,
+}
+impl From<&Backend> for Target {
+    fn from(b: &Backend) -> Self {
+        Self {
+            metal: b.name == "metal",
+            subgroup: b.builder_api.supports_subgroup(),
+            max_x: b.builder_api.max_workgroup_x(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Requirement {
+    Any,
+    Metal,
+    Subgroup,
+    MetalSubgroup(u32),
+}
+
+impl Requirement {
+    fn check(self, target: Target, node: &Node) -> Result<()> {
+        let reason = match self {
+            Self::Metal if !target.metal => "Metal",
+            Self::Subgroup if !target.subgroup => "32-lane subgroups",
+            Self::MetalSubgroup(x) if !target.metal || !target.subgroup || target.max_x < x => {
+                return Err(EpError::KernelFailed(format!(
+                    "ML Drift {} requires Metal with 32-lane subgroups and {x}-thread workgroups",
+                    node.op_type
+                )));
+            }
+            _ => return Ok(()),
+        };
+        Err(EpError::KernelFailed(format!(
+            "ML Drift {} requires {reason}",
+            node.op_type
+        )))
+    }
+}
+
+/// Generated replacements carry a local revision. Serialized calls inherit
+/// their domain import. A graph-free rewrite predicate passes zero so it
+/// can accept only explicitly versioned candidates.
+pub(crate) fn runtime_v1(node: &Node, imported: u64) -> bool {
+    node.domain() == nxrt_ir::RUNTIME_DOMAIN
+        && node.local_opset().unwrap_or(imported) == 1
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+}
+
 type Admit = fn(&Node, u64, &[Shape], &[DataType]) -> Result<()>;
 type Prepare = fn(&Node, u64, usize, Arc<Backend>) -> Result<Box<dyn Kernel>>;
 
 type Layouts = fn(&Node) -> (Option<usize>, usize);
 
 struct Registration {
+    device: Requirement,
     matches: fn(&Node, u64) -> bool,
     admit: Admit,
     prepare: Prepare,
@@ -260,10 +314,18 @@ const fn register(
     layouts: Layouts,
 ) -> Registration {
     Registration {
+        device: Requirement::Any,
         matches,
         admit,
         prepare,
         layouts,
+    }
+}
+
+impl Registration {
+    const fn requiring(mut self, device: Requirement) -> Self {
+        self.device = device;
+        self
     }
 }
 
@@ -278,6 +340,51 @@ fn all_ports(node: &Node) -> (Option<usize>, usize) {
 // Every entry supplies a schema predicate, symbolic admission, a constructor
 // and the positional layout contract. Keep optional ports in schema order.
 static METADATA: &[Registration] = &[
+    register(
+        sample_logits::matches,
+        |_, _, s, t| {
+            if sample_logits::admit(s, t) {return Ok(());}
+            Err(EpError::KernelFailed(format!(
+                "SampleLogits requires single-row FP32 logits and [{}] FP32 params",
+                nxrt_ir::sample_logits::PARAMS_LEN
+            )))
+        },
+        |n, _, _, b| sample_logits::prepare(n, b),
+        single_output,
+    ).requiring(Requirement::MetalSubgroup(sample_logits::WG_THREADS)),
+    register(
+        region::is_half_conv,
+        |n, v, s, t| require(
+            region::supports_half_conv(n, v, s, t),
+            "ML Drift HalfConv requires rank-5 FP32 activation and word-aligned BF16/FP16 Conv3d weights",
+        ),
+        |n, _, _, backend| {
+            let node = n.clone();
+            let mapped: &'static [usize] = if backend.supports_mapped_run() { &[1] } else { &[] };
+            Ok(runtime_geometry::prepare_mapped("HalfConv", mapped, move |shapes| {
+                region::compile_half_conv3d(&node, &backend, shapes)
+            }))
+        },
+        single_output,
+    ).requiring(Requirement::Subgroup),
+    register(
+        packed_matmul::parallel::matches,
+        |n, _, s, t| packed_matmul::parallel::admit(n, s, t),
+        |n, _, _, b| packed_matmul::parallel::prepare(n, b),
+        all_ports,
+    ).requiring(Requirement::Metal),
+    register(
+        packed_matmul::matches_at,
+        |n, _, s, t| packed_matmul::admit(n, s, t),
+        |n, _, _, b| packed_matmul::prepare(n, b),
+        single_output,
+    ).requiring(Requirement::Metal),
+    register(
+        packed_grouped::matches_at,
+        |n, _, s, t| packed_grouped::admit(n, s, t),
+        |n, _, _, b| packed_grouped::prepare(n, b),
+        single_output,
+    ).requiring(Requirement::Metal),
     register(
         multi_head_attention::matches,
         |n, v, s, t| {
@@ -495,28 +602,57 @@ static METADATA: &[Registration] = &[
 /// Resolve the domain and opset once per callback. The node and registration
 /// stay paired through validation or construction. No runtime registry setup.
 pub(super) struct MetadataOp<'a> {
-    node: &'a Node,
+    node: std::borrow::Cow<'a, Node>,
     opset: u64,
     registration: &'static Registration,
+    canonical_expert: bool,
 }
 
 impl<'a> MetadataOp<'a> {
     pub(super) fn resolve(node: &'a Node, opset: u64) -> Option<Self> {
+        use std::borrow::Cow;
+        let (node, opset, canonical_expert) =
+            if let Some(n) = nxrt_ep_ops::gguf::specialize_packed_mul_mat(node) {
+                (Cow::Owned(n), 1, false)
+            } else if let Some(n) = nxrt_ep_ops::gguf::specialize_packed_expert_mlp(node)
+                .or_else(|| nxrt_ep_ops::gguf::specialize_packed_routed(node))
+            {
+                (Cow::Owned(n), 1, true)
+            } else {
+                (Cow::Borrowed(node), opset, false)
+            };
         let registration =
-            nxrt_ep_api::registry::select_kernel(METADATA, |op| (op.matches)(node, opset))?
+            nxrt_ep_api::registry::select_kernel(METADATA, |op| (op.matches)(&node, opset))?
                 .implementation;
         Some(Self {
             node,
             opset,
             registration,
+            canonical_expert,
         })
     }
 
-    pub(super) fn supports(&self, shapes: &[Shape], dtypes: &[DataType]) -> KernelMatch {
-        if let Err(error) = (self.registration.admit)(self.node, self.opset, shapes, dtypes) {
+    fn check(&self, target: Target, rank: Option<usize>) -> Result<()> {
+        self.registration.device.check(target, &self.node)?;
+        require(
+            !self.canonical_expert || rank == Some(2),
+            "pkg.gguf canonical expert projection requires rank-two activation",
+        )
+    }
+
+    pub(super) fn supports(
+        &self,
+        target: Target,
+        shapes: &[Shape],
+        dtypes: &[DataType],
+    ) -> KernelMatch {
+        if let Err(error) = self
+            .check(target, shapes.first().map(Vec::len))
+            .and_then(|()| (self.registration.admit)(&self.node, self.opset, shapes, dtypes))
+        {
             return KernelMatch::unsupported(error.to_string());
         }
-        let (inputs, outputs) = (self.registration.layouts)(self.node);
+        let (inputs, outputs) = (self.registration.layouts)(&self.node);
         KernelMatch::Supported {
             workspace_planning: WorkspacePlanning::Metadata,
             cost: nxrt_ep_api::Cost::ZERO,
@@ -530,8 +666,9 @@ impl<'a> MetadataOp<'a> {
         shapes: &[Vec<usize>],
         backend: &Arc<Backend>,
     ) -> Result<Box<dyn Kernel>> {
+        self.check(Target::from(backend.as_ref()), shapes.first().map(Vec::len))?;
         (self.registration.prepare)(
-            self.node,
+            &self.node,
             self.opset,
             shapes.first().map_or(0, Vec::len),
             Arc::clone(backend),
@@ -548,231 +685,4 @@ fn require(valid: bool, reason: &'static str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use nxrt_ir::{Attribute, Dim, NodeId, ValueId, static_shape};
-
-    fn node(name: &str, inputs: u32) -> Node {
-        Node::new(
-            NodeId(0),
-            name,
-            (0..inputs).map(|i| Some(ValueId(i))).collect(),
-            vec![ValueId(inputs)],
-        )
-    }
-
-    #[test]
-    fn metadata_selection_requires_the_matching_domain_and_revision() {
-        for (name, since) in [
-            ("TfIdfVectorizer", 9),
-            ("NegativeLogLikelihoodLoss", 12),
-            ("SoftmaxCrossEntropyLoss", 12),
-            ("LayerNormalization", 17),
-            ("RotaryEmbedding", 23),
-        ] {
-            let mut op = node(name, 3);
-            assert!(MetadataOp::resolve(&op, since - 1).is_none(), "{name}");
-            assert!(MetadataOp::resolve(&op, since).is_some(), "{name}");
-            op.set_domain("example.org");
-            assert!(MetadataOp::resolve(&op, since).is_none(), "{name}");
-        }
-        let mut op = node("FusedMatMul", 2);
-        op.set_domain("com.microsoft");
-        assert!(MetadataOp::resolve(&op, 1).is_some());
-        assert!(MetadataOp::resolve(&op, 2).is_none());
-        op.set_domain(drift::DRIFT_DOMAIN);
-        assert!(MetadataOp::resolve(&op, 1).is_none());
-    }
-
-    #[test]
-    fn rotary_checks_metadata_and_reserves_the_optional_position_slot() {
-        let op = node("RotaryEmbedding", 3);
-        let entry = MetadataOp::resolve(&op, 29).unwrap();
-        let shapes = [
-            static_shape([1, 4, 2, 16]),
-            static_shape([1, 2, 8]),
-            static_shape([1, 2, 8]),
-        ];
-        let KernelMatch::Supported {
-            workspace_planning,
-            required_input_layouts,
-            output_layouts,
-            ..
-        } = entry.supports(&shapes, &[DataType::Float32; 3])
-        else {
-            panic!("valid preselected caches rejected")
-        };
-        assert!(matches!(workspace_planning, WorkspacePlanning::Metadata));
-        assert_eq!(required_input_layouts.unwrap().len(), 4);
-        assert_eq!(output_layouts.len(), 1);
-        assert!(
-            !entry
-                .supports(&shapes, &[DataType::Int32; 3])
-                .is_supported()
-        );
-    }
-
-    #[test]
-    fn latent_attention_keeps_the_optional_value_cache_slot() {
-        let mut op = Node::new(
-            NodeId(0),
-            "PagedAttention",
-            (0..8)
-                .map(|i| (!matches!(i, 2 | 4)).then_some(ValueId(i)))
-                .collect(),
-            vec![ValueId(8), ValueId(9)],
-        );
-        op.set_domain("com.microsoft");
-        op.attributes
-            .insert("kv_cache_layout".into(), Attribute::String("LATENT".into()));
-        for (key, value) in [("num_heads", 2), ("kv_num_heads", 1), ("v_head_size", 2)] {
-            op.attributes.insert(key.into(), Attribute::Int(value));
-        }
-        let token = Dim::Symbolic(Graph::new().intern_symbol("token"));
-        let shapes = [
-            vec![token, Dim::Static(6)],
-            vec![token, Dim::Static(3)],
-            vec![],
-            static_shape([4, 1, 4, 3]),
-            vec![],
-            static_shape([3]),
-            static_shape([2]),
-            static_shape([2, 2]),
-        ];
-        use DataType::{Float16, Int32, Undefined};
-        let types = [
-            Float16, Float16, Undefined, Float16, Undefined, Int32, Int32, Int32,
-        ];
-        let matched = MetadataOp::resolve(&op, 1)
-            .unwrap()
-            .supports(&shapes, &types);
-        let KernelMatch::Supported { output_layouts, .. } = matched else {
-            panic!("{matched:?}")
-        };
-        assert_eq!(output_layouts.len(), 3);
-    }
-
-    #[test]
-    fn random_like_requires_no_input_layout_and_rejects_string_storage() {
-        let op = node("RandomUniformLike", 1);
-        let entry = MetadataOp::resolve(&op, 22).unwrap();
-        let shapes = [static_shape([3])];
-        assert!(matches!(
-            entry.supports(&shapes, &[DataType::Float32]),
-            KernelMatch::Supported {
-                required_input_layouts: None,
-                ..
-            }
-        ));
-        assert!(matches!(entry.supports(&shapes, &[DataType::String]),
-            KernelMatch::Unsupported { reason } if reason.contains("RandomUniformLike")));
-    }
-
-    #[test]
-    #[ignore = "requires the --region-calls ONNX fixtures"]
-    fn region_call_matrix() -> anyhow::Result<()> {
-        use crate::drift::rewrite::{controlled, reload};
-        use nxrt_ir::graph_rewrite::OptimizationPass;
-        let root = std::path::PathBuf::from(std::env::var("NXRT_DRIFT_TEST_MODELS")?);
-        for (name, pass) in [
-            (
-                "CastInt64View-insert",
-                &region::FuseCastViews as &dyn OptimizationPass,
-            ),
-            ("CompareSelect-repeated-port", &region::FuseCompareSelect),
-            ("Region-repeated-port", &region::FuseCompareSelect),
-            ("SigmoidMul-0", &elementwise::FuseSigmoidMul),
-            ("SigmoidMul-1", &elementwise::FuseSigmoidMul),
-            ("HalfConv-fp16", &region::HalfConvFusion),
-            ("HalfConv-bf16", &region::HalfConvFusion),
-        ] {
-            let bytes = std::fs::read(root.join(format!("{name}.onnx")))?;
-            let mut g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
-            controlled(pass, &mut g);
-            if name.starts_with("Region-") {
-                g = reload(g);
-                controlled(&region::FuseRegions, &mut g);
-            }
-            let mut g = reload(g);
-            assert_eq!(g.num_nodes(), 1, "{name}");
-            let n = g.nodes().values().next().unwrap().clone();
-            assert_eq!(n.op_type, name.split_once('-').unwrap().0);
-            assert!(n.local_opset().is_none());
-            let accepts = |g: &Graph, n: &Node| {
-                let version = g.effective_opset(n).unwrap();
-                if n.op_type == "HalfConv" {
-                    let inputs = n.input_values().map(|v| g.value(v)).collect::<Vec<_>>();
-                    let shapes = inputs
-                        .iter()
-                        .map(|v| v.shape().to_vec())
-                        .collect::<Vec<_>>();
-                    let types = inputs.iter().map(|v| v.dtype()).collect::<Vec<_>>();
-                    return region::supports_half_conv(n, version, &shapes, &types);
-                }
-                GraphOp::resolve(g, n, version, || {
-                    panic!("unexpected partition probe for {name}")
-                })
-                .is_some()
-            };
-            assert!(accepts(&g, &n), "{name}");
-            let mut bad = n.clone();
-            bad.overload = "foreign".into();
-            assert!(!accepts(&g, &bad), "{name}");
-            if matches!(
-                n.op_type.as_str(),
-                "CastInt64View" | "CompareSelect" | "SigmoidMul"
-            ) {
-                let wrong = g.create_value(DataType::Float32, static_shape([3, 2]));
-                let mut bad = n.clone();
-                bad.set_output(0, Some(wrong));
-                assert!(!accepts(&g, &bad), "{name}");
-            }
-            g.set_opset_import(drift::DRIFT_DOMAIN, 2);
-            assert!(!accepts(&g, &n), "{name}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn private_graph_dispatch_requires_valid_geometry_before_preparation() {
-        for (dtype, width, valid) in [
-            (DataType::Float32, 4, true),
-            (DataType::Int32, 4, false),
-            (DataType::Float32, 5, false),
-        ] {
-            let mut graph = Graph::new();
-            graph.set_opset_import(drift::DRIFT_DOMAIN, 1);
-            let x = graph.create_named_value("x", dtype, static_shape([2, 4]));
-            let y = graph.create_named_value("y", dtype, static_shape([2, width]));
-            let out = graph.create_named_value("out", dtype, static_shape([2, 2]));
-            let mut op = Node::new(NodeId(0), "FusedMatMul", vec![Some(x), Some(y)], vec![out]);
-            op.version = Some(1);
-            op.set_domain(drift::DRIFT_DOMAIN);
-            op.attributes.insert("transB".into(), Attribute::Int(1));
-            let no_probe = || panic!("unrelated backend probe");
-            assert_eq!(
-                matches!(
-                    GraphOp::resolve(&graph, &op, 1, no_probe),
-                    Some(GraphOp::PrivateMatMul(_))
-                ),
-                valid
-            );
-            let mut gate = op.clone();
-            gate.op_type = elementwise::SIGMOID_MUL.into();
-            let gate_out = graph.create_value(dtype, static_shape([2, 4]));
-            gate.set_output(0, Some(gate_out));
-            gate.attributes.clear();
-            gate.attributes
-                .insert("sigmoid_slot".into(), Attribute::Int(1));
-            assert_eq!(
-                matches!(
-                    GraphOp::resolve(&graph, &gate, 1, no_probe),
-                    Some(GraphOp::SigmoidMul(1))
-                ),
-                valid
-            );
-            gate.overload = "foreign".into();
-            assert!(GraphOp::resolve(&graph, &gate, 1, no_probe).is_none());
-        }
-    }
-}
+mod tests;

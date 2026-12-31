@@ -46,6 +46,10 @@ impl Api {
         })
     }
 
+    pub(crate) fn max_workgroup_x(&self) -> u32 {
+        self.max_workgroup_x
+    }
+
     pub(crate) fn supports_subgroup(&self) -> bool {
         self.subgroup && self.table().shader.is_some()
     }
