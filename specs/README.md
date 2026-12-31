@@ -3,6 +3,7 @@
 | Document | Status | Scope |
 | --- | --- | --- |
 | [Inference metadata](INFERENCE_METADATA.md) | v3 design target | Portable programs, components, opaque state and publication |
+| [Authoring and publication](inference/AUTHORING.md) | v3 design target | Checked assemblies, portable artifacts and reload equivalence |
 | [Components](inference/COMPONENTS.md) | v3 design target | Graph and host sources, resolution and bound calls |
 | [Extensions](inference/EXTENSIONS.md) | v3 design target | Independent versions, scope and capability checks |
 | [Optional contracts](contracts/README.md) | v3 design target | Tensor feedback, generation, speculation, adapters, speech, audio, tools and decisions |

@@ -1,5 +1,7 @@
 # Mobius graph construction and reusable modeling
 
+Created `2026-12-05T07:36:17-08:00` · Last updated `2026-12-31T11:22:35-08:00`
+
 `nxrt-mobius` uses graph-owned `Value` handles, automatic SSA naming,
 graph-independent `Parameter` descriptors and ordinary Rust `Module` structs.
 Dense, vision and embedding modeling now use this API; the old string-wired
@@ -357,7 +359,9 @@ flowchart TB
     U --> R
 ```
 
-**V3 target.** A graph module exposes typed computation. A workflow helper
+**V3 target.** The [Program Builder](INFERENCE_PROGRAM_BUILDER.md) owns workflow
+names and scopes. Mobius supplies graph facts and retains initializer owners.
+A graph module exposes typed computation. A workflow helper
 consumes those contracts and explicit facts to compose programs. For example,
 a decoder exposes logits and state transitions. The generation helper binds
 selection and stopping, while another author can use the same decoder for

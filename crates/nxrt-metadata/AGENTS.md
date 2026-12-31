@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- [V3 target](../../specs/inference/AUTHORING.md) — Provide source-neutral program and function builders and shared contract checks. Accept signatures from graph owners. Keep checkpoint parsing and task recipes outside the core schema.
+- Own the [v3 Program Builder](../../docs/architecture/INFERENCE_PROGRAM_BUILDER.md) in `program::builder` (design target). Construct ordinary documents with scoped handles and hygienic names. Share validation with parsed declarations. Accept supplied port facts without importing graph IR or Mobius. Keep graph inspection, task recipes and asset I/O outside the builder.
 - Declare and validate paired speech preprocessing, prompt choices, timing heads and cross-program slot roles. Leave token selection and alignment to the engine.
 - Own the inference metadata wire revision, typed document defaults and pre-parse version gate. Keep extension and package-container revisions independent. A bare graph needs no document.
 - Describe prompt templates as package assets. Application protocols do not prescribe graph ports or generation algorithms.
