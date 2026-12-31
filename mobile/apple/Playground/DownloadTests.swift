@@ -14,6 +14,25 @@ final class DownloadTests: XCTestCase {
     let input = try await photo.normalized(admission: HostAdmission(limit: 1))
     XCTAssertEqual(input.shape, [1, 3, 224, 224])
     XCTAssertTrue(try input.floats().allSatisfy(\.isFinite))
+
+    let stage = try await Photo.normalizer(HostAdmission(limit: 1))
+    do {
+      let plane = 224 * 224
+      for level: UInt8 in [0, 255] {
+        let rgb = Tensor(dataType: 2, shape: [1, 224, 224, 3], bytes: Data(repeating: level, count: plane * 3))
+        let results = try await stage.run(["rgb": rgb], outputs: ["input"])
+        let pixels = try XCTUnwrap(results["input"]).floats()
+        for channel in 0..<3 {
+          let mean: Float = [0.485, 0.456, 0.406][channel]
+          let scale: Float = [0.229, 0.224, 0.225][channel]
+          XCTAssertEqual(pixels[channel * plane], (Float(level) / 255 - mean) / scale, accuracy: 1e-5)
+        }
+      }
+    } catch {
+      await stage.close()
+      throw error
+    }
+    await stage.close()
   }
 
   @MainActor
