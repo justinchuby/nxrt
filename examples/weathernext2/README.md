@@ -35,6 +35,14 @@ To smoke test an exported package with field means and a fixed clock on CPU,
 run `NXRT_GRID_PACKAGE=forecast cargo test -p nxrt-engine --lib physical_checkpoint -- --ignored`.
 Set `NXRT_GRID_REFERENCE` to a second package to compare every predicted field.
 
+For direct import and offline parity, run
+`NXRT_GRID_SOURCE=mini RUST_MIN_STACK=33554432 cargo test -p nxrt-cli --lib physical_grid_direct_and_moved -- --ignored --nocapture`.
+This opt-in CPU test imports the checkpoint in memory and moves an exported
+archive before opening it in a new process. It compares the final atmospheric
+and surface temperatures for two forecast steps and two ensemble members
+using the same seeded noise, synthetic history and clock. The reopened
+request selects those two fields and the last step only.
+
 The Python runtime needs nxrt and NumPy. This example uses xarray and a NetCDF
 reader for physical observations. The last two commands render the video.
 

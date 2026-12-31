@@ -464,3 +464,6 @@ impl DiffusionArgs {
         nxrt_model_io::WorkflowPackage::from_assembly(&model)?.write(dir, format, mode)
     }
 }
+
+#[cfg(test)]
+mod grid_parity;

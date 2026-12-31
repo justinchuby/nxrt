@@ -91,7 +91,22 @@ fn finite_model_selects_program_and_projection_by_namespace() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("classifier");
     program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+    let mut direct = ApplicationModel::from_product(
+        &product,
+        Default::default(),
+        Some(TensorEntry::Projection("classify".into())),
+    )?;
+    drop(product);
     let open = |entry| ApplicationModel::open_tensors(&path, Default::default(), entry);
+    assert_eq!(
+        direct.describe_json()?,
+        open(TensorEntry::Projection("classify".into()))?.describe_json()?
+    );
+    let sample = Argument::Tensor(Tensor::from_f32(&[1, 16], &[2.; 16])?);
+    assert_eq!(
+        direct.run([("sample".into(), sample)].into())?["confidence"].to_vec_f32(),
+        [32.; 4]
+    );
     assert!(open(TensorEntry::Program("classify".into())).is_err());
     for (target, input, output) in [
         (TensorEntry::Program("predict".into()), "features", "scores"),

@@ -1,0 +1,63 @@
+# V3 producer and consumer coverage
+
+Evidence for [#7007](https://github.com/justinchuby/nxrt/issues/7007) as of 2026-12-31.
+A pass applies only to the listed fixture and output mode. Binding checks
+the final graph signatures and owners. Offline checks reopen an exported
+artifact. Native checks execute it on CPU. A blank evidence cell (—) means
+there is no verified v3 result for that stage. Old workflow tests and model
+catalogue parsing do not establish end-to-end support.
+
+| Source or tool | Declaration | Binding | Offline | Native | Evidence and remaining work |
+| --- | --- | --- | --- | --- | --- |
+| Workflow-only Rust classifier | Pass | Pass | — | — | [Builder tests](../../crates/nxrt-metadata/tests/programs.rs) compare the authored classifier to YAML and reject a changed output extent. |
+| Mobius direct graph | Pass | Pass | Pass | Pass | [Assembly](../../crates/nxrt-mobius/src/assembly/program.rs) derives ports. [Engine tests](../../crates/nxrt-engine/src/pipeline/workflow/program/tests.rs) check initializer omission, overrides and carry after an archive round trip. |
+| PT2 linear and mutations | Pass | Pass | Pass | Pass | [Importer](../../crates/onnx-torch-importer/tests/integration.rs) covers bare export, Auto, Always, Never, hints, graph-owned defaults and retained plan identity. [CLI accumulator](../../crates/nxrt-cli/tests/pt2_e2e.rs) covers loose, directory, archive and pack, binary, textproto and JSON, including a subsequent feedback call. |
+| External PT2 lowering | Bare | Pass | — | — | [Custom tensor gate](../../examples/mobius-authoring/author/tests/public.rs) exported standard ONNX with local source dependencies. Repeat with packaged registry dependencies and the separate reader. |
+| Transformers WeatherNext 2 Mini | Pass | Pass | Pass | Pass | [Pinned checkpoint](../../examples/weathernext2/README.md), normalized step, loose graph with and without metadata, directory and archive. See the numerical checks below. |
+| GGUF and Transformers decoders | — | — | — | — | [GGUF ingress](../../crates/nxrt-engine/src/engine/gguf_sources.rs) and [Transformers export](../../crates/onnx-transformers-importer/src/lib.rs) still need the common generation recipe, tokenizer, stop IDs and direct versus exported continuation tests. |
+| Prepared audio, image, embedding and decision | — | — | — | — | Audit [prepared imports](../../crates/nxrt-engine/src/engine/prepared_import.rs) and companion verification for each peer. |
+| Cohere ASR | — | — | — | — | Migrate the [package writer](../../crates/onnx-transformers-importer/src/cohere_asr_v2/package.rs) and verify speech peers. |
+| Diffusers | — | — | — | — | Migrate [workflow helpers](../../crates/onnx-diffusers-importer/src/workflow.rs) for audio, ACE, image, pixel, inpainting, noise and video. Check solver order, guidance, latents, rendering and RNG. |
+| ComfyUI | — | — | — | — | Exercise the [actual converter](../../crates/nxrt-comfyui-config/src/lib.rs) with the [fixture builder](../../scripts/build_comfyui_workflow_fixture.py) and matching final graphs. |
+| ACE scripts | — | — | — | — | Audit `build_ace_music*` and [Mobius conversion](../../scripts/convert_ace_music_v1_flash_mobius_opset29.py) for multi-pass state and audio publication. |
+| Tiny graph and speech generators | — | — | — | — | [Graph](../../scripts/tiny_graph_workflows.py) and [WAV](../../scripts/build_tiny_speech_wav.py) helpers still emit v2. Regenerate maintained fixtures. |
+| Axis rewriting and mobile staging | — | — | — | — | [Axis naming](../../scripts/name_sequence_axes.py) and [chat fixture](../../mobile/native/chat_fixture.py) still access the workflow tree. Check downstream staging on simulators. |
+| Gemma assistant | — | — | — | — | [Standard](../../scripts/build_tiny_gemma4_assistant.py) and [mixed](../../scripts/build_tiny_gemma4_assistant_mixed.py) builders expect separately authored documents. Check each graph against those declarations. |
+| External data repacker | Preserve | Partial | Partial | — | [Six offline cases](../../scripts/test_repack_external_data.py) cover shared ranges, nested attributes, missing data, output equivalence and overwrite refusal. Repeat through Native. |
+| Legacy migration tools | — | — | — | — | Remove [migrate_model_io](../../crates/nxrt-engine/src/bin/migrate_model_io.rs) and v2-only rewriters at cutover. |
+
+## Numerical checks
+
+WeatherNext 2 Mini revision `d6dc14db73874d36285b9cfd34c4e1fd8723605c`
+produced the same 758-node graph and two byte-identical weight files as
+the previous export. At the declared field means, one member, seed 0 and
+Unix timestamp 1728280800, all 29 physical fields matched exactly over one
+step. The new archive ran through the CPython 3.12 extension. This is a
+migration check on synthetic inputs. It does not assess forecast skill.
+
+The [direct import and moved archive test](../../crates/nxrt-cli/src/import/grid_parity.rs)
+used a perturbed history, seed 23, two members and two forecast steps.
+All 29 direct outputs were finite. Both members differed for each tested
+temperature field. A new process without the source environment variable
+opened the typed step and the physical application. Its last-step
+`temperature` and `2m_temperature` matched the direct slices byte for byte.
+The source files remained on disk. Other fields were not compared across
+processes in this test.
+
+The [three specification fixtures](../../specs/inference/examples) have
+small matching graphs in [engine tests](../../crates/nxrt-engine/src/pipeline/workflow/program/tests.rs)
+and [generation tests](../../crates/nxrt-engine/src/pipeline/workflow/program/generation_tests.rs).
+They exercise renamed classification, forecast events and private summary,
+and a decoder where emitted IDs 8 and 9 leave consumed history 7 and 8.
+The [Python package test](../../crates/nxrt-python/tests/test_package.py)
+authors a two-call function after importing the compiled extension, then
+checks an archived projection and optional versus required driver loss.
+
+## Coverage limits
+
+The [catalogue](../../examples/inference_metadata/v3/README.md) has 51
+documents with 63 programs. Structural checks cover these and the separate
+tools and decision fixtures. Resolution, Native execution and numerical
+parity still need per-entry evidence. SDK coverage above is limited to the
+specified Rust and Python paths. Server, C, Swift and Kotlin discovery,
+device-resident execution and simulator parity remain open.
