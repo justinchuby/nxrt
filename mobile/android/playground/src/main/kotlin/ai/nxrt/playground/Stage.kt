@@ -22,9 +22,7 @@ internal class Stage private constructor(
     }
 
     companion object {
-        fun open(name: String, path: String, maxLoadBytes: Long? = null, admission: HostAdmission? = null,
-                 execution: Stage.Execution = Stage.Execution.TENSORS, externalData: Pair<File, String>? = null): Stage {
-            val graph = File(path)
+        fun assemble(document: String, files: List<Pair<File, String>>): File {
             val folder = Files.createTempDirectory("nxrt-workflow").toFile()
             try {
                 fun install(source: File, leaf: String) {
@@ -36,12 +34,24 @@ internal class Stage private constructor(
                         Files.copy(source.toPath(), target)
                     }
                 }
-                val metadata = checkNotNull(Stage::class.java.getResourceAsStream("/$name/inference_metadata.json")) {
-                    "Missing bundled workflow $name"
+                val metadata = checkNotNull(Stage::class.java.getResourceAsStream("/$document")) {
+                    "Missing bundled workflow $document"
                 }
                 metadata.use { Files.copy(it, folder.resolve("inference_metadata.json").toPath()) }
-                install(graph, if (graph.extension == "textproto") "model.onnx.textproto" else "model.onnx")
-                externalData?.let { install(it.first, it.second) }
+                files.forEach { (file, name) -> install(file, name) }
+                return folder
+            } catch (error: Throwable) {
+                folder.deleteRecursively()
+                throw error
+            }
+        }
+
+        fun open(name: String, path: String, maxLoadBytes: Long? = null, admission: HostAdmission? = null,
+                 execution: Stage.Execution = Stage.Execution.TENSORS, externalData: Pair<File, String>? = null): Stage {
+            val graph = File(path)
+            val leaf = if (graph.extension == "textproto") "model.onnx.textproto" else "model.onnx"
+            val folder = assemble("$name/inference_metadata.json", listOfNotNull(graph to leaf, externalData))
+            try {
                 if (execution != Execution.TENSORS) {
                     val session = Workflow.open(folder.absolutePath, feedback = execution == Execution.FEEDBACK,
                         maxLoadBytes = maxLoadBytes, admission = admission)

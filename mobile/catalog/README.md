@@ -36,7 +36,7 @@ Each finite stage inspects and prepares once. Repeated calls reuse the model
 with fresh request state. Both simulator suites check this with black and white
 RGB inputs through the same normalizer and compare channels after transposition.
 
-TinyStories, Starling encoder and Nano decoder use the stateful `Workflow`
+TinyStories and the Starling encoder use the stateful `Workflow`
 interface with explicit tensor feedback. A matching application input and logical output identifies a carry.
 Fixed dimensions start with zeros, symbolic history starts empty. Only the
 requested results cross the ABI. Reset starts a fresh utterance. Ordinary
@@ -129,13 +129,14 @@ A separate alignment tokenizer produces CTC labels. Find the highest-scoring
 path through the 80 ms frames, splitting frames in two if necessary for fast
 speech. Use boundary scores on a 10 ms grid to refine ordered spans within
 480 ms of each anchor, allowing at least 60 ms per unit. Keep CTC times when
-refinement is infeasible. Show “Timing unavailable” if CTC alignment fails.
+refinement is infeasible. A failed requested alignment currently fails that prediction.
 The displayed precision is a grid resolution, not an accuracy guarantee.
 Add the original PCM offset including skipped silence, independent of inference latency.
 
 [Swift](../apple/Playground/Cohere.swift) and [Kotlin](../android/playground/src/main/kotlin/ai/nxrt/playground/Cohere.kt)
-run the [128-bin log-mel frontend](cohere_features.onnx.textproto) without random
-dither, the audio encoder and a greedy decoder. Nano has no streaming encoder
+prepare the same [paired speech program](workflows/nanoFeatures/paired.json).
+Rust runs the 128-bin log-mel frontend without random dither, the audio
+encoder and a greedy decoder. Nano has no streaming encoder
 cache in this export. Each draft re-encodes the current utterance at 2, 5 and
 10 seconds of input and reuses decoder KV only within that prediction.
 A simple energy gate commits after 800 ms of quiet or at 15 seconds. Very short

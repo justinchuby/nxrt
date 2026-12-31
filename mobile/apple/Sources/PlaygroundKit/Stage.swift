@@ -29,14 +29,8 @@ public final class Stage: Sendable {
     self.directory = directory
   }
 
-  public static func load(_ name: String, _ graph: URL, maxLoadBytes: Int? = nil,
-                          admission: HostAdmission? = nil, execution: Stage.Execution = .tensors,
-                          externalData: (URL, String)? = nil, metadataRoot: URL? = nil) async throws -> Stage {
+  public static func assemble(_ metadata: URL, files: [(URL, String)]) throws -> URL {
     let fm = FileManager.default
-    guard let root = metadataRoot ?? Bundle.main.url(forResource: "workflows", withExtension: nil),
-          !name.contains("/"), name != ".." else {
-      throw CocoaError(.fileReadNoSuchFile)
-    }
     let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at: directory, withIntermediateDirectories: false)
     do {
@@ -46,10 +40,28 @@ public final class Stage: Sendable {
         do { try fm.linkItem(at: file, to: target) }
         catch { try fm.copyItem(at: file, to: target) }
       }
-      try install(root.appendingPathComponent(name).appendingPathComponent("inference_metadata.json"),
-                  "inference_metadata.json")
-      try install(graph, graph.pathExtension == "textproto" ? "model.onnx.textproto" : "model.onnx")
-      if let externalData { try install(externalData.0, externalData.1) }
+      try install(metadata, "inference_metadata.json")
+      for (file, name) in files { try install(file, name) }
+      return directory
+    } catch {
+      try? fm.removeItem(at: directory)
+      throw error
+    }
+  }
+
+  public static func load(_ name: String, _ graph: URL, maxLoadBytes: Int? = nil,
+                          admission: HostAdmission? = nil, execution: Stage.Execution = .tensors,
+                          externalData: (URL, String)? = nil, metadataRoot: URL? = nil) async throws -> Stage {
+    let fm = FileManager.default
+    guard let root = metadataRoot ?? Bundle.main.url(forResource: "workflows", withExtension: nil),
+          !name.contains("/"), name != ".." else {
+      throw CocoaError(.fileReadNoSuchFile)
+    }
+    let metadata = root.appendingPathComponent(name).appendingPathComponent("inference_metadata.json")
+    var files = [(graph, graph.pathExtension == "textproto" ? "model.onnx.textproto" : "model.onnx")]
+    if let externalData { files.append(externalData) }
+    let directory = try assemble(metadata, files: files)
+    do {
       if execution != .tensors {
         let session = try await Workflow.load(directory, feedback: execution == .feedback, maxLoadBytes: maxLoadBytes,
                                               admission: admission)

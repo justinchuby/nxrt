@@ -7,6 +7,29 @@ CATALOG = Path(__file__).parent / "catalog"
 
 
 class Catalog(unittest.TestCase):
+    def test_paired_programs_match_pinned_graphs(self):
+        root = CATALOG / "workflows"
+        doc = json.loads((root / "nanoFeatures/paired.json").read_text())
+        pins = [json.loads(p) for p in json.loads((CATALOG / "cohere.json").read_text())]
+        profile = doc["extensions"]["pkg.nxrt.speech.encoder_decoder"]["config"]
+        pipeline = doc["pipeline"]
+        encoder = pipeline["workflow"]
+        decoder = pipeline["additional_workflows"][profile["decode_program"]]
+        components = {}
+        for name, index, program in [("nanoEncoder", 0, encoder), ("nanoDecoder", 2, decoder)]:
+            stage = json.loads((root / name / "inference_metadata.json").read_text())
+            expected = stage["pipeline"]["workflow"]
+            component = expected.pop("components")[name]
+            component["implementation"]["artifact"] = Path(pins[index]["filename"]).name
+            components[name] = component
+            self.assertEqual(expected, {k: v for k, v in program.items() if k != "components"})
+        self.assertEqual(encoder["components"], components)
+        self.assertFalse(decoder["components"])
+        carries = decoder["inputs"].keys() & decoder["outputs"].keys()
+        self.assertEqual(carries, profile["epoch"]["feedback"].keys())
+        self.assertEqual(doc["package"]["tokenizer"]["vocab_size"],
+                         decoder["outputs"]["logits"]["contract"]["shape"][-1])
+
     def test_all_graphs_have_workflows(self):
         # Multi-file downloads are ordered by their signed descriptors.
         groups = {
