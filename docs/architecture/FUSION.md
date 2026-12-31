@@ -599,14 +599,14 @@ top-level operator identities, overloads, effective opsets, ordered model
 boundaries, reported partitions and all output shapes, types and bytes.
 A fallback or a committed disabled rewrite fails the command.
 
-On the patch based on dd6c133a2, the debug build of nxrt-bench with
-`--no-default-features --features ablate-drift` ran both scripts below
-without `--runs`. Follow the provider sections for library setup.
+The patch based on 00ba3ef38 ran both scripts below with the debug build
+of nxrt-bench and `--features ablate-drift` in verification mode. Follow
+the provider sections for library setup.
 
 | Script | Observed comparisons | Serialized replay |
 | --- | --- | --- |
 | [CPU](../../scripts/check_cpu_ablation.py) | 16 private rules from the provider inventory, one fixture per rule | 16 active graphs, 21 outputs bitwise equal |
-| [Drift](../../scripts/check_drift_ablation.py) | 21 models × rewrite, compiler and plugin routes on Metal | 21 in-process rewritten graphs, 28 outputs bitwise equal |
+| [Drift](../../scripts/check_drift_ablation.py) | 51 models × rewrite, compiler and plugin routes on Metal | 51 in-process rewritten graphs, 81 outputs bitwise equal |
 
 These checks cover the visible graph and reported execution plan.
 They do not inspect opaque provider internals or count discovery calls.
@@ -1824,14 +1824,16 @@ The small forward Conv was slower with the fold in all three runs.
 Keep profitability open. These are within-build comparisons including
 session overhead. They do not bound changes between revisions.
 
-#### Drift projection, gate and scatter matrix
+#### Drift source rewrite and compiler matrix
 
-The [matrix](../../scripts/check_drift_ablation.py) uses the same 21
+The [matrix](../../scripts/check_drift_ablation.py) uses the same 51
 opset 29 models in three independent comparisons. The dynamic plugin
 receives the source graph and cannot verify in-process graph passes.
 Each row checks the exact rule, the active change, the disabled skips
-and the output of every arm. Dense SwiGLU allows 1e-6 absolute error.
-All other cases require exact numerical equality.
+and the output of every arm. RoundedProjection, SplitGLU, ProjectedGLU,
+the two scatter pairs and NgramIndex require exact numerical equality.
+The rest allow 1e-6 absolute error with zero relative tolerance. Every
+enabled rewrite must replay with bitwise equal outputs and the same plan.
 
 | Wire operator | In-process rewrite | Compiler in both modes |
 | --- | --- | --- |
@@ -1840,6 +1842,21 @@ All other cases require exact numerical equality.
 | DenseSwiGLU | DriftDenseSwiGluFusion | DriftFlatPair |
 | ScatterElementsPair | DriftScatterElementsFusion | DriftScatterPair |
 | TensorScatterPair | DriftTensorScatterFusion | DriftTensorScatterPair |
+| PackedSwiGLU | DriftPackedSwiGluFusion | DriftPackedSwiGlu |
+| Q8SwiGLURouter | DriftSwiGluRouterFusion | DriftSwiGluRouter |
+| Q8GatedProjection | DriftQ8GateFusion | DriftQ8ScalarGate or DriftQ8VectorGate |
+| Q8ProjectionPair | DriftQ8PairFusion | DriftParallelPacked |
+| Q8HalfPair | DriftQ8HalfFusion | DriftQ8HalfPair |
+| Q8SplitGate | DriftQ8SplitFusion | DriftQ8SplitGate |
+| Q8QKVGatedProjection | DriftQ8QkvFusion | DriftQkv |
+| ProjectionPair | DriftProjectionPair | DriftOrderedMatMuls |
+| GatedRMS | DriftGatedRmsFusion | DriftGatedRms |
+| RotaryLayout | DriftRotaryFusion | DriftRotaryLayout |
+| RotaryRmsPair | DriftRotaryFusion | DriftRotaryRms |
+| FlatStreamRMS | DriftStreamRmsFusion | DriftFlatStreamRms |
+| ResidualAddRMS | DriftStreamRmsFusion | DriftResidualAddRms |
+| ConditionedNgramGate | DriftNgramGateFusion | DriftConditionedNgramGate |
+| NgramIndex | DriftNgramIndexFusion | DriftNgramHash |
 
 The rewrite arm requires the expected private call to disappear when
 disabled. The compiler arm keeps the graph unchanged and requires different
@@ -1848,15 +1865,19 @@ source declines two candidates, the full chain followed by the shorter
 bias epilogue. The in-process compiler sees one lowered call.
 
 The [host CI check](../../.github/workflows/fusion-registry.yml) generates
-the same models with `--fixtures`. It verifies the disabled graph stays
-byte-identical, runs each enabled pass, checks typed selection and reloads
-the result into the direct planner. This check excludes execution.
+the same models with `--fixtures`. Both arms run the provider's ordered
+prerequisite passes before the target rule. For example, Q8SwiGLURouter
+consumes an earlier PackedSwiGLU. The disabled rule must preserve those
+bytes. The enabled rule must produce one typed winner, which the direct
+planner must accept after serialization and reload. For Q8ProjectionPair
+with visible raw K, the rewritten graph must also retain one Add to
+publish biased K. This host check excludes execution.
 
 On an Apple Silicon Mac with the trusted Metal backend path in
 `NXRT_ML_DRIFT_BACKEND_LIBRARY` and Python with numpy and onnx installed, run the matrix as follows.
 
 ```sh
-cargo build --locked --release -p nxrt-bench --no-default-features --features ablate-drift --bin nxrt-bench
+cargo build --locked --release -p nxrt-bench --features ablate-drift --bin nxrt-bench
 cargo build --locked --release -p nxrt-ep-drift --features fusion-ablation
 export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR="$(mktemp -d)"
 for i in 1 2 3; do
@@ -1865,39 +1886,75 @@ for i in 1 2 3; do
 done
 ```
 
-Release code at 5e85da8ec passed 189 comparisons on Metal. Maximum
-absolute errors were 1.86e-9 for rewrites, 1.49e-8 for in-process compiler
-choices and 3.73e-9 for plugin compiler choices. Times are enabled/disabled
-microseconds per session run, the median of three medians. Each comparison
-used five warmups then 51 alternating-order pairs.
+The expanded matrix based on 00ba3ef38 passed all 153 comparisons in
+both debug and release on Metal. It exercised 18 rewrite controls and
+21 physical controls. In release the largest absolute differences were
+9.54e-7 for rewrites and 5.97e-7 on both compiler routes. The 81 output
+comparisons on fresh sessions were bitwise equal. The separate Drift
+suite passed 323 host tests and 215 explicitly selected Metal tests.
+
+On Apple Silicon the three release rounds passed 459 comparisons.
+Each cell gives enabled/disabled microseconds per session run, the median
+of three medians. Each comparison used five warmups and 51 alternating-order
+pairs. The previous 21-model measurements are in the history at 00ba3ef38.
 
 | Case | Rewrite | Compiler | Plugin |
 | --- | ---: | ---: | ---: |
-| RoundedProjection-fp16-bias | 349/673 | 361/362 | 368/368 |
-| RoundedProjection-fp16-residual | 366/1044 | 370/376 | 374/376 |
-| SplitGLU-fp16-GeGLU | 315/654 | 317/350 | 315/343 |
-| SplitGLU-fp16-SwiGLU | 311/312 | 317/336 | 316/343 |
-| ProjectedGLU-fp16-GeGLU | 318/969 | 338/361 | 340/357 |
-| ProjectedGLU-fp16-SwiGLU | 326/656 | 328/348 | 336/355 |
-| RoundedProjection-bf16-bias | 356/699 | 357/360 | 361/368 |
-| RoundedProjection-bf16-residual | 351/1011 | 367/375 | 365/375 |
-| SplitGLU-bf16-GeGLU | 306/647 | 318/346 | 318/349 |
-| SplitGLU-bf16-SwiGLU | 319/323 | 312/332 | 323/341 |
-| ProjectedGLU-bf16-GeGLU | 340/1008 | 341/362 | 345/361 |
-| ProjectedGLU-bf16-SwiGLU | 334/666 | 336/350 | 341/358 |
-| DenseSwiGLU-native | 322/648 | 334/412 | 348/370 |
-| DenseSwiGLU-reverse | 342/960 | 354/653 | 357/387 |
-| ScatterElementsPair-shared | 383/637 | 392/394 | 380/383 |
-| ScatterElementsPair-separate | 376/633 | 388/393 | 389/392 |
-| ScatterElementsPair-half | 309/1124 | 311/325 | 332/338 |
-| TensorScatterPair-zero | 349/596 | 374/379 | 368/376 |
-| TensorScatterPair-linear | 378/627 | 386/392 | 382/383 |
-| TensorScatterPair-circular | 379/617 | 385/392 | 380/389 |
-| TensorScatterPair-half | 317/1156 | 322/336 | 340/348 |
+| RoundedProjection-fp16-bias | 340/660 | 356/358 | 363/367 |
+| RoundedProjection-fp16-residual | 346/991 | 361/368 | 371/375 |
+| SplitGLU-fp16-GeGLU | 307/653 | 313/344 | 331/352 |
+| SplitGLU-fp16-SwiGLU | 313/315 | 318/333 | 325/344 |
+| ProjectedGLU-fp16-GeGLU | 319/965 | 335/364 | 339/354 |
+| ProjectedGLU-fp16-SwiGLU | 334/677 | 347/362 | 349/370 |
+| RoundedProjection-bf16-bias | 351/707 | 364/368 | 366/373 |
+| RoundedProjection-bf16-residual | 350/1006 | 367/377 | 369/375 |
+| SplitGLU-bf16-GeGLU | 325/679 | 326/352 | 332/360 |
+| SplitGLU-bf16-SwiGLU | 317/327 | 312/331 | 321/341 |
+| ProjectedGLU-bf16-GeGLU | 323/980 | 347/367 | 352/362 |
+| ProjectedGLU-bf16-SwiGLU | 335/671 | 339/356 | 349/368 |
+| DenseSwiGLU-native | 331/627 | 340/433 | 340/362 |
+| DenseSwiGLU-reverse | 348/1018 | 350/579 | 350/376 |
+| ScatterElementsPair-shared | 383/626 | 385/393 | 383/386 |
+| ScatterElementsPair-separate | 367/621 | 387/388 | 386/391 |
+| ScatterElementsPair-half | 306/1133 | 318/327 | 331/336 |
+| TensorScatterPair-zero | 360/598 | 366/372 | 370/375 |
+| TensorScatterPair-linear | 371/614 | 373/381 | 369/371 |
+| TensorScatterPair-circular | 369/603 | 370/377 | 376/376 |
+| TensorScatterPair-half | 298/1099 | 334/345 | 338/344 |
+| PackedSwiGLU-q4 | 307/894 | 310/324 | 320/330 |
+| PackedSwiGLU-q8 | 317/597 | 315/328 | 332/337 |
+| Q8SwiGLURouter-q8 | 348/640 | 349/361 | 354/365 |
+| Q8GatedProjection-single | 303/603 | 310/313 | 323/320 |
+| Q8GatedProjection-multi | 325/670 | 338/340 | 345/343 |
+| Q8GatedProjection-heads | 291/560 | 305/312 | 320/327 |
+| Q8ProjectionPair-plain | 332/337 | 331/334 | 330/338 |
+| Q8ProjectionPair-biased | 330/636 | 331/338 | 337/350 |
+| Q8ProjectionPair-visible | 576/591 | 571/564 | 333/339 |
+| Q8HalfPair-fp16 | 335/346 | 339/344 | 343/350 |
+| Q8HalfPair-bf16-bias | 336/640 | 341/346 | 343/357 |
+| Q8HalfPair-both | 340/663 | 346/350 | 349/358 |
+| Q8SplitGate-split | 335/652 | 353/368 | 352/367 |
+| Q8QKVGatedProjection-four | 361/662 | 367/375 | 378/384 |
+| Q8QKVGatedProjection-biased | 356/646 | 364/372 | 367/374 |
+| ProjectionPair-1 | 347/881 | 345/511 | 351/403 |
+| ProjectionPair-8 | 345/1089 | 357/676 | 350/588 |
+| GatedRMS-direct | 302/650 | 317/323 | 308/317 |
+| GatedRMS-grouped | 296/930 | 315/326 | 321/326 |
+| GatedRMS-sliced | 287/1173 | 289/302 | 325/337 |
+| RotaryLayout-partial | 299/329 | 302/325 | 304/332 |
+| RotaryLayout-full | 297/320 | 311/323 | 302/317 |
+| RotaryRmsPair-pair | 283/1196 | 291/298 | 294/299 |
+| FlatStreamRMS-flat | 292/860 | 297/320 | 316/328 |
+| ResidualAddRMS-dual | 309/648 | 324/336 | 328/338 |
+| ResidualAddRMS-hidden | 305/662 | 324/332 | 323/330 |
+| ConditionedNgramGate-pre | 301/1989 | 304/346 | 338/378 |
+| ConditionedNgramGate-local | 305/2628 | 312/359 | 336/382 |
+| ConditionedNgramGate-hidden | 278/1965 | 292/329 | 296/331 |
+| NgramIndex-eos | 272/1099 | 285/294 | 288/296 |
 
-Across the 63 enabled sessions per route, median session construction
-took 2.37, 1.97 and 64.54 ms respectively. Median first runs took 8.44,
-8.33 and 8.66 ms. Each process builds the enabled session first, so startup
+Across 153 enabled sessions per route, median session construction took
+1.87, 1.93, 58.13 ms respectively. Median first runs took
+9.06, 9.05, 9.22 ms. Each process builds the enabled session first, so startup
 includes different initialization and cache costs across arms. The script
 reports both arms separately. Small steady-state differences can reflect
 noise. These within-build comparisons do not establish parity across commits.
