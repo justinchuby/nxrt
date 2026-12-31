@@ -4556,3 +4556,38 @@ memory traffic alone.
 Run `cargo test -p nxrt-ep-cpu --lib -- kernels::fused_gemm:: kernels::fused_matmul_bias:: kernels::relu:: kernels::matmul::`
 for the strided 17-channel bias and staged broadcast, NaN, overlapping
 rebinding, narrow rounding, activation and matrix controls.
+
+#### CPU projection placement and rebinding (#6928 P6)
+
+The [Session test](../../crates/nxrt-session/src/hetero/tests/projection_cover.rs)
+uses the classifier's 64 → 256 projection geometry with runtime weights,
+a transposed activation and a pinned Neg consumer. Two ordinary Host CPU
+registrations compete for the unpinned prefix. The first wins. Inspect
+the prepared executors for Transpose and FusedGemm at 1 and 16 rows.
+Exposing the pre-activation sum at 16 rows must retain Relu and return
+the raw sum. The original plan can be priced. Replacing its graph with
+the same node IDs but opposite visibility, or substituting a different
+CPU at the winning ID, must reject pricing.
+
+An accepted consumer that fails compilation must fail sibling creation.
+After retry, two owners start together with independent inputs and
+opposite signs. Each rejects a wrong-rank feed between valid invocations,
+then reproduces the per-element oracle. The consumer compilation count
+stays fixed during replay. The barrier synchronizes entry, without
+assuming OS scheduling or simultaneous kernel execution.
+
+Session owns its outputs. Exercise overlapping storage directly at the
+[CPU binding boundary](../../crates/nxrt-ep-cpu/src/kernels/fused_gemm.rs).
+On one kernel, compare disjoint and overlapping bias, then rebind to
+a transposed left operand and reversed bias at unchanged dimensions.
+The alias must add at least one result buffer relative to identical
+disjoint strides. The workspace tests additionally reject a one-byte
+short loan before publication. These tests cover CPU registrations,
+not cross-device choice or performance.
+
+```sh
+export ORT_DYLIB_PATH=/nonexistent/nxrt-no-ort
+NXRT_HETERO=1 cargo test --locked -p nxrt-session --lib -- projection_cover host_ownership host_views host_retry
+NXRT_HETERO=0 cargo test --locked -p nxrt-session --lib projection_cover
+cargo test --locked -p nxrt-ep-cpu --lib -- kernels::fused_gemm:: kernels::matmul::result_workspace_tests::
+```

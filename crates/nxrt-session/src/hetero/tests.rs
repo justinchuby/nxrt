@@ -79,6 +79,7 @@ mod ordered_fallback;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod pinned_devices;
 mod placement;
+mod projection_cover;
 mod recovery;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod replay;
