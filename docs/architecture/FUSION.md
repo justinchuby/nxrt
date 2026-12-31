@@ -3487,3 +3487,13 @@ ranged from 66.824 to 6476.831 µs. Every case retained one entry, one
 miss and zero evictions. A concurrent build and extreme dispersion
 prevent isolating scheduler cost. This result warrants a quiet repeat
 before changing a production worker threshold.
+
+Repeating after the builds finished preserved the direction. In the same
+order the three Session medians were 2.286 → 1.862, 4.413 → 4.304 and
+26.972 → 100.253 µs. The first two ranges overlap. The last Session ranges
+were 24.529–29.349 and 79.176–134.267 µs. Direct execution also slowed
+from 24.632 to 86.486 µs, with no overlap. All twelve processes/cases
+reported one entry and one miss with no evictions. Keep one worker for
+this probe. The direct result locates a cost below Session but does not
+identify the cost of the scheduling primitive alone. Leave production
+thresholds unchanged pending data on physical CPUs.
