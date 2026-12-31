@@ -128,87 +128,136 @@ impl Default for ImportOptions {
     }
 }
 
+type Product = nxrt_mobius::assembly::ModelArtifact<
+    WeightStore,
+    nxrt_metadata::program::resolve::ResolvedPackage,
+>;
+type Component = nxrt_mobius::assembly::ModelComponent<WeightStore>;
+
+enum Artifact {
+    Bare(Box<Component>),
+    Checked(Box<Product>),
+}
+
 /// Result of importing a PyTorch `.pt2` archive into ONNX IR.
 pub struct ImportedProgram {
     /// Selected model name from `models/<model_name>.json`.
     pub model_name: String,
-    /// Lowered, validated ONNX IR graph (IR version 14, opset 29).
-    pub graph: Graph,
-    /// Weight store associated with `graph` (for session construction and ONNX serialization).
-    pub weights: Arc<WeightStore>,
+    artifact: Artifact,
     /// Public user inputs/outputs and stateful I/O summary.
     pub signature: ProgramSignature,
     /// Paired `(state_input, state_output)` ports for mutated buffers, parameters, and user inputs.
     pub stateful_io: Vec<StatePortPair>,
-    /// Synthesized, validated `CheckedDocument` (populated for stateful models or `MetadataPolicy::Always`).
-    pub inference_metadata: Option<CheckedDocument>,
-    /// Canonical pretty-printed JSON of `inference_metadata`, when present.
-    pub metadata_json: Option<String>,
 }
 
 impl ImportedProgram {
-    /// Transfer the final graph and its original weight owner to the package writer.
-    pub fn into_product(
-        self,
-    ) -> Result<
-        nxrt_mobius::assembly::ModelArtifact<
-            WeightStore,
-            nxrt_metadata::program::resolve::ResolvedPackage,
-        >,
-    > {
-        let doc = self.inference_metadata.ok_or_else(|| {
-            ImportError::MetadataSynthesis(
-                "package needs a declaration, select MetadataPolicy::Always".into(),
-            )
-        })?;
-        ModelAssembly::new(
-            signature::sanitize_ident(&self.model_name),
-            ComponentArtifact::from_graph(self.graph),
-            self.weights,
-        )
-        .finish_program(doc)
-        .map_err(|e| ImportError::MetadataSynthesis(e.to_string()))
+    fn component(&self) -> &Component {
+        match &self.artifact {
+            Artifact::Bare(component) => component,
+            Artifact::Checked(product) => product
+                .single()
+                .expect("PT2 assembly retains its single graph"),
+        }
+    }
+    pub fn graph(&self) -> &Graph {
+        self.component().component().graph()
+    }
+    pub fn weights(&self) -> &Arc<WeightStore> {
+        self.component().weights()
     }
 
-    /// Borrow this imported program as an [`nxrt_loader::Model`] ready for serialization.
-    pub fn to_onnx_model(&self) -> Model<'_> {
+    /// Borrow the immutable product for direct execution or publication.
+    pub fn product(&self) -> Option<&Product> {
+        match &self.artifact {
+            Artifact::Bare(_) => None,
+            Artifact::Checked(product) => Some(product),
+        }
+    }
+    pub fn inference_metadata(&self) -> Option<&CheckedDocument> {
+        self.product()?
+            .metadata()
+            .map(|resolved| resolved.declaration())
+    }
+
+    /// Move the checked graph and its original owner, without reassembly.
+    pub fn into_product(self) -> Result<Product> {
+        match self.artifact {
+            Artifact::Checked(product) => Ok(*product),
+            Artifact::Bare(_) => Err(ImportError::MetadataSynthesis(
+                "package needs a declaration, select MetadataPolicy::Always".into(),
+            )),
+        }
+    }
+
+    /// Detach the graph for editing or a graph-only session. This consumes
+    /// the proof so an edited graph must be assembled again before publication.
+    pub fn into_graph(self) -> (Graph, Arc<WeightStore>) {
+        let component = match self.artifact {
+            Artifact::Bare(c) => *c,
+            Artifact::Checked(product) => {
+                product
+                    .into_single()
+                    .expect("PT2 product has one graph and no side assets")
+                    .0
+            }
+        };
+        let (artifact, weights) = component.into_parts();
+        (artifact.into_parts().0, weights)
+    }
+
+    pub fn metadata_json(&self) -> Result<Option<String>> {
+        self.inference_metadata()
+            .map(|doc| serde_json::to_string_pretty(doc.document()))
+            .transpose()
+            .map_err(|e| ImportError::Encode(format!("serialize program declaration: {e}")))
+    }
+    pub fn to_onnx_model(&self) -> Result<Model<'_>> {
+        Ok(self.model(self.metadata_json()?))
+    }
+    fn model(&self, json: Option<String>) -> Model<'_> {
         let mut meta = ModelMetadata {
-            ir_version: self.graph.ir_version.unwrap_or(DEFAULT_IMPORT_IR_VERSION),
+            ir_version: self.graph().ir_version.unwrap_or(DEFAULT_IMPORT_IR_VERSION),
             producer_name: "onnx-torch-importer".to_string(),
             producer_version: env!("CARGO_PKG_VERSION").to_string(),
             graph_name: self.model_name.clone(),
             ..ModelMetadata::default()
         };
-        if let Some(json) = &self.metadata_json {
+        if let Some(json) = json {
             meta.metadata_props
-                .push(("nxrt.inference_metadata".to_string(), json.clone()));
+                .push(("nxrt.inference_metadata".to_string(), json));
         }
-        Model::new(&self.graph)
+        Model::new(self.graph())
             .with_metadata(meta)
-            .with_weights(&self.weights)
+            .with_weights(self.weights())
     }
 
-    /// Write a named ONNX artifact and bind its embedded workflow to this file.
-    pub fn write_onnx(&self, path: impl AsRef<Path>) -> Result<()> {
+    /// Bind the declaration to the destination exactly once. Return the
+    /// embedded bytes for a matching optional sidecar, or None for bare export.
+    pub fn write_onnx(&self, path: impl AsRef<Path>) -> Result<Option<String>> {
         let path = path.as_ref();
-        let mut model = self.to_onnx_model();
-        if let Some(metadata) = &self.inference_metadata {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| {
-                    ImportError::Encode(format!(
-                        "use a UTF-8 artifact name for workflow metadata: {}",
-                        path.display()
-                    ))
-                })?;
-            let json = metadata
-                .single_graph_json(&signature::sanitize_ident(&self.model_name), name)
-                .map_err(|e| ImportError::Encode(e.to_string()))?;
-            model.metadata.metadata_props = vec![("nxrt.inference_metadata".into(), json)];
-        }
+        let json = if let Some(product) = self.product() {
+            let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+                ImportError::Encode(format!("use a UTF-8 artifact name for {}", path.display()))
+            })?;
+            let doc = product
+                .metadata()
+                .expect("checked PT2 product")
+                .declaration();
+            Some(
+                doc.single_graph_json(product.primary_id(), name)
+                    .map_err(|e| ImportError::Encode(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let model = self.model(json);
         write_model(&model, path)
-            .map_err(|err| ImportError::Encode(format!("write {}: {err}", path.display())))
+            .map_err(|e| ImportError::Encode(format!("write {}: {e}", path.display())))?;
+        Ok(model
+            .metadata
+            .metadata_props
+            .into_iter()
+            .find_map(|(key, json)| (key == "nxrt.inference_metadata").then_some(json)))
     }
 
     /// Access the initial default tensors attached as ONNX IR >= 4 overridable initializers
@@ -217,13 +266,13 @@ impl ImportedProgram {
         self.stateful_io
             .iter()
             .map(|pair| {
-                let tensor = self
-                    .graph
-                    .initializer(pair.input_value)
-                    .and_then(|wref| match wref {
-                        WeightRef::Inline(td) => Some(td),
-                        _ => None,
-                    });
+                let tensor =
+                    self.graph()
+                        .initializer(pair.input_value)
+                        .and_then(|wref| match wref {
+                            WeightRef::Inline(td) => Some(td),
+                            _ => None,
+                        });
                 (pair, tensor)
             })
             .collect()
@@ -382,40 +431,23 @@ fn import_from_archive<R: Read + Seek>(
         ComponentArtifact::from_graph(graph),
         Arc::new(prepared.weights),
     );
-    let (component, inference_metadata) = if let Some(doc) = declaration {
-        let (component, plan) = assembly
-            .finish_program(doc)
-            .and_then(|m| m.into_single())
-            .map_err(assembly_error)?;
-        (component, plan.map(|p| p.declaration().clone()))
-    } else {
-        (
+    let artifact = match declaration {
+        Some(doc) => Artifact::Checked(Box::new(
+            assembly.finish_program(doc).map_err(assembly_error)?,
+        )),
+        None => Artifact::Bare(Box::new(
             assembly
                 .finish()
                 .and_then(|m| m.into_single())
                 .map_err(assembly_error)?
                 .0,
-            None,
-        )
+        )),
     };
-    let (component, weights) = component.into_parts();
-    let (graph, _) = component.into_parts();
-    let metadata_json = inference_metadata
-        .as_ref()
-        .map(|doc| serde_json::to_string_pretty(doc.document()))
-        .transpose()
-        .map_err(|error| {
-            ImportError::MetadataSynthesis(format!("serialize canonical workflow: {error}"))
-        })?;
-
     let stateful_io = sig.state_pairs.clone();
     Ok(ImportedProgram {
         model_name,
-        graph,
-        weights,
+        artifact,
         signature: sig,
         stateful_io,
-        inference_metadata,
-        metadata_json,
     })
 }

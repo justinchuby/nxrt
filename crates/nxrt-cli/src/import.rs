@@ -237,10 +237,10 @@ impl ImportArgs {
             return Ok(());
         }
         let output = output.ok_or("specify --output, --package or --package-dir")?;
-        imported.write_onnx(&output).map_err(|e| e.to_string())?;
+        let published = imported.write_onnx(&output).map_err(|e| e.to_string())?;
         println!("Wrote ONNX model to {}", output.display());
         if let Some(meta_path) = metadata_out
-            && let Some(json) = &imported.metadata_json
+            && let Some(json) = published
         {
             std::fs::write(&meta_path, json).map_err(|e| {
                 format!("failed to write metadata to '{}': {e}", meta_path.display())

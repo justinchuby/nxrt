@@ -237,7 +237,7 @@ fn scoped_torch_lowering_reopens_portable_graph_for_native_cpu() {
     for (name, count) in [("Swish", 1), ("Mul", 1)] {
         assert_eq!(
             program
-                .graph
+                .graph()
                 .nodes()
                 .values()
                 .filter(|node| node.op_type == name)
@@ -247,13 +247,13 @@ fn scoped_torch_lowering_reopens_portable_graph_for_native_cpu() {
     }
     assert!(
         program
-            .graph
+            .graph()
             .nodes()
             .values()
             .all(|node| node.is_default_domain())
     );
-    assert!(program.inference_metadata.is_none());
-    let bytes = nxrt_loader::encode_model(&program.to_onnx_model()).unwrap();
+    assert!(program.inference_metadata().is_none());
+    let bytes = nxrt_loader::encode_model(&program.to_onnx_model().unwrap()).unwrap();
     drop((program, hooks, source));
     let mut session = InferenceSession::builder()
         .model_bytes(bytes)
@@ -413,13 +413,13 @@ fn archive_prefix_multi_model_and_selection_errors() {
     )
     .unwrap();
     assert_eq!(imported.model_name, "encoder");
-    assert_eq!(imported.graph.ir_version, None);
+    assert_eq!(imported.graph().ir_version, None);
     assert_eq!(
-        imported.to_onnx_model().metadata.ir_version,
+        imported.to_onnx_model().unwrap().metadata.ir_version,
         DEFAULT_IMPORT_IR_VERSION
     );
     assert_eq!(
-        imported.graph.opset_imports().get(""),
+        imported.graph().opset_imports().get(""),
         Some(&DEFAULT_IMPORT_OPSET_VERSION)
     );
 }
@@ -491,8 +491,8 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
             )
             .unwrap();
             assert!(imported.stateful_io.is_empty());
-            assert!(imported.inference_metadata.is_none());
-            let graph = &imported.graph;
+            assert!(imported.inference_metadata().is_none());
+            let graph = imported.graph();
             assert_eq!(graph.opset_import(""), Some(29));
             if !optimize {
                 assert_eq!(graph.nodes().len(), 1 + usize::from(with_bias));
@@ -515,7 +515,7 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
                     assert_eq!(graph.value(b).name.as_deref(), Some("bias"));
                     let b = graph.initializer(b).unwrap();
                     assert_eq!((b.dtype(), b.dims()), (DataType::Float32, &[4][..]));
-                    assert_eq!(imported.weights.bytes(b), Some(bias.as_slice()));
+                    assert_eq!(imported.weights().bytes(b), Some(bias.as_slice()));
                     graph.node(graph.value(projected).producer().unwrap())
                 } else {
                     last
@@ -529,10 +529,11 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
                 assert_eq!(graph.value(w).name.as_deref(), Some("weight"));
                 let w = graph.initializer(w).unwrap();
                 assert_eq!((w.dtype(), w.dims()), (DataType::Float32, &[4, 3][..]));
-                assert_eq!(imported.weights.bytes(w), Some(weight.as_slice()));
+                assert_eq!(imported.weights().bytes(w), Some(weight.as_slice()));
             }
+            let (graph, weights) = imported.into_graph();
             let mut session = InferenceSession::builder()
-                .model_graph(imported.graph, imported.weights)
+                .model_graph(graph, weights)
                 .device(DevicePreference::Cpu)
                 .execution_provider(std::sync::Arc::new({
                     let cpu = nxrt_session::CpuExecutionProvider::initialized_with_resources(
@@ -564,7 +565,7 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
             },
         )
         .unwrap();
-        let metadata = always.inference_metadata.as_ref().unwrap();
+        let metadata = always.inference_metadata().unwrap();
         let doc = metadata.document();
         assert!(doc.state.is_empty());
         assert_eq!(
@@ -577,6 +578,7 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
         assert!(doc.programs["run"].outputs.contains_key("output_0_out"));
         let embedded = always
             .to_onnx_model()
+            .unwrap()
             .metadata
             .metadata_props
             .into_iter()
@@ -584,6 +586,19 @@ fn dense_linear_opset29_preserves_parameters_and_native_results() {
             .unwrap();
         let parsed = program::parse(&embedded, Limits::default()).unwrap();
         assert_eq!(parsed.document(), doc);
+        // Both publication paths must retain the checked plan and backing.
+        let resolved = always.product().unwrap().metadata().unwrap();
+        let plan = std::ptr::from_ref(resolved.program("run").unwrap());
+        let owner = always.weights().clone();
+        let moved = always.into_product().unwrap();
+        assert_eq!(
+            plan,
+            std::ptr::from_ref(moved.metadata().unwrap().program("run").unwrap())
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &owner,
+            moved.single().unwrap().weights()
+        ));
     }
 }
 
@@ -701,7 +716,7 @@ fn shared_forward_conv_preserves_raw_onnx_and_native_results() {
     let symmetric = authored(&[0, 1], true);
     let asymmetric = authored(&[0, 0], false);
     for (graph, wrapped, pads, input_count) in [
-        (&imported.graph, true, [0, 1, 0, 1], 3),
+        (imported.graph(), true, [0, 1, 0, 1], 3),
         (&symmetric, false, [0, 1, 0, 1], 3),
         (&asymmetric, false, [0, 0, 0, 1], 2),
     ] {
@@ -868,7 +883,7 @@ fn shared_forward_conv_defers_unknown_input_and_bias_ranks() {
     .unwrap();
     // Neither Neg output has FX shape metadata. X is already batched, and the
     // bias still needs its source Cast before inference resolves the ranks.
-    let graph = &imported.graph;
+    let graph = imported.graph();
     let conv = graph
         .nodes()
         .values()
@@ -967,7 +982,7 @@ fn shared_sdpa_preserves_raw_onnx_and_native_rank_geometry() {
         .unwrap();
         graph.output("out", &out).unwrap();
         let graph = graph.finish().unwrap();
-        for (g, causal_attr) in [(&imported.graph, Some(0)), (&graph, None)] {
+        for (g, causal_attr) in [(imported.graph(), Some(0)), (&graph, None)] {
             let node = g
                 .nodes()
                 .values()
@@ -1053,7 +1068,7 @@ fn sdpa_scale_outside_positive_f32_uses_torch_math_fallback() {
         .unwrap();
         assert!(
             !imported
-                .graph
+                .graph()
                 .nodes()
                 .values()
                 .any(|n| n.op_type == "Attention"),
@@ -1130,7 +1145,7 @@ fn shared_activations_preserve_raw_onnx_and_native_results() {
         let out = activation.forward(&mut graph.ops(), x).unwrap();
         graph.output("out", &out).unwrap();
         let graph = graph.finish().unwrap();
-        for g in [&imported.graph, &graph] {
+        for g in [imported.graph(), &graph] {
             let node = g
                 .nodes()
                 .values()
@@ -1265,8 +1280,8 @@ fn rms_norm_shared_opset29_and_native_results() {
         },
     )
     .unwrap();
-    let torch_node = rms_norm_node(&torch.graph, eps);
-    let &[x_id, scale_id] = torch.graph.inputs() else {
+    let torch_node = rms_norm_node(torch.graph(), eps);
+    let &[x_id, scale_id] = torch.graph().inputs() else {
         panic!("expected runtime input and scale")
     };
     assert_eq!(torch_node.inputs(), &[Some(x_id), Some(scale_id)]);
@@ -1339,21 +1354,25 @@ fn rms_norm_torch_keeps_dynamic_unit_scale_and_mixed_precision() {
             },
         )
         .unwrap();
-        let node = rms_norm_node(&torch.graph, f32::EPSILON);
+        let node = rms_norm_node(torch.graph(), f32::EPSILON);
         let &[Some(input), Some(scale)] = node.inputs() else {
             panic!("expected input and scale")
         };
-        let producer = |id| torch.graph.node(torch.graph.value(id).producer().unwrap());
-        assert_eq!(torch.graph.value(input).dtype(), DataType::Float32);
-        assert_eq!(torch.graph.value(scale).dtype(), DataType::Float32);
+        let producer = |id| {
+            torch
+                .graph()
+                .node(torch.graph().value(id).producer().unwrap())
+        };
+        assert_eq!(torch.graph().value(input).dtype(), DataType::Float32);
+        assert_eq!(torch.graph().value(scale).dtype(), DataType::Float32);
         if scale_dtype.is_some() {
             assert_eq!(producer(input).op_type, "Cast");
-            let &[_, w] = torch.graph.inputs() else {
+            let &[_, w] = torch.graph().inputs() else {
                 panic!("expected runtime input and scale")
             };
             assert_eq!(scale, w);
-            let y = torch.graph.outputs()[0];
-            assert_eq!(torch.graph.value(y).dtype(), DataType::Float16);
+            let y = torch.graph().outputs()[0];
+            assert_eq!(torch.graph().value(y).dtype(), DataType::Float16);
             assert_eq!(producer(y).op_type, "Cast");
             assert_eq!(producer(y).inputs(), node.outputs());
         } else {
@@ -1454,7 +1473,7 @@ fn layer_norm_shared_opset29_and_native_results() {
     let expected = [3. * rstd + 0.25, -0.5, rstd + 1.25, 0.25, -0.5, 1.25];
 
     let torch = import_native_layer_norm(true, epsilon);
-    let graph = &torch.graph;
+    let graph = torch.graph();
     let node = layer_norm_node(graph, -1, epsilon);
     let &[x, w, b] = graph.inputs() else {
         panic!("expected Torch inputs x, scale, and bias")
@@ -1563,7 +1582,7 @@ fn layer_norm_shared_opset29_and_native_results() {
 #[test]
 fn layer_norm_torch_keeps_shape_derived_scale_and_fx_stat_casts() {
     let torch = import_native_layer_norm(false, 0.25);
-    let graph = &torch.graph;
+    let graph = torch.graph();
     let node = layer_norm_node(graph, -2, 0.25);
     let &[Some(x), Some(unit)] = node.inputs() else {
         panic!("expected unit scale with no bias input")
@@ -1627,14 +1646,14 @@ fn rms_norm_torch_double_stays_outside_the_float_stash() {
     .unwrap();
     assert!(
         !torch
-            .graph
+            .graph()
             .nodes()
             .values()
             .any(|node| node.op_type == "RMSNormalization")
     );
     assert!(
         torch
-            .graph
+            .graph()
             .nodes()
             .values()
             .any(|node| node.op_type == "ReduceMean")
@@ -1644,8 +1663,9 @@ fn rms_norm_torch_double_stays_outside_the_float_stash() {
     let x = [3e19_f64, -4e19, 2e19, 1e-8, -2e-8, 3e-8];
     let bytes: Vec<_> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     let input = Tensor::from_raw(DataType::Float64, vec![2, 3], &bytes).unwrap();
+    let (graph, weights) = torch.into_graph();
     let mut session = InferenceSession::builder()
-        .model_graph(torch.graph, torch.weights)
+        .model_graph(graph, weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1702,7 +1722,7 @@ fn dense_linear_symbolic_runtime_weights_widen_before_projection_and_bias_add() 
         },
     )
     .unwrap();
-    let graph = &imported.graph;
+    let graph = imported.graph();
     let &[xid, wid, bid] = graph.inputs() else {
         panic!("expected runtime x, w and b")
     };
@@ -1774,8 +1794,9 @@ fn dense_linear_keeps_half_precision_rounding_before_bias() {
             },
         )
         .unwrap();
+        let (graph, weights) = imported.into_graph();
         let mut session = InferenceSession::builder()
-            .model_graph(imported.graph, imported.weights)
+            .model_graph(graph, weights)
             .device(DevicePreference::Cpu)
             .execution_provider(std::sync::Arc::new({
                 let cpu = nxrt_session::CpuExecutionProvider::initialized_with_resources(
@@ -1881,7 +1902,7 @@ fn dense_linear_does_not_absorb_scaled_addmm() {
         },
     )
     .unwrap();
-    let graph = &imported.graph;
+    let graph = imported.graph();
     let node = graph.node(graph.value(graph.outputs()[0]).producer().unwrap());
     assert_eq!(node.op_type, "Gemm");
     assert_eq!(node.inputs().len(), 3);
@@ -2181,11 +2202,11 @@ fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip()
     let bytes = b.build();
 
     let imported = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    assert_eq!(imported.graph.ir_version, None);
-    assert_eq!(imported.graph.opset_imports().get(""), Some(&29));
+    assert_eq!(imported.graph().ir_version, None);
+    assert_eq!(imported.graph().opset_imports().get(""), Some(&29));
     // The affine Linear keeps its bias in C. The bias-free packed
     // projection predicate would reject this valid three-input Gemm.
-    let graph = &imported.graph;
+    let graph = imported.graph();
     let gemm = graph
         .nodes()
         .values()
@@ -2204,7 +2225,7 @@ fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip()
             .all(|node| !matches!(node.op_type.as_str(), "Transpose" | "MatMul" | "Add"))
     );
     assert!(imported.stateful_io.is_empty());
-    assert!(imported.inference_metadata.is_none());
+    assert!(imported.inference_metadata().is_none());
 
     // Round-trip via `.onnx` file and verify IR 14 + opset 29 + identical execution!
     let tmp_onnx = std::env::temp_dir().join("onnx_torch_importer_test_mlp.onnx");
@@ -2513,8 +2534,8 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
     let imported = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
 
     // 1. Verify opset 29 and overridable initializers without an ONNX IR header.
-    assert_eq!(imported.graph.ir_version, None);
-    assert_eq!(imported.graph.opset_imports().get(""), Some(&29));
+    assert_eq!(imported.graph().ir_version, None);
+    assert_eq!(imported.graph().opset_imports().get(""), Some(&29));
     assert_eq!(imported.stateful_io.len(), 1);
     let pair = &imported.stateful_io[0];
     assert_eq!(pair.fqn, "acc");
@@ -2522,10 +2543,10 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
     assert_eq!(pair.output_name, "state_out_acc");
     assert!(pair.has_initial_tensor);
 
-    let overridable: Vec<_> = imported.graph.overridable_initializer_inputs().collect();
+    let overridable: Vec<_> = imported.graph().overridable_initializer_inputs().collect();
     assert_eq!(overridable, vec![pair.input_value]);
     assert!(
-        !imported.graph.is_constant_initializer(pair.input_value),
+        !imported.graph().is_constant_initializer(pair.input_value),
         "mutated buffer input must NOT be treated as a constant initializer"
     );
 
@@ -2539,17 +2560,16 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
 
     // 2. Verify synthesized InferenceMetadata parses and validates cleanly!
     let meta = imported
-        .inference_metadata
-        .as_ref()
+        .inference_metadata()
         .expect("stateful model must emit InferenceMetadata");
     let json_str = imported
-        .metadata_json
-        .as_ref()
+        .metadata_json()
+        .unwrap()
         .expect("metadata_json must be populated");
     let reparsed =
-        program::parse(json_str, Limits::default()).expect("metadata JSON must re-parse cleanly");
+        program::parse(&json_str, Limits::default()).expect("metadata JSON must re-parse cleanly");
     let renamed = std::env::temp_dir().join(format!("renamed-{}.onnx.json", std::process::id()));
-    imported.write_onnx(&renamed).unwrap();
+    let published = imported.write_onnx(&renamed).unwrap().unwrap();
     let props = nxrt_loader::read_model_metadata_props(&renamed).unwrap();
     std::fs::remove_file(&renamed).unwrap();
     let embedded = &props
@@ -2557,6 +2577,7 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         .find(|(k, _)| k == "nxrt.inference_metadata")
         .unwrap()
         .1;
+    assert_eq!(embedded, &published);
     assert!(embedded.contains(renamed.file_name().unwrap().to_str().unwrap()));
     assert!(!json_str.contains(renamed.file_name().unwrap().to_str().unwrap()));
     let doc = reparsed.document();
@@ -2634,7 +2655,7 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         },
     )
     .unwrap();
-    let h_meta = hinted.inference_metadata.unwrap();
+    let h_meta = hinted.inference_metadata().unwrap();
     let params = h_meta.document().interfaces["feedback"]
         .parameters
         .as_ref()
@@ -2658,8 +2679,8 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         },
     )
     .unwrap();
-    assert!(disabled.inference_metadata.is_none());
-    assert!(disabled.metadata_json.is_none());
+    assert!(disabled.inference_metadata().is_none());
+    assert!(disabled.metadata_json().unwrap().is_none());
     assert_eq!(disabled.stateful_io[0].output_name, "state_out_acc");
     assert!(disabled.initial_state_tensors()[0].1.is_some());
 
@@ -2915,7 +2936,7 @@ fn rejects_corrupted_weight_crc32_and_preserves_graph_owned_state() {
         &nan.initial_state_tensors()[0].1.unwrap().data[..],
         f32_bytes_le(&[f32::NAN, 1.0])
     );
-    program::parse(nan.metadata_json.as_ref().unwrap(), Limits::default()).unwrap();
+    program::parse(&nan.metadata_json().unwrap().unwrap(), Limits::default()).unwrap();
 
     // Uniform nonzero defaults also remain in the actual initializer.
     let mut b3 = Pt2FixtureBuilder::new("package/");
@@ -3099,7 +3120,7 @@ fn emits_and_executes_native_opset29_ops_and_4d_gqa_attention() {
     b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
     let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
     let ops: Vec<&str> = imported
-        .graph
+        .graph()
         .nodes()
         .values()
         .map(|n| n.op_type.as_str())
@@ -3188,7 +3209,7 @@ fn emits_and_executes_native_opset29_ops_and_4d_gqa_attention() {
     );
     let gqa_imp = import_pt2_bytes(&gb.build(), &ImportOptions::default()).unwrap();
     let gqa_ops: Vec<&str> = gqa_imp
-        .graph
+        .graph()
         .nodes()
         .values()
         .map(|n| n.op_type.as_str())
@@ -3235,7 +3256,7 @@ fn unflatten_copies_the_prefix_only_for_positive_last_axis_splits() {
         let mut b = Pt2FixtureBuilder::new("package/");
         b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
         let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-        let nodes = imported.graph.nodes();
+        let nodes = imported.graph().nodes();
         let reshape = nodes.values().find(|n| n.op_type == "Reshape").unwrap();
         if copy {
             assert_eq!(nodes.len(), 1);
@@ -3286,7 +3307,7 @@ fn flatten_uses_one_node_for_matrix_and_vector_results() {
         let mut b = Pt2FixtureBuilder::new("package/");
         b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
         let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-        let nodes = imported.graph.nodes();
+        let nodes = imported.graph().nodes();
         assert_eq!(nodes.len(), 1);
         let node = nodes.values().next().unwrap();
         if let Some(axis) = axis {
@@ -3387,7 +3408,7 @@ fn boolean_selection_flattens_only_full_masks_and_expands_only_for_broadcast() {
         let mut b = Pt2FixtureBuilder::new("package/");
         b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
         let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-        let nodes = imported.graph.nodes();
+        let nodes = imported.graph().nodes();
         assert_eq!(
             nodes.values().filter(|n| n.op_type == "Expand").count(),
             expands
@@ -3484,7 +3505,7 @@ fn opset29_imports_private_gates_and_floor_remainders() {
     b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
     let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
     let ops: Vec<_> = imported
-        .graph
+        .graph()
         .nodes()
         .values()
         .map(|n| n.op_type.as_str())
@@ -4165,7 +4186,7 @@ fn flash_dead_slots_efficient_attn_negative_scale_and_cpu_flash_lse() {
     );
     let imp = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
     let ops: Vec<&str> = imp
-        .graph
+        .graph()
         .nodes()
         .values()
         .map(|n| n.op_type.as_str())
@@ -4661,10 +4682,10 @@ fn math_alpha_empty_dims_int8_scatter_gn_and_complex_copy() {
     let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
     assert_eq!(imported.signature.user_outputs[13].dtype, DataType::Float64);
 
-    let src = imported.graph.inputs()[9];
+    let src = imported.graph().inputs()[9];
     assert!(
         imported
-            .graph
+            .graph()
             .nodes()
             .values()
             .any(|n| n.op_type == "ScatterElements" && n.inputs()[2] == Some(src))
@@ -4852,7 +4873,7 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
     let imp0 = import_pt2_bytes(&b0.build(), &ImportOptions::default()).unwrap();
     assert!(
         !imp0
-            .graph
+            .graph()
             .nodes()
             .values()
             .any(|n| n.op_type == "Attention"),
@@ -4879,7 +4900,7 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
         &json!({"config": {}}),
     );
     let imported = import_pt2_bytes(&fixture.build(), &ImportOptions::default()).unwrap();
-    let nodes = imported.graph.nodes();
+    let nodes = imported.graph().nodes();
     assert!(
         !nodes
             .values()
@@ -4891,7 +4912,10 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
         Some(0)
     );
     assert_eq!(
-        imported.graph.value(attention.inputs()[3].unwrap()).dtype(),
+        imported
+            .graph()
+            .value(attention.inputs()[3].unwrap())
+            .dtype(),
         nxrt_ir::DataType::Bool
     );
     let mut session = native_cpu_session(imported);
@@ -5000,7 +5024,7 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
     );
     let imp1 = import_pt2_bytes(&b1.build(), &ImportOptions::default()).unwrap();
     assert_eq!(
-        imp1.graph
+        imp1.graph()
             .nodes()
             .values()
             .filter(|n| n.op_type == "Attention")
@@ -5158,11 +5182,11 @@ fn embedding_shared_opset29_and_native_results() {
             },
         )
         .unwrap();
-        let node = gather(&torch.graph);
-        assert_eq!(node.inputs()[0], Some(torch.graph.inputs()[0]));
+        let node = gather(torch.graph());
+        assert_eq!(node.inputs()[0], Some(torch.graph().inputs()[0]));
         let index = node.inputs()[1].unwrap();
-        assert_eq!(torch.graph.value(index).dtype(), gather_dtype);
-        assert_eq!(index == torch.graph.inputs()[1], source_dtype != 3);
+        assert_eq!(torch.graph().value(index).dtype(), gather_dtype);
+        assert_eq!(index == torch.graph().inputs()[1], source_dtype != 3);
 
         let output = native_cpu_session(torch)
             .run(&[("table", &table), ("ids", indices)])
@@ -5286,7 +5310,7 @@ fn embedding_renorm_keeps_index_width_and_prefix() {
         let mut b = Pt2FixtureBuilder::new("package/");
         b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
         let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-        let nodes = imported.graph.nodes();
+        let nodes = imported.graph().nodes();
         assert!(nodes.values().any(|n| n.op_type == "ScatterND"));
         assert!(
             !nodes
@@ -5341,7 +5365,7 @@ fn advanced_indexing_broadcasts_only_missing_dimensions() {
         let mut b = Pt2FixtureBuilder::new("package/");
         b.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
         let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-        let nodes = imported.graph.nodes();
+        let nodes = imported.graph().nodes();
         assert!(
             !nodes
                 .values()
@@ -5423,7 +5447,7 @@ fn unique_inverse_only_restores_flattened_non_vectors() {
         let mut b = Pt2FixtureBuilder::new("package/");
         b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
         let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-        let nodes = imported.graph.nodes();
+        let nodes = imported.graph().nodes();
         assert!(nodes.values().any(|n| n.op_type == "Unique"));
         if axis.is_some() || shape.len() == 1 {
             assert_eq!(nodes.len(), 1);
@@ -5511,7 +5535,7 @@ fn log_corrections_survive_below_float32_unit_roundoff() {
         let mut b = Pt2FixtureBuilder::new("package/");
         b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
         let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-        let nodes = imported.graph.nodes();
+        let nodes = imported.graph().nodes();
         assert_eq!(nodes.values().filter(|n| n.op_type == "Log1p").count(), 1);
         assert!(!nodes.values().any(|n| n.op_type == "Log"));
         let mut session = native_cpu_session(imported);
@@ -5560,7 +5584,7 @@ fn one_hot_uses_native_depth_and_typed_values() {
             continue;
         }
         let imported = imported.unwrap();
-        let nodes = imported.graph.nodes();
+        let nodes = imported.graph().nodes();
         assert!(nodes.values().any(|n| n.op_type == "OneHot"));
         assert_eq!(nodes.len(), if classes == Some(3) { 1 } else { 3 });
         let mut session = native_cpu_session(imported);
@@ -5626,7 +5650,7 @@ fn roll_uses_static_offsets_or_one_floor_mod() {
         let imported = import(&ep).unwrap();
         let count = |op: &str| {
             imported
-                .graph
+                .graph()
                 .nodes()
                 .values()
                 .filter(|n| n.op_type == op)

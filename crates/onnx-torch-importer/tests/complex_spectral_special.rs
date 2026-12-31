@@ -498,17 +498,17 @@ fn fft_rfft_irfft_and_windows_emit_native_opset29_ops() {
         ],
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    assert!(has_op(&prog.graph, "DFT"));
-    assert!(has_op(&prog.graph, "HannWindow"));
+    assert!(has_op(prog.graph(), "DFT"));
+    assert!(has_op(prog.graph(), "HannWindow"));
     assert!(
-        prog.graph.nodes().iter().any(|(_, n)| {
+        prog.graph().nodes().iter().any(|(_, n)| {
             n.op_type == "HammingWindow"
                 && n.attr("alpha").and_then(|a| a.as_float()) == Some(0.54)
                 && n.attr("beta").and_then(|a| a.as_float()) == Some(0.46)
         }),
         "aten.hamming_window must emit native opset-29 HammingWindow(alpha=0.54, beta=0.46)"
     );
-    assert!(has_op(&prog.graph, "BlackmanWindow"));
+    assert!(has_op(prog.graph(), "BlackmanWindow"));
 
     {
         let signal: Vec<f32> = (0..16).map(|i| (i as f32 * 0.37).sin()).collect();
@@ -550,7 +550,7 @@ fn stft_emits_native_stft_op_and_executes() {
         vec![("y", 7, &[1, 3, 3, 2])],
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    assert!(has_op(&prog.graph, "STFT"));
+    assert!(has_op(prog.graph(), "STFT"));
 
     {
         let x = Tensor::from_f32(&[1, 8], &[1.0; 8]).unwrap();
@@ -670,7 +670,7 @@ fn special_functions_match_reference_values() {
         ],
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    assert!(has_op(&prog.graph, "Erf"));
+    assert!(has_op(prog.graph(), "Erf"));
 
     {
         let x = Tensor::from_f32(&[3], &[0.0, 1.0, 2.0]).unwrap();
@@ -749,7 +749,7 @@ fn onnx_symbolic_passthrough_decodes_attrs_and_executes() {
     ]);
     let bytes = build_stateless_pt2(&[("x", 7, &[3])], &["y"], nodes, vec![("y", 7, &[3])]);
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    assert!(has_op(&prog.graph, "Elu"));
+    assert!(has_op(prog.graph(), "Elu"));
 
     {
         let x = Tensor::from_f32(&[3], &[-1.0, 0.0, 2.0]).unwrap();
@@ -888,9 +888,9 @@ fn linalg_std_and_core_gaps_execute_accurately() {
         ],
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    assert!(has_op(&prog.graph, "Det"));
-    assert!(has_op(&prog.graph, "Einsum"));
-    assert!(has_op(&prog.graph, "ReduceL2"));
+    assert!(has_op(prog.graph(), "Det"));
+    assert!(has_op(prog.graph(), "Einsum"));
+    assert!(has_op(prog.graph(), "ReduceL2"));
 
     {
         // m = [[1, 2], [3, 4]] -> det = -2, ||m||_2 = sqrt(30)
@@ -1007,7 +1007,12 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
     // 0. Default ImportOptions (`zero_copy_mmap: false`) decodes owned WeightRef::Inline even for
     //    on-disk STORED archives so callers may delete/mutate the `.pt2` file after import.
     let imported_default = import_pt2(&stored_path, &ImportOptions::default()).unwrap();
-    let (_, default_ref) = imported_default.graph.initializers().iter().next().unwrap();
+    let (_, default_ref) = imported_default
+        .graph()
+        .initializers()
+        .iter()
+        .next()
+        .unwrap();
     assert!(
         matches!(default_ref, WeightRef::Inline(_)),
         "default import_pt2 must produce safe owned WeightRef::Inline weights"
@@ -1021,7 +1026,7 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
     };
     let imported_stored = import_pt2(&stored_path, &mmap_opts).unwrap();
     let (&w_vid, w_ref) = imported_stored
-        .graph
+        .graph()
         .initializers()
         .iter()
         .next()
@@ -1040,11 +1045,11 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
             assert_eq!(*dtype, DataType::Float32);
             assert_eq!(dims, &[4]);
             let mapped = imported_stored
-                .weights
+                .weights()
                 .bytes(w_ref)
                 .expect("mmap bytes must resolve zero-copy");
             assert_eq!(mapped, f32_bytes_le(&w_vals).as_slice());
-            assert_eq!(imported_stored.weights.weights.get(&w_vid), Some(w_ref));
+            assert_eq!(imported_stored.weights().weights.get(&w_vid), Some(w_ref));
         }
         other => panic!("expected WeightRef::External for on-disk STORED weight, got {other:?}"),
     }
@@ -1101,7 +1106,7 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
     // 3. On-disk DEFLATE archive with `zero_copy_mmap: true` -> clean fallback to WeightRef::Inline!
     let imported_deflated = import_pt2(&deflated_path, &mmap_opts).unwrap();
     let (_, def_ref) = imported_deflated
-        .graph
+        .graph()
         .initializers()
         .iter()
         .next()
@@ -1113,7 +1118,7 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
 
     // 4. In-memory bytes import of STORED archive -> clean fallback to WeightRef::Inline!
     let imported_mem = import_pt2_bytes(&stored_bytes, &mmap_opts).unwrap();
-    let (_, mem_ref) = imported_mem.graph.initializers().iter().next().unwrap();
+    let (_, mem_ref) = imported_mem.graph().initializers().iter().next().unwrap();
     assert!(
         matches!(mem_ref, WeightRef::Inline(_)),
         "expected WeightRef::Inline fallback for in-memory bytes import"
@@ -1162,8 +1167,8 @@ fn symbolic_domain_normalization_opset29_preservation_and_conflicts() {
     ]);
     let ok_bytes = build_stateless_pt2(&[("x", 7, &[3])], &["y"], ok_nodes, vec![("y", 7, &[3])]);
     let prog = import_pt2_bytes(&ok_bytes, &ImportOptions::default()).unwrap();
-    assert_eq!(prog.graph.opset_imports().get(""), Some(&29));
-    assert!(!prog.graph.opset_imports().contains_key("ai.onnx"));
+    assert_eq!(prog.graph().opset_imports().get(""), Some(&29));
+    assert!(!prog.graph().opset_imports().contains_key("ai.onnx"));
 
     // 2. Legacy incompatible default-domain schema (`Squeeze` with `axes` attr at opset 11) is rejected.
     let bad_legacy = json!([
@@ -1805,18 +1810,18 @@ fn linalg_std_and_core_edge_cases() {
     );
     let struct_prog = import_pt2_bytes(&struct_bytes, &ImportOptions::default()).unwrap();
     assert!(
-        has_op(&struct_prog.graph, "Range"),
+        has_op(struct_prog.graph(), "Range"),
         "large unfold must emit Range instead of materializing an oversized static index table"
     );
     // Verify the first MatMul in multi_dot produces [2, 2] (b @ c), NOT [1000, 1000] (a @ b)!
     let matmul_shapes: Vec<Vec<usize>> = struct_prog
-        .graph
+        .graph()
         .nodes()
         .iter()
         .filter(|(_, n)| n.op_type == "MatMul")
         .map(|(_, n)| {
             struct_prog
-                .graph
+                .graph()
                 .value(n.outputs()[0].unwrap())
                 .shape()
                 .iter()
@@ -2053,7 +2058,7 @@ fn ldexp_fp16_hamming_int64_gradient_bessel_k_and_negative_zeta() {
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     // Verify Hurwitz zeta computes dynamic Ceil trip count rather than a fixed cap.
-    assert!(has_op(&prog.graph, "Ceil"));
+    assert!(has_op(prog.graph(), "Ceil"));
 
     {
         let ld_x = Tensor::from_f32(&[2], &[1.0, 0.5]).unwrap();
@@ -2171,7 +2176,7 @@ fn float64_hamming_window_custom_non_f32_alpha_and_default_native() {
         vec![("ham_huge", 8, &[4]), ("ham_f64_def", 8, &[4])],
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    assert!(prog.graph.nodes().iter().any(|(_, n)| {
+    assert!(prog.graph().nodes().iter().any(|(_, n)| {
         n.op_type == "HammingWindow" && n.attr("alpha").is_none() && n.attr("beta").is_none()
     }));
 
