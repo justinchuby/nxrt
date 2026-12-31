@@ -189,6 +189,7 @@ graph {
         &json!({"schema_version":"v2","package":{"tokenizer":{"vocab_size":3}},
         "extensions":{(completion::ID):{"version":"1","requirement":"ignorable","config":{
           "ids":"ids","logits":"logits","max_rows":256,"feedback":"matching_zero",
+          "sampling":{"select":"greedy"},
           "tokenizer":"text.json","add_special":false,"parse_special":true
         }}},
         "pipeline":{"workflow":{"publication_mode":"commit_only",

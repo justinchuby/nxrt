@@ -84,7 +84,7 @@ share one payload and one budget charge. An unknown optional contract cannot
 request files by placing path-like strings in its parameters.
 
 `CheckedDocument::assets()` reports document-relative names and their first
-declaring field. Current resource projections cover greedy text, entailment,
+declaring field. Current resource projections cover text generation, entailment,
 speech alignment, token policy and adapter overlays. Assembly requires a
 binding for each name. Contract implementations still validate decoded content
 and model-specific constraints before using an asset.

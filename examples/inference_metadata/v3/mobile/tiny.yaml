@@ -102,10 +102,35 @@ programs:
     - {emit: {output: cache14, value: r.cache14}}
     - {emit: {output: cache15, value: r.cache15}}
 interfaces:
-  greedy:
+  generate:
     program: main
-    contract: pkg.nxrt.text.greedy@1
+    contract: pkg.nxrt.text.generate@1
     parameters:
+      sampling: {select: greedy}
+      tokenizer: text.json
+      add_special: false
+      parse_special: true
+      ids: input_ids
+      mask: attention_mask
+      positions: position_ids
+      logits: logits
+      feedback: matching_zero
+      max_rows: 95
+      vocab_size: 50257
+      stop_ids:
+      - 50256
+  sample:
+    requirement: optional
+    program: main
+    contract: pkg.nxrt.text.generate@1
+    parameters:
+      sampling:
+        select: categorical
+        stages:
+          - {top_k: 40}
+          - {top_p: 0.95}
+          - {temperature: 0.8}
+        seed: 42
       tokenizer: text.json
       add_special: false
       parse_special: true

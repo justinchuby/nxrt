@@ -1,6 +1,6 @@
 # Inference metadata and workflow design
 
-Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T11:22:35-08:00`
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T12:00:19-08:00`
 
 **Target architecture · v3** · [Specification](../../specs/INFERENCE_METADATA.md) · [Workflow Functions](../../specs/inference/FUNCTIONS.md) · [Application Interface Contract](../../specs/inference/INTERFACES.md)
 
@@ -153,6 +153,40 @@ specialization when their preconditions hold. The target reader has no
 required list of generation algorithms. A draft verifier needs its own
 proof of equivalent selection, state, delivery and effects. Batching
 requires row independence and a reversible mapping back to callers.
+
+## Who chooses the next token?
+
+A coding request may want deterministic completion. A story request may
+prefer a distribution shaped by temperature and top-p. Both can use the
+same decoder and weights. Expose the logits once and let the application
+select a supported [generation policy](../../specs/contracts/GENERATION.md).
+The [tiny example](../../examples/inference_metadata/v3/mobile/tiny.yaml)
+binds two views to one program. A host can offer only the greedy view.
+
+```mermaid
+flowchart TD
+  D["Decoder logits"] --> A{"Who owns selection?"}
+  A -->|Application driver| P["Package defaults or request policy"]
+  P --> C["Constraints and ordered processors"]
+  C --> S["Greedy, categorical or adaptive selection"]
+  A -->|Authored workflow| G["Bound selector graph or function"]
+  G --> T["Chosen token"]
+  S --> T
+  T --> E["Stop check and publication"]
+  E -->|continue| F["Feed back on the next invocation"]
+```
+
+Choose one path. A music model can supply a learned codebook selector
+without teaching the core language about music. An Engine-managed sampler
+can keep logits on device and fuse transforms when it preserves their order,
+random draws and observed results. Unsupported acceleration may fall back
+to equivalent execution. Unsupported policy must remain explicit.
+
+Keep RNG, grammar progress, adaptive feedback and penalty history with the
+logical sequence. Driver state can remain private. Graph-owned state uses
+typed slots. Coordinate both at the accepted cut without assuming that
+publishing a token has already advanced the decoder cache. Beam search and
+speculative verification coordinate branches above selection.
 
 ### Who can see a speculative result?
 
