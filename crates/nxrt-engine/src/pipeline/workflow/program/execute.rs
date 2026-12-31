@@ -1,0 +1,320 @@
+use super::*;
+use values::{check, count, predicate};
+
+pub(super) struct Frame<'a> {
+    plan: &'a TypedPlan,
+    allocator: &'a HostTensorAllocator,
+    bindings: &'a [Option<Bound>],
+    sessions: &'a mut [InferenceSession],
+    budget: Budget,
+    cancelled: &'a dyn Fn() -> bool,
+    registers: Vec<Option<Arc<Tensor>>>,
+    symbols: Names<usize>,
+    outputs: Vec<Option<Arc<Tensor>>>,
+    events: Vec<(usize, Arc<Tensor>)>,
+    calls: Vec<usize>,
+}
+impl<'a> Frame<'a> {
+    pub(super) fn new(
+        plan: &'a TypedPlan,
+        allocator: &'a HostTensorAllocator,
+        bindings: &'a [Option<Bound>],
+        sessions: &'a mut [InferenceSession],
+        budget: Budget,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Self {
+        Self {
+            plan,
+            allocator,
+            bindings,
+            sessions,
+            budget,
+            cancelled,
+            registers: vec![None; plan.types.len()],
+            symbols: Names::new(),
+            outputs: vec![None; plan.outputs.len()],
+            events: vec![],
+            calls: vec![0; bindings.len()],
+        }
+    }
+    fn live(&self) -> Result<()> {
+        ensure!(
+            !(self.cancelled)(),
+            "program cancelled, retry with a live request"
+        );
+        Ok(())
+    }
+    fn tick(&mut self) -> Result<()> {
+        self.live()?;
+        self.budget.instructions = self.budget.instructions.checked_sub(1).context(
+            "program instruction budget exhausted, lower the limit or increase the budget",
+        )?;
+        Ok(())
+    }
+    fn get(&self, r: Register) -> Result<&Arc<Tensor>> {
+        self.registers[r.0]
+            .as_ref()
+            .with_context(|| format!("missing register {}, check value availability", r.0))
+    }
+    fn set(&mut self, r: Register, t: Arc<Tensor>) -> Result<()> {
+        check(&self.plan.types[r.0], &t, &mut self.symbols, None)?;
+        self.registers[r.0] = Some(t);
+        Ok(())
+    }
+    fn fill(&mut self, r: Register, x: &Scalar) -> Result<()> {
+        let value = self
+            .budget
+            .fill(self.allocator, &self.plan.types[r.0], x, &self.symbols)?;
+        self.set(r, Arc::new(value))
+    }
+    pub(super) fn run(
+        &mut self,
+        program: &Program,
+        view: Option<&Interface>,
+        inputs: Names<Tensor>,
+    ) -> Result<Committed> {
+        self.live()?;
+        for (k, t) in inputs {
+            let key = match view.and_then(|v| v.inputs.as_ref()) {
+                Some(map) => map.get(&k).with_context(|| {
+                    format!("unknown projection input {k}, supply a declared alias")
+                })?,
+                None => &k,
+            };
+            let r = *self
+                .plan
+                .inputs
+                .get(key)
+                .with_context(|| format!("unknown input {key}, supply a declared input"))?;
+            self.budget.charge(t.try_as_host_bytes()?.len())?;
+            self.set(r, Arc::new(t))
+                .with_context(|| format!("inputs.{k}"))?;
+        }
+        for (k, &r) in &self.plan.inputs {
+            let supplied = self.registers[r.0].is_some();
+            if let Some(&flag) = self.plan.presence.get(k) {
+                self.fill(flag, &Scalar::Boolean(supplied))?;
+            } else if !supplied {
+                self.fill(
+                    r,
+                    program.inputs[k]
+                        .default
+                        .as_ref()
+                        .with_context(|| format!("supply the required input {k}"))?,
+                )?;
+            }
+        }
+        for (r, x) in &self.plan.fills {
+            self.fill(*r, x)?;
+        }
+        self.block(&self.plan.body)?;
+        let names: Vec<_> = self
+            .plan
+            .outputs
+            .iter()
+            .map(|(k, _)| {
+                view.and_then(|v| v.outputs.as_ref())
+                    .and_then(|m| {
+                        m.iter()
+                            .find(|(_, target)| *target == k)
+                            .map(|(alias, _)| alias)
+                    })
+                    .unwrap_or(k)
+            })
+            .collect();
+        let mut values = Names::new();
+        for (i, (name, t)) in self.plan.outputs.iter().enumerate() {
+            if let Some(value) = self.outputs[i].take() {
+                check(t, &value, &mut self.symbols, None)
+                    .with_context(|| format!("outputs.{name}"))?;
+                values.insert(names[i].clone(), value);
+            } else {
+                let out = &program.outputs[name];
+                ensure!(
+                    out.optional || out.family == Family::Events,
+                    "missing output {name}, define it on every path"
+                );
+            }
+        }
+        let events = self
+            .events
+            .drain(..)
+            .map(|(i, t)| (names[i].clone(), t))
+            .collect();
+        self.live()?;
+        Ok(Committed {
+            values,
+            events,
+            invocations: std::mem::take(&mut self.calls),
+        })
+    }
+    fn invoke(
+        &mut self,
+        id: ComponentIndex,
+        inputs: &[Register],
+        outputs: &[Register],
+    ) -> Result<()> {
+        let bound = self.bindings[id.0]
+            .as_ref()
+            .context("component lacks a bound session, prepare the requested graph")?;
+        let feeds = bound
+            .inputs
+            .iter()
+            .zip(inputs)
+            .map(|(name, r)| {
+                Ok((
+                    name.as_str(),
+                    self.registers[r.0]
+                        .as_deref()
+                        .context("graph input is unavailable, check the presence guard")?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let results = self.sessions[bound.session]
+            .run(&feeds)
+            .with_context(|| format!("component {} failed", id.0))?;
+        self.calls[id.0] += 1;
+        ensure!(
+            results.len() == outputs.len(),
+            "component {} changed its output count, prepare again",
+            id.0
+        );
+        for (t, &port) in results.into_iter().zip(&bound.outputs) {
+            self.budget.charge(t.try_as_host_bytes()?.len())?;
+            self.set(outputs[port], Arc::new(t))?;
+        }
+        Ok(())
+    }
+    fn carry(
+        &mut self,
+        edges: &[CarryEdge],
+        initial: bool,
+        maxima: &[Option<usize>],
+    ) -> Result<()> {
+        let mut pending = Vec::with_capacity(edges.len());
+        for (edge, max) in edges.iter().zip(maxima) {
+            let t = self
+                .get(if initial { edge.initial } else { edge.next })?
+                .clone();
+            if let (Some((axis, _)), Some(max)) = (edge.bound, max) {
+                ensure!(
+                    t.shape[axis] <= *max,
+                    "carry axis {axis} extent {} exceeds bound {max}, reduce the extent",
+                    t.shape[axis]
+                );
+                if let Dim::Symbol(k) = &self.plan.types[edge.dest.0].shape[axis] {
+                    self.symbols.remove(k);
+                }
+            }
+            pending.push((edge.dest, t));
+        }
+        for (r, t) in pending {
+            self.set(r, t)?;
+        }
+        Ok(())
+    }
+    fn block(&mut self, block: &Block) -> Result<()> {
+        for op in block {
+            self.tick()?;
+            match op {
+                Instruction::Invoke {
+                    component,
+                    inputs,
+                    outputs,
+                } => self.invoke(*component, inputs, outputs)?,
+                Instruction::Branch {
+                    predicate: r,
+                    yes,
+                    no,
+                    results,
+                } => {
+                    let yes_selected = predicate(self.get(*r)?)?;
+                    self.block(if yes_selected { yes } else { no })?;
+                    for &(r, a, b) in results {
+                        self.set(r, self.get(if yes_selected { a } else { b })?.clone())?;
+                    }
+                }
+                Instruction::Loop {
+                    setup,
+                    limit,
+                    condition,
+                    carry,
+                    index,
+                    body,
+                } => {
+                    self.block(setup)?;
+                    let n = count(self.get(*limit)?)?;
+                    ensure!(
+                        n <= self.budget.instructions,
+                        "loop limit {n} exceeds remaining instruction budget {}, reduce the limit",
+                        self.budget.instructions
+                    );
+                    let maxima = carry
+                        .iter()
+                        .map(|c| c.bound.map(|(_, r)| count(self.get(r)?)).transpose())
+                        .collect::<Result<Vec<_>>>()?;
+                    self.carry(carry, true, &maxima)?;
+                    for i in 0..n {
+                        if !predicate(self.get(*condition)?)? {
+                            break;
+                        }
+                        self.tick()?;
+                        if let Some(r) = index {
+                            self.budget.charge(8)?;
+                            self.set(
+                                *r,
+                                Arc::new(self.allocator.from_i64(&[1], &[i64::try_from(i)?])?),
+                            )?;
+                        }
+                        self.block(body)?;
+                        self.carry(carry, false, &maxima)?;
+                    }
+                }
+                Instruction::Emit {
+                    output,
+                    mode,
+                    value,
+                    axis,
+                    ..
+                } => {
+                    let value = self
+                        .get(value.context("revision requires an installed protocol")?)?
+                        .clone();
+                    match mode {
+                        Mode::Event => {
+                            self.budget.events = self.budget.events.checked_sub(1).context(
+                                "event budget exhausted, shorten the turn or increase capacity",
+                            )?;
+                            self.events.push((*output, value));
+                        }
+                        Mode::Replace => self.outputs[*output] = Some(value),
+                        Mode::Append => {
+                            let axis = axis.context("append requires an axis")?;
+                            check(
+                                &self.plan.outputs[*output].1,
+                                &value,
+                                &mut self.symbols,
+                                Some(axis),
+                            )?;
+                            self.outputs[*output] =
+                                Some(if let Some(old) = &self.outputs[*output] {
+                                    Arc::new(self.budget.append(
+                                        self.allocator,
+                                        old,
+                                        &value,
+                                        axis,
+                                    )?)
+                                } else {
+                                    value
+                                });
+                        }
+                        _ => bail!(
+                            "install the declared revision protocol before running this program"
+                        ),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
