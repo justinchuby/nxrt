@@ -481,7 +481,7 @@ internal fun Models(lifecycle: Lifecycle) {
     var message by remember { mutableStateOf<String?>(null) }
     var weights by remember { mutableStateOf<HubGroup?>(null) }
     val dimensions = remember { mutableStateMapOf<Long, String>() }
-    var packageCheck by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var packageCheck by remember { mutableStateOf<Triple<Boolean, String, ai.nxrt.SpeechCapability?>?>(null) }
     var declaration by remember { mutableStateOf<ModelDeclaration?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
     var report by remember { mutableStateOf<Measurement?>(null) }
@@ -601,7 +601,22 @@ internal fun Models(lifecycle: Lifecycle) {
                     false
                 }
                 currentCoroutineContext().ensureActive()
-                packageCheck = available to details.joinToString("\n")
+                val speech = try {
+                    withContext(Dispatchers.IO) {
+                        ai.nxrt.Model.inspect(path.absolutePath, modelLimit, host).use { inspected ->
+                            for (item in inspected.descriptors) {
+                                val status = item.reason ?: "Ready to prepare"
+                                details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
+                            }
+                            inspected.speech
+                        }
+                    }
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    details += "Workflow inspection failed. ${error.message}"
+                    null
+                }
+                packageCheck = Triple(available, details.joinToString("\n"), speech)
             }
             media = null
             declaration = graph
@@ -803,12 +818,19 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
             }, enabled = idle) { Text("Delete from Models") }
             if (slot.assembled && declaration == null) Text("External weights installed")
-            packageCheck?.let { (available, details) ->
+            packageCheck?.let { (available, details, speech) ->
                 var showDetails by remember(slot.root, details) { mutableStateOf(false) }
                 TextButton({ showDetails = !showDetails }) {
                     Text(if (available) "Text workflow declared · execution untested" else "Text workflow unavailable")
                 }
                 if (showDetails) Text(details, style = MaterialTheme.typography.bodySmall)
+                if (speech != null) {
+                    if (speech.sampleRate == 16000 && speech.windowSamples <= packageWindowLimit) {
+                        key(slot.root) { PackageSpeech(slot::open, modelLimit, idle) { useModel(slot, it) } }
+                    } else {
+                        Text("Package needs ${speech.sampleRate} Hz and ${speech.windowSamples} samples per window. The WAV reader supports 16 kHz and up to one minute per model window.")
+                    }
+                }
                 if (available) {
                     key(slot.root) { PackageGeneration(slot, lifecycle, idle, { useModel(slot, it) }) { job?.cancel() } }
                 }

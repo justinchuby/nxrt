@@ -11,6 +11,15 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+data class SpeechCapability(
+    val sampleRate: Int,
+    val windowSamples: Int,
+    val overlapSamples: Int,
+    val languages: List<String>,
+    val modes: List<String>,
+    val defaultMode: String
+)
+
 data class SpeechOptions(
     val sampleRate: Int,
     val maxWindowSamples: Int,

@@ -1,6 +1,7 @@
 import PlaygroundKit
 import AVFoundation
 import NXRT
+import NXRTGenAI
 import NXRTHub
 import SwiftUI
 import UniformTypeIdentifiers
@@ -231,6 +232,57 @@ struct SpeechLab: View {
       let result = try await Speech.transcribe(url, pin: pin, root: root, admission: admission)
       try Task.checkCancellation()
       transcript = result
+    }
+  }
+}
+
+struct PackageSpeech: View {
+  // The WAV reader accepts 16 kHz. Limit the model context to one minute.
+  static let windowLimit = 60 * 16_000
+  let open: () async throws -> URL
+  let admission: HostAdmission
+  let limit: Int
+  let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @State private var captions: String?
+  @State private var picker = false
+
+  var body: some View {
+    Section("Package transcription") {
+      Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.").font(.footnote)
+      Button("Transcribe bundled WAV") { run(nil) }
+      Button("Choose WAV") { picker = true }
+        .fileImporter(isPresented: $picker, allowedContentTypes: [.wav]) { run($0) }
+      if let captions { Text(captions).textSelection(.enabled) }
+    }
+  }
+
+  private func run(_ file: Result<URL, Error>?) {
+    start {
+      captions = nil
+      let audio = try file?.get() ?? Speech.resource("brother.wav")
+      captions = try await Self.transcribe(open(), audio: audio, admission: admission, limit: limit)
+    }
+  }
+
+  static func transcribe(_ path: URL, audio: URL, admission: HostAdmission, limit: Int) async throws -> String {
+    let pcm = try Speech.waveform(audio).floats()
+    let model = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
+    do {
+      let speech = try await model.prepareSpeech()
+      let packets = AsyncStream<[Float]> { sink in sink.yield(pcm); sink.finish() }
+      let options = SpeechModel.Options(sampleRate: 16000, maxWindowSamples: windowLimit)
+      let text = try await speech.withCaptions(packets, options: options) { captions in
+        var lines = [String]()
+        for try await caption in captions {
+          lines.append(caption.transcript + (caption.stop == .length ? " [length limit]" : ""))
+        }
+        return lines.filter { !$0.isEmpty }.joined(separator: "\n")
+      }
+      await model.close()
+      return text.isEmpty ? "No speech detected" : text
+    } catch {
+      await model.close()
+      throw error
     }
   }
 }

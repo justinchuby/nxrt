@@ -19,6 +19,20 @@ import org.junit.Test
 class PlaygroundTest {
     @get:Rule val ui = createAndroidComposeRule<PlaygroundActivity>()
 
+    @Test fun packageSpeech() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("speech") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File(context.cacheDir, "speech.nxrtpackage")
+        val limit = 1024L * 1024 * 1024
+        ai.nxrt.HostAdmission(1).use { host ->
+            ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
+                check(model.speech?.sampleRate == 16000)
+            }
+            val text = runBlocking { context.transcribePackage(file, null, host, limit) }
+            check(text.contains("brother", ignoreCase = true)) { text }
+        }
+    }
+
     @Test fun bundledWorkflow() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         ai.nxrt.HostAdmission(1).use { host ->

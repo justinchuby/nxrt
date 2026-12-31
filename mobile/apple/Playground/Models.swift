@@ -426,7 +426,7 @@ struct Models: View {
   @State private var message: String?
   @State private var weights: HubGroup?
   @State private var dimensions: [Int64: String] = [:]
-  @State private var packageCheck: (canGenerate: Bool, details: String)?
+  @State private var packageCheck: (canGenerate: Bool, speech: SpeechCapability?, details: String)?
   @State private var declaration: ModelDeclaration?
   @State private var media: MediaFeed?
   @State private var edits: [String: String] = [:]
@@ -1033,6 +1033,14 @@ struct Models: View {
       DisclosureGroup(check.canGenerate ? "Text workflow declared · execution untested" : "Text workflow unavailable") {
         Text(check.details).font(.caption).textSelection(.enabled)
       }
+      if let speech = check.speech {
+        if speech.sampleRate == 16000 && speech.windowSamples <= PackageSpeech.windowLimit {
+          PackageSpeech(open: entry.open, admission: admission, limit: Int(modelLimit),
+                        start: { useModel(entry, $0) }).id(entry.id)
+        } else {
+          Text("Package needs \(speech.sampleRate) Hz and \(speech.windowSamples) samples per window. The WAV reader supports 16 kHz and up to one minute per model window.")
+        }
+      }
       if check.canGenerate {
         PackageGeneration(entry: entry, admission: admission, start: { useModel(entry, $0) })
       }
@@ -1168,7 +1176,20 @@ struct Models: View {
           details.append(error.localizedDescription)
         }
         try Task.checkCancellation()
-        packageCheck = (available, details.joined(separator: "\n"))
+        var speech: SpeechCapability?
+        do {
+          let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
+          speech = inspected.speech
+          for item in inspected.descriptors {
+            let status = item.availability.reason ?? "Ready to prepare"
+            details.append("\(item.entry ?? "Default") · \(item.contract) v\(item.version) · \(status)")
+          }
+          await inspected.close()
+        } catch {
+          details.append("Workflow inspection failed. " + error.localizedDescription)
+        }
+        try Task.checkCancellation()
+        packageCheck = (available, speech, details.joined(separator: "\n"))
       }
       media = nil
       declaration = graph

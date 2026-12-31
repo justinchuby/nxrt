@@ -2,6 +2,23 @@ import CNXRT
 import Foundation
 import NXRT
 
+public struct SpeechCapability: Sendable, Decodable {
+  public let sampleRate: UInt32
+  public let windowSamples: Int
+  public let overlapSamples: Int
+  public let languages: [String]
+  public let modes: [String]
+  public let defaultMode: String
+
+  private enum CodingKeys: String, CodingKey {
+    case sampleRate = "sample_rate"
+    case windowSamples = "window_samples"
+    case overlapSamples = "overlap_samples"
+    case languages, modes
+    case defaultMode = "default_mode"
+  }
+}
+
 public struct CaptionWindow: Sendable, Equatable {
   public struct Unit: Sendable, Equatable {
     public let text: String

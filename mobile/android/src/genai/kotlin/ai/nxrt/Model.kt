@@ -10,14 +10,27 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
                           val status: String, val field: String?, val reason: String?)
 
-    val descriptors: List<Descriptor> = JSONArray(descriptorJson).let { entries ->
-        List(entries.length()) { index ->
+    val descriptors: List<Descriptor>
+    /** Declaration only. Prepare to verify weights and memory. */
+    val speech: SpeechCapability?
+
+    init {
+        val entries = JSONArray(descriptorJson)
+        descriptors = List(entries.length()) { index ->
             val d = entries.getJSONObject(index)
             val availability = d.getJSONObject("availability")
             Descriptor(if (d.isNull("entry")) null else d.getString("entry"),
                 d.getString("contract"), d.getInt("version"), availability.getString("status"),
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null)
+        }
+        speech = descriptors.indexOfFirst {
+            it.contract == "pkg.nxrt.speech.encoder_decoder" && it.version == 1 && it.status == "needs_preparation"
+        }.takeIf { it >= 0 }?.let { index ->
+            val io = entries.getJSONObject(index).getJSONObject("availability").getJSONObject("io")
+            fun names(key: String) = io.getJSONArray(key).let { a -> List(a.length()) { a.getString(it) } }
+            SpeechCapability(io.getInt("sample_rate"), io.getInt("window_samples"), io.getInt("overlap_samples"),
+                names("languages"), names("modes"), io.getString("default_mode"))
         }
     }
 

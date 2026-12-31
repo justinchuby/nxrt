@@ -242,3 +242,44 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
         Text(remember { context.assets.open("Speech-Credits.txt").bufferedReader().use { it.readText() } })
     }
 }
+
+// The WAV reader accepts 16 kHz. Limit the model context to one minute.
+internal const val packageWindowLimit = 60 * 16_000
+
+internal suspend fun Context.transcribePackage(
+    file: File, uri: Uri?, host: ai.nxrt.HostAdmission, limit: Long
+): String = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
+    withContext(worker) {
+        val samples = waveform(uri).toFloatArray()
+        ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
+            val speech = model.prepareSpeech()
+            val lines = mutableListOf<String>()
+            val options = ai.nxrt.SpeechOptions(16000, packageWindowLimit)
+            speech.captions(kotlinx.coroutines.flow.flowOf(samples), options).collect { window ->
+                val suffix = if (window.stop == ai.nxrt.CaptionWindow.Stop.LENGTH) " [length limit]" else ""
+                lines.add(window.transcript + suffix)
+            }
+            lines.filter { it.isNotEmpty() }.joinToString("\n").ifEmpty { "No speech detected" }
+        }
+    }
+}
+
+@Composable
+internal fun PackageSpeech(open: () -> File, limit: Long, idle: Boolean, start: (suspend () -> Unit) -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val host = LocalAdmission.current
+    var captions by remember { mutableStateOf<String?>(null) }
+    fun run(uri: Uri?) = start {
+        captions = null
+        val file = withContext(Dispatchers.IO) { open() }
+        captions = context.transcribePackage(file, uri, host, limit)
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) run(uri)
+    }
+    Text("Package transcription", style = MaterialTheme.typography.titleMedium)
+    Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.")
+    Button({ run(null) }, enabled = idle) { Text("Transcribe bundled WAV") }
+    OutlinedButton({ picker.launch(arrayOf("audio/wav", "audio/x-wav")) }, enabled = idle) { Text("Choose WAV") }
+    captions?.let { Text(it) }
+}
