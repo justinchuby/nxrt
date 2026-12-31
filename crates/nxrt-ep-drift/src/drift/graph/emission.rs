@@ -119,8 +119,8 @@ impl Emitter<'_, '_> {
     }
 
     fn finish(self) -> Result<Program> {
-        self.revision.validate()?;
         let Self {
+            revision,
             plan,
             inputs,
             mut builder,
@@ -128,6 +128,7 @@ impl Emitter<'_, '_> {
             device_info,
             ..
         } = self;
+        revision.finish()?;
         let plan::Layout {
             graph,
             tail_layouts,

@@ -59,16 +59,10 @@ macro_rules! operators {
     };
 }
 
-/// Track which part of the original selection has already been contracted.
-/// Late binding can extend one winner, never steal another winner's nodes.
-/// Always regenerate its body from the source to keep the definition flat.
-pub(in super::super) struct Revision<'g> {
-    graph: std::borrow::Cow<'g, Graph>,
-    contracted: HashMap<NodeId, (NodeId, Vec<NodeId>)>,
-}
+pub(in super::super) struct Revision<'g>(selection::RewrittenCalls<'g>);
 impl Revision<'_> {
     fn resolve(&self, id: NodeId) -> Result<Kind> {
-        nxrt_ep_api::registry::select_typed(REGISTRATIONS, &self.graph, id, &())
+        nxrt_ep_api::registry::select_typed(REGISTRATIONS, self.0.graph(), id, &())
             .map(|choice| *choice.implementation)
             .ok_or_else(|| {
                 invalid(format!(
@@ -83,35 +77,23 @@ impl Revision<'_> {
         anchor: NodeId,
         kind: Kind,
     ) -> Result<()> {
-        let region = selection.replacement(anchor, kind).map_err(|e| {
-            invalid(format!(
-                "Cannot extend Drift {} at {anchor:?}: {e}",
-                kind.name()
-            ))
-        })?;
-        let mut members = region.source_nodes.clone();
-        if let Some((prior, old)) = self.contracted.get(&anchor) {
-            members.retain(|id| !old.contains(id));
-            members.push(*prior);
-        }
-        let graph = self.graph.to_mut();
-        graph.ensure_opset_import(Kind::DOMAIN, Kind::VERSION as u64);
-        let outputs = graph.outputs().iter().copied().collect();
-        let id = graph.replace_node_groups(vec![(members, region.replacement)], &outputs)[0];
+        let id = self
+            .0
+            .extend(selection, anchor, kind)
+            .map_err(|e| invalid(e.to_string()))?;
         if self.resolve(id)? != kind {
             return Err(invalid(format!(
                 "Invalid Drift {} at {anchor:?}. Check the bound region signature.",
                 kind.name()
             )));
         }
-        self.contracted.insert(anchor, (id, region.source_nodes));
         Ok(())
     }
-    pub(super) fn validate(&self) -> Result<()> {
-        if !self.contracted.is_empty() {
-            self.graph.validate().map_err(|errors|invalid(format!("Drift private ONNX contraction produced an invalid graph: {errors:?}. Check the region ports.")))?;
-        }
-        Ok(())
+    pub(super) fn finish(self) -> Result<()> {
+        self.0
+            .finish()
+            .map(|_| ())
+            .map_err(|e| invalid(format!("Invalid Drift region ports after binding: {e}")))
     }
 }
 
@@ -119,36 +101,26 @@ impl Revision<'_> {
 /// regions. The original revision owns the patterns and physical proofs.
 /// Only this derived graph may issue a private call.
 pub(in super::super) fn materialize<'g>(
-    graph: &'g Graph,
-    selection: &selection::Selection<'_>,
+    selection: &selection::Selection<'g>,
     steps: &mut [plan::Step],
 ) -> Result<Revision<'g>> {
-    let mut groups = Vec::new();
-    let mut calls = Vec::new();
+    let calls = steps.iter().filter_map(|step| match &step.op {
+        Operation::Private(call) => Some((step.anchor, call.proof.kind())),
+        _ => None,
+    });
+    let revision = selection.rewrite_calls(calls).map_err(|e| {
+        invalid(format!(
+            "Cannot rewrite Drift calls. Check the selected boundaries: {e}"
+        ))
+    })?;
     for step in steps {
         if let Operation::Private(call) = &mut step.op {
-            let region = selection
-                .replacement(step.anchor, call.proof.kind())
-                .map_err(|e| unsupported(graph.node(step.anchor), e))?;
-            calls.push((step.anchor, call, region.source_nodes.clone()));
-            groups.push((region.source_nodes, region.replacement));
+            call.node = revision
+                .call(step.anchor)
+                .expect("each submitted call has a replacement");
         }
     }
-    let mut revision = Revision {
-        graph: std::borrow::Cow::Borrowed(graph),
-        contracted: HashMap::new(),
-    };
-    if !groups.is_empty() {
-        let lowered = revision.graph.to_mut();
-        lowered.ensure_opset_import(Kind::DOMAIN, Kind::VERSION as u64);
-        let outputs = lowered.outputs().iter().copied().collect();
-        let ids = lowered.replace_node_groups(groups, &outputs);
-        for ((anchor, call, source), id) in calls.into_iter().zip(ids) {
-            call.node = id;
-            revision.contracted.insert(anchor, (id, source));
-        }
-    }
-    Ok(revision)
+    Ok(Revision(revision))
 }
 
 /// A private graph can be compiled on another device or after a rewrite.
@@ -249,9 +221,28 @@ mod tests {
                 anchor: sum,
                 op: Operation::Private(Proof::L2Norm(x).lower(sum)),
             }];
-            let revision = materialize(&g, &selection, &mut steps)?;
-            revision.validate()?;
-            let lowered = revision.graph;
+            assert!(
+                selection
+                    .rewrite_calls([(sum, Kind::L2Norm), (sum, Kind::L2Norm)])
+                    .is_err()
+            );
+            assert!(selection.rewrite_calls([(mul, Kind::L2Norm)]).is_err());
+            assert!(
+                selection
+                    .rewrite_calls([(NodeId(u32::MAX), Kind::L2Norm)])
+                    .is_err()
+            );
+            g.validate().unwrap();
+            let mut revision = materialize(&selection, &mut steps)?;
+            let other = g.clone();
+            let mut unrelated = selection::Selection::new(&other, &[mul, sum]);
+            assert!(unrelated.commit(
+                selection::Candidate::new(sum, [mul]),
+                &mut Default::default(),
+                || true
+            ));
+            assert!(revision.upgrade(&unrelated, sum, Kind::L2Norm).is_err());
+            let lowered = revision.0.finish()?;
             assert_eq!(lowered.nodes().len(), 1);
             assert_eq!(g.nodes().len(), 2);
             encode_model(&Model::new(&lowered))?

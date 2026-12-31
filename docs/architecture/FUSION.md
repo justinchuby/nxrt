@@ -453,3 +453,52 @@ supports static slices and dynamic tables. For example, a typed family decodes
 the call once and tests each implementation against its device context.
 A provider with a descriptor stream can use the same ordered probes after
 its own decoding. Count work only after successful emission.
+
+## Acceptance plan after #6859
+
+The baseline is a5a7306fe. Registration, an enum tag and a serializable
+fallback graph alone do not establish independent lowering. Leave an item open
+until its production call site, executable check and observed result are linked.
+Record the tested revision, feature set, backend and skipped cases. A passing
+aggregate suite cannot substitute for a missing rule-level check.
+
+| Stage | Required proof | Baseline gap |
+| --- | --- | --- |
+| P0 | Decode fixed and variadic signatures with slots, defaults, revisions, dtype and checked layout constraints. Test malformed and round-tripped calls. | Typed views exist but most private calls only check the boundary. |
+| P1 | Rewrite closed disjoint regions transactionally. Reject stale matches after mutation. Test shared readers, capture, aliasing and changed layout alternatives. | A borrowed analysis alone cannot invalidate detached replacements. |
+| P2 | Resolve typed calls against layout and device facts. Test competing kernels, rejection, fallback and construction failure. | A tag comparison with unit context cannot select a physical variant. |
+| P3 | Lower every Drift semantic family before emission. Serialize the result, destroy the source and proof cache, reload and execute without invoking semantic discovery. Compare outputs and dispatch. | The first implementation expands bodies and matches again. |
+| P4 | Apply the same semantic contract to first-party EP fusions. Keep physical choices local and test them against conflicting candidates and unsupported hardware. | Shared helpers alone do not demonstrate adoption. |
+| P5 | Verify active and inactive controls, numerical parity, plan evidence, compile cost and warm execution against the same base. Check documentation and review the merged diff. | Existing fixture measurements do not cover every family. |
+
+### Provider coverage
+
+Generate the inventory from each provider's own declarations with
+`scripts.check_fusion_registry.audit()`. Include imported portable passes.
+At baseline the counts of local and total entries respectively are AMDGPU
+8/17, ANE 3/3, CPU 11/45, CUDA 22/38, Drift 67/85, MLX 8/22 and QNN 11/11.
+These are inventory counts only. For each entry distinguish a semantic rewrite,
+physical selection, required conversion, cleanup or diagnostic family. Link
+the observed enabled and disabled paths for optional work. Required work needs
+a rejection test. Family entries need coverage of their members.
+
+Keep evidence with the owning provider. Shared infrastructure must have no
+private name inventory. Hardware unavailable on the test host remains unverified.
+
+### Evidence for the first P1 change
+
+On the patch based on a5a7306fe, [Selection](../../crates/nxrt-optimizer/src/selection.rs)
+owns call construction and rejects duplicate, unknown and consumed anchors.
+Only the originating schedule can extend the batch. The Drift
+[wire test](../../crates/nxrt-ep-drift/src/drift/graph/emission/private.rs)
+checks these rejections, including a cloned graph with identical IDs, then
+serializes the unaffected result. The [projection control](../../crates/nxrt-ep-drift/src/drift/graph/tests.rs)
+uses the same batch API.
+
+- `cargo test --locked --lib -p nxrt-optimizer -p nxrt-ep-drift --features fusion-ablation`
+  passed 215 optimizer and 315 Drift tests.
+- With the Metal backend selected, `tq run cargo test --locked --lib -p nxrt-ep-drift --features fusion-ablation -- --ignored --test-threads=1 drift::graph:: metal_v5_whole_graph metal_direct_projection_reports_only_emitted_work`
+  selects the 119 passing hardware tests. The local run used the prebuilt
+  test executable with these filters under tq.
+- This evidence covers source ownership and the existing fallback. Direct
+  reload without semantic discovery remains open.

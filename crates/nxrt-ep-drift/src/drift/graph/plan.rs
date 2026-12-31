@@ -441,11 +441,7 @@ impl<'g> Discovery<'g> {
                 Step { anchor, op }
             })
             .collect();
-        let program = super::emission::private::materialize(
-            self.layout.graph,
-            &self.layout.selection,
-            &mut steps,
-        )?;
+        let program = super::emission::private::materialize(&self.layout.selection, &mut steps)?;
         Ok(LoweringPlan {
             program,
             steps,

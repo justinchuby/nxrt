@@ -167,9 +167,9 @@ fn metal_direct_projection_reports_only_emitted_work() -> anyhow::Result<()> {
             &mut Default::default(),
             || true
         ));
-        let region = picked.replacement(order[1], emission::private::Kind::DirectMatMul)?;
-        g.ensure_opset_import(crate::drift::DRIFT_DOMAIN, 1);
-        g.replace_node_groups(vec![(region.source_nodes, region.replacement)], &[y].into());
+        let g = picked
+            .rewrite_calls([(order[1], emission::private::Kind::DirectMatMul)])?
+            .finish()?;
         let run = |policy: Ablation| -> anyhow::Result<_> {
             let mut api = base.api().clone();
             api.ablation = policy.observed();

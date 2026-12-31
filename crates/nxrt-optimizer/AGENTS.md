@@ -49,3 +49,7 @@ score kernels, or allocate backend objects here.
 Use `private_use` for a single slot and `private_reader` for a whole reader.
 Freeze region ports on the selected revision. Drop selections and layout
 alternatives before changing a graph and recompute them on the new revision.
+Generate body calls with `Selection::rewrite_calls`. Keep the returned batch
+tied to the originating selection, including binding-time extensions. Consume
+it with `finish` before publishing the rewritten graph. Reject duplicate,
+consumed and unknown anchors before touching the destination arena.

@@ -55,3 +55,7 @@ Register semantic contractions in `drift/graph/emission/private.rs` or
 provide a fixed private schema. Keep operands and definitions in ONNX. On
 reopen, rederive device facts and ownership. Late upgrades must update the
 independent body. Never persist a match, storage view or source arena ID.
+Exercise the same selection and rewrite API in tests and production. A wire
+round trip through expansion proves fallback only. For direct lowering, drop
+the producing graph and match state and assert that semantic discovery never
+runs when executing the serialized private call on a supported device.
