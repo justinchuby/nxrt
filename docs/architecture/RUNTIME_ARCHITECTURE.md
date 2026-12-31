@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-30T23:08:44-08:00`
 
 **Any Model, Anywhere.**
 
@@ -85,6 +85,111 @@ assets. Importers resolve source formats before either path reaches execution.
 These are design concepts. Reuse the existing types that carry them. A
 scheduler and a resource manager provide services across the table. They do
 not need a new object per row, node or model.
+
+## From a package to an invocation
+
+An author describes the model once. NXRT selects an execution where the
+requirements hold. An application developer can use the result without
+reconstructing its graphs. These are three independently testable promises.
+
+```text
+  mobile app       browser / OS        CLI / server       custom host
+       |                 |                   |                 |
+  typed tasks       dynamic invocation   third-party facade    |
+       +-----------------+-------------------+                 |
+                         |                                     |
+   application contract  inspect → resolve → prepare            |
+                         |                                     |
+   invocation            direct call or stream + optional history
+                         |                                     |
+   orchestration         driver → workflow → component calls    |
+                         |                                     |
+   graph execution       sessions, plans, replay <--------------+
+                         |
+   providers             CPU / GPU / NPU / plugins
+
+   shared services across these paths, as needed
+   admission · scheduling · placement · memory · state · completion
+```
+
+This diagram follows ownership. The scheduling diagram above follows work.
+An entry can invoke many graphs. A bare session requires neither a package
+nor an application driver. Resource checks apply wherever resources are
+acquired, including during preparation.
+
+| Workload | Shortest useful route |
+| --- | --- |
+| Traditional classifier | Direct graph session → CPU |
+| Live captions | Typed SDK → streaming driver → workflow → component sessions |
+| Coding agent | Generation API → engine with explicit history → scheduled component calls. Tool use and compaction stay in the host. |
+| Cloud serving target | Server admission → compatible batches → distributed plans → devices. The host can supply the scheduler. |
+
+### Name objects by their lifetimes
+
+| Name | What it owns or denotes | What reuse implies |
+| --- | --- | --- |
+| Inspected package | Candidate interfaces for a package identity | Discovery evidence. No device reservation. |
+| Selection | Entry, contract version and resolved choices | A target for preparation. Recheck availability. |
+| Prepared model | Resources and bindings for one selected interface | Amortized setup. Concurrency depends on its contract. |
+| Graph session | Execution of a graph component | Reusable graph execution resources |
+| StreamRunner | Execution owner for a prepared streaming driver | A new run can reuse setup without inheriting the previous user's state. |
+| StreamRun | Input, output and control endpoints for one invocation | Ends with one authoritative outcome |
+| History session | Explicit identity for committed state across turns | A subsequent authorized turn can continue the same history. |
+| Turn | Engine transaction over participating state groups | Commit publishes a coherent cut. |
+| Packet / publication | Transport unit / logical result | Neither implies a transaction boundary. |
+
+“Prepared model” is a role. Rust's `ApplicationModel` implements the finite
+application path with fresh private invocation state. A `StreamRunner<R>`
+owns the model required by `R`, which can instead be a `TensorModel`.
+The managed workflow path can invoke the interpreter directly. Avoid a
+universal base class or a requirement to construct every object in this table.
+
+See [SDK design](SDK_DESIGN.md) for selection and ownership,
+[streaming workflows](STREAMING_WORKFLOW.md) for delivery and
+[the application chapter](../whitepaper/05a-applications.md) for the
+public consumer test.
+
+## Language bindings and binary boundaries
+
+Choose the narrowest public contract that serves the caller. A binary
+interface belongs where independently built consumers need to meet.
+Internal Rust boundaries can stay ordinary Rust APIs.
+
+```text
+ Swift        Kotlin → JNI        C / C++                Python       Rust
+    \              |                /                      |           |
+     generated C surfaces, selected by feature            PyO3         |
+       graph     workflow      generation                   |           |
+         |           |             |                        |           |
+         +-----------+-------------+------------------------+-----------+
+                    shared Rust APIs at the chosen level
+                         |
+              graph execution → EP plugin ABI → external provider
+```
+
+| Consumer need | Existing boundary | Keep behind it |
+| --- | --- | --- |
+| Load a graph and run tensors | [nxrt.h](../../crates/nxrt-capi/include/nxrt.h) | Graph planning, kernel selection and execution |
+| Discover packaged entries and exchange workflow values or events | [nxrt_workflow.h](../../crates/nxrt-capi/include/nxrt_workflow.h) | Rust resolution, drivers, transport and transaction interpretation |
+| Use generation-specific controls | [onnx_genai.h](../../crates/nxrt-genai-capi/include/onnx_genai.h), `oge_*` | Generation policy and algorithms |
+| Bring a separately compiled execution provider | [Plugin ABI](EP_PLUGIN_ABI.md) | Provider-private lowering, layouts and kernels |
+
+The first three surfaces let callers enter NXRT. The plugin interface lets
+NXRT call a provider. Keep these compatibility decisions independent.
+[Text](../../crates/nxrt-capi/include/nxrt_text.h) and
+[Hub](../../crates/nxrt-capi/include/nxrt_hub.h) are optional facilities.
+A distribution can link multiple surfaces once. A language may expose
+several levels, and each level need only implement the capabilities it
+advertises. For example, [Python package calls](../../crates/nxrt-python/src/application.rs)
+reach Rust directly through PyO3. They still owe the same observable behavior.
+
+Before adding a C symbol, ask whether an existing value, descriptor or
+stream can express the operation. A typed name alone seldom needs a new
+symbol. A new lifetime, cancellation channel or data representation may.
+Document ownership, thread access, completion, error retrieval and release
+in the exporting crate. Keep plan internals, scheduler policy and Rust
+object layouts private. Verify public behavior with independent consumers
+of the shipped artifacts, including failure and cancellation paths.
 
 ## Model boundaries and execution boundaries
 

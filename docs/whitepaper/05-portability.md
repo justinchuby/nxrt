@@ -1,6 +1,6 @@
 # 5 · One model, many executions
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:46:08-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:08:44-08:00`
 
 > **Any Model, Anywhere.**
 >
@@ -97,4 +97,4 @@ never heard of it. That is also the test of generalization from Part I.
 
 [Technical note · Import paths, extension points and package access](../architecture/decisions/authoring.md)
 
-[Contents](README.md) · [Next — Prepared execution](06-execution.md)
+[Contents](README.md) · [Next — From models to applications](05a-applications.md)

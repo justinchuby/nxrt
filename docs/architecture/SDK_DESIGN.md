@@ -1,5 +1,7 @@
 # One SDK for packaged inference
 
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-30T23:09:47-08:00`
+
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
 
 Proposal for [the mobile epic](https://github.com/justinchuby/nxrt/issues/6381). API sketches below are design targets. For shipping APIs see the [mobile guide](../../mobile/README.md).
@@ -93,6 +95,84 @@ Design for the target contract. Breaking schema changes are welcome when they im
 
 Keep labels, ordering, artwork, microphone permissions, network policy, battery state and physical KV layout outside inference metadata. Store required sample rates, channel order, normalization, label assets, coordinate frames and algorithmic window rules where they affect correctness. Host chunk size is a transport choice. Explicitly label a windowed preview separately from a genuinely incremental decoder.
 
+## Task, delivery and execution are independent choices
+
+A prepared model is a role. Rust's `ApplicationModel` binds an application
+interface with materialized results and fresh invocation state. A selected
+tensor contract can prepare a `TensorModel` or a registered executor. The
+managed path above is another way to own execution. Keep these implementations
+free to differ behind the capabilities they advertise.
+
+```text
+typed SDK                dynamic invocation             third-party SDK
+transcribe(audio)        run(logicalInputs)             predictRisk(samples)
+        \                       |                              /
+              entry + contract ID and version + options
+                                |
+                    selected, trusted Rust driver
+                                |
+          task             delivery             execution policy
+     classification      once / events         inline / owner thread
+     transcription       revisions             scheduled where supported
+     custom              fixed or live inputs
+```
+
+Every typed convenience should be a projection of a contract. Provide a
+dynamic route for each installed public contract, including contracts with
+no built-in task name. This is a target. Current registration covers a
+finite tensor subset. Preserve the same validation, defaults, diagnostics
+and results on both routes. A factory's bearing-risk adapter should require
+no edit to a global task enum. Use a feature-gated driver when the meaning
+needs new code. Keep task-specific functions out of the bare session.
+
+For example, today's [Swift](../../mobile/apple/Sources/NXRTWorkflow/Model.swift)
+and [Kotlin](../../mobile/android/src/workflow/kotlin/ai/nxrt/Model.kt)
+`prepareCTC()` select `pkg.nxrt.speech.ctc`. The typed `transcribe` call
+accepts a complete clip and its rate. A paired speech driver can expose
+[caption windows](../../mobile/apple/Sources/NXRTWorkflow/Speech.swift).
+Accepting PCM proves neither incremental output nor word timing. Check the
+selected descriptor and driver. The unified transcription examples below
+illustrate the intended experience.
+
+## Inspection, preparation and ownership
+
+Track independent entry ownership and binding conformance in [#6926](https://github.com/justinchuby/nxrt/issues/6926).
+
+**Current behavior.** Rust `InspectedModel::resolve(self, …)` consumes its
+inspection. In the [workflow C implementation](../../crates/nxrt-capi/src/workflow.rs),
+preparation consumes the inspection in the owner-thread handle. After failed
+tensor preparation, release and inspect again. Swift typed views can share
+the same worker and close it. Kotlin tensor views depend on the owning
+model remaining open. Opening two independent entries today requires
+independent inspections. Do not assume two wrappers imply two owners.
+
+**Target for packages with multiple entries.** Separate immutable inspection
+from mutable execution. Give each preparation an independent lifetime.
+This is compatible with consuming a lightweight selection once.
+
+```text
+inspected package (identity + descriptors)
+   ├─ select A → prepare A → run 1, run 2
+   └─ select B → prepare B → run 3
+                  A and B may lease compatible immutable assets
+                  mutable state is private unless explicitly bound
+```
+
+- Pin the selected identity. A changed package requires reinspection.
+  Closing inspection prevents new selections through it. Already prepared
+  entries retain what they need. A failed B leaves A and inspection usable.
+- Admit each preparation separately. Report a resource refusal if two
+  entries cannot coexist. A descriptor reserves nothing. Shared backing
+  requires compatible identity, representation, device and access scope.
+  Charge shared storage once and private workspaces to their owners.
+- Closing A rejects new work on A and drains its active work before
+  releasing resources. B remains usable. Outstanding output leases retain
+  their backing through release. Repeated high-level close is safe. Release
+  each raw C handle exactly once according to its header.
+- Bind history explicitly. Opening two entries, borrowing the same weights
+  or reusing a runner never grants access to another invocation's history.
+  State sharing, forks and recovery follow the [state contract](STATE_OPERATORS.md).
+
 ## Developer experience
 
 Two paths share one execution. An optional typed facade checks a contract once and carries that proof. Dynamic callers can inspect and bind novel contracts. No generated model-specific classes. One-shot calls need no stream or retained state. Independent calls start fresh. Explicit sessions retain state across turns.
@@ -136,7 +216,7 @@ Use a small value vocabulary for tensors, scalars, UTF-8 and owned or leased byt
 See [Streaming workflows](STREAMING_WORKFLOW.md) for the duplex API, framing, delivery, transaction reconciliation, backpressure and conformance plan.
 
 ```text
-Prepared model (shareable immutable assets and plan)
+Prepared entry (may share immutable assets and plans)
     ├── independent run A → private state
     ├── independent run B → private state
     └── explicit history session → committed state v0
@@ -145,7 +225,7 @@ Prepared model (shareable immutable assets and plan)
              turn 3 → commit             → v2
 ```
 
-- A prepared object can share immutable resources. It does not promise parallel execution on a single backend. Serialize mutable access on its owner worker. A second writer on one history session gets Busy. Reset requires idle. A run retains everything it uses through completion. Close rejects new work, cancels active work and drains before release. Repeated close is safe.
+- A prepared object can share immutable resources. It does not promise parallel execution on a single backend. Serialize mutable access on its owner worker. A second writer on one history session gets Busy even on another runner. Reset requires idle. A run retains everything it uses through completion. Close rejects new work, cancels active work and drains before release. Repeated close is safe.
 - The engine owns publication of state groups. Drivers own semantic interpretation. EPs own physical representation. Fork, checkpoint and recovery are optional capabilities of the live state. A cancelled uncommitted turn preserves the last committed state where guaranteed. If exact recovery is unavailable, reject requests requiring it up front or surface a failed session requiring explicit reset. Never silently replay external effects.
 - Preserve existing Materialized, Events and Revisions output families, emit modes and CommitOnly or ProvisionalRevisions rules. A stream transports those semantics. A final-looking preview cannot override a transaction boundary. Commit-only outputs stay invisible before commit. A driver may revise a UI hypothesis computed from separately committed windows, explicitly identifying that distinct scope.
 - Give each run ordered sequence numbers. Identify turn, output and logical item. Revision updates carry a revision ID and target. Reuse existing envelopes. A commit confirms the published cut. Abort invalidates outstanding previews for that turn. Exactly one terminal result follows all deliverable events. Cancellation racing a successful commit reports the committed cut. Never retract earlier committed turns.
@@ -155,6 +235,14 @@ Prepared model (shareable immutable assets and plan)
 
 ## Binding and deployment
 
+See the [binding map](RUNTIME_ARCHITECTURE.md#language-bindings-and-binary-boundaries).
+Swift imports the generated C surfaces. Kotlin uses JNI. Python can bind
+directly to the same Rust contracts through PyO3. Keep value conversion,
+native async ergonomics and deterministic cleanup in the binding. Keep
+driver selection, framing, semantic validation and publication in Rust.
+Test equivalent behavior for each advertised capability. A new typed
+convenience can wrap an existing workflow operation without extending C.
+
 Use the existing workflow interpreter and managed execution paths. Reuse the paired speech driver for paired speech. Implement missing reusable streaming coordination in Rust. Keep domain-specific dependencies feature gated. Select the workflow distribution for inspection, tensor execution, speech and
 other managed drivers. Swift exposes `NXRTWorkflow` and Maven publishes
 `ai.nxrt:nxrt-workflow`. The GenAI distribution includes that surface and
@@ -163,7 +251,7 @@ per application. The workflow archive still includes the engine code needed
 by its drivers, including greedy text completion. Base graph users should
 not link speech or text dependencies.
 
-The [workflow C API](../../crates/nxrt-capi/src/workflow.rs) currently requires owner-thread serialization. Extend it with opaque inspected, prepared and run handles, descriptor queries, input submission, finish-input, next, cancellation and release. Keep synchronous run for one-shot uses. A bounded nonblocking pump reports readiness, would-block, end and errors distinctly. Provide wakeups without polling loops. Use an independently lifetime-safe cancellation token from any thread. Never concurrently release the owner handle. No callbacks under engine locks. Retain borrowed inputs through asynchronous completion or copy before returning. Output leases live until explicit release even after the run closes. Validate sizes, shapes and lengths before use.
+The [workflow C API](../../crates/nxrt-capi/src/workflow.rs) currently requires owner-thread serialization. Keep existing descriptor and stream operations. For independent preparations separate inspected and prepared ownership at the ABI boundary. Keep synchronous run for one-shot uses. A bounded nonblocking pump reports readiness, would-block, end and errors distinctly. Provide wakeups without polling loops. Use an independently lifetime-safe cancellation token from any thread. Never concurrently release the owner handle. No callbacks under engine locks. Retain borrowed inputs through asynchronous completion or copy before returning. Output leases live until explicit release even after the run closes. Validate sizes, shapes and lengths before use.
 
 Swift async sequences and Kotlin Flow adapt the same pump. Propagate task cancellation and lifecycle teardown. Keep model work off the UI thread. Generate the ABI header and verify exports, layouts and bindings in CI. The mobile distribution crate only links selected features. A third-party driver registers a versioned contract, validator, projection and executor in trusted host code. Packages cannot load arbitrary native plugins or scripts.
 
@@ -182,6 +270,12 @@ Swift async sequences and Kotlin Flow adapt the same pump. Propagate task cancel
 These are design tests, not claims of shipping model support. A new architecture with an existing contract should require only an importer and assets. A new algorithm may require a registered driver. A new presentation should require only app changes.
 
 ## Delivery gates
+
+Every first-party product should exercise public contracts available to
+third parties. Reproduce a Playground scenario in an external app with only
+distributed artifacts. A private inference shortcut identifies a missing
+public capability. Capture permissions, consent and UI remain app concerns.
+See [the second-model test](../whitepaper/05a-applications.md).
 
 1. **Contract discovery.** Inventory the nine Playground scenarios. For every app constant record its metadata path, invariant driver rule or host policy. Expose inspect and prepare on both platforms. Test missing features, unknown extensions, multiple entries, stale packages and a never-before-seen tensor model. Compare normalized descriptors across Rust, Swift and Kotlin.
 2. **First complete slice.** Run a packaged paired speech fixture through the existing Rust driver and both SDKs. Move prompts, token loops, segmentation and timing out of both apps. Compare text, stop reason and sample offsets against Rust with varying frame sizes, silence, tail flush and multiple languages. Exercise slow consumers, cancellation while full, reset and two isolated sessions. Delete replaced platform paths in the same migration.
